@@ -26,12 +26,14 @@
 //! exact edge samples, shared by both faces of an edge, so the mesh has no
 //! cracks along edges.
 
+mod nurbs;
 pub mod part21;
 pub mod sample;
 mod triangulate;
 
 use crate::mesh::{CircleFeature, Mesh, MeshError};
 use glam::{DVec2, DVec3, Vec3};
+use nurbs::{Knots, MAX_DEGREE, NurbsCurve, NurbsSurface};
 use part21::{Exchange, Instance, Param, Part21Error, Record};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -295,6 +297,27 @@ fn boolean(r: &Record, i: usize) -> Option<bool> {
     r.param(i)?.as_bool()
 }
 
+/// What a complex instance is, for a message: the most telling of its
+/// record names when it is a spline or a surface curve, else all of them.
+fn complex_kind(inst: &Instance) -> String {
+    const TELLING: [&str; 7] = [
+        "RATIONAL_B_SPLINE_CURVE",
+        "RATIONAL_B_SPLINE_SURFACE",
+        "B_SPLINE_CURVE_WITH_KNOTS",
+        "B_SPLINE_SURFACE_WITH_KNOTS",
+        "B_SPLINE_CURVE",
+        "B_SPLINE_SURFACE",
+        "SURFACE_CURVE",
+    ];
+    TELLING
+        .iter()
+        .find(|name| inst.part(name).is_some())
+        .map_or_else(
+            || inst.names().collect::<Vec<_>>().join("+"),
+            |name| (*name).to_owned(),
+        )
+}
+
 struct Reader<'a> {
     ex: &'a Exchange,
     mm: f64,
@@ -392,8 +415,13 @@ impl Reader<'_> {
         })
     }
 
+    /// The curve `#id`, told by its simple name or, for a complex
+    /// instance, by the records it holds.
     fn curve(&self, id: u64, depth: usize) -> Result<Curve, String> {
-        let r = self.rec(id)?;
+        let r = match self.inst(id)? {
+            Instance::Simple(r) => r,
+            complex @ Instance::Complex(_) => return self.complex_curve(complex, depth),
+        };
         match r.name.as_str() {
             "LINE" => Ok(Curve::Line),
             "CIRCLE" => {
@@ -422,8 +450,41 @@ impl Reader<'_> {
         }
     }
 
+    /// The curve of a complex instance. A surface curve written this way
+    /// (`BOUNDED_SURFACE_CURVE` with `SURFACE_CURVE`, and the seam and
+    /// intersection kinds, which add no attribute) keeps its attributes in
+    /// its `SURFACE_CURVE` record — the 3D curve first, because a partial
+    /// record holds no name — and reads as that 3D curve. A B-spline
+    /// curve is named until the spline edges are read.
+    fn complex_curve(&self, inst: &Instance, depth: usize) -> Result<Curve, String> {
+        if depth < 4
+            && let Some(on_surface) = inst.part("SURFACE_CURVE")
+        {
+            let curve_3d = on_surface
+                .param(0)
+                .and_then(Param::as_ref_id)
+                .ok_or("curve without its 3D curve")?;
+            return self.curve(curve_3d, depth + 1);
+        }
+        Err(format!(
+            "edge curve {} is not supported",
+            complex_kind(inst)
+        ))
+    }
+
+    /// The surface `#id`, told by its simple name or, for a complex
+    /// instance, by the records it holds (a B-spline surface is named
+    /// until the spline faces are read).
     fn surface(&self, id: u64) -> Result<Surface, String> {
-        let r = self.rec(id)?;
+        let r = match self.inst(id)? {
+            Instance::Simple(r) => r,
+            complex @ Instance::Complex(_) => {
+                return Err(format!(
+                    "surface {} is not supported",
+                    complex_kind(complex)
+                ));
+            }
+        };
         let frame = || self.placement(reference(r, 1).ok_or("surface without a placement")?);
         let len = |i: usize, what: &str| -> Result<f64, String> {
             let v = num(r, i).ok_or_else(|| format!("{} without {what}", r.name))? * self.mm;
@@ -665,6 +726,447 @@ pub(crate) fn sample_arc(
     }
     out.push(e);
     out
+}
+
+// ---- B-spline data -----------------------------------------------------------
+//
+// A spline is written either as one simple instance or as a complex
+// instance (`#n=(A(…)B(…));`), whose partial records each hold only the
+// attributes their own entity declares; rational splines are always
+// complex. The accessors below find the records by name, so they read
+// both forms and do not depend on the order of the partial records.
+//
+// Attribute orders (STEP Tools merged AP schema pages, opened 2026-12-23;
+// decisions.md, "STEP B-spline faces and assembly placements"):
+//
+// - b_spline_curve: degree, control_points_list, curve_form, closed_curve,
+//   self_intersect; b_spline_curve_with_knots adds knot_multiplicities,
+//   knots, knot_spec; rational_b_spline_curve adds weights_data.
+// - b_spline_surface: u_degree, v_degree, control_points_list (the outer
+//   list runs in u), surface_form, u_closed, v_closed, self_intersect;
+//   b_spline_surface_with_knots adds u_multiplicities, v_multiplicities,
+//   u_knots, v_knots, knot_spec; rational_b_spline_surface adds
+//   weights_data.
+// - A simple instance writes the name first, then these in order.
+//
+// ASSUMPTION (STEP splines, U5 in docs/plan/m2-step.md): the uniform,
+// quasi-uniform and Bézier subtypes add no attribute of their own (their
+// knots follow from the degree and the number of control points), so a
+// simple instance of one holds the name and the b_spline attributes, and
+// a complex instance holds an empty record of that name. Their schema
+// pages were not opened and no public exporter file seen uses them; an
+// instance with fewer attributes than that is reported as bad data.
+//
+// knot_spec is not read: the knot lists are explicit.
+
+/// Where a spline's knots come from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum KnotData {
+    /// The multiplicities and distinct knots a `…_WITH_KNOTS` record
+    /// lists.
+    Listed {
+        /// Multiplicity of each distinct knot.
+        mults: Vec<i64>,
+        /// The distinct knots.
+        knots: Vec<f64>,
+    },
+    /// `UNIFORM_CURVE` / `UNIFORM_SURFACE`.
+    Uniform,
+    /// `QUASI_UNIFORM_CURVE` / `QUASI_UNIFORM_SURFACE`.
+    QuasiUniform,
+    /// `BEZIER_CURVE` / `BEZIER_SURFACE`.
+    Bezier,
+}
+
+impl KnotData {
+    /// The knot vector for `count` control points of `degree`.
+    fn knots(&self, degree: usize, count: usize) -> Result<Knots, String> {
+        match self {
+            Self::Listed { mults, knots } => {
+                Knots::from_multiplicities(degree, count, mults, knots)
+            }
+            Self::Uniform => Knots::uniform(degree, count),
+            Self::QuasiUniform => Knots::quasi_uniform(degree, count),
+            Self::Bezier => Knots::bezier(degree, count),
+        }
+    }
+}
+
+/// A B-spline curve as its instance writes it, lengths in millimetres.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CurveData {
+    pub(crate) degree: usize,
+    /// Control points, millimetres.
+    pub(crate) points: Vec<DVec3>,
+    /// One weight per control point when the curve is rational.
+    pub(crate) weights: Option<Vec<f64>>,
+    pub(crate) knots: KnotData,
+    /// `curve_form` as written. Informational: only ever used to word a
+    /// note, never to decide geometry.
+    pub(crate) form: String,
+    /// `closed_curve` as written (`None` for unknown). Informational: the
+    /// curve data takes precedence, so closure is computed from it.
+    pub(crate) closed_flag: Option<bool>,
+}
+
+impl CurveData {
+    /// The curve ready to evaluate.
+    ///
+    /// # Errors
+    /// `B-spline #id: <what is wrong>` when the data breaks a rule (knot
+    /// sums, weights, degree).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
+    )]
+    pub(crate) fn nurbs(&self, id: u64) -> Result<NurbsCurve, String> {
+        self.knots
+            .knots(self.degree, self.points.len())
+            .and_then(|k| NurbsCurve::new(k, self.points.clone(), self.weights.clone()))
+            .map_err(|e| format!("B-spline #{id}: {e}"))
+    }
+}
+
+/// A B-spline surface as its instance writes it, lengths in millimetres.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SurfaceData {
+    /// Degree in u, in v.
+    pub(crate) degree: (usize, usize),
+    /// Control points along u, along v.
+    pub(crate) size: (usize, usize),
+    /// Control points, millimetres: point (i, j) — i along u — is entry
+    /// `i * size.1 + j`.
+    pub(crate) points: Vec<DVec3>,
+    /// One weight per control point, in the same order, when the surface
+    /// is rational.
+    pub(crate) weights: Option<Vec<f64>>,
+    /// Knots in u, in v.
+    pub(crate) knots: (KnotData, KnotData),
+    /// `surface_form` as written. Informational only.
+    pub(crate) form: String,
+    /// `u_closed`, `v_closed` as written (`None` for unknown).
+    /// Informational: closure is computed from the surface data.
+    pub(crate) closed_flags: (Option<bool>, Option<bool>),
+}
+
+impl SurfaceData {
+    /// The surface ready to evaluate.
+    ///
+    /// # Errors
+    /// `B-spline #id: <what is wrong>` when the data breaks a rule (knot
+    /// sums, weights, degree).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
+    )]
+    pub(crate) fn nurbs(&self, id: u64) -> Result<NurbsSurface, String> {
+        let build = || {
+            let ku = self
+                .knots
+                .0
+                .knots(self.degree.0, self.size.0)
+                .map_err(|e| format!("in u, {e}"))?;
+            let kv = self
+                .knots
+                .1
+                .knots(self.degree.1, self.size.1)
+                .map_err(|e| format!("in v, {e}"))?;
+            NurbsSurface::new(ku, kv, self.points.clone(), self.weights.clone())
+        };
+        build().map_err(|e| format!("B-spline #{id}: {e}"))
+    }
+}
+
+/// The attribute groups of one spline instance, whichever form it has.
+struct SplineRecords<'a> {
+    /// The `b_spline_curve` / `b_spline_surface` attributes, without the
+    /// name.
+    base: &'a [Param],
+    /// The attributes a `…_WITH_KNOTS` record adds; empty for a
+    /// default-knot kind.
+    listed: &'a [Param],
+    /// The default-knot kind, when the instance is one.
+    default: Option<KnotData>,
+    /// `weights_data` of a rational spline.
+    weights: Option<&'a Param>,
+}
+
+impl<'a> Reader<'a> {
+    /// The instance `#id`, simple or complex.
+    fn inst(&self, id: u64) -> Result<&'a Instance, String> {
+        self.ex.get(id).ok_or_else(|| format!("#{id} is missing"))
+    }
+
+    /// Whether `#id` is a simple instance of type `name` or a complex
+    /// instance with a record of that type.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
+    )]
+    fn is_a(&self, id: u64, name: &str) -> bool {
+        self.ex.get(id).is_some_and(|i| i.part(name).is_some())
+    }
+
+    /// The records of the spline `#id`. `kind` is `CURVE` or `SURFACE`,
+    /// `base_len` the number of attributes `b_spline_<kind>` declares.
+    fn spline_records(
+        &self,
+        id: u64,
+        kind: &str,
+        base_len: usize,
+    ) -> Result<SplineRecords<'a>, String> {
+        let inst = self.inst(id)?;
+        let base_name = format!("B_SPLINE_{kind}");
+        let with_knots = format!("B_SPLINE_{kind}_WITH_KNOTS");
+        let rational = format!("RATIONAL_B_SPLINE_{kind}");
+        let defaults = [
+            (format!("UNIFORM_{kind}"), KnotData::Uniform),
+            (format!("QUASI_UNIFORM_{kind}"), KnotData::QuasiUniform),
+            (format!("BEZIER_{kind}"), KnotData::Bezier),
+        ];
+        let default_of = |has: &dyn Fn(&str) -> bool| {
+            defaults
+                .iter()
+                .find(|(name, _)| has(name))
+                .map(|(_, knots)| knots.clone())
+        };
+        let named = |e: String| format!("B-spline #{id}: {e}");
+        // A b_spline_<kind> must also be one of the four knot subtypes.
+        let no_knots = || {
+            named(format!(
+                "it carries no knots (no {with_knots}, UNIFORM_{kind}, QUASI_UNIFORM_{kind} or \
+                 BEZIER_{kind} record)"
+            ))
+        };
+        let short = || named("it has too few attributes".to_owned());
+        let not_a_spline = || format!("#{id} is not a B-spline {}", kind.to_ascii_lowercase());
+        match inst {
+            Instance::Simple(r) => {
+                let default = default_of(&|name| r.name == name);
+                if r.name != with_knots && default.is_none() {
+                    return Err(if r.name == base_name || r.name == rational {
+                        no_knots()
+                    } else {
+                        not_a_spline()
+                    });
+                }
+                Ok(SplineRecords {
+                    base: r.params.get(1..=base_len).ok_or_else(short)?,
+                    listed: r.params.get(base_len + 1..).unwrap_or(&[]),
+                    default,
+                    weights: None,
+                })
+            }
+            Instance::Complex(_) => {
+                let base = inst.part(&base_name).ok_or_else(not_a_spline)?;
+                let (listed, default) = match inst.part(&with_knots) {
+                    Some(r) => (r.params.as_slice(), None),
+                    None => {
+                        let found = default_of(&|name| inst.part(name).is_some());
+                        (&[][..], Some(found.ok_or_else(no_knots)?))
+                    }
+                };
+                let weights = match inst.part(&rational) {
+                    Some(r) => Some(
+                        r.param(0)
+                            .ok_or_else(|| named("its weights are missing".to_owned()))?,
+                    ),
+                    None => None,
+                };
+                Ok(SplineRecords {
+                    base: base.params.get(..base_len).ok_or_else(short)?,
+                    listed,
+                    default,
+                    weights,
+                })
+            }
+        }
+    }
+
+    /// A whole number (a degree, a multiplicity).
+    fn whole(p: Option<&Param>) -> Option<i64> {
+        let v = p?.as_num()?;
+        if v.fract() != 0.0 || v.abs() > 1e9 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let whole = v as i64;
+        Some(whole)
+    }
+
+    fn degree_of(p: Option<&Param>, what: &str) -> Result<usize, String> {
+        let v = Self::whole(p).ok_or_else(|| format!("its {what} is not a whole number"))?;
+        usize::try_from(v).map_err(|_| format!("its {what} {v} is outside 1 to {MAX_DEGREE}"))
+    }
+
+    fn whole_list(p: Option<&Param>, what: &str) -> Result<Vec<i64>, String> {
+        p.and_then(Param::as_list)
+            .ok_or_else(|| format!("it has no list of {what}"))?
+            .iter()
+            .map(|x| {
+                Self::whole(Some(x))
+                    .ok_or_else(|| format!("one of its {what} is not a whole number"))
+            })
+            .collect()
+    }
+
+    fn number_list(p: Option<&Param>, what: &str) -> Result<Vec<f64>, String> {
+        p.and_then(Param::as_list)
+            .ok_or_else(|| format!("it has no list of {what}"))?
+            .iter()
+            .map(|x| {
+                x.as_num()
+                    .ok_or_else(|| format!("one of its {what} is not a number"))
+            })
+            .collect()
+    }
+
+    /// A list of `CARTESIAN_POINT` references, in millimetres.
+    fn point_list(&self, p: Option<&Param>) -> Result<Vec<DVec3>, String> {
+        p.and_then(Param::as_list)
+            .ok_or("it has no list of control points")?
+            .iter()
+            .map(|x| {
+                let pid = x
+                    .as_ref_id()
+                    .ok_or("one of its control points is not a reference to a point")?;
+                self.point(pid)
+            })
+            .collect()
+    }
+
+    /// The data of the B-spline curve `#id`: from a simple
+    /// `B_SPLINE_CURVE_WITH_KNOTS` (or `UNIFORM_CURVE`,
+    /// `QUASI_UNIFORM_CURVE`, `BEZIER_CURVE`), or from the records
+    /// `B_SPLINE_CURVE` (5 attributes, no name), the knot record and
+    /// `RATIONAL_B_SPLINE_CURVE` (1) of a complex instance.
+    ///
+    /// # Errors
+    /// `#id is missing`, `#id is not a B-spline curve`, or
+    /// `B-spline #id: <what is wrong>`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
+    )]
+    fn bspline_curve_data(&self, id: u64) -> Result<CurveData, String> {
+        let rec = self.spline_records(id, "CURVE", 5)?;
+        let read = move || -> Result<CurveData, String> {
+            let knots = match rec.default {
+                Some(kind) => kind,
+                None => KnotData::Listed {
+                    mults: Self::whole_list(rec.listed.first(), "knot multiplicities")?,
+                    knots: Self::number_list(rec.listed.get(1), "knots")?,
+                },
+            };
+            Ok(CurveData {
+                degree: Self::degree_of(rec.base.first(), "degree")?,
+                points: self.point_list(rec.base.get(1))?,
+                weights: rec
+                    .weights
+                    .map(|w| Self::number_list(Some(w), "weights"))
+                    .transpose()?,
+                knots,
+                form: rec
+                    .base
+                    .get(2)
+                    .and_then(Param::as_enum)
+                    .unwrap_or_default()
+                    .to_owned(),
+                closed_flag: rec.base.get(3).and_then(Param::as_bool),
+            })
+        };
+        read().map_err(|e| format!("B-spline #{id}: {e}"))
+    }
+
+    /// The data of the B-spline surface `#id`: from a simple
+    /// `B_SPLINE_SURFACE_WITH_KNOTS` (or `UNIFORM_SURFACE`,
+    /// `QUASI_UNIFORM_SURFACE`, `BEZIER_SURFACE`), or from the records
+    /// `B_SPLINE_SURFACE` (7 attributes, no name), the knot record (5) and
+    /// `RATIONAL_B_SPLINE_SURFACE` (1) of a complex instance.
+    ///
+    /// # Errors
+    /// `#id is missing`, `#id is not a B-spline surface`, or
+    /// `B-spline #id: <what is wrong>`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
+    )]
+    fn bspline_surface_data(&self, id: u64) -> Result<SurfaceData, String> {
+        let rec = self.spline_records(id, "SURFACE", 7)?;
+        let read = move || -> Result<SurfaceData, String> {
+            let rows = rec
+                .base
+                .get(2)
+                .and_then(Param::as_list)
+                .ok_or("it has no list of control point rows")?;
+            let mut points = Vec::new();
+            let mut nv = 0;
+            for (i, row) in rows.iter().enumerate() {
+                let row = self.point_list(Some(row))?;
+                if i == 0 {
+                    nv = row.len();
+                } else if row.len() != nv {
+                    return Err("its rows of control points have different lengths".to_owned());
+                }
+                points.extend(row);
+            }
+            let size = (rows.len(), nv);
+            let knots = match rec.default {
+                Some(kind) => (kind.clone(), kind),
+                None => (
+                    KnotData::Listed {
+                        mults: Self::whole_list(rec.listed.first(), "u knot multiplicities")?,
+                        knots: Self::number_list(rec.listed.get(2), "u knots")?,
+                    },
+                    KnotData::Listed {
+                        mults: Self::whole_list(rec.listed.get(1), "v knot multiplicities")?,
+                        knots: Self::number_list(rec.listed.get(3), "v knots")?,
+                    },
+                ),
+            };
+            let weights = match rec.weights {
+                None => None,
+                Some(w) => {
+                    let rows = w.as_list().ok_or("it has no list of weight rows")?;
+                    let mut flat = Vec::with_capacity(points.len());
+                    let mut fits = rows.len() == size.0;
+                    for row in rows {
+                        let row = Self::number_list(Some(row), "weights")?;
+                        fits &= row.len() == size.1;
+                        flat.extend(row);
+                    }
+                    if !fits {
+                        return Err(format!(
+                            "its weights do not match its grid of {} by {} control points",
+                            size.0, size.1
+                        ));
+                    }
+                    Some(flat)
+                }
+            };
+            Ok(SurfaceData {
+                degree: (
+                    Self::degree_of(rec.base.first(), "u_degree")?,
+                    Self::degree_of(rec.base.get(1), "v_degree")?,
+                ),
+                size,
+                points,
+                weights,
+                knots,
+                form: rec
+                    .base
+                    .get(3)
+                    .and_then(Param::as_enum)
+                    .unwrap_or_default()
+                    .to_owned(),
+                closed_flags: (
+                    rec.base.get(4).and_then(Param::as_bool),
+                    rec.base.get(5).and_then(Param::as_bool),
+                ),
+            })
+        };
+        read().map_err(|e| format!("B-spline #{id}: {e}"))
+    }
 }
 
 /// Reverse a loop's direction: each point's leaving edge becomes the
@@ -1510,6 +2012,7 @@ mod tests {
 
     use super::sample::{HoleStyle, Writer, plasma_plate, plate_step};
     use super::*;
+    use std::f64::consts::FRAC_1_SQRT_2;
 
     fn key(p: Vec3) -> [u32; 3] {
         p.to_array().map(f32::to_bits)
@@ -1856,5 +2359,675 @@ mod tests {
         assert_eq!(part.faces, 4);
         assert_eq!(part.skipped.len(), 6);
         assert!(part.circles.is_empty());
+    }
+
+    // ---- B-spline data ----
+
+    fn spline_reader(ex: &Exchange, mm: f64) -> Reader<'_> {
+        Reader {
+            ex,
+            mm,
+            rad: 1.0,
+            edges: HashMap::new(),
+            circles: BTreeMap::new(),
+        }
+    }
+
+    /// `(#a,#b,…)`: the points written in order.
+    fn point_row(w: &mut Writer, row: &[[f64; 3]]) -> String {
+        let ids: Vec<String> = row.iter().map(|&p| format!("#{}", w.point(p))).collect();
+        format!("({})", ids.join(","))
+    }
+
+    /// `((#a,#b),(#c,#d),…)`: one inner list per row, the outer list
+    /// along u.
+    fn point_grid(w: &mut Writer, rows: &[[[f64; 3]; 2]]) -> String {
+        let rows: Vec<String> = rows.iter().map(|row| point_row(w, row)).collect();
+        format!("({})", rows.join(","))
+    }
+
+    /// Control points of a quarter of a cylinder wall of radius 1 and
+    /// height 2 (file units): three rows around the axis, two along it.
+    const QUARTER_WALL: [[[f64; 3]; 2]; 3] = [
+        [[1.0, 0.0, 0.0], [1.0, 0.0, 2.0]],
+        [[1.0, 1.0, 0.0], [1.0, 1.0, 2.0]],
+        [[0.0, 1.0, 0.0], [0.0, 1.0, 2.0]],
+    ];
+    const WALL_KNOTS: &str = "(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.";
+
+    /// The nine control points of a full circle of radius 1 about Z as
+    /// four rational quadratic quarter arcs (x, y; file units).
+    const RING_XY: [[f64; 2]; 9] = [
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+        [-1.0, 1.0],
+        [-1.0, 0.0],
+        [-1.0, -1.0],
+        [0.0, -1.0],
+        [1.0, -1.0],
+        [1.0, 0.0],
+    ];
+
+    /// The weights that make [`QUARTER_WALL`] a circular arc in u.
+    fn wall_weights() -> String {
+        format!("((1.,1.),({FRAC_1_SQRT_2:?},{FRAC_1_SQRT_2:?}),(1.,1.))")
+    }
+
+    #[test]
+    fn simple_and_complex_bspline_forms_read_the_same_data() {
+        let mut w = Writer::new();
+        let grid = point_grid(&mut w, &QUARTER_WALL);
+        // u_closed is written .T. on purpose: a quarter wall is open, and
+        // the flag is for information only.
+        let base = format!("2,1,{grid},.UNSPECIFIED.,.T.,.F.,.F.");
+        let weights = wall_weights();
+        let simple = w.add(&format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',{base},{WALL_KNOTS})"
+        ));
+        let complex = w.add(&format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE({base})B_SPLINE_SURFACE_WITH_KNOTS({WALL_KNOTS})\
+             GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM('')SURFACE())"
+        ));
+        // The same records in another order: nothing depends on it.
+        let shuffled = w.add(&format!(
+            "(SURFACE()REPRESENTATION_ITEM('')B_SPLINE_SURFACE_WITH_KNOTS({WALL_KNOTS})\
+             GEOMETRIC_REPRESENTATION_ITEM()B_SPLINE_SURFACE({base})BOUNDED_SURFACE())"
+        ));
+        // The layout public exporter files write for a rational surface.
+        let rational = w.add(&format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE({base})B_SPLINE_SURFACE_WITH_KNOTS({WALL_KNOTS})\
+             GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE({weights})\
+             REPRESENTATION_ITEM('')SURFACE())"
+        ));
+        // The other wrong flag: a wall all the way round its axis, with
+        // u_closed written .F..
+        let ring: Vec<[[f64; 3]; 2]> = RING_XY
+            .iter()
+            .map(|&[x, y]| [[x, y, 0.0], [x, y, 2.0]])
+            .collect();
+        let ring_grid = point_grid(&mut w, &ring);
+        let ring_weights: Vec<String> = (0..9)
+            .map(|i| if i % 2 == 0 { 1.0 } else { FRAC_1_SQRT_2 })
+            .map(|x| format!("({x:?},{x:?})"))
+            .collect();
+        let round = w.add(&format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,{ring_grid},.UNSPECIFIED.,.F.,.F.,.F.)\
+             B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(2,2),(0.,0.25,0.5,0.75,1.),(0.,1.),\
+             .UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()\
+             RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            ring_weights.join(",")
+        ));
+        let ex = part21::parse(&w.finish()).unwrap();
+        // Inch units: lengths are scaled, knots and weights are not.
+        let r = spline_reader(&ex, 25.4);
+
+        let data = r.bspline_surface_data(simple).unwrap();
+        assert_eq!(data, r.bspline_surface_data(complex).unwrap());
+        assert_eq!(data, r.bspline_surface_data(shuffled).unwrap());
+        assert_eq!(data.degree, (2, 1));
+        assert_eq!(data.size, (3, 2));
+        assert_eq!(data.points.len(), 6);
+        // Point (i, j) is entry i * 2 + j: the outer list runs in u.
+        assert_eq!(data.points[1], DVec3::new(25.4, 0.0, 50.8));
+        assert_eq!(data.points[2], DVec3::new(25.4, 25.4, 0.0));
+        assert_eq!(data.points[5], DVec3::new(0.0, 25.4, 50.8));
+        assert_eq!(
+            data.knots,
+            (
+                KnotData::Listed {
+                    mults: vec![3, 3],
+                    knots: vec![0.0, 1.0]
+                },
+                KnotData::Listed {
+                    mults: vec![2, 2],
+                    knots: vec![0.0, 1.0]
+                }
+            )
+        );
+        assert_eq!(data.weights, None);
+        assert_eq!(data.form, "UNSPECIFIED");
+        assert_eq!(data.closed_flags, (Some(true), Some(false)));
+
+        // The rational instance holds the same data plus its weights.
+        let with_weights = r.bspline_surface_data(rational).unwrap();
+        let s = FRAC_1_SQRT_2;
+        assert_eq!(with_weights.weights, Some(vec![1.0, 1.0, s, s, 1.0, 1.0]));
+        assert_eq!(
+            SurfaceData {
+                weights: None,
+                ..with_weights.clone()
+            },
+            data
+        );
+
+        // Built, the rational one is the cylinder wall, in millimetres.
+        let wall = with_weights.nurbs(rational).unwrap();
+        for i in 0..=10 {
+            for j in 0..=4 {
+                let (u, v) = (f64::from(i) / 10.0, f64::from(j) / 4.0);
+                let p = wall.eval(DVec2::new(u, v));
+                assert!((p.x.hypot(p.y) - 25.4).abs() <= 1e-12, "radius at {u}, {v}");
+                assert!((p.z - 50.8 * v).abs() <= 1e-12, "height at {u}, {v}");
+            }
+        }
+        // The flag said closed in u; the data says open, and wins.
+        assert_eq!(wall.closed(), (false, false));
+        // And the other way round: flagged open in u, the full wall is
+        // closed in u because its data is.
+        let round_data = r.bspline_surface_data(round).unwrap();
+        assert_eq!(round_data.closed_flags, (Some(false), Some(false)));
+        assert_eq!(round_data.size, (9, 2));
+        let round_wall = round_data.nurbs(round).unwrap();
+        assert_eq!(round_wall.closed(), (true, false));
+        for i in 0..=16 {
+            let p = round_wall.eval(DVec2::new(f64::from(i) / 16.0, 0.5));
+            assert!((p.x.hypot(p.y) - 25.4).abs() <= 1e-12, "radius at {i}/16");
+            assert!((p.z - 25.4).abs() <= 1e-12, "height at {i}/16");
+        }
+        // It goes round: halfway in u is the far side of the axis.
+        let far = round_wall.eval(DVec2::new(0.5, 0.0));
+        assert!((far - DVec3::new(-25.4, 0.0, 0.0)).length() <= 1e-12);
+        // Without the weights the same control points bulge outside the
+        // cylinder: the simple form really has none.
+        let bulge = data.nurbs(simple).unwrap().eval(DVec2::new(0.5, 0.0));
+        assert!((bulge - DVec3::new(19.05, 19.05, 0.0)).length() <= 1e-12);
+    }
+
+    #[test]
+    fn bspline_curves_read_in_both_forms_and_flags_are_not_trusted() {
+        let mut w = Writer::new();
+        let arc = point_row(&mut w, &[[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+        let s = FRAC_1_SQRT_2;
+        let simple = w.add(&format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',2,{arc},.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),\
+             .UNSPECIFIED.)"
+        ));
+        let complex = w.add(&format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,{arc},.UNSPECIFIED.,.F.,.F.)\
+             B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()\
+             GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM(''))"
+        ));
+        // A quarter arc flagged closed, and a full circle flagged open.
+        let quarter = w.add(&format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,{arc},.CIRCULAR_ARC.,.T.,.F.)\
+             B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()\
+             GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,{s:?},1.))\
+             REPRESENTATION_ITEM(''))"
+        ));
+        let ring = point_row(&mut w, &RING_XY.map(|[x, y]| [x, y, 0.0]));
+        let circle = w.add(&format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,{ring},.CIRCULAR_ARC.,.F.,.F.)\
+             B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(0.,0.25,0.5,0.75,1.),.UNSPECIFIED.)CURVE()\
+             GEOMETRIC_REPRESENTATION_ITEM()\
+             RATIONAL_B_SPLINE_CURVE((1.,{s:?},1.,{s:?},1.,{s:?},1.,{s:?},1.))\
+             REPRESENTATION_ITEM(''))"
+        ));
+        let quasi = w.add(&format!(
+            "QUASI_UNIFORM_CURVE('',2,{arc},.UNSPECIFIED.,.F.,.F.)"
+        ));
+        let ex = part21::parse(&w.finish()).unwrap();
+        let r = spline_reader(&ex, 10.0);
+
+        let data = r.bspline_curve_data(simple).unwrap();
+        assert_eq!(data, r.bspline_curve_data(complex).unwrap());
+        assert_eq!(data.degree, 2);
+        assert_eq!(
+            data.points,
+            vec![
+                DVec3::new(10.0, 0.0, 0.0),
+                DVec3::new(10.0, 10.0, 0.0),
+                DVec3::new(0.0, 10.0, 0.0)
+            ]
+        );
+        assert_eq!(
+            data.knots,
+            KnotData::Listed {
+                mults: vec![3, 3],
+                knots: vec![0.0, 1.0]
+            }
+        );
+        assert_eq!(data.weights, None);
+        assert_eq!(
+            (data.form.as_str(), data.closed_flag),
+            ("UNSPECIFIED", Some(false))
+        );
+
+        let arc_data = r.bspline_curve_data(quarter).unwrap();
+        assert_eq!(arc_data.weights, Some(vec![1.0, s, 1.0]));
+        assert_eq!(arc_data.form, "CIRCULAR_ARC");
+        assert_eq!(arc_data.closed_flag, Some(true));
+        let arc_curve = arc_data.nurbs(quarter).unwrap();
+        assert!(
+            !arc_curve.closed(),
+            "the flag said closed; the data is a quarter"
+        );
+        let ring_data = r.bspline_curve_data(circle).unwrap();
+        assert_eq!(ring_data.closed_flag, Some(false));
+        let ring_curve = ring_data.nurbs(circle).unwrap();
+        assert!(
+            ring_curve.closed(),
+            "the flag said open; the data is a full circle"
+        );
+        for i in 0..=40 {
+            let u = f64::from(i) / 40.0;
+            assert!(
+                (arc_curve.eval(u).length() - 10.0).abs() <= 1e-12,
+                "arc at {u}"
+            );
+            assert!(
+                (ring_curve.eval(u).length() - 10.0).abs() <= 1e-12,
+                "circle at {u}"
+            );
+        }
+
+        // A default-knot kind reads as its knotted twin where they agree.
+        let quasi_data = r.bspline_curve_data(quasi).unwrap();
+        assert_eq!(quasi_data.knots, KnotData::QuasiUniform);
+        let (a, b) = (
+            quasi_data.nurbs(quasi).unwrap(),
+            data.nurbs(simple).unwrap(),
+        );
+        for i in 0..=8 {
+            let u = f64::from(i) / 8.0;
+            assert_eq!(a.eval(u), b.eval(u));
+        }
+
+        // Instances are found under every record name, in either form.
+        assert!(r.is_a(simple, "B_SPLINE_CURVE_WITH_KNOTS"));
+        assert!(!r.is_a(simple, "RATIONAL_B_SPLINE_CURVE"));
+        assert!(r.is_a(quarter, "RATIONAL_B_SPLINE_CURVE"));
+        assert!(r.is_a(quarter, "B_SPLINE_CURVE_WITH_KNOTS"));
+        assert!(r.is_a(quarter, "BOUNDED_CURVE"));
+        assert!(!r.is_a(quarter, "B_SPLINE_SURFACE"));
+        assert!(!r.is_a(99_999, "B_SPLINE_CURVE"));
+        assert!(matches!(r.inst(quarter), Ok(Instance::Complex(parts)) if parts.len() == 7));
+        assert!(matches!(r.inst(simple), Ok(Instance::Simple(_))));
+        assert_eq!(r.inst(99_999).unwrap_err(), "#99999 is missing");
+        // The old accessor still sees simple instances only.
+        assert!(r.rec(quarter).is_err());
+    }
+
+    /// A bounded surface curve written as a complex instance around the
+    /// 3D curve `curve_3d` (`#n`, or `$` for none), with the records
+    /// `extra` added. Its last two attributes (the associated geometry
+    /// and which representation is preferred) are not read by
+    /// OpenStation; the values written here are placeholders, not checked
+    /// against the standard.
+    fn surface_curve(w: &mut Writer, curve_3d: &str, extra: &str) -> u64 {
+        w.add(&format!(
+            "(BOUNDED_CURVE()BOUNDED_SURFACE_CURVE()CURVE()GEOMETRIC_REPRESENTATION_ITEM()\
+             {extra}REPRESENTATION_ITEM('')SURFACE_CURVE({curve_3d},(),.CURVE_3D.))"
+        ))
+    }
+
+    #[test]
+    fn curves_and_surfaces_dispatch_on_simple_and_complex_instances() {
+        let mut w = Writer::new();
+        let start = w.point([0.0; 3]);
+        let along = w.dir([1.0, 0.0, 0.0]);
+        let vector = w.add(&format!("VECTOR('',#{along},1.)"));
+        let line = w.add(&format!("LINE('',#{start},#{vector})"));
+        let ring = circle(&mut w, 0.0, 10.0);
+        // A bounded surface curve as a complex instance: the 3D curve is
+        // the first attribute of its SURFACE_CURVE record.
+        let on_line = surface_curve(&mut w, &format!("#{line}"), "");
+        let on_ring = surface_curve(&mut w, &format!("#{ring}"), "");
+        let seam = surface_curve(&mut w, &format!("#{line}"), "SEAM_CURVE()");
+        // The records in another order.
+        let shuffled = w.add(&format!(
+            "(SURFACE_CURVE(#{ring},(),.CURVE_3D.)REPRESENTATION_ITEM('')CURVE()\
+             BOUNDED_SURFACE_CURVE()GEOMETRIC_REPRESENTATION_ITEM()BOUNDED_CURVE())"
+        ));
+        // Wrapped again, by a simple and by a complex instance.
+        let simple_around = w.add(&format!("SURFACE_CURVE('',#{on_ring},(),.CURVE_3D.)"));
+        let twice = surface_curve(&mut w, &format!("#{simple_around}"), "");
+        // chain[k] is the line behind k + 1 wrappers.
+        let mut chain = vec![on_line];
+        for k in 0..4 {
+            let inner = format!("#{}", chain[k]);
+            chain.push(surface_curve(&mut w, &inner, ""));
+        }
+        let unset = surface_curve(&mut w, "$", "");
+        // Splines as complex instances: named until they are read.
+        let arc = point_row(&mut w, &[[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+        let s = FRAC_1_SQRT_2;
+        let rational_curve = w.add(&format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,{arc},.UNSPECIFIED.,.F.,.F.)\
+             B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()\
+             GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,{s:?},1.))\
+             REPRESENTATION_ITEM(''))"
+        ));
+        let knotted_curve = w.add(&format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,{arc},.UNSPECIFIED.,.F.,.F.)\
+             B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()\
+             GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM(''))"
+        ));
+        let simple_curve = w.add(&format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',2,{arc},.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),\
+             .UNSPECIFIED.)"
+        ));
+        let grid = point_grid(&mut w, &QUARTER_WALL);
+        let base = format!("2,1,{grid},.UNSPECIFIED.,.F.,.F.,.F.");
+        let rational_surface = w.add(&format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE({base})B_SPLINE_SURFACE_WITH_KNOTS({WALL_KNOTS})\
+             GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE({})\
+             REPRESENTATION_ITEM('')SURFACE())",
+            wall_weights()
+        ));
+        let quasi_surface = w.add(&format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE({base})GEOMETRIC_REPRESENTATION_ITEM()\
+             QUASI_UNIFORM_SURFACE()REPRESENTATION_ITEM('')SURFACE())"
+        ));
+        let unit = w.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        let pl = w.placement([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let plane = w.add(&format!("PLANE('',#{pl})"));
+        let ex = part21::parse(&w.finish()).unwrap();
+        let r = spline_reader(&ex, 1.0);
+
+        assert_eq!(r.curve(line, 0), Ok(Curve::Line));
+        assert_eq!(r.curve(on_line, 0), Ok(Curve::Line));
+        assert_eq!(r.curve(seam, 0), Ok(Curve::Line));
+        // The circle keeps the id of the CIRCLE itself, so arcs reached
+        // through different wrappers still merge into one feature.
+        let direct = r.curve(ring, 0).unwrap();
+        assert!(matches!(direct, Curve::Circle { r, id, .. } if id == ring && r == 10.0));
+        for wrapped in [on_ring, shuffled, simple_around, twice] {
+            assert_eq!(r.curve(wrapped, 0), Ok(direct), "#{wrapped}");
+        }
+        // Wrappers are followed four deep, as for simple instances.
+        assert_eq!(r.curve(chain[3], 0), Ok(Curve::Line));
+        assert_eq!(
+            r.curve(chain[4], 0).unwrap_err(),
+            "edge curve SURFACE_CURVE is not supported"
+        );
+        assert_eq!(r.curve(unset, 0).unwrap_err(), "curve without its 3D curve");
+        // What is not read yet is named by what it is, in either form.
+        assert_eq!(
+            r.curve(rational_curve, 0).unwrap_err(),
+            "edge curve RATIONAL_B_SPLINE_CURVE is not supported"
+        );
+        assert_eq!(
+            r.curve(knotted_curve, 0).unwrap_err(),
+            "edge curve B_SPLINE_CURVE_WITH_KNOTS is not supported"
+        );
+        assert_eq!(
+            r.curve(simple_curve, 0).unwrap_err(),
+            r.curve(knotted_curve, 0).unwrap_err()
+        );
+        assert_eq!(
+            r.surface(rational_surface).unwrap_err(),
+            "surface RATIONAL_B_SPLINE_SURFACE is not supported"
+        );
+        assert_eq!(
+            r.surface(quasi_surface).unwrap_err(),
+            "surface B_SPLINE_SURFACE is not supported"
+        );
+        assert_eq!(
+            r.surface(unit).unwrap_err(),
+            "surface LENGTH_UNIT+NAMED_UNIT+SI_UNIT is not supported"
+        );
+        assert_eq!(
+            r.curve(unit, 0).unwrap_err(),
+            "edge curve LENGTH_UNIT+NAMED_UNIT+SI_UNIT is not supported"
+        );
+        assert!(matches!(r.surface(plane), Ok(Surface::Plane(_))));
+        assert_eq!(r.curve(99_999, 0).unwrap_err(), "#99999 is missing");
+        assert_eq!(r.surface(99_999).unwrap_err(), "#99999 is missing");
+
+        // Through the whole reader: a disc whose rim is a circle behind a
+        // complex surface curve reads with its exact circle.
+        let disc = |rim_of: &dyn Fn(&mut Writer, u64) -> u64,
+                    surface_of: &dyn Fn(&mut Writer, u64) -> u64| {
+            let mut w = Writer::new();
+            w.mm_context();
+            let ring = circle(&mut w, 0.0, 10.0);
+            let rim = rim_of(&mut w, ring);
+            let v = w.vertex([10.0, 0.0, 0.0]);
+            let e = w.arc_edge(v, v, rim);
+            let lp = w.edge_loop(&[(e, true)]);
+            let bound = w.bound(lp, true);
+            let pl = w.placement([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            let plane = w.add(&format!("PLANE('',#{pl})"));
+            let surface = surface_of(&mut w, plane);
+            let face = w.face(&[bound], surface, true);
+            w.add(&format!("OPEN_SHELL('',(#{face}))"));
+            read(&w.finish())
+        };
+        let plain = disc(&|_, ring| ring, &|_, plane| plane).unwrap();
+        let wrapped = disc(
+            &|w, ring| surface_curve(w, &format!("#{ring}"), ""),
+            &|_, plane| plane,
+        )
+        .unwrap();
+        assert_eq!(wrapped.faces, 1);
+        assert!(wrapped.skipped.is_empty(), "{:?}", wrapped.skipped);
+        assert_eq!(wrapped.circles.len(), 1);
+        assert_eq!(wrapped.circles[0].centre, DVec3::ZERO);
+        assert_eq!(wrapped.circles[0].radius, 10.0);
+        assert!((wrapped.circles[0].sweep - TAU).abs() <= 1e-12);
+        // The same part as without the wrapper.
+        assert_eq!(wrapped, plain);
+        // A face on a complex spline surface is skipped with its kind.
+        let on_spline = disc(&|_, ring| ring, &|w, _| {
+            let grid = point_grid(w, &QUARTER_WALL);
+            w.add(&format!(
+                "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,{grid},.UNSPECIFIED.,.F.,.F.,.F.)\
+                 B_SPLINE_SURFACE_WITH_KNOTS({WALL_KNOTS})GEOMETRIC_REPRESENTATION_ITEM()\
+                 RATIONAL_B_SPLINE_SURFACE({})REPRESENTATION_ITEM('')SURFACE())",
+                wall_weights()
+            ))
+        });
+        assert_eq!(
+            on_spline,
+            Err(StepError::NoSupportedFaces(vec![
+                "surface RATIONAL_B_SPLINE_SURFACE is not supported".to_owned()
+            ]))
+        );
+    }
+
+    #[test]
+    fn default_knot_kinds_and_bad_spline_data_are_named() {
+        let mut w = Writer::new();
+        let grid = point_grid(&mut w, &QUARTER_WALL);
+        let base = format!("2,1,{grid},.UNSPECIFIED.,.F.,.F.,.F.");
+        let weights = wall_weights();
+        let knotted = w.add(&format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',{base},{WALL_KNOTS})"
+        ));
+        let quasi = w.add(&format!("QUASI_UNIFORM_SURFACE('',{base})"));
+        let bezier = w.add(&format!("BEZIER_SURFACE('',{base})"));
+        let uniform = w.add(&format!("UNIFORM_SURFACE('',{base})"));
+        let rational_knotted = w.add(&format!(
+            "(B_SPLINE_SURFACE({base})B_SPLINE_SURFACE_WITH_KNOTS({WALL_KNOTS})\
+             RATIONAL_B_SPLINE_SURFACE({weights})SURFACE())"
+        ));
+        let rational_quasi = w.add(&format!(
+            "(B_SPLINE_SURFACE({base})QUASI_UNIFORM_SURFACE()\
+             RATIONAL_B_SPLINE_SURFACE({weights})SURFACE())"
+        ));
+        let ex = part21::parse(&w.finish()).unwrap();
+        let r = spline_reader(&ex, 1.0);
+        let surface = |id: u64| r.bspline_surface_data(id).unwrap().nurbs(id).unwrap();
+        let grid_points = |s: &NurbsSurface| -> Vec<DVec3> {
+            let (lo, hi) = s.domain();
+            (0..=6)
+                .flat_map(|i| (0..=3).map(move |j| (f64::from(i) / 6.0, f64::from(j) / 3.0)))
+                .map(|(a, b)| s.eval(lo + (hi - lo) * DVec2::new(a, b)))
+                .collect()
+        };
+        let twin = grid_points(&surface(knotted));
+        for (id, kind) in [(quasi, KnotData::QuasiUniform), (bezier, KnotData::Bezier)] {
+            let data = r.bspline_surface_data(id).unwrap();
+            assert_eq!(data.knots, (kind.clone(), kind));
+            assert_eq!(grid_points(&data.nurbs(id).unwrap()), twin);
+        }
+        // Uniform knots are another surface on the same control points:
+        // unclamped, so it does not reach its corner control points.
+        let data = r.bspline_surface_data(uniform).unwrap();
+        assert_eq!(data.knots, (KnotData::Uniform, KnotData::Uniform));
+        let s = data.nurbs(uniform).unwrap();
+        assert_eq!(s.domain(), (DVec2::ZERO, DVec2::ONE));
+        assert_eq!(s.eval(DVec2::ZERO), DVec3::new(1.0, 0.5, 0.0));
+        // A rational default-knot surface is a complex instance with an
+        // empty kind record.
+        assert_eq!(
+            grid_points(&surface(rational_quasi)),
+            grid_points(&surface(rational_knotted))
+        );
+        assert_ne!(grid_points(&surface(rational_quasi)), twin);
+
+        // Bad data: every message names the instance and what is wrong.
+        let read = |body: &str| -> (u64, Result<SurfaceData, String>, Result<CurveData, String>) {
+            let mut w = Writer::new();
+            let grid = point_grid(&mut w, &QUARTER_WALL);
+            let row = point_row(&mut w, &QUARTER_WALL[0]);
+            let dir = w.dir([0.0, 0.0, 1.0]);
+            let body = body
+                .replace("GRID", &grid)
+                .replace("ROW", &row)
+                .replace("DIR", &format!("#{dir}"))
+                .replace("WEIGHTS", &wall_weights());
+            let id = w.add(&body);
+            let ex = part21::parse(&w.finish()).unwrap();
+            let r = spline_reader(&ex, 1.0);
+            (id, r.bspline_surface_data(id), r.bspline_curve_data(id))
+        };
+        let surface_error = |body: &str| -> String {
+            let (id, data, _) = read(body);
+            let err = match data {
+                Ok(data) => data.nurbs(id).map(|_| ()).unwrap_err(),
+                Err(e) => e,
+            };
+            let named = format!("B-spline #{id}: ");
+            assert!(err.starts_with(&named), "{err}");
+            err[named.len()..].to_owned()
+        };
+        let tail = ".UNSPECIFIED.,.F.,.F.,.F.";
+        assert_eq!(
+            surface_error(&format!("B_SPLINE_SURFACE('',2,1,GRID,{tail})")),
+            "it carries no knots (no B_SPLINE_SURFACE_WITH_KNOTS, UNIFORM_SURFACE, \
+             QUASI_UNIFORM_SURFACE or BEZIER_SURFACE record)"
+        );
+        assert!(
+            surface_error(&format!(
+                "(B_SPLINE_SURFACE(2,1,GRID,{tail})RATIONAL_B_SPLINE_SURFACE(WEIGHTS)SURFACE())"
+            ))
+            .starts_with("it carries no knots")
+        );
+        assert_eq!(
+            surface_error("B_SPLINE_SURFACE_WITH_KNOTS('',1,1)"),
+            "it has too few attributes"
+        );
+        assert_eq!(
+            surface_error(&format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,(),{tail},(),(),(),(),.UNSPECIFIED.)"
+            )),
+            "in u, its 0 control points are too few for degree 1 (at least 2 are needed)"
+        );
+        assert_eq!(
+            surface_error(&format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',2,1,GRID,{tail},(3,2),(2,2),(0.,1.),(0.,1.),\
+                 .UNSPECIFIED.)"
+            )),
+            "in u, its knot multiplicities add up to 5, not 6 (3 control points + degree 2 + 1)"
+        );
+        assert_eq!(
+            surface_error(&format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',2,1,GRID,{tail},(3,3),(2,1),(0.,1.),(0.,1.),\
+                 .UNSPECIFIED.)"
+            )),
+            "in v, its knot multiplicities add up to 3, not 4 (2 control points + degree 1 + 1)"
+        );
+        assert_eq!(
+            surface_error(&format!("BEZIER_SURFACE('',2,1,(ROW,ROW,ROW,ROW),{tail})")),
+            "in u, its Bezier knots do not fit its control points"
+        );
+        assert_eq!(
+            surface_error(&format!("QUASI_UNIFORM_SURFACE('',16,1,GRID,{tail})")),
+            "in u, its degree 16 is outside 1 to 15"
+        );
+        assert_eq!(
+            surface_error(&format!("QUASI_UNIFORM_SURFACE('',2,-1,GRID,{tail})")),
+            "its v_degree -1 is outside 1 to 15"
+        );
+        assert_eq!(
+            surface_error(&format!("QUASI_UNIFORM_SURFACE('',2.5,1,GRID,{tail})")),
+            "its u_degree is not a whole number"
+        );
+        assert_eq!(
+            surface_error(&format!("QUASI_UNIFORM_SURFACE('',2,1,(ROW,(#1)),{tail})")),
+            "its rows of control points have different lengths"
+        );
+        assert_eq!(
+            surface_error(&format!(
+                "QUASI_UNIFORM_SURFACE('',2,1,((#1,DIR),ROW),{tail})"
+            )),
+            "#9 is a DIRECTION, not a CARTESIAN_POINT"
+        );
+        assert_eq!(
+            surface_error(&format!(
+                "(B_SPLINE_SURFACE(2,1,GRID,{tail})QUASI_UNIFORM_SURFACE()\
+                 RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.))))"
+            )),
+            "its weights do not match its grid of 3 by 2 control points"
+        );
+        assert_eq!(
+            surface_error(&format!(
+                "(B_SPLINE_SURFACE(2,1,GRID,{tail})QUASI_UNIFORM_SURFACE()\
+                 RATIONAL_B_SPLINE_SURFACE(((1.,1.),(0.,1.),(1.,1.))))"
+            )),
+            "one of its weights is not a finite number greater than zero"
+        );
+        assert_eq!(
+            surface_error(&format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',2,1,GRID,{tail},(3,3),(2,2),(0.,1.),(1.,0.),\
+                 .UNSPECIFIED.)"
+            )),
+            "in v, its knots do not increase"
+        );
+
+        // The curve accessor words the same things for curves.
+        let (id, _, curve) = read("BEZIER_CURVE('',2,(#1,#2,#3,#4),.UNSPECIFIED.,.F.,.F.)");
+        assert_eq!(
+            curve.unwrap().nurbs(id).unwrap_err(),
+            format!("B-spline #{id}: its Bezier knots do not fit its control points")
+        );
+        let (id, _, curve) = read("B_SPLINE_CURVE('',2,ROW,.UNSPECIFIED.,.F.,.F.)");
+        assert_eq!(
+            curve.unwrap_err(),
+            format!(
+                "B-spline #{id}: it carries no knots (no B_SPLINE_CURVE_WITH_KNOTS, \
+                 UNIFORM_CURVE, QUASI_UNIFORM_CURVE or BEZIER_CURVE record)"
+            )
+        );
+        let (id, _, curve) = read(
+            "B_SPLINE_CURVE_WITH_KNOTS('',1,ROW,.UNSPECIFIED.,.F.,.F.,(2,2),(0.,'x'),\
+             .UNSPECIFIED.)",
+        );
+        assert_eq!(
+            curve.unwrap_err(),
+            format!("B-spline #{id}: one of its knots is not a number")
+        );
+
+        // Something that is not a spline, or not there, is said plainly.
+        let (id, surface, curve) = read("PLANE('',#1)");
+        assert_eq!(
+            surface.unwrap_err(),
+            format!("#{id} is not a B-spline surface")
+        );
+        assert_eq!(curve.unwrap_err(), format!("#{id} is not a B-spline curve"));
+        let (id, surface, curve) = read(&format!("QUASI_UNIFORM_SURFACE('',2,1,GRID,{tail})"));
+        assert!(surface.is_ok());
+        assert_eq!(curve.unwrap_err(), format!("#{id} is not a B-spline curve"));
+        let (id, surface, _) = read("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        assert_eq!(
+            surface.unwrap_err(),
+            format!("#{id} is not a B-spline surface")
+        );
+        assert_eq!(
+            r.bspline_surface_data(99_999).unwrap_err(),
+            "#99999 is missing"
+        );
     }
 }

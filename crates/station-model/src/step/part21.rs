@@ -182,6 +182,16 @@ impl Exchange {
             .filter(move |(_, inst)| inst.simple().is_some_and(|r| r.name == name))
             .map(|(id, _)| *id)
     }
+
+    /// Ids of every instance, simple or complex, that has a record of
+    /// type `name`, in id order. A complex instance is found under each
+    /// of its partial records' names, whatever their order in the file.
+    pub fn ids_with<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.instances
+            .iter()
+            .filter(move |(_, inst)| inst.part(name).is_some())
+            .map(|(id, _)| *id)
+    }
 }
 
 /// Why a file is not a readable exchange structure.
@@ -707,6 +717,40 @@ END-ISO-10303-21;
             Param::Binary("0F".to_owned())
         );
         assert_eq!(ex.ids_of("DIRECTION").collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
+    fn ids_with_finds_complex_instances() {
+        // #2 is the shape a public exporter file writes for a rational
+        // spline surface; #4 lists the same records in another order.
+        let text = "ISO-10303-21;HEADER;ENDSEC;DATA;
+#1=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#7,#8),(#9,#10)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),
+(0.,1.),(0.,1.),.UNSPECIFIED.);
+#2=(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,1,((#7,#8),(#9,#10)),.UNSPECIFIED.,.F.,.F.,.F.)
+B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)
+GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.)))
+REPRESENTATION_ITEM('')SURFACE());
+#3=PLANE('',#11);
+#4=(SURFACE()RATIONAL_B_SPLINE_SURFACE(((1.,1.),(1.,1.)))REPRESENTATION_ITEM('')
+B_SPLINE_SURFACE(1,1,((#7,#8),(#9,#10)),.UNSPECIFIED.,.F.,.F.,.F.)QUASI_UNIFORM_SURFACE()
+BOUNDED_SURFACE()GEOMETRIC_REPRESENTATION_ITEM());
+ENDSEC;END-ISO-10303-21;";
+        let ex = parse(text).unwrap();
+        let with = |name: &str| ex.ids_with(name).collect::<Vec<_>>();
+        assert_eq!(with("B_SPLINE_SURFACE_WITH_KNOTS"), vec![1, 2]);
+        assert_eq!(with("RATIONAL_B_SPLINE_SURFACE"), vec![2, 4]);
+        assert_eq!(with("B_SPLINE_SURFACE"), vec![2, 4]);
+        assert_eq!(with("QUASI_UNIFORM_SURFACE"), vec![4]);
+        assert_eq!(with("PLANE"), vec![3]);
+        assert!(with("CIRCLE").is_empty());
+        // A name is matched whole, not as a prefix of another record.
+        assert!(with("B_SPLINE").is_empty());
+        // `ids_of` keeps listing simple instances only.
+        assert_eq!(
+            ex.ids_of("B_SPLINE_SURFACE_WITH_KNOTS").collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(ex.ids_of("RATIONAL_B_SPLINE_SURFACE").next().is_none());
     }
 
     #[test]
