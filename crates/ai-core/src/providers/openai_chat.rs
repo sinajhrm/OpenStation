@@ -302,11 +302,17 @@ impl Decoder for Stream {
                 input: serde_json::from_str(&args).unwrap_or_else(|_| json!({"_unparsed": args})),
             });
         }
+        // A filtered answer wins over its calls: a call in a turn that ends
+        // in `content_filter` is never run (OpenStation's choice; the
+        // provider's docs do not say whether both can come together).
         let stop = match self.finish.as_deref() {
+            Some("content_filter") => Stop::Refusal {
+                category: Some("content_filter".to_owned()),
+                recommended: None,
+            },
             _ if n > 0 => Stop::ToolUse,
             Some("stop") | None => Stop::EndTurn,
             Some("length") => Stop::MaxTokens,
-            Some("content_filter") => Stop::Refusal("content_filter".to_owned()),
             Some(o) => Stop::Other(o.to_owned()),
         };
         let message = Message {
@@ -424,5 +430,27 @@ data: [DONE]\n\n";
         assert_eq!(m[3]["tool_call_id"], "call_9");
         assert_eq!(m[4]["content"][1]["type"], "image_url");
         assert!(b.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn a_filtered_turn_with_a_call_is_a_refusal() {
+        let stream = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"target.create\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n\
+data: [DONE]\n\n";
+        let mut p = sse::Parser::new();
+        let mut s: Box<dyn Decoder> = Box::new(Stream::new("qwen3"));
+        let mut out = Vec::new();
+        for e in p.feed(stream.as_bytes()) {
+            s.on_event(&e, &mut out).unwrap();
+        }
+        let t = s.finish().unwrap();
+        assert_eq!(
+            t.stop,
+            Stop::Refusal {
+                category: Some("content_filter".into()),
+                recommended: None
+            },
+            "the refusal wins over the call"
+        );
     }
 }

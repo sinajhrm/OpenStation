@@ -5,10 +5,13 @@
 //! exactly; Auto changes the station, Plan only proposes; a budget stops
 //! it; compaction summarizes a full context. The window's session: a
 //! stop in the middle of a tool round, going on past a budget, Compact,
-//! and an earlier chat resumed.
+//! and an earlier chat resumed. A declined turn runs no tool and is not
+//! kept; a tool call from before a server-side fallback handover is not
+//! run either.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use ai_core::chat::{Part, Role};
 use ai_core::http::{HttpError, HttpHead, HttpRequest, Transport};
 use mcp::{Value, json};
 use openstation_app::assistant::{self, AiSettings, Phase, Session, Step};
@@ -18,10 +21,46 @@ use openstation_app::state::AppState;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-/// Answers in turn, recording each request.
+/// One scripted answer: its status, its headers and its body. An answer
+/// that asks for another try (429, 5xx, 529) carries `retry-after-ms: 0`
+/// ([`busy`]) so that no test waits through the real backoff.
+type Answer = (u16, Vec<(String, String)>, String);
+
+/// Answers in turn, recording each request: its body and where it went.
 struct Scripted {
-    answers: Mutex<Vec<String>>,
+    answers: Mutex<Vec<Answer>>,
     seen: Mutex<Vec<Value>>,
+    urls: Mutex<Vec<String>>,
+}
+
+impl Scripted {
+    /// These answers, in turn.
+    fn new(answers: Vec<Answer>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers),
+            seen: Mutex::new(Vec::new()),
+            urls: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// These streams, each answered with status 200 and no headers.
+    fn ok(bodies: Vec<String>) -> Arc<Self> {
+        Self::new(bodies.into_iter().map(answer).collect())
+    }
+}
+
+/// A stream answered with status 200 and no headers.
+fn answer(body: String) -> Answer {
+    (200, Vec::new(), body)
+}
+
+/// "Overloaded" (HTTP 529) asking for another try at once.
+fn busy() -> Answer {
+    (
+        529,
+        vec![("retry-after-ms".to_owned(), "0".to_owned())],
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#.to_owned(),
+    )
 }
 
 impl Transport for Scripted {
@@ -35,14 +74,12 @@ impl Transport for Scripted {
             .lock()
             .unwrap()
             .push(serde_json::from_slice(&req.body).unwrap());
-        let body = self.answers.lock().unwrap().remove(0);
+        self.urls.lock().unwrap().push(req.url.clone());
+        let (status, headers, body) = self.answers.lock().unwrap().remove(0);
         for c in body.as_bytes().chunks(11) {
             sink(c);
         }
-        Ok(HttpHead {
-            status: 200,
-            headers: Vec::new(),
-        })
+        Ok(HttpHead { status, headers })
     }
 }
 
@@ -71,6 +108,85 @@ fn turn(text: &str, tool: Option<(&str, &str, Value)>) -> String {
         "end_turn"
     };
     s.push_str(&format!("event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\"}},\"usage\":{{\"output_tokens\":40}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"));
+    s
+}
+
+// The refusal and fallback streams below are built from the event shapes of
+// Anthropic's refusal and server-side fallback pages (read 2026-12-23; the
+// fallback feature is in beta). They are not captured streams.
+
+fn stream_start(model: &str) -> String {
+    format!(
+        "event: message_start\ndata: {}\n\n",
+        json!({"type": "message_start", "message": {"model": model, "usage": {"input_tokens": 1000, "output_tokens": 1}}})
+    )
+}
+
+fn text_block(i: usize, text: &str) -> String {
+    format!(
+        "event: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\n",
+        json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": i}),
+    )
+}
+
+/// A complete tool call: its arguments arrive and the block closes.
+fn tool_block(i: usize, id: &str, name: &str, input: &Value) -> String {
+    format!(
+        "event: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\n",
+        json!({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+        json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+        json!({"type": "content_block_stop", "index": i}),
+    )
+}
+
+/// The end of a stream: `delta` holds the stop reason.
+fn stream_end(delta: &Value) -> String {
+    format!(
+        "event: message_delta\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        json!({"type": "message_delta", "delta": delta, "usage": {"output_tokens": 40}})
+    )
+}
+
+/// An Anthropic stream the provider declines after `text` and (when given)
+/// a complete tool call: the refusal replaces `stop_reason: "tool_use"`,
+/// and `stop_details` comes beside it in the `delta` of `message_delta`.
+fn turn_refused(text: &str, tool: Option<(&str, &str, Value)>, category: Option<&str>) -> String {
+    let mut s = stream_start("claude-opus-5-5");
+    let mut i = 0;
+    if !text.is_empty() {
+        s.push_str(&text_block(i, text));
+        i += 1;
+    }
+    if let Some((id, name, input)) = &tool {
+        s.push_str(&tool_block(i, id, name, input));
+    }
+    s.push_str(&stream_end(&json!({
+        "stop_reason": "refusal",
+        "stop_details": {"type": "refusal", "category": category, "explanation": null}
+    })));
+    s
+}
+
+/// An Anthropic stream a fallback model takes over partway (server-side
+/// fallback): the requested model writes `before` and a complete tool
+/// call, the `fallback` block (a start and a stop, no deltas) marks the
+/// handover, and the model `to` writes `after` and ends the turn.
+fn turn_fallback_partway(before: &str, tool: (&str, &str, Value), to: &str, after: &str) -> String {
+    let (id, name, input) = &tool;
+    let mut s = stream_start("claude-opus-5-5");
+    s.push_str(&text_block(0, before));
+    s.push_str(&tool_block(1, id, name, input));
+    s.push_str(&format!(
+        "event: content_block_start\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\n",
+        json!({"type": "content_block_start", "index": 2, "content_block": {
+            "type": "fallback", "from": {"model": "claude-opus-5-5"}, "to": {"model": to},
+            "trigger": {"type": "refusal", "category": "cyber"}}}),
+        json!({"type": "content_block_stop", "index": 2}),
+    ));
+    s.push_str(&text_block(3, after));
+    s.push_str(&stream_end(&json!({"stop_reason": "end_turn"})));
     s
 }
 
@@ -111,10 +227,7 @@ fn script() -> Vec<String> {
 #[test]
 fn the_assistant_finds_the_table_and_moves_the_program_in_auto() {
     let (ai, p) = setup();
-    let t = Arc::new(Scripted {
-        answers: Mutex::new(script()),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t = Scripted::ok(script());
     let mut app = AppAutomation::new(AppState::demo());
     let before = target(&app, "Target_10");
     let chat = assistant::ask_headless(
@@ -194,10 +307,7 @@ fn the_assistant_finds_the_table_and_moves_the_program_in_auto() {
 #[test]
 fn plan_proposes_and_a_budget_stops() {
     let (mut ai, p) = setup();
-    let t = Arc::new(Scripted {
-        answers: Mutex::new(script()),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t = Scripted::ok(script());
     let mut app = AppAutomation::new(AppState::demo());
     let before = target(&app, "Target_10");
     // Ask without a window works as Plan.
@@ -225,10 +335,7 @@ fn plan_proposes_and_a_budget_stops() {
     // A chat budget of 1 000 tokens: the first turn spends 1 040, so the
     // second is never sent.
     ai.budget.chat_tokens = Some(1_000);
-    let t2 = Arc::new(Scripted {
-        answers: Mutex::new(script()),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t2 = Scripted::ok(script());
     let err = assistant::ask_headless(
         &mut app,
         &ai,
@@ -253,20 +360,17 @@ fn plan_proposes_and_a_budget_stops() {
 fn the_small_tool_set_runs_any_command_by_its_text() {
     let (ai, mut p) = setup();
     p.compact_tools = true;
-    let t = Arc::new(Scripted {
-        answers: Mutex::new(vec![
-            turn(
-                "",
-                Some((
-                    "toolu_1",
-                    "command",
-                    json!({"text": "move paths=Path_10 d=0,0,20"}),
-                )),
-            ),
-            turn("Raised by 20 mm.", None),
-        ]),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t = Scripted::ok(vec![
+        turn(
+            "",
+            Some((
+                "toolu_1",
+                "command",
+                json!({"text": "move paths=Path_10 d=0,0,20"}),
+            )),
+        ),
+        turn("Raised by 20 mm.", None),
+    ]);
     let mut app = AppAutomation::new(AppState::demo());
     let before = target(&app, "Target_10");
     let chat = assistant::ask_headless(
@@ -299,14 +403,11 @@ fn a_full_context_is_summarized_between_rounds() {
     // A tiny window: full after the first tool round.
     p.context_window = Some(2_000);
     ai.compact_at = Some(0.5);
-    let t = Arc::new(Scripted {
-        answers: Mutex::new(vec![
-            turn("", Some(("toolu_1", "find", json!({"text": "Path_10"})))),
-            turn("Goal: raise Path_10. Found it; nothing changed yet.", None),
-            turn("Done.", None),
-        ]),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t = Scripted::ok(vec![
+        turn("", Some(("toolu_1", "find", json!({"text": "Path_10"})))),
+        turn("Goal: raise Path_10. Found it; nothing changed yet.", None),
+        turn("Done.", None),
+    ]);
     let mut app = AppAutomation::new(AppState::demo());
     let chat = assistant::ask_headless(
         &mut app,
@@ -371,20 +472,17 @@ fn until_still(s: &mut Session) -> Step {
 #[test]
 fn a_stop_in_a_tool_round_closes_it_and_the_chat_goes_on() {
     let (ai, p) = setup();
-    let t = Arc::new(Scripted {
-        answers: Mutex::new(vec![
-            turn(
-                "",
-                Some((
-                    "toolu_1",
-                    "align",
-                    json!({"paths": "Path_10", "to": "Table.top", "offset": 50}),
-                )),
-            ),
-            turn("Understood, nothing moved.", None),
-        ]),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t = Scripted::ok(vec![
+        turn(
+            "",
+            Some((
+                "toolu_1",
+                "align",
+                json!({"paths": "Path_10", "to": "Table.top", "offset": 50}),
+            )),
+        ),
+        turn("Understood, nothing moved.", None),
+    ]);
     let mut app = AppAutomation::new(AppState::demo());
     let mut s = session(&ai, &p, &t);
     s.send(&mut app, "Put Path_10 on the table.").unwrap();
@@ -427,10 +525,7 @@ fn a_stop_in_a_tool_round_closes_it_and_the_chat_goes_on() {
 fn a_reached_budget_waits_for_go_on() {
     let (mut ai, p) = setup();
     ai.budget.chat_tokens = Some(1_000);
-    let t = Arc::new(Scripted {
-        answers: Mutex::new(script()),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t = Scripted::ok(script());
     let mut app = AppAutomation::new(AppState::demo());
     let mut s = session(&ai, &p, &t);
     s.send(&mut app, "Put Path_10 on the table.").unwrap();
@@ -459,17 +554,14 @@ fn a_reached_budget_waits_for_go_on() {
 #[test]
 fn compact_now_then_resume_a_kept_chat() {
     let (ai, p) = setup();
-    let t = Arc::new(Scripted {
-        answers: Mutex::new(vec![
-            turn("The station has a robot, a table and a plate.", None),
-            turn(
-                "Goal: understand the station. Seen: robot, table, plate.",
-                None,
-            ),
-            turn("Path_10 has three moves.", None),
-        ]),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t = Scripted::ok(vec![
+        turn("The station has a robot, a table and a plate.", None),
+        turn(
+            "Goal: understand the station. Seen: robot, table, plate.",
+            None,
+        ),
+        turn("Path_10 has three moves.", None),
+    ]);
     let mut app = AppAutomation::new(AppState::demo());
     let mut s = session(&ai, &p, &t);
     assert!(s.compact(None).is_err(), "nothing to summarize yet");
@@ -626,10 +718,7 @@ fn parallel_tool_calls_come_back_together_in_their_order() {
             block(1, "toolu_b", "describe", json!({"name": "Path_10"})),
         )
     };
-    let t = Arc::new(Scripted {
-        answers: Mutex::new(vec![two, turn("Both looked up.", None)]),
-        seen: Mutex::new(Vec::new()),
-    });
+    let t = Scripted::ok(vec![two, turn("Both looked up.", None)]);
     let mut app = AppAutomation::new(AppState::demo());
     let mut s = session(&ai, &p, &t);
     s.send(&mut app, "Find the table and describe Path_10.")
@@ -802,4 +891,413 @@ fn a_long_chat_is_summarized_again_and_again_with_tool_pairs_intact() {
         .filter(|s| matches!(s, assistant::Shown::Tool { name, .. } if name == "describe"))
         .count();
     assert_eq!(looks, 30);
+}
+
+/// Drive a session as a caller in Auto does: every tool call it hands out
+/// is run, until the chat waits for the user.
+fn drive(s: &mut Session, app: &mut AppAutomation) -> Step {
+    loop {
+        match until_still(s) {
+            Step::Tools(calls) => {
+                for (i, tc) in calls {
+                    let r = assistant::run_tool_headless(app, PermissionMode::Auto, &tc);
+                    s.give(i, r);
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The arguments of a `target.create` that adds the target `name`.
+fn new_target(name: &str) -> Value {
+    json!({"name": name, "at": "1500,0,800"})
+}
+
+fn last_notice(s: &Session) -> &str {
+    match s.chat.transcript.last() {
+        Some(assistant::Shown::Notice(n)) => n,
+        other => panic!("a notice should end the transcript, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_refused_turn_runs_no_tool_and_leaves_no_trace() {
+    let (ai, p) = setup();
+    let mut app = AppAutomation::new(AppState::demo());
+
+    // The call these streams carry is a real one: in a turn that is not
+    // declined it runs and adds its target.
+    let t = Scripted::ok(vec![
+        turn(
+            "",
+            Some(("toolu_0", "target_create", new_target("p_control"))),
+        ),
+        turn("Added.", None),
+    ]);
+    let mut s = session(&ai, &p, &t);
+    s.send(&mut app, "Make a target called p_control.").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    assert!(
+        app.state.target_by_name("p_control").is_some(),
+        "the same call, not declined, adds its target"
+    );
+
+    // GIVEN text, a complete tool call, then a refusal in place of
+    // `stop_reason: "tool_use"`, as the first answer to a request.
+    let words = "Make a target called p_declined.";
+    let t = Scripted::ok(vec![
+        turn_refused(
+            "I will add the target.",
+            Some(("toolu_1", "target_create", new_target("p_declined"))),
+            Some("cyber"),
+        ),
+        turn("The table is a fixture.", None),
+    ]);
+    let mut s = session(&ai, &p, &t);
+    let before = s.chat.history.len();
+    // WHEN the user asks.
+    s.send(&mut app, words).unwrap();
+    let step = drive(&mut s, &mut app);
+    // THEN nothing ran.
+    assert!(matches!(step, Step::Finished), "{step:?}");
+    assert!(
+        app.state.target_by_name("p_declined").is_none(),
+        "a declined turn's tool call never runs"
+    );
+    assert_eq!(s.phase, Phase::Idle);
+    // The declined words are out of the history and back with the user.
+    assert_eq!(s.chat.history.len(), before);
+    assert_eq!(s.declined.as_deref(), Some(words));
+    // The transcript keeps what the user wrote and says what happened; it
+    // shows no answer and no tool row.
+    assert_eq!(
+        s.chat.transcript.first(),
+        Some(&assistant::Shown::User(words.to_owned()))
+    );
+    assert_eq!(s.chat.transcript.len(), 2, "{:?}", s.chat.transcript);
+    let n = last_notice(&s);
+    assert!(
+        n.contains("declined") && n.contains("cyber") && n.contains("I will add the target."),
+        "{n}"
+    );
+    assert!(n.contains("rephrase"), "it says what to do: {n}");
+    assert_eq!(
+        s.chat.usage.total(),
+        1_040,
+        "a declined turn is still paid for"
+    );
+    // A later summary does not bring the declined words back either.
+    assert!(
+        !assistant::summary_request(&s.chat, None)[0]
+            .text()
+            .contains("p_declined")
+    );
+    // A following request holds neither the refused answer nor the
+    // declined words.
+    s.send(&mut app, "Where is the table?").unwrap();
+    assert!(s.declined.is_none(), "a new request: nothing to give back");
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    {
+        let seen = t.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let msgs = seen[1]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "one user message: {msgs:?}");
+        let sent = seen[1]["messages"].to_string();
+        assert!(sent.contains("<station>") && sent.contains("Where is the table?"));
+        for gone in ["p_declined", "toolu_1", "I will add the target"] {
+            assert!(!sent.contains(gone), "{gone} was sent again: {sent}");
+        }
+        let urls = t.urls.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(urls.iter().all(|u| u.ends_with("/v1/messages")), "{urls:?}");
+    }
+    assert!(
+        matches!(s.chat.transcript.last(), Some(assistant::Shown::Assistant { text, .. }) if text == "The table is a fixture.")
+    );
+
+    // Second case. GIVEN a tool round done, then (after an overloaded try
+    // that is tried again at once) a declined turn with no category.
+    let t = Scripted::new(vec![
+        answer(turn(
+            "Let me look.",
+            Some(("toolu_2", "find", json!({"text": "the table"}))),
+        )),
+        busy(),
+        answer(turn_refused(
+            "",
+            Some(("toolu_3", "target_create", new_target("p_declined"))),
+            None,
+        )),
+        answer(turn("The table is a fixture.", None)),
+    ]);
+    let mut s = session(&ai, &p, &t);
+    s.send(&mut app, "Find the table, then put a target on it.")
+        .unwrap();
+    let step = drive(&mut s, &mut app);
+    assert!(matches!(step, Step::Finished), "{step:?}");
+    assert_eq!(
+        t.seen.lock().unwrap().len(),
+        3,
+        "the first turn, the overloaded try, the declined turn"
+    );
+    // THEN nothing of the declined turn ran, and the history still ends
+    // with the tool result of the round before it.
+    assert!(app.state.target_by_name("p_declined").is_none());
+    assert!(
+        s.declined.is_none(),
+        "the work so far stays, so nothing is given back"
+    );
+    assert_eq!(s.chat.history.len(), 3, "the request, the call, its result");
+    let last = s.chat.history.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert!(
+        matches!(last.parts.as_slice(), [Part::ToolResult { id, .. }] if id == "toolu_2"),
+        "{:?}",
+        last.parts
+    );
+    let tools: Vec<&str> = s
+        .chat
+        .transcript
+        .iter()
+        .filter_map(|x| match x {
+            assistant::Shown::Tool { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tools, ["find"]);
+    let n = last_notice(&s);
+    assert!(
+        n.contains("declined") && n.contains("no category") && n.contains("say how to go on"),
+        "{n}"
+    );
+    // The chat goes on from the tool result.
+    s.send(&mut app, "Just tell me what the table is.").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    let seen = t.seen.lock().unwrap();
+    let msgs = seen[3]["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
+    assert_eq!(msgs[2]["content"][0]["tool_use_id"], "toolu_2");
+    assert_eq!(
+        msgs[2]["content"][1]["text"],
+        "Just tell me what the table is."
+    );
+    let sent = seen[3]["messages"].to_string();
+    assert!(!sent.contains("toolu_3") && !sent.contains("p_declined"));
+}
+
+#[test]
+fn a_tool_call_before_a_server_side_handover_is_not_run() {
+    let (ai, p) = setup();
+    let mut app = AppAutomation::new(AppState::demo());
+    // GIVEN a turn the requested model began (text, a complete tool call)
+    // and a fallback model took over and finished.
+    let t = Scripted::ok(vec![
+        turn_fallback_partway(
+            "I will add the target.",
+            ("toolu_1", "target_create", new_target("p_handover")),
+            "claude-sonnet-5-6",
+            " Where should it go?",
+        ),
+        turn("On the table, then.", None),
+    ]);
+    let mut s = session(&ai, &p, &t);
+    s.send(&mut app, "Make a target called p_handover.")
+        .unwrap();
+    let step = drive(&mut s, &mut app);
+    // THEN the call from before the handover is not run or shown.
+    assert!(matches!(step, Step::Finished), "{step:?}");
+    assert!(app.state.target_by_name("p_handover").is_none());
+    assert!(
+        !s.chat
+            .transcript
+            .iter()
+            .any(|x| matches!(x, assistant::Shown::Tool { .. }))
+    );
+    // The turn is an answer, so it is kept: the text of both models, the
+    // handover block between them, under the model that answered.
+    assert!(s.declined.is_none());
+    assert_eq!(s.chat.history.len(), 2);
+    let kept = s.chat.history[1].native.as_ref().unwrap();
+    assert_eq!(kept.model, "claude-sonnet-5-6");
+    let kinds = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(kinds(&kept.value), ["text", "fallback", "text"]);
+    assert!(
+        matches!(s.chat.transcript.last(), Some(assistant::Shown::Assistant { text, .. }) if text == "I will add the target. Where should it go?")
+    );
+    // WHEN the chat goes on, the turn goes back without the call. This
+    // provider is a local address, not Anthropic's own API: the fallback
+    // beta is not sent there, so the handover block is left out too.
+    s.send(&mut app, "On the table.").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    let seen = t.seen.lock().unwrap();
+    assert_eq!(kinds(&seen[1]["messages"][1]["content"]), ["text", "text"]);
+    assert!(seen[1].get("fallbacks").is_none());
+    assert!(!seen[1]["messages"].to_string().contains("toolu_1"));
+}
+
+#[test]
+fn a_declined_summary_keeps_the_history() {
+    let (ai, p) = setup();
+    let t = Scripted::ok(vec![
+        turn("The station has a robot, a table and a plate.", None),
+        // The summary request is declined after it began to write.
+        turn_refused("Goal: under", None, Some("cyber")),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &p, &t);
+    s.send(&mut app, "What is in this station?").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    let before = s.chat.history.clone();
+    s.compact(None).unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    assert_eq!(
+        s.chat.history, before,
+        "a declined summary replaces nothing"
+    );
+    assert!(
+        !s.chat
+            .transcript
+            .iter()
+            .any(|x| matches!(x, assistant::Shown::Compacted { .. }))
+    );
+    let n = last_notice(&s);
+    assert!(
+        n.contains("summary was declined") && n.contains("cyber"),
+        "{n}"
+    );
+    assert_eq!(s.phase, Phase::Idle);
+}
+
+/// The requests of a run that were summary requests (they carry no tools).
+fn summary_requests(t: &Scripted) -> Vec<usize> {
+    t.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.get("tools").is_none())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[test]
+fn a_declined_summary_is_not_asked_for_again_every_round() {
+    let (mut ai, p) = setup();
+    ai.compact_at = Some(0.5);
+    let t = Scripted::ok(vec![
+        turn("The station has a robot, a table and a plate.", None),
+        // From here the context is full: the summary is declined ...
+        turn_refused("Goal:", None, Some("cyber")),
+        // ... and the tool loop goes on without another summary request.
+        turn("", Some(("toolu_1", "find", json!({"text": "the table"})))),
+        turn("", Some(("toolu_2", "find", json!({"text": "the plate"})))),
+        turn("Both found.", None),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &p, &t);
+    s.send(&mut app, "What is in this station?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    // GIVEN a context that is full at every request from now on.
+    s.provider.context_window = Some(200);
+    // WHEN the summary of it is declined and two tool rounds follow.
+    s.send(&mut app, "Find the table, then the plate.").unwrap();
+    let step = drive(&mut s, &mut app);
+    // THEN one summary request was sent, not one per round.
+    assert!(matches!(step, Step::Finished), "{step:?}");
+    assert_eq!(t.seen.lock().unwrap().len(), 5);
+    assert_eq!(summary_requests(&t), [1], "one summary request only");
+    let notices = s
+        .chat
+        .transcript
+        .iter()
+        .filter(|x| matches!(x, assistant::Shown::Notice(n) if n.contains("summary was declined")))
+        .count();
+    assert_eq!(notices, 1);
+    assert!(
+        matches!(s.chat.transcript.last(), Some(assistant::Shown::Assistant { text, .. }) if text == "Both found.")
+    );
+}
+
+#[test]
+fn a_request_declined_right_after_a_summary_comes_back() {
+    let (mut ai, p) = setup();
+    ai.compact_at = Some(0.5);
+    let words = "Make a target called p_declined.";
+    let t = Scripted::ok(vec![
+        turn("The station has a robot, a table and a plate.", None),
+        // The context is full when the user writes: a summary first ...
+        turn(
+            "Goal: look at the station. It has a robot, a table and a plate.",
+            None,
+        ),
+        // ... then the request's first answer is declined.
+        turn_refused(
+            "I will add the target.",
+            Some(("toolu_1", "target_create", new_target("p_declined"))),
+            Some("cyber"),
+        ),
+        turn("The table is a fixture.", None),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &p, &t);
+    s.send(&mut app, "What is in this station?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    s.provider.context_window = Some(200);
+    s.send(&mut app, words).unwrap();
+    let step = drive(&mut s, &mut app);
+    assert!(matches!(step, Step::Finished), "{step:?}");
+    assert!(app.state.target_by_name("p_declined").is_none());
+    {
+        let seen = t.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "turn, summary, declined turn");
+        // The summarizer did not get the waiting request ...
+        assert!(seen[1].get("tools").is_none());
+        assert!(!seen[1].to_string().contains("p_declined"));
+        // ... it followed the summary word for word.
+        let msgs = seen[2]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        let content = msgs[0]["content"].as_array().unwrap();
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("continues from a summary")
+        );
+        assert_eq!(content.last().unwrap()["text"], words);
+    }
+    // The words are out of the history (the summary stays), back with the
+    // user, and left out of later summaries.
+    assert_eq!(s.declined.as_deref(), Some(words));
+    assert_eq!(s.chat.history.len(), 1);
+    assert!(!format!("{:?}", s.chat.history).contains("p_declined"));
+    let shown = s
+        .chat
+        .transcript
+        .iter()
+        .position(|x| *x == assistant::Shown::User(words.to_owned()))
+        .unwrap();
+    assert!(s.chat.excluded.contains(&shown));
+    assert!(
+        !assistant::summary_request(&s.chat, None)[0]
+            .text()
+            .contains("p_declined")
+    );
+    let n = last_notice(&s);
+    assert!(n.contains("declined") && n.contains("rephrase"), "{n}");
+    // The chat goes on from the summary, without the declined words.
+    s.provider.context_window = None;
+    s.send(&mut app, "Where is the table?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    let seen = t.seen.lock().unwrap();
+    let sent = seen[3]["messages"].to_string();
+    assert!(sent.contains("continues from a summary") && sent.contains("Where is the table?"));
+    assert!(!sent.contains("p_declined") && !sent.contains("toolu_1"));
 }

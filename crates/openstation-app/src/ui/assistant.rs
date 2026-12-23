@@ -394,10 +394,19 @@ impl OpenStationApp {
             self.assist.tested.push((id, said, ok));
             self.assist.test = None;
         }
-        let step = match self.assist.session.as_mut() {
-            Some(s) => s.poll(false, &mut |_| {}),
+        let (step, declined) = match self.assist.session.as_mut() {
+            Some(s) => {
+                let step = s.poll(false, &mut |_| {});
+                (step, s.declined.take())
+            }
             None => return,
         };
+        // A declined request comes back to be rephrased: before whatever
+        // was typed in the meantime.
+        if let Some(words) = declined {
+            give_back(&mut self.assist.input, &words);
+            self.assist.focus = true;
+        }
         match step {
             Step::Tools(calls) => {
                 let mut mode = self.settings.ai.mode;
@@ -1444,6 +1453,17 @@ fn complete_mention(input: &mut String, name: &str) {
     }
 }
 
+/// Put a declined request's `words` back in the input box, before
+/// whatever was typed since (nothing typed is lost).
+fn give_back(input: &mut String, words: &str) {
+    if input.trim().is_empty() {
+        words.clone_into(input);
+    } else {
+        input.insert(0, '\n');
+        input.insert_str(0, words);
+    }
+}
+
 /// A provider that answers from a script (verification scenes; nothing
 /// is sent anywhere).
 struct Canned(Mutex<Vec<String>>);
@@ -1578,5 +1598,16 @@ mod tests {
         assert_eq!(short_tokens(950), "950");
         assert_eq!(short_tokens(12_345), "12.3k");
         assert_eq!(short_tokens(1_050_000), "1.05M");
+    }
+
+    #[test]
+    fn a_declined_request_comes_back_into_the_input() {
+        let mut input = "  ".to_owned();
+        give_back(&mut input, "Put Path_10 on the table.");
+        assert_eq!(input, "Put Path_10 on the table.");
+        // Typed in the meantime: kept, after the words that came back.
+        let mut input = "and check it".to_owned();
+        give_back(&mut input, "Put Path_10 on the table.");
+        assert_eq!(input, "Put Path_10 on the table.\nand check it");
     }
 }

@@ -98,6 +98,20 @@ pub struct Live {
     pub notice: Option<String>,
 }
 
+/// The user's request while its first answer is awaited: what it takes to
+/// lift it out of the history again if the model declines it.
+struct Asked {
+    /// The words as the user wrote them.
+    text: String,
+    /// The history's length before the words went in.
+    len: usize,
+    /// The parts of the history's last message before the words went in
+    /// (they join a trailing user message).
+    parts: usize,
+    /// Where the words are in the transcript.
+    shown: usize,
+}
+
 /// A chat going on.
 pub struct Session {
     /// The chat.
@@ -110,6 +124,15 @@ pub struct Session {
     pub live: Live,
     /// Turns in a row without the user, at most.
     pub max_turns: u32,
+    /// The user's words that the model declined to answer, taken out of
+    /// the history again: the panel moves them into the input box to be
+    /// rephrased (take them with `Option::take`).
+    pub declined: Option<String>,
+    asked: Option<Asked>,
+    /// A summary of this chat was declined: no automatic summary is tried
+    /// again (the same transcript would most likely be declined again, and
+    /// each try is billed) until the user sends or asks for Compact.
+    summary_declined: bool,
     transport: Arc<dyn Transport>,
     secrets: &'static dyn SecretStore,
     helpers: Arc<Helpers>,
@@ -156,6 +179,9 @@ impl Session {
             phase: Phase::Idle,
             live: Live::default(),
             max_turns: MAX_TURNS,
+            declined: None,
+            asked: None,
+            summary_declined: false,
             transport,
             secrets: ai.secrets(),
             helpers: Arc::new(Helpers::default()),
@@ -230,12 +256,23 @@ impl Session {
             return Err("the assistant is still working: stop it or wait".to_owned());
         }
         let body = super::with_mentions(app, text);
+        // Where the history stands before the words go in: a declined
+        // request is lifted out again (see `take_back`).
+        let asked = Asked {
+            text: text.to_owned(),
+            len: self.chat.history.len(),
+            parts: self.chat.history.last().map_or(0, |m| m.parts.len()),
+            shown: self.chat.transcript.len(),
+        };
         if self.chat.history.is_empty() {
             let first = super::first_message(&body, &super::overview(app));
             self.chat.history.push(first);
         } else {
             self.push_user(Part::Text(body));
         }
+        self.asked = Some(asked);
+        self.declined = None;
+        self.summary_declined = false;
         if self.chat.title.is_empty() {
             self.chat.title = super::short(text, 60);
         }
@@ -268,6 +305,7 @@ impl Session {
         if self.chat.history.len() < 2 || !ai_core::context::can_compact(&self.chat.history) {
             return Err("there is nothing to summarize yet".to_owned());
         }
+        self.summary_declined = false;
         self.start_summary(focus, false);
         Ok(())
     }
@@ -283,6 +321,7 @@ impl Session {
             self.close_round("The user stopped this before it ran.");
         }
         self.phase = Phase::Idle;
+        self.asked = None;
         self.chat
             .transcript
             .push(Shown::Notice("stopped".to_owned()));
@@ -420,7 +459,7 @@ impl Session {
             _ => {}
         }
         let (_, win, _) = self.context();
-        if should_compact(&self.chat, win, self.compact_at) {
+        if !self.summary_declined && should_compact(&self.chat, win, self.compact_at) {
             self.start_summary(None, true);
         } else {
             self.start_turn();
@@ -502,7 +541,10 @@ impl Session {
     }
 
     fn start_summary(&mut self, focus: Option<&str>, then_turn: bool) {
-        let req = summary_request(&self.chat, focus);
+        // A request still waiting for its first answer is not summarized:
+        // it follows the summary word for word (see `done`), so that it can
+        // still be lifted out if that answer is declined.
+        let req = self.without_asked(|chat| summary_request(chat, focus));
         self.spawn(
             Job::Summary(then_turn),
             ai_core::context::COMPACT_SYSTEM.to_owned(),
@@ -519,11 +561,13 @@ impl Session {
             Err(TurnError::Cancelled) => {
                 self.keep_partial();
                 self.phase = Phase::Idle;
+                self.asked = None;
                 self.save();
                 return Step::Finished;
             }
             Err(e) => {
                 self.keep_partial();
+                self.asked = None;
                 let m = format!("{}: {e}", self.provider.id);
                 self.chat.transcript.push(Shown::Notice(m.clone()));
                 self.phase = Phase::Idle;
@@ -550,9 +594,38 @@ impl Session {
         if let Job::Summary(then_turn) = work.job {
             self.chat.usage = self.chat.usage.plus(turn.usage);
             self.chat.cost += cost.unwrap_or(0.0);
-            apply_summary(&mut self.chat, &turn.message.text());
-            self.meter = ai_core::context::Meter::default();
             self.live = Live::default();
+            if let ai_core::Stop::Refusal { category, .. } = &turn.stop {
+                // A declined summary is no summary: the history stays
+                // whole, and no automatic summary is tried again until the
+                // user sends or asks for Compact.
+                self.summary_declined = true;
+                self.chat
+                    .transcript
+                    .push(Shown::Notice(super::declined_summary_notice(
+                        category.as_deref(),
+                    )));
+            } else {
+                // The request waiting for its first answer (left out of the
+                // summary) follows it word for word, and `asked` points at
+                // its new place.
+                let pending = self.asked.as_ref().map(|a| self.asked_parts(a));
+                let text = turn.message.text();
+                self.without_asked(|chat| apply_summary(chat, &text));
+                if let Some(parts) = pending {
+                    let len = self.chat.history.len();
+                    let last = self.chat.history.last().map_or(0, |m| m.parts.len());
+                    if let Some(asked) = self.asked.as_mut() {
+                        asked.len = len;
+                        asked.parts = last;
+                    }
+                    for p in parts {
+                        self.push_user(p);
+                    }
+                }
+                self.summary_declined = false;
+                self.meter = ai_core::context::Meter::default();
+            }
             if then_turn {
                 self.start_turn();
                 return Step::Progress;
@@ -562,6 +635,10 @@ impl Session {
             return Step::Finished;
         }
         self.live = Live::default();
+        if let ai_core::Stop::Refusal { category, .. } = &turn.stop {
+            return self.refused(&turn, category.as_deref(), cost);
+        }
+        self.asked = None;
         self.chat.take_turn(&turn, cost);
         let calls: Vec<(String, String, mcp::Value)> = turn
             .message
@@ -569,16 +646,11 @@ impl Session {
             .map(|(i, n, v)| (i.to_owned(), n.to_owned(), v.clone()))
             .collect();
         if calls.is_empty() {
-            match &turn.stop {
-                ai_core::Stop::Refusal(why) => self
-                    .chat
-                    .transcript
-                    .push(Shown::Notice(format!("the model declined ({why})"))),
-                ai_core::Stop::MaxTokens => self.chat.transcript.push(Shown::Notice(
+            if turn.stop == ai_core::Stop::MaxTokens {
+                self.chat.transcript.push(Shown::Notice(
                     "the answer reached its length limit (raise max_output with ai.provider.add)"
                         .to_owned(),
-                )),
-                _ => {}
+                ));
             }
             self.phase = Phase::Idle;
             self.save();
@@ -606,6 +678,79 @@ impl Session {
             return Step::Progress;
         }
         Step::Tools(run)
+    }
+
+    /// The model declined. The turn is paid for (a refusal partway through
+    /// is billed) and shown as a notice, and that is all: its tool calls
+    /// are not run ("Don't run a tool call from a refused response. A
+    /// refusal can come after a complete `tool_use` block") and it does not
+    /// enter the history ("Sending the same request to the same model
+    /// usually returns another refusal. So does adding turns to a
+    /// conversation that still holds the declined turn."; Anthropic's
+    /// refusals reference, read 2026-12-23). The same holds for every
+    /// provider's refusal.
+    fn refused(&mut self, turn: &Turn, category: Option<&str>, cost: Option<f64>) -> Step {
+        self.chat.usage = self.chat.usage.plus(turn.usage);
+        self.chat.cost += cost.unwrap_or(0.0);
+        let taken_back = self.take_back();
+        self.chat
+            .transcript
+            .push(Shown::Notice(super::declined_notice(
+                category,
+                &turn.message.text(),
+                taken_back,
+            )));
+        self.phase = Phase::Idle;
+        self.save();
+        Step::Finished
+    }
+
+    /// Lift the user's declined request out of the history ("Remove the
+    /// turn that was declined, rephrase it"): `true` when it was the
+    /// request's first answer that was declined, so the words are with
+    /// the user again ([`Session::declined`]) and left out of later
+    /// summaries. In the middle of a tool loop nothing is lifted out: the
+    /// history ends with tool results, and removing them would orphan
+    /// their calls.
+    fn take_back(&mut self) -> bool {
+        let Some(asked) = self.asked.take() else {
+            return false;
+        };
+        self.chat.history.truncate(asked.len);
+        if let Some(last) = self.chat.history.last_mut() {
+            last.parts.truncate(asked.parts);
+        }
+        self.chat.excluded.insert(asked.shown);
+        self.declined = Some(asked.text);
+        true
+    }
+
+    /// `f` on the chat with the request still waiting for its first answer
+    /// left out (as if excluded), when there is one.
+    fn without_asked<R>(&mut self, f: impl FnOnce(&mut Chat) -> R) -> R {
+        let added = self
+            .asked
+            .as_ref()
+            .is_some_and(|a| self.chat.excluded.insert(a.shown));
+        let r = f(&mut self.chat);
+        if added && let Some(a) = &self.asked {
+            self.chat.excluded.remove(&a.shown);
+        }
+        r
+    }
+
+    /// The parts the waiting request added to the history: those after
+    /// the recorded parts of the message it joined, and every message
+    /// after that.
+    fn asked_parts(&self, a: &Asked) -> Vec<Part> {
+        let mut out = Vec::new();
+        if let Some(m) = a.len.checked_sub(1).and_then(|i| self.chat.history.get(i)) {
+            out.extend(m.parts.iter().skip(a.parts).cloned());
+        }
+        for m in self.chat.history.iter().skip(a.len) {
+            out.extend(m.parts.iter().cloned());
+        }
+        out
     }
 
     /// Every result is in: into the chat, then the next turn (unless the

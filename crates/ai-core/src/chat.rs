@@ -328,8 +328,16 @@ pub enum Stop {
     ToolUse,
     /// It hit the output limit.
     MaxTokens,
-    /// It declined (with the provider's category, when given).
-    Refusal(String),
+    /// It declined. The turn is not an answer: nothing in it is run or
+    /// kept in the conversation.
+    Refusal {
+        /// The provider's category, when it names one (`None` is a final
+        /// value, not "not known yet").
+        category: Option<String>,
+        /// A model the provider recommends trying instead (Anthropic,
+        /// when its own fallback model could not run).
+        recommended: Option<String>,
+    },
     /// Something else (the provider's word).
     Other(String),
 }

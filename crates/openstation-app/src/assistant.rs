@@ -451,6 +451,47 @@ pub fn short(s: &str, n: usize) -> String {
     }
 }
 
+/// A provider's refusal category as the transcript names it (`None`: the
+/// provider named none, which is a final value).
+fn category_text(category: Option<&str>) -> &str {
+    category
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or("no category")
+}
+
+/// What the transcript says of a declined turn: the provider's category,
+/// the start of what the model had written before it stopped (shown here
+/// only: a declined turn is never kept in the history) and what to do
+/// next. `taken_back`: the user's request is out of the history and with
+/// the user again; else the turn was declined in the middle of a tool
+/// loop, whose history stays.
+#[must_use]
+pub fn declined_notice(category: Option<&str>, partial: &str, taken_back: bool) -> String {
+    let mut s = format!("declined: {}", category_text(category));
+    let said = short(partial, 300);
+    if !said.is_empty() {
+        s.push_str(": ");
+        s.push_str(&said);
+    }
+    s.push_str(if taken_back {
+        " (nothing was run and the request is not kept: rephrase it and send it again)"
+    } else {
+        " (nothing from this answer was run or kept, the work before it stays: say how to go on)"
+    });
+    s
+}
+
+/// What the transcript says when the summary of a full context was
+/// declined.
+#[must_use]
+pub fn declined_summary_notice(category: Option<&str>) -> String {
+    format!(
+        "the summary was declined: {} (the history stays as it was)",
+        category_text(category)
+    )
+}
+
 /// The assistant's settings (`ai.json`; no secrets).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AiSettings {

@@ -316,7 +316,7 @@ impl Decoder for Stream {
             final_output,
             usage,
             incomplete,
-            refused,
+            mut refused,
             done,
         } = *self;
         if !done {
@@ -353,6 +353,9 @@ impl Decoder for Stream {
                         .into_iter()
                         .flatten()
                     {
+                        if c.get("type").and_then(Value::as_str) == Some("refusal") {
+                            refused = true;
+                        }
                         let t = c
                             .get("text")
                             .or_else(|| c.get("refusal"))
@@ -384,10 +387,18 @@ impl Decoder for Stream {
                 _ => {}
             }
         }
-        let stop = if calls {
+        // A refusal wins over calls in the same turn: a call next to a
+        // `refusal` part is never run (OpenStation's choice; OpenAI's docs
+        // do not say whether both can come together).
+        let stop = if refused {
+            // A refusal here is the model's own words (a `refusal` content
+            // part): the stream names no category.
+            Stop::Refusal {
+                category: None,
+                recommended: None,
+            }
+        } else if calls {
             Stop::ToolUse
-        } else if refused {
-            Stop::Refusal("refused".to_owned())
         } else {
             match incomplete.as_deref() {
                 Some("max_output_tokens") => Stop::MaxTokens,
@@ -525,5 +536,31 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
         assert_eq!(t.stop, Stop::MaxTokens);
         assert_eq!(t.message.text(), "Half");
         assert!(Box::new(Stream::new("m")).finish().is_err());
+    }
+
+    #[test]
+    fn a_refused_turn_with_a_call_is_a_refusal() {
+        // Streamed refusal words next to a call.
+        let stream = "data: {\"type\":\"response.refusal.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"I can't help with that.\",\"sequence_number\":1}\n\n\
+data: {\"type\":\"response.output_item.done\",\"sequence_number\":2,\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"target.create\",\"arguments\":\"{}\"}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":9}},\"sequence_number\":3}\n\n";
+        let refusal = Stop::Refusal {
+            category: None,
+            recommended: None,
+        };
+        let mut p = sse::Parser::new();
+        let mut s: Box<dyn Decoder> = Box::new(Stream::new("m"));
+        let mut out = Vec::new();
+        for e in p.feed(stream.as_bytes()) {
+            s.on_event(&e, &mut out).unwrap();
+        }
+        assert_eq!(s.finish().unwrap().stop, refusal, "streamed refusal");
+        // A `refusal` part only in the final output.
+        let mut s = Box::new(Stream::new("m"));
+        let e = sse::Event { event: "message".into(), data: r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"No."}]},{"type":"function_call","call_id":"call_1","name":"target.create","arguments":"{}"}],"usage":{"input_tokens":5,"output_tokens":9}}}"#.into() };
+        s.on_event(&e, &mut Vec::new()).unwrap();
+        let t = s.finish().unwrap();
+        assert_eq!(t.stop, refusal, "refusal part in the final output");
+        assert_eq!(t.message.text(), "No.");
     }
 }

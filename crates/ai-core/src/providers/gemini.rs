@@ -316,13 +316,19 @@ impl Decoder for Stream {
                 }
             }
         }
+        // A blocked answer wins over its calls: a call in a turn that ends
+        // in a refusal is never run (OpenStation's choice; Gemini's docs do
+        // not say whether a blocked candidate can still hold a call).
         let stop = match self.finish.as_deref() {
+            Some(r @ ("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII")) => {
+                Stop::Refusal {
+                    category: Some(r.to_ascii_lowercase()),
+                    recommended: None,
+                }
+            }
             _ if calls > 0 => Stop::ToolUse,
             Some("STOP") | None => Stop::EndTurn,
             Some("MAX_TOKENS") => Stop::MaxTokens,
-            Some(r @ ("SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII")) => {
-                Stop::Refusal(r.to_ascii_lowercase())
-            }
             Some(o) => Stop::Other(o.to_owned()),
         };
         let value = json!({"role": "model", "parts": self.parts.into_iter().map(Value::Object).collect::<Vec<_>>()});
@@ -442,5 +448,25 @@ data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc7\
             "object"
         );
         assert_eq!(b["systemInstruction"]["parts"][0]["text"], "sys");
+    }
+
+    #[test]
+    fn a_blocked_turn_with_a_call_is_a_refusal() {
+        let stream = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc1\",\"name\":\"target.create\",\"args\":{}}}],\"role\":\"model\"},\"finishReason\":\"SAFETY\",\"index\":0}],\"modelVersion\":\"gemini-helium\"}\n\n";
+        let mut p = sse::Parser::new();
+        let mut s: Box<dyn Decoder> = Box::new(Stream::new("gemini-helium"));
+        let mut out = Vec::new();
+        for e in p.feed(stream.as_bytes()) {
+            s.on_event(&e, &mut out).unwrap();
+        }
+        let t = s.finish().unwrap();
+        assert_eq!(
+            t.stop,
+            Stop::Refusal {
+                category: Some("safety".into()),
+                recommended: None
+            },
+            "the refusal wins over the call"
+        );
     }
 }

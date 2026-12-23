@@ -13,8 +13,14 @@
 //!   OpenStation's engine before anything runs);
 //! - server-side refusal fallbacks (`fallbacks: "default"`) on the models
 //!   that take them, on Anthropic's own API;
-//! - an assistant turn replayed exactly as streamed (thinking blocks with
-//!   their signatures) to the same model.
+//! - an assistant turn replayed exactly as it is kept (thinking blocks
+//!   with their signatures), whatever model the next request names: the
+//!   API drops, unbilled, the thinking a model cannot read.
+//!
+//! A turn a fallback model took over (a `fallback` content block marks
+//! the handover) is kept as Anthropic says to send it back: see
+//! `after_handover`. A declined turn ([`Stop::Refusal`]) is decoded like
+//! any other; the caller must neither run its tool calls nor keep it.
 
 use super::{Decoder, Provider, WireError};
 use crate::chat::{ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage};
@@ -48,18 +54,99 @@ pub fn adaptive(model: &str) -> bool {
         .any(|p| m.starts_with(p))
 }
 
+/// The beta that carries server-side fallbacks (`fallbacks: "default"`)
+/// and lets a request hold `fallback` content blocks.
+pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+
+/// The models that take server-side refusal fallbacks: the list of
+/// Anthropic's server-side fallback page (read 2026-12-23). Matched
+/// exactly, never by prefix: Claude Haiku 5.5, for one, has none. Read the
+/// page again when a model ships.
+const FALLBACK_MODELS: [&str; 10] = [
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-fable-5",
+    "claude-opus-5-6",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
+];
+
 /// The model takes server-side refusal fallbacks (`fallbacks: "default"`).
 fn fallbacks(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    [
-        "claude-fable-5-2",
-        "claude-fable-5-1",
-        "claude-opus-5-5",
-        "claude-opus-5",
-        "claude-sonnet-5-5",
-    ]
-    .iter()
-    .any(|p| m == *p)
+    FALLBACK_MODELS.contains(&m.as_str())
+}
+
+fn block_type(block: &Value) -> Option<&str> {
+    block.get("type").and_then(Value::as_str)
+}
+
+/// The content blocks of an assistant turn kept in Anthropic's own form.
+fn native_blocks(m: &Message) -> Option<&Vec<Value>> {
+    let n = m.native.as_ref()?;
+    if n.kind != super::Kind::Anthropic {
+        return None;
+    }
+    n.value.as_array()
+}
+
+/// The conversation holds a turn a fallback model took over.
+fn holds_fallback_block(messages: &[Message]) -> bool {
+    messages.iter().any(|m| {
+        m.role == Role::Assistant
+            && native_blocks(m)
+                .is_some_and(|blocks| blocks.iter().any(|b| block_type(b) == Some("fallback")))
+    })
+}
+
+/// What is kept of a turn's content blocks when a fallback model took
+/// over partway (the turn holds a `fallback` block): exactly what
+/// Anthropic says to send back. Before the last `fallback` block,
+/// `tool_use`, `thinking`, `redacted_thinking` and `connector_text` blocks
+/// go, and so does a `server_tool_use` block whose result is not in the
+/// turn; text blocks, the `fallback` blocks in their places and everything
+/// after the last one stay. A turn without a `fallback` block is kept
+/// whole.
+///
+/// Source: Anthropic's server-side fallback "responses" page, table "Send
+/// the turn back" (read 2026-12-23). Doing it here, once, means the
+/// history holds what will be sent, and a tool call from before the
+/// handover never reaches whoever runs the tools.
+fn after_handover(blocks: Vec<Value>) -> Vec<Value> {
+    let Some(last) = blocks
+        .iter()
+        .rposition(|b| block_type(b) == Some("fallback"))
+    else {
+        return blocks;
+    };
+    // Server tools whose results are in the turn: their calls stay.
+    let answered: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    blocks
+        .into_iter()
+        .enumerate()
+        .filter(|(i, b)| {
+            if *i > last {
+                return true;
+            }
+            match block_type(b) {
+                Some("tool_use" | "thinking" | "redacted_thinking" | "connector_text") => false,
+                Some("server_tool_use") => b
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| answered.iter().any(|a| a == id)),
+                _ => true,
+            }
+        })
+        .map(|(_, b)| b)
+        .collect()
 }
 
 fn user_part(p: &Part) -> Option<Value> {
@@ -87,7 +174,9 @@ fn user_part(p: &Part) -> Option<Value> {
     }
 }
 
-fn message(m: &Message, model: &str) -> Value {
+/// A message as the request carries it. `fallback_blocks`: the request
+/// goes with the server-side fallback beta, so `fallback` blocks may stay.
+fn message(m: &Message, fallback_blocks: bool) -> Value {
     match m.role {
         Role::User => {
             // Tool results come first in their message.
@@ -96,11 +185,27 @@ fn message(m: &Message, model: &str) -> Value {
             json!({"role": "user", "content": parts.into_iter().filter_map(user_part).collect::<Vec<_>>()})
         }
         Role::Assistant => {
-            if let Some(n) = &m.native
-                && n.kind == super::Kind::Anthropic
-                && n.model == model
-            {
-                return json!({"role": "assistant", "content": n.value});
+            // A turn Anthropic wrote goes back as it is kept, whatever
+            // model wrote it and whatever model is asked now: "Keep
+            // passing thinking blocks back unchanged when you switch
+            // models - the API drops what the target can't read, unbilled"
+            // (claude-api skill, shared/model-migration.md line 1634).
+            if let Some(blocks) = native_blocks(m) {
+                // ASSUMPTION: without the beta a `fallback` block is not
+                // accepted ("A `fallback` block is accepted only with a
+                // `server-side-fallback` beta"), so it is left out there;
+                // that the API then takes the turn without the block is
+                // not documented (decisions.md, M8-2a0, brief A14). No
+                // thinking from before the block is kept (see
+                // `after_handover`), so the "thinking from both sides"
+                // rejection cannot apply.
+                let content: Vec<&Value> = blocks
+                    .iter()
+                    .filter(|b| fallback_blocks || block_type(b) != Some("fallback"))
+                    .collect();
+                if !content.is_empty() {
+                    return json!({"role": "assistant", "content": content});
+                }
             }
             let content: Vec<Value> = m
                 .parts
@@ -121,11 +226,23 @@ fn message(m: &Message, model: &str) -> Value {
 /// The request.
 #[must_use]
 pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
+    // ASSUMPTION: only Anthropic's own API is known to take the
+    // server-side fallback beta; whether a gateway speaking this wire
+    // format does is not documented (decisions.md, M8-2a0, brief A12), so
+    // elsewhere neither `fallbacks` nor `fallback` blocks are sent.
+    let own_api = p.base_url.contains("api.anthropic.com");
+    // Refusal fallbacks: Anthropic's own API, on the models that take them.
+    let fallback = own_api && fallbacks(req.model);
+    // The beta also goes with every request whose history holds a
+    // `fallback` block, even to a model without `fallbacks`: "A `fallback`
+    // block is accepted only with a `server-side-fallback` beta, even on a
+    // request that doesn't set `fallbacks`."
+    let beta = fallback || (own_api && holds_fallback_block(req.messages));
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_output,
         "stream": true,
-        "messages": req.messages.iter().map(|m| message(m, req.model)).collect::<Vec<_>>(),
+        "messages": req.messages.iter().map(|m| message(m, beta)).collect::<Vec<_>>(),
         "cache_control": {"type": "ephemeral"},
     });
     if !req.system.is_empty() {
@@ -150,8 +267,6 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
             body["output_config"] = json!({"effort": e.id()});
         }
     }
-    // Refusal fallbacks: Anthropic's own API, on the models that take them.
-    let fallback = p.base_url.contains("api.anthropic.com") && fallbacks(req.model);
     if fallback {
         body["fallbacks"] = json!("default");
     }
@@ -160,11 +275,12 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         &body,
     )
     .header("anthropic-version", VERSION);
-    if fallback {
-        r = r.header("anthropic-beta", "server-side-fallback-2026-07-01");
+    if beta {
+        r = r.header("anthropic-beta", FALLBACK_BETA);
     }
     r
 }
+
 /// A content block being streamed.
 #[derive(Debug, Default)]
 struct Block {
@@ -248,8 +364,12 @@ impl Decoder for Stream {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                if value.get("type").and_then(Value::as_str) == Some("tool_use") {
-                    out.push(Event::ToolCall {
+                match value.get("type").and_then(Value::as_str) {
+                    // Shown at once. A fallback model may still take the
+                    // turn over, and the call is then dropped at `finish`:
+                    // this event only feeds the live "calling ..." list,
+                    // which the finished turn replaces.
+                    Some("tool_use") => out.push(Event::ToolCall {
                         id: value
                             .get("id")
                             .and_then(Value::as_str)
@@ -260,7 +380,20 @@ impl Decoder for Stream {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned(),
-                    });
+                    }),
+                    // A handover: from here another model answers. "Start
+                    // with the model in `message_start` and update it at
+                    // each `fallback` block." The block has no deltas.
+                    Some("fallback") => {
+                        if let Some(to) = value
+                            .get("to")
+                            .and_then(|t| t.get("model"))
+                            .and_then(Value::as_str)
+                        {
+                            self.served_by = Some(to.to_owned());
+                        }
+                    }
+                    _ => {}
                 }
                 self.blocks.push((
                     i,
@@ -350,13 +483,25 @@ impl Decoder for Stream {
                         "end_turn" | "stop_sequence" => Stop::EndTurn,
                         "tool_use" => Stop::ToolUse,
                         "max_tokens" => Stop::MaxTokens,
-                        "refusal" => Stop::Refusal(
-                            d.get("stop_details")
-                                .and_then(|s| s.get("category"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("declined")
-                                .to_owned(),
-                        ),
+                        // `stop_details` arrives beside `stop_reason` in
+                        // this `delta`. Its `category` is null when the
+                        // refusal maps to no named category (a final
+                        // value); `recommended_model` is there only when
+                        // the request set `fallbacks` and the fallback
+                        // model could not run.
+                        "refusal" => {
+                            let detail = |k: &str| {
+                                d.get("stop_details")
+                                    .and_then(|s| s.get(k))
+                                    .and_then(Value::as_str)
+                                    .filter(|t| !t.is_empty())
+                                    .map(str::to_owned)
+                            };
+                            Stop::Refusal {
+                                category: detail("category"),
+                                recommended: detail("recommended_model"),
+                            }
+                        }
                         other => Stop::Other(other.to_owned()),
                     });
                 }
@@ -393,11 +538,18 @@ impl Decoder for Stream {
         }
         let mut blocks = self.blocks;
         blocks.sort_by_key(|(i, _)| *i);
+        // What a fallback model took over is kept as it must be sent back:
+        // the parts (what is run and shown) and the native form (what is
+        // replayed) both come from the blocks that stay.
+        let native = after_handover(
+            blocks
+                .into_iter()
+                .map(|(_, b)| Value::Object(b.value))
+                .collect(),
+        );
         let mut parts = Vec::new();
-        let mut native = Vec::new();
-        for (_, b) in blocks {
-            let v = Value::Object(b.value);
-            match v.get("type").and_then(Value::as_str) {
+        for v in &native {
+            match block_type(v) {
                 Some("text") => {
                     let t = v.get("text").and_then(Value::as_str).unwrap_or_default();
                     if !t.is_empty() {
@@ -428,11 +580,12 @@ impl Decoder for Stream {
                 }),
                 _ => {}
             }
-            native.push(v);
         }
         let stop = self
             .stop
             .unwrap_or(Stop::Other("no stop reason".to_owned()));
+        // The model that answered: the one `message_start` named, or the
+        // one the last `fallback` block handed over to.
         let model = self.served_by.unwrap_or(self.model);
         Ok(Turn {
             message: Message {
@@ -512,8 +665,8 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let native = turn.message.native.as_ref().unwrap();
         assert_eq!(native.value[0]["signature"], "sig123");
         assert_eq!(native.value[0]["thinking"], "Find the table first.");
-        // Replayed to the same model: verbatim; to another: neutral parts,
-        // no thinking.
+        // Replayed verbatim (to another model too: see
+        // `other_models_turn_replayed_natively`).
         let msgs = vec![Message::user("Where is the table?"), turn.message.clone()];
         let r = request(
             &provider(),
@@ -548,21 +701,17 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                 .iter()
                 .any(|(k, v)| k == "anthropic-beta" && v == "server-side-fallback-2026-07-01")
         );
-        let other = request(
-            &provider(),
-            &ChatRequest {
-                model: "claude-sonnet-5-5",
-                system: "",
-                messages: &msgs,
-                tools: &[],
-                max_output: 1000,
-                effort: None,
-            },
-        );
-        let body: Value = serde_json::from_slice(&other.body).unwrap();
-        let blocks = body["messages"][1]["content"].as_array().unwrap();
-        assert!(blocks.iter().all(|b| b["type"] != "thinking"));
+        // A turn kept without the provider's own form (another wire format
+        // wrote it, or an old chat): text and tool calls only.
+        let neutral = Message {
+            native: None,
+            ..turn.message.clone()
+        };
+        let v = message(&neutral, false);
+        let blocks = v["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "tool_use");
         // A tool result goes first, with its image.
         let result = Message {
             role: Role::User,
@@ -583,7 +732,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             ],
             native: None,
         };
-        let v = message(&result, "m");
+        let v = message(&result, false);
         assert_eq!(v["content"][0]["type"], "tool_result");
         assert_eq!(v["content"][0]["content"][1]["source"]["type"], "base64");
         // Older models: no thinking or effort fields.
@@ -603,5 +752,466 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         assert!(err.retryable);
         assert_eq!(err.message, "Overloaded");
         assert!(Box::new(Stream::new("m")).finish().is_err());
+    }
+
+    // The streams below are built from the event and block shapes of
+    // Anthropic's refusal and server-side fallback pages (read 2026-12-23;
+    // the feature is in beta): they are not captured streams.
+
+    fn start(model: &str) -> Vec<Value> {
+        vec![json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": model,
+            "content": [], "usage": {"input_tokens": 412, "output_tokens": 1}
+        }})]
+    }
+
+    fn text(i: usize, t: &str) -> Vec<Value> {
+        vec![
+            json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": t}}),
+            json!({"type": "content_block_stop", "index": i}),
+        ]
+    }
+
+    fn thinking(i: usize, t: &str, signature: &str) -> Vec<Value> {
+        vec![
+            json!({"type": "content_block_start", "index": i, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            json!({"type": "content_block_delta", "index": i, "delta": {"type": "thinking_delta", "thinking": t}}),
+            json!({"type": "content_block_delta", "index": i, "delta": {"type": "signature_delta", "signature": signature}}),
+            json!({"type": "content_block_stop", "index": i}),
+        ]
+    }
+
+    fn tool_use(i: usize, id: &str, name: &str, input: &Value) -> Vec<Value> {
+        vec![
+            json!({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+            json!({"type": "content_block_stop", "index": i}),
+        ]
+    }
+
+    /// The handover block as the streaming example shows it.
+    fn fallback_block(from: &str, to: &str) -> Value {
+        json!({"type": "fallback", "from": {"model": from}, "to": {"model": to},
+               "trigger": {"type": "refusal", "category": "cyber"}})
+    }
+
+    /// "The `fallback` block is a `content_block_start` and a
+    /// `content_block_stop`, with no deltas."
+    fn fallback(i: usize, from: &str, to: &str) -> Vec<Value> {
+        vec![
+            json!({"type": "content_block_start", "index": i, "content_block": fallback_block(from, to)}),
+            json!({"type": "content_block_stop", "index": i}),
+        ]
+    }
+
+    /// The end of a stream: `delta` holds `stop_reason` (and
+    /// `stop_details` for a refusal).
+    fn end(delta: &Value) -> Vec<Value> {
+        vec![
+            json!({"type": "message_delta", "delta": delta, "usage": {"output_tokens": 264}}),
+            json!({"type": "message_stop"}),
+        ]
+    }
+
+    fn decode(requested: &str, events: &[Vec<Value>]) -> (Turn, Vec<Event>) {
+        let wire: String = events
+            .iter()
+            .flatten()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+            .collect();
+        let mut p = sse::Parser::new();
+        let mut s: Box<dyn Decoder> = Box::new(Stream::new(requested));
+        let mut seen = Vec::new();
+        for e in p.feed(wire.as_bytes()) {
+            s.on_event(&e, &mut seen).unwrap();
+        }
+        (s.finish().unwrap(), seen)
+    }
+
+    fn native(t: &Turn) -> &Native {
+        t.message.native.as_ref().unwrap()
+    }
+
+    fn types(blocks: &Value) -> Vec<&str> {
+        blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect()
+    }
+
+    fn ask(p: &Provider, model: &str, msgs: &[Message]) -> (Value, Vec<(String, String)>) {
+        let r = request(
+            p,
+            &ChatRequest {
+                model,
+                system: "",
+                messages: msgs,
+                tools: &[],
+                max_output: 1000,
+                effort: None,
+            },
+        );
+        (serde_json::from_slice(&r.body).unwrap(), r.headers)
+    }
+
+    fn beta(headers: &[(String, String)]) -> Option<&str> {
+        headers
+            .iter()
+            .find(|(k, _)| k == "anthropic-beta")
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn fallback_block_updates_the_model() {
+        // A refusal partway through: `message_start` names the requested
+        // model, the open block closes, the `fallback` block arrives and
+        // the fallback model continues.
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                text(0, "The first"),
+                fallback(1, "claude-opus-5-5", "claude-sonnet-5-6"),
+                text(2, " answer."),
+                end(&json!({"stop_reason": "end_turn", "stop_sequence": null})),
+            ],
+        );
+        assert_eq!(native(&turn).model, "claude-sonnet-5-6");
+        assert_eq!(turn.stop, Stop::EndTurn);
+        assert_eq!(turn.message.text(), "The first answer.");
+        assert_eq!(types(&native(&turn).value), ["text", "fallback", "text"]);
+        assert_eq!(
+            native(&turn).value[1],
+            fallback_block("claude-opus-5-5", "claude-sonnet-5-6"),
+            "the block is kept as it came"
+        );
+        // Without a handover the model is the one `message_start` named.
+        let (plain, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                text(0, "Hello."),
+                end(&json!({"stop_reason": "end_turn"})),
+            ],
+        );
+        assert_eq!(native(&plain).model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn blocks_before_the_last_fallback_block_are_dropped() {
+        let (turn, seen) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                thinking(0, "Make the target first.", "sig_first"),
+                text(1, "I will add the target."),
+                tool_use(
+                    2,
+                    "toolu_1",
+                    "target.create",
+                    &json!({"name": "p1", "at": "1500,0,800"}),
+                ),
+                fallback(3, "claude-opus-5-5", "claude-sonnet-5-6"),
+                text(4, " Tell me where it should go."),
+                end(&json!({"stop_reason": "end_turn"})),
+            ],
+        );
+        assert_eq!(turn.stop, Stop::EndTurn);
+        assert_eq!(
+            turn.message.tool_calls().count(),
+            0,
+            "a tool call from before the handover is never run"
+        );
+        assert_eq!(
+            turn.message.parts,
+            [
+                Part::Text("I will add the target.".into()),
+                Part::Text(" Tell me where it should go.".into())
+            ],
+            "no thinking from before the handover either"
+        );
+        let blocks = &native(&turn).value;
+        assert_eq!(types(blocks), ["text", "fallback", "text"]);
+        assert_eq!(blocks[0]["text"], "I will add the target.");
+        assert_eq!(blocks[2]["text"], " Tell me where it should go.");
+        // The call was shown while it streamed (the live list only).
+        assert!(seen.contains(&Event::ToolCall {
+            id: "toolu_1".into(),
+            name: "target.create".into()
+        }));
+    }
+
+    #[test]
+    fn two_handovers_keep_only_what_follows_the_last() {
+        let (turn, _) = decode(
+            "claude-fable-5-2",
+            &[
+                start("claude-fable-5-2"),
+                text(0, "One."),
+                fallback(1, "claude-fable-5-2", "claude-opus-5-5"),
+                thinking(2, "Second try.", "sig_second"),
+                tool_use(3, "toolu_mid", "find", &json!({"text": "table"})),
+                fallback(4, "claude-opus-5-5", "claude-sonnet-5-6"),
+                thinking(5, "Third try.", "sig_third"),
+                text(6, " Three."),
+                tool_use(7, "toolu_last", "find", &json!({"text": "plate"})),
+                end(&json!({"stop_reason": "tool_use"})),
+            ],
+        );
+        assert_eq!(native(&turn).model, "claude-sonnet-5-6");
+        assert_eq!(
+            types(&native(&turn).value),
+            [
+                "text", "fallback", "fallback", "thinking", "text", "tool_use"
+            ]
+        );
+        assert_eq!(native(&turn).value[3]["signature"], "sig_third");
+        let calls: Vec<&str> = turn.message.tool_calls().map(|(id, ..)| id).collect();
+        assert_eq!(calls, ["toolu_last"]);
+        assert_eq!(turn.stop, Stop::ToolUse);
+    }
+
+    #[test]
+    fn pre_output_fallback_keeps_the_fallback_block() {
+        // A refusal before any output (or sticky routing): `message_start`
+        // names the fallback model, the `fallback` block comes first.
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-sonnet-5-6"),
+                fallback(0, "claude-opus-5-5", "claude-sonnet-5-6"),
+                thinking(1, "Find the table.", "sig_after"),
+                text(2, "Looking it up."),
+                tool_use(3, "toolu_1", "find", &json!({"text": "table"})),
+                end(&json!({"stop_reason": "tool_use"})),
+            ],
+        );
+        assert_eq!(native(&turn).model, "claude-sonnet-5-6");
+        let blocks = &native(&turn).value;
+        assert_eq!(types(blocks), ["fallback", "thinking", "text", "tool_use"]);
+        assert_eq!(
+            blocks[0],
+            fallback_block("claude-opus-5-5", "claude-sonnet-5-6")
+        );
+        assert_eq!(blocks[1]["signature"], "sig_after", "what follows is whole");
+        assert_eq!(turn.stop, Stop::ToolUse);
+        let (id, name, input) = turn.message.tool_calls().next().unwrap();
+        assert_eq!(
+            (id, name, input),
+            ("toolu_1", "find", &json!({"text": "table"}))
+        );
+    }
+
+    #[test]
+    fn server_tool_calls_before_a_handover_stay_only_with_their_results() {
+        let kept = after_handover(vec![
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
+            json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
+            json!({"type": "server_tool_use", "id": "srvtoolu_2", "name": "web_search", "input": {}}),
+            json!({"type": "redacted_thinking", "data": "x"}),
+            json!({"type": "connector_text", "text": "x"}),
+            fallback_block("claude-opus-5-5", "claude-sonnet-5-6"),
+            json!({"type": "server_tool_use", "id": "srvtoolu_3", "name": "web_search", "input": {}}),
+        ]);
+        let ids: Vec<&str> = kept
+            .iter()
+            .map(|b| {
+                b.get("id")
+                    .or_else(|| b.get("tool_use_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| b["type"].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(ids, ["srvtoolu_1", "srvtoolu_1", "fallback", "srvtoolu_3"]);
+        // No handover: nothing is touched.
+        let whole = vec![
+            json!({"type": "thinking", "thinking": "t", "signature": "s"}),
+            json!({"type": "tool_use", "id": "toolu_1", "name": "find", "input": {}}),
+        ];
+        assert_eq!(after_handover(whole.clone()), whole);
+    }
+
+    #[test]
+    fn other_models_turn_replayed_natively() {
+        // Written by one model, sent to another: the turn goes back as it
+        // is kept, thinking and signature included.
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                thinking(0, "Find the table first.", "sig123"),
+                text(1, "Looking it up."),
+                tool_use(2, "toolu_1", "find", &json!({"text": "table"})),
+                end(&json!({"stop_reason": "tool_use"})),
+            ],
+        );
+        assert_eq!(native(&turn).model, "claude-opus-5-5");
+        let msgs = vec![Message::user("Where is the table?"), turn.message.clone()];
+        for model in ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"] {
+            let (body, _) = ask(&provider(), model, &msgs);
+            assert_eq!(
+                body["messages"][1]["content"],
+                native(&turn).value,
+                "{model}"
+            );
+            assert_eq!(body["messages"][1]["content"][0]["signature"], "sig123");
+        }
+        // A turn another wire format wrote still goes as neutral parts.
+        let mut foreign = turn.message.clone();
+        if let Some(n) = foreign.native.as_mut() {
+            n.kind = super::super::Kind::OpenAiChat;
+        }
+        let (body, _) = ask(
+            &provider(),
+            "claude-opus-5-5",
+            &[Message::user("q"), foreign],
+        );
+        assert_eq!(types(&body["messages"][1]["content"]), ["text", "tool_use"]);
+    }
+
+    #[test]
+    fn fallback_block_needs_the_beta() {
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                text(0, "The first"),
+                fallback(1, "claude-opus-5-5", "claude-sonnet-5-6"),
+                text(2, " answer."),
+                end(&json!({"stop_reason": "end_turn"})),
+            ],
+        );
+        let msgs = vec![
+            Message::user("q"),
+            turn.message.clone(),
+            Message::user("and then?"),
+        ];
+        // Anthropic's own API, a model without `fallbacks`: the beta goes
+        // all the same, because the history holds a `fallback` block.
+        let (body, headers) = ask(&provider(), "claude-haiku-5-5", &msgs);
+        assert_eq!(beta(&headers), Some("server-side-fallback-2026-07-01"));
+        assert!(body.get("fallbacks").is_none());
+        assert_eq!(body["messages"][1]["content"], native(&turn).value);
+        // The same model with a history that holds none: no beta.
+        let plain = [Message::user("q")];
+        let (body, headers) = ask(&provider(), "claude-haiku-5-5", &plain);
+        assert_eq!(beta(&headers), None);
+        assert!(body.get("fallbacks").is_none());
+        // A model that takes `fallbacks`: the field and the beta.
+        let (body, headers) = ask(&provider(), "claude-opus-5-5", &plain);
+        assert_eq!(beta(&headers), Some("server-side-fallback-2026-07-01"));
+        assert_eq!(body["fallbacks"], "default");
+        // Another server speaking this format: no beta, no `fallbacks`,
+        // and the block is left out of the turn.
+        let mut gateway = provider();
+        gateway.base_url = "http://127.0.0.1:9".into();
+        let (body, headers) = ask(&gateway, "claude-opus-5-5", &msgs);
+        assert_eq!(beta(&headers), None);
+        assert!(body.get("fallbacks").is_none());
+        assert_eq!(types(&body["messages"][1]["content"]), ["text", "text"]);
+        assert_eq!(body["messages"][1]["content"][1]["text"], " answer.");
+    }
+
+    #[test]
+    fn fallbacks_list_matches_the_documented_ten() {
+        let documented = [
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+            "claude-fable-5",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+        ];
+        for m in documented {
+            assert!(fallbacks(m), "{m}");
+            let (body, headers) = ask(&provider(), m, &[Message::user("q")]);
+            assert_eq!(body["fallbacks"], "default", "{m}");
+            assert_eq!(beta(&headers), Some(FALLBACK_BETA), "{m}");
+        }
+        assert_eq!(FALLBACK_MODELS.len(), documented.len());
+        // Exact names only: no prefix makes a model one of them.
+        for m in [
+            "claude-haiku-5-5",
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+            "claude-opus-5-5-preview",
+        ] {
+            assert!(!fallbacks(m), "{m}");
+            let (body, headers) = ask(&provider(), m, &[Message::user("q")]);
+            assert!(body.get("fallbacks").is_none(), "{m}");
+            assert_eq!(beta(&headers), None, "{m}");
+        }
+    }
+
+    #[test]
+    fn refusal_category_null_is_none() {
+        // "`category` and `explanation` are both `null` when the refusal
+        // maps to no named category."
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                text(0, "I can"),
+                end(&json!({"stop_reason": "refusal", "stop_sequence": null,
+                    "stop_details": {"type": "refusal", "category": null, "explanation": null}})),
+            ],
+        );
+        assert_eq!(
+            turn.stop,
+            Stop::Refusal {
+                category: None,
+                recommended: None
+            }
+        );
+        // `stop_details` itself may be missing.
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                end(&json!({"stop_reason": "refusal"})),
+            ],
+        );
+        assert_eq!(
+            turn.stop,
+            Stop::Refusal {
+                category: None,
+                recommended: None
+            }
+        );
+        assert!(turn.message.parts.is_empty());
+    }
+
+    #[test]
+    fn refusal_keeps_its_category_and_the_recommended_model() {
+        // A refusal can come after a complete `tool_use` block and then
+        // replaces `stop_reason: "tool_use"`. The decoder reports the turn
+        // as it came; the stop reason tells the caller not to run it.
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                text(0, "I will add the target."),
+                tool_use(1, "toolu_1", "target.create", &json!({"name": "p1"})),
+                end(&json!({"stop_reason": "refusal", "stop_details": {
+                    "type": "refusal", "category": "cyber", "explanation": null,
+                    "recommended_model": "claude-opus-5"}})),
+            ],
+        );
+        assert_eq!(
+            turn.stop,
+            Stop::Refusal {
+                category: Some("cyber".into()),
+                recommended: Some("claude-opus-5".into())
+            }
+        );
+        assert_eq!(turn.message.tool_calls().count(), 1);
+        assert_eq!(native(&turn).model, "claude-opus-5-5");
     }
 }
