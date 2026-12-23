@@ -192,6 +192,50 @@ impl Url {
     }
 }
 
+/// Names and values as `application/x-www-form-urlencoded` text
+/// (`grant_type=refresh_token&scope=a+b`): the body of a form `POST` to a
+/// token endpoint, or the query of an address built from parameters. The
+/// pairs stay in the order given; a name may come more than once.
+///
+/// Written as the URL Standard's form serializer writes it
+/// (<https://url.spec.whatwg.org/#urlencoded-serializing>): ASCII letters
+/// and digits and `*`, `-`, `.`, `_` stay as they are, a space becomes
+/// `+`, and every other byte of the UTF-8 text becomes `%XX` with
+/// uppercase hexadecimal digits.
+// ASSUMPTION: the M8 stage 3 plan names this function and quotes no encoding
+// rule for it. The rule above is the URL Standard's "urlencoded serializing"
+// (the address above, read 2026-12-23): its form percent-encode set and
+// space as `+`. Logged for docs/decisions.md (M8 stage 3, primitives).
+#[must_use]
+pub fn form_urlencode(pairs: &[(&str, &str)]) -> String {
+    fn push(out: &mut String, text: &str) {
+        const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+        for &byte in text.as_bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                    out.push(char::from(byte));
+                }
+                b' ' => out.push('+'),
+                _ => {
+                    out.push('%');
+                    out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+                    out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, (name, value)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        push(&mut out, name);
+        out.push('=');
+        push(&mut out, value);
+    }
+    out
+}
+
 /// The transport of this system.
 #[must_use]
 pub fn system() -> Box<dyn Transport> {
@@ -259,5 +303,84 @@ mod tests {
                 .all(|(k, v)| k == "Content-Type" || v == "••••")
         );
         assert!(!r.url.contains("secret"));
+    }
+
+    /// What a form reader makes of one encoded name or value: `+` is a
+    /// space, `%XX` a byte.
+    fn form_decode(text: &str) -> String {
+        let mut bytes = Vec::new();
+        let mut rest = text.as_bytes();
+        while let [first, tail @ ..] = rest {
+            rest = tail;
+            match first {
+                b'+' => bytes.push(b' '),
+                b'%' => {
+                    let digits = std::str::from_utf8(&rest[..2]).unwrap();
+                    bytes.push(u8::from_str_radix(digits, 16).unwrap());
+                    rest = &rest[2..];
+                }
+                other => bytes.push(*other),
+            }
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn form_urlencode_follows_the_form_serializer() {
+        assert_eq!(form_urlencode(&[]), "");
+        assert_eq!(form_urlencode(&[("a", "")]), "a=");
+        // A token endpoint's refresh form: the pairs in order, joined by
+        // "&"; "/", "+" and "=" inside a value encoded, a space as "+".
+        assert_eq!(
+            form_urlencode(&[
+                ("client_id", "id-1.apps.example.com"),
+                ("client_secret", "s/e+c=r t"),
+                ("refresh_token", "1//0abc-_~"),
+                ("grant_type", "refresh_token"),
+            ]),
+            "client_id=id-1.apps.example.com&client_secret=s%2Fe%2Bc%3Dr+t\
+             &refresh_token=1%2F%2F0abc-_%7E&grant_type=refresh_token"
+        );
+        // The characters that stay: letters, digits, "*", "-", ".", "_".
+        assert_eq!(form_urlencode(&[("AZaz09", "*-._")]), "AZaz09=*-._");
+        // Everything else is encoded, "~" and "!'()" included, with
+        // uppercase digits; text beyond ASCII byte by byte as UTF-8.
+        assert_eq!(
+            form_urlencode(&[("x", "~!'()&=%#?:@,;$\"<>[]{}|\\^`\r\n")]),
+            "x=%7E%21%27%28%29%26%3D%25%23%3F%3A%40%2C%3B%24%22%3C%3E%5B%5D%7B%7D%7C%5C%5E%60%0D%0A"
+        );
+        assert_eq!(
+            form_urlencode(&[("caf\u{e9}", "\u{20ac} 5")]),
+            "caf%C3%A9=%E2%82%AC+5"
+        );
+        // Names are encoded like values; a name may repeat.
+        assert_eq!(
+            form_urlencode(&[
+                ("redirect uri", "http://127.0.0.1:8080/cb"),
+                ("scope", "openid"),
+                ("scope", "offline_access"),
+            ]),
+            "redirect+uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&scope=openid&scope=offline_access"
+        );
+    }
+
+    #[test]
+    fn form_urlencode_reads_back_for_every_character() {
+        // Every ASCII character and some beyond, each alone and inside
+        // text: the encoded form holds only characters that are safe in a
+        // form body or a query, and a form reader gets the text back.
+        let safe = |c: char| c.is_ascii_alphanumeric() || "*-._+%".contains(c);
+        let samples = (0u8..=0x7f)
+            .map(char::from)
+            .chain(['\u{e9}', '\u{20ac}', '\u{1f916}']);
+        for c in samples {
+            for text in [c.to_string(), format!("a{c} {c}z")] {
+                let coded = form_urlencode(&[(&text, &text)]);
+                assert!(coded.chars().all(|x| safe(x) || x == '='), "{coded}");
+                let (name, value) = coded.split_once('=').unwrap();
+                assert_eq!(form_decode(name), text, "{coded}");
+                assert_eq!(form_decode(value), text, "{coded}");
+            }
+        }
     }
 }

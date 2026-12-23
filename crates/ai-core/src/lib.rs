@@ -12,15 +12,30 @@
 //! - [`sse`]: Server-Sent Events;
 //! - [`secrets`]: keys in the OS credential store, token commands;
 //! - [`usage`]: prices, the ledger of spending, budgets;
-//! - [`context`]: how full the context is, and compaction.
+//! - [`context`]: how full the context is, and compaction;
+//! - [`timefmt`]: times as text (RFC 3339, the dates of a signed AWS
+//!   request).
 
 pub mod chat;
 pub mod client;
 pub mod context;
+// Crate-private on purpose (hashes, CRC-32, hex and base64 for the sign-in
+// code): see the top of `crypto.rs`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the callers land with the next sign-in packages (request signing, \
+                  event streams, sign-in caches); delete this attribute when the \
+                  compiler reports it as unfulfilled"
+    )
+)]
+mod crypto;
 pub mod http;
 pub mod providers;
 pub mod secrets;
 pub mod sse;
+pub mod timefmt;
 pub mod usage;
 #[cfg(windows)]
 pub mod winhttp;
