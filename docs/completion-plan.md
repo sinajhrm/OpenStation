@@ -15,8 +15,8 @@ Written 2026-12-23, when the user asked for a plan to finish every milestone, th
 ## Where we stand (2026-12-23)
 
 - 1113 tests pass locally on Windows (806 before wave 1). The core loop works end to end for an IRC5 cell with RobotWare 6.10 and an IRB 4600.
-- Wave 1 is integrated (2026-12-23): 16 packages, marked `done` in [plan/packages.tsv](plan/packages.tsv). It ticked two boxes (M1: corpus and caret; M3: the IK proptest).
-- 43 acceptance boxes are open (45 when the plan was written): M0 2, M1 3, M2 3, M3 3, M4 3, M5 2, M6 3, M7 2, M8 18, release 4.
+- Wave 1 is integrated (2026-12-23): 16 packages, marked `done` in [plan/packages.tsv](plan/packages.tsv). It ticked two boxes (M1: corpus and caret; M3: the IK proptest); the M1 round-trip box followed when its reading was settled.
+- 42 acceptance boxes are open (45 when the plan was written): M0 2, M1 2, M2 3, M3 3, M4 3, M5 2, M6 3, M7 2, M8 18, release 4.
 - The milestones were built as vertical slices, so most open boxes are the acceptance tests and the parts of scope a slice skipped. M6 had no code when the plan was written; its protocol foundations landed in wave 1.
 - A GitHub remote exists since today, so the checks that needed CI on Windows, Linux and macOS can now run. The macOS and Linux code has never been compiled; the first CI runs are expected to fail there.
 
@@ -29,19 +29,26 @@ Written 2026-12-23, when the user asked for a plan to finish every milestone, th
 | A real controller | M6's live checklist stays [UNVERIFIED] by its own text; assumption A29 | The user's cell, or a RobotStudio virtual controller restoring an edited backup |
 | Sign-ins with real accounts | M8 stage 3, per flow | A ChatGPT plan, a company Entra tenant, AWS SSO, Vertex. Tests against a mock are not live tests |
 
-## Decisions waiting for the user
+## Decided by the user (2026-12-23)
 
-The briefs are written for the recommended answer and keep the alternative as a short fallback, so work that does not depend on an answer goes ahead.
+Recorded in decisions.md, "User decisions on the plan".
+
+| Decision | Answer |
+|---|---|
+| New internal crates without third-party code: `controller-api` (D1), `netguard` (D6), `codec` (D11), `fuzzkit` (D12) | Approved, all four |
+| macOS and Linux: the system's `curl`, `security` and `secret-tool` in place of the crates ADR-013 planned (D8) | Approved |
+| Logging through the `log` facade with OpenStation's own logger (D17) | Approved |
+| Licence exceptions: the UI library's fonts and Unicode data (OFL-1.1, Ubuntu Font Licence 1.0, Unicode-3.0); `libfuzzer-sys` (NCSA) for CI-only fuzzing | Accepted. The rule: everything used to create the software is free for commercial use or written by the project |
+| Readings of acceptance text | Left to the project, with the requirement that the software performs smoothly on every platform (see decisions.md for each reading) |
+| The tool's turn next to a very short move (A-M3-3 item 5) | Kept as built |
+
+Still open for the user:
 
 | Decision | Recommended | Needed from |
 |---|---|---|
-| New internal crates without third-party code: `controller-api` (D1), `netguard` (D6), `codec` (D11), `fuzzkit` (D12) | Yes to all four | M4-c1, M8-3c1, a later tidy-up, M1-a2a |
-| macOS and Linux: the system's `curl`, `security` and `secret-tool` in place of the crates ADR-013 planned (D8) | Yes | REL-c2 |
-| Licence exceptions: the fonts and Unicode data that the UI library already ships (OFL-1.1, Ubuntu Font Licence 1.0, Unicode-3.0), and `libfuzzer-sys` (NCSA) for fuzz crates that run only in CI | Yes, recorded as an ADR with the texts in the third-party notices | REL-b1b, M1-a3 |
-| Logging through the `log` facade with OpenStation's own logger, in place of `tracing` named in conventions.md (D17) | Yes | REL-a1 |
-| Readings of acceptance text: the north-star "hand-written original" is written in the shape the visual tools produce; a corpus file that does not parse keeps its diagnostics after formatting (it has no AST to compare); 60 fps is judged on the optimized build with vsync off (95 % of frames within 16.7 ms) | Yes | M5-c2, M1-a1, M2-b5 |
+| The project's licence: stay "MIT OR Apache-2.0", or Apache-2.0 only like the `LICENSE` file created on GitHub | Keep both, as Cargo.toml declares | REL-b1b |
 | Installer choices and names (a per-user Windows installer, unsigned 0.1.0, macOS arm64 first; publisher and maintainer names) | The GitHub account and its no-reply address | REL-b1b, REL-b2 |
-
+| Whatever the licence audit finds that does not meet the rule (for example the Microsoft libraries the Windows build links) | In `plan/licences.md` when the audit is checked | LIC packages |
 ## The packages
 
 Sizes: S under a day of one agent, M one to two, L several. "App" packages build `openstation-app`; the others build small crates only.

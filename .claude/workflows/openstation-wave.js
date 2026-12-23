@@ -2,9 +2,9 @@ export const meta = {
   name: 'openstation-wave',
   description: 'Build one wave of OpenStation work packages: each lane implements its packages in order, every package is reviewed by a second agent and fixed, one commit per package',
   phases: [
-    { title: 'Implement', detail: 'one agent per lane writes the package in its own checkout and build folder', model: 'fable' },
+    { title: 'Implement', detail: 'one agent per lane writes the package in its own checkout and build folder (Opus by default, Fable for the hard packages)' },
     { title: 'Review', detail: 'a second agent checks the commit against the brief and the rules', model: 'opus' },
-    { title: 'Fix', detail: 'the findings are fixed and the tests re-run', model: 'fable' },
+    { title: 'Fix', detail: 'the findings are fixed and the tests re-run' },
   ],
 }
 
@@ -124,7 +124,9 @@ function implPrompt(t, p, prev) {
 YOU ARE THE AUTHOR of this package.
 ${prev ? `The package before yours in this lane (${prev}) is already committed on this branch; build on it.` : ''}
 
-1. Check your start state: git status --short must show nothing, the branch must be ${t.branch}; note git rev-parse HEAD (your base). If the checkout is not clean or on another branch, stop and report status "blocked".
+${p.resume
+    ? `1. INTERRUPTED WORK IS IN THIS CHECKOUT. An earlier agent was cut off (the account's usage limit) while building this very package. Its uncommitted work is here: run git status --short and git diff (new files show as untracked: read them too). Its reasoning is lost and nothing it wrote was verified. Check that the branch is ${t.branch} and note git rev-parse HEAD (your base). After reading the brief (step 2), review that work critically against it: keep what is right and complete, fix or redo what is not, add what is missing. Treat it as a head start, not as a specification. You finish the package and you answer for all of it.`
+    : `1. Check your start state: git status --short must show nothing, the branch must be ${t.branch}; note git rev-parse HEAD (your base). If the checkout is not clean or on another branch, stop and report status "blocked".`}
 2. Read docs/plan/README.md fully (the working rules and the decisions of record), then the whole brief once, then your package's section closely, then the code it names. The brief was researched and fact-checked; its facts carry their sources. Where the real code makes the brief's design impossible, choose the smallest deviation that keeps its intent and record it.
 3. Build exactly this package: the files, steps, tests and (for app packages) the scenario file and engine commands the brief lists for ${p.id}. Do not start other packages. Do not add a third-party crate; where the brief marks something "pending the user's OK", build the fallback it describes unless the brief says the decision is approved.
 4. Quality bar: code a maintainer would accept. Errors are actionable messages, never raw dumps. A domain fact (a RAPID rule, an RWS endpoint, robot data, a provider API, a file format) is used only as the brief sources it; anything else is an "// ASSUMPTION:" comment and an entry in your notes. Tests must be able to fail and must assert the behaviour, not just run it.
@@ -137,7 +139,7 @@ ${prev ? `The package before yours in this lane (${prev}) is already committed o
    ## Boxes                (each acceptance box this package claims, quoted, with the test name that proves it; or "none")
    ## Roadmap rows         (the feature-to-scenario row(s) for docs/roadmap.md; or "none")
 7. Commit: exactly ONE commit for this package: git add -A, then git commit -F <a message file you write in ${SCRATCH}\\${WAVE}\\>. Message: first line "M<milestone number>: <what>" (at most 72 characters, plain words; for release packages use the milestone the work belongs to, or M0 for tooling), a blank line, a short body, a blank line, then the trailer line
-   Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+   ${p.model === 'fable' ? 'Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>' : 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'}
    Check with git log -1 --format=%B and git status --short (must be clean).
 8. Report with the structured result: status "done" only if everything in the brief's section is built, tests and lints are clean and the commit exists; "partial" if you had to leave a listed step out (say which under stubbed); "blocked" if you could not start. Quote real result lines; never claim a test you did not run.`
 }
@@ -185,11 +187,16 @@ const results = await parallel(TRACKS.map(t => async () => {
   let prev = null
   for (const p of t.packages) {
     const effort = p.size === 'L' ? 'xhigh' : 'high'
+    const coder = p.model === 'fable' ? 'fable' : 'opus'
     let impl = null
-    try {
-      impl = await agent(implPrompt(t, p, prev), { label: `build ${p.id} (${t.name})`, phase: 'Implement', model: 'fable', effort, schema: IMPL_SCHEMA })
-    } catch (e) {
-      impl = null
+    if (p.built) {
+      impl = p.built
+    } else {
+      try {
+        impl = await agent(implPrompt(t, p, prev), { label: `build ${p.id} (${t.name}, ${coder})`, phase: 'Implement', model: coder, effort, schema: IMPL_SCHEMA })
+      } catch (e) {
+        impl = null
+      }
     }
     if (!impl || impl.status === 'blocked' || !impl.head_sha || impl.head_sha === impl.base_sha) {
       out.push({ package: p.id, lane: t.name, state: 'not-built', impl })
@@ -207,7 +214,7 @@ const results = await parallel(TRACKS.map(t => async () => {
     const needsFix = review && (review.verdict === 'fix-needed' || (review.findings || []).length > 0 || (review.brief_steps_missing || []).length > 0)
     if (needsFix) {
       try {
-        fix = await agent(fixPrompt(t, p, impl, review), { label: `fix ${p.id}`, phase: 'Fix', model: 'fable', effort: 'high', schema: FIX_SCHEMA })
+        fix = await agent(fixPrompt(t, p, impl, review), { label: `fix ${p.id}`, phase: 'Fix', model: coder, effort: 'high', schema: FIX_SCHEMA })
       } catch (e) {
         fix = null
       }

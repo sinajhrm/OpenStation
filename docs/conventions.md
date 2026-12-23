@@ -27,6 +27,7 @@
 ## Dependencies
 
 - Allowed licenses only: MIT / Apache-2.0 / BSD / ISC / Zlib.
+- The rule behind the list (user, 2026-12-23): everything used to create OpenStation is free for commercial use or written by the project. That covers linked code, embedded data and fonts, and the tools and libraries the build needs. An exception is recorded in [decisions.md](decisions.md) with the licence text read; the recorded ones are the UI library's fonts and Unicode data (OFL-1.1, Ubuntu Font Licence 1.0, Unicode-3.0) and `libfuzzer-sys` (NCSA) for CI-only fuzzing.
 - Every non-trivial new dependency gets a one-line justification in [decisions.md](decisions.md).
 - Heavyweight or exotic dependencies: ask the user first (CLAUDE.md rule 6).
 

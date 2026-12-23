@@ -19,6 +19,10 @@ Written 2026-12-23. A brief must agree with every decision here; where a brief a
 
 ## Decisions of record
 
+**Approved by the user on 2026-12-23:** D1 (`controller-api`), D6 (`netguard`), D8 (system programs on macOS and Linux), D11 (`codec`), D12 (`fuzzkit` and `libfuzzer-sys` for CI-only fuzzing) and D17 (the `log` facade). Where a decision below still reads "pending the user's OK", it is approved and its fallback no longer applies.
+
+**The licensing rule (user, 2026-12-23):** everything used to create OpenStation is free for commercial use or written by the project: linked code, embedded data and fonts, and the tools and libraries the build needs. A package adds nothing whose licence text has not been read for that; the audit and the list of recorded exceptions are in [licences.md](licences.md) once written.
+
 These settle the conflicts and gaps a critic found when it compared the briefs. A brief must agree with every decision here. "Pending the user's OK" means: write the brief for the decision as stated, and keep the fallback as a short, clearly marked alternative so the work can switch without a redesign.
 
 ### New facts since the briefs were researched
@@ -122,5 +126,7 @@ L12. M8-live-1, M8-live-2a and M8-live-2b may run as soon as their dependencies 
 L13. In chains inside one lane, M8-5a4 (chat history) comes before M8-5a3 (slash commands).
 
 L14. Command kinds as built by ENG-1 stand: `simulate` and the commands that move the station's robot are `CmdKind::Controller`, not `Read`. A read-only helper (a subagent, M8-5b1) works on a trial copy of the station, so it may run every `Read` command and, by name, the two commands that run the virtual controller without changing the station: `simulate` and `reach.check`. The helper for that rule lives beside `agent::is_reading`; `is_reading` itself stays `kind == Read`. A brief's test that expects `simulate` to count as reading is corrected to this.
+
+L16 (D32). Smooth on every platform (user, 2026-12-23). A performance budget is checked on every platform CI can run. For the 1M-triangle box (M2-b5): frame times on the optimized build with vsync off on a real GPU, and a budget for the per-frame CPU work that runs as a test on Windows, Linux and macOS. What only a real machine can show stays [UNVERIFIED] for that platform. Code must not take a slower path on one platform without a recorded reason.
 
 L15. The planning-time target of M3-c1 (at most twice the old planner) is read per sample. Paths that the new caps make slower (more samples, near-stops at sharp corners) may take longer in total; the measured worst case is 24 ms for a 200-segment path.
