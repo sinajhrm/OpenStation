@@ -17,7 +17,7 @@ All domain logic lives in UI-agnostic library crates with **zero** rendering or 
 |---|---|
 | `program-ir` | Language-neutral program representation; what all tooling and the interpreter consume |
 | `rapid-core` | RAPID frontend: lexer, parser, semantic checks, formatter; target RobotWare profiles (ADR-009) |
-| `station-model` | Station data model, persistence, versioning, migration |
+| `station-model` | Station data model, persistence, versioning, migration; robot descriptions (the catalog of verified models) and their approximate link shells |
 | `viewport` | UI-agnostic view and interaction math: camera, picking rays, ray–mesh hits, snap modes (ADR-007) |
 | `kine` | Kinematics, motion generation, collision |
 | `virtual-controller` | RAPID interpreter, simulated I/O, execution services |

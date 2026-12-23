@@ -20,12 +20,15 @@
 //! the station convention (mm, Z up). [`scene`]: the station scene graph —
 //! objects with kinds, `f64` poses, parent links, per-object display
 //! properties, a global display override, and targets. The on-disk archive
-//! format lands later in M2.
+//! format lands later in M2. [`robots`]: the catalog of robot descriptions
+//! (link lengths, axis ranges and speeds, home position, each with its
+//! source) that `kine` builds its models from.
 
 pub mod curves;
 pub mod export;
 pub mod import;
 pub mod mesh;
+pub mod robots;
 pub mod sat;
 pub mod scene;
 pub mod shapes;

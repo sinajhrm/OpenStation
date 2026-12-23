@@ -5,7 +5,9 @@
 //! (axes 4–6 intersect there): two shoulder branches (axis 1), two elbow
 //! branches (planar two-link in the arm plane), and two wrist branches
 //! (XYX Euler split of the remaining rotation) give up to eight solutions,
-//! filtered by joint limits.
+//! filtered by joint limits. Where the working range of axis 1, 2, 3 or 5
+//! goes beyond ±180° (the IRB 1200's axis 3 reaches −200°), a solution is
+//! also tried one whole turn away, so a legal posture past ±180° is found.
 //!
 //! `confdata` semantics are verified from the RAPID instructions manual
 //! 3HAC050917-001 rev AC §3.20 (pp. 1649–1654): `cf1`/`cf4`/`cf6` are the
@@ -109,6 +111,9 @@ pub struct IkSolution {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct IkSolutions {
     /// In-limit solutions, deduplicated; axes 4 and 6 wrapped to `[−π, π)`.
+    /// Axes 1, 2, 3 and 5 lie within one turn around zero, except on a
+    /// model whose working range for that axis goes beyond ±180°: there a
+    /// value may be a whole turn further, inside the range.
     pub solutions: Vec<IkSolution>,
     /// True when at least one branch reached the wrist center before limit
     /// filtering — false means the pose is geometrically out of reach.
@@ -249,26 +254,71 @@ pub fn solve_flange_seeded(
     }
 
     for (singular, joints) in raw {
-        if !model.within_limits(&joints) {
-            continue;
+        // Axes 1, 2, 3 and 5 come out of the geometry within one turn
+        // around zero. Where a robot's working range goes further (the
+        // IRB 1200's axis 3 reaches −200°), the same posture a whole turn
+        // away may be the legal one.
+        let [turns1, turns2, turns3, turns5] =
+            [0, 1, 2, 4].map(|axis| turn_variants(joints[axis], &model.limits[axis]));
+        for theta1 in turns1.into_iter().flatten() {
+            for theta2 in turns2.into_iter().flatten() {
+                for theta3 in turns3.into_iter().flatten() {
+                    for theta5 in turns5.into_iter().flatten() {
+                        let candidate = [theta1, theta2, theta3, joints[3], theta5, joints[5]];
+                        push_solution(model, &mut out.solutions, singular, candidate);
+                    }
+                }
+            }
         }
-        let duplicate = out.solutions.iter().any(|s| {
-            s.joints
-                .iter()
-                .zip(joints.iter())
-                .all(|(a, b)| (a - b).abs() < 1e-7)
-        });
-        if duplicate {
-            continue;
-        }
-        let conf = conf_data(model, &joints).unwrap_or_default();
-        out.solutions.push(IkSolution {
-            joints,
-            conf,
-            wrist_singular: singular,
-        });
     }
     Ok(out)
+}
+
+/// The values of one of the axes 1, 2, 3, 5 to try for a raw solution value
+/// `v`.
+///
+/// An axis whose working range stays within ±180° keeps exactly `v`; the
+/// limit check that follows accepts or drops it. This matters at the ends:
+/// axis 1 comes out as exactly +180° for a wrist centre on the negative X
+/// axis, and a shift would add −180° as a second, physically identical
+/// solution on a robot whose axis 1 works ±180°.
+///
+/// An axis whose range goes beyond ±180° gets `v` and `v` one whole turn
+/// either way, each only when it lies in the range.
+fn turn_variants(v: f64, limit: &JointLimit) -> [Option<f64>; 3] {
+    const EPS: f64 = 1e-9;
+    if limit.min >= -PI - EPS && limit.max <= PI + EPS {
+        return [Some(v), None, None];
+    }
+    [v, v - TAU, v + TAU].map(|candidate| limit.contains(candidate).then_some(candidate))
+}
+
+/// Add `joints` to `solutions` when it is within the model's limits and not
+/// already there.
+fn push_solution(
+    model: &RobotModel,
+    solutions: &mut Vec<IkSolution>,
+    wrist_singular: bool,
+    joints: [f64; 6],
+) {
+    if !model.within_limits(&joints) {
+        return;
+    }
+    let duplicate = solutions.iter().any(|s| {
+        s.joints
+            .iter()
+            .zip(joints.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-7)
+    });
+    if duplicate {
+        return;
+    }
+    let conf = conf_data(model, &joints).unwrap_or_default();
+    solutions.push(IkSolution {
+        joints,
+        conf,
+        wrist_singular,
+    });
 }
 
 /// All in-limit solutions for a flange pose; singular splits use 0.
@@ -435,6 +485,7 @@ mod tests {
     use crate::fk::flange_pose;
     use crate::model::RobotModel;
     use proptest::prelude::*;
+    use station_model::robots;
 
     fn pose_distance(a: &Pose, b: &Pose) -> (f64, f64) {
         let dt = (a.translation - b.translation).length();
@@ -561,6 +612,102 @@ mod tests {
     }
 
     #[test]
+    fn irb1200_axis3_below_minus_180_is_solved() {
+        // The IRB 1200's axis 3 works from +70° down to −200°
+        // (3HAC046982-001 rev V p. 56). A posture with axis 3 at −195° is
+        // legal; the planar solution for it comes out as +165°, which is
+        // the same posture one whole turn away and outside the range.
+        let m = RobotModel::from_description(&robots::IRB1200_7_07);
+        let d = f64::to_radians;
+        // Axis 2 at −90°, off its −100° bound.
+        let joints = [0.0, d(-90.0), d(-195.0), 0.0, d(30.0), 0.0];
+        assert!(m.within_limits(&joints));
+        let flange = flange_pose(&m, &joints);
+        let near = |got: &[f64; 6], tol: f64| {
+            got.iter()
+                .zip(joints.iter())
+                .all(|(a, b)| (a - b).abs() < tol)
+        };
+
+        let all = solve_flange(&m, &flange).unwrap();
+        assert!(all.reachable);
+        assert!(
+            all.solutions.iter().any(|s| near(&s.joints, 1e-7)),
+            "axis 3 at -195° is missing from {:?}",
+            all.solutions
+        );
+        for sol in &all.solutions {
+            assert!(m.within_limits(&sol.joints), "{:?}", sol.joints);
+            let (dt, dq) = pose_distance(&flange_pose(&m, &sol.joints), &flange);
+            assert!(dt < 1e-6 && dq < 1e-9, "{:?}: dt={dt} dq={dq}", sol.joints);
+        }
+
+        // The programmed configuration of that posture is honoured from a
+        // seed far away from it.
+        let want = conf_data(&m, &joints).unwrap();
+        let seed = [0.0, 0.0, 0.0, 0.0, 0.5, 0.0];
+        let (sol, matched) = solve_with_conf(&m, &flange, &seed, want).unwrap().unwrap();
+        assert_eq!(matched, ConfMatch::Exact);
+        assert_eq!(sol.conf, want);
+        assert!(near(&sol.joints, 1e-6), "{:?}", sol.joints);
+
+        // Seeded with the posture itself, the nearest solution is it.
+        let sol = nearest_to_seed(&m, &flange, &joints).unwrap().unwrap();
+        assert!(near(&sol.joints, 1e-6), "{:?}", sol.joints);
+        assert_eq!(sol.conf, want);
+    }
+
+    #[test]
+    fn irb4600_solutions_unchanged_on_the_axis1_seam() {
+        // A wrist centre exactly on the negative X axis: axis 1 comes out
+        // as exactly ±180°, the very end of the IRB 4600's axis-1 range.
+        // Shifting such a value by a whole turn would add the other end of
+        // the range as a second, physically identical solution; ranges that
+        // stay within ±180° must therefore be left alone.
+        let m = RobotModel::irb4600_40_255();
+        // The flange looks along world −X (a rotation about Y only, so the
+        // wrist centre, d6 = 135 behind the flange, has y exactly 0).
+        let flange = Pose {
+            translation: DVec3::new(-1500.0, 0.0, 1000.0),
+            rotation: glam::DQuat::from_rotation_y(-std::f64::consts::FRAC_PI_2),
+        };
+        let w = flange.translation - 135.0 * (flange.rotation.normalize() * DVec3::Z);
+        assert!(w.y == 0.0 && w.x < -1000.0, "wrist centre {w}");
+
+        let all = solve_flange(&m, &flange).unwrap();
+        let on_seam = all
+            .solutions
+            .iter()
+            .filter(|s| (s.joints[0].abs() - PI).abs() < 1e-12)
+            .count();
+        assert!(on_seam > 0, "no solution with axis 1 at ±180°");
+        // The counts the solver gave before whole-turn shifts existed.
+        assert_eq!((all.solutions.len(), on_seam), SEAM_COUNTS);
+        for (i, a) in all.solutions.iter().enumerate() {
+            let (dt, dq) = pose_distance(&flange_pose(&m, &a.joints), &flange);
+            assert!(dt < 1e-6 && dq < 1e-9, "{:?}: dt={dt} dq={dq}", a.joints);
+            for b in &all.solutions[i + 1..] {
+                let same_posture = a
+                    .joints
+                    .iter()
+                    .zip(b.joints.iter())
+                    .all(|(x, y)| wrap_angle(x - y).abs() < 1e-6);
+                assert!(
+                    !same_posture,
+                    "{:?} and {:?} are the same posture",
+                    a.joints, b.joints
+                );
+            }
+        }
+    }
+
+    /// (solutions, solutions with axis 1 at ±180°) for the pose of
+    /// `irb4600_solutions_unchanged_on_the_axis1_seam`, measured on the
+    /// solver as it was before whole-turn shifts. Without the ±180° guard
+    /// in `turn_variants` the pair becomes (6, 4).
+    const SEAM_COUNTS: (usize, usize) = (4, 2);
+
+    #[test]
     fn out_of_reach_reported() {
         let m = RobotModel::irb4600_40_255();
         let pose = Pose {
@@ -628,6 +775,43 @@ mod tests {
             // Seeded with the generating joints, the solver returns them.
             for (a, b) in sol.joints.iter().zip(joints.iter()) {
                 prop_assert!((a - b).abs() < 1e-6, "{:?} vs {joints:?}", sol.joints);
+            }
+        }
+
+        // The same round trip for every robot of the catalog
+        // (`station_model::robots`): a model, then a posture anywhere in
+        // that model's working ranges, 0.1° inside each end.
+        #[test]
+        fn ik_round_trip_every_catalog_model(
+            index in 0..robots::catalog().len(),
+            unit in prop::array::uniform6(0.0f64..1.0),
+        ) {
+            let d = &robots::catalog()[index];
+            let m = RobotModel::from_description(d);
+            let margin = f64::to_radians(0.1);
+            let mut joints = [0.0; 6];
+            for (i, joint) in joints.iter_mut().enumerate() {
+                let limit = m.limits[i];
+                *joint = limit.min + margin + unit[i] * (limit.max - limit.min - 2.0 * margin);
+            }
+            prop_assert!(m.within_limits(&joints));
+            let pose = flange_pose(&m, &joints);
+            let sol = nearest_to_seed(&m, &pose, &joints).unwrap();
+            prop_assert!(sol.is_some(), "{}: no solution for {joints:?}", d.name);
+            let sol = sol.unwrap();
+            prop_assert!(m.within_limits(&sol.joints), "{}: {:?}", d.name, sol.joints);
+            let back = flange_pose(&m, &sol.joints);
+            let (dt, dq) = pose_distance(&pose, &back);
+            prop_assert!(dt < 0.01, "{}: translation error {dt} mm", d.name);
+            prop_assert!(dq < f64::to_radians(0.01), "{}: rotation error {dq} rad", d.name);
+            // Seeded with the generating joints, the solver returns them.
+            for (a, b) in sol.joints.iter().zip(joints.iter()) {
+                prop_assert!(
+                    (a - b).abs() < 1e-6,
+                    "{}: {:?} vs {joints:?}",
+                    d.name,
+                    sol.joints
+                );
             }
         }
     }

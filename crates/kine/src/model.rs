@@ -1,10 +1,13 @@
 //! Robot model data: joint axes, limits, speeds — verified constants only.
 //!
-//! Every number in a built-in model cites its source document per
-//! `docs/references.md`. Anything not verifiable is marked `// ASSUMPTION:`
-//! and logged in `docs/decisions.md`.
+//! The numbers of the built-in robots live in the robot catalog,
+//! [`station_model::robots`], each next to its source document per
+//! `docs/references.md`; [`RobotModel::from_description`] turns a catalog
+//! entry into the kinematic model. Anything not verifiable is marked
+//! `// ASSUMPTION:` and logged in `docs/decisions.md`.
 
 use glam::{DQuat, DVec3};
+use station_model::robots::{self, RobotDescription};
 use station_model::scene::Pose;
 
 /// One revolute joint at the zero (calibration) pose, in the robot base frame.
@@ -206,7 +209,40 @@ impl RobotModel {
         self.limits[axis].max_speed / 0.25
     }
 
-    /// IRB 4600-40/2.55 (40 kg payload, 2.55 m reach) on IRC5.
+    /// The model of a robot from the catalog
+    /// ([`station_model::robots`]): the description's link lengths, working
+    /// ranges (degrees to radians), axis speeds and maximum TCP acceleration
+    /// (m/s² to mm/s²), with the axis conventions of
+    /// [`RobotModel::offset_spherical_wrist`]. The model's name is the
+    /// description's [`RobotDescription::name`].
+    ///
+    /// Every catalog robot is an offset-spherical-wrist arm, so every one
+    /// inherits the open assumptions of that constructor and of this crate:
+    /// A14 (sign of axes 4 and 6), A16 (flange frame), A17 (`cfx` mapping in
+    /// [`crate::ik::conf_data`]) and A25 (axis ramps, [`Self::axis_accel`]).
+    /// They were logged for the IRB 4600-40/2.55 and hold for all catalog
+    /// models until a controller settles them (`docs/decisions.md`).
+    #[must_use]
+    pub fn from_description(d: &RobotDescription) -> Self {
+        let links = OffsetWristParams {
+            d1: d.links.d1,
+            a1: d.links.a1,
+            a2: d.links.a2,
+            a3: d.links.a3,
+            d4: d.links.d4,
+            d6: d.links.d6,
+        };
+        let limits = d.axes.map(|axis| JointLimit {
+            min: axis.min_deg.to_radians(),
+            max: axis.max_deg.to_radians(),
+            max_speed: axis.max_speed_deg_s.to_radians(),
+        });
+        Self::offset_spherical_wrist(d.name, links, limits, d.max_tcp_accel_m_s2 * 1000.0)
+    }
+
+    /// IRB 4600-40/2.55 (40 kg payload, 2.55 m reach) on IRC5: the model of
+    /// [`robots::IRB4600_40_255`], kept as a shorthand for the many callers
+    /// that predate the catalog.
     ///
     /// Sources — ABB Product Specification IRB 4600, 3HAC032885-001 rev AK
     /// (reference log in `docs/decisions.md`):
@@ -222,48 +258,7 @@ impl RobotModel {
     ///   49 m/s² (§1.5.5 p. 51; the table's value for the -40/2.55).
     #[must_use]
     pub fn irb4600_40_255() -> Self {
-        let deg = f64::to_radians;
-        let p = OffsetWristParams {
-            d1: 495.0,
-            a1: 175.0,
-            a2: 1095.0,
-            a3: 175.0,
-            d4: 1270.0,
-            d6: 135.0,
-        };
-        let limits = [
-            JointLimit {
-                min: deg(-180.0),
-                max: deg(180.0),
-                max_speed: deg(175.0),
-            },
-            JointLimit {
-                min: deg(-90.0),
-                max: deg(150.0),
-                max_speed: deg(175.0),
-            },
-            JointLimit {
-                min: deg(-180.0),
-                max: deg(75.0),
-                max_speed: deg(175.0),
-            },
-            JointLimit {
-                min: deg(-400.0),
-                max: deg(400.0),
-                max_speed: deg(250.0),
-            },
-            JointLimit {
-                min: deg(-125.0),
-                max: deg(120.0),
-                max_speed: deg(250.0),
-            },
-            JointLimit {
-                min: deg(-400.0),
-                max: deg(400.0),
-                max_speed: deg(360.0),
-            },
-        ];
-        Self::offset_spherical_wrist("IRB 4600-40/2.55", p, limits, 49_000.0)
+        Self::from_description(&robots::IRB4600_40_255)
     }
 
     /// The family parameters when this model is an offset-spherical-wrist
@@ -301,6 +296,139 @@ mod tests {
         assert!((p.d1 + p.a2 + l2 - 2872.0).abs() < 0.5, "dim A");
         assert!((p.a2 + l2 - p.a1 - 2202.0).abs() < 0.5, "dim E");
         assert!((p.a1 + p.a2 + l2 - 2552.0).abs() < 0.5, "dim F");
+    }
+
+    #[test]
+    fn from_description_reproduces_irb4600_40_255_bit_for_bit() {
+        // The literals below are the IRB 4600-40/2.55 constructor as it was
+        // written before the catalog existed. The model built from the
+        // catalog entry must equal it in every bit, so no caller of
+        // `irb4600_40_255()` sees a different robot.
+        let deg = f64::to_radians;
+        let p = OffsetWristParams {
+            d1: 495.0,
+            a1: 175.0,
+            a2: 1095.0,
+            a3: 175.0,
+            d4: 1270.0,
+            d6: 135.0,
+        };
+        let limit = |min: f64, max: f64, speed: f64| JointLimit {
+            min: deg(min),
+            max: deg(max),
+            max_speed: deg(speed),
+        };
+        let limits = [
+            limit(-180.0, 180.0, 175.0),
+            limit(-90.0, 150.0, 175.0),
+            limit(-180.0, 75.0, 175.0),
+            limit(-400.0, 400.0, 250.0),
+            limit(-125.0, 120.0, 250.0),
+            limit(-400.0, 400.0, 360.0),
+        ];
+        let want = RobotModel::offset_spherical_wrist("IRB 4600-40/2.55", p, limits, 49_000.0);
+        let got = RobotModel::from_description(&robots::IRB4600_40_255);
+
+        let vec_bits = |v: DVec3| v.to_array().map(f64::to_bits);
+        assert_eq!(got.name, "IRB 4600-40/2.55");
+        for i in 0..6 {
+            assert_eq!(
+                vec_bits(got.joints[i].direction),
+                vec_bits(want.joints[i].direction),
+                "axis {} direction",
+                i + 1
+            );
+            assert_eq!(
+                vec_bits(got.joints[i].anchor),
+                vec_bits(want.joints[i].anchor),
+                "axis {} anchor",
+                i + 1
+            );
+            let (g, w) = (got.limits[i], want.limits[i]);
+            assert_eq!(g.min.to_bits(), w.min.to_bits(), "axis {} min", i + 1);
+            assert_eq!(g.max.to_bits(), w.max.to_bits(), "axis {} max", i + 1);
+            assert_eq!(
+                g.max_speed.to_bits(),
+                w.max_speed.to_bits(),
+                "axis {} speed",
+                i + 1
+            );
+        }
+        assert_eq!(
+            vec_bits(got.flange_zero.translation),
+            vec_bits(want.flange_zero.translation)
+        );
+        assert_eq!(
+            got.flange_zero.rotation.to_array().map(f64::to_bits),
+            want.flange_zero.rotation.to_array().map(f64::to_bits)
+        );
+        let Family::OffsetSphericalWrist(g) = got.family;
+        for (name, g, w) in [
+            ("d1", g.d1, 495.0_f64),
+            ("a1", g.a1, 175.0),
+            ("a2", g.a2, 1095.0),
+            ("a3", g.a3, 175.0),
+            ("d4", g.d4, 1270.0),
+            ("d6", g.d6, 135.0),
+        ] {
+            assert_eq!(g.to_bits(), w.to_bits(), "{name}");
+        }
+        assert_eq!(got.max_tcp_accel.to_bits(), 49_000.0_f64.to_bits());
+        // And the shorthand is that same model.
+        assert_eq!(RobotModel::irb4600_40_255(), want);
+    }
+
+    #[test]
+    fn from_description_converts_units_for_every_catalog_model() {
+        for d in robots::catalog() {
+            let m = RobotModel::from_description(d);
+            assert_eq!(m.name, d.name);
+            let p = m.offset_wrist_params().unwrap();
+            assert_eq!(
+                (p.d1, p.a1, p.a2, p.a3, p.d4, p.d6),
+                (
+                    d.links.d1, d.links.a1, d.links.a2, d.links.a3, d.links.d4, d.links.d6
+                ),
+                "{}",
+                d.name
+            );
+            for (limit, axis) in m.limits.iter().zip(d.axes.iter()) {
+                assert!((limit.min.to_degrees() - axis.min_deg).abs() < 1e-9);
+                assert!((limit.max.to_degrees() - axis.max_deg).abs() < 1e-9);
+                assert!((limit.max_speed.to_degrees() - axis.max_speed_deg_s).abs() < 1e-9);
+            }
+            // m/s² in the catalog, mm/s² in the model.
+            assert!((m.max_tcp_accel - d.max_tcp_accel_m_s2 * 1000.0).abs() < 1e-9);
+            assert!(m.max_tcp_accel >= 35_000.0, "{}", d.name);
+            // The home position is a legal posture of the model.
+            assert!(
+                m.within_limits(&d.home_deg.map(f64::to_radians)),
+                "{}",
+                d.name
+            );
+        }
+    }
+
+    #[test]
+    fn irb4600_variants_match_working_range_table() {
+        // 3HAC032885-001 rev AK p. 63, working range of the wrist centre:
+        // positions A, E and F per variant (mm). With L2 = √(a3² + d4²):
+        // A = d1 + a2 + L2, E = a2 + L2 − a1, F = a1 + a2 + L2. The table is
+        // an independent source for the drawing's link lengths.
+        let table = [
+            (&robots::IRB4600_60_205, 2371.0, 1701.0, 2051.0),
+            (&robots::IRB4600_45_205, 2371.0, 1701.0, 2051.0),
+            (&robots::IRB4600_40_255, 2872.0, 2202.0, 2552.0),
+            (&robots::IRB4600_20_250, 2833.0, 2163.0, 2513.0),
+        ];
+        for (d, a, e, f) in table {
+            let model = RobotModel::from_description(d);
+            let p = model.offset_wrist_params().unwrap();
+            let l2 = p.l2();
+            assert!((p.d1 + p.a2 + l2 - a).abs() < 0.5, "{} dim A", d.name);
+            assert!((p.a2 + l2 - p.a1 - e).abs() < 0.5, "{} dim E", d.name);
+            assert!((p.a1 + p.a2 + l2 - f).abs() < 0.5, "{} dim F", d.name);
+        }
     }
 
     #[test]

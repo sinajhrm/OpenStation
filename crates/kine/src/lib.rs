@@ -28,11 +28,15 @@
 //!
 //! # M3 status
 //!
-//! [`model`]: joint axes, limits, speeds, verified TCP acceleration;
-//! IRB 4600-40/2.55 data.
+//! [`model`]: joint axes, limits, speeds, verified TCP acceleration. The
+//! robots' numbers are data in the robot catalog,
+//! [`station_model::robots`] (IRB 1200-7/0.7 and -5/0.9; IRB 4600-60/2.05,
+//! -45/2.05, -40/2.55 and -20/2.50);
+//! [`model::RobotModel::from_description`] builds the model of any entry.
 //! [`fk`]: product-of-exponentials forward kinematics and per-link poses.
 //! [`ik`]: closed-form inverse kinematics (8 branches), RAPID `confdata`,
-//! singularity reporting, seed-nearest selection with axis-4/6 turns.
+//! singularity reporting, seed-nearest selection with axis-4/6 turns, and
+//! whole-turn shifts for axes whose working range goes beyond ±180°.
 //! [`motion`]: synchronized joint moves and single-line TCP moves with
 //! trapezoidal speed profiles.
 //! [`path`]: multi-segment TCP paths — lines, MoveC arcs, fly-by corner
