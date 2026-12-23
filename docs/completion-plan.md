@@ -41,12 +41,12 @@ Recorded in decisions.md, "User decisions on the plan".
 | Licence exceptions: the UI library's fonts and Unicode data (OFL-1.1, Ubuntu Font Licence 1.0, Unicode-3.0); `libfuzzer-sys` (NCSA) for CI-only fuzzing | Accepted. The rule: everything used to create the software is free for commercial use or written by the project |
 | Readings of acceptance text | Left to the project, with the requirement that the software performs smoothly on every platform (see decisions.md for each reading) |
 | The tool's turn next to a very short move (A-M3-3 item 5) | Kept as built |
+| The project's licence | Stays dual: MIT or Apache-2.0 |
 
 Still open for the user:
 
 | Decision | Recommended | Needed from |
 |---|---|---|
-| The project's licence: stay "MIT OR Apache-2.0", or Apache-2.0 only like the `LICENSE` file created on GitHub | Keep both, as Cargo.toml declares | REL-b1b |
 | Installer choices and names (a per-user Windows installer, unsigned 0.1.0, macOS arm64 first; publisher and maintainer names) | The GitHub account and its no-reply address | REL-b1b, REL-b2 |
 | Whatever the licence audit finds that does not meet the rule (for example the Microsoft libraries the Windows build links) | In `plan/licences.md` when the audit is checked | LIC packages |
 ## The packages
