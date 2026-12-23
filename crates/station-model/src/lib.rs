@@ -22,7 +22,9 @@
 //! properties, a global display override, and targets. The on-disk archive
 //! format lands later in M2. [`robots`]: the catalog of robot descriptions
 //! (link lengths, axis ranges and speeds, home position, each with its
-//! source) that `kine` builds its models from.
+//! source) that `kine` builds its models from, and the approximate link
+//! shapes generated from a description (not the maker's CAD): convex pieces
+//! per link and their merge into one mesh per link.
 
 pub mod curves;
 pub mod export;

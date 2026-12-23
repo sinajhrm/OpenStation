@@ -18,13 +18,30 @@
 //!   revision AK.
 //!
 //! What is not from those documents is marked `ASSUMPTION` below: the home
-//! position, the cosmetic [`ShellSpec`] envelopes and the way a backup's
-//! product line names a robot.
+//! position, the cosmetic [`ShellSpec`] envelopes, the link shapes drawn
+//! from them and the way a backup's product line names a robot.
 //!
 //! Not listed, on purpose: the IRB 1200-7/0.9 (PS IRB 1200 pp. 12, 39, 40
 //! name it, but the document gives no dimension drawing, working range, speed
 //! or acceleration for it) and the IRB 1200 Hygienic option (PS IRB 1200
 //! p. 24: a longer flange; pp. 56, 60: other axis-5 range and speeds).
+//!
+//! # Link shapes
+//!
+//! The shapes a robot is drawn with are **approximations, not ABB CAD**: no
+//! maker's geometry is bundled. They are generated from a description alone
+//! (its [`ArmLinks`] and its [`ShellSpec`]): boxes, cylinders and cone
+//! frustums placed on the joints, with radii chosen by OpenStation. Whatever
+//! shows them or measures against them must say that they are approximate.
+//!
+//! - [`shell_pieces`] gives, for the base and each of the six links, the
+//!   separate solids the link is made of. Every piece is convex, which is
+//!   what a collision check needs.
+//! - [`shells`] merges each link's pieces into one mesh, for display and
+//!   picking. It adds no geometry of its own.
+
+use crate::mesh::Mesh;
+use glam::{DVec3, Mat4, Vec3};
 
 /// Link lengths of an offset-spherical-wrist arm at the zero (calibration)
 /// pose, in mm. The meaning of each length is that of
@@ -89,8 +106,8 @@ pub struct Source {
     pub accel: &'static str,
 }
 
-/// The envelope the approximate link shells are drawn from, in mm, robot base
-/// frame, zero pose.
+/// The envelope the approximate link shells ([`shell_pieces`], [`shells`])
+/// are drawn from, in mm, robot base frame, zero pose.
 ///
 /// **Cosmetic, and not ABB geometry.** The overall sizes (base footprint,
 /// housing height and rear) are dimension lines of the product
@@ -632,10 +649,270 @@ fn longest_name_in<'a>(
     best
 }
 
+/// Sides of every round shell piece (cylinders and cone frustums).
+const SHELL_SEGMENTS: u32 = 28;
+
+/// A box piece between two corners. A corner that is not a finite number
+/// as the `f32` a mesh stores (possible only for a description that is not
+/// from the catalog) becomes the origin, so a piece never carries a
+/// non-finite vertex: a box's vertices are its corners' own coordinates,
+/// nothing is computed from them.
+fn shell_box(min: DVec3, max: DVec3) -> Mesh {
+    let finite = |v: DVec3| {
+        let v = v.as_vec3();
+        if v.is_finite() { v } else { Vec3::ZERO }
+    };
+    Mesh::cuboid(finite(min), finite(max))
+}
+
+/// A round piece from `p0` (radius `r0`) to `p1` (radius `r1`): a cylinder
+/// when the radii are equal, a cone frustum otherwise.
+///
+/// A piece never carries a non-finite vertex. [`Mesh::capped_cylinder`]
+/// replaces non-finite input by small finite values, but finite input can
+/// still overflow inside it (ends 4e38 apart, or a length whose square is
+/// past the largest `f32`, from about 1.8e19). A piece that comes out with a
+/// non-finite vertex is replaced by a 1 mm stand-in at the origin with the
+/// same number of vertices and triangles. Like the box's rule this is
+/// possible only for a description that is not from the catalog.
+fn shell_round(p0: DVec3, r0: f64, p1: DVec3, r1: f64) -> Mesh {
+    // Millimetre sizes of a robot: far inside the range of f32.
+    #[allow(clippy::cast_possible_truncation)]
+    let (r0, r1) = (r0 as f32, r1 as f32);
+    let piece = Mesh::capped_cylinder(p0.as_vec3(), p1.as_vec3(), r0, r1, SHELL_SEGMENTS);
+    if piece.positions().iter().all(|p| p.is_finite()) {
+        piece
+    } else {
+        Mesh::capped_cylinder(Vec3::ZERO, Vec3::Z, 0.5, 0.5, SHELL_SEGMENTS)
+    }
+}
+
+/// A cylinder of radius `r` along Y, centred on `centre`, reaching
+/// `half_len` to each side: the housing of a joint that turns about Y.
+fn shell_drum(centre: DVec3, half_len: f64, r: f64) -> Mesh {
+    let half = DVec3::new(0.0, half_len, 0.0);
+    shell_round(centre - half, r, centre + half, r)
+}
+
+/// The convex pieces of the seven approximate shells of a robot: entry 0 is
+/// the base, entries 1 to 6 are links 1 to 6. Every piece is one box, one
+/// cylinder or one cone frustum, so every piece is convex; pieces of one link
+/// may overlap each other.
+///
+/// The pieces stand at the zero pose in the robot's base frame (mm), so the
+/// transform of link *i* at any pose (`kine::fk::link_transforms`) places
+/// entry *i* directly.
+///
+/// **Approximations, not ABB CAD.** Everything is placed from the
+/// description's [`ArmLinks`] and [`ShellSpec`] alone; the proportions
+/// written in this function (how long a housing is, how thick the flange) are
+/// OpenStation's own choices. What the shapes do keep from the description:
+/// the foot plate's footprint, the top and the rear of the upper-arm housing,
+/// each joint inside the links it connects, and the flange face exactly at
+/// `a1 + d4 + d6`.
+///
+/// Collision checks use these pieces; [`shells`] merges them for display.
+// ASSUMPTION: the link shapes are OpenStation's approximations
+// (docs/decisions.md), drawn from the overall dimensions of the product
+// specifications' drawings. They are cosmetic: a contact found against them
+// is approximate.
+#[must_use]
+pub fn shell_pieces(d: &RobotDescription) -> [Vec<Mesh>; 7] {
+    let (l, s) = (d.links, d.shell);
+    let at = DVec3::new;
+
+    // The arm's landmarks at the zero pose; all of them lie in the plane
+    // y = 0.
+    let x2 = l.a1; // axes 2 and 3 (both along Y)
+    let z2 = l.d1; // axis 2
+    let z3 = z2 + l.a2; // axis 3
+    let z4 = z3 + l.a3; // the axis-4 line, the wrist centre and the flange
+    let x_roll = x2 + 0.25 * l.d4; // the housing ends, the rolling forearm begins
+    let x_wrist = x2 + l.d4; // the wrist centre (axis 5)
+    let x_flange = x_wrist + l.d6; // the mounting-flange face
+    let pedestal_top = z2 - s.shoulder_r; // the base ends, link 1 begins
+    let fork_rear = x_wrist - 1.8 * s.wrist_r;
+    let tube_end = x_wrist - 1.2 * s.wrist_r;
+    let fork_half_z = 0.75 * s.wrist_r;
+    let stub_end = x_wrist + 0.8 * l.d6; // link 5 ends, link 6 begins
+    let disc_rear = x_wrist + 0.9 * l.d6;
+
+    let base = vec![
+        // The foot plate: the drawing's footprint.
+        shell_box(
+            at(s.base_min_x, -s.base_half_y, 0.0),
+            at(s.base_max_x, s.base_half_y, s.foot_h),
+        ),
+        // The pedestal up to the joint of axis 1, starting just inside the
+        // foot plate.
+        shell_round(
+            at(0.0, 0.0, s.foot_h - 10.0),
+            1.3 * s.turret_r,
+            at(0.0, 0.0, pedestal_top),
+            s.turret_r,
+        ),
+    ];
+
+    // Link 1 turns about Z (axis 1) and carries axis 2.
+    let link1 = vec![
+        // The turret on the pedestal.
+        shell_round(
+            at(0.0, 0.0, pedestal_top),
+            s.turret_r,
+            at(0.0, 0.0, z2 + 0.4 * s.shoulder_r),
+            s.turret_r,
+        ),
+        // The shoulder housing around axis 2. With a1 = 0 it sits on the
+        // turret's own axis.
+        shell_drum(at(x2, 0.0, z2), 1.35 * s.shoulder_r, s.shoulder_r),
+        // The carrier that joins the two.
+        shell_box(
+            at(
+                -0.2 * s.turret_r,
+                -1.18 * s.shoulder_r,
+                z2 - 0.68 * s.shoulder_r,
+            ),
+            at(
+                x2 + 0.9 * s.shoulder_r,
+                1.18 * s.shoulder_r,
+                z2 + 0.64 * s.shoulder_r,
+            ),
+        ),
+    ];
+
+    // Link 2, the lower arm, swings about axis 2 and carries axis 3.
+    let link2 = vec![
+        // Its hub on axis 2.
+        shell_drum(at(x2, 0.0, z2), 1.1 * s.shoulder_r, 0.75 * s.shoulder_r),
+        // The arm itself, from axis 2 up to axis 3.
+        shell_round(
+            at(x2, 0.0, z2),
+            s.lower_arm_r.0,
+            at(x2, 0.0, z3),
+            s.lower_arm_r.1,
+        ),
+        // Its hub on axis 3.
+        shell_drum(at(x2, 0.0, z3), 1.23 * s.elbow_r, 0.85 * s.elbow_r),
+    ];
+
+    // Link 3 swings about axis 3 and carries the axis-4 line.
+    let link3 = vec![
+        // The elbow housing around axis 3.
+        shell_drum(at(x2, 0.0, z3), 1.36 * s.elbow_r, s.elbow_r),
+        // The upper-arm housing: from the drawing's housing rear to where the
+        // forearm begins to roll, from axis 3 up to the drawing's overall
+        // height.
+        shell_box(
+            at(s.housing_rear_x, -s.elbow_r, z3),
+            at(x_roll, s.elbow_r, s.housing_top_z),
+        ),
+        // The collar the forearm turns in, on the axis-4 line.
+        shell_round(
+            at(x2 + 0.15 * l.d4, 0.0, z4),
+            1.03 * s.forearm_r.0,
+            at(x_roll + 0.35 * s.forearm_r.0, 0.0, z4),
+            1.03 * s.forearm_r.0,
+        ),
+    ];
+
+    // Link 4, the forearm, rolls about the axis-4 line and carries the wrist
+    // fork around axis 5.
+    let link4 = vec![
+        // The forearm tube.
+        shell_round(
+            at(x_roll, 0.0, z4),
+            s.forearm_r.0,
+            at(tube_end, 0.0, z4),
+            s.forearm_r.1,
+        ),
+        // The back of the fork, across the end of the tube: it joins the two
+        // plates to the tube.
+        shell_box(
+            at(fork_rear, -1.3 * s.wrist_r, z4 - fork_half_z),
+            at(tube_end, 1.3 * s.wrist_r, z4 + fork_half_z),
+        ),
+        // The two plates of the fork, one on each side of the wrist drum.
+        shell_box(
+            at(fork_rear, -1.3 * s.wrist_r, z4 - fork_half_z),
+            at(
+                x_wrist + 0.1 * s.wrist_r,
+                -0.9 * s.wrist_r,
+                z4 + fork_half_z,
+            ),
+        ),
+        shell_box(
+            at(fork_rear, 0.9 * s.wrist_r, z4 - fork_half_z),
+            at(x_wrist + 0.1 * s.wrist_r, 1.3 * s.wrist_r, z4 + fork_half_z),
+        ),
+    ];
+
+    // Link 5 bends about axis 5 at the wrist centre.
+    let link5 = vec![
+        // The drum between the fork's plates.
+        shell_drum(at(x_wrist, 0.0, z4), 0.7 * s.wrist_r, s.wrist_r),
+        // The stub towards the flange.
+        shell_round(
+            at(x_wrist, 0.0, z4),
+            0.72 * s.wrist_r,
+            at(stub_end, 0.0, z4),
+            0.72 * s.wrist_r,
+        ),
+    ];
+
+    // Link 6 turns about axis 6 and ends in the mounting flange.
+    let link6 = vec![
+        // The hub.
+        shell_round(
+            at(stub_end, 0.0, z4),
+            0.72 * s.flange_r,
+            at(disc_rear, 0.0, z4),
+            0.72 * s.flange_r,
+        ),
+        // The flange disc; its front face is the mounting-flange face.
+        shell_round(
+            at(disc_rear, 0.0, z4),
+            s.flange_r,
+            at(x_flange, 0.0, z4),
+            s.flange_r,
+        ),
+    ];
+
+    [base, link1, link2, link3, link4, link5, link6]
+}
+
+/// The seven approximate shells of a robot (entry 0 the base, entries 1 to 6
+/// links 1 to 6), each one mesh: the link's [`shell_pieces`] merged in their
+/// order, with nothing added and nothing moved. Display and picking use
+/// these.
+///
+/// Like the pieces they are **approximations, not ABB CAD**, at the zero pose
+/// in the robot's base frame.
+#[must_use]
+pub fn shells(d: &RobotDescription) -> [Mesh; 7] {
+    shell_pieces(d).map(|pieces| merge_pieces(&pieces))
+}
+
+/// One mesh holding `pieces` in order. A piece that cannot be appended ends
+/// the merge, and what was merged until then is returned: a shell may come
+/// out incomplete, the call never fails.
+fn merge_pieces(pieces: &[Mesh]) -> Mesh {
+    let mut shell = Mesh::default();
+    for piece in pieces {
+        // Appending fails only for more vertices than a u32 index holds or
+        // for a non-finite vertex; a handful of pieces from `shell_box` and
+        // `shell_round`, which are always finite, has neither.
+        if shell.append_transformed(piece, Mat4::IDENTITY).is_err() {
+            break;
+        }
+    }
+    shell
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::mesh::Aabb;
 
     /// "IRB 1200-7/0.7" -> (7.0, 0.7).
     fn payload_and_reach_in(name: &str) -> (f64, f64) {
@@ -888,6 +1165,542 @@ mod tests {
                 s.flange_r,
             ] {
                 assert!(r > 0.0 && r < l.a2, "{}: radius {r}", d.name);
+            }
+        }
+    }
+
+    // ---- the approximate shells -------------------------------------------
+
+    /// The landmarks the shells are placed on, written out again from the
+    /// link lengths: the anchors of axes 2 and 3, the point on the axis-4
+    /// line where the forearm begins to roll, the wrist centre, and x of
+    /// the flange face.
+    struct Landmarks {
+        axis2: DVec3,
+        axis3: DVec3,
+        roll_start: DVec3,
+        wrist: DVec3,
+        flange_x: f64,
+    }
+
+    fn landmarks(d: &RobotDescription) -> Landmarks {
+        let l = d.links;
+        let z4 = l.d1 + l.a2 + l.a3;
+        Landmarks {
+            axis2: DVec3::new(l.a1, 0.0, l.d1),
+            axis3: DVec3::new(l.a1, 0.0, l.d1 + l.a2),
+            roll_start: DVec3::new(l.a1 + 0.25 * l.d4, 0.0, z4),
+            wrist: DVec3::new(l.a1 + l.d4, 0.0, z4),
+            flange_x: l.a1 + l.d4 + l.d6,
+        }
+    }
+
+    fn bounds_of(m: &Mesh) -> Aabb {
+        m.bounds().expect("a shell mesh has vertices")
+    }
+
+    fn union_of<'a>(meshes: impl IntoIterator<Item = &'a Mesh>) -> Aabb {
+        meshes
+            .into_iter()
+            .map(bounds_of)
+            .reduce(Aabb::union)
+            .expect("at least one mesh")
+    }
+
+    /// `p` lies inside `b`, at least `margin` mm away from every face.
+    fn holds(b: Aabb, p: DVec3, margin: f64) -> bool {
+        let (min, max) = (b.min.as_dvec3(), b.max.as_dvec3());
+        (0..3).all(|k| min[k] + margin <= p[k] && p[k] <= max[k] - margin)
+    }
+
+    /// The boxes share no point (touching counts as sharing).
+    fn apart(a: Aabb, b: Aabb) -> bool {
+        (0..3).any(|k| a.max[k] < b.min[k] || b.max[k] < a.min[k])
+    }
+
+    /// Why `m` is not a convex solid, or `Ok`: for the plane of every
+    /// triangle, every vertex of the mesh lies on one side of it within
+    /// 1e-3 mm, whichever way the triangle is wound. Computed in `f64` from
+    /// the mesh's `f32` vertices.
+    fn convex_check(m: &Mesh) -> Result<(), String> {
+        const FLAT_MM: f64 = 1e-3;
+        let points: Vec<DVec3> = m.positions().iter().map(|p| p.as_dvec3()).collect();
+        for (i, tri) in m.triangles().iter().enumerate() {
+            let [a, b, c] = (*tri).map(|v| points[v as usize]);
+            let normal = (b - a).cross(c - a);
+            if normal.length() < 1e-6 {
+                return Err(format!("triangle {i} has no area"));
+            }
+            let normal = normal.normalize();
+            let (mut below, mut above) = (0.0_f64, 0.0_f64);
+            for p in &points {
+                let h = normal.dot(*p - a);
+                below = below.min(h);
+                above = above.max(h);
+            }
+            if below < -FLAT_MM && above > FLAT_MM {
+                return Err(format!(
+                    "triangle {i} has vertices on both sides of its plane \
+                     ({below:.4} mm and {above:.4} mm)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Volume enclosed by the mesh, positive when its triangles face outward.
+    fn signed_volume(m: &Mesh) -> f64 {
+        (0..m.triangle_count())
+            .filter_map(|i| m.triangle(i))
+            .map(|t| {
+                let [a, b, c] = t.map(|p| p.as_dvec3());
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum()
+    }
+
+    #[test]
+    fn shells_are_finite_and_bounded() {
+        for d in catalog() {
+            let shells = shells(d);
+            for (i, shell) in shells.iter().enumerate() {
+                assert!(shell.triangle_count() > 0, "{} shell {i} is empty", d.name);
+                assert!(
+                    shell.positions().iter().all(|p| p.is_finite()),
+                    "{} shell {i} has a non-finite vertex",
+                    d.name
+                );
+            }
+            let all = union_of(&shells);
+            let (min, max) = (all.min.as_dvec3(), all.max.as_dvec3());
+            let (s, at) = (d.shell, landmarks(d));
+
+            // Nothing below the mounting surface; the foot stands on it.
+            assert!(min.z >= 0.0, "{}: lowest z {}", d.name, min.z);
+            assert!(min.z < 1e-3, "{}: the foot floats at z {}", d.name, min.z);
+            // The foremost point is the flange face, exactly.
+            assert!(
+                (max.x - at.flange_x).abs() < 1e-3,
+                "{}: foremost x {} against the flange face {}",
+                d.name,
+                max.x,
+                at.flange_x
+            );
+            // Nothing above the drawing's overall height, and the housing
+            // reaches it.
+            assert!(max.z <= s.housing_top_z + 1.0, "{}: top {}", d.name, max.z);
+            assert!(
+                (max.z - s.housing_top_z).abs() < 1e-3,
+                "{}: top {} against the overall height {}",
+                d.name,
+                max.z,
+                s.housing_top_z
+            );
+            // Nothing behind the base's rear edge or the housing's rear.
+            let rear = s.base_min_x.min(s.housing_rear_x);
+            assert!(min.x >= rear - 1.0, "{}: rearmost x {}", d.name, min.x);
+            assert!(
+                (min.x - rear).abs() < 1e-3,
+                "{}: rearmost x {} against {rear}",
+                d.name,
+                min.x
+            );
+            // The arm is drawn symmetric about the plane y = 0.
+            assert!((min.y + max.y).abs() < 1e-3, "{}: y {min} {max}", d.name);
+
+            // The upper-arm housing spans from its drawn rear to the start
+            // of the rolling forearm, up to the overall height.
+            let link3 = bounds_of(&shells[3]);
+            assert!(
+                (f64::from(link3.min.x) - s.housing_rear_x.min(d.links.a1 - s.elbow_r)).abs()
+                    < 1e-3,
+                "{}: housing rear {}",
+                d.name,
+                link3.min.x
+            );
+            // The base keeps the drawing's footprint depth at the rear and
+            // its width is at least the footprint's.
+            let base = bounds_of(&shells[0]);
+            assert!((f64::from(base.min.x) - s.base_min_x).abs() < 1e-3);
+            assert!(f64::from(base.max.y) >= s.base_half_y - 1e-3);
+        }
+    }
+
+    #[test]
+    fn each_link_shell_holds_its_joints() {
+        // Inside, with at least this much shell around the point.
+        const MARGIN_MM: f64 = 1.0;
+        for d in catalog() {
+            let shells = shells(d);
+            let at = landmarks(d);
+            let b = |i: usize| bounds_of(&shells[i]);
+            let inside = |i: usize, p: DVec3, what: &str| {
+                assert!(
+                    holds(b(i), p, MARGIN_MM),
+                    "{}: shell {i} ({:?}) does not hold {what} {p}",
+                    d.name,
+                    b(i)
+                );
+            };
+            // Link 1 carries axis 2.
+            inside(1, at.axis2, "axis 2");
+            // Link 2 runs from axis 2 to axis 3.
+            inside(2, at.axis2, "axis 2");
+            inside(2, at.axis3, "axis 3");
+            // Link 3 runs from axis 3 to the start of the rolling forearm.
+            inside(3, at.axis3, "axis 3");
+            inside(3, at.roll_start, "the start of the axis-4 line");
+            // Link 4's fork and link 5's drum surround the wrist centre.
+            inside(4, at.wrist, "the wrist centre");
+            inside(5, at.wrist, "the wrist centre");
+            // Link 4 begins where link 3 hands over, not before.
+            assert!(
+                (f64::from(b(4).min.x) - at.roll_start.x).abs() < 1e-3,
+                "{}: forearm starts at {}",
+                d.name,
+                b(4).min.x
+            );
+            // Link 6 lies in front of the wrist centre and ends at the
+            // flange face.
+            assert!(
+                (f64::from(b(6).max.x) - at.flange_x).abs() < 1e-3,
+                "{}: link 6 ends at {} against the flange face {}",
+                d.name,
+                b(6).max.x,
+                at.flange_x
+            );
+            assert!(f64::from(b(6).min.x) > at.wrist.x, "{}", d.name);
+            // The base stays below axis 2.
+            assert!(f64::from(b(0).max.z) < at.axis2.z, "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn shell_triangle_budget() {
+        for d in catalog() {
+            let triangles: usize = shells(d).iter().map(Mesh::triangle_count).sum();
+            assert!(
+                triangles < 12_000,
+                "{}: {triangles} triangles for one robot",
+                d.name
+            );
+            // The pieces carry exactly the same triangles.
+            let in_pieces: usize = shell_pieces(d)
+                .iter()
+                .flatten()
+                .map(Mesh::triangle_count)
+                .sum();
+            assert_eq!(triangles, in_pieces, "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn shell_pieces_are_convex() {
+        for d in catalog() {
+            for (i, pieces) in shell_pieces(d).iter().enumerate() {
+                assert!(!pieces.is_empty(), "{} link {i} has no piece", d.name);
+                for (k, piece) in pieces.iter().enumerate() {
+                    let what = format!("{} link {i} piece {k}", d.name);
+                    assert!(piece.positions().len() >= 4, "{what}: too few vertices");
+                    let size = bounds_of(piece).size();
+                    assert!(size.min_element() > 0.0, "{what}: flat bounds, size {size}");
+                    if let Err(why) = convex_check(piece) {
+                        panic!("{what} is not convex: {why}");
+                    }
+                    // A closed solid whose faces look outward (display).
+                    assert!(signed_volume(piece) > 0.0, "{what}: faces look inward");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_convexity_check_refuses_a_merged_link() {
+        // What `shell_pieces_are_convex` relies on, tried on a shape that is
+        // not convex: a whole link 4 (tube and fork in one mesh). This is
+        // also why collisions take the pieces and not the merged shells.
+        let fork = &shells(&IRB4600_40_255)[4];
+        let why = convex_check(fork).expect_err("a tube with a fork is not convex");
+        assert!(why.contains("both sides"), "{why}");
+        // And on a triangle without area.
+        let sliver = Mesh::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::new(2.0, 0.0, 0.0), Vec3::Y],
+            vec![[0, 1, 2], [0, 1, 3]],
+        )
+        .unwrap();
+        let why = convex_check(&sliver).expect_err("a triangle on a line");
+        assert!(why.contains("no area"), "{why}");
+    }
+
+    #[test]
+    fn shells_merge_the_pieces() {
+        for d in catalog() {
+            let pieces = shell_pieces(d);
+            let shells = shells(d);
+            for (i, (shell, pieces)) in shells.iter().zip(&pieces).enumerate() {
+                let what = format!("{} link {i}", d.name);
+                // The pieces' vertices, one piece after the other.
+                let positions: Vec<Vec3> = pieces
+                    .iter()
+                    .flat_map(|p| p.positions().iter().copied())
+                    .collect();
+                assert_eq!(
+                    shell.positions().len(),
+                    positions.len(),
+                    "{what}: vertex count"
+                );
+                if let Some(v) =
+                    (0..positions.len()).find(|&v| shell.positions()[v] != positions[v])
+                {
+                    panic!(
+                        "{what}: vertex {v} is {} in the shell and {} in the pieces",
+                        shell.positions()[v],
+                        positions[v]
+                    );
+                }
+                // The pieces' triangles, in the same order, corner for
+                // corner.
+                let corners: Vec<[Vec3; 3]> = pieces
+                    .iter()
+                    .flat_map(|p| (0..p.triangle_count()).filter_map(|t| p.triangle(t)))
+                    .collect();
+                let merged: Vec<[Vec3; 3]> = (0..shell.triangle_count())
+                    .filter_map(|t| shell.triangle(t))
+                    .collect();
+                let count: usize = pieces.iter().map(Mesh::triangle_count).sum();
+                assert_eq!(shell.triangle_count(), count, "{what}: triangle count");
+                assert_eq!(merged.len(), count, "{what}: a triangle is out of range");
+                if let Some(t) = (0..count).find(|&t| merged[t] != corners[t]) {
+                    panic!(
+                        "{what}: triangle {t} is {:?} in the shell and {:?} in the pieces",
+                        merged[t], corners[t]
+                    );
+                }
+                // Same extent.
+                assert_eq!(bounds_of(shell), union_of(pieces), "{what}");
+                // A merged shell brings no outline: its edges are drawn
+                // like those of its pieces.
+                assert!(shell.outline().is_none(), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn links_that_are_not_neighbours_are_apart_at_the_zero_pose() {
+        // Neighbouring links share their joint and overlap there. Any other
+        // two shells must not touch when the robot stands at zero, or a
+        // collision check would start with a contact inside the robot.
+        for d in catalog() {
+            let shells = shells(d);
+            for i in 0..shells.len() {
+                for k in (i + 2)..shells.len() {
+                    let (a, b) = (bounds_of(&shells[i]), bounds_of(&shells[k]));
+                    assert!(
+                        apart(a, b),
+                        "{}: shells {i} and {k} overlap at zero: {a:?} {b:?}",
+                        d.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_wrist_fork_is_joined_to_the_forearm() {
+        // Link 4 is tube, fork back, plate, plate. The plates stand beside
+        // the wrist drum, further from the axis than the radius of the
+        // tube's end in every catalog robot, so the tube alone does not
+        // reach them: the fork's back has to lie across the tube's end and
+        // run into both plates, or the plates would hang in the air.
+        for d in catalog() {
+            let pieces = shell_pieces(d);
+            let [tube, back, left, right] = pieces[4].as_slice() else {
+                panic!("{}: link 4 has {} pieces", d.name, pieces[4].len());
+            };
+            let (tube, back) = (bounds_of(tube), bounds_of(back));
+            let s = d.shell;
+            let tube_end = DVec3::new(
+                f64::from(tube.max.x),
+                0.0,
+                d.links.d1 + d.links.a2 + d.links.a3,
+            );
+            assert!(
+                (tube_end.x - (d.links.a1 + d.links.d4 - 1.2 * s.wrist_r)).abs() < 1e-3,
+                "{}: tube ends at {}",
+                d.name,
+                tube_end.x
+            );
+            // The back holds the centre of the tube's end face (on its front
+            // face in x, well inside in y and z) ...
+            let (min, max) = (back.min.as_dvec3(), back.max.as_dvec3());
+            assert!(
+                min.x < tube_end.x - 1.0 && (max.x - tube_end.x).abs() < 1e-3,
+                "{}: fork back x {}..{} against the tube end {}",
+                d.name,
+                min.x,
+                max.x,
+                tube_end.x
+            );
+            assert!(
+                min.y < -s.forearm_r.1 && s.forearm_r.1 < max.y,
+                "{}: fork back y {}..{} is narrower than the tube end (radius {})",
+                d.name,
+                min.y,
+                max.y,
+                s.forearm_r.1
+            );
+            assert!(
+                min.z < tube_end.z && tube_end.z < max.z,
+                "{}: fork back z {}..{} misses the axis-4 line at {}",
+                d.name,
+                min.z,
+                max.z,
+                tube_end.z
+            );
+            // ... and shares a volume with each plate.
+            for (side, plate) in [("left", left), ("right", right)] {
+                let plate = bounds_of(plate);
+                let shared = plate.max.min(back.max) - plate.min.max(back.min);
+                assert!(
+                    shared.min_element() > 1.0,
+                    "{}: the {side} plate and the fork's back share {shared}",
+                    d.name
+                );
+                // The plates reach past the wrist centre.
+                assert!(
+                    f64::from(plate.max.x) > d.links.a1 + d.links.d4,
+                    "{}: the {side} plate ends at {} before the wrist centre",
+                    d.name,
+                    plate.max.x
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shells_come_from_the_description_alone() {
+        // Two variants with the same links and envelope get the same shells.
+        assert!(
+            shells(&IRB4600_60_205) == shells(&IRB4600_45_205),
+            "the IRB 4600-60/2.05 and -45/2.05 are drawn differently"
+        );
+        // A longer flange offset moves link 6, and only what hangs on it:
+        // the base and links 1 to 4 do not move.
+        let longer = RobotDescription {
+            links: ArmLinks {
+                d6: IRB1200_7_07.links.d6 + 25.0,
+                ..IRB1200_7_07.links
+            },
+            ..IRB1200_7_07
+        };
+        let (was, now) = (shells(&IRB1200_7_07), shells(&longer));
+        for i in 0..5 {
+            assert!(was[i] == now[i], "shell {i} moved with the flange offset");
+        }
+        assert!(was[5] != now[5], "link 5's stub did not follow the flange");
+        let face = |s: &[Mesh; 7]| f64::from(bounds_of(&s[6]).max.x);
+        assert!(
+            (face(&now) - face(&was) - 25.0).abs() < 1e-3,
+            "flange face at {} then {}",
+            face(&was),
+            face(&now)
+        );
+    }
+
+    /// `broken` (a description changed from the IRB 1200-7/0.7) still gives
+    /// every piece of every link, each with as many vertices as the catalog
+    /// robot's, all of them finite numbers, and `shells` merges them all.
+    fn assert_all_pieces_finite(broken: &RobotDescription, what: &str) {
+        let good = shell_pieces(&IRB1200_7_07);
+        let pieces = shell_pieces(broken);
+        let shells = shells(broken);
+        for (i, (shell, pieces)) in shells.iter().zip(&pieces).enumerate() {
+            assert_eq!(pieces.len(), good[i].len(), "link {i} with {what}");
+            for (k, (piece, model)) in pieces.iter().zip(&good[i]).enumerate() {
+                assert_eq!(
+                    piece.positions().len(),
+                    model.positions().len(),
+                    "link {i} piece {k} with {what}"
+                );
+                assert!(
+                    piece.positions().iter().all(|p| p.is_finite()),
+                    "link {i} piece {k} with {what}"
+                );
+            }
+            let vertices: usize = pieces.iter().map(|p| p.positions().len()).sum();
+            assert_eq!(shell.positions().len(), vertices, "link {i} with {what}");
+            assert!(
+                shell.positions().iter().all(|p| p.is_finite()),
+                "link {i} with {what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_description_with_broken_numbers_still_gives_finite_shells() {
+        // Not a catalog entry: whoever builds a description by hand may put
+        // anything in it. The shells are then meaningless, but every vertex
+        // is a finite number and all seven shells have all their pieces.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            let broken = RobotDescription {
+                links: ArmLinks {
+                    d1: bad,
+                    d4: bad,
+                    ..IRB1200_7_07.links
+                },
+                shell: ShellSpec {
+                    base_min_x: bad,
+                    wrist_r: bad,
+                    housing_top_z: bad,
+                    ..IRB1200_7_07.shell
+                },
+                ..IRB1200_7_07
+            };
+            assert_all_pieces_finite(&broken, &format!("{bad}"));
+        }
+    }
+
+    #[test]
+    fn numbers_too_large_for_a_mesh_still_give_finite_shells() {
+        // Numbers that are finite, and still finite as the f32 a mesh stores,
+        // but so large that the sums and products behind a piece overflow:
+        // two ends 2e38 to each side of a joint are 4e38 apart, and the
+        // square of a length of 1e20 is 1e40, both past the largest f32.
+        // Each number of the description is tried alone, then all together.
+        type Set = fn(&mut RobotDescription, f64);
+        let fields: [(&str, Set); 20] = [
+            ("d1", |d, v| d.links.d1 = v),
+            ("a1", |d, v| d.links.a1 = v),
+            ("a2", |d, v| d.links.a2 = v),
+            ("a3", |d, v| d.links.a3 = v),
+            ("d4", |d, v| d.links.d4 = v),
+            ("d6", |d, v| d.links.d6 = v),
+            ("base_min_x", |d, v| d.shell.base_min_x = v),
+            ("base_max_x", |d, v| d.shell.base_max_x = v),
+            ("base_half_y", |d, v| d.shell.base_half_y = v),
+            ("foot_h", |d, v| d.shell.foot_h = v),
+            ("turret_r", |d, v| d.shell.turret_r = v),
+            ("shoulder_r", |d, v| d.shell.shoulder_r = v),
+            ("lower_arm_r", |d, v| d.shell.lower_arm_r = (v, v)),
+            ("elbow_r", |d, v| d.shell.elbow_r = v),
+            ("housing_top_z", |d, v| d.shell.housing_top_z = v),
+            ("housing_rear_x", |d, v| d.shell.housing_rear_x = v),
+            ("forearm_r", |d, v| d.shell.forearm_r = (v, v)),
+            ("wrist_r", |d, v| d.shell.wrist_r = v),
+            ("flange_r", |d, v| d.shell.flange_r = v),
+            ("every number", |_, _| {}),
+        ];
+        for bad in [1e20, -1e20, 1e30, 2e38, -2e38, 3.3e38] {
+            for (name, set) in &fields {
+                let mut broken = IRB1200_7_07;
+                if *name == "every number" {
+                    for (_, set) in &fields {
+                        set(&mut broken, bad);
+                    }
+                } else {
+                    set(&mut broken, bad);
+                }
+                assert_all_pieces_finite(&broken, &format!("{name} = {bad}"));
             }
         }
     }
