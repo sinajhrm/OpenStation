@@ -670,9 +670,20 @@ impl AppState {
 
     /// Snap a hit using the current snap mode, building (and caching) the
     /// hit mesh's face index when the mode needs one.
+    ///
+    /// Vertex, Edge midpoint and Face origin all work on the planar face
+    /// under the hit (`viewport::snap`), so all three get the index: a
+    /// click then takes a corner or an edge of the outline
+    /// [`Self::snap_face_outline`] shows, never a vertex or a diagonal
+    /// that only the triangulation put inside the face. Circle centre and
+    /// Free do not look at the face.
     pub fn snap_hit(&mut self, hit: &SceneHit) -> Option<Snap> {
         let mesh_id = self.station.object(hit.object)?.mesh?;
-        let faces = if self.snap_mode == SnapMode::FaceOrigin {
+        let on_face = matches!(
+            self.snap_mode,
+            SnapMode::Vertex | SnapMode::EdgeMidpoint | SnapMode::FaceOrigin
+        );
+        let faces = if on_face {
             let mesh = self.station.mesh(mesh_id)?;
             Some(
                 &*self
@@ -1031,6 +1042,153 @@ mod tests {
         let snap = state.snap_hit(&hit).expect("snap succeeds");
         // The plate's top face is 300x200 at z = 730, centred at (1600, 0).
         assert!((snap.point - DVec3::new(1600.0, 0.0, 730.0)).length() < 1e-6);
+    }
+
+    /// A ray straight down from z = 5000 at world (x, y).
+    fn ray_down_at(x: f64, y: f64) -> Ray {
+        Ray {
+            origin: DVec3::new(x, y, 5000.0),
+            dir: DVec3::NEG_Z,
+        }
+    }
+
+    /// The demo station with the arm turned away from the plate (axis 1 at
+    /// -90 degrees), so no robot link is between a ray from above and the
+    /// plate's top face.
+    fn demo_with_the_arm_aside() -> (AppState, ObjectId) {
+        let mut state = AppState::demo();
+        state.set_robot_joint(0, f64::to_radians(-90.0));
+        let plate = state.object_by_name("Plate").unwrap();
+        (state, plate)
+    }
+
+    #[test]
+    fn edge_midpoint_on_the_demo_plate_ignores_the_triangulation_diagonal() {
+        // The plate's top face (300 x 200 at z = 730, world corner
+        // (1450, -100)) is two triangles split along the diagonal from
+        // local (0, 0) to (300, 200). Local (100, 60) lies 5.5 mm from that
+        // diagonal and 60 mm from the y = 0 edge, the nearest real edge.
+        let (mut state, plate) = demo_with_the_arm_aside();
+        state.snap_mode = SnapMode::EdgeMidpoint;
+        let hit = pick::pick(&state.station, ray_down_at(1550.0, -40.0)).expect("hits the plate");
+        assert_eq!(hit.object, plate);
+        let on_the_edge = DVec3::new(1600.0, -100.0, 730.0);
+        let on_the_diagonal = DVec3::new(1600.0, 0.0, 730.0);
+        // The hit triangle alone would give the diagonal's midpoint: this
+        // spot does tell the two rules apart.
+        let triangle_only =
+            snap::snap(&state.station, &hit, SnapMode::EdgeMidpoint, None).expect("snaps");
+        assert_eq!(triangle_only.point, on_the_diagonal);
+        // The app snaps to the face outline's nearest edge.
+        let snap = state.snap_hit(&hit).expect("snaps");
+        assert_eq!(snap.point, on_the_edge);
+        assert_ne!(snap.point, on_the_diagonal);
+        // The preview's outline holds that edge and no diagonal.
+        let outline = state.snap_face_outline(&hit);
+        assert_eq!(outline.len(), 4, "{outline:?}");
+        assert!(
+            outline.iter().any(|[a, b]| (*a + *b) * 0.5 == snap.point),
+            "{outline:?}"
+        );
+        // A click with the Place tool's snap gives the tool frame on that
+        // point: Z into the plate, X along world X.
+        assert_eq!(snap.pose.translation, on_the_edge);
+        assert!((snap.pose.rotation * DVec3::Z - DVec3::NEG_Z).length() < 1e-12);
+        assert!((snap.pose.rotation * DVec3::X - DVec3::X).length() < 1e-12);
+    }
+
+    #[test]
+    fn vertex_snap_ignores_interior_vertices() {
+        // A 100 x 100 square at z = 0 fanned into four triangles around a
+        // centre vertex, as a mesher may do. The centre is not a corner of
+        // the face: all four triangles are one planar face and every spoke
+        // is shared by two of them.
+        let mesh = Mesh::new(
+            vec![
+                glam::Vec3::new(0.0, 0.0, 0.0),
+                glam::Vec3::new(100.0, 0.0, 0.0),
+                glam::Vec3::new(100.0, 100.0, 0.0),
+                glam::Vec3::new(0.0, 100.0, 0.0),
+                glam::Vec3::new(50.0, 50.0, 0.0),
+            ],
+            vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+        )
+        .unwrap();
+        let mut state = AppState::default();
+        let mesh = state.station.add_mesh(mesh);
+        let square = state
+            .station
+            .add_object("Square", ObjectKind::Part, Pose::IDENTITY, Some(mesh))
+            .unwrap();
+        state.snap_mode = SnapMode::Vertex;
+        // (60, 30) is inside triangle [0, 1, 4], off every edge: 22.4 mm
+        // from the centre vertex, 50 mm from the corner (100, 0).
+        let hit = pick::pick(&state.station, ray_down_at(60.0, 30.0)).expect("hits the square");
+        assert_eq!(hit.object, square);
+        assert_eq!(hit.local.triangle, 0);
+        let centre = DVec3::new(50.0, 50.0, 0.0);
+        let corner = DVec3::new(100.0, 0.0, 0.0);
+        // The hit triangle alone would give the centre vertex.
+        let triangle_only =
+            snap::snap(&state.station, &hit, SnapMode::Vertex, None).expect("snaps");
+        assert_eq!(triangle_only.point, centre);
+        // The app snaps to the nearest corner of the whole square.
+        let snap = state.snap_hit(&hit).expect("snaps");
+        assert_eq!(snap.point, corner);
+        // The preview shows the square's four sides, none through the
+        // centre, and the snapped corner is one of their ends.
+        let outline = state.snap_face_outline(&hit);
+        assert_eq!(outline.len(), 4, "{outline:?}");
+        assert!(
+            outline.iter().flatten().all(|p| *p != centre),
+            "{outline:?}"
+        );
+        assert!(
+            outline.iter().flatten().any(|p| *p == corner),
+            "{outline:?}"
+        );
+        // Edge midpoint on the same hit. The hit triangle's nearest edge is
+        // the spoke from (100, 0) to the centre, 7.1 mm away (the spoke
+        // from (0, 0) is 21.2 mm away, the y = 0 side 30 mm): the triangle
+        // alone would give that spoke's midpoint.
+        let on_the_spoke = DVec3::new(75.0, 25.0, 0.0);
+        let on_the_side = DVec3::new(50.0, 0.0, 0.0);
+        let triangle_only =
+            snap::snap(&state.station, &hit, SnapMode::EdgeMidpoint, None).expect("snaps");
+        assert_eq!(triangle_only.point, on_the_spoke);
+        // The app takes the y = 0 side, the nearest edge of the outline.
+        state.snap_mode = SnapMode::EdgeMidpoint;
+        assert_eq!(state.snap_hit(&hit).expect("snaps").point, on_the_side);
+    }
+
+    #[test]
+    fn vertex_on_the_demo_plate_is_the_face_corner() {
+        // A regression check only: it passes with or without the face
+        // outline. The plate's top is a rectangle split in two, and every
+        // point of either triangle is nearest to a corner that is also a
+        // corner of the rectangle. `vertex_snap_ignores_interior_vertices`
+        // is the test that tells the two rules apart.
+        let (mut state, plate) = demo_with_the_arm_aside();
+        state.snap_mode = SnapMode::Vertex;
+        let hit = pick::pick(&state.station, ray_down_at(1470.0, -85.0)).expect("hits the plate");
+        assert_eq!(hit.object, plate);
+        let snap = state.snap_hit(&hit).expect("snaps");
+        assert_eq!(snap.point, DVec3::new(1450.0, -100.0, 730.0));
+    }
+
+    #[test]
+    fn free_and_face_origin_snaps_are_unchanged_by_the_outline_rule() {
+        // Free is the hit point itself; Face origin already used the whole
+        // face. Both on the spot the Edge midpoint test uses.
+        let (mut state, plate) = demo_with_the_arm_aside();
+        let hit = pick::pick(&state.station, ray_down_at(1550.0, -40.0)).expect("hits the plate");
+        assert_eq!(hit.object, plate);
+        state.snap_mode = SnapMode::Free;
+        let free = state.snap_hit(&hit).expect("snaps");
+        assert!((free.point - DVec3::new(1550.0, -40.0, 730.0)).length() < 1e-9);
+        state.snap_mode = SnapMode::FaceOrigin;
+        let face = state.snap_hit(&hit).expect("snaps");
+        assert!((face.point - DVec3::new(1600.0, 0.0, 730.0)).length() < 1e-9);
     }
 
     #[test]
