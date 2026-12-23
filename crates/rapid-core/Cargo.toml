@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+# benches/gen_module.rs is a file the benchmark and the parse_budget example
+# include, not a benchmark; without this cargo would build it as one.
+autobenches = false
 
 [dependencies]
 # Parser combinators (ADR-003). default `stacker` feature disabled: it builds
@@ -29,3 +32,14 @@ workspace = true
 [[bench]]
 name = "parse_bench"
 harness = false
+
+# The two checks that can fail a build on the parse budget (docs/quality.md).
+# `test = true` puts their unit tests into `cargo test`, so CI runs them on
+# every system; the other examples stay auto-discovered.
+[[example]]
+name = "bench_gate"
+test = true
+
+[[example]]
+name = "parse_budget"
+test = true

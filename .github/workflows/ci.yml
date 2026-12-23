@@ -95,3 +95,98 @@ jobs:
       - name: Smoke run (Windows / macOS)
         if: runner.os != 'Linux'
         run: cargo run --locked -p openstation-app -- --smoke
+
+  # The M1 parse budget (docs/quality.md): a 5,000-line module parses in
+  # under 100 ms, and the parser does not get 20 % slower from one commit to
+  # the next. The base commit and this commit are measured in one job on one
+  # runner, so the hardware is the same on both sides of the comparison.
+  # criterion measures; the two examples of rapid-core decide (bench_gate,
+  # parse_budget) and each prints the one line that goes into the summary.
+  bench:
+    name: parse-bench (ubuntu-latest)
+    # Pull requests, and pushes to main. A push to another branch is measured
+    # by its pull request.
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The commit to compare with: the pull request's base, or the commit
+      # main pointed at before the push.
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      # One build folder for both commits: criterion keeps its baselines there.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      GEN_MODULE: crates/rapid-core/benches/gen_module.rs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The base commit has to be in the clone.
+          fetch-depth: 0
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # No comparison when there is nothing comparable to compare with. The
+      # budget check below runs either way.
+      - name: Choose the base commit
+        id: base
+        run: |
+          skip() {
+            echo "bench: no comparison - $1"
+            printf 'bench: no comparison - %s\n\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            echo "compare=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [ -z "${BASE_SHA//0/}" ]; then
+            skip "there is no base commit (the first push of a branch)"
+          fi
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            skip "the base commit ${BASE_SHA} is not in the repository (the history was rewritten)"
+          fi
+          if ! git cat-file -e "${BASE_SHA}:crates/rapid-core/benches/parse_bench.rs" 2>/dev/null; then
+            skip "the base commit ${BASE_SHA} has no parse benchmark"
+          fi
+          if git cat-file -e "${BASE_SHA}:${GEN_MODULE}" 2>/dev/null \
+              && ! git diff --quiet "${BASE_SHA}" HEAD -- "${GEN_MODULE}"; then
+            skip "the generated module differs from the base commit's, so the two sides would not parse the same text"
+          fi
+          echo "bench: comparing with the base commit ${BASE_SHA}"
+          echo "compare=true" >> "$GITHUB_OUTPUT"
+
+      - name: Benchmark the base commit
+        if: steps.base.outputs.compare == 'true'
+        run: |
+          rm -rf "$CARGO_TARGET_DIR/criterion"
+          git worktree add --detach "$RUNNER_TEMP/bench-base" "$BASE_SHA"
+          cd "$RUNNER_TEMP/bench-base"
+          cargo bench --locked -p rapid-core --bench parse_bench -- --save-baseline base
+
+      # criterion refuses this run when the base has no result of the same
+      # name (the benchmark is named after the module's line count).
+      - name: Benchmark this commit against the base
+        if: steps.base.outputs.compare == 'true'
+        run: cargo bench --locked -p rapid-core --bench parse_bench -- --baseline base
+
+      # Fails when the code is at least 20 % slower with 95 % confidence.
+      - name: Regression gate (20 %)
+        if: steps.base.outputs.compare == 'true'
+        run: |
+          status=0
+          line=$(cargo run --release --locked -p rapid-core --example bench_gate -- "$CARGO_TARGET_DIR/criterion") || status=$?
+          echo "$line"
+          printf '```\n%s\n```\n\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      # Always, also after a failed gate: the budget stands by itself.
+      - name: Parse budget (100 ms)
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          line=$(cargo run --release --locked -p rapid-core --example parse_budget) || status=$?
+          echo "$line"
+          printf '```\n%s\n```\n\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
