@@ -21,6 +21,12 @@
 //! `pzone_tcp` radius). Consecutive zoned cartesian moves are queued and
 //! planned as one blended path; any instruction with an observable effect
 //! (I/O, waits, logs, joint moves, program end) flushes the queue first.
+//! Where an axis would exceed its speed limit, a corner is tight or the
+//! tool turns sharply, the path slows down on that stretch only; a move
+//! an axis limit held back says so in its log line ("held back by joint
+//! speed +0.84 s"). A zone the planner could not blend (the path turns
+//! straight back there, A-M3-13) is logged as "zone run as a stop point",
+//! not as "fly-by".
 //!
 //! v1 boundaries, all reported honestly in the log or as errors (see
 //! `docs/decisions.md` A15, A18–A28, A22, A23): zones on *joint* moves
@@ -1285,7 +1291,11 @@ impl Engine<'_> {
                 t_end: start + end_t,
                 span: q.instr_span,
             });
-            let fly_by = q.seg.zone_mm > 0.0 && i + 1 < moves.len();
+            // A zone into a following move is a fly-by point only when the
+            // planner blended it; one it had to plan as a stop (the path
+            // turns straight back there, A-M3-13) is logged as that.
+            let zoned = q.seg.zone_mm > 0.0 && i + 1 < moves.len();
+            let stopped = plan.stop_after.get(i).copied().unwrap_or(true);
             let mut line = format!(
                 "{} {}: {:.3} s (t={:.3} s)",
                 q.label,
@@ -1293,11 +1303,19 @@ impl Engine<'_> {
                 end_t - prev_t,
                 start + end_t
             );
-            if fly_by {
+            if zoned && !stopped {
                 line.push_str(", fly-by");
+            } else if zoned {
+                line.push_str(", zone run as a stop point");
             }
-            if i + 1 == moves.len() && plan.time_scale > 1.0 {
-                line.push_str(&format!(", joint-speed limited x{:.2}", plan.time_scale));
+            // An axis at its speed limit slows the stretch where it binds,
+            // so the note belongs to that move alone (to every move when
+            // the whole path had to be slowed). Below 5 ms it would print
+            // as "+0.00 s" and is left out.
+            if let Some(delay) = plan.joint_speed_delay(i)
+                && delay >= 0.005
+            {
+                line.push_str(&format!(", held back by joint speed +{delay:.2} s"));
             }
             self.log.push(line);
             if let Some(flags) = &q.flags {
@@ -2886,6 +2904,189 @@ mod tests {
             "log: {:?}",
             report.log
         );
+    }
+
+    /// A module-level robtarget named `name` (so the log names the move).
+    fn named_target(name: &str, p: DVec3, q: glam::DQuat) -> DataIr {
+        let mut data = var_num(name, None);
+        data.ty = TypeRef::Named("robtarget".to_owned());
+        data.init = Some(robtarget_expr(p, q));
+        data
+    }
+
+    #[test]
+    fn near_singular_move_in_a_chain_is_held_back_alone() {
+        // Three zoned MoveLs at v1000 z10 with one tool orientation, as
+        // in scenario SC-M3-10. B is the plan's near-singular move:
+        // 200 mm along world x through the pose of a posture with axis 5
+        // at 0.5°. A and C (600 mm along world y) lead in and out at
+        // right angles. Only the stretch near the wrist singularity
+        // slows down, so only B's log line says an axis held it back,
+        // and A and C reach their programmed speed. (The whole chain
+        // used to be stretched by one factor, reported on the last
+        // move.)
+        let robot = irb4600_40_255();
+        let near = [-0.5, 0.0, -0.2, 2.6, 0.5f64.to_radians(), 0.2];
+        let mid = fk::flange_pose(&robot, &near);
+        let q = mid.rotation;
+        let b0 = mid.translation - 100.0 * DVec3::X;
+        let b1 = mid.translation + 100.0 * DVec3::X;
+        let a0 = b0 - 600.0 * DVec3::Y;
+        let c1 = b1 + 600.0 * DVec3::Y;
+        // Walk the arm back from the near-singular posture to A's start,
+        // so the run starts in the same configuration.
+        let mut start = near;
+        for (from, to, steps) in [(mid.translation, b0, 100), (b0, a0, 300)] {
+            for k in 1..=steps {
+                let flange = Pose {
+                    translation: from.lerp(to, f64::from(k) / f64::from(steps)),
+                    rotation: q,
+                };
+                start = ik::nearest_to_seed(&robot, &flange, &start)
+                    .unwrap()
+                    .expect("the lead-in must be reachable")
+                    .joints;
+            }
+        }
+        let jt = agg(vec![
+            agg(start.iter().map(|j| lit(j.to_degrees())).collect()),
+            agg(vec![lit(9e9); 6]),
+        ]);
+        let body = vec![
+            motion(MotionKind::JointAbsolute, jt, "v1000", "fine"),
+            motion(MotionKind::Linear, load(data(0)), "v1000", "z10"),
+            motion(MotionKind::Linear, load(data(1)), "v1000", "z10"),
+            motion(MotionKind::Linear, load(data(2)), "v1000", "fine"),
+        ];
+        let m = module(
+            vec![
+                named_target("pA", b0, q),
+                named_target("pB", b1, q),
+                named_target("pC", c1, q),
+            ],
+            vec![procedure("main", body)],
+        );
+        let report = run(&m);
+        assert_clean(&report);
+        let line = |name: &str| -> &str {
+            report
+                .log
+                .iter()
+                .find(|l| l.starts_with(&format!("MoveL {name}:")))
+                .unwrap_or_else(|| panic!("no log line for {name}: {:#?}", report.log))
+        };
+        assert!(
+            line("pB").contains(", held back by joint speed +"),
+            "{}",
+            line("pB")
+        );
+        for other in ["pA", "pC"] {
+            assert!(!line(other).contains("held back"), "{}", line(other));
+        }
+        assert!(
+            !report.log.iter().any(|l| l.contains("joint-speed limited")),
+            "{:#?}",
+            report.log
+        );
+        // Both corners are real fly-by points.
+        for zoned in ["pA", "pB"] {
+            assert!(line(zoned).contains(", fly-by"), "{}", line(zoned));
+        }
+        // The time in the note is what B takes over a free run: 200 mm
+        // at 1000 mm/s is 0.2 s, and slowing for its two z10 corners
+        // costs it less than 0.15 s more.
+        let note = line("pB");
+        let delay: f64 = note
+            .split("held back by joint speed +")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(" s"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("unreadable note: {note}"));
+        let b_mark = &report.marks[2];
+        let b_time = b_mark.t_end - b_mark.t_start;
+        assert!(delay > 0.1, "{note}");
+        let free = b_time - delay;
+        assert!(free > 0.2 && free < 0.35, "{b_time} s; {note}");
+        // B passes within 0.5° of the wrist singularity.
+        let closest = report
+            .trajectory
+            .iter()
+            .filter(|s| s.t > b_mark.t_start && s.t < b_mark.t_end)
+            .map(|s| s.joints[4].abs())
+            .fold(f64::INFINITY, f64::min);
+        assert!(closest <= 0.5f64.to_radians() + 1e-6, "{closest} rad");
+        // A and C take well under a second each (600 mm at 1000 mm/s,
+        // a ramp and a slowed corner), and each reaches the programmed
+        // 1000 mm/s within 1 %.
+        for i in [1, 3] {
+            let mark = &report.marks[i];
+            let time = mark.t_end - mark.t_start;
+            assert!(time > 0.6 && time < 0.75, "move {i} took {time} s");
+            let mut peak = 0.0f64;
+            for w in report.tcp_trace.windows(2) {
+                let dt = w[1].t - w[0].t;
+                if dt > 1e-9 && w[0].t >= mark.t_start && w[1].t <= mark.t_end {
+                    peak = peak.max((w[1].pos - w[0].pos).length() / dt);
+                }
+            }
+            assert!((peak / 1000.0 - 1.0).abs() < 0.01, "move {i}: {peak} mm/s");
+        }
+        // No axis runs over its speed limit.
+        for w in report.trajectory.windows(2) {
+            let dt = w[1].t - w[0].t;
+            if dt <= 1e-9 {
+                continue;
+            }
+            for ((new, old), lim) in w[1].joints.iter().zip(&w[0].joints).zip(&robot.limits) {
+                assert!((new - old).abs() / dt <= lim.max_speed * (1.0 + 1e-6));
+            }
+        }
+    }
+
+    #[test]
+    fn a_zone_on_a_straight_reversal_is_logged_as_a_stop() {
+        // MoveL p1 with z20, then straight back to p0. The corner zone
+        // has no length there, so the planner stops 20 mm before p1
+        // (A-M3-13). The log must say so and not call p1 a fly-by point.
+        let robot = irb4600_40_255();
+        let q = glam::DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2);
+        let p0 = DVec3::new(1500.0, -200.0, 1300.0);
+        let p1 = DVec3::new(1500.0, 0.0, 1300.0);
+        let body = vec![
+            motion(MotionKind::Joint, load(data(0)), "v1000", "fine"),
+            motion(MotionKind::Linear, load(data(1)), "v400", "z20"),
+            motion(MotionKind::Linear, load(data(0)), "v400", "fine"),
+        ];
+        let m = module(
+            vec![named_target("p0", p0, q), named_target("p1", p1, q)],
+            vec![procedure("main", body)],
+        );
+        let report = run(&m);
+        assert_clean(&report);
+        let line = report
+            .log
+            .iter()
+            .find(|l| l.starts_with("MoveL p1:"))
+            .unwrap_or_else(|| panic!("no log line for p1: {:#?}", report.log));
+        assert!(!line.contains("fly-by"), "{line}");
+        assert!(line.ends_with(", zone run as a stop point"), "{line}");
+        // The TCP turned 20 mm short of p1 and came back to p0. (The
+        // sample next to the turn can be a fraction of a millimetre
+        // before it.)
+        let out = &report.marks[1];
+        let furthest = report
+            .tcp_trace
+            .iter()
+            .filter(|s| s.t >= out.t_start)
+            .map(|s| s.pos.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            furthest <= -20.0 + 1e-6,
+            "went past the zone: y = {furthest}"
+        );
+        assert!(furthest > -20.5, "turned at y = {furthest}");
+        let fin = fk::flange_pose(&robot, &report.final_joints).translation;
+        assert!((fin - p0).length() < 0.1, "ended at {fin:?}");
     }
 
     #[test]

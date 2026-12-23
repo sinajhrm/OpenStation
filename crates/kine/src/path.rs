@@ -17,8 +17,33 @@
 //! - Maximum TCP acceleration for the IRB 4600-40/2.55: 49 m/s²
 //!   (PS IRB 4600 3HAC032885-001 rev AK §1.5.5 p. 51); the planner never
 //!   exceeds [`crate::model::RobotModel::max_tcp_accel`].
+//! - MoveL: "If it is not possible to attain the programmed velocity for
+//!   the reorientation or for the external axes then the velocity of the
+//!   TCP will be reduced" (MoveL, p. 465). The manual gives no rule for
+//!   how much; the limits below are OpenStation's model.
+//!
+//! How the speed along the path is limited. The path is cut into short
+//! intervals (0.5 mm on ordinary paths). Each interval gets a speed cap,
+//! the smallest of: the programmed TCP speed, the programmed
+//! reorientation speed, the axis speed limits (from the joint angles
+//! along the path), the path curvature and the change of the
+//! reorientation rate ([`SpeedLimit`]). A forward and a backward pass
+//! then accelerate and brake between the caps. A slow stretch therefore
+//! slows only itself; the rest of the path keeps its programmed speed.
+//! Output samples are taken on the curve itself, at the path distance a
+//! constant acceleration reaches inside the interval.
 //!
 //! What is assumed (logged in `docs/decisions.md`):
+//! // ASSUMPTION: A-M3-1 — the total TCP acceleration (along the path
+//! // plus toward the centre of a curve) stays within the planning
+//! // acceleration, split as a friction circle: at the curvature cap the
+//! // centripetal share is 80 % ([`NORMAL_SHARE`]) and the rest is left
+//! // for speeding up and braking. ABB documents no corner or arc speed
+//! // rule, so tight corners and small arcs run slower than programmed
+//! // here; a controller may differ.
+//! // ASSUMPTION: A-M3-2 — the tool's angular acceleration stays within
+//! // the reorientation planning acceleration the same way. ABB
+//! // publishes no reorientation acceleration.
 //! // ASSUMPTION: A24 — the working planning accelerations
 //! // ([`PLANNING_TCP_ACCEL`], [`PLANNING_ORI_ACCEL`]) are chosen below
 //! // the verified maximum; the real QuickMove profile is load- and
@@ -32,6 +57,9 @@
 //! // ASSUMPTION: A27 — reorientation reaches each via orientation at the
 //! // corner apex; the separate reorientation zone (`pzone_ori`,
 //! // `zone_ori`) is not modeled yet.
+//! // ASSUMPTION: A-M3-13 — a zone on a point where the path turns
+//! // straight back on itself has a corner blend of no length; it is
+//! // planned as a stop (details at the corner radii in [`plan_path`]).
 
 use glam::{DQuat, DVec3};
 use station_model::scene::Pose;
@@ -46,6 +74,41 @@ pub const PLANNING_TCP_ACCEL: f64 = 15_000.0;
 
 /// Working reorientation planning acceleration (rad/s²). ASSUMPTION A24.
 pub const PLANNING_ORI_ACCEL: f64 = 20.0;
+
+/// Share of the planning acceleration that the turn of the path (or of
+/// the reorientation rate) may use at its speed cap; the remaining
+/// `sqrt(1 − 0.8²) = 60 %` stays available along the path.
+/// ASSUMPTION A-M3-1 / A-M3-2.
+pub const NORMAL_SHARE: f64 = 0.8;
+
+/// The whole-path stretch ([`PathPlan::time_scale`]) that the local
+/// axis-speed caps may leave behind: a joint rate is averaged over one
+/// check interval, so a sample can read slightly more. Measured up to
+/// 1.006 on moves that pass 0.1° to 1° from the wrist singularity. A
+/// larger stretch means the caps did not hold somewhere, and is reported
+/// per move ([`PathPlan::joint_speed_delay`]).
+pub const RESIDUAL_STRETCH: f64 = 1.01;
+
+/// Joint angles are solved along the path at least this often (mm of
+/// path) to find the axis-speed cap.
+const CHECK_SPACING_MM: f64 = 8.0;
+
+/// … and at least every this much reorientation (rad).
+const CHECK_ANGLE: f64 = 0.008_726_646_259_971_648; // 0.5°
+
+/// Two neighbouring joint checks are bisected (down to the grid) while
+/// any axis moves more than this between them (rad).
+const CHECK_JOINT_STEP: f64 = 0.017_453_292_519_943_295; // 1°
+
+/// Joint checks per corner blend (at least).
+const CHECKS_PER_CORNER: usize = 4;
+
+/// Panels of a corner blend's arc-length table.
+const CORNER_TABLE: usize = 64;
+
+/// A corner blend whose two ends are closer than this (mm) has no
+/// length: the path turns straight back there (A-M3-13).
+const BLEND_MIN_CHORD: f64 = 1e-9;
 
 /// A circular arc through three TCP points, precomputed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,6 +203,10 @@ pub struct Segment {
     pub v_ori: f64,
     /// TCP zone radius into the next segment (mm); 0 = stop point.
     pub zone_mm: f64,
+    /// Factor on the planning accelerations for this segment (1 = the
+    /// planner's values). A corner between two segments uses the smaller
+    /// of their factors. Set with [`Segment::with_accel_scale`].
+    pub accel_scale: f64,
 }
 
 /// Spherical interpolation along the given pair without shortest-path
@@ -175,7 +242,17 @@ impl Segment {
             v_tcp,
             v_ori,
             zone_mm,
+            accel_scale: 1.0,
         }
+    }
+
+    /// The same segment with its planning accelerations multiplied by
+    /// `scale` (see [`Segment::accel_scale`]). The planner refuses a
+    /// scale that is not finite and positive.
+    #[must_use]
+    pub fn with_accel_scale(mut self, scale: f64) -> Self {
+        self.accel_scale = scale;
+        self
     }
 
     /// A circular arc through `from` → `cir` → `to` (MoveC). Collinear
@@ -280,6 +357,7 @@ impl Segment {
                 v_tcp,
                 v_ori,
                 zone_mm,
+                accel_scale: 1.0,
             },
             ArcFlags {
                 collinear: false,
@@ -383,10 +461,15 @@ pub struct PathOptions {
     /// Constant transform from the sampled TCP pose to the flange pose
     /// (`tooldata.tframe.inverse()`; identity for tool0).
     pub tcp_to_flange: Pose,
+    /// Keep the speed profile over the planning grid in
+    /// [`PathPlan::profile`] (off by default: it is one entry per grid
+    /// point).
+    pub keep_profile: bool,
 }
 
 impl PathOptions {
-    /// Defaults: planning accelerations (A24) and an identity tool.
+    /// Defaults: planning accelerations (A24), an identity tool and no
+    /// kept profile.
     #[must_use]
     pub fn new(model: &RobotModel, sample_dt: f64) -> Self {
         Self {
@@ -394,8 +477,66 @@ impl PathOptions {
             a_ori: PLANNING_ORI_ACCEL,
             sample_dt,
             tcp_to_flange: Pose::IDENTITY,
+            keep_profile: false,
         }
     }
+}
+
+/// What holds the TCP speed down on a stretch of the path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SpeedLimit {
+    /// The programmed TCP speed itself.
+    Programmed,
+    /// The programmed reorientation speed.
+    Reorientation,
+    /// The curve of the TCP path (a corner or a small arc).
+    Curvature,
+    /// A change of the reorientation rate along the path.
+    ReorientationCurve,
+    /// The speed limit of one axis.
+    JointSpeed {
+        /// Axis index, 0-based.
+        axis: usize,
+    },
+}
+
+/// One point of the planned speed profile ([`PathPlan::profile`]).
+/// `a_t_max`, `cap` and `limit` describe the grid interval that starts
+/// at this point (for the last point: the interval that ends there).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProfilePoint {
+    /// Path length from the start (mm).
+    pub s: f64,
+    /// Time from the start (s).
+    pub t: f64,
+    /// Planned TCP speed here (mm/s).
+    pub v: f64,
+    /// Acceleration along the path that the interval may use (mm/s²):
+    /// what the planning acceleration leaves after the turn of the path
+    /// and of the reorientation at the interval's higher speed.
+    pub a_t_max: f64,
+    /// Speed cap of the interval (mm/s).
+    pub cap: f64,
+    /// What sets `cap`.
+    pub limit: SpeedLimit,
+}
+
+/// A stretch of one segment whose speed cap is below the programmed TCP
+/// speed, and why.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlowSpan {
+    /// Index of the input segment (a corner is split at its apex).
+    pub segment: usize,
+    /// Where the stretch starts, as a fraction of the segment.
+    pub from: f64,
+    /// Where it ends, as a fraction of the segment.
+    pub to: f64,
+    /// What holds the speed down; for [`SpeedLimit::JointSpeed`] the
+    /// axis at the slowest point.
+    pub limit: SpeedLimit,
+    /// The lowest speed cap on the stretch (mm/s).
+    pub lowest: f64,
 }
 
 /// A planned, sampled path.
@@ -405,17 +546,154 @@ pub struct PathPlan {
     pub samples: Vec<LinearSample>,
     /// TCP position per sample (robot base frame, mm) — for traces.
     pub tcp: Vec<DVec3>,
-    /// Total time (s) after any joint-speed stretch.
+    /// Total time (s).
     pub duration: f64,
-    /// Joint-speed stretch factor (1 = none).
+    /// What is left of the old whole-path stretch: the factor by which
+    /// every time was scaled because a sample still exceeded an axis
+    /// speed after the local caps. Normally 1, and within
+    /// [`RESIDUAL_STRETCH`] while the caps hold. It is larger when the
+    /// joint solution changes faster than the planning grid can follow:
+    /// a pass closer than about 0.1° to the wrist singularity, or a jump
+    /// to another configuration at the end of an axis range. Then the
+    /// whole path is slowed, as before the local caps.
     pub time_scale: f64,
     /// True when any sample sat at the wrist singularity.
     pub passed_wrist_singularity: bool,
     /// Per input segment: the time its corner apex (or final point) is
     /// reached. Same length as the segment slice.
     pub seg_end_times: Vec<f64>,
+    /// Per input segment: the TCP stops at this segment's end. True for
+    /// a stop point and for the last segment, and also for a zone that
+    /// was planned as a stop because it could not be blended (too small,
+    /// or the path turns straight back there, A-M3-13).
+    pub stop_after: Vec<bool>,
     /// Total TCP path length (mm), corners included.
     pub length: f64,
+    /// Time the axis speed limits add to the path (s): `duration` minus
+    /// the duration the same path would have without them.
+    pub joint_limited_s: f64,
+    /// The same per input segment (between the times of
+    /// `seg_end_times`); sums to `joint_limited_s`.
+    pub seg_joint_limited_s: Vec<f64>,
+    /// Stretches whose speed cap is below the programmed TCP speed, in
+    /// path order.
+    pub slow_spans: Vec<SlowSpan>,
+    /// The speed profile over the planning grid; empty unless
+    /// [`PathOptions::keep_profile`] is set.
+    pub profile: Vec<ProfilePoint>,
+}
+
+impl PathPlan {
+    /// The time (s) the axis speed limits add to segment `segment`, when
+    /// an axis limit holds a stretch of that segment back, stretches a
+    /// turn in place, or slows the whole path (`time_scale` over
+    /// [`RESIDUAL_STRETCH`]: then every segment carries its share).
+    /// `None` when no axis limit binds inside the segment, also when it
+    /// only brakes early for a slow stretch of the next one.
+    #[must_use]
+    pub fn joint_speed_delay(&self, segment: usize) -> Option<f64> {
+        let delay = self.seg_joint_limited_s.get(segment).copied()?;
+        let in_segment = self
+            .slow_spans
+            .iter()
+            .any(|s| s.segment == segment && matches!(s.limit, SpeedLimit::JointSpeed { .. }));
+        // A turn in place has no stretches; its whole stretch counts.
+        let turn_in_place = self.length == 0.0 && self.time_scale > 1.0;
+        // The whole path was slowed for an axis: no move is exempt.
+        let whole_path = self.time_scale > RESIDUAL_STRETCH;
+        (delay > 0.0 && (in_segment || turn_in_place || whole_path)).then_some(delay)
+    }
+}
+
+/// A tangent-matched cubic corner blend (A26) with its arc-length table.
+struct Corner {
+    /// Hermite control data.
+    p0: DVec3,
+    m0: DVec3,
+    p2: DVec3,
+    m2: DVec3,
+    /// Junction index (= index of the segment it follows).
+    junction: usize,
+    /// Arc length from the corner start to parameter `j / CORNER_TABLE`.
+    table: [f64; CORNER_TABLE + 1],
+}
+
+impl Corner {
+    fn new(p0: DVec3, m0: DVec3, p2: DVec3, m2: DVec3, junction: usize) -> Self {
+        let mut corner = Self {
+            p0,
+            m0,
+            p2,
+            m2,
+            junction,
+            table: [0.0; CORNER_TABLE + 1],
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let h = 1.0 / CORNER_TABLE as f64;
+        for j in 0..CORNER_TABLE {
+            #[allow(clippy::cast_precision_loss)]
+            let w = j as f64 * h;
+            corner.table[j + 1] = corner.table[j] + corner.arc(w, w + h);
+        }
+        corner
+    }
+
+    fn point(&self, w: f64) -> DVec3 {
+        let w2 = w * w;
+        let w3 = w2 * w;
+        self.p0 * (2.0 * w3 - 3.0 * w2 + 1.0)
+            + self.m0 * (w3 - 2.0 * w2 + w)
+            + self.p2 * (-2.0 * w3 + 3.0 * w2)
+            + self.m2 * (w3 - w2)
+    }
+
+    /// Derivative of the position by the parameter.
+    fn derivative(&self, w: f64) -> DVec3 {
+        let w2 = w * w;
+        (self.p2 - self.p0) * (6.0 * (w - w2))
+            + self.m0 * (3.0 * w2 - 4.0 * w + 1.0)
+            + self.m2 * (3.0 * w2 - 2.0 * w)
+    }
+
+    /// Arc length between two nearby parameters (one Simpson panel over
+    /// the parameter speed).
+    fn arc(&self, a: f64, b: f64) -> f64 {
+        let speed = |w: f64| self.derivative(w).length();
+        (b - a) / 6.0 * (speed(a) + 4.0 * speed(0.5 * (a + b)) + speed(b))
+    }
+
+    fn length(&self) -> f64 {
+        self.table[CORNER_TABLE]
+    }
+
+    /// The parameter at arc length `s` from the corner start: the table
+    /// cell by search, then two Newton steps inside it.
+    fn param_at(&self, s: f64) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let h = 1.0 / CORNER_TABLE as f64;
+        let s = s.clamp(0.0, self.length());
+        let j = self
+            .table
+            .partition_point(|l| *l <= s)
+            .clamp(1, CORNER_TABLE)
+            - 1;
+        #[allow(clippy::cast_precision_loss)]
+        let w_lo = j as f64 * h;
+        let cell = self.table[j + 1] - self.table[j];
+        if cell <= 0.0 {
+            return w_lo;
+        }
+        let mut w = w_lo + h * (s - self.table[j]) / cell;
+        for _ in 0..2 {
+            let speed = self.derivative(w).length();
+            if speed <= 1e-12 {
+                break;
+            }
+            let err = self.table[j] + self.arc(w_lo, w) - s;
+            w = (w - err / speed).clamp(w_lo, w_lo + h);
+        }
+        w
+    }
 }
 
 /// A piece of the composite curve: part of a segment, or a corner blend.
@@ -426,46 +704,222 @@ enum Piece {
         u0: f64,
         u1: f64,
     },
-    Corner {
-        /// Hermite control data.
-        p0: DVec3,
-        m0: DVec3,
-        p2: DVec3,
-        m2: DVec3,
-        /// Junction index (= index of the segment it follows).
-        junction: usize,
-    },
+    Corner(Box<Corner>),
 }
 
 impl Piece {
-    fn eval(&self, segs: &[Segment], w: f64) -> DVec3 {
-        match self {
-            Self::Body { seg, u0, u1 } => segs[*seg].geometry.point(u0 + (u1 - u0) * w),
-            Self::Corner { p0, m0, p2, m2, .. } => {
-                let w2 = w * w;
-                let w3 = w2 * w;
-                *p0 * (2.0 * w3 - 3.0 * w2 + 1.0)
-                    + *m0 * (w3 - 2.0 * w2 + w)
-                    + *p2 * (-2.0 * w3 + 3.0 * w2)
-                    + *m2 * (w3 - w2)
-            }
-        }
-    }
-
     fn length(&self, segs: &[Segment]) -> f64 {
         match self {
             Self::Body { seg, u0, u1 } => segs[*seg].geometry.length() * (u1 - u0),
-            Self::Corner { .. } => {
-                let mut len = 0.0;
-                let mut prev = self.eval(segs, 0.0);
-                for k in 1..=32 {
-                    let p = self.eval(segs, f64::from(k) / 32.0);
-                    len += (p - prev).length();
-                    prev = p;
-                }
-                len
-            }
+            Self::Corner(c) => c.length(),
         }
+    }
+
+    /// The piece's parameter at arc length `s` from its start (`len` is
+    /// its length). Bodies are uniform in arc length; corners are not.
+    fn param_at(&self, s: f64, len: f64) -> f64 {
+        match self {
+            Self::Body { .. } => {
+                if len > 0.0 {
+                    (s / len).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            Self::Corner(c) => c.param_at(s),
+        }
+    }
+
+    fn point(&self, segs: &[Segment], w: f64) -> DVec3 {
+        match self {
+            Self::Body { seg, u0, u1 } => segs[*seg].geometry.point(u0 + (u1 - u0) * w),
+            Self::Corner(c) => c.point(w),
+        }
+    }
+
+    /// Unit tangent (direction of travel) at parameter `w`.
+    fn tangent(&self, segs: &[Segment], w: f64) -> DVec3 {
+        match self {
+            Self::Body { seg, u0, u1 } => segs[*seg].geometry.tangent(u0 + (u1 - u0) * w),
+            Self::Corner(c) => c.derivative(w).normalize_or_zero(),
+        }
+    }
+}
+
+/// Rotation vector (axis × angle, rad) of a unit quaternion, taking the
+/// shorter way; exact for small angles, where `acos` of the scalar part
+/// would lose them.
+fn rotation_vector(q: DQuat) -> DVec3 {
+    let q = if q.w < 0.0 { -q } else { q };
+    let v = DVec3::new(q.x, q.y, q.z);
+    let n = v.length();
+    if n < 1e-300 {
+        return DVec3::ZERO;
+    }
+    v * (2.0 * n.atan2(q.w) / n)
+}
+
+/// Where each segment's own orientation interpolation applies: the path
+/// is split at the junction apexes (A27).
+struct OriSpans<'a> {
+    segments: &'a [Segment],
+    /// Path length at the start, at every junction apex and at the end.
+    bounds: Vec<f64>,
+}
+
+impl OriSpans<'_> {
+    /// The segment at path length `s` and the fraction along it.
+    fn locate(&self, s: f64) -> (usize, f64) {
+        let n = self.segments.len();
+        let span = self.bounds.partition_point(|b| *b <= s).clamp(1, n) - 1;
+        let lo = self.bounds[span];
+        let hi = self.bounds[span + 1];
+        let frac = if hi > lo { (s - lo) / (hi - lo) } else { 1.0 };
+        (span, frac.clamp(0.0, 1.0))
+    }
+
+    /// Path length `s` as a fraction of segment `segment`'s span.
+    fn fraction_in(&self, segment: usize, s: f64) -> f64 {
+        let lo = self.bounds[segment];
+        let hi = self.bounds[segment + 1];
+        if hi > lo {
+            ((s - lo) / (hi - lo)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// TCP orientation at path length `s`.
+    fn q_at_s(&self, s: f64) -> DQuat {
+        let (span, u) = self.locate(s);
+        self.segments[span].q_at(u)
+    }
+}
+
+/// The largest squared speed reachable over `ds` from the squared speed
+/// `y` when the acceleration along the path and the turn share one
+/// budget: `x − y = 2·ds·sqrt(a² − (κ·x)²)`, solved for `x`. The turn
+/// term is taken at the higher speed `x`, so the budget holds over the
+/// whole interval (the same formula serves braking, read backward).
+fn reach_sq(y: f64, ds: f64, a: f64, kappa: f64) -> f64 {
+    if kappa * y >= a {
+        return y;
+    }
+    let c = 4.0 * ds * ds;
+    let big = 1.0 + c * kappa * kappa;
+    let disc = (c * (big * a * a - kappa * kappa * y * y)).max(0.0);
+    ((y + disc.sqrt()) / big).max(y)
+}
+
+/// Below this reorientation rate (rad/mm) the angular-acceleration
+/// budget does not limit the acceleration along the path.
+const RHO_EPS: f64 = 1e-12;
+
+/// The planning grid's per-interval data for the speed passes.
+struct Grid {
+    /// Interval length (mm).
+    ds: Vec<f64>,
+    /// Path curvature (1/mm).
+    kappa: Vec<f64>,
+    /// Reorientation rate (rad/mm).
+    rho: Vec<f64>,
+    /// Change of the reorientation rate along the path (rad/mm²).
+    lambda: Vec<f64>,
+    /// TCP planning acceleration (mm/s²).
+    a_tcp: Vec<f64>,
+    /// Reorientation planning acceleration (rad/s²).
+    a_ori: Vec<f64>,
+    /// Per node: the speed is zero here.
+    stop: Vec<bool>,
+}
+
+impl Grid {
+    /// Largest squared speed at the far end of interval `k` when the
+    /// near end has squared speed `y`.
+    fn reach(&self, k: usize, y: f64) -> f64 {
+        let mut x = reach_sq(y, self.ds[k], self.a_tcp[k], self.kappa[k]);
+        let rho = self.rho[k];
+        if rho > RHO_EPS {
+            x = x.min(reach_sq(
+                y,
+                self.ds[k],
+                self.a_ori[k] / rho,
+                self.lambda[k] / rho,
+            ));
+        }
+        x
+    }
+
+    /// Acceleration along the path that interval `k` may use at squared
+    /// speed `v_sq`.
+    fn a_t_max(&self, k: usize, v_sq: f64) -> f64 {
+        let a = self.a_tcp[k];
+        let mut out = (a * a - (v_sq * self.kappa[k]).powi(2)).max(0.0).sqrt();
+        let rho = self.rho[k];
+        if rho > RHO_EPS {
+            let a_ori = self.a_ori[k];
+            out = out.min(
+                (a_ori * a_ori - (v_sq * self.lambda[k]).powi(2))
+                    .max(0.0)
+                    .sqrt()
+                    / rho,
+            );
+        }
+        out
+    }
+
+    /// Node speeds for the given interval caps: a forward pass that
+    /// accelerates and a backward pass that brakes, both held under the
+    /// caps of the two intervals a node touches.
+    fn speeds(&self, cap: &[f64]) -> Vec<f64> {
+        let n = self.ds.len() + 1;
+        let node_cap_sq = |k: usize| -> f64 {
+            if self.stop[k] {
+                return 0.0;
+            }
+            let before = if k > 0 { cap[k - 1] } else { f64::INFINITY };
+            let after = if k < n - 1 { cap[k] } else { f64::INFINITY };
+            let c = before.min(after);
+            c * c
+        };
+        let mut v_sq = vec![0.0f64; n];
+        for k in 0..n - 1 {
+            v_sq[k + 1] = node_cap_sq(k + 1).min(self.reach(k, v_sq[k]));
+        }
+        for k in (0..n - 1).rev() {
+            v_sq[k] = v_sq[k].min(self.reach(k, v_sq[k + 1]));
+        }
+        v_sq.iter().map(|x| x.sqrt()).collect()
+    }
+
+    /// Node times for the given node speeds (constant acceleration
+    /// inside each interval).
+    fn times(&self, v: &[f64]) -> Vec<f64> {
+        let mut t = vec![0.0f64; v.len()];
+        for k in 0..self.ds.len() {
+            t[k + 1] = t[k] + 2.0 * self.ds[k] / (v[k] + v[k + 1]).max(1e-9);
+        }
+        t
+    }
+}
+
+/// Joint angles solved at one grid node.
+struct Check {
+    node: usize,
+    joints: [f64; 6],
+}
+
+/// The error for a path point that has no usable joint solution.
+fn unreachable_error(
+    model: &RobotModel,
+    flange: &Pose,
+    segment: usize,
+    fraction: f64,
+) -> PathError {
+    match ik::solve_flange(model, flange) {
+        Ok(report) if report.reachable => PathError::NoInLimitSolution { segment, fraction },
+        Ok(_) => PathError::Unreachable { segment, fraction },
+        Err(_) => PathError::Invalid,
     }
 }
 
@@ -500,7 +954,13 @@ pub fn plan_path(
         return Err(PathError::Invalid);
     }
     for s in segments {
-        if !s.v_tcp.is_finite() || s.v_tcp <= 0.0 || !s.v_ori.is_finite() || s.v_ori <= 0.0 {
+        if !s.v_tcp.is_finite()
+            || s.v_tcp <= 0.0
+            || !s.v_ori.is_finite()
+            || s.v_ori <= 0.0
+            || !s.accel_scale.is_finite()
+            || s.accel_scale <= 0.0
+        {
             return Err(PathError::Invalid);
         }
     }
@@ -529,8 +989,39 @@ pub fn plan_path(
         radii[i] = if r < 0.05 { 0.0 } else { r };
     }
 
-    // Build the piece list.
+    // ASSUMPTION: A-M3-13 — a zone on a point where the path turns
+    // straight back on itself is a stop. The corner blend (A26) runs from
+    // the zone's edge on the way in to the zone's edge on the way out;
+    // at a straight reversal those are one point, so the blend has no
+    // length and the TCP has to reverse there. It is planned as a stop
+    // at the zone's edge (the programmed point is not reached, as with
+    // any zone). When two such zones would take all of the move between
+    // them (each half of it), that move would never run and its turn of
+    // the tool would have no path to happen on; both points are then
+    // planned as stop points at the programmed positions. No manual on
+    // file says what a controller does with a zone at a reversal; this
+    // is OpenStation's model. [`PathPlan::stop_after`] reports each one.
+    let reverses = |i: usize, r: f64| -> bool {
+        let p0 = segments[i].geometry.point(1.0 - r / lens[i]);
+        let p2 = segments[i + 1].geometry.point(r / lens[i + 1]);
+        (p2 - p0).length() <= BLEND_MIN_CHORD
+    };
+    for i in 1..n - 1 {
+        let (before, after) = (radii[i - 1], radii[i]);
+        let taken =
+            before > 0.0 && after > 0.0 && 1.0 - after / lens[i] <= before / lens[i] + 1e-12;
+        if taken && reverses(i - 1, before) && reverses(i, after) {
+            radii[i - 1] = 0.0;
+            radii[i] = 0.0;
+        }
+    }
+
+    // Build the piece list. A junction without a corner blend is sharp:
+    // a stop point, or a zone whose blend collapses to a point because
+    // the path turns straight back on itself (A-M3-13). `sharp_after`
+    // notes each one with the number of pieces before it.
     let mut pieces: Vec<Piece> = Vec::new();
+    let mut sharp_after: Vec<(usize, usize)> = Vec::new();
     for i in 0..n {
         let cut_start = if i > 0 { radii[i - 1] } else { 0.0 };
         let cut_end = if i < n - 1 { radii[i] } else { 0.0 };
@@ -539,7 +1030,11 @@ pub fn plan_path(
         if u1 > u0 + 1e-12 {
             pieces.push(Piece::Body { seg: i, u0, u1 });
         }
-        if i < n - 1 && radii[i] > 0.0 {
+        if i == n - 1 {
+            break;
+        }
+        let mut blended = false;
+        if radii[i] > 0.0 {
             let u_in = 1.0 - radii[i] / lens[i];
             let u_out = radii[i] / lens[i + 1];
             let p0 = segments[i].geometry.point(u_in);
@@ -547,23 +1042,31 @@ pub fn plan_path(
             let p2 = segments[i + 1].geometry.point(u_out);
             let t2 = segments[i + 1].geometry.tangent(u_out);
             let chord = (p2 - p0).length();
-            if chord > 1e-9 {
-                pieces.push(Piece::Corner {
+            if chord > BLEND_MIN_CHORD {
+                pieces.push(Piece::Corner(Box::new(Corner::new(
                     p0,
-                    m0: t0 * chord,
+                    t0 * chord,
                     p2,
-                    m2: t2 * chord,
-                    junction: i,
-                });
+                    t2 * chord,
+                    i,
+                ))));
+                blended = true;
             }
         }
+        if !blended {
+            sharp_after.push((pieces.len(), i));
+        }
+    }
+    if pieces.is_empty() {
+        return Err(PathError::Invalid);
     }
 
-    // Grid nodes along the composite curve.
+    // Grid nodes along the composite curve, uniform in arc length inside
+    // every piece (corners through their arc-length table).
     struct Node {
+        /// Path length from the start (mm).
         s: f64,
-        pos: DVec3,
-        /// Index of the piece the interval starting here belongs to.
+        /// Index of the piece the interval ending here belongs to.
         piece: usize,
     }
     let piece_lens: Vec<f64> = pieces.iter().map(|p| p.length(segments)).collect();
@@ -572,57 +1075,74 @@ pub fn plan_path(
         return Err(PathError::Invalid);
     }
     let ds = (total / 20_000.0).max(0.5);
-    let mut nodes: Vec<Node> = vec![Node {
-        s: 0.0,
-        pos: pieces[0].eval(segments, 0.0),
-        piece: 0,
-    }];
+    let mut nodes: Vec<Node> = vec![Node { s: 0.0, piece: 0 }];
+    // Path curvature per interval, from the unit tangents at its two ends
+    // (both taken inside the interval's own piece, so a sharp stop
+    // junction does not count as a curve).
+    let mut kappa: Vec<f64> = Vec::new();
+    // Joint checks: a corner is checked at least CHECKS_PER_CORNER times.
+    let mut corner_check = vec![false];
+    // Path length at which each piece starts.
+    let mut piece_start = Vec::with_capacity(pieces.len());
     // Apex/junction markers: node index per interior junction.
     let mut junction_node = vec![0usize; n - 1];
     let mut s_base = 0.0;
     for (pi, piece) in pieces.iter().enumerate() {
+        piece_start.push(s_base);
         let len = piece_lens[pi];
+        let is_corner = matches!(piece, Piece::Corner(_));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let steps = ((len / ds).ceil() as usize).max(if matches!(piece, Piece::Corner { .. }) {
-            16
-        } else {
-            2
-        });
+        let mut steps = ((len / ds).ceil() as usize).max(if is_corner { 16 } else { 2 });
+        if is_corner && steps % 2 == 1 {
+            // An even count puts a node on the apex (the middle by arc
+            // length).
+            steps += 1;
+        }
         #[allow(clippy::cast_precision_loss)]
-        let steps_f = steps as f64;
+        let step_len = len / steps as f64;
+        let stride = (steps / CHECKS_PER_CORNER).max(1);
+        let mut tangent_prev = piece.tangent(segments, 0.0);
         for k in 1..=steps {
             #[allow(clippy::cast_precision_loss)]
-            let w = k as f64 / steps_f;
+            let s_local = if k == steps { len } else { step_len * k as f64 };
+            let w = if k == steps {
+                1.0
+            } else {
+                piece.param_at(s_local, len)
+            };
+            let tangent = piece.tangent(segments, w);
+            kappa.push((tangent - tangent_prev).length() / step_len.max(1e-12));
+            tangent_prev = tangent;
             nodes.push(Node {
-                s: s_base + len * w,
-                pos: piece.eval(segments, w),
+                s: s_base + s_local,
                 piece: pi,
             });
-            // The corner apex is its midpoint by parameter.
-            if let Piece::Corner { junction, .. } = piece
+            corner_check.push(is_corner && k % stride == 0);
+            // The corner apex is its midpoint by arc length.
+            if let Piece::Corner(c) = piece
                 && k * 2 == steps
             {
-                junction_node[*junction] = nodes.len() - 1;
+                junction_node[c.junction] = nodes.len() - 1;
             }
         }
-        if let Piece::Corner { junction, .. } = piece
-            && junction_node[*junction] == 0
-        {
-            // Odd step count: take the node nearest the midpoint.
-            junction_node[*junction] = nodes.len() - steps / 2 - 1;
-        }
-        // A sharp (zone 0) junction sits at a body boundary: mark it on
-        // the node that ends segment `junction`.
-        if let Piece::Body { seg, u1, .. } = piece
-            && *seg < n - 1
-            && radii[*seg] <= 0.0
-            && (*u1 - 1.0).abs() < 1e-12
-        {
-            junction_node[*seg] = nodes.len() - 1;
+        // A sharp junction sits at a piece boundary: mark it on the node
+        // that ends the piece before it.
+        for (pieces_before, junction) in &sharp_after {
+            if *pieces_before == pi + 1 {
+                junction_node[*junction] = nodes.len() - 1;
+            }
         }
         s_base += len;
     }
     let node_count = nodes.len();
+    let intervals = node_count - 1;
+    // Position on the curve at path length `s`, known to lie in interval
+    // `k` (so its piece is known).
+    let point_at = |k: usize, s: f64| -> DVec3 {
+        let pi = nodes[k + 1].piece;
+        let local = (s - piece_start[pi]).clamp(0.0, piece_lens[pi]);
+        pieces[pi].point(segments, pieces[pi].param_at(local, piece_lens[pi]))
+    };
 
     // Orientation spans: junction apexes split the path; each span is one
     // segment's own interpolation (A27).
@@ -632,117 +1152,325 @@ pub fn plan_path(
         bounds.push(nodes[junction_node[i]].s);
     }
     bounds.push(total);
-    let q_of = |s: f64| -> DQuat {
-        let span = bounds.partition_point(|b| *b <= s).clamp(1, n) - 1;
-        let lo = bounds[span];
-        let hi = bounds[span + 1];
-        let u = if hi > lo { (s - lo) / (hi - lo) } else { 1.0 };
-        segments[span].q_at(u.clamp(0.0, 1.0))
-    };
-    let quats: Vec<DQuat> = nodes.iter().map(|nd| q_of(nd.s)).collect();
+    let ori = OriSpans { segments, bounds };
+    let quats: Vec<DQuat> = nodes.iter().map(|nd| ori.q_at_s(nd.s)).collect();
 
-    // Per-interval speed caps.
-    let seg_of_piece = |pi: usize| -> (f64, f64) {
-        match &pieces[pi] {
-            Piece::Body { seg, .. } => (segments[*seg].v_tcp, segments[*seg].v_ori),
-            Piece::Corner { junction, .. } => (
-                segments[*junction].v_tcp.min(segments[*junction + 1].v_tcp),
-                segments[*junction].v_ori.min(segments[*junction + 1].v_ori),
-            ),
-        }
-    };
-    let mut cap = vec![0.0f64; node_count - 1];
-    for k in 0..node_count - 1 {
-        let (v_tcp, v_ori) = seg_of_piece(nodes[k + 1].piece);
-        let dsk = (nodes[k + 1].s - nodes[k].s).max(1e-9);
-        let dq = quats[k].angle_between(quats[k + 1]);
-        let ori_cap = if dq > 1e-12 {
-            v_ori * dsk / dq
-        } else {
-            f64::INFINITY
-        };
-        cap[k] = v_tcp.min(ori_cap);
-    }
-
-    // Stops: path start/end and zone-0 junctions.
+    // Stops: path start/end and sharp junctions.
     let mut stop = vec![false; node_count];
     stop[0] = true;
     stop[node_count - 1] = true;
-    for i in 0..n - 1 {
-        if radii[i] <= 0.0 {
-            stop[junction_node[i]] = true;
+    for (_, junction) in &sharp_after {
+        stop[junction_node[*junction]] = true;
+    }
+
+    // Reorientation per interval: the rotation from node to node as a
+    // world-frame rotation vector per mm of path, and how fast that rate
+    // changes along the path. A jump of the rate at a node counts for
+    // both intervals that touch the node, except at a stop (no speed).
+    let ds_k: Vec<f64> = (0..intervals)
+        .map(|k| (nodes[k + 1].s - nodes[k].s).max(1e-12))
+        .collect();
+    let rho_vec: Vec<DVec3> = (0..intervals)
+        .map(|k| {
+            let local = rotation_vector((quats[k].inverse() * quats[k + 1]).normalize());
+            (quats[k] * local) / ds_k[k]
+        })
+        .collect();
+    let lambda: Vec<f64> = (0..intervals)
+        .map(|k| {
+            let jump = |a: usize, b: usize| -> f64 {
+                (rho_vec[b] - rho_vec[a]).length() / (0.5 * (ds_k[a] + ds_k[b]))
+            };
+            let after = if k + 1 < intervals && !stop[k + 1] {
+                jump(k, k + 1)
+            } else {
+                0.0
+            };
+            let before = if k > 0 && !stop[k] {
+                jump(k - 1, k)
+            } else {
+                0.0
+            };
+            after.max(before)
+        })
+        .collect();
+
+    // Joint angles along the path on a check grid: at least every
+    // CHECK_SPACING_MM of path and CHECK_ANGLE of reorientation, at
+    // stops and through corners, bisected toward the grid while an axis
+    // moves more than CHECK_JOINT_STEP between two checks. An
+    // unreachable or out-of-limit point is found here.
+    let flange_at = |k: usize| -> Pose {
+        Pose {
+            translation: point_at(k.saturating_sub(1).min(intervals - 1), nodes[k].s),
+            rotation: quats[k],
+        }
+        .compose(opts.tcp_to_flange)
+    };
+    let node_error = |k: usize, flange: &Pose| -> PathError {
+        let (segment, fraction) = ori.locate(nodes[k].s);
+        unreachable_error(model, flange, segment, fraction)
+    };
+    let first_flange = flange_at(0);
+    let first = match ik::nearest_to_seed(model, &first_flange, &start_joints) {
+        Ok(Some(sol)) => sol.joints,
+        Ok(None) => return Err(node_error(0, &first_flange)),
+        Err(_) => return Err(PathError::Invalid),
+    };
+    let mut checks = vec![Check {
+        node: 0,
+        joints: first,
+    }];
+    let largest_move = |a: &[f64; 6], b: &[f64; 6]| -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f64, f64::max)
+    };
+    // Nodes still to solve, nearest last; each with the joints an earlier
+    // solve (seeded further back) found for it.
+    let mut pending: Vec<(usize, Option<[f64; 6]>)> = Vec::new();
+    for k in 1..node_count {
+        let last = &checks[checks.len() - 1];
+        let wanted = k == node_count - 1
+            || corner_check[k]
+            || stop[k]
+            || nodes[k].s - nodes[last.node].s >= CHECK_SPACING_MM
+            || rotation_vector((quats[last.node].inverse() * quats[k]).normalize()).length()
+                >= CHECK_ANGLE;
+        if !wanted {
+            continue;
+        }
+        pending.push((k, None));
+        while let Some(&(target, earlier)) = pending.last() {
+            let last = &checks[checks.len() - 1];
+            let gap = target - last.node;
+            // A solve seeded further back still stands when it is within
+            // one step of the check just before it: the same branch.
+            if let Some(joints) = earlier
+                && largest_move(&joints, &last.joints) <= CHECK_JOINT_STEP
+            {
+                checks.push(Check {
+                    node: target,
+                    joints,
+                });
+                pending.pop();
+                continue;
+            }
+            let flange = flange_at(target);
+            match ik::nearest_to_seed(model, &flange, &last.joints) {
+                Ok(Some(sol)) => {
+                    if largest_move(&sol.joints, &last.joints) > CHECK_JOINT_STEP && gap > 1 {
+                        if let Some(top) = pending.last_mut() {
+                            top.1 = Some(sol.joints);
+                        }
+                        pending.push((last.node + gap / 2, None));
+                    } else {
+                        checks.push(Check {
+                            node: target,
+                            joints: sol.joints,
+                        });
+                        pending.pop();
+                    }
+                }
+                // Narrow down to the first grid point without a solution.
+                Ok(None) if gap > 1 => pending.push((last.node + gap / 2, None)),
+                Ok(None) => return Err(node_error(target, &flange)),
+                Err(_) => return Err(PathError::Invalid),
+            }
         }
     }
 
-    // Trapezoidal profile over the grid: forward then backward pass.
-    let mut v = vec![0.0f64; node_count];
-    for k in 0..node_count - 1 {
-        let dsk = nodes[k + 1].s - nodes[k].s;
-        let reach = (v[k] * v[k] + 2.0 * a_tcp * dsk).sqrt();
-        v[k + 1] = if stop[k + 1] { 0.0 } else { reach.min(cap[k]) };
+    // Axis-speed cap per check interval: the path speed at which the
+    // fastest-turning axis (relative to its limit) reaches its limit.
+    // Each interval also honours its two neighbours' rates, so a rate
+    // that rises along the path is not underestimated by the average
+    // over one interval; a stop between two intervals separates them.
+    let rates: Vec<[f64; 6]> = checks
+        .windows(2)
+        .map(|pair| {
+            let span = (nodes[pair[1].node].s - nodes[pair[0].node].s).max(1e-12);
+            let mut r = [0.0; 6];
+            for (i, ri) in r.iter_mut().enumerate() {
+                *ri = (pair[1].joints[i] - pair[0].joints[i]).abs() / span;
+            }
+            r
+        })
+        .collect();
+    let mut v_joint = vec![f64::INFINITY; intervals];
+    let mut joint_axis = vec![0usize; intervals];
+    for c in 0..rates.len() {
+        let mut r = rates[c];
+        if c > 0 && !stop[checks[c].node] {
+            for (ri, other) in r.iter_mut().zip(&rates[c - 1]) {
+                *ri = ri.max(*other);
+            }
+        }
+        if c + 1 < rates.len() && !stop[checks[c + 1].node] {
+            for (ri, other) in r.iter_mut().zip(&rates[c + 1]) {
+                *ri = ri.max(*other);
+            }
+        }
+        let mut best = f64::INFINITY;
+        let mut axis = 0;
+        for (i, ri) in r.iter().enumerate() {
+            if *ri > 1e-15 {
+                let v = model.limits[i].max_speed / ri;
+                if v < best {
+                    best = v;
+                    axis = i;
+                }
+            }
+        }
+        for k in checks[c].node..checks[c + 1].node {
+            v_joint[k] = best;
+            joint_axis[k] = axis;
+        }
     }
-    for k in (0..node_count - 1).rev() {
-        let dsk = nodes[k + 1].s - nodes[k].s;
-        let reach = (v[k + 1] * v[k + 1] + 2.0 * a_tcp * dsk).sqrt();
-        v[k] = v[k].min(reach);
-    }
-    let mut t = vec![0.0f64; node_count];
-    for k in 0..node_count - 1 {
-        let dsk = nodes[k + 1].s - nodes[k].s;
-        t[k + 1] = t[k] + 2.0 * dsk / (v[k] + v[k + 1]).max(1e-9);
-    }
-    let duration = t[node_count - 1];
 
-    // Output samples at dt, then IK.
+    // Per-interval speed caps and planning accelerations. A corner takes
+    // the smaller speed and the smaller acceleration factor of its two
+    // segments.
+    let seg_of_piece = |pi: usize| -> (f64, f64, f64) {
+        match &pieces[pi] {
+            Piece::Body { seg, .. } => {
+                let s = &segments[*seg];
+                (s.v_tcp, s.v_ori, s.accel_scale)
+            }
+            Piece::Corner(c) => {
+                let (a, b) = (&segments[c.junction], &segments[c.junction + 1]);
+                (
+                    a.v_tcp.min(b.v_tcp),
+                    a.v_ori.min(b.v_ori),
+                    a.accel_scale.min(b.accel_scale),
+                )
+            }
+        }
+    };
+    let mut grid = Grid {
+        ds: ds_k,
+        kappa,
+        rho: rho_vec.iter().map(|r| r.length()).collect(),
+        lambda,
+        a_tcp: Vec::with_capacity(intervals),
+        a_ori: Vec::with_capacity(intervals),
+        stop,
+    };
+    let mut programmed = Vec::with_capacity(intervals);
+    // Cap without the axis-speed limit, and what sets it.
+    let mut cap_free = Vec::with_capacity(intervals);
+    let mut limit_free = Vec::with_capacity(intervals);
+    for k in 0..intervals {
+        let (v_tcp, v_ori, scale) = seg_of_piece(nodes[k + 1].piece);
+        let a_tcp_k = (a_tcp * scale).min(model.max_tcp_accel);
+        let a_ori_k = opts.a_ori * scale;
+        let mut cap = v_tcp;
+        let mut limit = SpeedLimit::Programmed;
+        let mut consider = |v: f64, why: SpeedLimit| {
+            if v < cap {
+                cap = v;
+                limit = why;
+            }
+        };
+        if grid.rho[k] > RHO_EPS {
+            consider(v_ori / grid.rho[k], SpeedLimit::Reorientation);
+        }
+        if grid.kappa[k] > 1e-15 {
+            consider(
+                (NORMAL_SHARE * a_tcp_k / grid.kappa[k]).sqrt(),
+                SpeedLimit::Curvature,
+            );
+        }
+        if grid.lambda[k] > 1e-15 {
+            consider(
+                (NORMAL_SHARE * a_ori_k / grid.lambda[k]).sqrt(),
+                SpeedLimit::ReorientationCurve,
+            );
+        }
+        grid.a_tcp.push(a_tcp_k);
+        grid.a_ori.push(a_ori_k);
+        programmed.push(v_tcp);
+        cap_free.push(cap);
+        limit_free.push(limit);
+    }
+    let mut joint_capped = false;
+    let cap: Vec<f64> = (0..intervals)
+        .map(|k| {
+            if v_joint[k] < cap_free[k] {
+                joint_capped = true;
+                v_joint[k]
+            } else {
+                cap_free[k]
+            }
+        })
+        .collect();
+    let limit_of = |k: usize| -> SpeedLimit {
+        if v_joint[k] < cap_free[k] {
+            SpeedLimit::JointSpeed {
+                axis: joint_axis[k],
+            }
+        } else {
+            limit_free[k]
+        }
+    };
+
+    // Speed profile over the grid, and its times.
+    let v = grid.speeds(&cap);
+    let t = grid.times(&v);
+    let duration = t[node_count - 1];
+    // The same without the axis-speed caps, to know what they cost.
+    let t_free = if joint_capped {
+        grid.times(&grid.speeds(&cap_free))
+    } else {
+        t.clone()
+    };
+
+    // Output samples at dt, each on the curve at the path length a
+    // constant acceleration reaches inside its interval, then IK seeded
+    // from the joint checks around it.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let out_steps = ((duration / opts.sample_dt).ceil() as usize).max(1);
     let mut samples = Vec::with_capacity(out_steps + 1);
     let mut tcp = Vec::with_capacity(out_steps + 1);
-    let mut prev = start_joints;
     let mut singular = false;
-    let seg_at = |s: f64| -> (usize, f64) {
-        let span = bounds.partition_point(|b| *b <= s).clamp(1, n) - 1;
-        let lo = bounds[span];
-        let hi = bounds[span + 1];
-        let frac = if hi > lo { (s - lo) / (hi - lo) } else { 1.0 };
-        (span, frac.clamp(0.0, 1.0))
-    };
+    let mut check_at = 0usize;
     for j in 0..=out_steps {
         #[allow(clippy::cast_precision_loss)]
         let tau = (j as f64 * opts.sample_dt).min(duration);
-        let k = t.partition_point(|tk| *tk <= tau).clamp(1, node_count - 1) - 1;
-        let dt_k = (t[k + 1] - t[k]).max(1e-12);
-        let g = ((tau - t[k]) / dt_k).clamp(0.0, 1.0);
-        let pos = nodes[k].pos.lerp(nodes[k + 1].pos, g);
-        let s_here = nodes[k].s + (nodes[k + 1].s - nodes[k].s) * g;
-        let qa = quats[k];
-        let qb = if qa.dot(quats[k + 1]) < 0.0 {
-            -quats[k + 1]
+        let (k, s_here) = if j == out_steps {
+            (intervals - 1, total)
         } else {
-            quats[k + 1]
+            let k = t.partition_point(|tk| *tk <= tau).clamp(1, node_count - 1) - 1;
+            let local = tau - t[k];
+            let accel = (v[k + 1] * v[k + 1] - v[k] * v[k]) / (2.0 * grid.ds[k]);
+            let along = (v[k] * local + 0.5 * accel * local * local).clamp(0.0, grid.ds[k]);
+            (k, nodes[k].s + along)
         };
-        let q = (qa * (1.0 - g) + qb * g).normalize();
-        let tcp_pose = Pose {
+        let pos = point_at(k, s_here);
+        let flange = Pose {
             translation: pos,
-            rotation: q,
+            rotation: ori.q_at_s(s_here),
+        }
+        .compose(opts.tcp_to_flange);
+        while check_at + 2 < checks.len() && checks[check_at + 1].node <= k {
+            check_at += 1;
+        }
+        let (lo, hi) = (&checks[check_at], &checks[check_at + 1]);
+        let (s_lo, s_hi) = (nodes[lo.node].s, nodes[hi.node].s);
+        let g = if s_hi > s_lo {
+            ((s_here - s_lo) / (s_hi - s_lo)).clamp(0.0, 1.0)
+        } else {
+            1.0
         };
-        let flange = tcp_pose.compose(opts.tcp_to_flange);
-        let sol = match ik::nearest_to_seed(model, &flange, &prev) {
+        let mut seed = lo.joints;
+        for (sj, hj) in seed.iter_mut().zip(&hi.joints) {
+            *sj += g * (hj - *sj);
+        }
+        let sol = match ik::nearest_to_seed(model, &flange, &seed) {
             Ok(Some(sol)) => sol,
             Ok(None) => {
-                let (seg, fraction) = seg_at(s_here);
-                let report = ik::solve_flange(model, &flange).map_err(|_| PathError::Invalid)?;
-                return Err(if report.reachable {
-                    PathError::NoInLimitSolution {
-                        segment: seg,
-                        fraction,
-                    }
-                } else {
-                    PathError::Unreachable {
-                        segment: seg,
-                        fraction,
-                    }
-                });
+                let (segment, fraction) = ori.locate(s_here);
+                return Err(unreachable_error(model, &flange, segment, fraction));
             }
             Err(_) => return Err(PathError::Invalid),
         };
@@ -752,10 +1480,11 @@ pub fn plan_path(
             joints: sol.joints,
         });
         tcp.push(pos);
-        prev = sol.joints;
     }
 
-    // Joint-speed check: uniform stretch.
+    // What is left for a whole-path stretch: the local caps already keep
+    // the axes inside their speed limits, up to the error of averaging
+    // a joint rate over one check interval.
     let mut worst: f64 = 1.0;
     for pair in samples.windows(2) {
         let dt_k = pair[1].t - pair[0].t;
@@ -786,6 +1515,80 @@ pub fn plan_path(
         .map(|i| t[junction_node[i]] * time_scale)
         .collect();
     seg_end_times.push(duration * time_scale);
+    let mut stop_after = vec![false; n];
+    stop_after[n - 1] = true;
+    for (_, junction) in &sharp_after {
+        stop_after[*junction] = true;
+    }
+
+    // What the axis-speed caps cost, per segment and in all.
+    let mut seg_joint_limited_s = Vec::with_capacity(n);
+    let mut prev_node = 0usize;
+    let segment_ends = junction_node.iter().copied().chain([node_count - 1]);
+    for end_node in segment_ends {
+        let with = (t[end_node] - t[prev_node]) * time_scale;
+        let without = t_free[end_node] - t_free[prev_node];
+        seg_joint_limited_s.push((with - without).max(0.0));
+        prev_node = end_node;
+    }
+    let joint_limited_s = seg_joint_limited_s.iter().sum();
+
+    // Stretches held below the programmed speed, by segment and reason.
+    let mut slow_spans: Vec<SlowSpan> = Vec::new();
+    let mut open: Option<SlowSpan> = None;
+    for k in 0..intervals {
+        let slow = cap[k] < programmed[k] * (1.0 - 1e-9);
+        let limit = limit_of(k);
+        let (segment, _) = ori.locate(0.5 * (nodes[k].s + nodes[k + 1].s));
+        let start = ori.fraction_in(segment, nodes[k].s);
+        let end = ori.fraction_in(segment, nodes[k + 1].s);
+        let same =
+            |a: SpeedLimit, b: SpeedLimit| std::mem::discriminant(&a) == std::mem::discriminant(&b);
+        match &mut open {
+            Some(span) if slow && span.segment == segment && same(span.limit, limit) => {
+                span.to = end;
+                if cap[k] < span.lowest {
+                    span.lowest = cap[k];
+                    span.limit = limit;
+                }
+            }
+            _ => {
+                if let Some(span) = open.take() {
+                    slow_spans.push(span);
+                }
+                if slow {
+                    open = Some(SlowSpan {
+                        segment,
+                        from: start,
+                        to: end,
+                        limit,
+                        lowest: cap[k],
+                    });
+                }
+            }
+        }
+    }
+    if let Some(span) = open.take() {
+        slow_spans.push(span);
+    }
+
+    let profile = if opts.keep_profile {
+        (0..node_count)
+            .map(|k| {
+                let i = k.min(intervals - 1);
+                ProfilePoint {
+                    s: nodes[k].s,
+                    t: t[k] * time_scale,
+                    v: v[k] / time_scale,
+                    a_t_max: grid.a_t_max(i, v[i].max(v[i + 1]).powi(2)),
+                    cap: cap[i],
+                    limit: limit_of(i),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(PathPlan {
         samples,
@@ -794,7 +1597,12 @@ pub fn plan_path(
         time_scale,
         passed_wrist_singularity: singular,
         seg_end_times,
+        stop_after,
         length: total,
+        joint_limited_s,
+        seg_joint_limited_s,
+        slow_spans,
+        profile,
     })
 }
 
@@ -819,11 +1627,16 @@ fn rotation_only(
             time_scale: 1.0,
             passed_wrist_singularity: false,
             seg_end_times: vec![0.0],
+            stop_after: vec![true],
             length: 0.0,
+            joint_limited_s: 0.0,
+            seg_joint_limited_s: vec![0.0],
+            slow_spans: Vec::new(),
+            profile: Vec::new(),
         });
     }
-    let profile =
-        Trapezoid::new(seg.v_ori / angle, opts.a_ori / angle).ok_or(PathError::Invalid)?;
+    let profile = Trapezoid::new(seg.v_ori / angle, opts.a_ori * seg.accel_scale / angle)
+        .ok_or(PathError::Invalid)?;
     let duration = profile.duration();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let steps = ((duration / opts.sample_dt).ceil() as usize).max(1);
@@ -893,6 +1706,9 @@ fn rotation_only(
             s.t *= time_scale;
         }
     }
+    // A turn in place has no path to cap along: an axis-speed limit
+    // stretches the whole turn, and that stretch is what it costs.
+    let joint_limited_s = duration * (time_scale - 1.0);
     Ok(PathPlan {
         samples,
         tcp,
@@ -900,7 +1716,12 @@ fn rotation_only(
         time_scale,
         passed_wrist_singularity: singular,
         seg_end_times: vec![duration * time_scale],
+        stop_after: vec![true],
         length: 0.0,
+        joint_limited_s,
+        seg_joint_limited_s: vec![joint_limited_s],
+        slow_spans: Vec::new(),
+        profile: Vec::new(),
     })
 }
 
@@ -1066,6 +1887,8 @@ mod tests {
         // End point exact.
         let end = flange_pose(&m, &plan.samples.last().unwrap().joints).translation;
         assert!((end - DVec3::new(1300.0, 0.0, 1600.0)).length() < 0.05);
+        // The plan reports the blended point as no stop.
+        assert_eq!(plan.stop_after, vec![false, true]);
         // Junction time is between start and end.
         assert!(plan.seg_end_times[0] > 0.0 && plan.seg_end_times[0] < plan.duration);
         assert!((plan.seg_end_times[1] - plan.duration).abs() < 1e-9);
@@ -1083,6 +1906,7 @@ mod tests {
         let s2 = Segment::line(&b, &c, 400.0, 3.0, 0.0);
         let opts = PathOptions::new(&m, 0.004);
         let plan = plan_path(&m, start_joints, &[s1, s2], &opts).unwrap();
+        assert_eq!(plan.stop_after, vec![true, true]);
         // TCP speed near the junction time dips to ~0.
         let tj = plan.seg_end_times[0];
         let mut v_at_junction = f64::INFINITY;
@@ -1210,9 +2034,11 @@ mod tests {
     #[test]
     fn joint_speed_limit_stretches_time() {
         // A long, fast sideways sweep: at the path middle the triangular
-        // profile peaks near √(a·d) ≈ 4.9 m/s, which would spin axis 1 at
-        // ~216°/s past its 175°/s limit — the plan must stretch, and after
-        // stretching every axis is legal.
+        // profile would peak near √(a·d) ≈ 4.9 m/s, which would spin an
+        // axis past its limit. The plan slows down where the axis limit
+        // binds (not everywhere): what is left of the whole-path stretch
+        // is next to nothing, the cost shows up as `joint_limited_s`, and
+        // every axis is legal.
         let m = model();
         let q = DQuat::from_rotation_y(FRAC_PI_2);
         let a = pose(1300.0, -800.0, 1300.0, q);
@@ -1221,7 +2047,537 @@ mod tests {
         let seg = Segment::line(&a, &b, 7000.0, 10.0, 0.0);
         let opts = PathOptions::new(&m, 0.004);
         let plan = plan_path(&m, start_joints, &[seg], &opts).unwrap();
-        assert!(plan.time_scale > 1.1, "scale {}", plan.time_scale);
+        assert!(plan.time_scale <= 1.001, "scale {}", plan.time_scale);
+        assert!(plan.joint_limited_s > 0.01, "{}", plan.joint_limited_s);
+        assert!(
+            (plan.seg_joint_limited_s[0] - plan.joint_limited_s).abs() < 1e-12,
+            "one segment carries the whole cost"
+        );
+        assert!(
+            plan.slow_spans
+                .iter()
+                .any(|s| matches!(s.limit, SpeedLimit::JointSpeed { .. })),
+            "{:?}",
+            plan.slow_spans
+        );
+        let mut busiest = 0.0f64;
+        for pair in plan.samples.windows(2) {
+            let dt = pair[1].t - pair[0].t;
+            if dt <= 1e-9 {
+                continue;
+            }
+            for ((new, old), lim) in pair[1].joints.iter().zip(&pair[0].joints).zip(&m.limits) {
+                let ratio = (new - old).abs() / dt / lim.max_speed;
+                assert!(ratio <= 1.0 + 1e-6, "axis at {ratio} of its limit");
+                busiest = busiest.max(ratio);
+            }
+        }
+        // The cap is used, not undercut: some axis runs at its limit.
+        assert!(busiest > 0.97, "busiest axis only at {busiest}");
+    }
+
+    /// TCP positions of the samples (FK ∘ tool).
+    fn sample_points(m: &RobotModel, plan: &PathPlan, tool: &Pose) -> Vec<DVec3> {
+        plan.samples
+            .iter()
+            .map(|s| flange_pose(m, &s.joints).compose(*tool).translation)
+            .collect()
+    }
+
+    /// Largest TCP speed between consecutive samples inside `[t0, t1]`.
+    fn peak_speed(plan: &PathPlan, pts: &[DVec3], t0: f64, t1: f64) -> f64 {
+        let mut peak = 0.0f64;
+        for k in 1..pts.len() {
+            let dt = plan.samples[k].t - plan.samples[k - 1].t;
+            if dt > 1e-9 && plan.samples[k - 1].t >= t0 && plan.samples[k].t <= t1 {
+                peak = peak.max((pts[k] - pts[k - 1]).length() / dt);
+            }
+        }
+        peak
+    }
+
+    /// Largest TCP acceleration read from three consecutive, evenly
+    /// spaced samples (second difference).
+    fn peak_accel(plan: &PathPlan, pts: &[DVec3]) -> f64 {
+        let mut peak = 0.0f64;
+        for k in 1..pts.len().saturating_sub(1) {
+            let dt0 = plan.samples[k].t - plan.samples[k - 1].t;
+            let dt1 = plan.samples[k + 1].t - plan.samples[k].t;
+            if (dt0 - dt1).abs() > 1e-9 || dt0 < 1e-9 {
+                continue; // the last sample closes a shorter step
+            }
+            peak = peak.max((pts[k + 1] - 2.0 * pts[k] + pts[k - 1]).length() / (dt0 * dt0));
+        }
+        peak
+    }
+
+    /// Two 300 mm lines meeting at a right angle, with the given speeds
+    /// and corner zone.
+    fn right_angle(v1: f64, v2: f64, zone: f64) -> ([f64; 6], [Segment; 2]) {
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let p0 = pose(1300.0, -300.0, 1300.0, q);
+        let p1 = pose(1300.0, 0.0, 1300.0, q);
+        let p2 = pose(1300.0, 0.0, 1600.0, q);
+        (
+            ik_seed(&m, &p0),
+            [
+                Segment::line(&p0, &p1, v1, 8.7, zone),
+                Segment::line(&p1, &p2, v2, 8.7, 0.0),
+            ],
+        )
+    }
+
+    #[test]
+    fn corner_nodes_are_uniform_in_arc_length() {
+        // The 90° z50 corner: the planner places grid points at equal arc
+        // length through `Corner::param_at`. Equal steps of the curve's
+        // own parameter are not equal in length (about 14 % apart here),
+        // which is what made a corner run faster in its middle.
+        let r = 50.0;
+        let p0 = DVec3::new(-r, 0.0, 0.0);
+        let p2 = DVec3::new(0.0, r, 0.0);
+        let chord = (p2 - p0).length();
+        let corner = Corner::new(p0, DVec3::X * chord, p2, DVec3::Y * chord, 0);
+        let len = corner.length();
+        // Against a fine polyline: the table's length is the arc length.
+        let mut fine = 0.0;
+        let mut prev = corner.point(0.0);
+        for k in 1..=20_000 {
+            let p = corner.point(f64::from(k) / 20_000.0);
+            fine += (p - prev).length();
+            prev = p;
+        }
+        assert!((len - fine).abs() < 1e-6, "table {len} vs polyline {fine}");
+
+        let steps = 150; // about 0.5 mm, as on the planning grid
+        let chords = |at: &dyn Fn(f64) -> f64| -> (f64, f64) {
+            let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+            let mut prev = corner.point(at(0.0));
+            for k in 1..=steps {
+                let p = corner.point(at(f64::from(k) / f64::from(steps)));
+                let c = (p - prev).length();
+                lo = lo.min(c);
+                hi = hi.max(c);
+                prev = p;
+            }
+            (lo, hi)
+        };
+        let (lo, hi) = chords(&|f| corner.param_at(f * len));
+        assert!(hi / lo < 1.01, "arc-length steps differ: {lo} .. {hi}");
+        let (lo, hi) = chords(&|f| f);
+        assert!(hi / lo > 1.10, "parameter steps were expected to differ");
+        // The inverse is exact at the ends and monotone.
+        assert!(corner.param_at(0.0).abs() < 1e-12);
+        assert!((corner.param_at(len) - 1.0).abs() < 1e-9);
+        let mut last = 0.0;
+        for k in 1..=1000 {
+            let w = corner.param_at(len * f64::from(k) / 1000.0);
+            assert!(w > last, "not monotone at step {k}");
+            last = w;
+        }
+
+        // The planner's own grid points through such a corner (two
+        // 300 mm lines at a right angle, z50, fast enough that the curve
+        // caps the speed all the way through): the kept profile gives
+        // their path lengths and, per grid interval, the speed cap.
+        let m = model();
+        let (start, segs) = right_angle(2000.0, 2000.0, r);
+        let mut opts = PathOptions::new(&m, 0.004);
+        opts.keep_profile = true;
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        let p0 = DVec3::new(1300.0, -r, 1300.0);
+        let p2 = DVec3::new(1300.0, 0.0, 1300.0 + r);
+        let corner = Corner::new(p0, DVec3::Y * chord, p2, DVec3::Z * chord, 0);
+        let from = 300.0 - r;
+        let to = from + corner.length();
+        let inside: Vec<&ProfilePoint> = plan
+            .profile
+            .iter()
+            .filter(|p| p.s >= from - 1e-9 && p.s <= to + 1e-9)
+            .collect();
+        assert!(inside.len() > 100, "{} grid points", inside.len());
+        let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+        let mut capped = 0;
+        for pair in inside.windows(2) {
+            let (w0, w1) = (
+                corner.param_at(pair[0].s - from),
+                corner.param_at(pair[1].s - from),
+            );
+            // Consecutive grid points are equally far apart on the curve.
+            let step = (corner.point(w1) - corner.point(w0)).length();
+            lo = lo.min(step);
+            hi = hi.max(step);
+            // The curvature behind the cap is the turn of the tangent
+            // between these two points of the curve. Taken at equal
+            // steps of the curve's parameter instead, the cap would be
+            // off by several per cent here.
+            if pair[0].limit == SpeedLimit::Curvature {
+                let ds = pair[1].s - pair[0].s;
+                let turn = (corner.derivative(w1).normalize() - corner.derivative(w0).normalize())
+                    .length();
+                let expect = (NORMAL_SHARE * opts.a_tcp * ds / turn).sqrt();
+                assert!(
+                    (pair[0].cap / expect - 1.0).abs() < 1e-6,
+                    "cap {} at s = {}, from the curve {expect}",
+                    pair[0].cap,
+                    pair[0].s
+                );
+                capped += 1;
+            }
+        }
+        assert!(hi / lo < 1.01, "grid steps differ: {lo} .. {hi}");
+        assert!(capped > 100, "only {capped} intervals capped by the curve");
+    }
+
+    #[test]
+    fn samples_lie_on_the_curve() {
+        // Samples used to be chords between grid points. Now every
+        // sample is a point of the line, the arc or the corner curve.
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let a = pose(1300.0, -300.0, 1300.0, q);
+        let b = pose(1300.0, 0.0, 1300.0, q);
+        let c = pose(1300.0, 0.0, 1500.0, q);
+        // A quarter arc of radius 100 in the plane x = 1300, from c.
+        let centre = DVec3::new(1300.0, 100.0, 1500.0);
+        let s2 = 100.0 / f64::sqrt(2.0);
+        let cir = pose(1300.0, 100.0 - s2, 1500.0 + s2, q);
+        let d = pose(1300.0, 100.0, 1600.0, q);
+        let s1 = Segment::line(&a, &b, 200.0, 8.7, 50.0);
+        let s2 = Segment::line(&b, &c, 200.0, 8.7, 0.0);
+        let (s3, flags) = Segment::arc(&c, &cir, &d, 200.0, 8.7, 0.0).unwrap();
+        assert!(!flags.collinear);
+        let mut opts = PathOptions::new(&m, 0.004);
+        opts.keep_profile = true;
+        let plan = plan_path(&m, ik_seed(&m, &a), &[s1, s2, s3], &opts).unwrap();
+        // The corner, rebuilt here from its definition (A26): from 50 mm
+        // before the via point to 50 mm after it, end tangents scaled by
+        // the chord.
+        let p0 = DVec3::new(1300.0, -50.0, 1300.0);
+        let p2 = DVec3::new(1300.0, 0.0, 1350.0);
+        let chord = (p2 - p0).length();
+        let corner = Corner::new(p0, DVec3::Y * chord, p2, DVec3::Z * chord, 0);
+        // Where a sample has to be: the path length a constant
+        // acceleration reaches at the sample's time inside its grid
+        // interval (speeds and times from the kept profile), and the
+        // point of the line, the corner or the arc at that path length.
+        let profile = &plan.profile;
+        let path_length_at = |t: f64| -> f64 {
+            let k = profile
+                .partition_point(|p| p.t <= t)
+                .clamp(1, profile.len() - 1)
+                - 1;
+            let (here, next) = (profile[k], profile[k + 1]);
+            let tau = t - here.t;
+            let accel = (next.v * next.v - here.v * here.v) / (2.0 * (next.s - here.s));
+            (here.s + here.v * tau + 0.5 * accel * tau * tau).min(next.s)
+        };
+        let corner_from = 250.0;
+        let line2_from = corner_from + corner.length();
+        let arc_from = line2_from + 150.0;
+        let point_at_length = |s: f64| -> DVec3 {
+            if s <= corner_from {
+                a.translation + DVec3::Y * s
+            } else if s <= line2_from {
+                corner.point(corner.param_at(s - corner_from))
+            } else if s <= arc_from {
+                p2 + DVec3::Z * (s - line2_from)
+            } else {
+                let angle = (s - arc_from) / 100.0;
+                centre + DVec3::new(0.0, -100.0 * angle.cos(), 100.0 * angle.sin())
+            }
+        };
+        assert!(plan.time_scale == 1.0, "scale {}", plan.time_scale);
+        assert!((plan.length - (arc_from + 100.0 * FRAC_PI_2)).abs() < 1e-6);
+        let to_corner = |p: DVec3| -> f64 {
+            let dist = |w: f64| (corner.point(w) - p).length();
+            let mut best = 0.0;
+            for k in 0..=400 {
+                let w = f64::from(k) / 400.0;
+                if dist(w) < dist(best) {
+                    best = w;
+                }
+            }
+            let (mut lo, mut hi) = ((best - 0.0025).max(0.0), (best + 0.0025).min(1.0));
+            for _ in 0..60 {
+                let (w1, w2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+                if dist(w1) < dist(w2) {
+                    hi = w2;
+                } else {
+                    lo = w1;
+                }
+            }
+            dist(0.5 * (lo + hi))
+        };
+        let to_line = |p: DVec3, from: DVec3, to: DVec3| -> f64 {
+            let dir = (to - from).normalize();
+            let along = (p - from).dot(dir).clamp(0.0, (to - from).length());
+            (p - from - along * dir).length()
+        };
+        let to_arc = |p: DVec3| -> f64 {
+            let radial = p - centre;
+            // In the arc's plane and quadrant: distance from the circle.
+            if radial.y > 1e-9 || radial.z < -1e-9 {
+                return f64::INFINITY;
+            }
+            (radial.x.abs()).hypot(radial.length() - 100.0)
+        };
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let mut in_corner = 0;
+        let mut on_arc = 0;
+        let mut worst = 0.0f64;
+        let mut ramping = 0;
+        for (i, p) in pts.iter().enumerate() {
+            // At its own path length, not only somewhere on the curve.
+            let s = path_length_at(plan.samples[i].t);
+            let wanted = point_at_length(s);
+            assert!(
+                (*p - wanted).length() < 1e-6,
+                "sample {i} (t = {}) is {} mm from the curve point at s = {s}",
+                plan.samples[i].t,
+                (*p - wanted).length()
+            );
+            // Where the speed changes, a point taken linearly in time
+            // between the grid points would sit somewhere else.
+            let k = profile
+                .partition_point(|q| q.t <= plan.samples[i].t)
+                .clamp(1, profile.len() - 1)
+                - 1;
+            let (here, next) = (profile[k], profile[k + 1]);
+            let linear =
+                here.s + (next.s - here.s) * (plan.samples[i].t - here.t) / (next.t - here.t);
+            if (linear.min(next.s) - s).abs() > 1e-3 {
+                ramping += 1;
+            }
+            let line1 = to_line(*p, a.translation, p0);
+            let line2 = to_line(*p, p2, c.translation);
+            let blend = to_corner(*p);
+            let arc = to_arc(*p);
+            let off = line1.min(line2).min(blend).min(arc);
+            if blend < line1.min(line2).min(arc) {
+                in_corner += 1;
+            }
+            if arc < line1.min(line2).min(blend) {
+                on_arc += 1;
+            }
+            worst = worst.max(off);
+            assert!(off < 1e-6, "sample {i} at {p} is {off} mm off the curve");
+            // The trace point is the same point.
+            assert!((plan.tcp[i] - *p).length() < 1e-6);
+        }
+        assert!(in_corner > 50, "only {in_corner} samples in the corner");
+        assert!(on_arc > 50, "only {on_arc} samples on the arc");
+        assert!(worst < 1e-6);
+        // The path has two starts and two stops; enough samples fall on
+        // those ramps for the check of the path length to mean something.
+        assert!(ramping >= 8, "only {ramping} samples on a ramp");
+    }
+
+    #[test]
+    fn start_from_rest_reads_the_planned_acceleration() {
+        // A fine MoveL from rest. Read from the samples, the acceleration
+        // is the planning acceleration: reached, and not exceeded. (With
+        // samples interpolated linearly in time between grid points the
+        // same reading was 1.47 times the planning value.)
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let a = pose(1300.0, -250.0, 1300.0, q);
+        let b = pose(1300.0, 250.0, 1300.0, q);
+        let opts = PathOptions::new(&m, 0.004);
+        let seg = Segment::line(&a, &b, 1000.0, 3.0, 0.0);
+        let plan = plan_path(&m, ik_seed(&m, &a), &[seg], &opts).unwrap();
+        assert!(plan.time_scale <= 1.001);
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let peak = peak_accel(&plan, &pts);
+        assert!(peak <= 1.02 * opts.a_tcp, "read {peak} mm/s²");
+        assert!(peak >= 0.98 * opts.a_tcp, "read only {peak} mm/s²");
+        // The ramp: v/a to reach 1000 mm/s, and the same to stop.
+        let expect = 500.0 / 1000.0 + 1000.0 / opts.a_tcp;
+        assert!((plan.duration - expect).abs() < 1e-3, "{}", plan.duration);
+    }
+
+    #[test]
+    fn tight_corner_stays_under_the_acceleration_bound() {
+        // z10 at v2000: without a curvature cap the 90° corner asked for
+        // 16 times the planning acceleration. The corner now slows down
+        // so that turning plus braking stays inside it (A-M3-1).
+        let m = model();
+        let (start, segs) = right_angle(2000.0, 2000.0, 10.0);
+        let mut opts = PathOptions::new(&m, 0.004);
+        opts.keep_profile = true;
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        assert!(plan.time_scale <= 1.001);
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let peak = peak_accel(&plan, &pts);
+        assert!(peak <= 1.05 * opts.a_tcp, "read {peak} mm/s²");
+        // The slow stretch is the corner, named as a curve, on both
+        // sides of the apex.
+        for seg in 0..2 {
+            assert!(
+                plan.slow_spans
+                    .iter()
+                    .any(|s| s.segment == seg && s.limit == SpeedLimit::Curvature),
+                "{:?}",
+                plan.slow_spans
+            );
+        }
+        // At the cap the turn takes 80 % of the planning acceleration,
+        // so the corner still moves (well above a crawl) but far below
+        // the programmed 2000 mm/s.
+        let apex_t = plan.seg_end_times[0];
+        let apex = plan
+            .profile
+            .iter()
+            .min_by(|a, b| (a.t - apex_t).abs().total_cmp(&(b.t - apex_t).abs()))
+            .unwrap();
+        assert!(apex.limit == SpeedLimit::Curvature, "{apex:?}");
+        assert!(apex.v > 150.0 && apex.v < 600.0, "apex speed {}", apex.v);
+        // The lines on either side still get well past the corner speed
+        // (300 mm is too short to reach 2000 mm/s).
+        assert!(peak_speed(&plan, &pts, 0.0, plan.duration) > 1500.0);
+    }
+
+    #[test]
+    fn speed_drop_does_not_overshoot_the_cap() {
+        // v1000 into v100 through a z50 corner. The corner runs at the
+        // slower of the two speeds; the grid point where the slower piece
+        // starts used to keep some of the higher speed.
+        let m = model();
+        let (start, segs) = right_angle(1000.0, 100.0, 50.0);
+        let mut opts = PathOptions::new(&m, 0.004);
+        opts.keep_profile = true;
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        // Profile: a point never exceeds the cap of either interval it
+        // touches.
+        for pair in plan.profile.windows(2) {
+            assert!(pair[0].v <= pair[0].cap * (1.0 + 1e-9), "{:?}", pair[0]);
+            assert!(pair[1].v <= pair[0].cap * (1.0 + 1e-9), "{:?}", pair);
+        }
+        // The corner starts 50 mm before the via point (250 mm along).
+        let entry = plan.profile.iter().find(|p| p.s >= 250.0 - 1e-9).unwrap();
+        assert!(entry.v <= 100.0 * (1.0 + 1e-9), "entry speed {}", entry.v);
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let after = peak_speed(&plan, &pts, entry.t, plan.duration);
+        assert!(
+            after <= 100.0 * 1.001,
+            "ran at {after} mm/s after the entry"
+        );
+        assert!(after > 99.0, "never reached the slower speed: {after}");
+        // Before it, the first move does reach its own speed.
+        assert!(peak_speed(&plan, &pts, 0.0, entry.t) > 990.0);
+    }
+
+    /// Three lines A, B, C with z10 corners, all at one tool orientation
+    /// (the chain of scenario SC-M3-10). B is the near-singular move of
+    /// the plan's recipe: 200 mm along world x through the pose of a
+    /// posture with axis 5 at 0.5°, so it passes within 0.5° of the wrist
+    /// singularity in its middle. A and C (600 mm each, along world y)
+    /// lead in and out at right angles.
+    fn near_singular_chain(m: &RobotModel, v: f64) -> ([f64; 6], [Segment; 3]) {
+        let near = [-0.5, 0.0, -0.2, 2.6, 0.5f64.to_radians(), 0.2];
+        let mid = flange_pose(m, &near);
+        let q = mid.rotation;
+        let b0 = mid.translation - 100.0 * DVec3::X;
+        let b1 = mid.translation + 100.0 * DVec3::X;
+        let a0 = b0 - 600.0 * DVec3::Y;
+        let c1 = b1 + 600.0 * DVec3::Y;
+        // Walk the arm back from the near-singular posture to A's start,
+        // so the chain starts in the same configuration.
+        let mut joints = near;
+        for (from, to, steps) in [(mid.translation, b0, 100), (b0, a0, 300)] {
+            for k in 1..=steps {
+                let p = from.lerp(to, f64::from(k) / f64::from(steps));
+                joints = ik::nearest_to_seed(m, &pose(p.x, p.y, p.z, q), &joints)
+                    .unwrap()
+                    .expect("the lead-in must be reachable")
+                    .joints;
+            }
+        }
+        let at = |p: DVec3| pose(p.x, p.y, p.z, q);
+        let v_ori = 500f64.to_radians();
+        (
+            joints,
+            [
+                Segment::line(&at(a0), &at(b0), v, v_ori, 10.0),
+                Segment::line(&at(b0), &at(b1), v, v_ori, 10.0),
+                Segment::line(&at(b1), &at(c1), v, v_ori, 0.0),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_short_near_singular_stretch_slows_only_itself() {
+        // The whole-path stretch used to slow such a chain from end to
+        // end by one factor. With local caps only the stretch near the
+        // singularity slows down, here at v1000 (and, to show the margin,
+        // at v1500 as well).
+        let m = model();
+        for v in [1000.0, 1500.0] {
+            let (start, segs) = near_singular_chain(&m, v);
+            let opts = PathOptions::new(&m, 0.004);
+            let plan = plan_path(&m, start, &segs, &opts).unwrap();
+            assert!(plan.time_scale <= 1.001, "scale {}", plan.time_scale);
+            // B really passes near the singularity.
+            let mut closest = f64::INFINITY;
+            for s in &plan.samples {
+                if s.t > plan.seg_end_times[0] && s.t < plan.seg_end_times[1] {
+                    closest = closest.min(s.joints[4].abs());
+                }
+            }
+            assert!(
+                closest <= 0.5f64.to_radians() + 1e-6,
+                "axis 5 only down to {closest}"
+            );
+            // The cost is B's.
+            assert!(plan.joint_limited_s > 0.1, "{}", plan.joint_limited_s);
+            assert!(
+                plan.seg_joint_limited_s[1] > 0.99 * plan.joint_limited_s,
+                "{:?}",
+                plan.seg_joint_limited_s
+            );
+            let joint_spans: Vec<&SlowSpan> = plan
+                .slow_spans
+                .iter()
+                .filter(|s| matches!(s.limit, SpeedLimit::JointSpeed { .. }))
+                .collect();
+            assert!(!joint_spans.is_empty());
+            assert!(
+                joint_spans.iter().all(|s| s.segment == 1),
+                "{joint_spans:?}"
+            );
+            assert!(joint_spans.iter().any(|s| s.lowest < 100.0));
+            assert_eq!(plan.joint_speed_delay(0), None);
+            assert!(plan.joint_speed_delay(1).is_some_and(|d| d > 0.1));
+            assert_eq!(plan.joint_speed_delay(2), None);
+            // The long parts reach their programmed speed and keep it
+            // within 1 %: A from the end of its ramp until it brakes for
+            // its corner, C from its corner to its braking. (A z10
+            // corner at these speeds is slowed by its curve; 0.15 s
+            // covers the ramps on either side.)
+            let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+            let (a_end, b_end) = (plan.seg_end_times[0], plan.seg_end_times[1]);
+            let (mut in_a, mut in_c) = (0, 0);
+            for k in 1..pts.len() {
+                let (t0, t1) = (plan.samples[k - 1].t, plan.samples[k].t);
+                let a = t0 > 0.15 && t1 < a_end - 0.15;
+                let c = t0 > b_end + 0.15 && t1 < plan.duration - 0.15;
+                if a || c {
+                    in_a += usize::from(a);
+                    in_c += usize::from(c);
+                    let speed = (pts[k] - pts[k - 1]).length() / (t1 - t0);
+                    assert!(
+                        (speed / v - 1.0).abs() < 0.01,
+                        "{speed} mm/s at t = {t0} (A ends {a_end}, B ends {b_end})"
+                    );
+                }
+            }
+            assert!(in_a > 20 && in_c > 20, "{in_a} and {in_c} samples");
+        }
+        let (start, segs) = near_singular_chain(&m, 1000.0);
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        // And no axis is over its limit anywhere.
         for pair in plan.samples.windows(2) {
             let dt = pair[1].t - pair[0].t;
             if dt <= 1e-9 {
@@ -1231,6 +2587,353 @@ mod tests {
                 assert!((new - old).abs() / dt <= lim.max_speed * (1.0 + 1e-6));
             }
         }
+    }
+
+    #[test]
+    fn a_zone_on_a_straight_reversal_is_a_stop() {
+        // Out along a line and straight back, with a zone at the far
+        // point: the corner blend collapses to a point (its two ends
+        // coincide). The TCP has to reverse there, so it is planned as a
+        // stop at the zone's edge, not as a turn at full speed.
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let a = pose(1300.0, -200.0, 1300.0, q);
+        let b = pose(1300.0, 0.0, 1300.0, q);
+        let out = Segment::line(&a, &b, 400.0, 3.0, 20.0);
+        let back = Segment::line(&b, &a, 400.0, 3.0, 0.0);
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, ik_seed(&m, &a), &[out, back], &opts).unwrap();
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let turn = plan.seg_end_times[0];
+        assert!(turn > 0.0 && turn < plan.duration);
+        assert!(
+            peak_speed(&plan, &pts, turn - 0.006, turn + 0.006) < 60.0,
+            "the turn is not a stop"
+        );
+        assert!(peak_accel(&plan, &pts) <= 1.05 * opts.a_tcp);
+        // It turns 20 mm short of the far point and ends where it began.
+        let furthest = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!((furthest - -20.0).abs() < 0.01, "turned at y = {furthest}");
+        assert!((pts[pts.len() - 1] - a.translation).length() < 1e-6);
+        // The plan says so: the zone was not blended.
+        assert_eq!(plan.stop_after, vec![true, true]);
+    }
+
+    #[test]
+    fn a_move_between_two_reversals_keeps_its_stop_points() {
+        // Out, back and out again along one 100 mm line, with zones of
+        // half the line at both turns, and a tool turn between the two
+        // ends. As stops at the zone edges the two zones would leave
+        // nothing of the middle move: its turn of the tool back had no
+        // path to happen on and showed up as a jump between two samples,
+        // paid for by slowing the whole path. Both points are stop
+        // points instead (A-M3-13), so every move runs in full.
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let a = pose(1300.0, -100.0, 1300.0, q);
+        let b = pose(1300.0, 0.0, 1300.0, q * DQuat::from_rotation_z(0.35));
+        let segs = [
+            Segment::line(&a, &b, 400.0, 3.0, 100.0),
+            Segment::line(&b, &a, 400.0, 3.0, 100.0),
+            Segment::line(&a, &b, 400.0, 3.0, 0.0),
+        ];
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, ik_seed(&m, &a), &segs, &opts).unwrap();
+        assert!(plan.time_scale <= 1.001, "scale {}", plan.time_scale);
+        assert!((plan.length - 300.0).abs() < 1e-9, "{} mm", plan.length);
+        assert_eq!(plan.stop_after, vec![true, true, true]);
+        // The TCP is at B when the first move ends and back at A when
+        // the second ends, and each move takes its time.
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let at = |t: f64| -> DVec3 {
+            let k = plan.samples.partition_point(|s| s.t < t).min(pts.len() - 1);
+            pts[k]
+        };
+        assert!((at(plan.seg_end_times[0]) - b.translation).length() < 0.2);
+        assert!((at(plan.seg_end_times[1]) - a.translation).length() < 0.2);
+        let one = 100.0 / 400.0;
+        assert!(plan.seg_end_times[0] > one);
+        assert!(plan.seg_end_times[1] - plan.seg_end_times[0] > one);
+        assert!(plan.duration - plan.seg_end_times[1] > one);
+        // The tool turns at no more than its programmed speed: no jump.
+        for pair in plan.samples.windows(2) {
+            let dt = pair[1].t - pair[0].t;
+            if dt <= 1e-9 {
+                continue;
+            }
+            let turn = flange_pose(&m, &pair[0].joints)
+                .rotation
+                .angle_between(flange_pose(&m, &pair[1].joints).rotation);
+            assert!(turn / dt <= 3.0 * 1.01, "{} rad/s", turn / dt);
+        }
+        // One reversal next to an ordinary corner is still a stop at the
+        // zone's edge (the move between them keeps half of its corner).
+        let c = pose(1300.0, -100.0, 1400.0, q);
+        let segs = [
+            Segment::line(&a, &b, 400.0, 3.0, 100.0),
+            Segment::line(&b, &a, 400.0, 3.0, 100.0),
+            Segment::line(&a, &c, 400.0, 3.0, 0.0),
+        ];
+        let plan = plan_path(&m, ik_seed(&m, &a), &segs, &opts).unwrap();
+        assert_eq!(plan.stop_after, vec![true, false, true]);
+        assert!(plan.time_scale <= 1.001, "scale {}", plan.time_scale);
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let furthest = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!((furthest - -50.0).abs() < 0.01, "turned at y = {furthest}");
+    }
+
+    #[test]
+    fn a_whole_path_stretch_is_every_moves_delay() {
+        // When a sample still runs an axis over its limit after the
+        // local caps, every time of the path is stretched. That delay
+        // belongs to every move, also to one with no slow stretch of
+        // its own. (Hand-built plans: the rule, not a path.)
+        let plan = |time_scale: f64, slow_spans: Vec<SlowSpan>| PathPlan {
+            samples: Vec::new(),
+            tcp: Vec::new(),
+            duration: 2.4,
+            time_scale,
+            passed_wrist_singularity: false,
+            seg_end_times: vec![1.2, 2.4],
+            stop_after: vec![false, true],
+            length: 500.0,
+            joint_limited_s: 0.4,
+            seg_joint_limited_s: vec![0.25, 0.15],
+            slow_spans,
+            profile: Vec::new(),
+        };
+        let stretched = plan(1.2, Vec::new());
+        assert_eq!(stretched.joint_speed_delay(0), Some(0.25));
+        assert_eq!(stretched.joint_speed_delay(1), Some(0.15));
+        assert_eq!(stretched.joint_speed_delay(2), None);
+        // Within what the caps leave behind, a move without a slow
+        // stretch of its own gets no note.
+        let residual = plan(1.0 + 0.5 * (RESIDUAL_STRETCH - 1.0), Vec::new());
+        assert_eq!(residual.joint_speed_delay(0), None);
+        assert_eq!(residual.joint_speed_delay(1), None);
+        // An axis limit inside one move is that move's alone.
+        let local = plan(
+            1.0,
+            vec![SlowSpan {
+                segment: 1,
+                from: 0.2,
+                to: 0.4,
+                limit: SpeedLimit::JointSpeed { axis: 3 },
+                lowest: 50.0,
+            }],
+        );
+        assert_eq!(local.joint_speed_delay(0), None);
+        assert_eq!(local.joint_speed_delay(1), Some(0.15));
+    }
+
+    #[test]
+    fn profile_is_kept_on_request() {
+        let m = model();
+        let (start, segs) = right_angle(500.0, 500.0, 50.0);
+        let mut opts = PathOptions::new(&m, 0.004);
+        let plain = plan_path(&m, start, &segs, &opts).unwrap();
+        assert!(plain.profile.is_empty(), "off by default");
+        opts.keep_profile = true;
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        // Keeping it changes nothing else.
+        assert_eq!(plan.samples, plain.samples);
+        let profile = &plan.profile;
+        assert!(profile.len() > 1000, "{} points", profile.len());
+        let (first, last) = (profile[0], profile[profile.len() - 1]);
+        assert!(first.s == 0.0 && first.t == 0.0 && first.v == 0.0);
+        assert!((last.s - plan.length).abs() < 1e-9);
+        assert!((last.t - plan.duration).abs() < 1e-9);
+        assert!(last.v == 0.0);
+        for pair in profile.windows(2) {
+            let (p, n) = (pair[0], pair[1]);
+            assert!(n.s > p.s && n.t > p.t);
+            // Speeds under the cap, the cap under the programmed speed.
+            assert!(p.v <= p.cap * (1.0 + 1e-9) && n.v <= p.cap * (1.0 + 1e-9));
+            assert!(p.cap <= 500.0);
+            // The acceleration along the path stays inside what the
+            // interval may use, and that inside the planning value.
+            let a_t = (n.v * n.v - p.v * p.v).abs() / (2.0 * (n.s - p.s));
+            assert!(a_t <= p.a_t_max * (1.0 + 1e-6), "{a_t} > {}", p.a_t_max);
+            assert!(p.a_t_max <= opts.a_tcp * (1.0 + 1e-12));
+            // Time and speed agree (constant acceleration in between).
+            let dt = 2.0 * (n.s - p.s) / (p.v + n.v);
+            assert!((n.t - p.t - dt).abs() < 1e-9);
+        }
+        // The programmed speed is reached and named as the limit there.
+        assert!(
+            profile
+                .iter()
+                .any(|p| p.limit == SpeedLimit::Programmed && (p.v - 500.0).abs() < 0.5)
+        );
+    }
+
+    #[test]
+    fn slow_spans_name_their_limit() {
+        let m = model();
+        let opts = PathOptions::new(&m, 0.004);
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        // 1. A plain line at a speed it can hold: nothing is slow.
+        let a = pose(1300.0, -250.0, 1300.0, q);
+        let b = pose(1300.0, 250.0, 1300.0, q);
+        let seg = Segment::line(&a, &b, 250.0, 3.0, 0.0);
+        let plan = plan_path(&m, ik_seed(&m, &a), &[seg], &opts).unwrap();
+        assert!(plan.slow_spans.is_empty(), "{:?}", plan.slow_spans);
+        assert!(plan.joint_limited_s == 0.0);
+
+        // 2. A short line with a large turn of the tool: the programmed
+        // reorientation speed holds the whole move back.
+        let turned = pose(1300.0, 40.0, 1300.0, q * DQuat::from_rotation_z(1.0));
+        let start = pose(1300.0, 0.0, 1300.0, q);
+        let seg = Segment::line(&start, &turned, 1000.0, 0.5, 0.0);
+        let plan = plan_path(&m, ik_seed(&m, &start), &[seg], &opts).unwrap();
+        assert_eq!(plan.slow_spans.len(), 1, "{:?}", plan.slow_spans);
+        let span = plan.slow_spans[0];
+        assert_eq!(span.limit, SpeedLimit::Reorientation);
+        assert_eq!(span.segment, 0);
+        assert!(span.from == 0.0 && (span.to - 1.0).abs() < 1e-9);
+        // 40 mm per radian at 0.5 rad/s.
+        assert!((span.lowest - 20.0).abs() < 1e-6, "{}", span.lowest);
+
+        // 3. A tight corner: the curve, on each side of the apex.
+        // (At 500 mm/s nothing else on these lines is slow.)
+        let (start, segs) = right_angle(500.0, 500.0, 10.0);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        assert_eq!(plan.slow_spans.len(), 2, "{:?}", plan.slow_spans);
+        assert!(
+            plan.slow_spans
+                .iter()
+                .all(|s| s.limit == SpeedLimit::Curvature && s.lowest < 300.0)
+        );
+        assert_eq!(plan.slow_spans[0].segment, 0);
+        assert!((plan.slow_spans[0].to - 1.0).abs() < 1e-9);
+        assert!(plan.slow_spans[0].from > 0.9);
+        assert_eq!(plan.slow_spans[1].segment, 1);
+        assert!(plan.slow_spans[1].from == 0.0 && plan.slow_spans[1].to < 0.1);
+
+        // 4. A corner whose two moves turn the tool at different rates:
+        // the reorientation rate jumps at the apex (A27), and the path
+        // slows there so the tool's angular acceleration stays bounded
+        // (A-M3-2).
+        let p0 = pose(1300.0, -300.0, 1300.0, q);
+        let p1 = pose(1300.0, 0.0, 1300.0, q * DQuat::from_rotation_z(0.35));
+        let p2 = pose(1300.0, 0.0, 1600.0, q * DQuat::from_rotation_z(0.35));
+        let segs = [
+            Segment::line(&p0, &p1, 500.0, 8.7, 100.0),
+            Segment::line(&p1, &p2, 500.0, 8.7, 0.0),
+        ];
+        let plan = plan_path(&m, ik_seed(&m, &p0), &segs, &opts).unwrap();
+        let kink: Vec<&SlowSpan> = plan
+            .slow_spans
+            .iter()
+            .filter(|s| s.limit == SpeedLimit::ReorientationCurve)
+            .collect();
+        assert!(!kink.is_empty(), "{:?}", plan.slow_spans);
+        assert!(kink.iter().all(|s| s.lowest < 500.0));
+
+        // 5. The near-singular pass: an axis, by its index.
+        let (start, segs) = near_singular_chain(&m, 1000.0);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        let axes: Vec<usize> = plan
+            .slow_spans
+            .iter()
+            .filter_map(|s| match s.limit {
+                SpeedLimit::JointSpeed { axis } => Some(axis),
+                _ => None,
+            })
+            .collect();
+        // Near the wrist singularity it is axis 4 (index 3) that spins.
+        assert_eq!(axes, vec![3], "{:?}", plan.slow_spans);
+    }
+
+    #[test]
+    fn accel_scale_halves_the_tangential_acceleration() {
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let a = pose(1300.0, -250.0, 1300.0, q);
+        let b = pose(1300.0, 250.0, 1300.0, q);
+        let mut opts = PathOptions::new(&m, 0.004);
+        opts.keep_profile = true;
+        let full = Segment::line(&a, &b, 1000.0, 3.0, 0.0);
+        let half = full.with_accel_scale(0.5);
+        assert!(full.accel_scale == 1.0 && half.accel_scale == 0.5);
+        let start = ik_seed(&m, &a);
+        let plan_full = plan_path(&m, start, &[full], &opts).unwrap();
+        let plan_half = plan_path(&m, start, &[half], &opts).unwrap();
+        for p in &plan_full.profile {
+            assert!((p.a_t_max - opts.a_tcp).abs() < 1e-9, "{p:?}");
+        }
+        for p in &plan_half.profile {
+            assert!((p.a_t_max - 0.5 * opts.a_tcp).abs() < 1e-9, "{p:?}");
+        }
+        // Read from the samples too: the ramp uses half the acceleration
+        // and so takes twice as long.
+        let pts = sample_points(&m, &plan_half, &Pose::IDENTITY);
+        let peak = peak_accel(&plan_half, &pts);
+        assert!(
+            (peak / (0.5 * opts.a_tcp) - 1.0).abs() < 0.02,
+            "read {peak}"
+        );
+        let ramp = |a: f64| 500.0 / 1000.0 + 1000.0 / a;
+        assert!((plan_full.duration - ramp(opts.a_tcp)).abs() < 1e-3);
+        assert!((plan_half.duration - ramp(0.5 * opts.a_tcp)).abs() < 1e-3);
+        // A corner between two moves uses the smaller factor.
+        let (start, mut segs) = right_angle(500.0, 500.0, 50.0);
+        segs[1] = segs[1].with_accel_scale(0.25);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        let corner_from = 250.0;
+        for p in plan.profile.iter().filter(|p| p.s >= corner_from) {
+            assert!(p.a_t_max <= 0.25 * opts.a_tcp * (1.0 + 1e-12), "{p:?}");
+        }
+        assert!(
+            plan.profile
+                .iter()
+                .any(|p| p.s < corner_from - 1.0 && p.a_t_max > 0.9 * opts.a_tcp)
+        );
+        // A scale that is not a positive number is refused.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                plan_path(&m, start, &[full.with_accel_scale(bad)], &opts),
+                Err(PathError::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn reach_keeps_the_acceleration_budget() {
+        // Over one interval the speed gained along the path and the turn
+        // at the higher speed share one budget.
+        for (y, ds, a, kappa) in [
+            (0.0, 0.5, 15_000.0, 0.0),
+            (0.0, 0.5, 15_000.0, 0.1),
+            (40_000.0, 0.5, 15_000.0, 0.02),
+            (100_000.0, 0.25, 7_500.0, 0.05),
+        ] {
+            let x = reach_sq(y, ds, a, kappa);
+            assert!(x >= y);
+            let along = (x - y) / (2.0 * ds);
+            let turn = kappa * x;
+            let total = along.hypot(turn);
+            assert!((total / a - 1.0).abs() < 1e-9, "{total} vs {a}");
+        }
+        // No curve: the plain v² = v0² + 2·a·ds.
+        assert!((reach_sq(100.0, 0.5, 15_000.0, 0.0) - 15_100.0).abs() < 1e-9);
+        // Already turning with the whole budget: no gain.
+        assert_eq!(reach_sq(200_000.0, 0.5, 15_000.0, 0.1), 200_000.0);
+    }
+
+    #[test]
+    fn rotation_vector_is_exact_for_small_and_large_angles() {
+        for angle in [0.0, 1e-9, 1e-6, 1e-3, 1.0, 3.0] {
+            let axis = DVec3::new(1.0, 2.0, -0.5).normalize();
+            let rv = rotation_vector(DQuat::from_axis_angle(axis, angle));
+            assert!(
+                (rv - axis * angle).length() <= 1e-12 + angle * 1e-12,
+                "{angle}: {rv}"
+            );
+        }
+        // The shorter way round.
+        let rv = rotation_vector(DQuat::from_axis_angle(DVec3::Z, 4.0));
+        assert!((rv - DVec3::Z * (4.0 - TAU)).length() < 1e-12, "{rv}");
     }
 
     #[test]

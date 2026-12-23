@@ -246,11 +246,16 @@ pub struct LinearPlan {
     pub samples: Vec<LinearSample>,
     /// Total move time (s), after any time scaling.
     pub duration: f64,
-    /// 1.0 when the TCP speed was achievable; the slow-down factor applied
-    /// when a joint-speed limit forced the move to stretch.
+    /// What is left of a whole-move stretch after the local speed caps
+    /// (see [`crate::path::PathPlan::time_scale`]); normally 1.
     pub time_scale: f64,
     /// True when any sample sat at the wrist singularity.
     pub passed_wrist_singularity: bool,
+    /// Time the axis speed limits add to the move (s); see
+    /// [`crate::path::PathPlan::joint_limited_s`].
+    pub joint_limited_s: f64,
+    /// Stretches held below the programmed TCP speed, and why.
+    pub slow_spans: Vec<path::SlowSpan>,
 }
 
 /// Plan a straight-line flange move from the configuration `from_joints` to
@@ -296,6 +301,8 @@ pub fn plan_linear(
         duration: plan.duration,
         time_scale: plan.time_scale,
         passed_wrist_singularity: plan.passed_wrist_singularity,
+        joint_limited_s: plan.joint_limited_s,
+        slow_spans: plan.slow_spans,
     })
 }
 
@@ -412,7 +419,7 @@ mod tests {
     fn linear_move_joints_stay_within_speed_limits() {
         // With the acceleration model a short dash never even reaches a
         // joint-limiting speed; whatever the plan does, every axis must
-        // stay inside its limit. (The stretch mechanism itself is
+        // stay inside its limit. (The axis-speed caps themselves are
         // exercised in `path::tests::joint_speed_limit_stretches_time`.)
         let m = RobotModel::irb4600_40_255();
         let d = f64::to_radians;
@@ -480,6 +487,33 @@ mod tests {
         let end = flange_pose(&m, &plan.samples.last().unwrap().joints);
         assert!((end.translation - from.translation).length() < 0.05);
         assert!(end.rotation.angle_between(to.rotation) < d(0.1));
+    }
+
+    #[test]
+    fn linear_plan_reports_what_held_it_back() {
+        let m = RobotModel::irb4600_40_255();
+        let d = f64::to_radians;
+        let start = [0.0, d(20.0), d(-30.0), d(10.0), d(40.0), 0.0];
+        let from = flange_pose(&m, &start);
+        // A plain move at a speed it can hold: nothing to report.
+        let to = Pose {
+            translation: from.translation + DVec3::new(0.0, 200.0, 0.0),
+            rotation: from.rotation,
+        };
+        let plan = plan_linear(&m, start, &to, 200.0, d(180.0), 0.01).unwrap();
+        assert!(plan.slow_spans.is_empty(), "{:?}", plan.slow_spans);
+        assert!(plan.joint_limited_s == 0.0);
+        // 50 mm with a 60° turn at 30°/s: the reorientation speed holds
+        // the whole move at 50 mm / 2 s.
+        let to = Pose {
+            translation: from.translation + DVec3::new(0.0, 50.0, 0.0),
+            rotation: from.rotation * glam::DQuat::from_rotation_z(d(60.0)),
+        };
+        let plan = plan_linear(&m, start, &to, 1000.0, d(30.0), 0.01).unwrap();
+        assert_eq!(plan.slow_spans.len(), 1, "{:?}", plan.slow_spans);
+        assert_eq!(plan.slow_spans[0].limit, path::SpeedLimit::Reorientation);
+        assert!((plan.slow_spans[0].lowest - 25.0).abs() < 1e-6);
+        assert!(plan.duration > 2.0);
     }
 
     #[test]
