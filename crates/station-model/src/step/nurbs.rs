@@ -243,10 +243,6 @@ impl Knots {
     }
 
     /// The degree.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first read by the spline edges (M2-c2)")
-    )]
     pub(crate) fn degree(&self) -> usize {
         self.d
     }
@@ -296,10 +292,6 @@ impl Knots {
     }
 
     /// The distinct knots strictly inside the parameter range, ascending.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
-    )]
     pub(crate) fn interior_knots(&self) -> impl Iterator<Item = f64> + '_ {
         let (lo, hi) = self.domain();
         let mut last = lo;
@@ -488,7 +480,7 @@ fn check_net(count: usize, p: &[DVec3], w: Option<&[f64]>) -> Result<f64, String
 // ---- Curves ------------------------------------------------------------------
 
 /// A B-spline curve, rational when it has weights.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NurbsCurve {
     k: Knots,
     p: Vec<DVec3>,
@@ -516,10 +508,6 @@ impl NurbsCurve {
     }
 
     /// The knot vector.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
-    )]
     pub(crate) fn knots(&self) -> &Knots {
         &self.k
     }
@@ -531,10 +519,6 @@ impl NurbsCurve {
 
     /// Whether the curve ends where it starts — found by evaluating it,
     /// never from a file's flag.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
-    )]
     pub(crate) fn closed(&self) -> bool {
         self.closed
     }
@@ -595,10 +579,6 @@ impl NurbsCurve {
     /// around within one sample spacing before it gives up. With a poor
     /// hint the answer can be a local minimum: a caller that expects `q`
     /// on the curve checks the distance and asks again without the hint.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
-    )]
     pub(crate) fn invert(&self, q: DVec3, hint: Option<f64>) -> (f64, f64) {
         let mut u = match hint {
             Some(h) => place(&self.k, self.closed, h),

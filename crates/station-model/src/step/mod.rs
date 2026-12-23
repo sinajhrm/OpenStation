@@ -8,10 +8,13 @@
 //!   target snapped to a hole centre equals the CAD centre exactly.
 //!
 //! The analytic subset is read: faces on planes, cylinders, cones,
-//! spheres and tori, bounded by lines, circles and ellipses. A face on any
-//! other surface (B-spline, swept, offset …) or bounded by any other curve
-//! is **skipped and reported** in [`CadPart::skipped`] — never silently
-//! approximated.
+//! spheres and tori, bounded by lines, circles, ellipses, B-spline curves
+//! (rational or not) and polylines. A face on any other surface (B-spline,
+//! swept, offset …) or bounded by any other curve is **skipped and
+//! reported** in [`CadPart::skipped`] — never silently approximated. Only
+//! a `CIRCLE` gives an exact [`CircleFeature`]: a round edge written as a
+//! B-spline curve is drawn, and a note says its centre is not a snap
+//! point.
 //!
 //! Entity attribute orders and the placement, circle and ellipse
 //! definitions were checked against the published ISO 10303-42 schema
@@ -20,7 +23,8 @@
 //!
 //! Each face is tessellated in its surface's (u, v) parameter plane: the
 //! boundary loops are sampled (circles: chord error ≤ 0.05 mm, 2°–10°
-//! steps), unwrapped across the periodic seam, triangulated by ear
+//! steps; B-spline curves: split at their knots, then halved to the same
+//! chord error), unwrapped across the periodic seam, triangulated by ear
 //! clipping, refined until no interior edge spans more than one boundary
 //! step, and lifted back onto the exact surface. Boundary points are the
 //! exact edge samples, shared by both faces of an edge, so the mesh has no
@@ -47,6 +51,16 @@ const MIN_STEP: f64 = 2.0 * PI / 180.0;
 const MAX_STEP: f64 = 10.0 * PI / 180.0;
 /// Refinement passes per face (each halves the long interior edges).
 const REFINE_PASSES: usize = 12;
+// ASSUMPTION (STEP splines, U4 in docs/plan/m2-step.md): the three limits
+// below are OpenStation's numbers for drawing an edge, not values from a
+// standard.
+/// How often one piece of a B-spline edge is halved at most.
+const MAX_HALVINGS: usize = 12;
+/// Most points one sampled B-spline edge has (the same cap as an arc).
+const MAX_EDGE_POINTS: usize = 4096;
+/// Samples of one B-spline or polyline edge closer together than this are
+/// one sample: a micrometre, a fiftieth of the chord tolerance.
+const MIN_GAP_MM: f64 = 1e-3;
 
 /// A STEP file read into display geometry and exact features.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,7 +143,7 @@ impl Frame {
 }
 
 /// An edge's curve (the exact-CAD readers' common subset).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Curve {
     Line,
     /// `id` names the curve entity, so arcs of one circle merge into one
@@ -144,6 +158,19 @@ pub(crate) enum Curve {
         a: f64,
         b: f64,
     },
+    /// A B-spline curve, rational or not (STEP only).
+    BSpline {
+        c: Rc<NurbsCurve>,
+        /// The curve entity, for messages.
+        id: u64,
+        /// The file calls it a circular arc (a rational curve of degree 2
+        /// whose form says so). Only ever used to word a note: the form is
+        /// for information, and no circle is taken from it.
+        round: bool,
+    },
+    /// Straight pieces through these points in order, parameter 0 at the
+    /// first point and one more at each next point (STEP only).
+    Polyline(Rc<Vec<DVec3>>),
 }
 
 /// A face's surface (the exact-CAD readers' common subset).
@@ -326,6 +353,9 @@ struct Reader<'a> {
     edges: HashMap<u64, Rc<Vec<DVec3>>>,
     /// Circles by CIRCLE id: the feature and the angle covered so far.
     circles: BTreeMap<u64, CircleFeature>,
+    /// Edges read whose curve is a B-spline the file calls a circular arc:
+    /// they are drawn but give no circle to snap to.
+    round_spline_edges: usize,
 }
 
 /// One point of a face boundary and the edge leaving it.
@@ -417,10 +447,18 @@ impl Reader<'_> {
 
     /// The curve `#id`, told by its simple name or, for a complex
     /// instance, by the records it holds.
+    ///
+    /// Attribute orders (STEP Tools merged AP schema pages and ISO
+    /// 10303-42 as published in the SMRL, opened 2026-12-23): `polyline`:
+    /// name, points (4.5.33); `surface_curve`, `seam_curve`,
+    /// `intersection_curve` and `bounded_surface_curve`: name, curve_3d,
+    /// associated_geometry, master_representation; `trimmed_curve`: name,
+    /// basis_curve, … — the edge's vertices trim the curve, so the
+    /// wrappers read as the 3D curve they carry.
     fn curve(&self, id: u64, depth: usize) -> Result<Curve, String> {
         let r = match self.inst(id)? {
             Instance::Simple(r) => r,
-            complex @ Instance::Complex(_) => return self.complex_curve(complex, depth),
+            complex @ Instance::Complex(_) => return self.complex_curve(id, complex, depth),
         };
         match r.name.as_str() {
             "LINE" => Ok(Curve::Line),
@@ -441,11 +479,40 @@ impl Reader<'_> {
                 }
                 Ok(Curve::Ellipse { f, a, b })
             }
+            "POLYLINE" => {
+                let mut points = Vec::new();
+                for p in list(r, 1) {
+                    let pid = p.as_ref_id().ok_or_else(|| {
+                        format!("polyline #{id}: one of its points is not a point")
+                    })?;
+                    points.push(self.point(pid)?);
+                }
+                if points.len() < 2 {
+                    return Err(format!("polyline #{id} has fewer than two points"));
+                }
+                Ok(Curve::Polyline(Rc::new(points)))
+            }
+            // The two names without knots of their own are sent here too,
+            // so the reason says what the instance lacks.
+            "B_SPLINE_CURVE_WITH_KNOTS"
+            | "UNIFORM_CURVE"
+            | "QUASI_UNIFORM_CURVE"
+            | "BEZIER_CURVE"
+            | "B_SPLINE_CURVE"
+            | "RATIONAL_B_SPLINE_CURVE" => self.spline_curve(id),
             // Curves on surfaces and trimmed curves carry a 3D curve first.
-            "SURFACE_CURVE" | "SEAM_CURVE" | "TRIMMED_CURVE" if depth < 4 => self.curve(
-                reference(r, 1).ok_or("curve without its 3D curve")?,
-                depth + 1,
-            ),
+            "SURFACE_CURVE"
+            | "SEAM_CURVE"
+            | "INTERSECTION_CURVE"
+            | "BOUNDED_SURFACE_CURVE"
+            | "TRIMMED_CURVE"
+                if depth < 4 =>
+            {
+                self.curve(
+                    reference(r, 1).ok_or("curve without its 3D curve")?,
+                    depth + 1,
+                )
+            }
             other => Err(format!("edge curve {other} is not supported")),
         }
     }
@@ -455,8 +522,9 @@ impl Reader<'_> {
     /// intersection kinds, which add no attribute) keeps its attributes in
     /// its `SURFACE_CURVE` record — the 3D curve first, because a partial
     /// record holds no name — and reads as that 3D curve. A B-spline
-    /// curve is named until the spline edges are read.
-    fn complex_curve(&self, inst: &Instance, depth: usize) -> Result<Curve, String> {
+    /// curve (every rational one is a complex instance) has a
+    /// `B_SPLINE_CURVE` record.
+    fn complex_curve(&self, id: u64, inst: &Instance, depth: usize) -> Result<Curve, String> {
         if depth < 4
             && let Some(on_surface) = inst.part("SURFACE_CURVE")
         {
@@ -466,10 +534,30 @@ impl Reader<'_> {
                 .ok_or("curve without its 3D curve")?;
             return self.curve(curve_3d, depth + 1);
         }
+        if self.is_a(id, "B_SPLINE_CURVE") {
+            return self.spline_curve(id);
+        }
         Err(format!(
             "edge curve {} is not supported",
             complex_kind(inst)
         ))
+    }
+
+    /// The B-spline curve `#id`, ready to sample.
+    fn spline_curve(&self, id: u64) -> Result<Curve, String> {
+        let data = self.bspline_curve_data(id)?;
+        // ASSUMPTION (STEP splines, section 3 of docs/plan/m2-step.md): a
+        // round edge written as a spline is told by the spelling
+        // `.CIRCULAR_ARC.` of its curve_form on a rational curve of degree
+        // 2. The enumeration's text was not opened; the form is "for
+        // information only" (ISO 10303-42 4.5.34), so it only words a
+        // note and never decides geometry.
+        let round = data.degree == 2 && data.weights.is_some() && data.form == "CIRCULAR_ARC";
+        Ok(Curve::BSpline {
+            c: Rc::new(data.nurbs(id)?),
+            id,
+            round,
+        })
     }
 
     /// The surface `#id`, told by its simple name or, for a complex
@@ -527,8 +615,12 @@ impl Reader<'_> {
     }
 
     /// EDGE_CURVE(name, start, end, geometry, same_sense), sampled from its
-    /// start vertex to its end vertex. ASSUMPTION (A35): same_sense true
-    /// means the edge runs along the curve's increasing parameter.
+    /// start vertex to its end vertex. same_sense true means the edge runs
+    /// along the curve's increasing parameter (ISO 10303-42 5.5.5
+    /// edge_curve: "The sense of an edge is from the edge start vertex to
+    /// the edge end vertex; the sense of a curve is in the direction of
+    /// increasing parameter"; the curve "is implicitly trimmed by the
+    /// vertices of the edge").
     fn edge(&mut self, id: u64) -> Result<Rc<Vec<DVec3>>, String> {
         if let Some(e) = self.edges.get(&id) {
             return Ok(Rc::clone(e));
@@ -545,7 +637,11 @@ impl Reader<'_> {
         let curve = self.curve(reference(r, 3).ok_or("edge without a curve")?, 0)?;
         let sense = boolean(r, 4).unwrap_or(true);
         let closed = vs == ve || s.distance(e) <= 1e-9 * (1.0 + s.length());
-        let points = sample_edge(curve, s, e, sense, closed, &mut self.circles);
+        let points = sample_edge(&curve, s, e, sense, closed, &mut self.circles)
+            .map_err(|why| format!("edge #{id} {why}"))?;
+        if matches!(curve, Curve::BSpline { round: true, .. }) {
+            self.round_spline_edges += 1;
+        }
         let rc = Rc::new(points);
         self.edges.insert(id, Rc::clone(&rc));
         Ok(rc)
@@ -643,18 +739,25 @@ impl Reader<'_> {
 /// An edge from its start `s` to its end `e` along `curve` (`sense`: the
 /// edge runs with the curve's parameter), sampled for display; the ends
 /// are the exact vertices. A circle's angle covered is added to its
-/// feature in `circles`.
+/// feature in `circles`; a B-spline curve or a polyline never gives a
+/// circle.
+///
+/// # Errors
+/// What is wrong with the edge, worded to follow its name ("runs against
+/// its curve #7"): only a B-spline curve or a polyline that does not close
+/// can refuse an edge — one whose end lies before its start along the
+/// curve, or at the same place.
 pub(crate) fn sample_edge(
-    curve: Curve,
+    curve: &Curve,
     s: DVec3,
     e: DVec3,
     sense: bool,
     closed: bool,
     circles: &mut BTreeMap<u64, CircleFeature>,
-) -> Vec<DVec3> {
+) -> Result<Vec<DVec3>, String> {
     match curve {
-        Curve::Line => vec![s, e],
-        Curve::Circle {
+        Curve::Line => Ok(vec![s, e]),
+        &Curve::Circle {
             f,
             r: radius,
             id: cid,
@@ -671,21 +774,301 @@ pub(crate) fn sample_edge(
                 sweep: 0.0,
             });
             feature.sweep = (feature.sweep + sweep.abs()).min(TAU);
-            sample_arc(s, e, ang(s), sweep, arc_step(radius), |t| {
+            Ok(sample_arc(s, e, ang(s), sweep, arc_step(radius), |t| {
                 f.o + f.radial(t) * radius
-            })
+            }))
         }
-        Curve::Ellipse { f, a, b } => {
+        &Curve::Ellipse { f, a, b } => {
             let ang = |p: DVec3| {
                 let l = f.local(p);
                 (l.y / b).atan2(l.x / a)
             };
             let sweep = sweep(ang(s), ang(e), sense, closed);
-            sample_arc(s, e, ang(s), sweep, arc_step(a.max(b)), |t| {
+            Ok(sample_arc(s, e, ang(s), sweep, arc_step(a.max(b)), |t| {
                 f.o + f.x * (a * t.cos()) + f.y * (b * t.sin())
-            })
+            }))
+        }
+        Curve::BSpline { c, id, .. } => {
+            sample_spline(c, s, e, sense, closed).map_err(|why| format!("{why} #{id}"))
+        }
+        Curve::Polyline(points) => {
+            sample_polyline(points, s, e, sense, closed).map_err(str::to_owned)
         }
     }
+}
+
+/// Where an edge runs on a curve that is given by its parameter: the
+/// parameters of its start and of its end, the end greater when the edge
+/// runs with the curve (`sense`) and smaller when it runs against it. On a
+/// curve that closes the end may lie one turn outside the range `(lo,
+/// hi)`: the edge then crosses the place where the curve starts and ends.
+///
+/// `ts` and `te` are the parameters of the start and end vertices. A
+/// closed edge (one vertex at both ends) covers the whole curve: from its
+/// vertex round to it again when the curve closes, else from one end of
+/// the range to the other.
+///
+/// # Errors
+/// On a curve that does not close: the end vertex lies before the start
+/// (seen along the edge's direction), or at the same parameter.
+fn edge_range(
+    (ts, te): (f64, f64),
+    sense: bool,
+    edge_closed: bool,
+    curve_closed: bool,
+    (lo, hi): (f64, f64),
+) -> Result<(f64, f64), &'static str> {
+    let turn = if sense { hi - lo } else { lo - hi };
+    if edge_closed {
+        return Ok(if curve_closed {
+            (ts, ts + turn)
+        } else if sense {
+            (lo, hi)
+        } else {
+            (hi, lo)
+        });
+    }
+    // How far the end lies ahead of the start, along the edge.
+    let ahead = if sense { te - ts } else { ts - te };
+    if ahead > 0.0 {
+        Ok((ts, te))
+    } else if curve_closed {
+        // Behind the start (or at it): reached by going round.
+        Ok((ts, te + turn))
+    } else if ahead < 0.0 {
+        Err("runs against its curve")
+    } else {
+        Err("has both its ends at one place on its curve")
+    }
+}
+
+/// Distance from `p` to the segment from `a` to `b`.
+fn off_chord(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let d = b - a;
+    let len2 = d.length_squared();
+    let f = if len2 > 0.0 {
+        ((p - a).dot(d) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + d * f)
+}
+
+/// Adds to `out` the samples of the curve `at` after `a` up to and with
+/// `b` (each a parameter and its point): the piece is halved, `depth`
+/// times at most, while the curve at a quarter, half or three quarters of
+/// it lies farther than the chord tolerance from its chord. `None` when
+/// `out` would pass [`MAX_EDGE_POINTS`].
+fn halve(
+    at: &dyn Fn(f64) -> DVec3,
+    a: (f64, DVec3),
+    b: (f64, DVec3),
+    depth: usize,
+    out: &mut Vec<DVec3>,
+) -> Option<()> {
+    if depth > 0 {
+        let quarters = [0.25, 0.5, 0.75].map(|f| at(a.0 + (b.0 - a.0) * f));
+        if quarters
+            .iter()
+            .any(|p| off_chord(*p, a.1, b.1) > CHORD_TOL_MM)
+        {
+            let mid = (a.0 + (b.0 - a.0) * 0.5, quarters[1]);
+            halve(at, a, mid, depth - 1, out)?;
+            return halve(at, mid, b, depth - 1, out);
+        }
+    }
+    if out.len() >= MAX_EDGE_POINTS {
+        return None;
+    }
+    out.push(b.1);
+    Some(())
+}
+
+/// Samples from the start vertex `s` to the end vertex `e`, given the
+/// points computed between them (`inner` runs from the smaller parameter
+/// to the greater; `reversed`: the edge runs the other way). The ends are
+/// the exact vertices, and a sample that sits on top of the one before it
+/// or of the end vertex is left out.
+fn between_vertices(s: DVec3, e: DVec3, mut inner: Vec<DVec3>, reversed: bool) -> Vec<DVec3> {
+    if reversed {
+        inner.reverse();
+    }
+    let mut out = Vec::with_capacity(inner.len() + 2);
+    out.push(s);
+    for p in inner {
+        if out.last().is_none_or(|q| q.distance(p) > MIN_GAP_MM) {
+            out.push(p);
+        }
+    }
+    while out.len() > 1 && out.last().is_some_and(|q| q.distance(e) <= MIN_GAP_MM) {
+        out.pop();
+    }
+    out.push(e);
+    out
+}
+
+/// An edge on a B-spline curve, from `s` to `e`. The vertices are placed
+/// on the curve by point inversion; the stretch between them is cut at
+/// every knot (and where a closed curve starts and ends), each piece into
+/// as many parts as the degree, and each part halved until the curve stays
+/// within the chord tolerance of its chord.
+fn sample_spline(
+    c: &NurbsCurve,
+    s: DVec3,
+    e: DVec3,
+    sense: bool,
+    closed: bool,
+) -> Result<Vec<DVec3>, &'static str> {
+    let (lo, hi) = c.domain();
+    let period = hi - lo;
+    let wraps = c.closed();
+    // A closed edge has one vertex; on a curve that does not close it is
+    // not asked for at all (the edge is the whole curve). Nothing checks
+    // yet that the vertex is where such a curve starts: when it is not,
+    // the samples leave the vertex for the curve's start and come back to
+    // it from the curve's end (the check waits for the file's tolerance,
+    // which the B-spline faces bring).
+    let ts = if closed && !wraps {
+        lo
+    } else {
+        c.invert(s, None).0
+    };
+    let te = if closed { ts } else { c.invert(e, None).0 };
+    let (a, b) = edge_range((ts, te), sense, closed, wraps, (lo, hi))?;
+    let (from, to) = (a.min(b), a.max(b));
+
+    // Where the pieces meet: the knots between `from` and `to`. On a
+    // closed curve the stretch may leave the range by up to one turn to
+    // either side, and the place where the curve starts and ends is a
+    // knot as well.
+    let mut cuts = vec![from];
+    let turns: &[f64] = if wraps { &[-1.0, 0.0, 1.0] } else { &[0.0] };
+    for turn in turns {
+        let seam = wraps.then_some(lo);
+        cuts.extend(
+            seam.into_iter()
+                .chain(c.knots().interior_knots())
+                .map(|x| x + turn * period)
+                .filter(|x| *x > from && *x < to),
+        );
+    }
+    cuts.push(to);
+    if cuts.len() > MAX_EDGE_POINTS {
+        // More knots than an edge may have points: even steps instead.
+        #[allow(clippy::cast_precision_loss)]
+        let even = |i: usize| from + (to - from) * (i as f64 / (MAX_EDGE_POINTS - 1) as f64);
+        cuts = (0..MAX_EDGE_POINTS).map(even).collect();
+    }
+    let pieces = cuts.len() - 1;
+    let parts = c
+        .knots()
+        .degree()
+        .min((MAX_EDGE_POINTS - 1) / pieces)
+        .max(1);
+
+    let at = |t: f64| {
+        c.eval(if wraps {
+            lo + (t - lo).rem_euclid(period)
+        } else {
+            t
+        })
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let sampled = |depth: usize| -> Option<Vec<DVec3>> {
+        let mut prev = (from, at(from));
+        let mut out = vec![prev.1];
+        for piece in cuts.windows(2) {
+            for j in 1..=parts {
+                let t = if j == parts {
+                    piece[1]
+                } else {
+                    piece[0] + (piece[1] - piece[0]) * (j as f64 / parts as f64)
+                };
+                let next = (t, at(t));
+                halve(&at, prev, next, depth, &mut out)?;
+                prev = next;
+            }
+        }
+        Some(out)
+    };
+    // As fine as the chord tolerance asks; when that takes more points
+    // than an edge may have, one halving less, and so on. Without any
+    // halving the parts alone always fit.
+    let points = (0..=MAX_HALVINGS)
+        .rev()
+        .find_map(sampled)
+        .unwrap_or_default();
+    // The two ends become the vertices themselves.
+    let inner = points
+        .get(1..points.len().saturating_sub(1))
+        .map(<[DVec3]>::to_vec)
+        .unwrap_or_default();
+    Ok(between_vertices(s, e, inner, b < a))
+}
+
+/// The parameter of the point of a polyline nearest to `q`: the number of
+/// the piece (from 0) plus how far along it (ISO 10303-42 4.5.33).
+fn polyline_parameter(points: &[DVec3], q: DVec3) -> f64 {
+    let mut best = (0.0, f64::INFINITY);
+    #[allow(clippy::cast_precision_loss)]
+    for (i, pair) in points.windows(2).enumerate() {
+        let d = pair[1] - pair[0];
+        let len2 = d.length_squared();
+        let f = if len2 > 0.0 {
+            ((q - pair[0]).dot(d) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dist = q.distance_squared(pair[0] + d * f);
+        if dist < best.1 {
+            best = (i as f64 + f, dist);
+        }
+    }
+    best.0
+}
+
+/// An edge on a polyline, from `s` to `e`: the vertices, and between them
+/// the polyline's own points in the order the edge passes them. The
+/// polyline closes when its last point is its first (within the same
+/// tolerance that makes an edge's two vertices one).
+fn sample_polyline(
+    points: &[DVec3],
+    s: DVec3,
+    e: DVec3,
+    sense: bool,
+    closed: bool,
+) -> Result<Vec<DVec3>, &'static str> {
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return Ok(vec![s, e]);
+    };
+    let pieces = points.len() - 1;
+    if pieces == 0 {
+        return Ok(vec![s, e]);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let range = (0.0, pieces as f64);
+    let wraps = first.distance(*last) <= 1e-9 * (1.0 + first.length());
+    let ts = polyline_parameter(points, s);
+    let te = if closed {
+        ts
+    } else {
+        polyline_parameter(points, e)
+    };
+    let (a, b) = edge_range((ts, te), sense, closed, wraps, range)?;
+    let (from, to) = (a.min(b), a.max(b));
+    // The points at whole parameters strictly between the two ends; a
+    // closed polyline is passed round its end (its last point is its
+    // first).
+    #[allow(clippy::cast_possible_truncation)]
+    let (after, before) = (from.floor() as i64 + 1, to.ceil() as i64);
+    let turn = i64::try_from(pieces).unwrap_or(i64::MAX);
+    let inner: Vec<DVec3> = (after..before)
+        .filter_map(|k| {
+            let at = if wraps { k.rem_euclid(turn) } else { k };
+            points.get(usize::try_from(at).ok()?).copied()
+        })
+        .collect();
+    Ok(between_vertices(s, e, inner, b < a))
 }
 
 /// Signed angle from `a0` to `a1` along the curve: positive with the
@@ -815,10 +1198,6 @@ impl CurveData {
     /// # Errors
     /// `B-spline #id: <what is wrong>` when the data breaks a rule (knot
     /// sums, weights, degree).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
-    )]
     pub(crate) fn nurbs(&self, id: u64) -> Result<NurbsCurve, String> {
         self.knots
             .knots(self.degree, self.points.len())
@@ -899,10 +1278,6 @@ impl<'a> Reader<'a> {
 
     /// Whether `#id` is a simple instance of type `name` or a complex
     /// instance with a record of that type.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
-    )]
     fn is_a(&self, id: u64, name: &str) -> bool {
         self.ex.get(id).is_some_and(|i| i.part(name).is_some())
     }
@@ -1044,10 +1419,6 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// `#id is missing`, `#id is not a B-spline curve`, or
     /// `B-spline #id: <what is wrong>`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline edges (M2-c2)")
-    )]
     fn bspline_curve_data(&self, id: u64) -> Result<CurveData, String> {
         let rec = self.spline_records(id, "CURVE", 5)?;
         let read = move || -> Result<CurveData, String> {
@@ -1902,10 +2273,19 @@ pub fn read(text: &str) -> Result<CadPart, StepError> {
         rad,
         edges: HashMap::new(),
         circles: BTreeMap::new(),
+        round_spline_edges: 0,
     };
     let mut meshes = Vec::with_capacity(faces.len());
     for fid in faces {
         meshes.push((format!("face #{fid}"), reader.face(fid)));
+    }
+    match reader.round_spline_edges {
+        0 => {}
+        1 => notes
+            .push("1 round edge is a B-spline curve; its centre is not a snap point".to_owned()),
+        n => notes.push(format!(
+            "{n} round edges are B-spline curves; their centres are not snap points"
+        )),
     }
     assemble(meshes, reader.circles, notes, mm).map_err(|e| match e {
         AssembleError::NoSupportedFaces(why) => StepError::NoSupportedFaces(why),
@@ -2370,6 +2750,7 @@ mod tests {
             rad: 1.0,
             edges: HashMap::new(),
             circles: BTreeMap::new(),
+            round_spline_edges: 0,
         }
     }
 
@@ -2689,7 +3070,8 @@ mod tests {
             chain.push(surface_curve(&mut w, &inner, ""));
         }
         let unset = surface_curve(&mut w, "$", "");
-        // Splines as complex instances: named until they are read.
+        // Spline curves read in either form; a spline surface is named
+        // until the spline faces are read.
         let arc = point_row(&mut w, &[[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
         let s = FRAC_1_SQRT_2;
         let rational_curve = w.add(&format!(
@@ -2733,7 +3115,7 @@ mod tests {
         let direct = r.curve(ring, 0).unwrap();
         assert!(matches!(direct, Curve::Circle { r, id, .. } if id == ring && r == 10.0));
         for wrapped in [on_ring, shuffled, simple_around, twice] {
-            assert_eq!(r.curve(wrapped, 0), Ok(direct), "#{wrapped}");
+            assert_eq!(r.curve(wrapped, 0), Ok(direct.clone()), "#{wrapped}");
         }
         // Wrappers are followed four deep, as for simple instances.
         assert_eq!(r.curve(chain[3], 0), Ok(Curve::Line));
@@ -2742,19 +3124,24 @@ mod tests {
             "edge curve SURFACE_CURVE is not supported"
         );
         assert_eq!(r.curve(unset, 0).unwrap_err(), "curve without its 3D curve");
-        // What is not read yet is named by what it is, in either form.
-        assert_eq!(
-            r.curve(rational_curve, 0).unwrap_err(),
-            "edge curve RATIONAL_B_SPLINE_CURVE is not supported"
-        );
-        assert_eq!(
-            r.curve(knotted_curve, 0).unwrap_err(),
-            "edge curve B_SPLINE_CURVE_WITH_KNOTS is not supported"
-        );
-        assert_eq!(
-            r.curve(simple_curve, 0).unwrap_err(),
-            r.curve(knotted_curve, 0).unwrap_err()
-        );
+        // A spline curve reads in either form, the rational one as the
+        // quarter circle it is; each keeps the id of its own instance.
+        let Ok(Curve::BSpline { c, id, round }) = r.curve(rational_curve, 0) else {
+            panic!("the rational curve did not read as a B-spline");
+        };
+        assert_eq!((id, round), (rational_curve, false));
+        for i in 0..=8 {
+            let p = c.eval(f64::from(i) / 8.0);
+            assert!((p.length() - 1.0).abs() <= 1e-12, "radius at {i}/8");
+        }
+        let (Ok(Curve::BSpline { c: knotted, .. }), Ok(Curve::BSpline { c: simple, .. })) =
+            (r.curve(knotted_curve, 0), r.curve(simple_curve, 0))
+        else {
+            panic!("the curves without weights did not read as B-splines");
+        };
+        assert_eq!(knotted, simple, "one curve written in two forms");
+        assert_ne!(knotted, c, "the weights are part of the curve");
+        // What is not read yet is named by what it is.
         assert_eq!(
             r.surface(rational_surface).unwrap_err(),
             "surface RATIONAL_B_SPLINE_SURFACE is not supported"
@@ -3028,6 +3415,766 @@ mod tests {
         assert_eq!(
             r.bspline_surface_data(99_999).unwrap_err(),
             "#99999 is missing"
+        );
+    }
+
+    // ---- B-spline and polyline edges ----
+
+    /// The weights of [`RING_XY`]: 1 on the circle, cos 45° at the
+    /// corners between.
+    const RING_WEIGHTS: [f64; 9] = [
+        1.0,
+        FRAC_1_SQRT_2,
+        1.0,
+        FRAC_1_SQRT_2,
+        1.0,
+        FRAC_1_SQRT_2,
+        1.0,
+        FRAC_1_SQRT_2,
+        1.0,
+    ];
+
+    fn nurbs_curve(
+        degree: usize,
+        points: &[[f64; 3]],
+        weights: Option<&[f64]>,
+        mults: &[i64],
+        knots: &[f64],
+    ) -> Rc<NurbsCurve> {
+        let k = Knots::from_multiplicities(degree, points.len(), mults, knots).unwrap();
+        let p = points.iter().map(|p| DVec3::from_array(*p)).collect();
+        Rc::new(NurbsCurve::new(k, p, weights.map(<[f64]>::to_vec)).unwrap())
+    }
+
+    /// The full circle of radius `r` about +z through `centre` as a
+    /// spline, starting at `centre + (r, 0, 0)`.
+    fn ring_curve(centre: DVec3, r: f64) -> Rc<NurbsCurve> {
+        let points = RING_XY.map(|[x, y]| [centre.x + r * x, centre.y + r * y, centre.z]);
+        nurbs_curve(
+            2,
+            &points,
+            Some(&RING_WEIGHTS),
+            &[3, 2, 2, 2, 3],
+            &[0.0, 0.25, 0.5, 0.75, 1.0],
+        )
+    }
+
+    fn spline_edge(c: &Rc<NurbsCurve>) -> Curve {
+        Curve::BSpline {
+            c: Rc::clone(c),
+            id: 7,
+            round: false,
+        }
+    }
+
+    /// Samples of an edge that must give no circle.
+    fn samples(curve: &Curve, s: DVec3, e: DVec3, sense: bool, closed: bool) -> Vec<DVec3> {
+        let mut circles = BTreeMap::new();
+        let points = sample_edge(curve, s, e, sense, closed, &mut circles).unwrap();
+        assert!(circles.is_empty(), "a spline or polyline gave a circle");
+        points
+    }
+
+    /// Distance from `p` to the nearest point of the polyline `line`.
+    fn off_polyline(p: DVec3, line: &[DVec3]) -> f64 {
+        line.windows(2)
+            .map(|s| off_chord(p, s[0], s[1]))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn area(m: &Mesh) -> f64 {
+        (0..m.triangle_count())
+            .map(|i| {
+                let [a, b, c] = m.triangle(i).unwrap().map(Vec3::as_dvec3);
+                (b - a).cross(c - a).length() / 2.0
+            })
+            .sum()
+    }
+
+    /// One flat face in z = 0 facing +z, bounded by one loop of (edge,
+    /// forward) pairs, as the only face of an open shell.
+    fn flat_face(w: &mut Writer, edges: &[(u64, bool)]) -> u64 {
+        let lp = w.edge_loop(edges);
+        let bound = w.bound(lp, true);
+        let pl = w.placement([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let plane = w.add(&format!("PLANE('',#{pl})"));
+        let face = w.face(&[bound], plane, true);
+        w.add(&format!("OPEN_SHELL('',(#{face}))"));
+        face
+    }
+
+    /// A disc of radius 10 in z = 0 whose rim is the curve `rim_of`
+    /// writes, read through the whole reader.
+    fn disc(rim_of: &dyn Fn(&mut Writer) -> u64) -> Result<CadPart, StepError> {
+        let mut w = Writer::new();
+        w.mm_context();
+        let rim = rim_of(&mut w);
+        let v = w.vertex([10.0, 0.0, 0.0]);
+        let e = w.arc_edge(v, v, rim);
+        flat_face(&mut w, &[(e, true)]);
+        read(&w.finish())
+    }
+
+    #[test]
+    fn plate_with_spline_rims_is_watertight_without_circle_features() {
+        let mut plate = plasma_plate();
+        plate.style = HoleStyle::SplineRims;
+        let part = read(&plate_step(&plate)).unwrap();
+        assert!(part.skipped.is_empty(), "{:?}", part.skipped);
+        // The holes are drawn, but the file holds no CIRCLE: nothing to
+        // snap to, and the import says so.
+        assert!(part.circles.is_empty(), "{:?}", part.circles);
+        assert_eq!(
+            part.notes,
+            vec!["8 round edges are B-spline curves; their centres are not snap points"]
+        );
+        assert_eq!(part.mm_per_unit, 1.0);
+        assert_eq!(part.faces, 10);
+        assert_watertight(&part.mesh, "spline rims");
+        // The same bounds as the plate with CIRCLE rims: outward, holes
+        // cut out, the rim polygons inscribed.
+        let exact = 300.0 * 200.0 * 10.0 - 4.0 * PI * 15.0 * 15.0 * 10.0;
+        let v = signed_volume(&part.mesh);
+        assert!(v > exact && v < exact + 150.0, "volume {v}, exact {exact}");
+        let b = part.mesh.bounds().unwrap();
+        assert_eq!((b.min, b.max), (Vec3::ZERO, Vec3::new(300.0, 200.0, 10.0)));
+        // Every vertex of a hole lies on its cylinder, at one of the two
+        // rims; each rim is sampled finer than the coarsest arc step.
+        let pos = part.mesh.positions();
+        for &(cx, cy, dia) in &plate.holes {
+            let mut rim: HashSet<[u32; 3]> = HashSet::new();
+            for p in pos {
+                let q = p.as_dvec3();
+                let d = (q.x - cx).hypot(q.y - cy);
+                if d < dia {
+                    assert!((d - dia / 2.0).abs() < 1e-4, "hole vertex at radius {d}");
+                    assert!(p.z == 0.0 || p.z == 10.0, "hole vertex at z = {}", p.z);
+                    if p.z == 0.0 {
+                        rim.insert(key(*p));
+                    }
+                }
+            }
+            assert!(rim.len() >= 36, "a rim of {} points", rim.len());
+        }
+        // The outline is the real edges: the box's 4 vertical edges and no
+        // seam lines, as with CIRCLE rims.
+        let vertical = part
+            .mesh
+            .outline()
+            .unwrap()
+            .iter()
+            .filter(|[a, c]| {
+                let (p, q) = (pos[*a as usize], pos[*c as usize]);
+                p.x == q.x && p.y == q.y && p.z != q.z
+            })
+            .count();
+        assert_eq!(vertical, 4);
+        // Lean enough to draw: the finer rims add strips to the walls and
+        // fans to the two flat faces, not a refinement cascade.
+        let n = part.mesh.triangles().len();
+        assert!(n <= 1500, "{n} triangles");
+
+        // The same plate with CIRCLE rims differs only in what it knows
+        // about its holes.
+        plate.style = HoleStyle::Seam;
+        let exact_rims = read(&plate_step(&plate)).unwrap();
+        assert_eq!(exact_rims.circles.len(), 8);
+        assert!(exact_rims.notes.is_empty());
+        assert_eq!(exact_rims.faces, part.faces);
+        assert!((signed_volume(&exact_rims.mesh) - v).abs() < 150.0);
+    }
+
+    #[test]
+    fn spline_edge_samples_respect_the_chord_tolerance() {
+        // A whole circle from its one vertex, with and against the curve.
+        let centre = DVec3::new(60.0, 55.0, 10.0);
+        let ring = ring_curve(centre, 15.0);
+        let v = centre + DVec3::X * 15.0;
+        // No fewer chords than an evenly stepped arc needs at this
+        // tolerance, and — the halving stops as soon as a piece is within
+        // it — fewer than twice as many.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let needed = (TAU / (2.0 * (1.0 - CHORD_TOL_MM / 15.0).acos())).ceil() as usize;
+        for sense in [true, false] {
+            let pts = samples(&spline_edge(&ring), v, v, sense, true);
+            assert_eq!(
+                (pts[0], pts[pts.len() - 1]),
+                (v, v),
+                "the ends are the vertex"
+            );
+            let chords = pts.len() - 1;
+            assert!(
+                (needed..2 * needed).contains(&chords),
+                "{chords} chords, {needed} needed"
+            );
+            let turn = if sense { 1.0 } else { -1.0 };
+            assert!((pts[1].y - centre.y) * turn > 0.0, "sense {sense}");
+            for pair in pts.windows(2) {
+                let (p, q) = (pair[0] - centre, pair[1] - centre);
+                assert!((p.length() - 15.0).abs() <= 1e-12, "off the circle");
+                assert!(p.z.abs() <= 1e-12);
+                // Each chord stays within the tolerance of its arc, and
+                // the points go round one way.
+                let sagitta = 15.0 - ((p + q) / 2.0).length();
+                assert!(sagitta <= CHORD_TOL_MM, "sagitta {sagitta}");
+                assert!(p.cross(q).z * turn > 0.0, "sense {sense}");
+            }
+        }
+
+        // A ring whose two ends miss each other by more than rounding does
+        // not close. A closed edge on it is still the whole curve, from
+        // one end to the other — or back, against the curve.
+        let mut gap = RING_XY.map(|[x, y]| [15.0 * x, 15.0 * y, 0.0]);
+        gap[8][2] = 1e-4;
+        let gap = nurbs_curve(
+            2,
+            &gap,
+            Some(&RING_WEIGHTS),
+            &[3, 2, 2, 2, 3],
+            &[0.0, 0.25, 0.5, 0.75, 1.0],
+        );
+        assert!(!gap.closed());
+        let v = DVec3::X * 15.0;
+        let round = samples(&spline_edge(&gap), v, v, true, true);
+        assert!((needed..2 * needed).contains(&(round.len() - 1)));
+        assert!(round[1].y > 0.0 && round[round.len() - 2].y < 0.0);
+        let mut back = samples(&spline_edge(&gap), v, v, false, true);
+        back.reverse();
+        assert_eq!(back, round);
+
+        // A wavy cubic with single and double knots; the edge covers a
+        // stretch inside it, between vertices a little off the curve.
+        let wavy = nurbs_curve(
+            3,
+            &[
+                [0.0, 0.0, 0.0],
+                [10.0, 30.0, 0.0],
+                [30.0, -20.0, 5.0],
+                [50.0, 40.0, 0.0],
+                [70.0, -30.0, -5.0],
+                [90.0, 20.0, 0.0],
+                [100.0, 0.0, 0.0],
+                [110.0, 10.0, 0.0],
+            ],
+            None,
+            &[4, 1, 2, 1, 4],
+            &[0.0, 1.0, 2.5, 3.0, 4.0],
+        );
+        let (t0, t1) = (0.4, 3.3);
+        let off = DVec3::new(0.0, 0.0, 1e-7);
+        let (s, e) = (wavy.eval(t0) + off, wavy.eval(t1) - off);
+        let pts = samples(&spline_edge(&wavy), s, e, true, false);
+        assert_eq!((pts[0], pts[pts.len() - 1]), (s, e), "the exact vertices");
+        // Cut at every knot between the two vertices.
+        for knot in [1.0, 2.5, 3.0] {
+            assert!(pts.contains(&wavy.eval(knot)), "no sample at knot {knot}");
+        }
+        // The curve never leaves the samples' polyline by more than the
+        // tolerance (the vertices' own offset aside), and the samples
+        // follow the curve in order.
+        for i in 0..=4000 {
+            let t = t0 + (t1 - t0) * f64::from(i) / 4000.0;
+            let d = off_polyline(wavy.eval(t), &pts);
+            assert!(d <= CHORD_TOL_MM + 1e-6, "{d} mm off at {t}");
+        }
+        let params: Vec<f64> = pts.iter().map(|p| wavy.invert(*p, None).0).collect();
+        assert!(params.is_sorted_by(|a, b| a < b), "{params:?}");
+        // Halved only where the curve bends: nowhere near the thousands
+        // of points the finest halving of every piece would give.
+        assert!(pts.len() < 150, "{} points", pts.len());
+        // The same edge written the other way round (from e to s, against
+        // the curve) is the same points in reverse.
+        let mut back = samples(&spline_edge(&wavy), e, s, false, false);
+        back.reverse();
+        assert_eq!(back, pts);
+
+        // A straight cubic: as many parts per knot span as its degree and
+        // no halving at all.
+        let straight: Vec<[f64; 3]> = (0..6).map(|i| [10.0 * f64::from(i), 0.0, 0.0]).collect();
+        let straight = nurbs_curve(3, &straight, None, &[4, 1, 1, 4], &[0.0, 1.0, 2.0, 3.0]);
+        let pts = samples(
+            &spline_edge(&straight),
+            DVec3::ZERO,
+            DVec3::X * 50.0,
+            true,
+            false,
+        );
+        assert_eq!(pts.len(), 3 * 3 + 1);
+        assert!(pts.iter().all(|p| p.y == 0.0 && p.z == 0.0));
+        assert!(pts.is_sorted_by(|a, b| a.x < b.x));
+
+        // A circle a kilometre across would need about ten thousand
+        // chords: the edge stops at its cap and stays on the circle.
+        let huge = ring_curve(DVec3::ZERO, 1e6);
+        let v = DVec3::X * 1e6;
+        let pts = samples(&spline_edge(&huge), v, v, true, true);
+        assert!(
+            pts.len() > MAX_EDGE_POINTS / 4 && pts.len() <= MAX_EDGE_POINTS,
+            "{} points",
+            pts.len()
+        );
+        assert!(pts.iter().all(|p| (p.length() - 1e6).abs() <= 1e-6));
+    }
+
+    /// A clamped spline of `degree` on the knots 0, 1, 2, …, each of them
+    /// single between the two ends, `interior` of them inside its range;
+    /// control point `i` is `point(i)`.
+    fn many_knot_curve(
+        degree: u8,
+        interior: u32,
+        point: impl Fn(u32) -> [f64; 3],
+    ) -> Rc<NurbsCurve> {
+        let points: Vec<[f64; 3]> = (0..=interior + u32::from(degree)).map(point).collect();
+        let knots: Vec<f64> = (0..=interior + 1).map(f64::from).collect();
+        let mut mults = vec![1_i64; knots.len()];
+        mults[0] = i64::from(degree) + 1;
+        mults[knots.len() - 1] = i64::from(degree) + 1;
+        nurbs_curve(usize::from(degree), &points, None, &mults, &knots)
+    }
+
+    #[test]
+    fn spline_edges_with_thousands_of_knots_stay_within_the_point_cap() {
+        // The vertices lie a little off the curve, as a real file's do.
+        let off = DVec3::new(0.0, 0.0, 1e-7);
+
+        // More knots between the vertices than an edge may have points: a
+        // zigzag of degree 1 with a corner at each of its 5000 knots. Even
+        // steps replace the knots, and nothing is halved: the steps miss
+        // the corners, so every halving depth would pass the cap.
+        let side = |i: u32| if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let zigzag = many_knot_curve(1, 5000, |i| [f64::from(i), side(i), 0.0]);
+        let (lo, hi) = zigzag.domain();
+        assert_eq!((lo, hi), (0.0, 5001.0));
+        assert!(zigzag.knots().interior_knots().count() > MAX_EDGE_POINTS);
+        let (s, e) = (zigzag.eval(lo) + off, zigzag.eval(hi) - off);
+        let pts = samples(&spline_edge(&zigzag), s, e, true, false);
+        assert_eq!((pts[0], pts[pts.len() - 1]), (s, e), "the exact vertices");
+        // The cap is used, not given up for one chord between the vertices.
+        assert!(
+            pts.len() > MAX_EDGE_POINTS / 2 && pts.len() <= MAX_EDGE_POINTS,
+            "{} points",
+            pts.len()
+        );
+        // Every sample between the vertices lies on the zigzag (x is the
+        // parameter, y runs between the two sides), and they follow it in
+        // order.
+        assert!(pts.is_sorted_by(|a, b| a.x < b.x));
+        for p in &pts[1..pts.len() - 1] {
+            let i = p.x.floor();
+            let from = if i.rem_euclid(2.0) < 0.5 { 1.0 } else { -1.0 };
+            let y = from - 2.0 * from * (p.x - i);
+            assert!(
+                (p.y - y).abs() <= 1e-9 && p.z.abs() <= 1e-12,
+                "{p} is off the zigzag"
+            );
+        }
+        // Written the other way round, the same points in reverse.
+        let mut back = samples(&spline_edge(&zigzag), e, s, false, false);
+        back.reverse();
+        assert_eq!(back, pts);
+
+        // Fewer knots than the cap, but too many to cut every piece
+        // between two knots into as many parts as the degree (3): a piece
+        // gets as many parts as fit, so that every knot keeps its sample.
+        // A straight curve, so nothing is halved and the count is exact.
+        for (interior, parts) in [(1500_u32, 2_usize), (3000, 1)] {
+            let line = many_knot_curve(3, interior, |i| [f64::from(i), 0.0, 0.0]);
+            let (lo, hi) = line.domain();
+            let (s, e) = (line.eval(lo) + off, line.eval(hi) - off);
+            let pts = samples(&spline_edge(&line), s, e, true, false);
+            assert_eq!((pts[0], pts[pts.len() - 1]), (s, e), "the exact vertices");
+            let pieces = usize::try_from(interior).unwrap() + 1;
+            assert_eq!(pts.len(), pieces * parts + 1, "{interior} knots");
+            assert!(pts.len() <= MAX_EDGE_POINTS);
+            let inner: HashSet<[u64; 3]> = pts[1..pts.len() - 1]
+                .iter()
+                .map(|p| p.to_array().map(f64::to_bits))
+                .collect();
+            for knot in line.knots().interior_knots() {
+                let at = line.eval(knot).to_array().map(f64::to_bits);
+                assert!(inner.contains(&at), "no sample at knot {knot}");
+            }
+            assert!(pts.is_sorted_by(|a, b| a.x < b.x));
+            assert!(
+                pts[1..pts.len() - 1]
+                    .iter()
+                    .all(|p| p.y == 0.0 && p.z == 0.0)
+            );
+        }
+    }
+
+    /// A quarter disc of radius 10 in z = 0: lines from the origin to `a`
+    /// and from `b` back, and between them an edge on the quarter arc from
+    /// (10, 0, 0) to (0, 10, 0), a rational B-spline. The edge is written
+    /// from `a` to `b` — or, with `flip`, from `b` to `a` and used
+    /// backwards by the loop — with `same_sense` as given. Returns the
+    /// file, the edge and its curve.
+    fn quarter_disc(a: [f64; 3], b: [f64; 3], flip: bool, same_sense: bool) -> (String, u64, u64) {
+        let mut w = Writer::new();
+        w.mm_context();
+        let o = (w.vertex([0.0; 3]), [0.0; 3]);
+        let (a, b) = ((w.vertex(a), a), (w.vertex(b), b));
+        let curve = w.bspline_curve(
+            2,
+            &[[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]],
+            Some(&[1.0, FRAC_1_SQRT_2, 1.0]),
+            &[3, 3],
+            &[0.0, 1.0],
+        );
+        let (start, end) = if flip { (b.0, a.0) } else { (a.0, b.0) };
+        let sense = if same_sense { ".T." } else { ".F." };
+        let arc = w.add(&format!("EDGE_CURVE('',#{start},#{end},#{curve},{sense})"));
+        let (oa, bo) = (w.line_edge(o, a), w.line_edge(b, o));
+        flat_face(&mut w, &[(oa, true), (arc, !flip), (bo, true)]);
+        (w.finish(), arc, curve)
+    }
+
+    #[test]
+    fn edge_against_its_curve_is_reported() {
+        let (a, b) = ([10.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
+        // With the curve, and against it with same_sense false: one face,
+        // the same mesh either way.
+        let with = read(&quarter_disc(a, b, false, true).0).unwrap();
+        assert!(with.skipped.is_empty(), "{:?}", with.skipped);
+        assert!(with.notes.is_empty(), "{:?}", with.notes);
+        assert!(with.circles.is_empty());
+        // The arc's chords are inscribed: a little less than the quarter
+        // disc, by no more than chords at the full tolerance would lose.
+        let exact = PI * 100.0 / 4.0;
+        let got = area(&with.mesh);
+        assert!(
+            got < exact && got > exact - 0.55,
+            "area {got}, exact {exact}"
+        );
+        let against = read(&quarter_disc(a, b, true, false).0).unwrap();
+        assert_eq!(against.mesh, with.mesh);
+
+        // The flag and the vertices disagree: the edge would have to run
+        // backwards along a curve that does not close. Named, not guessed.
+        for (flip, same_sense) in [(true, true), (false, false)] {
+            let (text, edge, curve) = quarter_disc(a, b, flip, same_sense);
+            assert_eq!(
+                read(&text),
+                Err(StepError::NoSupportedFaces(vec![format!(
+                    "edge #{edge} runs against its curve #{curve}"
+                )])),
+                "flip {flip}, same_sense {same_sense}"
+            );
+        }
+        // Two vertices that both sit before the start of the arc.
+        let (text, edge, curve) = quarter_disc([10.0, -1.0, 0.0], [10.0, -2.0, 0.0], false, true);
+        assert_eq!(
+            read(&text),
+            Err(StepError::NoSupportedFaces(vec![format!(
+                "edge #{edge} has both its ends at one place on its curve #{curve}"
+            )]))
+        );
+        // The message of the rule itself, for every kind of curve.
+        let range = (0.0, 4.0);
+        assert_eq!(
+            edge_range((1.0, 3.0), true, false, false, range),
+            Ok((1.0, 3.0))
+        );
+        assert_eq!(
+            edge_range((3.0, 1.0), false, false, false, range),
+            Ok((3.0, 1.0))
+        );
+        assert_eq!(
+            edge_range((3.0, 1.0), true, false, false, range),
+            Err("runs against its curve")
+        );
+        assert_eq!(
+            edge_range((1.0, 3.0), false, false, false, range),
+            Err("runs against its curve")
+        );
+        // A curve that closes is never run against: the edge goes round.
+        assert_eq!(
+            edge_range((3.0, 1.0), true, false, true, range),
+            Ok((3.0, 5.0))
+        );
+        assert_eq!(
+            edge_range((1.0, 3.0), false, false, true, range),
+            Ok((1.0, -1.0))
+        );
+        // A closed edge covers the whole curve, from its vertex when the
+        // curve closes.
+        assert_eq!(
+            edge_range((1.5, 1.5), true, true, true, range),
+            Ok((1.5, 5.5))
+        );
+        assert_eq!(
+            edge_range((1.5, 1.5), false, true, true, range),
+            Ok((1.5, -2.5))
+        );
+        assert_eq!(
+            edge_range((1.5, 1.5), true, true, false, range),
+            Ok((0.0, 4.0))
+        );
+        assert_eq!(
+            edge_range((1.5, 1.5), false, true, false, range),
+            Ok((4.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn intersection_and_bounded_surface_curves_unwrap() {
+        let mut w = Writer::new();
+        let ring = circle(&mut w, 0.0, 10.0);
+        let spline = w.spline_circle([0.0; 3], 10.0);
+        // Simple instances: the 3D curve follows the name. (The two
+        // attributes after it are not read; placeholders, as above.)
+        let inter = w.add(&format!("INTERSECTION_CURVE('',#{ring},(),.CURVE_3D.)"));
+        let bounded = w.add(&format!(
+            "BOUNDED_SURFACE_CURVE('',#{spline},(),.CURVE_3D.)"
+        ));
+        // Complex instances: the 3D curve is in the SURFACE_CURVE record.
+        let complex_inter = w.add(&format!(
+            "(CURVE()GEOMETRIC_REPRESENTATION_ITEM()INTERSECTION_CURVE()REPRESENTATION_ITEM('')\
+             SURFACE_CURVE(#{ring},(),.CURVE_3D.))"
+        ));
+        let complex_bounded = surface_curve(&mut w, &format!("#{spline}"), "");
+        // One kind around another.
+        let nested = w.add(&format!("INTERSECTION_CURVE('',#{bounded},(),.CURVE_3D.)"));
+        // chain[k] is the circle behind k + 1 intersection curves.
+        let mut chain = vec![inter];
+        for k in 0..4 {
+            chain.push(w.add(&format!(
+                "INTERSECTION_CURVE('',#{},(),.CURVE_3D.)",
+                chain[k]
+            )));
+        }
+        let unset = w.add("BOUNDED_SURFACE_CURVE('',$,(),.CURVE_3D.)");
+        let ex = part21::parse(&w.finish()).unwrap();
+        let r = spline_reader(&ex, 1.0);
+
+        let circle_itself = r.curve(ring, 0).unwrap();
+        assert!(matches!(circle_itself, Curve::Circle { id, .. } if id == ring));
+        for wrapped in [inter, complex_inter, chain[3]] {
+            assert_eq!(
+                r.curve(wrapped, 0).as_ref(),
+                Ok(&circle_itself),
+                "#{wrapped}"
+            );
+        }
+        let spline_itself = r.curve(spline, 0).unwrap();
+        // The spline says it is a circular arc; it keeps its own id.
+        assert!(
+            matches!(&spline_itself, Curve::BSpline { id, round: true, c } if *id == spline && c.closed())
+        );
+        for wrapped in [bounded, complex_bounded, nested] {
+            assert_eq!(
+                r.curve(wrapped, 0).as_ref(),
+                Ok(&spline_itself),
+                "#{wrapped}"
+            );
+        }
+        // Four wrappers deep and no further, as for the other kinds.
+        assert_eq!(
+            r.curve(chain[4], 0).unwrap_err(),
+            "edge curve INTERSECTION_CURVE is not supported"
+        );
+        assert_eq!(r.curve(unset, 0).unwrap_err(), "curve without its 3D curve");
+
+        // Through the whole reader: a disc whose rim CIRCLE sits behind an
+        // intersection curve is the disc without the wrapper …
+        let plain = disc(&|w| circle(w, 0.0, 10.0)).unwrap();
+        assert_eq!(plain.circles.len(), 1);
+        let wrapped = disc(&|w| {
+            let ring = circle(w, 0.0, 10.0);
+            w.add(&format!("INTERSECTION_CURVE('',#{ring},(),.CURVE_3D.)"))
+        })
+        .unwrap();
+        assert_eq!(wrapped, plain);
+        // … and one whose rim is a spline behind a bounded surface curve,
+        // simple or complex, is round but has no circle to snap to.
+        let exact = PI * 100.0;
+        for complex in [false, true] {
+            let part = disc(&|w| {
+                let spline = w.spline_circle([0.0; 3], 10.0);
+                if complex {
+                    surface_curve(w, &format!("#{spline}"), "")
+                } else {
+                    w.add(&format!(
+                        "BOUNDED_SURFACE_CURVE('',#{spline},(),.CURVE_3D.)"
+                    ))
+                }
+            })
+            .unwrap();
+            assert_eq!(part.faces, 1, "complex {complex}");
+            assert!(part.skipped.is_empty(), "{:?}", part.skipped);
+            assert!(part.circles.is_empty(), "{:?}", part.circles);
+            assert_eq!(
+                part.notes,
+                vec!["1 round edge is a B-spline curve; its centre is not a snap point"]
+            );
+            let got = area(&part.mesh);
+            assert!(
+                got < exact && got > exact - 2.2,
+                "area {got}, exact {exact}"
+            );
+            for p in part.mesh.positions() {
+                let d = f64::from(p.x).hypot(f64::from(p.y));
+                assert!((d - 10.0).abs() < 1e-5 && p.z == 0.0, "rim point {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn polyline_edges_read() {
+        // A house outline in z = 0: the floor is a line from A to B, the
+        // walls and roof one polyline edge from B round to A.
+        const A: [f64; 3] = [0.0, 0.0, 0.0];
+        const B: [f64; 3] = [40.0, 0.0, 0.0];
+        const ROOF: [[f64; 3]; 3] = [[40.0, 20.0, 0.0], [20.0, 35.0, 0.0], [0.0, 20.0, 0.0]];
+        const HOUSE_AREA: f64 = 1100.0;
+        // `points`: the polyline as written. `flip`: the edge is written
+        // from A to B and used backwards by the loop.
+        let house = |points: &[[f64; 3]], flip: bool, same_sense: bool| {
+            let mut w = Writer::new();
+            w.mm_context();
+            let (a, b) = ((w.vertex(A), A), (w.vertex(B), B));
+            let row = point_row(&mut w, points);
+            let poly = w.add(&format!("POLYLINE('',{row})"));
+            let (start, end) = if flip { (a.0, b.0) } else { (b.0, a.0) };
+            let sense = if same_sense { ".T." } else { ".F." };
+            let walls = w.add(&format!("EDGE_CURVE('',#{start},#{end},#{poly},{sense})"));
+            let floor = w.line_edge(a, b);
+            flat_face(&mut w, &[(floor, true), (walls, !flip)]);
+            (w.finish(), walls)
+        };
+        let from_b: Vec<[f64; 3]> = [&[B][..], &ROOF, &[A]].concat();
+        let from_a: Vec<[f64; 3]> = from_b.iter().rev().copied().collect();
+        // The polyline runs on past both vertices: only the points between
+        // them belong to the edge.
+        let longer: Vec<[f64; 3]> =
+            [&[[40.0, -30.0, 0.0]][..], &from_b, &[[0.0, -30.0, 0.0]]].concat();
+
+        let first = read(&house(&from_b, false, true).0).unwrap();
+        assert_eq!(first.faces, 1);
+        assert!(first.skipped.is_empty(), "{:?}", first.skipped);
+        assert!(first.notes.is_empty(), "{:?}", first.notes);
+        assert!(first.circles.is_empty());
+        // Exactly the five corners: the polyline's own points, nothing
+        // added between them.
+        let mut corners: Vec<[f32; 3]> = first
+            .mesh
+            .positions()
+            .iter()
+            .map(|p| p.to_array())
+            .collect();
+        corners.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        corners.dedup();
+        assert_eq!(
+            corners,
+            vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 20.0, 0.0],
+                [20.0, 35.0, 0.0],
+                [40.0, 0.0, 0.0],
+                [40.0, 20.0, 0.0]
+            ]
+        );
+        assert!((area(&first.mesh) - HOUSE_AREA).abs() < 1e-9);
+        assert_eq!(first.mesh.outline().unwrap().len(), 5);
+        // Every other way of writing the same edge gives the same mesh.
+        for (points, flip, same_sense) in [
+            (&from_a, false, false),
+            (&from_a, true, true),
+            (&from_b, true, false),
+            (&longer, false, true),
+        ] {
+            let part = read(&house(points, flip, same_sense).0).unwrap();
+            assert_eq!(
+                part.mesh,
+                first.mesh,
+                "{} points, flip {flip}, same_sense {same_sense}",
+                points.len()
+            );
+        }
+        // Against a polyline that does not close: named.
+        let (text, edge) = house(&from_a, false, true);
+        assert_eq!(
+            read(&text),
+            Err(StepError::NoSupportedFaces(vec![format!(
+                "edge #{edge} runs against its curve"
+            )]))
+        );
+
+        // A closed polyline as one closed edge, its vertex at a corner
+        // that is not the polyline's first point; with and against it.
+        const SQUARE: [[f64; 3]; 5] = [
+            [0.0, 0.0, 0.0],
+            [30.0, 0.0, 0.0],
+            [30.0, 30.0, 0.0],
+            [0.0, 30.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        for same_sense in [true, false] {
+            let mut w = Writer::new();
+            w.mm_context();
+            let v = w.vertex([30.0, 30.0, 0.0]);
+            let row = point_row(&mut w, &SQUARE);
+            let poly = w.add(&format!("POLYLINE('',{row})"));
+            let sense = if same_sense { ".T." } else { ".F." };
+            let e = w.add(&format!("EDGE_CURVE('',#{v},#{v},#{poly},{sense})"));
+            flat_face(&mut w, &[(e, same_sense)]);
+            let part = read(&w.finish()).unwrap();
+            assert!(part.skipped.is_empty(), "{:?}", part.skipped);
+            assert!((area(&part.mesh) - 900.0).abs() < 1e-9, "{same_sense}");
+            assert_eq!(part.mesh.outline().unwrap().len(), 4, "{same_sense}");
+            let b = part.mesh.bounds().unwrap();
+            assert_eq!((b.min, b.max), (Vec3::ZERO, Vec3::new(30.0, 30.0, 0.0)));
+        }
+        // The samples themselves: from the vertex round the closed
+        // polyline, past its first point, back to the vertex.
+        let square = Curve::Polyline(Rc::new(SQUARE.map(DVec3::from_array).to_vec()));
+        let corner = DVec3::new(30.0, 30.0, 0.0);
+        let p = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        assert_eq!(
+            samples(&square, corner, corner, true, true),
+            vec![corner, p(0.0, 30.0), p(0.0, 0.0), p(30.0, 0.0), corner]
+        );
+        assert_eq!(
+            samples(&square, corner, corner, false, true),
+            vec![corner, p(30.0, 0.0), p(0.0, 0.0), p(0.0, 30.0), corner]
+        );
+        // An edge between two points inside pieces: across the first
+        // point of the closed polyline when that is the way round.
+        assert_eq!(
+            samples(&square, p(0.0, 10.0), p(10.0, 0.0), true, false),
+            vec![p(0.0, 10.0), p(0.0, 0.0), p(10.0, 0.0)]
+        );
+        assert_eq!(
+            samples(&square, p(10.0, 0.0), p(0.0, 10.0), true, false),
+            vec![
+                p(10.0, 0.0),
+                p(30.0, 0.0),
+                p(30.0, 30.0),
+                p(0.0, 30.0),
+                p(0.0, 10.0)
+            ]
+        );
+
+        // Polylines that are not: said with the instance.
+        let mut w = Writer::new();
+        let one = point_row(&mut w, &[A]);
+        let short = w.add(&format!("POLYLINE('',{one})"));
+        let dir = w.dir([0.0, 0.0, 1.0]);
+        let not_points = w.add(&format!("POLYLINE('',(#{dir},#{dir}))"));
+        let numbers = w.add("POLYLINE('',(1.,2.))");
+        let ex = part21::parse(&w.finish()).unwrap();
+        let r = spline_reader(&ex, 1.0);
+        assert_eq!(
+            r.curve(short, 0).unwrap_err(),
+            format!("polyline #{short} has fewer than two points")
+        );
+        assert_eq!(
+            r.curve(not_points, 0).unwrap_err(),
+            format!("#{dir} is a DIRECTION, not a CARTESIAN_POINT")
+        );
+        assert_eq!(
+            r.curve(numbers, 0).unwrap_err(),
+            format!("polyline #{numbers}: one of its points is not a point")
         );
     }
 }

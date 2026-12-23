@@ -13,10 +13,10 @@
 //! layout common exporters write, so other CAD tools open the file);
 //! OpenStation itself reads only the geometry.
 
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::fmt::Write as _;
 
-/// How a hole's wall is split into faces — the three layouts CAD
-/// exporters commonly write.
+/// How a hole's wall and rims are written — layouts CAD exporters write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoleStyle {
     /// One cylindrical face with a seam line (one loop).
@@ -25,6 +25,10 @@ pub enum HoleStyle {
     Band,
     /// Two half-cylinder faces, each bounded by two arcs and two lines.
     Halves,
+    /// As [`HoleStyle::Seam`], but each rim is a rational B-spline curve
+    /// instead of a `CIRCLE`. Such a hole is drawn round, yet the file
+    /// holds no circle for it, so its centre is not a snap point.
+    SplineRims,
 }
 
 /// A plate lying on z = 0 with its corner at the origin.
@@ -164,6 +168,120 @@ impl Writer {
         self.add(&format!("EDGE_CURVE('',#{start},#{end},#{circle},.T.)"))
     }
 
+    /// A B-spline curve of `degree` through the control `points`, with
+    /// the multiplicity `mults` of each distinct knot in `knots`; its form
+    /// is written as unspecified. See [`Writer::bspline_curve_form`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "outside tests, first used by the spline faces' sample (M2-c3)"
+        )
+    )]
+    pub(crate) fn bspline_curve(
+        &mut self,
+        degree: usize,
+        points: &[[f64; 3]],
+        weights: Option<&[f64]>,
+        mults: &[usize],
+        knots: &[f64],
+    ) -> u64 {
+        self.bspline_curve_form("UNSPECIFIED", degree, points, weights, mults, knots)
+    }
+
+    /// A B-spline curve whose `curve_form` is `form` (without the dots).
+    /// Without weights it is a simple `B_SPLINE_CURVE_WITH_KNOTS`; with
+    /// weights it is rational and written as a complex instance, each
+    /// partial record holding only its own entity's attributes. The
+    /// closed flag says whether the first and last control points are
+    /// equal (the flags are for information only).
+    ///
+    /// Attribute orders: `b_spline_curve` degree, control_points_list,
+    /// curve_form, closed_curve, self_intersect; `…_with_knots` adds
+    /// knot_multiplicities, knots, knot_spec; `rational_b_spline_curve`
+    /// adds weights_data (STEP Tools merged AP schema pages, opened
+    /// 2026-12-23). ASSUMPTION (STEP splines): the records around them in
+    /// the complex instance (`BOUNDED_CURVE`, `CURVE`,
+    /// `GEOMETRIC_REPRESENTATION_ITEM`, `REPRESENTATION_ITEM`) follow the
+    /// layout seen for a rational surface in a public exporter file, by
+    /// analogy; OpenStation finds records by name and reads none of
+    /// these four.
+    pub(crate) fn bspline_curve_form(
+        &mut self,
+        form: &str,
+        degree: usize,
+        points: &[[f64; 3]],
+        weights: Option<&[f64]>,
+        mults: &[usize],
+        knots: &[f64],
+    ) -> u64 {
+        let join = |items: Vec<String>| items.join(",");
+        let ids = join(
+            points
+                .iter()
+                .map(|&p| format!("#{}", self.point(p)))
+                .collect(),
+        );
+        let closed = if points.first() == points.last() {
+            ".T."
+        } else {
+            ".F."
+        };
+        let base = format!("{degree},({ids}),.{form}.,{closed},.F.");
+        let listed = format!(
+            "({}),({}),.UNSPECIFIED.",
+            join(mults.iter().map(ToString::to_string).collect()),
+            join(knots.iter().map(|&k| real(k)).collect())
+        );
+        match weights {
+            None => self.add(&format!("B_SPLINE_CURVE_WITH_KNOTS('',{base},{listed})")),
+            Some(w) => self.add(&format!(
+                "(BOUNDED_CURVE()B_SPLINE_CURVE({base})B_SPLINE_CURVE_WITH_KNOTS({listed})\
+                 CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))\
+                 REPRESENTATION_ITEM(''))",
+                join(w.iter().map(|&x| real(x)).collect())
+            )),
+        }
+    }
+
+    /// A full circle of radius `r` about +z through `centre`, as a
+    /// rational B-spline curve of degree 2: four quarter arcs, nine
+    /// control points, starting at `centre + (r, 0, 0)` and running
+    /// counter-clockwise seen from +z. Written without any trigonometric
+    /// function, so the text is the same on every system.
+    ///
+    /// ASSUMPTION (STEP splines, U6 in docs/plan/m2-step.md): the
+    /// construction (corner points of the square around the circle with
+    /// weight cos 45°, knots 0, ¼, ½, ¾, 1 with multiplicities 3, 2, 2,
+    /// 2, 3) is textbook geometry, not from an opened source; a test
+    /// checks every sampled point of it against the radius.
+    pub(crate) fn spline_circle(&mut self, centre: [f64; 3], r: f64) -> u64 {
+        const SQUARE: [[f64; 2]; 9] = [
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [-1.0, 1.0],
+            [-1.0, 0.0],
+            [-1.0, -1.0],
+            [0.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 0.0],
+        ];
+        let points = SQUARE.map(|[x, y]| [centre[0] + r * x, centre[1] + r * y, centre[2]]);
+        let mut weights = [1.0; 9];
+        for w in weights.iter_mut().skip(1).step_by(2) {
+            *w = FRAC_1_SQRT_2;
+        }
+        self.bspline_curve_form(
+            "CIRCULAR_ARC",
+            2,
+            &points,
+            Some(&weights),
+            &[3, 2, 2, 2, 3],
+            &[0.0, 0.25, 0.5, 0.75, 1.0],
+        )
+    }
+
     pub(crate) fn oriented(&mut self, edge: u64, forward: bool) -> u64 {
         let o = if forward { ".T." } else { ".F." };
         self.add(&format!("ORIENTED_EDGE('',*,*,#{edge},{o})"))
@@ -266,14 +384,17 @@ pub fn plate_step(plate: &Plate) -> String {
 
     for &(cx, cy, dia) in &plate.holes {
         let r = dia / 2.0;
-        let top_c = {
-            let p = s.placement([cx, cy, t], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-            s.add(&format!("CIRCLE('',#{p},{})", real(r)))
+        // A rim at height z: a CIRCLE, or the same circle as a B-spline.
+        let rim = |s: &mut Writer, z: f64| {
+            if plate.style == HoleStyle::SplineRims {
+                s.spline_circle([cx, cy, z], r)
+            } else {
+                let p = s.placement([cx, cy, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+                s.add(&format!("CIRCLE('',#{p},{})", real(r)))
+            }
         };
-        let bot_c = {
-            let p = s.placement([cx, cy, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-            s.add(&format!("CIRCLE('',#{p},{})", real(r)))
-        };
+        let top_c = rim(&mut s, t);
+        let bot_c = rim(&mut s, 0.0);
         let cyl = {
             let p = s.placement([cx, cy, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
             s.add(&format!("CYLINDRICAL_SURFACE('',#{p},{})", real(r)))
@@ -281,12 +402,12 @@ pub fn plate_step(plate: &Plate) -> String {
         let pt = |angle_x: f64, z: f64| [cx + r * angle_x, cy, z];
         // The wall faces the hole's axis: against the surface normal.
         match plate.style {
-            HoleStyle::Seam | HoleStyle::Band => {
+            HoleStyle::Seam | HoleStyle::Band | HoleStyle::SplineRims => {
                 let vt = (s.vertex(pt(1.0, t)), pt(1.0, t));
                 let vb = (s.vertex(pt(1.0, 0.0)), pt(1.0, 0.0));
                 let ct = s.arc_edge(vt.0, vt.0, top_c);
                 let cb = s.arc_edge(vb.0, vb.0, bot_c);
-                let wall_bounds = if plate.style == HoleStyle::Seam {
+                let wall_bounds = if plate.style != HoleStyle::Band {
                     let seam = s.line_edge(vb, vt);
                     let lp = s.edge_loop(&[(ct, true), (seam, false), (cb, false), (seam, true)]);
                     vec![s.bound(lp, true)]

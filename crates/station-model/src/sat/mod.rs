@@ -566,7 +566,8 @@ impl<'a> Reader<'a> {
         } else {
             let c = self.curve(curve)?;
             let closed = vs == ve || s.distance(e) <= 1e-9 * (1.0 + s.length());
-            sample_edge(c, s, e, sense, closed, &mut self.circles)
+            sample_edge(&c, s, e, sense, closed, &mut self.circles)
+                .map_err(|why| format!("edge {i} {why}"))?
         };
         let rc = Rc::new(points);
         self.edges.insert(i, Rc::clone(&rc));
