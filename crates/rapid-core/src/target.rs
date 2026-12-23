@@ -32,6 +32,13 @@
 //!   option its page footer names), the additions and removals its revision
 //!   table names, and the RobotWare 8 kernel's `DebugBreak`. Any other name
 //!   is not judged, just as A9 leaves names a single module does not declare.
+//! - **Builtin arguments** are judged only for RobotWare 6 releases up to
+//!   6.16.04, and only for the builtins whose formal Syntax block in
+//!   3HAC050917-001 rev AC reads completely and agrees with the section's
+//!   Arguments list ([`BuiltinSignature`], generated; the generated file
+//!   lists the sections without a row). The blocks are read as holding for
+//!   every RobotWare 6 release up to 6.16.04 (assumption A-sig,
+//!   `docs/decisions.md`), apart from the arguments the revision table dates.
 //! - **Revision tables** (assumption A13, `docs/decisions.md`): an entry
 //!   "Added X" under "Released with RobotWare R" is read as "X first shipped
 //!   in R", and "Removed X" as "X is gone from R on". Entries that only move
@@ -51,6 +58,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 mod rw6_catalog;
+mod rw6_signatures;
 
 // ---------------------------------------------------------------------------
 // Versions, lines and controller families
@@ -384,12 +392,13 @@ impl Target {
             _ => format!("language rules: unverified — {}", self.kernel_gap()),
         };
         let builtins = match self.line {
-            RobotWareLine::Rw6 if self.version < INSTRUCTIONS_6_END => {
+            RobotWareLine::Rw6 if self.version < INSTRUCTIONS_6_END => format!(
                 "builtins: instructions manual 3HAC050917-001 rev AC (RobotWare 6 up to 6.16.04): \
-                 690 instructions, functions and data types with their options, and the \
-                 additions its revision table names (assumption A13)"
-                    .to_owned()
-            }
+                 690 instructions, functions and data types with their options, the additions \
+                 its revision table names (assumption A13), and the arguments of {} of its \
+                 instructions and functions (their Syntax blocks, where those read reliably)",
+                rw6_signatures().len()
+            ),
             RobotWareLine::Rw6 => format!("builtins: unverified — {INSTRUCTIONS_6_GAP}"),
             RobotWareLine::Rw5 => {
                 "builtins: not judged — no tables are built yet from the RobotWare 5.13 \
@@ -467,6 +476,29 @@ impl Target {
                 Some(Answer::Unverified(self.kernel_gap()))
             }
             _ => None,
+        }
+    }
+
+    /// The parameter list the manual on file gives the builtin `name` of
+    /// `kind` for this target: a row only for RobotWare 6 releases the
+    /// instructions manual describes (3HAC050917-001 rev AC, up to 6.16.04).
+    /// `None` for every other target and for a builtin without a row; its
+    /// arguments are then not judged. The rows are read as holding for the
+    /// whole of RobotWare 6 up to that release, apart from the arguments the
+    /// revision table dates ([`Target::optional_argument`]).
+    #[must_use]
+    pub fn builtin_signature(
+        &self,
+        name: &str,
+        kind: BuiltinKind,
+    ) -> Option<&'static BuiltinSignature> {
+        // ASSUMPTION: A-sig (docs/decisions.md) — the rev AC Syntax blocks
+        // describe every RobotWare 6 release up to 6.16.04; no older revision
+        // of the manual is on file to compare with.
+        if self.line == RobotWareLine::Rw6 && self.version < INSTRUCTIONS_6_END {
+            rw6_signature(name, kind)
+        } else {
+            None
         }
     }
 
@@ -929,6 +961,103 @@ fn catalog_row(name: &str) -> Option<&'static CatalogRow> {
         .binary_search_by(|row| row.key.cmp(key.as_str()))
         .ok()
         .and_then(|i| rw6_catalog::CATALOG.get(i))
+}
+
+// ---------------------------------------------------------------------------
+// Builtin signatures: the parameter lists of the manual's Syntax blocks
+// ---------------------------------------------------------------------------
+
+/// How a builtin's parameter takes its argument, as the manual's Syntax
+/// block states it (`<expression (IN) of num>`, `<variable (VAR) of
+/// signaldo>`, …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SigMode {
+    /// `expression (IN)`: any value.
+    In,
+    /// `variable (VAR)`.
+    Var,
+    /// `persistent (PERS)`.
+    Pers,
+    /// `variable or persistent (INOUT)`.
+    Inout,
+    /// `reference (REF)`: a name, not a value (`Present`, `IsPers`, …).
+    Ref,
+    /// A switch: an optional parameter that carries no value.
+    Switch,
+    /// The manual's words and mode letters disagree (`variable (IN)`,
+    /// `expression (PERS)`, …): the access mode is not judged.
+    Unknown,
+}
+
+/// One parameter of a builtin, from its Syntax block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignatureParam {
+    /// The name as the Syntax block spells it.
+    pub name: &'static str,
+    /// The spelling the section's Arguments list uses where it differs
+    /// from the Syntax block's (`TPWrite`: `TPText` and `String`); ""
+    /// otherwise. The manual gives both, so both are accepted.
+    pub alias: &'static str,
+    /// Written with `\`: an optional parameter.
+    pub optional: bool,
+    /// Position in the parameter list; `|` alternatives share one.
+    pub group: u8,
+    /// How the parameter takes its argument.
+    pub mode: SigMode,
+    /// Lower-cased data type; "" for a switch.
+    pub ty: &'static str,
+    /// Array dimensions: 0 for a scalar, 1 to 3 for `{*}`, `{*}{*}`, ….
+    pub dims: u8,
+}
+
+impl SignatureParam {
+    /// Whether `name` is this parameter: its Syntax-block spelling or its
+    /// Arguments-list spelling, ignoring case (names are case-insensitive,
+    /// kernel §2.3).
+    #[must_use]
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+            || (!self.alias.is_empty() && self.alias.eq_ignore_ascii_case(name))
+    }
+}
+
+/// The parameter list of one RobotWare 6 instruction or function, read
+/// from its Syntax block in 3HAC050917-001 rev AC (generated:
+/// `target/rw6_signatures.rs`). This table is the only builtin-signature
+/// data in the crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinSignature {
+    /// The name as the manual spells it.
+    pub name: &'static str,
+    /// Lower-cased name: the lookup key, as in the catalog.
+    pub key: &'static str,
+    /// Instruction or function.
+    pub kind: BuiltinKind,
+    /// The page its Syntax block starts on.
+    pub page: u16,
+    /// The parameters in the manual's order.
+    pub params: &'static [SignatureParam],
+}
+
+/// The signature of the RobotWare 6 builtin `name` of `kind`, whatever the
+/// target: for display, parameter hints and palettes. Names compare without
+/// case. `None` for a builtin whose Syntax block gave no row (the generated
+/// file lists them); checks must ask [`Target::builtin_signature`] instead.
+#[must_use]
+pub fn rw6_signature(name: &str, kind: BuiltinKind) -> Option<&'static BuiltinSignature> {
+    let key = name.to_ascii_lowercase();
+    let rows = rw6_signatures::RW6_SIGNATURES;
+    let start = rows.partition_point(|row| row.key < key.as_str());
+    rows.iter()
+        .skip(start)
+        .take_while(|row| row.key == key)
+        .find(|row| row.kind == kind)
+}
+
+/// Every signature row, sorted by lower-cased name, then kind.
+#[must_use]
+pub fn rw6_signatures() -> &'static [BuiltinSignature] {
+    rw6_signatures::RW6_SIGNATURES
 }
 
 /// Builtins the RobotWare 6 instructions manual's revision table names as
@@ -1704,5 +1833,390 @@ mod tests {
             all.iter()
                 .any(|e| e.name == "robtarget" && e.kind == BuiltinKind::DataType)
         );
+    }
+
+    // -- builtin signatures (3HAC050917-001 rev AC, Syntax blocks) ------------
+
+    /// A row as `\Conc; ToPoint:In robtarget; \V:In num | \T:In num; …`: one
+    /// entry per position, alternatives joined by " | ", `{*}` per array
+    /// dimension, `(=Other)` for a second spelling.
+    fn shape(sig: &BuiltinSignature) -> String {
+        let mut out = String::new();
+        let mut last_group = None;
+        for p in sig.params {
+            if last_group.is_some() {
+                out.push_str(if last_group == Some(p.group) {
+                    " | "
+                } else {
+                    "; "
+                });
+            }
+            last_group = Some(p.group);
+            if p.optional {
+                out.push('\\');
+            }
+            out.push_str(p.name);
+            if !p.alias.is_empty() {
+                out.push_str(&format!("(={})", p.alias));
+            }
+            if p.mode != SigMode::Switch {
+                out.push_str(&format!(
+                    ":{:?} {}{}",
+                    p.mode,
+                    p.ty,
+                    "{*}".repeat(p.dims.into())
+                ));
+            }
+        }
+        out
+    }
+
+    fn instruction(name: &str) -> &'static BuiltinSignature {
+        rw6_signature(name, BuiltinKind::Instruction).unwrap_or_else(|| panic!("no row: {name}"))
+    }
+
+    fn function(name: &str) -> &'static BuiltinSignature {
+        rw6_signature(name, BuiltinKind::Function).unwrap_or_else(|| panic!("no row: {name}"))
+    }
+
+    #[test]
+    fn movel_signature_matches_page_466() {
+        let movel = instruction("MoveL");
+        assert_eq!(movel.name, "MoveL");
+        assert_eq!(movel.key, "movel");
+        assert_eq!(movel.page, 466);
+        assert_eq!(
+            shape(movel),
+            "\\Conc; ToPoint:In robtarget; \\ID:In identno; Speed:In speeddata; \\V:In num | \
+             \\T:In num; Zone:In zonedata; \\Z:In num; \\Inpos:In stoppointdata; Tool:Pers \
+             tooldata; \\WObj:Pers wobjdata; \\Corr; \\TLoad:Pers loaddata; \\FollowConveyor"
+        );
+        let groups: Vec<u8> = movel.params.iter().map(|p| p.group).collect();
+        assert_eq!(groups, [0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let conc = &movel.params[0];
+        assert!(conc.optional && conc.ty.is_empty() && conc.dims == 0);
+    }
+
+    #[test]
+    fn incr_has_alternative_required_parameters() {
+        let incr = instruction("Incr");
+        assert_eq!(incr.page, 264);
+        assert_eq!(shape(incr), "Name:Inout num | Dname:Inout dnum");
+        assert!(incr.params.iter().all(|p| !p.optional && p.group == 0));
+    }
+
+    #[test]
+    fn eulerzyx_switches_come_first() {
+        let euler = function("EulerZYX");
+        // The block starts on p. 1271 and ends on p. 1272.
+        assert_eq!(euler.page, 1271);
+        assert_eq!(shape(euler), "\\X | \\Y | \\Z; Rotation:In orient");
+        assert!(rw6_signature("EulerZYX", BuiltinKind::Instruction).is_none());
+    }
+
+    #[test]
+    fn waitdi_time_out_arguments_survive_the_typos() {
+        // pp. 1040-1041: "' ,'", "'\'MaxTime' :='", a stray "]]" after
+        // \Header, a page break, and "'='" for "':='" in the last three.
+        let waitdi = instruction("WaitDI");
+        assert_eq!(waitdi.page, 1040);
+        assert_eq!(
+            shape(waitdi),
+            "Signal:Var signaldi; Value:In dionum; \\MaxTime:In num; \\TimeFlag:Var bool; \
+             \\Visualize; \\Header:In string; \\Message:In string | \\MsgArray:In string{*}; \
+             \\Wrap; \\Icon:In icondata; \\Image:In string; \\VisualizeTime:In num; \
+             \\UIActiveSignal:Var signaldo; \\ErrorNumber:Inout errnum; \\TimeOutSignal:Var \
+             signaldo; \\TimeOutGOSignal:Var signalgo; \\TimeOutGOValue:In dnum"
+        );
+    }
+
+    /// The rows checked by hand against the PDF pages (the `--tsv` dump of
+    /// the generator beside the page text), besides the four above.
+    #[test]
+    fn hand_checked_rows_match_the_manual() {
+        let move_tail = "Speed:In speeddata; \\V:In num | \\T:In num; Zone:In zonedata; \\Z:In \
+                         num; \\Inpos:In stoppointdata; Tool:Pers tooldata; \\WObj:Pers wobjdata";
+        let rows: [(&BuiltinSignature, u16, String); 13] = [
+            (
+                instruction("MoveJ"),
+                442,
+                format!(
+                    "\\Conc; ToPoint:In robtarget; \\ID:In identno; {move_tail}; \\TLoad:Pers \
+                     loaddata"
+                ),
+            ),
+            (
+                instruction("MoveC"),
+                412,
+                format!(
+                    "\\Conc; CirPoint:In robtarget; ToPoint:In robtarget; \\ID:In identno; \
+                     {move_tail}; \\Corr; \\TLoad:Pers loaddata"
+                ),
+            ),
+            (
+                // p. 404 closes the bracket of \Z before its type.
+                instruction("MoveAbsJ"),
+                404,
+                format!(
+                    "\\Conc; ToJointPos:In jointtarget; \\ID:In identno; \\NoEoffs; \
+                     {move_tail}; \\TLoad:Pers loaddata"
+                ),
+            ),
+            (
+                // The Arguments list (p. 884) calls the first parameter String.
+                instruction("TPWrite"),
+                885,
+                "TPText(=String):In string; \\Num:In num | \\Bool:In bool | \\Pos:In pos | \
+                 \\Orient:In orient | \\Dnum:In dnum"
+                    .to_owned(),
+            ),
+            (
+                instruction("WaitTime"),
+                1081,
+                "\\InPos; Time:In num".to_owned(),
+            ),
+            (
+                instruction("SetDO"),
+                709,
+                "\\SDelay:In num | \\Sync; Signal:Var signaldo; Value:In dionum".to_owned(),
+            ),
+            (instruction("ConfJ"), 159, "\\On | \\Off".to_owned()),
+            (
+                // p. 585 prints a quoted bar and closes \ErrorNumber's bracket
+                // before its type.
+                instruction("RaiseToUser"),
+                585,
+                "\\Continue | \\BreakOff; \\ErrorNumber:In errnum".to_owned(),
+            ),
+            (
+                // p. 317 nests "[['\'DPos] | ['\' DNeg] ',']".
+                instruction("ISignalAI"),
+                317,
+                "\\Single | \\SingleSafe; Signal:Var signalai; Condition:In aiotrigg; \
+                 HighValue:In num; LowValue:In num; DeltaValue:In num; \\DPos | \\DNeg; \
+                 Interrupt:Var intnum"
+                    .to_owned(),
+            ),
+            (
+                function("Offs"),
+                1388,
+                "Point:In robtarget; XOffset:In num; YOffset:In num; ZOffset:In num".to_owned(),
+            ),
+            (
+                function("RelTool"),
+                1453,
+                "Point:In robtarget; Dx:In num; Dy:In num; Dz:In num; \\Rx:In num; \\Ry:In \
+                 num; \\Rz:In num"
+                    .to_owned(),
+            ),
+            (
+                // p. 1461 prints a bare backslash before Dec.
+                function("Round"),
+                1461,
+                "Val:In num; \\Dec:In num".to_owned(),
+            ),
+            (
+                function("StrPart"),
+                1509,
+                "Str:In string; ChPos:In num; Len:In num".to_owned(),
+            ),
+        ];
+        for (sig, page, want) in rows {
+            assert_eq!(sig.page, page, "{}", sig.name);
+            assert_eq!(shape(sig), want, "{}", sig.name);
+        }
+    }
+
+    /// Sections the generator leaves without a row keep their arguments
+    /// unjudged; each is listed with its reason at the top of the generated
+    /// file.
+    #[test]
+    fn contradicted_sections_have_no_row() {
+        use BuiltinKind as K;
+        // StrFormat's block (p. 1498) reads cleanly, but the examples on the
+        // same page use \Remaining and \SmartTruncate, which it lacks.
+        assert!(rw6_signature("StrFormat", K::Function).is_none());
+        // ContactL's block (p. 169) prints \DesiredTorque as a switch; its
+        // description gives it the data type num.
+        assert!(rw6_signature("ContactL", K::Instruction).is_none());
+        // WZBoxDef's block (p. 1120) and its Arguments list order LowPoint
+        // and Shape differently.
+        assert!(rw6_signature("WZBoxDef", K::Instruction).is_none());
+        // The MoveXDO family prints "Speed | \T" (p. 476): a required
+        // parameter with an optional alternative.
+        assert!(rw6_signature("MoveLDO", K::Instruction).is_none());
+        // CapAPTrSetupAO's block and short form print \MaxIncrCorr (pp.
+        // 88-89), the argument's own entry and the prose MaxIncCorr; the
+        // same in CapAPTrSetupAI (pp. 85-86). CamLoadJob's block prints
+        // JobName (p. 62), the entry Name (p. 61). A described argument the
+        // block lacks leaves the section without a row.
+        assert!(rw6_signature("CapAPTrSetupAO", K::Instruction).is_none());
+        assert!(rw6_signature("CapAPTrSetupAI", K::Instruction).is_none());
+        assert!(rw6_signature("CamLoadJob", K::Instruction).is_none());
+        // A placeholder is no stranger: TPReadFK describes TPFK1 … TPFK5 in
+        // one entry named TPFKx (p. 874) and keeps its row (p. 877).
+        let keys = instruction("TPReadFK");
+        assert_eq!(keys.page, 877);
+        assert_eq!(keys.params[2].name, "TPFK1");
+        // They are still builtins of the release.
+        for (name, kind) in [
+            ("ContactL", K::Instruction),
+            ("WZBoxDef", K::Instruction),
+            ("MoveLDO", K::Instruction),
+            ("CapAPTrSetupAO", K::Instruction),
+            ("CapAPTrSetupAI", K::Instruction),
+            ("CamLoadJob", K::Instruction),
+        ] {
+            assert!(t("6.10.01").builtin(name, kind).is_some(), "{name}");
+        }
+        // An example passes a literal where the block prints VAR (p. 615
+        // against p. 616): the row stays, that mode is not judged.
+        let axis = &instruction("ResetAxisDistance").params[1];
+        assert_eq!((axis.name, axis.mode), ("AxisNo", SigMode::Unknown));
+    }
+
+    #[test]
+    fn signatures_only_for_robotware_6_up_to_6_16_04() {
+        use BuiltinKind as K;
+        for version in ["6.0", "6.10.01", "6.16.04"] {
+            let row = t(version).builtin_signature("MoveL", K::Instruction);
+            assert_eq!(row.map(|r| r.page), Some(466), "{version}");
+        }
+        for version in ["5.16", "6.16.05", "6.17", "7.10", "8.3"] {
+            assert!(
+                t(version)
+                    .builtin_signature("MoveL", K::Instruction)
+                    .is_none(),
+                "{version}"
+            );
+        }
+        // Whatever the target, the row itself can be read.
+        assert!(rw6_signature("MoveL", K::Instruction).is_some());
+        // The note shown beside a target says so only where it holds.
+        let said = |version: &str| {
+            let notes = t(version).notes().join("\n");
+            notes.contains("the arguments of 500 of its instructions and functions")
+        };
+        assert!(said("6.10.01") && said("6.16.04"));
+        assert!(!said("6.16.05") && !said("8.3") && !said("5.16"));
+        // CONNECT is a statement: its Syntax block (p. 164) is no parameter
+        // list, so it has no row under any target.
+        assert!(
+            t("6.10.01")
+                .builtin_signature("CONNECT", K::Instruction)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rw6_signature_is_case_insensitive() {
+        use BuiltinKind as K;
+        let row = rw6_signature("MoveL", K::Instruction).unwrap();
+        for spelling in ["movel", "MOVEL", "mOvEl"] {
+            assert!(std::ptr::eq(
+                rw6_signature(spelling, K::Instruction).unwrap(),
+                row
+            ));
+        }
+        assert!(rw6_signature("MoveL", K::Function).is_none());
+        assert!(rw6_signature("MoveL", K::DataType).is_none());
+        assert!(rw6_signature("NoSuchInstruction", K::Instruction).is_none());
+        assert!(rw6_signature("", K::Instruction).is_none());
+        let tpwrite = &rw6_signature("TPWrite", K::Instruction).unwrap().params[0];
+        assert!(tpwrite.is_named("tptext") && tpwrite.is_named("STRING"));
+        assert!(!tpwrite.is_named("Num") && !tpwrite.is_named(""));
+    }
+
+    #[test]
+    fn every_signature_name_is_in_the_catalog() {
+        for sig in rw6_signatures() {
+            let row = catalog_row(sig.name)
+                .unwrap_or_else(|| panic!("{} is not in the catalog", sig.name));
+            assert_eq!(row.key, sig.key);
+            assert_eq!(row.name, sig.name);
+            assert_eq!(row.kind, sig.kind, "{}", sig.name);
+            assert_ne!(sig.kind, BuiltinKind::DataType, "{}", sig.name);
+            // The Syntax block ends its section, so it is never before the
+            // section's first page.
+            assert!(sig.page >= row.page, "{}", sig.name);
+        }
+    }
+
+    #[test]
+    fn signatures_are_sorted_and_well_formed() {
+        let rows = rw6_signatures();
+        // What gen_rw6_signatures.py printed for rev AC ("rows: 500").
+        assert_eq!(rows.len(), 500);
+        for pair in rows.windows(2) {
+            assert!(
+                pair[0].key < pair[1].key,
+                "{} / {}",
+                pair[0].key,
+                pair[1].key
+            );
+        }
+        for sig in rows {
+            assert_eq!(sig.key, sig.name.to_ascii_lowercase());
+            let mut names: Vec<String> = Vec::new();
+            let mut last: Option<&SignatureParam> = None;
+            for p in sig.params {
+                let at = format!("{} {}", sig.name, p.name);
+                match last {
+                    None => assert_eq!(p.group, 0, "{at}"),
+                    Some(l) if l.group == p.group => {
+                        // Alternatives are all optional or all required.
+                        assert_eq!(l.optional, p.optional, "{at}");
+                    }
+                    Some(l) => assert_eq!(p.group, l.group + 1, "{at}"),
+                }
+                last = Some(p);
+                assert_eq!(p.mode == SigMode::Switch, p.ty.is_empty(), "{at}");
+                assert_eq!(p.ty, p.ty.to_ascii_lowercase(), "{at}");
+                assert!(p.dims <= 3, "{at}");
+                assert!(
+                    p.mode != SigMode::Switch || (p.optional && p.dims == 0),
+                    "{at}"
+                );
+                for name in [p.name, p.alias] {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let folded = name.to_ascii_lowercase();
+                    assert!(!names.contains(&folded), "{at}: {name} twice");
+                    names.push(folded);
+                }
+                assert!(!p.name.is_empty(), "{at}");
+            }
+        }
+    }
+
+    /// The revision table dates some optional arguments (`ARG_ROWS`); the
+    /// Syntax blocks of rev AC, which describe 6.16.04, must have them.
+    #[test]
+    fn dated_arguments_are_in_their_signatures() {
+        let mut checked = 0;
+        for row in ARG_ROWS {
+            if !matches!(row.since, ArgSince::Rw6(..)) {
+                continue;
+            }
+            for routine in row.routines {
+                let kind = catalog_row(routine).unwrap().kind;
+                let Some(sig) = rw6_signature(routine, kind) else {
+                    continue;
+                };
+                for arg in row.args {
+                    assert!(
+                        sig.params.iter().any(|p| p.optional && p.is_named(arg)),
+                        "{routine} has no \\{arg} in its Syntax block (p. {})",
+                        sig.page
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 20, "only {checked} dated arguments were found");
+        // RobotWare 8's \Resume is not a RobotWare 6 argument (pp. 584-585).
+        let raise = instruction("RaiseToUser");
+        assert!(!raise.params.iter().any(|p| p.is_named("Resume")));
     }
 }

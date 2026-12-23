@@ -57,6 +57,49 @@
             RaiseToUser \Continue;
                          ^~~~~~~~
 
+== 109-rw6-movel-id-before-topoint.mod for RobotWare 6.10.01 (IRC5) ==
+109-rw6-movel-id-before-topoint.mod:13:24: error: arguments to 'MoveL' must follow its parameter order (kernel §3.11; instructions manual 3HAC050917-001 rev AC, syntax p. 466) — 'ToPoint' is declared before '\ID'
+            MoveL \ID:=11, p20, v500, fine, gripper;
+                           ^~~
+
+== 110-rw6-offs-missing-argument.mod for RobotWare 6.10.01 (IRC5) ==
+110-rw6-offs-missing-argument.mod:11:18: error: 'Offs' takes 4 required arguments, but 3 were given (instructions manual 3HAC050917-001 rev AC, syntax p. 1388)
+            above := Offs(p10, 0, 50);
+                     ^~~~
+
+== 111-rw6-movel-unknown-optional.mod for RobotWare 6.10.01 (IRC5) ==
+111-rw6-movel-unknown-optional.mod:12:41: error: 'MoveL' has no optional parameter '\WorkObj' — its optional parameters are: Conc, ID, V, T, Z, Inpos, WObj, Corr, TLoad, FollowConveyor (instructions manual 3HAC050917-001 rev AC, syntax p. 466)
+            MoveL p20, v500, fine, gripper \WorkObj:=fixture1;
+                                            ^~~~~~~
+
+== 112-rw6-confj-switch-with-value.mod for RobotWare 6.10.01 (IRC5) ==
+112-rw6-confj-switch-with-value.mod:8:20: error: '\On' is a switch — switch arguments carry no value (kernel §3.11; instructions manual 3HAC050917-001 rev AC, syntax p. 159); write '\On'
+            ConfJ \On:=TRUE;
+                       ^~~~
+
+== 113-rw6-movel-v-and-t.mod for RobotWare 6.10.01 (IRC5) ==
+113-rw6-movel-v-and-t.mod:11:34: error: '\T' and '\V' exclude each other in 'MoveL' — give at most one of them (kernel §3.11; instructions manual 3HAC050917-001 rev AC, syntax p. 466)
+            MoveL p20, v500 \V:=600 \T:=4, fine, gripper;
+                                     ^
+
+== 114-rw6-incr-computed-value.mod for RobotWare 6.10.01 (IRC5) ==
+114-rw6-incr-computed-value.mod:11:14: error: parameter 'Name' or 'Dname' of 'Incr' is INOUT — the argument must be a variable (or element/component), not a computed value (instructions manual 3HAC050917-001 rev AC, syntax p. 264)
+            Incr parts + 1;
+                 ^~~~~~~~~
+
+== 115-rw6-abs-string-argument.mod for RobotWare 6.10.01 (IRC5) ==
+115-rw6-abs-string-argument.mod:10:25: error: parameter 'Value' of 'Abs' takes a num, but this argument has the type string (instructions manual 3HAC050917-001 rev AC, syntax p. 1147)
+            distance := Abs("12");
+                            ^~~~
+
+== 116-rw6-waittime-wrong-name.mod for RobotWare 6.10.01 (IRC5) ==
+116-rw6-waittime-wrong-name.mod:9:18: error: 'WaitTime' expects its parameter 'Time' here, but this argument is named 'Seconds' — required arguments bind in parameter order (kernel §3.11; instructions manual 3HAC050917-001 rev AC, syntax p. 1081)
+            WaitTime Seconds:=2;
+                     ^~~~~~~
+116-rw6-waittime-wrong-name.mod:9:18: error: WaitTime expects its parameter Time here, but this argument is named 'Seconds' — required arguments bind in parameter order (kernel §3.11)
+            WaitTime Seconds:=2;
+                     ^~~~~~~
+
 == 57-identifier-too-long.mod for any RobotWare ==
 57-identifier-too-long.mod:5:13: error: this name is 33 characters long, but RAPID allows at most 32 — shorten it
         VAR num a_name_of_thirty_three_characters := 0;

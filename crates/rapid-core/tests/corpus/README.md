@@ -37,6 +37,17 @@ and runs once per line:
 Files for RobotWare 6 must keep comments and strings within ISO 8859-1: an
 em dash, for example, is an error there (kernel 3HAC050946-001 rev L §2.1).
 
+## Builtin arguments (RobotWare 6)
+
+Under a RobotWare 6 target up to 6.16.04 the checker holds every call of a
+builtin against the parameter list of its Syntax block in the instructions
+manual (3HAC050917-001 rev AC); each such message names the page ("syntax p.
+N"). Whatever targets a valid file names, `valid_corpus_passes_rw6_builtin_signatures`
+(`tests/corpus_parse.rs`) also runs it for RobotWare 6.10.01 and 6.16.04 and
+allows no such message. A valid file that fails there is wrong, or the manual
+was misread (`crates/rapid-core/tools/README.md`); the test has no list of
+exceptions. Files 109 to 116 of `invalid/` hold one slip per rule.
+
 Honesty note (`docs/references.md`): these files are written against the
 RAPID surface listed in the M1 milestone and standard RAPID syntax; they have
 **not** been validated on a real ABB controller yet. When the user supplies

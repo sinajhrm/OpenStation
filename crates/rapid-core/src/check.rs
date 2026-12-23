@@ -35,6 +35,14 @@
 //!   required arity, names of named required arguments, optional-argument
 //!   names, switch arguments without values, mutually exclusive optionals,
 //!   parameter order (§3.11, §4.6) and the access-mode table (§5.2, p. 91).
+//! - **Builtin calls** under a RobotWare 6 target up to 6.16.04: the same
+//!   argument rules against the parameter list of the builtin's Syntax
+//!   block in the instructions manual 3HAC050917-001 rev AC
+//!   ([`crate::target::BuiltinSignature`]), plus the type of an argument
+//!   where it is trivially known and the parameter is a num, dnum, bool or
+//!   string. Every such message names the page ("syntax p. N"). A builtin
+//!   without a signature row, a name this module declares, any other
+//!   target and "any RobotWare" are not judged.
 //!
 //! - **Target RobotWare** ([`check_module_for`], ADR-009): BREAK / CONTINUE
 //!   statements, dividing a pos (where its type is trivially known),
@@ -57,7 +65,9 @@ use crate::ast::{
 };
 use crate::diag::Diagnostic;
 use crate::lexer::{Span, fold_ident};
-use crate::target::{self, Answer, BuiltinKind, LanguageFeature, RobotWareLine, Target};
+use crate::target::{
+    self, Answer, BuiltinKind, LanguageFeature, RobotWareLine, SigMode, SignatureParam, Target,
+};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -210,23 +220,130 @@ struct LocalSym {
     optional: bool,
 }
 
-/// One parameter of a same-module callee.
+/// One parameter of a callee. For a builtin, a required entry stands for
+/// one position of the manual's list, which may hold alternatives (`Incr
+/// Name | Dname`).
 struct ParamInfo {
     key: String,
+    /// The name for messages; alternatives read `Name' or 'Dname`.
     display: String,
+    /// Other names this entry answers to: the alternatives of a required
+    /// position and the second spelling the manual gives a parameter.
+    alternatives: Vec<String>,
+    /// The access mode to check arguments against; `None` checks nothing
+    /// (IN, a mode the manual leaves unclear, or alternatives whose modes
+    /// differ).
     mode: Option<ParamMode>,
     is_switch: bool,
     /// Index of the parameter-list entry; `\a | b` alternatives share one.
     position: usize,
+    /// The scalar type an argument is compared with: only for builtins, and
+    /// only num, dnum, bool and string.
+    checked_ty: Option<&'static str>,
 }
 
-/// Everything the call checks need to know about a same-module callee,
-/// extracted up front so no borrow of the symbol table outlives it.
+impl ParamInfo {
+    /// Whether an argument or switch named `name_key` means this entry.
+    fn answers_to(&self, name_key: &str) -> bool {
+        self.key == name_key || self.alternatives.iter().any(|a| a == name_key)
+    }
+
+    /// One parameter of a builtin's signature row.
+    fn builtin(p: &SignatureParam) -> Self {
+        let mut alternatives = Vec::new();
+        if !p.alias.is_empty() {
+            alternatives.push(key(p.alias));
+        }
+        Self {
+            key: key(p.name),
+            display: p.name.to_owned(),
+            alternatives,
+            mode: sig_param_mode(p.mode),
+            is_switch: p.mode == SigMode::Switch,
+            position: usize::from(p.group),
+            checked_ty: (p.dims == 0 && matches!(p.ty, "num" | "dnum" | "bool" | "string"))
+                .then_some(p.ty),
+        }
+    }
+
+    /// Add `p` as an alternative of this required position. Where the
+    /// alternatives differ in mode or type, that property is not checked:
+    /// a positional argument does not say which alternative it means.
+    fn join(&mut self, p: &SignatureParam) {
+        let other = Self::builtin(p);
+        self.display = format!("{}' or '{}", self.display, other.display);
+        if self.mode != other.mode {
+            self.mode = None;
+        }
+        if self.checked_ty != other.checked_ty {
+            self.checked_ty = None;
+        }
+        self.alternatives.push(other.key);
+        self.alternatives.extend(other.alternatives);
+    }
+}
+
+/// The access mode the argument table (§5.2) is applied with for a
+/// builtin's parameter; `None` where nothing is checked.
+fn sig_param_mode(mode: SigMode) -> Option<ParamMode> {
+    // ASSUMPTION: A-sig-modes (docs/decisions.md) — the access mode a Syntax
+    // block prints (VAR, PERS, INOUT) is the builtin's real one. The manual's
+    // own examples contradicted five such modes (a literal where the block
+    // prints VAR), so a "is VAR — the argument must be a variable" error from
+    // a builtin's row can be a false positive where no example tells. The
+    // message names the page; a wrong mode is corrected with one line in
+    // `UNCLEAR_MODES` of tools/gen_rw6_signatures.py, which turns it into
+    // `SigMode::Unknown`.
+    match mode {
+        SigMode::Var => Some(ParamMode::Var),
+        SigMode::Pers => Some(ParamMode::Pers),
+        SigMode::Inout => Some(ParamMode::Inout),
+        SigMode::In | SigMode::Ref | SigMode::Switch | SigMode::Unknown => None,
+    }
+}
+
+/// Where a callee's parameter list comes from.
+enum CalleeOrigin {
+    /// A routine this module declares.
+    SameModule(RoutineKind),
+    /// A builtin with a signature row for the target; `page` is the page of
+    /// its Syntax block in the instructions manual.
+    Builtin { page: u16 },
+}
+
+/// Everything the call checks need to know about a callee, extracted up
+/// front so no borrow of the symbol table outlives it.
 struct CalleeInfo {
     callee: String,
-    kind: RoutineKind,
+    origin: CalleeOrigin,
     required: Vec<ParamInfo>,
     optional: Vec<ParamInfo>,
+}
+
+impl CalleeInfo {
+    /// The source a message rests on: the kernel section and, for a
+    /// builtin, the manual page of its Syntax block as well.
+    fn rule(&self, kernel: &str) -> String {
+        match self.origin {
+            CalleeOrigin::SameModule(_) => format!("(kernel {kernel})"),
+            CalleeOrigin::Builtin { page } => format!("(kernel {kernel}; {})", syntax_cite(page)),
+        }
+    }
+
+    /// For a builtin, the manual page in parentheses with a leading space;
+    /// nothing for a routine of this module.
+    fn source(&self) -> String {
+        match self.origin {
+            CalleeOrigin::SameModule(_) => String::new(),
+            CalleeOrigin::Builtin { page } => format!(" ({})", syntax_cite(page)),
+        }
+    }
+}
+
+/// Every message about a builtin's arguments names the page of its Syntax
+/// block this way, so a finding can be checked against the manual.
+fn syntax_cite(page: u16) -> String {
+    format!("instructions manual 3HAC050917-001 rev AC, syntax p. {page}")
 }
 
 /// The rows of the kernel's argument-legality table (§5.2, p. 91).
@@ -383,10 +500,7 @@ impl<'m> Checker<'m> {
         let Some(target) = self.target else {
             return;
         };
-        let kind = match site {
-            CallSite::Statement => BuiltinKind::Instruction,
-            CallSite::Expression => BuiltinKind::Function,
-        };
+        let kind = site.builtin_kind();
         if self.scope.contains_key(&key(&name.text)) {
             return;
         }
@@ -1710,9 +1824,11 @@ impl<'m> Checker<'m> {
         let info = |p: &Param, position: usize| ParamInfo {
             key: key(&p.name.text),
             display: p.name.text.clone(),
+            alternatives: Vec::new(),
             mode: p.mode,
             is_switch: p.ty.eq_ignore_case("switch"),
             position,
+            checked_ty: None,
         };
         let mut required = Vec::new();
         let mut optional = Vec::new();
@@ -1726,14 +1842,62 @@ impl<'m> Checker<'m> {
         }
         Some(CalleeInfo {
             callee: r.name.text.clone(),
-            kind: r.kind.clone(),
+            origin: CalleeOrigin::SameModule(r.kind.clone()),
+            required,
+            optional,
+        })
+    }
+
+    /// The parameter list the instructions manual gives a builtin, as a
+    /// callee: only where the target has a signature row for it (RobotWare
+    /// 6 up to 6.16.04, [`Target::builtin_signature`]), neither this module
+    /// nor the calling routine declares the name (A9), and the target's
+    /// release has the builtin at all (a missing builtin is reported once,
+    /// by [`Self::check_target_call`]).
+    fn builtin_callee(
+        &self,
+        name: &Ident,
+        site: CallSite,
+        locals: &HashMap<String, LocalSym>,
+    ) -> Option<CalleeInfo> {
+        let target = self.target?;
+        let k = key(&name.text);
+        if self.scope.contains_key(&k) || locals.contains_key(&k) {
+            return None;
+        }
+        let kind = site.builtin_kind();
+        let signature = target.builtin_signature(&name.text, kind)?;
+        if target
+            .builtin(&name.text, kind)
+            .is_some_and(|answer| matches!(answer.version, Answer::NotAvailable(_)))
+        {
+            return None;
+        }
+        let mut required: Vec<ParamInfo> = Vec::new();
+        let mut optional = Vec::new();
+        for p in signature.params {
+            if p.optional {
+                optional.push(ParamInfo::builtin(p));
+                continue;
+            }
+            match required.last_mut() {
+                Some(last) if last.position == usize::from(p.group) => last.join(p),
+                _ => required.push(ParamInfo::builtin(p)),
+            }
+        }
+        Some(CalleeInfo {
+            callee: signature.name.to_owned(),
+            origin: CalleeOrigin::Builtin {
+                page: signature.page,
+            },
             required,
             optional,
         })
     }
 
     /// Call checks. Conditional arguments are checked for every call; the
-    /// rest only against a *same-module* callee (A9).
+    /// rest against a *same-module* callee (A9) or, under a RobotWare 6
+    /// target the instructions manual describes, a builtin's signature row.
     fn check_call(
         &mut self,
         name: &Ident,
@@ -1750,42 +1914,49 @@ impl<'m> Checker<'m> {
             }
         }
         self.check_target_call(name, args, site);
-        let Some(info) = self.callee_info(name) else {
+        let Some(info) = self
+            .callee_info(name)
+            .or_else(|| self.builtin_callee(name, site, locals))
+        else {
             return;
         };
         let callee = &info.callee;
 
-        match (&info.kind, site) {
-            (RoutineKind::Proc, CallSite::Expression) => {
-                self.error(
-                    name.span,
-                    format!(
-                        "'{callee}' is a procedure — it returns no value and cannot be used \
-                         inside an expression"
-                    ),
-                );
-                return;
+        // A builtin is looked up by the kind its call site needs, so only a
+        // routine of this module can be called the wrong way.
+        if let CalleeOrigin::SameModule(kind) = &info.origin {
+            match (kind, site) {
+                (RoutineKind::Proc, CallSite::Expression) => {
+                    self.error(
+                        name.span,
+                        format!(
+                            "'{callee}' is a procedure — it returns no value and cannot be \
+                             used inside an expression"
+                        ),
+                    );
+                    return;
+                }
+                (RoutineKind::Func { .. }, CallSite::Statement) => {
+                    self.error(
+                        name.span,
+                        format!(
+                            "'{callee}' is a function — its value must be used, for example \
+                             'x := {callee}(...);'"
+                        ),
+                    );
+                }
+                (RoutineKind::Trap, _) => {
+                    self.error(
+                        name.span,
+                        format!(
+                            "'{callee}' is a trap routine — it runs via CONNECT and \
+                             interrupts, not by calling it"
+                        ),
+                    );
+                    return;
+                }
+                _ => {}
             }
-            (RoutineKind::Func { .. }, CallSite::Statement) => {
-                self.error(
-                    name.span,
-                    format!(
-                        "'{callee}' is a function — its value must be used, for example \
-                         'x := {callee}(...);'"
-                    ),
-                );
-            }
-            (RoutineKind::Trap, _) => {
-                self.error(
-                    name.span,
-                    format!(
-                        "'{callee}' is a trap routine — it runs via CONNECT and interrupts, \
-                         not by calling it"
-                    ),
-                );
-                return;
-            }
-            _ => {}
         }
 
         // Required arguments (positional or named) bind to the required
@@ -1796,7 +1967,7 @@ impl<'m> Checker<'m> {
             self.error(
                 name.span,
                 format!(
-                    "'{callee}' takes {} required argument{}, but {} {} given",
+                    "'{callee}' takes {} required argument{}, but {} {} given{}",
                     info.required.len(),
                     if info.required.len() == 1 { "" } else { "s" },
                     required_args.len(),
@@ -1805,25 +1976,28 @@ impl<'m> Checker<'m> {
                     } else {
                         "were"
                     },
+                    info.source(),
                 ),
             );
         }
         for (arg, param) in required_args.iter().zip(&info.required) {
             if let Arg::Named { name: arg_name, .. } = arg
-                && key(&arg_name.text) != param.key
+                && !param.answers_to(&key(&arg_name.text))
             {
                 self.error(
                     arg_name.span,
                     format!(
                         "'{callee}' expects its parameter '{}' here, but this argument is \
-                         named '{}' — required arguments bind in parameter order (kernel \
-                         §3.11)",
-                        param.display, arg_name.text
+                         named '{}' — required arguments bind in parameter order {}",
+                        param.display,
+                        arg_name.text,
+                        info.rule("§3.11")
                     ),
                 );
             }
             if let Some(value) = arg.required_value() {
-                self.check_arg_mode(callee, param, value, locals);
+                self.check_arg_mode(&info, param, value, locals);
+                self.check_arg_type(&info, param, value, locals);
             }
         }
 
@@ -1835,19 +2009,30 @@ impl<'m> Checker<'m> {
                 Arg::Conditional { name, .. } => (name, None, true),
                 _ => continue,
             };
-            let Some(param) = info.optional.iter().find(|p| p.key == key(&opt.text)) else {
+            let opt_key = key(&opt.text);
+            let Some(param) = info.optional.iter().find(|p| p.answers_to(&opt_key)) else {
+                // An argument the revision tables date (RaiseToUser \Resume
+                // under RobotWare 6) already has its own diagnostic.
+                if matches!(info.origin, CalleeOrigin::Builtin { .. })
+                    && self
+                        .target
+                        .is_some_and(|t| t.optional_argument(callee, &opt.text).is_some())
+                {
+                    continue;
+                }
                 let names: Vec<&str> = info.optional.iter().map(|p| p.display.as_str()).collect();
                 self.error(
                     opt.span,
                     format!(
                         "'{callee}' has no optional parameter '\\{}' — its optional parameters \
-                         are: {}",
+                         are: {}{}",
                         opt.text,
                         if names.is_empty() {
                             "none".to_owned()
                         } else {
                             names.join(", ")
-                        }
+                        },
+                        info.source(),
                     ),
                 );
                 continue;
@@ -1857,13 +2042,15 @@ impl<'m> Checker<'m> {
                     self.error(
                         value.span(),
                         format!(
-                            "'\\{0}' is a switch — switch arguments carry no value (kernel \
-                             §3.11); write '\\{0}'",
-                            opt.text
+                            "'\\{0}' is a switch — switch arguments carry no value {1}; write \
+                             '\\{0}'",
+                            opt.text,
+                            info.rule("§3.11")
                         ),
                     );
                 } else {
-                    self.check_arg_mode(callee, param, value, locals);
+                    self.check_arg_mode(&info, param, value, locals);
+                    self.check_arg_type(&info, param, value, locals);
                 }
             }
             // Mutually exclusive alternatives: at most one present (§3.11).
@@ -1879,8 +2066,9 @@ impl<'m> Checker<'m> {
                         opt.span,
                         format!(
                             "'\\{}' and '\\{other}' exclude each other in '{callee}' — give at \
-                             most one of them (kernel §3.11)",
-                            opt.text
+                             most one of them {}",
+                            opt.text,
+                            info.rule("§3.11")
                         ),
                     );
                 } else {
@@ -1904,9 +2092,10 @@ impl<'m> Checker<'m> {
                         _ => None,
                     };
                     opt.and_then(|opt| {
+                        let opt_key = key(&opt.text);
                         info.optional
                             .iter()
-                            .find(|p| p.key == key(&opt.text))
+                            .find(|p| p.answers_to(&opt_key))
                             .map(|p| (p.position, format!("\\{}", p.display)))
                     })
                 };
@@ -1919,8 +2108,9 @@ impl<'m> Checker<'m> {
                     self.error(
                         a.span(),
                         format!(
-                            "arguments to '{callee}' must follow its parameter order (kernel \
-                             §3.11) — '{label}' is declared before '{last_label}'"
+                            "arguments to '{callee}' must follow its parameter order {} — \
+                             '{label}' is declared before '{last_label}'",
+                            info.rule("§3.11")
                         ),
                     );
                     break;
@@ -1991,7 +2181,7 @@ impl<'m> Checker<'m> {
     /// Report an argument the parameter's access mode does not accept.
     fn check_arg_mode(
         &mut self,
-        callee: &str,
+        info: &CalleeInfo,
         param: &ParamInfo,
         value: &Expr,
         locals: &HashMap<String, LocalSym>,
@@ -2005,20 +2195,54 @@ impl<'m> Checker<'m> {
             Some(ParamMode::Pers) => "PERS",
             _ => "INOUT",
         };
+        let callee = &info.callee;
         let p = &param.display;
         let message = match lvalue_root(value) {
             Some(root) if class != ArgClass::OtherExpression => format!(
                 "parameter '{p}' of '{callee}' is {mode_word} — '{}' is {}, which a \
-                 {mode_word} parameter cannot take (kernel §5.2)",
+                 {mode_word} parameter cannot take {}",
                 root.text,
-                class.describe()
+                class.describe(),
+                info.rule("§5.2")
             ),
             _ => format!(
                 "parameter '{p}' of '{callee}' is {mode_word} — the argument must be a variable \
-                 (or element/component), not a computed value"
+                 (or element/component), not a computed value{}",
+                info.source()
             ),
         };
         self.error(value.span(), message);
+    }
+
+    /// Report an argument whose type is trivially known and differs from
+    /// the type the manual gives a builtin's parameter. Only num, dnum,
+    /// bool and string parameters are compared, by the rules assignments
+    /// use (§2.17; a numeric literal serves num and dnum, §2.13).
+    fn check_arg_type(
+        &mut self,
+        info: &CalleeInfo,
+        param: &ParamInfo,
+        value: &Expr,
+        locals: &HashMap<String, LocalSym>,
+    ) {
+        let Some(want) = param.checked_ty else {
+            return;
+        };
+        let Some(got) = self.trivial_type(value, locals) else {
+            return;
+        };
+        if !self.known_unequal(&got, value, want) {
+            return;
+        }
+        self.error(
+            value.span(),
+            format!(
+                "parameter '{}' of '{}' takes a {want}, but this argument has the type {got}{}",
+                param.display,
+                info.callee,
+                info.source()
+            ),
+        );
     }
 
     /// The type of an expression when it is knowable without inference:
@@ -2079,6 +2303,17 @@ impl<'m> Checker<'m> {
 enum CallSite {
     Statement,
     Expression,
+}
+
+impl CallSite {
+    /// The kind of builtin a call here names: an instruction as a
+    /// statement, a function inside an expression.
+    fn builtin_kind(self) -> BuiltinKind {
+        match self {
+            Self::Statement => BuiltinKind::Instruction,
+            Self::Expression => BuiltinKind::Function,
+        }
+    }
 }
 
 fn const_assignment(name: &str) -> String {
@@ -3144,6 +3379,396 @@ mod tests {
                 "'inp' is an IN parameter",
                 "'vp' is a VAR parameter",
             ],
+        );
+    }
+
+    // -- builtin arguments (3HAC050917-001 rev AC, Syntax blocks) -------------
+
+    const CITE: &str = "instructions manual 3HAC050917-001 rev AC, syntax p.";
+
+    /// The diagnostics of `source` under `version` that are about a
+    /// builtin's arguments: every such message names the page.
+    fn syntax_findings(source: &str, version: &str) -> Vec<String> {
+        check_for(source, version)
+            .into_iter()
+            .filter(|m| m.contains("syntax p."))
+            .collect()
+    }
+
+    /// `source` under RobotWare 6.10.01 gives exactly one diagnostic, an
+    /// error that contains every needle.
+    fn assert_one_builtin_error(source: &str, needles: &[&str]) {
+        let found = check_for(source, "6.10.01");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("error: "), "{found:?}");
+        assert!(found[0].contains(CITE), "{found:?}");
+        for needle in needles {
+            assert!(found[0].contains(needle), "no {needle:?} in {found:?}");
+        }
+    }
+
+    #[test]
+    fn builtin_argument_order_follows_the_manual() {
+        let slip = in_proc("", "MoveL \\ID:=11, p20, v100, z10, tool0;\n");
+        assert_one_builtin_error(
+            &slip,
+            &[
+                "arguments to 'MoveL' must follow its parameter order (kernel §3.11; \
+                 instructions manual 3HAC050917-001 rev AC, syntax p. 466)",
+                "'ToPoint' is declared before '\\ID'",
+            ],
+        );
+        // \ID follows ToPoint (p. 466), \Conc comes before it.
+        let fine = in_proc(
+            "",
+            "MoveL p20 \\ID:=11, v100, z10, tool0;\nMoveL \\Conc, p20, v100, z10, tool0;\n",
+        );
+        assert_eq!(check_for(&fine, "6.10.01"), Vec::<String>::new());
+        // Optional arguments after the last required one keep their order too.
+        let tail = in_proc("", "MoveL p20, v100, z10, tool0 \\TLoad:=l \\WObj:=w;\n");
+        assert_one_builtin_error(&tail, &["'\\WObj' is declared before '\\TLoad'"]);
+    }
+
+    #[test]
+    fn builtin_arity() {
+        let head = "VAR robtarget home;\nVAR num a := 0;\nVAR num b := 0;\n";
+        assert_one_builtin_error(
+            &in_proc(head, "home := Offs(home, 1, 2);\n"),
+            &[
+                "'Offs' takes 4 required arguments, but 3 were given",
+                "syntax p. 1388",
+            ],
+        );
+        assert_one_builtin_error(
+            &in_proc(head, "WaitTime;\n"),
+            &[
+                "'WaitTime' takes 1 required argument, but 0 were given",
+                "syntax p. 1081",
+            ],
+        );
+        // `Name | Dname` is one required position (p. 264).
+        assert_one_builtin_error(
+            &in_proc(head, "Incr a, b;\n"),
+            &[
+                "'Incr' takes 1 required argument, but 2 were given",
+                "syntax p. 264",
+            ],
+        );
+        let fine = in_proc(head, "home := Offs(home, 1, 2, 3);\nWaitTime 1;\nIncr a;\n");
+        assert_eq!(check_for(&fine, "6.10.01"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builtin_unknown_optional() {
+        assert_one_builtin_error(
+            &in_proc("", "MoveL p20, v100, z10, tool0 \\Foo;\n"),
+            &[
+                "'MoveL' has no optional parameter '\\Foo' — its optional parameters are: \
+                 Conc, ID, V, T, Z, Inpos, WObj, Corr, TLoad, FollowConveyor (instructions",
+                "syntax p. 466",
+            ],
+        );
+        // A conditional argument names a parameter just the same.
+        let head = "PROC q(\\num v)\nMoveL p20, v100 \\V ? v, z10, tool0;\n\
+                    MoveL p20, v100 \\Vee ? v, z10, tool0;\nENDPROC\n";
+        assert_one_builtin_error(
+            &in_proc(head, ""),
+            &["'MoveL' has no optional parameter '\\Vee'"],
+        );
+        // An instruction without optional parameters says so.
+        assert_one_builtin_error(
+            &in_proc("", "Set do1 \\Now;\n"),
+            &["'Set' has no optional parameter '\\Now' — its optional parameters are: none ("],
+        );
+    }
+
+    #[test]
+    fn builtin_switch_with_value() {
+        assert_one_builtin_error(
+            &in_proc("", "ConfJ \\On:=1;\n"),
+            &[
+                "'\\On' is a switch — switch arguments carry no value (kernel §3.11; \
+                 instructions manual 3HAC050917-001 rev AC, syntax p. 159); write '\\On'",
+            ],
+        );
+        let fine = in_proc("", "ConfJ \\On;\nConfJ \\Off;\nConfJ;\n");
+        assert_eq!(check_for(&fine, "6.10.01"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builtin_exclusive_optionals() {
+        assert_one_builtin_error(
+            &in_proc("", "MoveL p20, v100 \\V:=1 \\T:=2, z10, tool0;\n"),
+            &[
+                "'\\T' and '\\V' exclude each other in 'MoveL' — give at most one of them \
+                 (kernel §3.11; instructions manual 3HAC050917-001 rev AC, syntax p. 466)",
+            ],
+        );
+        assert_one_builtin_error(
+            &in_proc("", "ConfJ \\On \\Off;\n"),
+            &["'\\Off' and '\\On' exclude each other in 'ConfJ'"],
+        );
+        let fine = in_proc(
+            "",
+            "MoveL p20, v100 \\V:=1, z10, tool0;\nMoveL p20, v100 \\T:=2, z10, tool0;\n",
+        );
+        assert_eq!(check_for(&fine, "6.10.01"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builtin_inout_needs_a_variable() {
+        let head = "CONST num k := 1;\nVAR num n := 0;\nPERS num pn := 0;\nVAR tooldata vt;\n\
+                    PERS tooldata pt := [TRUE, [[0, 0, 0], [1, 0, 0, 0]], [1, [0, 0, 1], [1, 0, \
+                    0, 0], 0, 0, 0]];\n";
+        assert_one_builtin_error(
+            &in_proc(head, "Incr 5;\n"),
+            &[
+                "parameter 'Name' or 'Dname' of 'Incr' is INOUT — the argument must be a \
+                 variable (or element/component), not a computed value (instructions manual",
+                "syntax p. 264",
+            ],
+        );
+        assert_one_builtin_error(
+            &in_proc(head, "Incr k;\n"),
+            &[
+                "parameter 'Name' or 'Dname' of 'Incr' is INOUT — 'k' is a constant, which a \
+                 INOUT parameter cannot take (kernel §5.2; instructions manual",
+            ],
+        );
+        // VAR (p. 709) and PERS (p. 466) parameters follow the same table.
+        assert_one_builtin_error(
+            &in_proc(head, "SetDO 1, 1;\n"),
+            &["parameter 'Signal' of 'SetDO' is VAR", "syntax p. 709"],
+        );
+        assert_one_builtin_error(
+            &in_proc(head, "MoveL p20, v100, z10, vt;\n"),
+            &[
+                "parameter 'Tool' of 'MoveL' is PERS — 'vt' is a variable, which a PERS \
+                 parameter cannot take",
+                "syntax p. 466",
+            ],
+        );
+        // Variables, persistents and names declared elsewhere all pass.
+        let fine = in_proc(
+            head,
+            "Incr n;\nIncr pn;\nIncr elsewhere;\nSetDO do1, 1;\nMoveL p20, v100, z10, pt;\n\
+             MoveL p20, v100, z10, tool0 \\WObj:=wobj0;\n",
+        );
+        assert_eq!(check_for(&fine, "6.10.01"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builtin_named_alternative_is_accepted() {
+        let head = "VAR num n := 0;\nVAR dnum d := 0;\n";
+        // Either alternative of the one required position (p. 264), and
+        // either spelling the manual gives TPWrite's first parameter
+        // (Syntax block p. 885: TPText; its Arguments list: String).
+        let fine = in_proc(
+            head,
+            "Incr Dname:=d;\nIncr Name:=n;\nIncr dname:=d;\nTPWrite TPText:=\"a\";\n\
+             TPWrite String:=\"a\";\nWaitTime Time:=1;\n",
+        );
+        assert_eq!(check_for(&fine, "6.10.01"), Vec::<String>::new());
+        assert_one_builtin_error(
+            &in_proc(head, "Incr Value:=n;\n"),
+            &[
+                "'Incr' expects its parameter 'Name' or 'Dname' here, but this argument is \
+                 named 'Value' — required arguments bind in parameter order (kernel §3.11; \
+                 instructions manual",
+                "syntax p. 264",
+            ],
+        );
+        assert_one_builtin_error(
+            &in_proc(head, "AccSet Acc:=50, Rmp:=50;\n"),
+            &[
+                "'AccSet' expects its parameter 'Ramp' here, but this argument is named 'Rmp'",
+                "syntax p. 28",
+            ],
+        );
+    }
+
+    #[test]
+    fn builtin_literal_type_mismatch() {
+        let head =
+            "VAR num x := 0;\nVAR dnum big := 0;\nVAR errnum e := 0;\nVAR string s := \"\";\n";
+        assert_one_builtin_error(
+            &in_proc(head, "x := Abs(\"a\");\n"),
+            &[
+                "parameter 'Value' of 'Abs' takes a num, but this argument has the type string \
+                 (instructions manual",
+                "syntax p. 1147",
+            ],
+        );
+        assert_one_builtin_error(
+            &in_proc(head, "WaitTime TRUE;\n"),
+            &["parameter 'Time' of 'WaitTime' takes a num, but this argument has the type bool"],
+        );
+        // num and dnum are different types (§2.13); only a literal serves both.
+        assert_one_builtin_error(
+            &in_proc(head, "x := Abs(big);\n"),
+            &["takes a num, but this argument has the type dnum"],
+        );
+        // An optional argument's value is compared as well (p. 885).
+        assert_one_builtin_error(
+            &in_proc(head, "TPWrite \"a\" \\Num:=s;\n"),
+            &["parameter 'Num' of 'TPWrite' takes a num", "syntax p. 885"],
+        );
+        // Literals, alias types (errnum is a num, §2.15), unknown names and
+        // computed values are not judged.
+        let fine = in_proc(
+            head,
+            "x := Abs(-1);\nx := Abs(x);\nx := Abs(e);\nx := Abs(elsewhere);\nx := Abs(x + 1);\n\
+             big := AbsDnum(4294967296);\nWaitTime x;\nTPWrite s \\Num:=x;\n",
+        );
+        assert_eq!(check_for(&fine, "6.10.01"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn builtin_names_declared_here_are_not_judged() {
+        // A module that declares the name owns it (A9): the module's own
+        // parameter list is checked, never the manual's.
+        let own = "MODULE m\nPROC MoveL(num a)\nENDPROC\nPROC p()\nMoveL 1;\nENDPROC\nENDMODULE\n";
+        assert_eq!(check_for(own, "6.10.01"), Vec::<String>::new());
+        let own_wrong =
+            "MODULE m\nPROC MoveL(num a)\nENDPROC\nPROC p()\nMoveL 1, 2;\nENDPROC\nENDMODULE\n";
+        let found = check_for(own_wrong, "6.10.01");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("'MoveL' takes 1 required argument, but 2 were given"));
+        assert!(!found[0].contains("syntax p."), "{found:?}");
+        // Module data and routine data named like a function hide it too.
+        let data = "MODULE m\nVAR num Offs{3};\nVAR num x := 0;\nPROC p()\nVAR num Abs{2};\n\
+                    x := Offs(1, 2);\nx := Abs(\"a\");\nENDPROC\nENDMODULE\n";
+        assert!(syntax_findings(data, "6.10.01").is_empty());
+    }
+
+    #[test]
+    fn builtin_described_under_another_name_is_not_judged() {
+        // CapAPTrSetupAO: the Syntax block (p. 89) and the short form print
+        // \MaxIncrCorr, the argument's own entry and the prose MaxIncCorr
+        // (pp. 88-89). The pages do not settle the spelling, so the section
+        // has no row and neither spelling is faulted.
+        for spelling in ["MaxIncCorr", "MaxIncrCorr"] {
+            for name in ["CapAPTrSetupAO", "CapAPTrSetupAI"] {
+                let call = in_proc("", &format!("{name} sy, sz, refdata \\{spelling}:=5;\n"));
+                let found = syntax_findings(&call, "6.10.01");
+                assert!(found.is_empty(), "{name} \\{spelling}: {found:?}");
+            }
+        }
+        // CamLoadJob: JobName in the block (p. 62), Name in its entry (p. 61).
+        for spelling in ["Name", "JobName"] {
+            let call = in_proc("", &format!("CamLoadJob cam, {spelling}:=\"a.job\";\n"));
+            let found = syntax_findings(&call, "6.10.01");
+            assert!(found.is_empty(), "CamLoadJob {spelling}: {found:?}");
+        }
+        // A neighbouring section whose pages agree is still judged
+        // (CamSetRunMode, p. 70).
+        let slip = in_proc("", "CamSetRunMode cam \\MaxIncCorr:=5;\n");
+        let found = syntax_findings(&slip, "6.10.01");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("'CamSetRunMode' has no optional parameter '\\MaxIncCorr'"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn union_and_rw8_do_not_judge_builtin_arguments() {
+        let slip = in_proc(
+            "",
+            "MoveL \\ID:=11, p20, v100, z10, tool0;\nConfJ \\On:=1;\nWaitTime;\n",
+        );
+        // Judged for the releases the instructions manual describes …
+        assert_eq!(syntax_findings(&slip, "6.10.01").len(), 3);
+        assert_eq!(syntax_findings(&slip, "6.16.04").len(), 3);
+        // … and for nothing else: the union, RobotWare 5, 7 and 8, and
+        // RobotWare 6 releases after the manual on file.
+        let union = check_src(&slip);
+        assert!(
+            union.iter().all(|d| !d.message.contains("syntax p.")),
+            "{union:?}"
+        );
+        for version in ["5.16", "6.16.05", "6.17", "7.10", "8.3"] {
+            let found = syntax_findings(&slip, version);
+            assert!(found.is_empty(), "{version}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn arg_rows_still_answer_versions() {
+        // \Arg3 arrives in 6.12 (revision table p. 23): under 6.11 it keeps
+        // that one diagnostic. StrFormat has no signature row (its examples
+        // contradict its block, p. 1498), so this half shows only that the
+        // version answer stands where arguments are not judged.
+        let strformat = in_proc(
+            "VAR string s := \"\";\n",
+            "s := StrFormat(\"{1}\" \\Arg1:=\"a\" \\Arg3:=\"c\");\n",
+        );
+        let found = check_for(&strformat, "6.11");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("error: the argument \\Arg3 of StrFormat is not supported"),
+            "{found:?}"
+        );
+        assert_eq!(check_for(&strformat, "6.12"), Vec::<String>::new());
+        // TextGet has a row (p. 1533) and the same dated arguments: the row
+        // is applied (a slip beside the dated argument is still found), and
+        // the dated argument has its version error only.
+        let head = "VAR string s := \"\";\n";
+        let textget = in_proc(head, "s := TextGet(14, 5 \\Arg1:=\"a\" \\Arg3:=\"c\");\n");
+        let found = check_for(&textget, "6.11");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("error: the argument \\Arg3 of TextGet is not supported"),
+            "{found:?}"
+        );
+        assert_eq!(check_for(&textget, "6.12"), Vec::<String>::new());
+        let slip = in_proc(head, "s := TextGet(14, 5 \\Arg3:=\"c\" \\Arg7:=\"g\");\n");
+        let found = check_for(&slip, "6.11");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].starts_with("error: the argument \\Arg3 of TextGet is not supported"),
+            "{found:?}"
+        );
+        assert!(
+            found[1].contains("'TextGet' has no optional parameter '\\Arg7'")
+                && found[1].contains("syntax p. 1533"),
+            "{found:?}"
+        );
+        // RobotWare 8's \Resume is no RobotWare 6 argument and RaiseToUser's
+        // row (p. 585) lacks it: its existing error stays the only one. This
+        // is the case that reaches the "dated, so not unknown" rule of
+        // `check_call`; an undated stranger beside it is still reported.
+        let resume = "MODULE m\nVAR num r := 0;\nPROC p(num by)\nr := 10 / by;\nERROR\n\
+                      RaiseToUser \\Resume;\nENDPROC\nENDMODULE\n";
+        let found = check_for(resume, "6.10.01");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("error: the argument \\Resume of RaiseToUser is not supported"),
+            "{found:?}"
+        );
+        let found = syntax_findings(&resume.replace("\\Resume", "\\Resume \\Again"), "6.10.01");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("'RaiseToUser' has no optional parameter '\\Again'")
+                && found[0].contains("syntax p. 585"),
+            "{found:?}"
+        );
+        // A builtin the release lacks is reported once; its arguments are
+        // not judged on top (Rand arrives in 6.12 and takes no required
+        // argument, p. 1427).
+        let early = in_proc("VAR num x := 0;\n", "x := Rand(1);\n");
+        let found = check_for(&early, "6.10.01");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("error: the function Rand is not supported"),
+            "{found:?}"
+        );
+        let found = check_for(&early, "6.12");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("'Rand' takes 0 required arguments, but 1 was given")
+                && found[0].contains("syntax p. 1427"),
+            "{found:?}"
         );
     }
 }

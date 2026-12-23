@@ -6,7 +6,9 @@
 //! runs once per RobotWare target its `! target:` lines name (ADR-009; see
 //! `common`).
 
-#![allow(clippy::panic, clippy::expect_used)]
+// One test prints its count line (seen with `-- --nocapture`), as the
+// whole-corpus tests do.
+#![allow(clippy::panic, clippy::expect_used, clippy::print_stdout)]
 
 mod common;
 
@@ -85,6 +87,77 @@ fn valid_corpus_parses_clean() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+/// The phrase every diagnostic about a builtin's arguments carries: the page
+/// of its Syntax block in the instructions manual (3HAC050917-001 rev AC).
+const SYNTAX_PAGE: &str = "syntax p.";
+
+/// Builtin arguments are judged for RobotWare 6 releases up to 6.16.04
+/// against the manual's Syntax blocks. Every valid file is run for the
+/// newest release the manual describes and for 6.10.01, whatever targets it
+/// names: no call in it may be faulted. A file that fails here is wrong, or
+/// the manual was misread; there is no list of exceptions.
+#[test]
+fn valid_corpus_passes_rw6_builtin_signatures() {
+    let files = corpus_files("valid");
+    let mut failures: Vec<String> = Vec::new();
+    let (mut checked, mut without_module) = (0usize, 0usize);
+    for version in ["6.10.01", "6.16.04"] {
+        let target = Target::parse(version).unwrap_or_else(|e| panic!("{version}: {e}"));
+        for (path, source) in &files {
+            // A file written for RobotWare 8 may not parse here; what was
+            // recovered is still checked.
+            let Some(module) = parse(source, Some(&target)).module else {
+                without_module += 1;
+                continue;
+            };
+            checked += 1;
+            let index = LineIndex::new(source);
+            let name = common::file_name(path);
+            for d in check(&module, Some(&target)) {
+                if d.message.contains(SYNTAX_PAGE) {
+                    failures.push(format!(
+                        "for RobotWare {version}:\n{}",
+                        d.render(&name, source, &index)
+                    ));
+                }
+            }
+        }
+    }
+    println!(
+        "builtin signatures: {checked} checked, {without_module} without a module (files x \
+         targets)"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} builtin call(s) in valid corpus files are faulted:\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+    assert!(
+        checked >= 80,
+        "only {checked} valid files x targets were checked ({without_module} gave no module)"
+    );
+
+    // The filter above is live: the argument-order slip of the invalid
+    // corpus is reported with that phrase for both releases.
+    let slip = corpus_files("invalid")
+        .into_iter()
+        .find(|(path, _)| common::file_name(path) == "109-rw6-movel-id-before-topoint.mod")
+        .unwrap_or_else(|| panic!("the invalid corpus has no file 109"))
+        .1;
+    for version in ["6.10.01", "6.16.04"] {
+        let target = Target::parse(version).unwrap_or_else(|e| panic!("{version}: {e}"));
+        let module = parse(&slip, Some(&target))
+            .module
+            .unwrap_or_else(|| panic!("file 109 gives no module for {version}"));
+        let found = check(&module, Some(&target));
+        assert!(
+            found.iter().any(|d| d.message.contains(SYNTAX_PAGE)),
+            "file 109 is not faulted for {version}: {found:?}"
+        );
+    }
 }
 
 /// The `! expect: <text>` comment lines of an invalid-corpus file. Each
