@@ -8,6 +8,19 @@
 //!   path is generated as soon as the edge of the corner zone is
 //!   reached"; `pzone_tcp` is "the size (the radius) of the TCP zone in
 //!   mm" (3HAC050917-001 rev AC §3.102 pp. 1822–1826).
+//! - The tool turns in a zone of its own: "Two different zones (ranges)
+//!   can be defined for each position: The position zone for the TCP
+//!   path. The reorientation and additional axis zone" (p. 1822).
+//!   `pzone_ori` is its radius, "defined as the distance of the TCP from
+//!   the programmed point in mm", and `zone_ori` is "the zone size for
+//!   the tool reorientation in degrees" (p. 1826). "The smallest of the
+//!   following relations determine the size": `pzone_ori` over the
+//!   "length of movement P1 - P2" and `zone_ori` over the "angle of tool
+//!   reorientation P1 - P2" (p. 1824). A result "smaller than the
+//!   position zone … will be set to the same size as the position zone.
+//!   The exception is if there is no (or almost no) TCP position
+//!   movement": then "the position zone can be reduced to the size of
+//!   the reorientation and additional axis zone" (p. 1823).
 //! - MoveC: the TCP "is moved circularly at a constant programmed
 //!   velocity"; "the reorientation is performed relative to the circular
 //!   path"; "the orientation in the circle point is not reached. It is
@@ -42,8 +55,11 @@
 //! // rule, so tight corners and small arcs run slower than programmed
 //! // here; a controller may differ.
 //! // ASSUMPTION: A-M3-2 — the tool's angular acceleration stays within
-//! // the reorientation planning acceleration the same way. ABB
-//! // publishes no reorientation acceleration.
+//! // the reorientation planning acceleration. Its two shares (from
+//! // speeding up along the path, and from the turning rate changing
+//! // along the path, capped at 80 % as well) are added up, not combined
+//! // as a circle: they can point the same way. ABB publishes no
+//! // reorientation acceleration.
 //! // ASSUMPTION: A24 — the working planning accelerations
 //! // ([`PLANNING_TCP_ACCEL`], [`PLANNING_ORI_ACCEL`]) are chosen below
 //! // the verified maximum; the real QuickMove profile is load- and
@@ -54,9 +70,30 @@
 //! // half of each adjacent segment ("reduced corner zones", §3.102
 //! // p. 1824; the exact reduction rule lives in the RAPID Overview
 //! // manual, which is not on file).
-//! // ASSUMPTION: A27 — reorientation reaches each via orientation at the
-//! // corner apex; the separate reorientation zone (`pzone_ori`,
-//! // `zone_ori`) is not modeled yet.
+//! // ASSUMPTION: A-M3-3 — how the tool turns through a fly-by point. The
+//! // manual gives the size of the reorientation zone, not the curve
+//! // inside it, and not which of the two moves "P1 - P2" is. Here the
+//! // size is worked out for each side of the point against that side's
+//! // move, is never below the position zone and never above half the
+//! // move. The move's "angle of tool reorientation" is the angle the
+//! // tool turns on it; on an arc that is the turn with the circle plus
+//! // the turn relative to it, not the angle between the two programmed
+//! // orientations. Outside the zone the tool follows the move's own
+//! // interpolation at the TCP's place on the move; inside, from the
+//! // zone's edge on the way in to its edge on the way out, the
+//! // orientation is a smooth blend that leaves and joins the two moves
+//! // with their own turning rates (no jump of the angular velocity).
+//! // The zone's edges are measured along each move from the programmed
+//! // point (the same as the manual's distance on a line, slightly more
+//! // on an arc). Where one move hardly turns the tool and the other
+//! // does, the quiet side's zone is limited (to twice the other side's
+//! // when it does not turn at all) so that the blend never turns the
+//! // tool the wrong way first; that side can then be smaller than the
+//! // manual's relations give. A move shorter than [`SMALL_MOVE_MM`]
+//! // counts as "almost no TCP position movement". A zone that is run as
+//! // a stop (A-M3-13) has no reorientation zone either: the tool
+//! // reaches the programmed orientation at the stop. This replaces A27
+//! // (the via orientation reached at the corner apex).
 //! // ASSUMPTION: A-M3-13 — a zone on a point where the path turns
 //! // straight back on itself has a corner blend of no length; it is
 //! // planned as a stop (details at the corner radii in [`plan_path`]).
@@ -109,6 +146,12 @@ const CORNER_TABLE: usize = 64;
 /// A corner blend whose two ends are closer than this (mm) has no
 /// length: the path turns straight back there (A-M3-13).
 const BLEND_MIN_CHORD: f64 = 1e-9;
+
+/// A move shorter than this (mm) is "almost no TCP position movement"
+/// (§3.102 p. 1823): the position zone of a fly-by point at either end
+/// of it shrinks to the reorientation zone worked out for that move.
+/// ASSUMPTION A-M3-3 (the manual gives no number).
+pub const SMALL_MOVE_MM: f64 = 1.0;
 
 /// A circular arc through three TCP points, precomputed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,10 +246,38 @@ pub struct Segment {
     pub v_ori: f64,
     /// TCP zone radius into the next segment (mm); 0 = stop point.
     pub zone_mm: f64,
+    /// Radius of the reorientation zone into the next segment, as mm of
+    /// TCP distance from the programmed point (`pzone_ori`). The zone is
+    /// never smaller than the position zone; a negative or NaN value
+    /// counts as 0. Set with [`Segment::with_reorientation_zone`].
+    pub zone_ori_mm: f64,
+    /// The reorientation zone into the next segment as an angle of tool
+    /// reorientation (rad, `zone_ori`); infinite = no limit by angle. A
+    /// negative or NaN value counts as 0.
+    pub zone_ori_rad: f64,
     /// Factor on the planning accelerations for this segment (1 = the
     /// planner's values). A corner between two segments uses the smaller
     /// of their factors. Set with [`Segment::with_accel_scale`].
     pub accel_scale: f64,
+}
+
+/// The constant turning rate of [`slerp_dir`] from `a` to `b`: a rotation
+/// vector (rad) per unit of its parameter, in the frame of the
+/// interpolated orientation (the rotation axis is the same in every
+/// such frame).
+fn slerp_rate(a: DQuat, b: DQuat) -> DVec3 {
+    let theta = a.dot(b).clamp(-1.0, 1.0).acos();
+    if theta < 1e-9 || theta.sin().abs() < 1e-9 {
+        // The cases `slerp_dir` treats as no turn.
+        return DVec3::ZERO;
+    }
+    let rel = a.inverse() * b;
+    let v = DVec3::new(rel.x, rel.y, rel.z);
+    let n = v.length();
+    if n < 1e-300 {
+        return DVec3::ZERO;
+    }
+    v * (2.0 * theta / n)
 }
 
 /// Spherical interpolation along the given pair without shortest-path
@@ -242,6 +313,8 @@ impl Segment {
             v_tcp,
             v_ori,
             zone_mm,
+            zone_ori_mm: zone_mm,
+            zone_ori_rad: f64::INFINITY,
             accel_scale: 1.0,
         }
     }
@@ -252,6 +325,20 @@ impl Segment {
     #[must_use]
     pub fn with_accel_scale(mut self, scale: f64) -> Self {
         self.accel_scale = scale;
+        self
+    }
+
+    /// The same segment with the reorientation zone of its end point:
+    /// `mm` is `pzone_ori` (TCP distance from the programmed point) and
+    /// `rad` is `zone_ori` (angle of tool reorientation). Without this
+    /// call the reorientation zone is the position zone
+    /// ([`Segment::line`] and [`Segment::arc`] set `zone_ori_mm` to
+    /// `zone_mm` and no limit by angle). How the planner uses the two:
+    /// the module comment, A-M3-3.
+    #[must_use]
+    pub fn with_reorientation_zone(mut self, mm: f64, rad: f64) -> Self {
+        self.zone_ori_mm = mm;
+        self.zone_ori_rad = rad;
         self
     }
 
@@ -357,6 +444,8 @@ impl Segment {
                 v_tcp,
                 v_ori,
                 zone_mm,
+                zone_ori_mm: zone_mm,
+                zone_ori_rad: f64::INFINITY,
                 accel_scale: 1.0,
             },
             ArcFlags {
@@ -376,6 +465,43 @@ impl Segment {
             Geometry::Arc(a) => (DQuat::from_axis_angle(a.axis, a.sweep * u)
                 * slerp_dir(self.q_from, self.q_to_prepared, u))
             .normalize(),
+        }
+    }
+
+    /// How fast [`Segment::q_at`] turns at `u`: a rotation vector (rad)
+    /// per unit of `u`, in the frame of the orientation at `u`.
+    fn rate_at(&self, u: f64) -> DVec3 {
+        let own = slerp_rate(self.q_from, self.q_to_prepared);
+        match &self.geometry {
+            Geometry::Line { .. } => own,
+            // q = A·S with A the turn about the circle axis and S the
+            // interpolation relative to the path: the rate of A, seen
+            // from S, plus the rate of S.
+            Geometry::Arc(a) => {
+                let relative = slerp_dir(self.q_from, self.q_to_prepared, u);
+                relative.inverse() * (a.axis * a.sweep) + own
+            }
+        }
+    }
+
+    /// The angle (rad) the tool turns over this segment's own
+    /// interpolation: the "angle of tool reorientation P1 - P2" that
+    /// `zone_ori` is set against (§3.102 p. 1824; this reading for arcs:
+    /// A-M3-3). On a line that is the angle between the two programmed
+    /// orientations. On an arc it is the turn the tool performs, with
+    /// the circle and relative to it, which can be more than the angle
+    /// between the two orientations (a tool fixed to the path over a
+    /// 270° arc turns 270°, and its end orientations are 90° apart).
+    fn turned_angle(&self) -> f64 {
+        match &self.geometry {
+            Geometry::Line { .. } => {
+                rotation_vector((self.q_from.inverse() * self.q_to).normalize()).length()
+            }
+            // The size of the arc's turning rate is the same all along
+            // it: the turn relative to the path is about its own axis,
+            // which leaves the angle between that axis and the circle's
+            // axis as it is. So the rate anywhere is the whole turn.
+            Geometry::Arc(_) => self.rate_at(0.0).length(),
         }
     }
 }
@@ -759,15 +885,152 @@ fn rotation_vector(q: DQuat) -> DVec3 {
     v * (2.0 * n.atan2(q.w) / n)
 }
 
-/// Where each segment's own orientation interpolation applies: the path
-/// is split at the junction apexes (A27).
-struct OriSpans<'a> {
-    segments: &'a [Segment],
-    /// Path length at the start, at every junction apex and at the end.
-    bounds: Vec<f64>,
+/// The inverse of the right Jacobian of the rotation group at the
+/// rotation vector `phi`, applied to `v`: the rate of a rotation vector
+/// `r` (with `r = phi` now) for which `q0·exp(r)` turns at the rate `v`,
+/// both rates in the frame of the turned orientation.
+fn rate_to_vector_rate(phi: DVec3, v: DVec3) -> DVec3 {
+    let theta = phi.length();
+    if theta > 6.2 {
+        // Next to a full turn the map has no finite value (cot(θ/2) has
+        // a pole at 2π); the rate is used as it is.
+        return v;
+    }
+    // (1 − (θ/2)·cot(θ/2)) / θ², with its limit 1/12 at θ = 0.
+    let c = if theta < 1e-4 {
+        1.0 / 12.0 + theta * theta / 720.0
+    } else {
+        let half = 0.5 * theta;
+        (1.0 - half * half.cos() / half.sin()) / (theta * theta)
+    };
+    let cross = phi.cross(v);
+    v + 0.5 * cross + c * phi.cross(cross)
 }
 
-impl OriSpans<'_> {
+/// The part of the path on which one segment's own orientation
+/// interpolation applies: its body, between the corner blends.
+struct OriBody {
+    /// Path length at the body's start and end (mm); equal when the two
+    /// corners take the whole segment.
+    s0: f64,
+    s1: f64,
+    /// The segment's arc-length fraction at those two points.
+    g0: f64,
+    g1: f64,
+    /// The segment's interpolation parameter at those two points: the
+    /// arc-length fraction, except that it runs to the segment's own end
+    /// where the path stops short of the programmed point (a zone run
+    /// as a stop, A-M3-13).
+    u0: f64,
+    u1: f64,
+}
+
+impl OriBody {
+    /// At the segment's arc-length fraction `g` (inside the body; `len`
+    /// is the segment's length): the path length, the interpolation
+    /// parameter and the parameter's rate per mm of path.
+    fn at(&self, g: f64, len: f64) -> (f64, f64, f64) {
+        if self.s1 > self.s0 && self.g1 > self.g0 {
+            let f = ((g - self.g0) / (self.g1 - self.g0)).clamp(0.0, 1.0);
+            (
+                self.s0 + f * (self.s1 - self.s0),
+                self.u0 + f * (self.u1 - self.u0),
+                (self.u1 - self.u0) / (self.s1 - self.s0),
+            )
+        } else {
+            (self.s0, self.u0, 1.0 / len)
+        }
+    }
+
+    /// The interpolation parameter at path length `s`.
+    fn param_at(&self, s: f64) -> f64 {
+        if self.s1 > self.s0 {
+            let f = ((s - self.s0) / (self.s1 - self.s0)).clamp(0.0, 1.0);
+            self.u0 + f * (self.u1 - self.u0)
+        } else {
+            self.u0
+        }
+    }
+}
+
+/// The orientation through one reorientation zone (A-M3-3): a cubic
+/// Hermite blend of the rotation vector relative to the orientation at
+/// the zone's start. It meets the two moves' orientations at the zone's
+/// edges and their turning rates there, so the angular velocity has no
+/// jump.
+struct OriBlend {
+    /// Path length at the zone's start and end (mm).
+    s0: f64,
+    s1: f64,
+    /// Orientation at the start.
+    q0: DQuat,
+    /// Rotation vector from the start to the end orientation, in the
+    /// start orientation's frame.
+    delta: DVec3,
+    /// Hermite end slopes of the rotation vector, per unit of the zone.
+    m0: DVec3,
+    m1: DVec3,
+}
+
+impl OriBlend {
+    /// A blend over `[s0, s1]` from the orientation `q0` to `q1`, with
+    /// the turning rates `w0` and `w1` there (rotation vectors per mm of
+    /// path, each in its own orientation's frame).
+    fn new(s0: f64, s1: f64, q0: DQuat, q1: DQuat, w0: DVec3, w1: DVec3) -> Self {
+        let len = s1 - s0;
+        let rel = (q0.inverse() * q1).normalize();
+        let short = rotation_vector(rel);
+        // The same turn the other way round is a second candidate; the
+        // two end rates say which one the moves mean (it matters only
+        // for a zone that turns the tool by about half a revolution).
+        let estimate = (w0 + rel * w1) * (0.5 * len);
+        let angle = short.length();
+        let delta = if angle > 1e-9 {
+            let long = short * ((angle - std::f64::consts::TAU) / angle);
+            if (long - estimate).length() < (short - estimate).length() {
+                long
+            } else {
+                short
+            }
+        } else {
+            short
+        };
+        Self {
+            s0,
+            s1,
+            q0,
+            delta,
+            m0: w0 * len,
+            m1: rate_to_vector_rate(delta, w1 * len),
+        }
+    }
+
+    /// Orientation at path length `s` inside the zone.
+    fn q_at(&self, s: f64) -> DQuat {
+        let x = ((s - self.s0) / (self.s1 - self.s0)).clamp(0.0, 1.0);
+        let x2 = x * x;
+        let x3 = x2 * x;
+        let r = self.m0 * (x3 - 2.0 * x2 + x)
+            + self.delta * (3.0 * x2 - 2.0 * x3)
+            + self.m1 * (x3 - x2);
+        (self.q0 * DQuat::from_scaled_axis(r)).normalize()
+    }
+}
+
+/// The TCP orientation along the path: each segment's own interpolation
+/// on its body, and a blend through every reorientation zone (A-M3-3).
+struct OriPath<'a> {
+    segments: &'a [Segment],
+    /// Path length at the start, at every junction apex and at the end
+    /// (which segment a point of the path is reported under).
+    bounds: Vec<f64>,
+    /// One per segment, in path order.
+    bodies: Vec<OriBody>,
+    /// The reorientation zones, in path order; they never overlap.
+    blends: Vec<OriBlend>,
+}
+
+impl OriPath<'_> {
     /// The segment at path length `s` and the fraction along it.
     fn locate(&self, s: f64) -> (usize, f64) {
         let n = self.segments.len();
@@ -791,8 +1054,17 @@ impl OriSpans<'_> {
 
     /// TCP orientation at path length `s`.
     fn q_at_s(&self, s: f64) -> DQuat {
-        let (span, u) = self.locate(s);
-        self.segments[span].q_at(u)
+        let after = self.blends.partition_point(|b| b.s0 <= s);
+        if let Some(blend) = after.checked_sub(1).and_then(|i| self.blends.get(i))
+            && s < blend.s1
+        {
+            return blend.q_at(s);
+        }
+        // Outside the zones the point is on a segment's body (the zones
+        // cover every corner blend).
+        let n = self.bodies.len();
+        let i = self.bodies.partition_point(|b| b.s0 <= s).clamp(1, n) - 1;
+        self.segments[i].q_at(self.bodies[i].param_at(s))
     }
 }
 
@@ -809,6 +1081,20 @@ fn reach_sq(y: f64, ds: f64, a: f64, kappa: f64) -> f64 {
     let big = 1.0 + c * kappa * kappa;
     let disc = (c * (big * a * a - kappa * kappa * y * y)).max(0.0);
     ((y + disc.sqrt()) / big).max(y)
+}
+
+/// The same when the two shares add up instead: `(x − y) / (2·ds) + κ·x
+/// = a`, solved for `x`. This is the budget of the tool's angular
+/// acceleration. Speeding up along the path scales the turning rate, and
+/// the path changes it as well; unlike the turn of a TCP path, which is
+/// always square to the direction of travel, the two can point the same
+/// way (a rate that grows through a reorientation zone while the path
+/// speeds up), so their sum has to stay inside the budget.
+fn reach_sq_sum(y: f64, ds: f64, a: f64, kappa: f64) -> f64 {
+    if kappa * y >= a {
+        return y;
+    }
+    ((y + 2.0 * ds * a) / (1.0 + 2.0 * ds * kappa)).max(y)
 }
 
 /// Below this reorientation rate (rad/mm) the angular-acceleration
@@ -840,7 +1126,7 @@ impl Grid {
         let mut x = reach_sq(y, self.ds[k], self.a_tcp[k], self.kappa[k]);
         let rho = self.rho[k];
         if rho > RHO_EPS {
-            x = x.min(reach_sq(
+            x = x.min(reach_sq_sum(
                 y,
                 self.ds[k],
                 self.a_ori[k] / rho,
@@ -857,13 +1143,7 @@ impl Grid {
         let mut out = (a * a - (v_sq * self.kappa[k]).powi(2)).max(0.0).sqrt();
         let rho = self.rho[k];
         if rho > RHO_EPS {
-            let a_ori = self.a_ori[k];
-            out = out.min(
-                (a_ori * a_ori - (v_sq * self.lambda[k]).powi(2))
-                    .max(0.0)
-                    .sqrt()
-                    / rho,
-            );
+            out = out.min((self.a_ori[k] - v_sq * self.lambda[k]).max(0.0) / rho);
         }
         out
     }
@@ -977,15 +1257,39 @@ pub fn plan_path(
         return Err(PathError::Invalid);
     }
 
-    // Corner radii, capped at half of each neighbor (A26).
     let n = segments.len();
+    // The reorientation zone of junction `i` (its zone data is programmed
+    // with segment `i`) as a share of the move on one side of it
+    // (`side` is `i` or `i + 1`): the smaller of `pzone_ori` over the
+    // length of that move and `zone_ori` over the angle the tool turns
+    // on it (§3.102 p. 1824; per side, and the angle of an arc: A-M3-3).
+    let ori_share = |i: usize, side: usize| -> f64 {
+        let by_length = segments[i].zone_ori_mm.max(0.0) / lens[side];
+        let angle = segments[side].turned_angle();
+        let by_angle = if angle > 0.0 {
+            segments[i].zone_ori_rad.max(0.0) / angle
+        } else {
+            f64::INFINITY
+        };
+        by_length.min(by_angle)
+    };
+
+    // Corner radii, capped at half of each neighbor (A26).
     let mut radii = vec![0.0; n]; // radius after segment i (interior only)
     for i in 0..n - 1 {
-        let r = segments[i]
+        let mut r = segments[i]
             .zone_mm
             .min(lens[i] / 2.0)
             .min(lens[i + 1] / 2.0)
             .max(0.0);
+        // "If the reorientation is large and the position movement is
+        // small, the position zone can be reduced to the size of the
+        // reorientation and additional axis zone" (§3.102 p. 1823).
+        for side in [i, i + 1] {
+            if lens[side] < SMALL_MOVE_MM {
+                r = r.min(ori_share(i, side) * lens[side]);
+            }
+        }
         radii[i] = if r < 0.05 { 0.0 } else { r };
     }
 
@@ -1022,13 +1326,24 @@ pub fn plan_path(
     // notes each one with the number of pieces before it.
     let mut pieces: Vec<Piece> = Vec::new();
     let mut sharp_after: Vec<(usize, usize)> = Vec::new();
+    // Per segment, for the orientation along the path: the body's range
+    // of the segment's arc-length fraction (`None` when the two corners
+    // take the whole segment), the number of pieces before the body, and
+    // whether the junction after the segment has a corner blend.
+    let mut body_range: Vec<Option<(f64, f64)>> = Vec::with_capacity(n);
+    let mut body_piece: Vec<usize> = Vec::with_capacity(n);
+    let mut blended_after = vec![false; n];
     for i in 0..n {
         let cut_start = if i > 0 { radii[i - 1] } else { 0.0 };
         let cut_end = if i < n - 1 { radii[i] } else { 0.0 };
         let u0 = cut_start / lens[i];
         let u1 = 1.0 - cut_end / lens[i];
+        body_piece.push(pieces.len());
         if u1 > u0 + 1e-12 {
             pieces.push(Piece::Body { seg: i, u0, u1 });
+            body_range.push(Some((u0, u1)));
+        } else {
+            body_range.push(None);
         }
         if i == n - 1 {
             break;
@@ -1056,6 +1371,7 @@ pub fn plan_path(
         if !blended {
             sharp_after.push((pieces.len(), i));
         }
+        blended_after[i] = blended;
     }
     if pieces.is_empty() {
         return Err(PathError::Invalid);
@@ -1144,15 +1460,118 @@ pub fn plan_path(
         pieces[pi].point(segments, pieces[pi].param_at(local, piece_lens[pi]))
     };
 
-    // Orientation spans: junction apexes split the path; each span is one
-    // segment's own interpolation (A27).
+    // Orientation along the path (A-M3-3). On its body each segment
+    // follows its own interpolation at the TCP's place on the segment.
+    // Where the path stops short of a programmed point (a zone run as a
+    // stop, A-M3-13) the interpolation runs to the segment's own end
+    // there, so the tool reaches the programmed orientation at the stop.
     let mut bounds = Vec::with_capacity(n + 1);
     bounds.push(0.0);
     for i in 0..n - 1 {
         bounds.push(nodes[junction_node[i]].s);
     }
     bounds.push(total);
-    let ori = OriSpans { segments, bounds };
+    let bodies: Vec<OriBody> = (0..n)
+        .map(|i| {
+            let s0 = piece_start.get(body_piece[i]).copied().unwrap_or(total);
+            let stops_before = i > 0 && !blended_after[i - 1];
+            let stops_after = i + 1 < n && !blended_after[i];
+            match body_range[i] {
+                Some((g0, g1)) => OriBody {
+                    s0,
+                    s1: s0 + piece_lens[body_piece[i]],
+                    g0,
+                    g1,
+                    u0: if stops_before { 0.0 } else { g0 },
+                    u1: if stops_after { 1.0 } else { g1 },
+                },
+                None => {
+                    // The two zones take the whole segment; they meet at
+                    // its middle.
+                    let g = radii[i.saturating_sub(1)] / lens[i];
+                    let u = if stops_after {
+                        1.0
+                    } else if stops_before {
+                        0.0
+                    } else {
+                        g
+                    };
+                    OriBody {
+                        s0,
+                        s1: s0,
+                        g0: g,
+                        g1: g,
+                        u0: u,
+                        u1: u,
+                    }
+                }
+            }
+        })
+        .collect();
+    // A reorientation zone around every blended junction: from the
+    // zone's edge on the segment before it to its edge on the segment
+    // after it. The size is worked out per side, is at least the
+    // position zone (so the zone covers the corner blend) and at most
+    // half the segment (so two zones never overlap).
+    let mut blends: Vec<OriBlend> = Vec::new();
+    for i in 0..n - 1 {
+        if !blended_after[i] {
+            continue;
+        }
+        let (before, after) = (&segments[i], &segments[i + 1]);
+        let mut r_in = (ori_share(i, i) * lens[i]).max(radii[i]).min(lens[i] / 2.0);
+        let mut r_out = (ori_share(i, i + 1) * lens[i + 1])
+            .max(radii[i])
+            .min(lens[i + 1] / 2.0);
+        // The zone's edge at distance `r` from the programmed point, on
+        // the way in and on the way out: path length, interpolation
+        // parameter and turning rate (rotation vector per mm of path).
+        let edge_in = |r: f64| -> (f64, f64, DVec3) {
+            let (s, u, rate) = bodies[i].at(1.0 - r / lens[i], lens[i]);
+            (s, u, before.rate_at(u) * rate)
+        };
+        let edge_out = |r: f64| -> (f64, f64, DVec3) {
+            let (s, u, rate) = bodies[i + 1].at(r / lens[i + 1], lens[i + 1]);
+            (s, u, after.rate_at(u) * rate)
+        };
+        // A move that hardly turns the tool next to one that does: a
+        // blend that has to pick up the faster rate over a long quiet
+        // stretch would first turn the tool the wrong way. The quiet
+        // side's zone is limited so that it does not (a cubic stays
+        // monotone while neither end slope is over three times the mean
+        // slope): with the rates `a` (quiet) and `b > 3·a` per mm and the
+        // other side's zone `y`, at most `2·b·y / (b − 3·a)`, which is
+        // twice the other side's zone when the quiet side does not turn
+        // at all. Never below the position zone. This can leave the
+        // quiet side smaller than the relations of p. 1824 give: the
+        // tool then keeps to the quiet move's own interpolation for the
+        // outer part of that zone. OpenStation's own rule, not the
+        // manual's. (A-M3-3.)
+        let (w_in, w_out) = (edge_in(r_in).2.length(), edge_out(r_out).2.length());
+        if w_out > 3.0 * w_in {
+            r_in = r_in.min((2.0 * w_out * r_out / (w_out - 3.0 * w_in)).max(radii[i]));
+        } else if w_in > 3.0 * w_out {
+            r_out = r_out.min((2.0 * w_in * r_in / (w_in - 3.0 * w_out)).max(radii[i]));
+        }
+        let (s_in, u_in, rate_in) = edge_in(r_in);
+        let (s_out, u_out, rate_out) = edge_out(r_out);
+        if s_out > s_in {
+            blends.push(OriBlend::new(
+                s_in,
+                s_out,
+                before.q_at(u_in),
+                after.q_at(u_out),
+                rate_in,
+                rate_out,
+            ));
+        }
+    }
+    let ori = OriPath {
+        segments,
+        bounds,
+        bodies,
+        blends,
+    };
     let quats: Vec<DQuat> = nodes.iter().map(|nd| ori.q_at_s(nd.s)).collect();
 
     // Stops: path start/end and sharp junctions.
@@ -2810,25 +3229,43 @@ mod tests {
         assert_eq!(plan.slow_spans[1].segment, 1);
         assert!(plan.slow_spans[1].from == 0.0 && plan.slow_spans[1].to < 0.1);
 
-        // 4. A corner whose two moves turn the tool at different rates:
-        // the reorientation rate jumps at the apex (A27), and the path
-        // slows there so the tool's angular acceleration stays bounded
-        // (A-M3-2).
+        // 4. Two moves in one line that turn the tool at different rates,
+        // joined by a small zone: the rate has to change within the
+        // 10 mm of the reorientation zone (A-M3-3), and the path slows
+        // there so the tool's angular acceleration stays bounded
+        // (A-M3-2). With a 100 mm zone the same change is gentle enough
+        // to run at the programmed speed.
         let p0 = pose(1300.0, -300.0, 1300.0, q);
         let p1 = pose(1300.0, 0.0, 1300.0, q * DQuat::from_rotation_z(0.35));
-        let p2 = pose(1300.0, 0.0, 1600.0, q * DQuat::from_rotation_z(0.35));
-        let segs = [
-            Segment::line(&p0, &p1, 500.0, 8.7, 100.0),
-            Segment::line(&p1, &p2, 500.0, 8.7, 0.0),
-        ];
-        let plan = plan_path(&m, ik_seed(&m, &p0), &segs, &opts).unwrap();
-        let kink: Vec<&SlowSpan> = plan
+        let p2 = pose(1300.0, 300.0, 1300.0, q * DQuat::from_rotation_z(0.35));
+        let turn_change = |zone: f64| -> PathPlan {
+            let segs = [
+                Segment::line(&p0, &p1, 500.0, 8.7, zone),
+                Segment::line(&p1, &p2, 500.0, 8.7, 0.0),
+            ];
+            plan_path(&m, ik_seed(&m, &p0), &segs, &opts).unwrap()
+        };
+        let plan = turn_change(5.0);
+        let sharp: Vec<&SlowSpan> = plan
             .slow_spans
             .iter()
             .filter(|s| s.limit == SpeedLimit::ReorientationCurve)
             .collect();
-        assert!(!kink.is_empty(), "{:?}", plan.slow_spans);
-        assert!(kink.iter().all(|s| s.lowest < 500.0));
+        assert!(!sharp.is_empty(), "{:?}", plan.slow_spans);
+        assert!(sharp.iter().all(|s| s.lowest < 500.0));
+        // Only inside the zone: the last 5 mm of the first move and the
+        // first 5 mm of the second (300 mm each).
+        assert!(
+            plan.slow_spans.iter().all(|s| if s.segment == 0 {
+                s.from > 0.98
+            } else {
+                s.to < 0.02
+            }),
+            "{:?}",
+            plan.slow_spans
+        );
+        let gentle = turn_change(100.0);
+        assert!(gentle.slow_spans.is_empty(), "{:?}", gentle.slow_spans);
 
         // 5. The near-singular pass: an axis, by its index.
         let (start, segs) = near_singular_chain(&m, 1000.0);
@@ -2919,6 +3356,87 @@ mod tests {
         assert!((reach_sq(100.0, 0.5, 15_000.0, 0.0) - 15_100.0).abs() < 1e-9);
         // Already turning with the whole budget: no gain.
         assert_eq!(reach_sq(200_000.0, 0.5, 15_000.0, 0.1), 200_000.0);
+        // The summed budget of the tool's angular acceleration: the two
+        // shares add up to the budget, taken at the higher speed.
+        for (y, ds, a, kappa) in [
+            (0.0, 0.5, 6_000.0, 0.0),
+            (0.0, 0.5, 6_000.0, 0.005),
+            (40_000.0, 0.5, 6_000.0, 0.005),
+            (250_000.0, 0.25, 12_000.0, 0.01),
+        ] {
+            let x = reach_sq_sum(y, ds, a, kappa);
+            assert!(x >= y);
+            let total = (x - y) / (2.0 * ds) + kappa * x;
+            assert!((total / a - 1.0).abs() < 1e-9, "{total} vs {a}");
+            // Never more than the budget that only adds in quadrature.
+            assert!(x <= reach_sq(y, ds, a, kappa) * (1.0 + 1e-12));
+        }
+        assert_eq!(reach_sq_sum(2_000_000.0, 0.5, 6_000.0, 0.005), 2_000_000.0);
+    }
+
+    #[test]
+    fn angular_acceleration_stays_inside_its_budget() {
+        // A slow move without reorientation, then a fast one that turns
+        // the tool 1 rad over 300 mm, in one line, with a 100 mm
+        // reorientation zone around the point between them. After the
+        // point the path speeds up while the turning rate still grows
+        // through the zone: both add to the tool's angular acceleration,
+        // in the same direction. Counted as if they were square to each
+        // other (as the turn of a TCP path is), the samples read up to
+        // 1.4 times the planning value here; their sum has to stay
+        // inside it (A-M3-2).
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let p1 = pose(1300.0, -300.0, 1300.0, q);
+        let p2 = pose(1300.0, 0.0, 1300.0, q);
+        let p3 = pose(1300.0, 300.0, 1300.0, q * DQuat::from_rotation_z(1.0));
+        let segs = [
+            Segment::line(&p1, &p2, 100.0, 8.7, 10.0).with_reorientation_zone(100.0, f64::INFINITY),
+            Segment::line(&p2, &p3, 2000.0, 8.7, 0.0),
+        ];
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, ik_seed(&m, &p1), &segs, &opts).unwrap();
+        assert!(plan.time_scale <= 1.001, "scale {}", plan.time_scale);
+        let poses = sample_poses(&m, &plan);
+        // Angular velocity between consecutive samples (world frame),
+        // and its change over evenly spaced steps.
+        let dt = opts.sample_dt;
+        let mut peak = 0.0f64;
+        let mut peak_in_zone = 0.0f64;
+        let mut previous: Option<DVec3> = None;
+        for k in 1..poses.len() {
+            let step = plan.samples[k].t - plan.samples[k - 1].t;
+            if (step - dt).abs() > 1e-9 {
+                previous = None; // the last sample closes a shorter step
+                continue;
+            }
+            let local =
+                rotation_vector((poses[k - 1].rotation.inverse() * poses[k].rotation).normalize());
+            let omega = poses[k - 1].rotation * local / dt;
+            if let Some(before) = previous {
+                let alpha = (omega - before).length() / dt;
+                peak = peak.max(alpha);
+                let y = poses[k - 1].translation.y;
+                if y > 10.0 && y < 100.0 {
+                    peak_in_zone = peak_in_zone.max(alpha);
+                }
+            }
+            previous = Some(omega);
+        }
+        assert!(peak <= 1.02 * opts.a_ori, "read {peak} rad/s²");
+        // The budget is used where the path speeds up inside the zone.
+        assert!(
+            peak_in_zone >= 0.9 * opts.a_ori,
+            "only {peak_in_zone} rad/s² in the zone"
+        );
+        // And the path does speed up in there (the zone ends 100 mm
+        // after the point; the first move ran at 100 mm/s).
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let at_zone_end = (1..pts.len())
+            .find(|k| pts[*k].y >= 100.0)
+            .map(|k| (pts[k] - pts[k - 1]).length() / (plan.samples[k].t - plan.samples[k - 1].t))
+            .unwrap();
+        assert!(at_zone_end > 500.0, "{at_zone_end} mm/s at the zone's end");
     }
 
     #[test]
@@ -2934,6 +3452,587 @@ mod tests {
         // The shorter way round.
         let rv = rotation_vector(DQuat::from_axis_angle(DVec3::Z, 4.0));
         assert!((rv - DVec3::Z * (4.0 - TAU)).length() < 1e-12, "{rv}");
+    }
+
+    /// The angle between two orientations (rad), exact for small angles
+    /// (`DQuat::angle_between` goes through `acos` and cannot tell
+    /// angles below about 3e-8 rad from zero).
+    fn turn_between(a: DQuat, b: DQuat) -> f64 {
+        rotation_vector((a.inverse() * b).normalize()).length()
+    }
+
+    /// TCP pose of every sample (tool0: the flange).
+    fn sample_poses(m: &RobotModel, plan: &PathPlan) -> Vec<Pose> {
+        plan.samples
+            .iter()
+            .map(|s| flange_pose(m, &s.joints))
+            .collect()
+    }
+
+    /// The corner used by the reorientation-zone tests: 400 mm along +y
+    /// to `P2 = (1300, 0, 1300)`, then 400 mm along +z. The first move
+    /// keeps the tool's orientation; the second turns it by `turn` (rad)
+    /// about the tool's own z. `zone` is the point's `(pzone_tcp,
+    /// pzone_ori, zone_ori in degrees)`; `None` leaves the reorientation
+    /// zone as the constructors set it.
+    fn turning_corner(
+        turn: f64,
+        zone_mm: f64,
+        ori_zone: Option<(f64, f64)>,
+    ) -> ([f64; 6], [Segment; 2], DQuat) {
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let p1 = pose(1300.0, -400.0, 1300.0, q);
+        let p2 = pose(1300.0, 0.0, 1300.0, q);
+        let p3 = pose(1300.0, 0.0, 1700.0, q * DQuat::from_rotation_z(turn));
+        let mut first = Segment::line(&p1, &p2, 200.0, 8.7, zone_mm);
+        if let Some((mm, deg)) = ori_zone {
+            first = first.with_reorientation_zone(mm, deg.to_radians());
+        }
+        let second = Segment::line(&p2, &p3, 200.0, 8.7, 0.0);
+        (ik_seed(&m, &p1), [first, second], q)
+    }
+
+    /// For the samples of a [`turning_corner`] plan that lie on one of
+    /// its two straight lines: the distance from `P2` along the first
+    /// line (`.0`, `None` when not on it) and along the second (`.1`).
+    fn distance_from_p2(p: DVec3) -> (Option<f64>, Option<f64>) {
+        let on_first = (p.z - 1300.0).abs() < 1e-6 && (p.x - 1300.0).abs() < 1e-6;
+        let on_second = p.y.abs() < 1e-6 && (p.x - 1300.0).abs() < 1e-6;
+        (
+            (on_first && p.y < 0.0).then_some(-p.y),
+            (on_second && p.z > 1300.0).then_some(p.z - 1300.0),
+        )
+    }
+
+    #[test]
+    fn reorientation_starts_at_the_reorientation_zone() {
+        // z50 is [50 mm, 75 mm, 7.5°] (§3.102 p. 1825). The first move
+        // does not turn the tool, the second turns it 30° over 400 mm.
+        // Size of the reorientation zone: 75 mm on the way in (nothing
+        // to turn, so only pzone_ori counts) and min(75, 7.5°/30° of
+        // 400 = 100) = 75 mm on the way out.
+        let m = model();
+        let turn = 30f64.to_radians();
+        let (start, segs, q0) = turning_corner(turn, 50.0, Some((75.0, 7.5)));
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        let (mut before_zone, mut in_zone_in, mut in_zone_out, mut after_zone) = (0, 0, 0, 0);
+        let mut last_turned = 0.0f64;
+        for pose in sample_poses(&m, &plan) {
+            let turned = turn_between(q0, pose.rotation);
+            // The tool only ever turns forward.
+            assert!(turned >= last_turned - 1e-9, "{turned} after {last_turned}");
+            last_turned = turned;
+            let (d_in, d_out) = distance_from_p2(pose.translation);
+            if let Some(d) = d_in {
+                if d >= 75.0 + 1e-6 {
+                    // Unchanged until 75 mm before the programmed point.
+                    assert!(turned < 1e-9, "turned {turned} rad at {d} mm before P2");
+                    before_zone += 1;
+                } else if d <= 70.0 && d > 50.0 {
+                    // Turning from there on, before the TCP corner
+                    // (which starts 50 mm before the point).
+                    assert!(turned > 1e-4, "turned only {turned} rad at {d} mm");
+                    in_zone_in += 1;
+                }
+            }
+            if let Some(d) = d_out {
+                // Where the second move alone would have the tool here.
+                let own = segs[1].q_at(d / 400.0);
+                let off = turn_between(own, pose.rotation);
+                if d >= 75.0 + 1e-6 {
+                    assert!(off < 1e-9, "{off} rad off at {d} mm after P2");
+                    after_zone += 1;
+                } else if d <= 70.0 && d > 50.0 {
+                    assert!(off > 1e-5, "only {off} rad off at {d} mm after P2");
+                    in_zone_out += 1;
+                }
+            }
+        }
+        assert!(before_zone > 100 && after_zone > 100);
+        assert!(in_zone_in > 10 && in_zone_out > 10);
+        // The programmed end orientation is reached.
+        assert!((last_turned - turn).abs() < 1e-9, "{last_turned}");
+        // The TCP corner itself is not touched by the reorientation
+        // zone: same positions as with the zone left alone.
+        let (_, plain, _) = turning_corner(turn, 50.0, None);
+        let plain = plan_path(&m, start, &plain, &opts).unwrap();
+        assert!((plain.length - plan.length).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zone_ori_shrinks_the_window_for_large_turns() {
+        // A 90° turn on the second move. zone_ori = 7.5° allows 7.5/90
+        // of its 400 mm = 33.3 mm, less than pzone_ori = 75 mm, so the
+        // tool is back on the second move's own interpolation 33.3 mm
+        // after the point (the smaller of the two relations, p. 1824).
+        let m = model();
+        let turn = FRAC_PI_2;
+        let opts = PathOptions::new(&m, 0.004);
+        let edge_out = |zone_mm: f64, ori_zone: Option<(f64, f64)>| -> (f64, f64) {
+            let (start, segs, _) = turning_corner(turn, zone_mm, ori_zone);
+            let plan = plan_path(&m, start, &segs, &opts).unwrap();
+            // The last sample still off the second move's interpolation
+            // and the first one on it, as distances from P2.
+            let (mut last_off, mut first_on) = (0.0f64, f64::INFINITY);
+            for pose in sample_poses(&m, &plan) {
+                if let (_, Some(d)) = distance_from_p2(pose.translation) {
+                    let off = turn_between(segs[1].q_at(d / 400.0), pose.rotation);
+                    if off > 1e-9 {
+                        last_off = last_off.max(d);
+                    } else {
+                        first_on = first_on.min(d);
+                    }
+                }
+            }
+            (last_off, first_on)
+        };
+        // Samples are 0.8 mm apart at 200 mm/s.
+        let wanted = 400.0 * 7.5 / 90.0;
+        let (last_off, first_on) = edge_out(20.0, Some((75.0, 7.5)));
+        assert!(
+            last_off < wanted && last_off > wanted - 3.0,
+            "off until {last_off} mm, wanted {wanted}"
+        );
+        assert!(
+            first_on >= last_off && first_on < wanted + 1.0,
+            "{first_on}"
+        );
+        // Without the angle the zone would be pzone_ori = 75 mm.
+        let (last_off, _) = edge_out(20.0, Some((75.0, f64::INFINITY)));
+        assert!(
+            last_off < 75.0 && last_off > 72.0,
+            "off until {last_off} mm"
+        );
+        // Never smaller than the position zone (p. 1823): with
+        // pzone_tcp = 50 mm the 33.3 mm become 50 mm, which is where the
+        // TCP corner ends, so every sample on the second line is on the
+        // second move's interpolation.
+        let (last_off, first_on) = edge_out(50.0, Some((75.0, 7.5)));
+        assert!(last_off == 0.0, "off until {last_off} mm");
+        assert!(first_on < 51.0, "{first_on}");
+    }
+
+    #[test]
+    fn zone_ori_counts_the_turn_an_arc_performs() {
+        // A 270° arc of radius 300 mm (1413.7 mm) with the tool fixed to
+        // the path, then 400 mm straight on without reorientation. The
+        // tool turns 270° on the arc although its two programmed
+        // orientations are only 90° apart. Zone [10 mm, 200 mm, 27°] on
+        // the point between them: 27°/270° of the arc = 141.4 mm, less
+        // than pzone_ori = 200 mm. (Against the 90° between the two
+        // orientations it would be 27/90 of the arc, so 200 mm.)
+        let m = model();
+        let q = DQuat::from_rotation_x(std::f64::consts::PI);
+        let (cx, r, z) = (1300.0, 300.0, 1300.0);
+        let sweep = 1.5 * std::f64::consts::PI;
+        let on_circle = |phi: f64| -> Pose {
+            pose(
+                cx + r * phi.cos(),
+                r * phi.sin(),
+                z,
+                DQuat::from_rotation_z(phi) * q,
+            )
+        };
+        let (p1, cir, p2) = (on_circle(0.0), on_circle(sweep / 2.0), on_circle(sweep));
+        let p3 = pose(cx + 400.0, -r, z, p2.rotation);
+        let (arc, flags) = Segment::arc(&p1, &cir, &p2, 200.0, 8.7, 10.0).unwrap();
+        assert!((flags.sweep - sweep).abs() < 1e-9);
+        assert!((arc.turned_angle() - sweep).abs() < 1e-9);
+        assert!(turn_between(p1.rotation, p2.rotation) < FRAC_PI_2 + 1e-9);
+        // An arc that also turns the tool relative to the path turns it
+        // at a rate of the same size all along.
+        let tilted = Pose {
+            rotation: p2.rotation * DQuat::from_rotation_x(0.4),
+            ..p2
+        };
+        let (turning, _) = Segment::arc(&p1, &cir, &tilted, 200.0, 8.7, 10.0).unwrap();
+        for u in [0.25, 0.5, 1.0] {
+            assert!((turning.rate_at(u).length() - turning.turned_angle()).abs() < 1e-12);
+        }
+        assert!(turning.turned_angle() > turn_between(p1.rotation, tilted.rotation) + 1.0);
+
+        let segs = [
+            arc.with_reorientation_zone(200.0, 27f64.to_radians()),
+            Segment::line(&p2, &p3, 200.0, 8.7, 0.0),
+        ];
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, ik_seed(&m, &p1), &segs, &opts).unwrap();
+        assert_eq!(plan.stop_after, vec![false, true]);
+        let edge = r * sweep * 27.0 / 270.0;
+        let (mut on_arc_between, mut inside) = (0, 0);
+        for pose in sample_poses(&m, &plan) {
+            let (dx, dy) = (pose.translation.x - cx, pose.translation.y);
+            if (dx.hypot(dy) - r).abs() > 1e-6 {
+                continue; // the corner blend and the line after it
+            }
+            let raw = dy.atan2(dx);
+            let phi = if raw < -FRAC_PI_2 + 0.1 {
+                raw + TAU
+            } else {
+                raw
+            };
+            // Path left to the programmed point, along the arc.
+            let d = r * (sweep - phi);
+            let off = turn_between(segs[0].q_at(phi / sweep), pose.rotation);
+            if d >= edge + 1e-6 {
+                // On the arc's own interpolation up to the zone's edge.
+                assert!(off < 1e-9, "{off} rad off at {d} mm before the point");
+                if d < 200.0 {
+                    on_arc_between += 1;
+                }
+            } else if d <= 130.0 && d > 100.0 {
+                // Turning into the next move from there on.
+                assert!(off > 5e-4, "only {off} rad off at {d} mm");
+                inside += 1;
+            }
+        }
+        assert!(on_arc_between > 50 && inside > 20);
+    }
+
+    #[test]
+    fn pzone_ori_below_pzone_tcp_is_raised() {
+        // "The size must be larger than the corresponding value for
+        // pzone_tcp. If a lower value is specified, the size is
+        // automatically increased to make it the same as pzone_tcp"
+        // (p. 1826): 5 mm with a 50 mm position zone plans exactly like
+        // 50 mm, and like a segment whose reorientation zone was never
+        // set.
+        let m = model();
+        let turn = 30f64.to_radians();
+        let opts = PathOptions::new(&m, 0.004);
+        let plan_for = |ori_zone: Option<(f64, f64)>| -> PathPlan {
+            let (start, segs, _) = turning_corner(turn, 50.0, ori_zone);
+            plan_path(&m, start, &segs, &opts).unwrap()
+        };
+        let raised = plan_for(Some((5.0, f64::INFINITY)));
+        assert_eq!(raised, plan_for(Some((50.0, f64::INFINITY))));
+        assert_eq!(raised, plan_for(None));
+        // Values that are no size at all count as 0 and are raised too.
+        assert_eq!(raised, plan_for(Some((-3.0, f64::INFINITY))));
+        assert_eq!(raised, plan_for(Some((f64::NAN, f64::NAN))));
+        // And it is the position zone: the tool keeps its orientation
+        // until the TCP corner starts, 50 mm before the point. A larger
+        // reorientation zone starts turning earlier.
+        let q0 = DQuat::from_rotation_y(FRAC_PI_2);
+        let first_turned = |plan: &PathPlan| -> f64 {
+            sample_poses(&m, plan)
+                .iter()
+                .filter(|p| turn_between(q0, p.rotation) > 1e-9)
+                .filter_map(|p| distance_from_p2(p.translation).0)
+                .fold(0.0f64, f64::max)
+        };
+        // (0 = no sample on the first line has turned.)
+        assert!(first_turned(&raised) == 0.0, "{}", first_turned(&raised));
+        let wider = first_turned(&plan_for(Some((75.0, f64::INFINITY))));
+        assert!(wider > 72.0 && wider < 75.0, "{wider}");
+    }
+
+    #[test]
+    fn orientation_is_c1_through_a_corner() {
+        // The turning rate of the tool along the path (rad per mm) used
+        // to jump at the corner apex, from the first move's rate to the
+        // second's, and the path slowed down there to pay for it. Through
+        // the reorientation zone the rate changes smoothly, and the
+        // corner runs at the programmed speed.
+        let m = model();
+        let turn = 30f64.to_radians();
+        let (start, segs, _) = turning_corner(turn, 50.0, Some((75.0, 7.5)));
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        let poses = sample_poses(&m, &plan);
+        // Rate between consecutive samples, as a world-frame rotation
+        // vector per mm of path; only where the TCP moves at speed (the
+        // first and last samples are a fraction of a millimetre apart).
+        let mut rates: Vec<DVec3> = Vec::new();
+        for pair in poses.windows(2) {
+            let step = (pair[1].translation - pair[0].translation).length();
+            if step < 0.5 {
+                continue;
+            }
+            let local =
+                rotation_vector((pair[0].rotation.inverse() * pair[1].rotation).normalize());
+            rates.push(pair[0].rotation * local / step);
+        }
+        assert!(rates.len() > 500, "{} rates", rates.len());
+        // The second move turns at 30° / 400 mm; the first not at all.
+        let full = turn / 400.0;
+        let largest = rates.iter().map(|r| r.length()).fold(0.0f64, f64::max);
+        assert!(largest > 0.99 * full, "largest rate {largest}, move {full}");
+        let jump = rates
+            .windows(2)
+            .map(|w| (w[1] - w[0]).length())
+            .fold(0.0f64, f64::max);
+        // A jump at the apex would be the whole difference, `full`, in
+        // one step. The blend spreads it over about 125 mm of path:
+        // 0.8 mm steps change the rate by a few per cent of it.
+        assert!(jump < 0.05 * full, "rate jumps by {jump} of {full}");
+        // No stretch is held back for the change of the rate, and the
+        // corner keeps the programmed 200 mm/s.
+        assert!(
+            !plan
+                .slow_spans
+                .iter()
+                .any(|s| s.limit == SpeedLimit::ReorientationCurve),
+            "{:?}",
+            plan.slow_spans
+        );
+        let pts = sample_points(&m, &plan, &Pose::IDENTITY);
+        let apex = plan.seg_end_times[0];
+        let mut slowest = f64::INFINITY;
+        for k in 1..pts.len() {
+            let (t0, t1) = (plan.samples[k - 1].t, plan.samples[k].t);
+            if t0 > apex - 0.3 && t1 < apex + 0.3 {
+                slowest = slowest.min((pts[k] - pts[k - 1]).length() / (t1 - t0));
+            }
+        }
+        assert!(slowest > 199.0, "the corner dips to {slowest} mm/s");
+    }
+
+    #[test]
+    fn a_quiet_move_does_not_turn_the_tool_backwards() {
+        // A long move, a 10 mm move that turns the tool 10°, a long
+        // move, all in one line with z50 at both points. The short move
+        // caps both position zones at 5 mm, and its own side of each
+        // reorientation zone with them; the long moves could give 75 mm.
+        // A blend over 75 mm of a move that does not turn into a move
+        // that turns 1° per mm would swing the tool about 8° the wrong
+        // way before the first point and past the end orientation after
+        // the second. The quiet side is limited to twice the other
+        // side's zone (10 mm), and the tool turns from 0° to 10° without
+        // ever going back.
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let turn = 10f64.to_radians();
+        let p0 = pose(1300.0, -400.0, 1300.0, q);
+        let p1 = pose(1300.0, 0.0, 1300.0, q);
+        let p2 = pose(1300.0, 10.0, 1300.0, q * DQuat::from_rotation_z(turn));
+        let p3 = pose(1300.0, 410.0, 1300.0, q * DQuat::from_rotation_z(turn));
+        let z50 = |s: Segment| s.with_reorientation_zone(75.0, 7.5f64.to_radians());
+        let segs = [
+            z50(Segment::line(&p0, &p1, 200.0, 8.7, 50.0)),
+            z50(Segment::line(&p1, &p2, 200.0, 8.7, 50.0)),
+            Segment::line(&p2, &p3, 200.0, 8.7, 0.0),
+        ];
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, ik_seed(&m, &p0), &segs, &opts).unwrap();
+        assert_eq!(plan.stop_after, vec![false, false, true]);
+        let mut last = 0.0f64;
+        let (mut still_before, mut still_after) = (0, 0);
+        for pose in sample_poses(&m, &plan) {
+            // The signed turn about the tool's z.
+            let angle = rotation_vector((q.inverse() * pose.rotation).normalize()).dot(DVec3::Z);
+            assert!(angle >= last - 1e-9, "back from {last} to {angle} rad");
+            assert!(angle <= turn + 1e-9, "past the end: {angle} rad");
+            last = angle;
+            let y = pose.translation.y;
+            if y <= -10.0 - 1e-6 {
+                assert!(angle.abs() < 1e-9, "{angle} rad at y = {y}");
+                still_before += 1;
+            }
+            if y >= 20.0 + 1e-6 {
+                assert!((angle - turn).abs() < 1e-9, "{angle} rad at y = {y}");
+                still_after += 1;
+            }
+        }
+        assert!(still_before > 100 && still_after > 100);
+        assert!((last - turn).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_small_move_with_a_large_turn_shrinks_the_position_zone() {
+        // "If the reorientation is large and the position movement is
+        // small, the position zone can be reduced to the size of the
+        // reorientation and additional axis zone" (p. 1823). A 0.5 mm
+        // move that turns the tool 90°, between two long moves, z50 at
+        // both of its ends: zone_ori = 7.5° allows 7.5/90 of 0.5 mm =
+        // 0.04 mm, too small to blend, so both ends are stops.
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let opts = PathOptions::new(&m, 0.004);
+        let stops = |turn: f64, ori_zone: Option<(f64, f64)>| -> Vec<bool> {
+            let p0 = pose(1300.0, -300.0, 1300.0, q);
+            let p1 = pose(1300.0, 0.0, 1300.0, q);
+            let p2 = pose(1300.0, 0.5, 1300.0, q * DQuat::from_rotation_z(turn));
+            let p3 = pose(1300.0, 300.5, 1300.0, q * DQuat::from_rotation_z(turn));
+            let zone = |s: Segment| match ori_zone {
+                Some((mm, deg)) => s.with_reorientation_zone(mm, deg.to_radians()),
+                None => s,
+            };
+            let segs = [
+                zone(Segment::line(&p0, &p1, 200.0, 8.7, 50.0)),
+                zone(Segment::line(&p1, &p2, 200.0, 8.7, 50.0)),
+                Segment::line(&p2, &p3, 200.0, 8.7, 0.0),
+            ];
+            let plan = plan_path(&m, ik_seed(&m, &p0), &segs, &opts).unwrap();
+            // Whatever the zones, the end pose is reached.
+            let end = flange_pose(&m, &plan.samples[plan.samples.len() - 1].joints);
+            assert!((end.translation - p3.translation).length() < 1e-6);
+            assert!(turn_between(end.rotation, p3.rotation) < 1e-9);
+            plan.stop_after
+        };
+        assert_eq!(stops(FRAC_PI_2, Some((75.0, 7.5))), vec![true, true, true]);
+        // A 5° turn is within zone_ori: the position zone stays at half
+        // the short move and both points are fly-by points.
+        assert_eq!(
+            stops(5f64.to_radians(), Some((75.0, 7.5))),
+            vec![false, false, true]
+        );
+        // A segment whose reorientation zone was never set has no limit
+        // by angle and keeps its position zone as well.
+        assert_eq!(stops(FRAC_PI_2, None), vec![false, false, true]);
+    }
+
+    #[test]
+    fn a_zone_run_as_a_stop_reaches_the_programmed_orientation() {
+        // Out along a line and straight back with z20 at the far point,
+        // the tool turning 0.35 rad on the way out and back again. The
+        // TCP stops 20 mm short of the point (A-M3-13); there is no
+        // reorientation zone at a stop, and the tool reaches the
+        // programmed orientation there instead of jumping from one
+        // move's interpolation to the other's.
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let a = pose(1300.0, -200.0, 1300.0, q);
+        let b = pose(1300.0, 0.0, 1300.0, q * DQuat::from_rotation_z(0.35));
+        let z20 = |s: Segment| s.with_reorientation_zone(30.0, 3f64.to_radians());
+        let segs = [
+            z20(Segment::line(&a, &b, 400.0, 3.0, 20.0)),
+            Segment::line(&b, &a, 400.0, 3.0, 0.0),
+        ];
+        let opts = PathOptions::new(&m, 0.004);
+        let plan = plan_path(&m, ik_seed(&m, &a), &segs, &opts).unwrap();
+        assert_eq!(plan.stop_after, vec![true, true]);
+        assert!(plan.time_scale <= 1.001, "scale {}", plan.time_scale);
+        let poses = sample_poses(&m, &plan);
+        // At the turn (the sample furthest out) the tool has the
+        // programmed orientation of the far point.
+        let turn_at = poses
+            .iter()
+            .max_by(|x, y| x.translation.y.total_cmp(&y.translation.y))
+            .unwrap();
+        assert!((turn_at.translation.y - -20.0).abs() < 0.01);
+        let off = turn_between(turn_at.rotation, b.rotation);
+        assert!(off < 1e-4, "{off} rad from the programmed orientation");
+        // No jump: the tool never turns faster than programmed.
+        for (pair, t) in poses.windows(2).zip(plan.samples.windows(2)) {
+            let dt = t[1].t - t[0].t;
+            if dt <= 1e-9 {
+                continue;
+            }
+            let rate = turn_between(pair[0].rotation, pair[1].rotation) / dt;
+            assert!(rate <= 3.0 * 1.01, "{rate} rad/s");
+        }
+    }
+
+    #[test]
+    fn segment_rate_matches_its_orientation() {
+        // `rate_at` against a small step of `q_at`, for a line, an arc
+        // whose tool is fixed to the path, and an arc that also turns
+        // the tool relative to the path.
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let turned = q * DQuat::from_axis_angle(DVec3::new(0.3, -0.5, 0.8).normalize(), 0.9);
+        let from = pose(1600.0, 0.0, 1300.0, q);
+        let s2 = 300.0 / f64::sqrt(2.0);
+        let cir = pose(1300.0 + s2, 0.0, 1300.0 + s2, q);
+        let line = Segment::line(&from, &pose(1600.0, 300.0, 1300.0, turned), 500.0, 3.0, 0.0);
+        let sweep = DQuat::from_axis_angle(-DVec3::Y, FRAC_PI_2);
+        let (fixed, _) = Segment::arc(
+            &from,
+            &cir,
+            &pose(1300.0, 0.0, 1600.0, sweep * q),
+            500.0,
+            3.0,
+            0.0,
+        )
+        .unwrap();
+        let (turning, _) = Segment::arc(
+            &from,
+            &cir,
+            &pose(1300.0, 0.0, 1600.0, turned),
+            500.0,
+            3.0,
+            0.0,
+        )
+        .unwrap();
+        // The line turns 0.9 rad at a constant rate; the path-fixed arc
+        // turns with its sweep, a quarter turn.
+        assert!((line.rate_at(0.3).length() - 0.9).abs() < 1e-9);
+        assert!((fixed.rate_at(0.3).length() - FRAC_PI_2).abs() < 1e-9);
+        let h = 1e-6;
+        for seg in [line, fixed, turning] {
+            for u in [0.0, 0.25, 0.5, 0.8] {
+                let step = rotation_vector((seg.q_at(u).inverse() * seg.q_at(u + h)).normalize());
+                let rate = seg.rate_at(u);
+                assert!(
+                    (step / h - rate).length() < 1e-5,
+                    "u = {u}: stepped {}, rate {rate}",
+                    step / h
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blend_meets_both_moves_with_their_rates() {
+        // The blend through a reorientation zone on its own: it starts
+        // and ends on the given orientations and turns there at the
+        // given rates, also when the two rates point different ways.
+        let q0 = DQuat::from_axis_angle(DVec3::new(1.0, 2.0, -0.5).normalize(), 0.3);
+        let q1 = q0 * DQuat::from_scaled_axis(DVec3::new(0.4, -0.2, 0.3));
+        let w0 = DVec3::new(0.002, 0.001, -0.003);
+        let w1 = DVec3::new(-0.001, 0.004, 0.002);
+        let blend = OriBlend::new(10.0, 90.0, q0, q1, w0, w1);
+        assert!(turn_between(blend.q_at(10.0), q0) < 1e-12);
+        assert!(turn_between(blend.q_at(90.0), q1) < 1e-12);
+        let rate = |s: f64, h: f64| -> DVec3 {
+            rotation_vector((blend.q_at(s).inverse() * blend.q_at(s + h)).normalize()) / h
+        };
+        let h = 1e-5;
+        assert!((rate(10.0, h) - w0).length() < 1e-6, "{}", rate(10.0, h));
+        assert!(
+            (rate(90.0 - h, h) - w1).length() < 1e-6,
+            "{}",
+            rate(90.0 - h, h)
+        );
+        // In between the rate has no jump: neighbouring 0.5 mm steps
+        // differ by about 0.0003 rad/mm, against rates of about 0.01.
+        let mut prev = rate(10.0, 0.5);
+        let mut fastest = 0.0f64;
+        for k in 1..159 {
+            let here = rate(10.0 + 0.5 * f64::from(k), 0.5);
+            assert!((here - prev).length() < 5e-4, "step {k}: {prev} to {here}");
+            fastest = fastest.max(here.length());
+            prev = here;
+        }
+        assert!(fastest > 5e-3, "fastest rate {fastest}");
+
+        // Two moves that turn steadily the same way: the blend keeps
+        // their rate, also over more than half a turn (200° in 80 mm
+        // here), where the shorter way round would be the other way.
+        let steady = DVec3::Z * (200f64.to_radians() / 80.0);
+        let q1 = q0 * DQuat::from_rotation_z(200f64.to_radians());
+        let blend = OriBlend::new(10.0, 90.0, q0, q1, steady, steady);
+        let half = q0 * DQuat::from_rotation_z(100f64.to_radians());
+        assert!(turn_between(blend.q_at(50.0), half) < 1e-9);
+        // Without rates to say otherwise it is the shorter way: 160°
+        // back, so 80° back at the middle.
+        let blend = OriBlend::new(10.0, 90.0, q0, q1, DVec3::ZERO, DVec3::ZERO);
+        let half = q0 * DQuat::from_rotation_z(-80f64.to_radians());
+        assert!(turn_between(blend.q_at(50.0), half) < 1e-9);
+        // Almost a full turn inside one zone (359.9°), with an end rate
+        // that is not quite about the same axis: still an orientation,
+        // and still half-way round at the middle.
+        let nearly = 359.9f64.to_radians();
+        let steady = DVec3::Z * (nearly / 80.0);
+        let q1 = q0 * DQuat::from_rotation_z(nearly);
+        let tilted = steady + DVec3::X * 1e-3;
+        let blend = OriBlend::new(10.0, 90.0, q0, q1, steady, tilted);
+        let middle = blend.q_at(50.0);
+        assert!(middle.is_finite() && (middle.length() - 1.0).abs() < 1e-12);
+        let half = q0 * DQuat::from_rotation_z(0.5 * nearly);
+        assert!(turn_between(middle, half) < 0.05, "{middle}");
     }
 
     #[test]

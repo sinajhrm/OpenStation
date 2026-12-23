@@ -40,8 +40,9 @@
 //! [`motion`]: synchronized joint moves and single-line TCP moves with
 //! trapezoidal speed profiles.
 //! [`path`]: multi-segment TCP paths — lines, MoveC arcs, fly-by corner
-//! zones — time-parameterized with trapezoidal profiles (assumptions
-//! A24–A27 in `docs/decisions.md`). Collision checks are still open
+//! zones with their reorientation zones — time-parameterized with
+//! trapezoidal profiles (assumptions A24–A26, A-M3-1 to A-M3-3 and
+//! A-M3-13 in `docs/decisions.md`). Collision checks are still open
 //! (`docs/milestones/m3-kinematics.md`).
 
 pub mod fk;

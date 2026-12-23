@@ -18,9 +18,12 @@
 //! Motion: `MoveL`/`MoveC` chains run through `kine::path` — trapezoidal
 //! speed profiles, documented circular interpolation (3HAC050917-001
 //! §1.145) and real fly-by corner zones (§3.102: the corner starts at the
-//! `pzone_tcp` radius). Consecutive zoned cartesian moves are queued and
-//! planned as one blended path; any instruction with an observable effect
-//! (I/O, waits, logs, joint moves, program end) flushes the queue first.
+//! `pzone_tcp` radius, and the tool turns from one move's orientation
+//! into the next inside the reorientation zone, `pzone_ori` and
+//! `zone_ori`; how it turns in there is OpenStation's model, A-M3-3).
+//! Consecutive zoned cartesian moves are queued and planned as one
+//! blended path; any instruction with an observable effect (I/O, waits,
+//! logs, joint moves, program end) flushes the queue first.
 //! Where an axis would exceed its speed limit, a corner is tight or the
 //! tool turns sharply, the path slows down on that stretch only; a move
 //! an axis limit held back says so in its log line ("held back by joint
@@ -1203,9 +1206,14 @@ impl Engine<'_> {
                     None => path::tcp_pose(self.robot, &self.joints, &tcp_to_flange),
                 };
                 let zone_mm = if zone.fine { 0.0 } else { zone.pzone_tcp };
+                // The tool turns in the reorientation zone of the point
+                // (§3.102: `pzone_ori`, `zone_ori`); a stop point has
+                // none (its sizes decode as 0).
+                let ori_zone = (zone.pzone_ori, zone.zone_ori_deg.to_radians());
                 let (seg, flags, label) = match m.kind {
                     MotionKind::Linear => (
-                        Segment::line(&start_tcp, &to_tcp, v_tcp, v_ori, zone_mm),
+                        Segment::line(&start_tcp, &to_tcp, v_tcp, v_ori, zone_mm)
+                            .with_reorientation_zone(ori_zone.0, ori_zone.1),
                         None,
                         "MoveL",
                     ),
@@ -1219,7 +1227,11 @@ impl Engine<'_> {
                                 .map_err(|e| {
                                     fatal(format!("MoveC {target_name}: {e}"), m.target.span())
                                 })?;
-                        (seg, Some(flags), "MoveC")
+                        (
+                            seg.with_reorientation_zone(ori_zone.0, ori_zone.1),
+                            Some(flags),
+                            "MoveC",
+                        )
                     }
                 };
                 // A zero-length move (same point, new orientation) cannot
@@ -2904,6 +2916,93 @@ mod tests {
             "log: {:?}",
             report.log
         );
+    }
+
+    #[test]
+    fn zoned_movel_reorients_inside_the_reorientation_zone() {
+        // MoveL p2 with a zone, then MoveL p3, which turns the tool 30°
+        // over its 400 mm; the move to p2 does not turn it. The tool
+        // keeps its orientation until the TCP enters the reorientation
+        // zone of p2, and is back on the second move's own interpolation
+        // when it leaves it (§3.102, A-M3-3):
+        //   z50 = [50 mm, 75 mm, 7.5°]: min(75, 7.5°/30° of 400) = 75 mm;
+        //   z20 = [20 mm, 30 mm, 3°]:   min(30, 3°/30° of 400)   = 30 mm.
+        let robot = irb4600_40_255();
+        let q = glam::DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2);
+        let turn = 30f64.to_radians();
+        let q3 = q * glam::DQuat::from_rotation_z(turn);
+        let p1 = DVec3::new(1500.0, -400.0, 1300.0);
+        let p2 = DVec3::new(1500.0, 0.0, 1300.0);
+        let p3 = DVec3::new(1500.0, 0.0, 1700.0);
+        // Exact for small angles (unlike `angle_between`).
+        let angle = |a: glam::DQuat, b: glam::DQuat| -> f64 {
+            let d = (a.inverse() * b).normalize();
+            2.0 * DVec3::new(d.x, d.y, d.z).length().atan2(d.w.abs())
+        };
+        for (zone, zone_ori) in [("z50", 75.0), ("z20", 30.0)] {
+            let pzone_tcp = if zone == "z50" { 50.0 } else { 20.0 };
+            let body = vec![
+                motion(MotionKind::Joint, robtarget_expr(p1, q), "v1000", "fine"),
+                motion(MotionKind::Linear, robtarget_expr(p2, q), "v200", zone),
+                motion(MotionKind::Linear, robtarget_expr(p3, q3), "v200", "fine"),
+            ];
+            let m = module(Vec::new(), vec![procedure("main", body)]);
+            let opts = ExecOptions {
+                sample_dt: 0.004,
+                ..ExecOptions::default()
+            };
+            let report = execute(&m, &robot, &opts);
+            assert_clean(&report);
+            let linear_from = report.marks[1].t_start;
+            let (mut still, mut turning_in, mut turning_out, mut own) = (0, 0, 0, 0);
+            for s in report.trajectory.iter().filter(|s| s.t >= linear_from) {
+                let tcp = fk::flange_pose(&robot, &s.joints);
+                let p = tcp.translation;
+                let in_plane = (p.x - 1500.0).abs() < 1e-6;
+                // Distance from p2 along the first line.
+                if in_plane && (p.z - 1300.0).abs() < 1e-6 && p.y < 0.0 {
+                    let d = -p.y;
+                    let turned = angle(q, tcp.rotation);
+                    if d >= zone_ori + 1e-6 {
+                        assert!(
+                            turned < 1e-9,
+                            "{zone}: turned {turned} rad, {d} mm before p2"
+                        );
+                        still += 1;
+                    } else if d > pzone_tcp && d <= zone_ori - 5.0 {
+                        assert!(turned > 1e-4, "{zone}: only {turned} rad at {d} mm");
+                        turning_in += 1;
+                    }
+                }
+                // Distance from p2 along the second line, and where the
+                // second move alone has the tool there.
+                if in_plane && p.y.abs() < 1e-6 && p.z > 1300.0 {
+                    let d = p.z - 1300.0;
+                    let alone = q.slerp(q3, d / 400.0);
+                    let off = angle(alone, tcp.rotation);
+                    if d >= zone_ori + 1e-6 {
+                        assert!(off < 1e-9, "{zone}: {off} rad off, {d} mm after p2");
+                        own += 1;
+                    } else if d > pzone_tcp && d <= zone_ori - 5.0 {
+                        assert!(off > 1e-5, "{zone}: only {off} rad off at {d} mm");
+                        turning_out += 1;
+                    }
+                }
+            }
+            assert!(still > 100 && own > 100, "{zone}: {still} and {own}");
+            assert!(
+                turning_in > 3 && turning_out > 3,
+                "{zone}: {turning_in} and {turning_out}"
+            );
+            let fin = fk::flange_pose(&robot, &report.final_joints);
+            assert!((fin.translation - p3).length() < 0.1);
+            assert!(angle(q3, fin.rotation) < 1e-9);
+            assert!(
+                report.log.iter().any(|l| l.contains("fly-by")),
+                "log: {:?}",
+                report.log
+            );
+        }
     }
 
     /// A module-level robtarget named `name` (so the log names the move).

@@ -386,36 +386,67 @@ pub fn decode_zone_is_fine(v: &Value) -> Result<bool, String> {
     first.as_bool().map_err(|e| format!("zonedata.finep: {e}"))
 }
 
-/// The parts of a `zonedata` the motion engine uses.
+/// The parts of a `zonedata` the motion engine uses (3HAC050917-001
+/// rev AC §3.102 pp. 1822–1826). The external-axis components
+/// (`pzone_eax`, `zone_leax`, `zone_reax`) are not decoded: the virtual
+/// controller drives no external axes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Zone {
-    /// Stop point (`finep`, §3.102): the remaining components are unused.
+    /// Stop point (`finep`): "The remaining components in the zone data
+    /// are not used" (p. 1826); they read as 0 here.
     pub fine: bool,
-    /// TCP corner-zone radius in mm (`pzone_tcp`, §3.102).
+    /// TCP corner-zone radius in mm (`pzone_tcp`).
     pub pzone_tcp: f64,
+    /// Radius of the zone for the tool reorientation, in mm of TCP
+    /// distance from the programmed point (`pzone_ori`). Never below
+    /// `pzone_tcp`: "If a lower value is specified, the size is
+    /// automatically increased to make it the same as pzone_tcp"
+    /// (p. 1826).
+    pub pzone_ori: f64,
+    /// Zone size for the tool reorientation in degrees (`zone_ori`).
+    pub zone_ori_deg: f64,
 }
 
-/// Decode a `zonedata` record (§3.102). For a stop point the radius is 0;
-/// for a fly-by point `pzone_tcp` must be a non-negative number.
+/// One numeric `zonedata` component by position: present, a number,
+/// finite and not negative.
+fn zone_component(items: &[Value], index: usize, name: &str, what: &str) -> Result<f64, String> {
+    let Some(item) = items.get(index) else {
+        return Err(format!("zonedata: missing {name}"));
+    };
+    let n = item.as_num().map_err(|e| format!("zonedata.{name}: {e}"))?;
+    if !n.is_finite() || n < 0.0 {
+        return Err(format!(
+            "zonedata.{name} must be a non-negative {what}, got {n}"
+        ));
+    }
+    Ok(n)
+}
+
+/// Decode a `zonedata` record (§3.102: `[finep, pzone_tcp, pzone_ori,
+/// pzone_eax, zone_ori, zone_leax, zone_reax]`). For a stop point every
+/// size is 0; for a fly-by point `pzone_tcp`, `pzone_ori` and `zone_ori`
+/// must be non-negative numbers, and `pzone_ori` is raised to `pzone_tcp`
+/// when it is written smaller.
 pub fn decode_zonedata(v: &Value) -> Result<Zone, String> {
     let fine = decode_zone_is_fine(v)?;
     if fine {
         return Ok(Zone {
             fine,
             pzone_tcp: 0.0,
+            pzone_ori: 0.0,
+            zone_ori_deg: 0.0,
         });
     }
     let items = v.as_aggregate().map_err(|e| format!("zonedata: {e}"))?;
-    let Some(p) = items.get(1) else {
-        return Err("zonedata: missing pzone_tcp".to_owned());
-    };
-    let pzone_tcp = p.as_num().map_err(|e| format!("zonedata.pzone_tcp: {e}"))?;
-    if !pzone_tcp.is_finite() || pzone_tcp < 0.0 {
-        return Err(format!(
-            "zonedata.pzone_tcp must be a non-negative radius in mm, got {pzone_tcp}"
-        ));
-    }
-    Ok(Zone { fine, pzone_tcp })
+    let pzone_tcp = zone_component(items, 1, "pzone_tcp", "radius in mm")?;
+    let pzone_ori = zone_component(items, 2, "pzone_ori", "radius in mm")?;
+    let zone_ori_deg = zone_component(items, 4, "zone_ori", "angle in degrees")?;
+    Ok(Zone {
+        fine,
+        pzone_tcp,
+        pzone_ori: pzone_ori.max(pzone_tcp),
+        zone_ori_deg,
+    })
 }
 
 /// A decoded `tooldata` (only the frame drives motion in v1).
@@ -550,5 +581,101 @@ mod tests {
             (2, "num")
         );
         assert!(builtin_record("nosuchtype").is_none());
+    }
+
+    fn zone_value(fine: bool, sizes: [f64; 6]) -> Value {
+        let mut items = vec![Value::Bool(fine)];
+        items.extend(sizes.iter().map(|n| num(*n)));
+        agg(items)
+    }
+
+    #[test]
+    fn zonedata_decodes_reorientation_components() {
+        // The predefined z50 row (§3.102 p. 1825): TCP path 50 mm,
+        // orientation 75 mm, orientation 7.5°.
+        let z50 = decode_zonedata(&crate::sysdata::lookup("z50").unwrap()).unwrap();
+        assert_eq!(
+            z50,
+            Zone {
+                fine: false,
+                pzone_tcp: 50.0,
+                pzone_ori: 75.0,
+                zone_ori_deg: 7.5,
+            }
+        );
+        // The manual's example 1 (p. 1825): [FALSE, 25, 40, 40, 10, 35, 5]
+        // is 25 mm for the TCP path, 40 mm and 10° for the reorientation.
+        let example = decode_zonedata(&zone_value(false, [25.0, 40.0, 40.0, 10.0, 35.0, 5.0]));
+        assert_eq!(
+            example.unwrap(),
+            Zone {
+                fine: false,
+                pzone_tcp: 25.0,
+                pzone_ori: 40.0,
+                zone_ori_deg: 10.0,
+            }
+        );
+        // Read by position: the second, third and fifth components (the
+        // fourth, sixth and seventh belong to external axes).
+        let by_position = decode_zonedata(&zone_value(false, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        assert_eq!(
+            by_position.unwrap(),
+            Zone {
+                fine: false,
+                pzone_tcp: 1.0,
+                pzone_ori: 2.0,
+                zone_ori_deg: 4.0,
+            }
+        );
+        // A reorientation radius below the TCP radius is raised to it
+        // (p. 1826).
+        let raised = decode_zonedata(&zone_value(false, [25.0, 5.0, 40.0, 10.0, 35.0, 5.0]));
+        assert_eq!(raised.unwrap().pzone_ori, 25.0);
+        // A stop point uses none of its sizes.
+        let fine = decode_zonedata(&zone_value(true, [25.0, 40.0, 40.0, 10.0, 35.0, 5.0]));
+        assert_eq!(
+            fine.unwrap(),
+            Zone {
+                fine: true,
+                pzone_tcp: 0.0,
+                pzone_ori: 0.0,
+                zone_ori_deg: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn zonedata_errors_name_the_component() {
+        let bad = |sizes: [f64; 6]| decode_zonedata(&zone_value(false, sizes)).unwrap_err();
+        let err = bad([-1.0, 40.0, 40.0, 10.0, 35.0, 5.0]);
+        assert!(
+            err.contains("zonedata.pzone_tcp") && err.contains("-1"),
+            "{err}"
+        );
+        let err = bad([25.0, -40.0, 40.0, 10.0, 35.0, 5.0]);
+        assert!(
+            err.contains("zonedata.pzone_ori") && err.contains("radius"),
+            "{err}"
+        );
+        let err = bad([25.0, 40.0, 40.0, f64::NAN, 35.0, 5.0]);
+        assert!(
+            err.contains("zonedata.zone_ori") && err.contains("degrees"),
+            "{err}"
+        );
+        // Too short for a fly-by zone, and a component of the wrong kind.
+        let err = decode_zonedata(&agg(vec![Value::Bool(false), num(25.0)])).unwrap_err();
+        assert_eq!(err, "zonedata: missing pzone_ori");
+        let err = decode_zonedata(&agg(vec![
+            Value::Bool(false),
+            num(25.0),
+            num(40.0),
+            num(40.0),
+            Value::Bool(true),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.starts_with("zonedata.zone_ori: expected a num"),
+            "{err}"
+        );
     }
 }
