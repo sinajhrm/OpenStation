@@ -4,7 +4,7 @@
 //! same code through [`crate::hook::AppAutomation`] without a window.
 
 use crate::holes::{self, HoleFit, HoleMatch};
-use crate::i18n::{EditText as E, te};
+use crate::i18n::{EditText as E, WorkText as W, te, tw};
 use crate::imported::{CellError, FrameRef, ImportedCell};
 use crate::journal::{Journal, Step};
 use crate::program::{MoveKind, Program, ProgramPath, ProgramRow};
@@ -19,7 +19,7 @@ use station_model::scene::{ObjectId, ObjectKind, Pose, Rgba, Station, TargetId};
 use station_model::step;
 use std::collections::HashMap;
 use std::path::Path;
-use viewport::camera::Camera;
+use viewport::camera::{Camera, Ray};
 use viewport::pick::{self, SceneHit};
 use viewport::snap::{self, FaceIndex, Snap, SnapMode};
 
@@ -60,6 +60,27 @@ pub struct PlacedTarget {
     pub name: String,
     /// The snapped world point in millimetres.
     pub point: DVec3,
+    /// The object whose surface it was put on.
+    pub object: ObjectId,
+}
+
+/// A ray from `origin` along `direction` (world, mm), with the direction
+/// made unit length: what picking expects.
+///
+/// # Errors
+/// A sentence when a value of either is not a finite number, or the
+/// direction has no length.
+pub fn unit_ray(origin: DVec3, direction: DVec3) -> Result<Ray, String> {
+    let shown = |v: DVec3| format!("{}, {}, {}", v.x, v.y, v.z);
+    if !origin.is_finite() {
+        return Err(tw(W::RayBadOrigin).replacen("{}", &shown(origin), 1));
+    }
+    // `try_normalize` is `None` for a vector without length and for one
+    // with a value that is not finite.
+    let dir = direction
+        .try_normalize()
+        .ok_or_else(|| tw(W::RayNoDirection).replacen("{}", &shown(direction), 1))?;
+    Ok(Ray { origin, dir })
 }
 
 /// Read a part file (STEP, SAT, STL, OBJ, glTF) into a mesh with its exact
@@ -599,29 +620,123 @@ impl AppState {
 
     /// Click with the target tool: snap to the surface under the pixel and
     /// create a target there (world frame, approach orientation per
-    /// `viewport::snap`).
+    /// `viewport::snap`). The click and [`Self::place_target_on_ray`] share
+    /// everything after the ray through the pixel. `None` when nothing was
+    /// placed.
     pub fn click_place_target(&mut self, pixel: DVec2, size: DVec2) -> Option<PlacedTarget> {
-        let hit = self.hit_at(pixel, size)?;
-        let snap = self.snap_hit(&hit)?;
-        let name = self.new_target_name();
+        let ray = self.camera.ray_through(pixel, size)?;
+        self.place_target_on_ray(ray, None).ok()
+    }
+
+    /// Place a station target where a world ray meets the first visible
+    /// surface, snapped by the current snap mode: in the world frame, the
+    /// tool's Z into the surface (`viewport::snap`). One undo step.
+    ///
+    /// `ray.dir` need not be unit length. `name`: the target's name, or
+    /// `None` for the next free `Target_N`.
+    ///
+    /// # Errors
+    /// A sentence when the ray is not usable (a value that is not finite,
+    /// a direction without length), a backup is open (its targets belong
+    /// to a routine: [`Self::backup_place_on_ray`]), the name is not a free
+    /// RAPID name, or the ray meets no surface the snap mode can use.
+    /// Nothing changes then.
+    pub fn place_target_on_ray(
+        &mut self,
+        ray: Ray,
+        name: Option<&str>,
+    ) -> Result<PlacedTarget, String> {
+        self.place_target_on_ray_in(ray, name, None, self.snap_mode)
+    }
+
+    /// [`Self::place_target_on_ray`] with the target expressed in work
+    /// object `frame` (`None`: the world) and snapped by `mode`, whatever
+    /// the current snap mode is.
+    ///
+    /// # Errors
+    /// As [`Self::place_target_on_ray`], and when `frame` is not a work
+    /// object.
+    pub fn place_target_on_ray_in(
+        &mut self,
+        ray: Ray,
+        name: Option<&str>,
+        frame: Option<ObjectId>,
+        mode: SnapMode,
+    ) -> Result<PlacedTarget, String> {
+        let ray = unit_ray(ray.origin, ray.dir)?;
+        if self.cell.is_some() {
+            return Err(tw(W::PlaceRayBackup).to_owned());
+        }
+        let name = name.map(str::trim);
+        if let Some(n) = name {
+            // A target is RAPID data: a free RAPID name, not a path's
+            // either (a path is a PROC in the same module).
+            let rules = crate::rename::Rules {
+                rapid: true,
+                path: false,
+            };
+            let taken = |n: &str| self.name_in_use(n) || self.program.path_index(n).is_some();
+            if let Some(problem) = crate::rename::name_problem(n, "", rules, taken) {
+                return Err(problem);
+            }
+        }
+        // The frame must be a work object (checked by local_in_frame),
+        // before anything is looked for.
+        self.local_in_frame(Pose::IDENTITY, frame)?;
+        let (hit, snap) = self.snap_on_ray(ray, mode)?;
         // The snap gives the tool's frame (Z into the surface): that is
         // the target, as a robtarget is (robot::flange_pose_for_target).
-        let pose = snap.pose;
-        let id = self.station.add_target(name.clone(), pose, None);
+        let pose = self.local_in_frame(snap.pose, frame)?;
+        let name = match name {
+            Some(n) => n.to_owned(),
+            None => self.new_target_name(),
+        };
+        let id = self.station.add_target(name.clone(), pose, frame);
         self.journal.record(
             Step::RemoveTarget(id),
             te(E::JournalPlace).replacen("{}", &name, 1),
             None,
         );
-        Some(PlacedTarget {
+        Ok(PlacedTarget {
             id,
             name,
             point: snap.point,
+            object: hit.object,
         })
     }
 
-    /// Snap a hit using the current snap mode, building (and caching) the
-    /// hit mesh's face index when the mode needs one.
+    /// The first visible surface a ray meets and where `mode` snaps on it.
+    ///
+    /// # Errors
+    /// A sentence when the ray meets nothing, or the surface has nothing
+    /// the mode snaps to (Circle centre on a part without exact circles).
+    pub(crate) fn snap_on_ray(
+        &mut self,
+        ray: Ray,
+        mode: SnapMode,
+    ) -> Result<(SceneHit, Snap), String> {
+        let hit = pick::pick(&self.station, ray).ok_or_else(|| tw(W::NoSurfaceHere).to_owned())?;
+        match self.snap_hit_as(&hit, mode) {
+            Some(snap) => Ok((hit, snap)),
+            None if mode == SnapMode::CircleCentre => {
+                let name = self
+                    .station
+                    .object(hit.object)
+                    .map(|o| o.name.clone())
+                    .unwrap_or_default();
+                Err(tw(W::NoCircleOn).replacen("{}", &name, 1))
+            }
+            None => Err(tw(W::NoSurfaceHere).to_owned()),
+        }
+    }
+
+    /// Snap a hit using the current snap mode ([`Self::snap_hit_as`]).
+    pub fn snap_hit(&mut self, hit: &SceneHit) -> Option<Snap> {
+        self.snap_hit_as(hit, self.snap_mode)
+    }
+
+    /// Snap a hit using `mode`, building (and caching) the hit mesh's face
+    /// index when the mode needs one.
     ///
     /// Vertex, Edge midpoint and Face origin all work on the planar face
     /// under the hit (`viewport::snap`), so all three get the index: a
@@ -629,10 +744,10 @@ impl AppState {
     /// [`Self::snap_face_outline`] shows, never a vertex or a diagonal
     /// that only the triangulation put inside the face. Circle centre and
     /// Free do not look at the face.
-    pub fn snap_hit(&mut self, hit: &SceneHit) -> Option<Snap> {
+    pub fn snap_hit_as(&mut self, hit: &SceneHit, mode: SnapMode) -> Option<Snap> {
         let mesh_id = self.station.object(hit.object)?.mesh?;
         let on_face = matches!(
-            self.snap_mode,
+            mode,
             SnapMode::Vertex | SnapMode::EdgeMidpoint | SnapMode::FaceOrigin
         );
         let faces = if on_face {
@@ -646,7 +761,7 @@ impl AppState {
         } else {
             None
         };
-        snap::snap(&self.station, hit, self.snap_mode, faces)
+        snap::snap(&self.station, hit, mode, faces)
     }
 
     /// The outline of the face under a hit, as the snap modes see it
@@ -826,7 +941,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-    use viewport::camera::Ray;
 
     /// A ray pointing straight down at the demo plate's top face.
     fn ray_onto_plate() -> Ray {
@@ -1143,6 +1257,243 @@ mod tests {
         state.snap_mode = SnapMode::FaceOrigin;
         let face = state.snap_hit(&hit).expect("snaps");
         assert!((face.point - DVec3::new(1600.0, 0.0, 730.0)).length() < 1e-9);
+    }
+
+    #[test]
+    fn place_target_on_ray_refuses_a_zero_direction() {
+        let (mut state, _) = demo_with_the_arm_aside();
+        let targets = state.station.targets().len();
+        let from = DVec3::new(1550.0, -40.0, 5000.0);
+        let ray = |dir: DVec3| Ray { origin: from, dir };
+        // No length, or a value that is not a number.
+        for dir in [
+            DVec3::ZERO,
+            DVec3::new(0.0, f64::NAN, -1.0),
+            DVec3::new(f64::INFINITY, 0.0, -1.0),
+        ] {
+            let err = state.place_target_on_ray(ray(dir), None).unwrap_err();
+            assert!(err.contains("The direction"), "{dir:?}: {err}");
+            assert!(err.contains("0,0,-1"), "it says what to give: {err}");
+        }
+        // A start that is not a number.
+        let err = state
+            .place_target_on_ray(
+                Ray {
+                    origin: DVec3::new(f64::NAN, 0.0, 0.0),
+                    dir: DVec3::NEG_Z,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("The point"), "{err}");
+        // A ray that meets nothing.
+        let err = state.place_target_on_ray(ray(DVec3::Z), None).unwrap_err();
+        assert_eq!(err, tw(W::NoSurfaceHere));
+        // Nothing was placed, recorded, or named.
+        assert_eq!(state.station.targets().len(), targets);
+        assert_eq!(state.journal.undo_len(), 0);
+        // A direction of any other length is as good as a unit one.
+        state.snap_mode = SnapMode::Free;
+        let long = state
+            .place_target_on_ray(ray(DVec3::new(0.0, 0.0, -1e6)), None)
+            .unwrap();
+        let short = state
+            .place_target_on_ray(ray(DVec3::new(0.0, 0.0, -1e-6)), None)
+            .unwrap();
+        assert!((long.point - DVec3::new(1550.0, -40.0, 730.0)).length() < 1e-9);
+        assert!((short.point - long.point).length() < 1e-9);
+        // The counter was not used up by the refusals: the next free names.
+        assert_eq!(
+            (long.name.as_str(), short.name.as_str()),
+            ("Target_50", "Target_60")
+        );
+    }
+
+    #[test]
+    fn place_target_on_ray_names_and_refuses_duplicates() {
+        let (mut state, plate) = demo_with_the_arm_aside();
+        state.snap_mode = SnapMode::EdgeMidpoint;
+        let ray = ray_down_at(1550.0, -40.0);
+        let placed = state.place_target_on_ray(ray, Some(" pEdge ")).unwrap();
+        assert_eq!(placed.name, "pEdge", "the name, trimmed");
+        assert_eq!(placed.point, DVec3::new(1600.0, -100.0, 730.0));
+        assert_eq!(placed.object, plate);
+        assert_eq!(state.target_by_name("pEdge"), Some(placed.id));
+        // In the world frame, the tool's Z into the plate, X along world X.
+        let target = state.station.targets().iter().find(|t| t.id == placed.id);
+        let target = target.unwrap();
+        assert_eq!(target.frame, None);
+        assert_eq!(target.pose.translation, placed.point);
+        assert!((target.pose.rotation * DVec3::Z - DVec3::NEG_Z).length() < 1e-12);
+        assert!((target.pose.rotation * DVec3::X - DVec3::X).length() < 1e-12);
+        // One undo step, and undo takes the target away again.
+        assert_eq!(state.journal.undo_len(), 1);
+        assert!(state.is_dirty());
+
+        // A name something has already (RAPID names ignore case): a target,
+        // a part, a path.
+        let targets = state.station.targets().len();
+        for taken in ["pEdge", "PEDGE", "Target_10", "Plate", "path_10"] {
+            let err = state.place_target_on_ray(ray, Some(taken)).unwrap_err();
+            assert!(err.contains("already used"), "{taken}: {err}");
+            assert!(err.contains(taken), "{taken}: {err}");
+        }
+        // A name RAPID cannot take.
+        for (bad, why) in [
+            ("1st", "not a RAPID name"),
+            ("two words", "not a RAPID name"),
+            ("", "Give a name"),
+            ("MoveL", "RAPID instruction"),
+            ("WHILE", "RAPID reserves"),
+        ] {
+            let err = state.place_target_on_ray(ray, Some(bad)).unwrap_err();
+            assert!(err.contains(why), "{bad:?}: {err}");
+        }
+        assert_eq!(state.station.targets().len(), targets);
+        assert_eq!(state.journal.undo_len(), 1);
+
+        // Without a name: the next free Target_N (the demo has 10 to 40).
+        let auto = state.place_target_on_ray(ray, None).unwrap();
+        assert_eq!(auto.name, "Target_50");
+        assert!(state.undo().is_ok());
+        assert_eq!(state.target_by_name("Target_50"), None);
+        assert!(state.undo().is_ok());
+        assert_eq!(state.target_by_name("pEdge"), None);
+    }
+
+    #[test]
+    fn place_target_on_ray_in_a_work_object_with_a_snap_of_its_own() {
+        let (mut state, _) = demo_with_the_arm_aside();
+        let wobj = state.object_by_name("wobj_plate").unwrap();
+        let table = state.object_by_name("Table").unwrap();
+        // The current snap mode is not used when one is given.
+        state.snap_mode = SnapMode::Free;
+        let placed = state
+            .place_target_on_ray_in(
+                ray_down_at(1470.0, -85.0),
+                Some("pCorner"),
+                Some(wobj),
+                SnapMode::Vertex,
+            )
+            .unwrap();
+        assert_eq!(state.snap_mode, SnapMode::Free, "left as it was");
+        // The plate's corner, which is the work object's origin: the world
+        // point, and the target's own value in the work object.
+        assert_eq!(placed.point, DVec3::new(1450.0, -100.0, 730.0));
+        let target = state.station.targets().iter().find(|t| t.id == placed.id);
+        let target = target.unwrap();
+        assert_eq!(target.frame, Some(wobj));
+        assert_eq!(target.pose.translation, DVec3::ZERO);
+        let world = state.station.target_world_pose(placed.id).unwrap();
+        assert_eq!(world.translation, placed.point);
+        // Not a work object: refused before anything is placed.
+        let err = state
+            .place_target_on_ray_in(
+                ray_down_at(1470.0, -85.0),
+                None,
+                Some(table),
+                SnapMode::Vertex,
+            )
+            .unwrap_err();
+        assert_eq!(err, tw(W::NotAWorkObject));
+        // Circle centre on a part without exact circles says so.
+        let err = state
+            .place_target_on_ray_in(
+                ray_down_at(1470.0, -85.0),
+                None,
+                None,
+                SnapMode::CircleCentre,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("Plate") && err.contains("no exact circles"),
+            "{err}"
+        );
+        assert_eq!(state.station.targets().len(), 5);
+    }
+
+    #[test]
+    fn a_click_places_what_the_ray_through_its_pixel_places() {
+        // The Place tool's click is the ray through the pixel and nothing
+        // else: the same target either way.
+        let (mut by_click, _) = demo_with_the_arm_aside();
+        let (mut by_ray, _) = demo_with_the_arm_aside();
+        let size = DVec2::new(1280.0, 800.0);
+        for state in [&mut by_click, &mut by_ray] {
+            state.snap_mode = SnapMode::EdgeMidpoint;
+            state.camera.set_preset(viewport::camera::ViewPreset::Top);
+            state.fit_camera(size.x / size.y);
+        }
+        let pixel = by_click
+            .camera
+            .project(DVec3::new(1550.0, -40.0, 730.0), size)
+            .unwrap();
+        let clicked = by_click.click_place_target(pixel, size).unwrap();
+        let ray = by_ray.camera.ray_through(pixel, size).unwrap();
+        let cast = by_ray.place_target_on_ray(ray, None).unwrap();
+        assert_eq!(clicked, cast);
+        assert_eq!(clicked.point, DVec3::new(1600.0, -100.0, 730.0));
+        assert_eq!(
+            by_click.station.target_world_pose(clicked.id),
+            by_ray.station.target_world_pose(cast.id)
+        );
+        // A click beside everything places nothing.
+        assert_eq!(
+            by_click.click_place_target(DVec2::new(1.0, 1.0), size),
+            None
+        );
+        assert_eq!(by_click.journal.undo_len(), 1);
+    }
+
+    #[test]
+    fn place_target_on_ray_refuses_a_backup() {
+        // A backup's targets belong to a routine: the station call refuses
+        // and names the command that adds one there.
+        let root = std::env::temp_dir().join(format!(
+            "openstation-state-ray-backup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let backup = root.join("SampleCell");
+        crate::imported::write_sample_backup(&backup).unwrap();
+        let mut state = AppState::default();
+        state.import_backup(&backup).unwrap();
+        // A box to aim at, so the refusal is not for want of a surface.
+        let mesh = state.station.add_mesh(Mesh::cuboid(
+            glam::Vec3::ZERO,
+            glam::Vec3::new(300.0, 200.0, 10.0),
+        ));
+        state
+            .station
+            .add_object(
+                "Box",
+                ObjectKind::Part,
+                Pose::from_translation(DVec3::new(1300.0, -250.0, 490.0)),
+                Some(mesh),
+            )
+            .unwrap();
+        let ray = ray_down_at(1400.0, -150.0);
+        assert!(pick::pick(&state.station, ray).is_some());
+        let undo_before = state.journal.undo_len();
+        let err = state.place_target_on_ray(ray, None).unwrap_err();
+        assert!(err.contains("backup"), "{err}");
+        assert!(
+            err.contains("target.snap") && err.contains("path="),
+            "{err}"
+        );
+        assert!(state.station.targets().is_empty());
+        assert_eq!(state.journal.undo_len(), undo_before);
+        assert!(!state.cell.as_ref().unwrap().is_changed());
+        // The Place tool's click goes the same way: nothing placed.
+        let size = DVec2::new(1280.0, 800.0);
+        state.fit_camera(size.x / size.y);
+        let pixel = state
+            .camera
+            .project(DVec3::new(1400.0, -150.0, 500.0), size)
+            .unwrap();
+        assert_eq!(state.click_place_target(pixel, size), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

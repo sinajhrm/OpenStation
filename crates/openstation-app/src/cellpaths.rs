@@ -13,7 +13,9 @@ use crate::state::AppState;
 use glam::{DMat3, DQuat, DVec2, DVec3};
 use kine::ik;
 use program_ir::ir::MotionKind;
-use station_model::scene::Pose;
+use station_model::scene::{ObjectId, Pose};
+use viewport::camera::Ray;
+use viewport::snap::SnapMode;
 
 /// How a new move of a backup's routine is written.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +48,17 @@ pub struct AddedMove {
     pub index: usize,
     /// The name of the target it goes to.
     pub target: String,
+}
+
+/// A move to a new robtarget placed on a surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedMove {
+    /// The move added.
+    pub added: AddedMove,
+    /// The snapped world point in millimetres.
+    pub point: DVec3,
+    /// The object whose surface the target was put on.
+    pub object: ObjectId,
 }
 
 fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
@@ -247,12 +260,24 @@ impl AppState {
         style: &MoveStyle,
         tcp_world: Pose,
     ) -> Result<AddedMove, String> {
+        self.backup_add_named_target_at(at, style, tcp_world, "")
+    }
+
+    /// [`AppState::backup_add_target_at`] with the new robtarget's name
+    /// (empty: the next free `Target_N`).
+    fn backup_add_named_target_at(
+        &mut self,
+        at: InsertAt,
+        style: &MoveStyle,
+        tcp_world: Pose,
+        name: &str,
+    ) -> Result<AddedMove, String> {
         let conf = self.backup_conf_at(&style.tool, tcp_world);
         self.backup_insert(
             at,
             style,
             MoveTo::New {
-                name: String::new(),
+                name: name.trim().to_owned(),
                 world: tcp_world,
                 conf,
             },
@@ -261,7 +286,9 @@ impl AppState {
 
     /// The Target tool in an opened backup: snap to the surface under the
     /// pixel and add a move to a new robtarget there — the tool square to
-    /// the surface, turned like the move it is added next to.
+    /// the surface, turned like the move it is added next to. The click
+    /// and [`AppState::backup_place_on_ray`] share everything after the
+    /// ray through the pixel.
     ///
     /// # Errors
     /// A sentence when nothing is under the pointer, or as
@@ -273,12 +300,68 @@ impl AppState {
         at: InsertAt,
         style: &MoveStyle,
     ) -> Result<(AddedMove, DVec3), String> {
-        let hit = self
-            .hit_at(pixel, size)
+        let ray = self
+            .camera
+            .ray_through(pixel, size)
             .ok_or_else(|| tw(W::NoSurfaceHere).to_owned())?;
-        let snap = self
-            .snap_hit(&hit)
-            .ok_or_else(|| tw(W::NoSurfaceHere).to_owned())?;
+        self.backup_place_on_ray(ray, at, style)
+    }
+
+    /// In an opened backup: add a move to a new robtarget where a world
+    /// ray meets the first visible surface, snapped by the current snap
+    /// mode — the tool square to the surface, turned like the move it is
+    /// added next to. One undo step. Returns the move and the snapped
+    /// world point.
+    ///
+    /// # Errors
+    /// As [`AppState::backup_place_on_ray_as`].
+    pub fn backup_place_on_ray(
+        &mut self,
+        ray: Ray,
+        at: InsertAt,
+        style: &MoveStyle,
+    ) -> Result<(AddedMove, DVec3), String> {
+        let mode = self.snap_mode;
+        self.backup_place_on_ray_as(ray, at, style, mode, "")
+            .map(|placed| (placed.added, placed.point))
+    }
+
+    /// [`AppState::backup_place_on_ray`] snapped by `mode`, whatever the
+    /// current snap mode is, with the new robtarget called `name` (empty:
+    /// the next free `Target_N`).
+    ///
+    /// # Errors
+    /// A sentence when there is no backup, the ray is not usable or meets
+    /// no surface the snap mode can use, the name is not a free RAPID
+    /// name, or the edit is refused. Nothing changes then.
+    pub fn backup_place_on_ray_as(
+        &mut self,
+        ray: Ray,
+        at: InsertAt,
+        style: &MoveStyle,
+        mode: SnapMode,
+        name: &str,
+    ) -> Result<PlacedMove, String> {
+        let Some(cell) = self.cell.as_ref() else {
+            return Err(tw(W::NoBackup).to_owned());
+        };
+        let ray = crate::state::unit_ray(ray.origin, ray.dir)?;
+        let name = name.trim();
+        if !name.is_empty() {
+            // The same check as a station target's name (and every
+            // rename): a RAPID name, no reserved word or RW6 instruction,
+            // no word the task's modules already use.
+            let rules = crate::rename::Rules {
+                rapid: true,
+                path: false,
+            };
+            if let Some(problem) =
+                crate::rename::name_problem(name, "", rules, |n| !cell.name_free(n))
+            {
+                return Err(problem);
+            }
+        }
+        let (hit, snap) = self.snap_on_ray(ray, mode)?;
         let like = self.cell.as_ref().and_then(|c| {
             let near = match at {
                 InsertAt::Before(m) | InsertAt::After(m) => Some(m),
@@ -289,8 +372,12 @@ impl AppState {
         // The snap gives the tool's frame (Z into the surface): what a
         // robtarget holds.
         let tcp = turned_like(snap.pose, like);
-        let added = self.backup_add_target_at(at, style, tcp)?;
-        Ok((added, snap.point))
+        let added = self.backup_add_named_target_at(at, style, tcp, name)?;
+        Ok(PlacedMove {
+            added,
+            point: snap.point,
+            object: hit.object,
+        })
     }
 
     /// Move a backup routine's targets as one body: every world pose

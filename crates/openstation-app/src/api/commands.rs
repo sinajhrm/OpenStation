@@ -269,6 +269,39 @@ pub(super) static SPECS: &[Spec] = &[
         run: target_create,
     },
     Spec {
+        name: "target.snap",
+        summary: "Place a target on the first surface a line of sight meets, snapped as the Place tool snaps (a backup: as a move of a routine)",
+        params: &[
+            req("at", Kind::Vec3, "a world point on or near the surface, mm"),
+            opt(
+                "dir",
+                Kind::Vec3,
+                "the direction looked along, through at (default 0,0,-1: straight down)",
+            ),
+            opt(
+                "mode",
+                Kind::Choice(super::snapcmds::SNAP_WORDS),
+                "the snap for this target only (default: the snap mode set, see snap.mode)",
+            ),
+            opt("name", Kind::Text, "its name (default Target_N)"),
+            opt(
+                "wobj",
+                Kind::Text,
+                "a station: the work object it is expressed in (default: world)",
+            ),
+            opt(
+                "path",
+                Kind::Paths,
+                "a backup: the routine it is added to as a move (needed there)",
+            ),
+            BEFORE,
+            AFTER,
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::snapcmds::target_snap,
+    },
+    Spec {
         name: "target.flip",
         summary: "Turn targets half a turn about their own X (tool Z reversed)",
         params: &[req("targets", Kind::Targets, "the targets")],
@@ -957,6 +990,20 @@ pub(super) static SPECS: &[Spec] = &[
         edits: false,
         kind: CmdKind::Setting,
         run: settings_navigation,
+    },
+    Spec {
+        name: "snap.mode",
+        summary: "Where a placed target lands on the surface under it: a corner, an edge's midpoint, the face's centre, a circle's centre, or the point itself",
+        params: &[req(
+            "mode",
+            Kind::Choice(super::snapcmds::SNAP_WORDS),
+            "vertex (nearest corner of the face), edge (midpoint of its nearest edge), face (its centre), circle (centre of the nearest exact circle), free (the point itself)",
+        )],
+        edits: false,
+        // The Place tool's setting: not saved with the station, not an undo
+        // step. (The gizmo's snap steps are another thing: `tool.snap`.)
+        kind: CmdKind::Setting,
+        run: super::snapcmds::snap_mode,
     },
     Spec {
         name: "view.lines",
@@ -1799,7 +1846,7 @@ fn word(k: MotionKind) -> &'static str {
     }
 }
 
-fn show(v: DVec3) -> String {
+pub(super) fn show(v: DVec3) -> String {
     format!("[{}, {}, {}]", fixed(v.x, 2), fixed(v.y, 2), fixed(v.z, 2))
 }
 
@@ -2259,13 +2306,13 @@ fn motion_kind(a: &Args<'_>) -> Result<Option<bool>, ApiError> {
 
 /// Where new steps go in a path: a station step position (`None`: the
 /// end), or a backup's insertion place.
-enum Place {
+pub(super) enum Place {
     Station(Option<usize>),
     Cell(crate::imported::InsertAt),
 }
 
 /// `step=`, `before=` or `after=` for path `p` (default: its end).
-fn insert_place(s: &AppState, p: usize, a: &Args<'_>) -> Result<Place, ApiError> {
+pub(super) fn insert_place(s: &AppState, p: usize, a: &Args<'_>) -> Result<Place, ApiError> {
     let given = ["step", "before", "after"]
         .iter()
         .filter(|k| a.text(k).is_some())

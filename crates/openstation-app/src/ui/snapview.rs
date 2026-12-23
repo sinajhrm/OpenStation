@@ -314,9 +314,22 @@ impl OpenStationApp {
                     });
             });
         if let Some(m) = chosen {
-            self.automation.state.snap_mode = m;
-            self.snap_preview = None;
+            self.set_snap_mode(m);
         }
+    }
+
+    /// Choose the snap mode through the engine (`snap.mode`), as every snap
+    /// control of the window does (the snap bar, the ribbon, the Geometry
+    /// tab): it is shown in the Command line, and the preview under the
+    /// pointer is worked out again with the new mode.
+    pub(super) fn set_snap_mode(&mut self, mode: SnapMode) {
+        if self.automation.state.snap_mode == mode {
+            return;
+        }
+        let call = crate::api::Call::new("snap.mode").with("mode", crate::api::snap_word(mode));
+        // A refusal is shown in the status bar by `run_call`.
+        let _ = self.run_call(&call);
+        self.snap_preview = None;
     }
 }
 

@@ -29,9 +29,11 @@ mod inspect;
 mod measuring;
 mod refs;
 mod renaming;
+mod snapcmds;
 
 pub(crate) use refs::{glob, object_list};
 pub(crate) use renaming::{items as rename_items, plan as rename_preview};
+pub(crate) use snapcmds::word_of as snap_word;
 
 use crate::hook::AppAutomation;
 use glam::DVec3;

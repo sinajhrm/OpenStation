@@ -1635,7 +1635,7 @@ impl OpenStationApp {
             }
             Act::Measure => self.toggle_measure(),
             Act::Lines(a) => self.lines_act(a),
-            Act::Snap(m) => self.automation.state.snap_mode = m,
+            Act::Snap(m) => self.set_snap_mode(m),
             Act::Display(m) => self.set_global_display(m),
             Act::SpeedColors => self.trace_by_speed = !self.trace_by_speed,
             Act::Collisions => self.check_collisions(),

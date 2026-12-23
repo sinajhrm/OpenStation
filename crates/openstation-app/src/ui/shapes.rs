@@ -484,6 +484,10 @@ impl OpenStationApp {
         // Point to point.
         let mut start = false;
         let mut cancel = false;
+        // The snap mode is chosen through the engine (`snap.mode`), after
+        // the section is drawn.
+        let snap_now = self.automation.state.snap_mode;
+        let mut snap_chosen = None;
         egui::CollapsingHeader::new(tw(W::SectionPlace))
             .id_salt("geo_place")
             .default_open(true)
@@ -494,14 +498,17 @@ impl OpenStationApp {
                     .on_hover_text(tw(W::FaceToFaceHint));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr(Text::SnapLabel));
-                    let snap = &mut self.automation.state.snap_mode;
+                    let mut snap = snap_now;
                     egui::ComboBox::from_id_salt("geo_snap")
-                        .selected_text(Self::snap_label(*snap))
+                        .selected_text(Self::snap_label(snap))
                         .show_ui(ui, |ui| {
                             for mode in SnapMode::ALL {
-                                ui.selectable_value(snap, mode, Self::snap_label(mode));
+                                ui.selectable_value(&mut snap, mode, Self::snap_label(mode));
                             }
                         });
+                    if snap != snap_now {
+                        snap_chosen = Some(snap);
+                    }
                 });
                 match g.place {
                     PlacePick::Off => {
@@ -523,6 +530,9 @@ impl OpenStationApp {
                     }
                 }
             });
+        if let Some(mode) = snap_chosen {
+            self.set_snap_mode(mode);
+        }
         if start {
             self.work.geometry.place = PlacePick::From;
             self.status = tw(W::PlacePickFrom).to_owned();

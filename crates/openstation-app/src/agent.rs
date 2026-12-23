@@ -640,10 +640,8 @@ pub fn store_preview(app: &mut AppAutomation, call: Call, rows: Vec<String>) -> 
 /// Why the command cannot run (nothing changed anywhere).
 pub fn try_on_copy(app: &AppAutomation, call: &Call) -> Result<Changes, ApiError> {
     let before = Snapshot::take(&app.state);
-    let mut copy = AppAutomation::new(app.state.scratch());
-    copy.clip.clone_from(&app.clip);
-    copy.templates.clone_from(&app.templates);
-    copy.previews.clone_from(&app.previews);
+    // What a copy holds is decided in one place: `AppAutomation::trial_copy`.
+    let mut copy = app.trial_copy();
     let mut ctx = Ctx {
         app: &mut copy,
         settings: None,
@@ -1218,6 +1216,7 @@ mod tests {
             "frame.work",
             "select",
             "display.global",
+            "snap.mode",
             "copy",
             "measure",
             "preview",
@@ -1241,6 +1240,7 @@ mod tests {
             "object.show",
             "display.set",
             "display.show-only",
+            "target.snap",
         ] {
             let s = spec(name);
             assert!(tried_on_copy(s) && !is_reading(s), "{name}");
@@ -1343,6 +1343,97 @@ mod tests {
             ),
             Next::Run { .. }
         ));
+    }
+
+    #[test]
+    fn a_snapped_target_waits_for_the_user_and_the_snap_mode_does_not() {
+        // `target.snap` adds a target to the station: an AI client's call
+        // is tried on a copy and the user reads where the target lands.
+        // `snap.mode` is the Place tool's setting: it runs.
+        let mut app = AppAutomation::new(AppState::demo());
+        app.state.set_robot_joint(0, f64::to_radians(-90.0));
+        let before = Snapshot::take(&app.state);
+        let tool = tc(
+            "target_snap",
+            json!({"at": [1550, -40, 730], "mode": "edge", "name": "pEdge"}),
+        );
+        let row = "new target pEdge at (1600.0, -100.0, 730.0)";
+        let plan = Env {
+            mode: PermissionMode::Plan,
+            window: false,
+        };
+        let Next::Reply(ToolReply::Done(r)) = call(&mut app, &plan, &tool) else {
+            panic!("target_snap in Plan did not answer")
+        };
+        let s = r.structured.unwrap();
+        assert_eq!(s["applied"], false);
+        assert_eq!(s["changes"], json!([row]));
+        let win = Env {
+            mode: PermissionMode::Ask,
+            window: true,
+        };
+        let Next::Approve(a) = call(&mut app, &win, &tool) else {
+            panic!("target_snap in Ask did not ask")
+        };
+        assert_eq!(a.rows, [row.to_owned()]);
+        // The card shows where it would land.
+        assert_eq!(a.poses.len(), 1);
+        assert_eq!(
+            a.poses[0].translation,
+            glam::DVec3::new(1600.0, -100.0, 730.0)
+        );
+        // Deciding placed nothing.
+        assert_eq!(Snapshot::take(&app.state), before);
+        assert_eq!(app.state.journal.undo_len(), 0);
+        // The snap mode: a setting, run in every mode.
+        assert!(matches!(
+            call(&mut app, &plan, &tc("snap_mode", json!({"mode": "vertex"}))),
+            Next::Run { .. }
+        ));
+    }
+
+    #[test]
+    fn an_apply_is_tried_on_a_copy_that_holds_the_kept_previews() {
+        // `apply` is a change like any other, so in Plan mode (and in the
+        // window) it is tried on a copy first. The copy must hold the
+        // preview it applies, or the user would be told there is none.
+        let mut app = AppAutomation::new(AppState::demo());
+        let ask = Env {
+            mode: PermissionMode::Ask,
+            window: false,
+        };
+        let n = call(
+            &mut app,
+            &ask,
+            &tc("move", json!({"paths": "Path_10", "d": [0, 0, 50]})),
+        );
+        let Next::Reply(ToolReply::Done(r)) = n else {
+            panic!("{n:?}")
+        };
+        assert_eq!(r.structured.unwrap()["preview"], "p1");
+        let before = Snapshot::take(&app.state);
+        let plan = Env {
+            mode: PermissionMode::Plan,
+            window: false,
+        };
+        let n = call(&mut app, &plan, &tc("apply", json!({"id": "p1"})));
+        let Next::Reply(ToolReply::Done(r)) = n else {
+            panic!("{n:?}")
+        };
+        assert!(!r.is_error, "{r:?}");
+        let s = r.structured.unwrap();
+        assert_eq!(s["applied"], false);
+        let changes = s["changes"].as_array().unwrap();
+        assert!(
+            changes[0]
+                .as_str()
+                .unwrap()
+                .contains("move by (0.0, 0.0, 50.0) mm"),
+            "{changes:?}"
+        );
+        // Trying it applied nothing, and the preview is still kept.
+        assert_eq!(Snapshot::take(&app.state), before);
+        assert_eq!(app.previews.len(), 1);
     }
 
     #[test]

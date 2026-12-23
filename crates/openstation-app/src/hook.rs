@@ -16,15 +16,29 @@
 //! runs any runnable procedure of the cell. Everything a later milestone delivers
 //! answers with a precise `Unsupported` error naming that milestone;
 //! nothing is faked.
+//!
+//! M2's vocabulary (ADR-002 addendum): `SetDisplay` and `SetGlobalDisplay`
+//! end in the same [`AppState`] calls as the `display.set` and
+//! `display.global` commands, `SetSnapMode` sets what `snap.mode` sets, and
+//! `PlaceTargetOnRay` places a target as a click with the Place tool does
+//! ([`AppState::place_target_on_ray`]). The `Display` probe reports what
+//! the renderer is told to draw ([`crate::render::plan`]): the draw
+//! decision, never pixels.
 
+use crate::display::DisplayEdit;
 use crate::program::{self, Simulation};
+use crate::render::plan::{self, ObjectDraw};
 use crate::state::AppState;
 use automation_api::{
-    AutomationError, AutomationHook, BuildReport, EntityId, Pose, Probe, ProbeValue, Result,
-    SignalValue, SimulationReport, SimulationRequest, StationOp,
+    AutomationError, AutomationHook, BuildReport, DisplayChange, DisplayReport, DisplayStyle,
+    DrawnAs, EntityId, Pose, Probe, ProbeValue, Result, SignalValue, SimulationReport,
+    SimulationRequest, SnapStyle, StationOp,
 };
 use glam::{DQuat, DVec3};
+use station_model::scene::{DisplayMode, ObjectId, Rgba};
 use std::path::Path;
+use viewport::camera::Ray;
+use viewport::snap::SnapMode;
 
 /// Facade over the application state for scripted E2E driving.
 #[derive(Default)]
@@ -57,6 +71,31 @@ impl AppAutomation {
             previews: Vec::new(),
         }
     }
+
+    /// A copy to try a command on: nothing done to it reaches the station,
+    /// the window or a file (an AI client's change is run on one before the
+    /// user decides; [`crate::agent::try_on_copy`]).
+    ///
+    /// The one place that says what a trial copy holds. Every field is
+    /// written out, so a field added to [`AppAutomation`] later does not
+    /// compile until it is decided here:
+    ///
+    /// - `state`: a copy of the station or backup ([`AppState::scratch`]);
+    /// - `clip`, `templates`: copied, since a command may paste the clip or
+    ///   name a template;
+    /// - `previews`: copied, since `apply` is itself tried on a copy and
+    ///   must find the change it applies;
+    /// - `last_sim`: none: a trial is not a run of the program.
+    #[must_use]
+    pub fn trial_copy(&self) -> Self {
+        Self {
+            state: self.state.scratch(),
+            last_sim: None,
+            clip: self.clip.clone(),
+            templates: self.templates.clone(),
+            previews: self.previews.clone(),
+        }
+    }
 }
 
 fn unsupported(feature: &str, milestone: &str) -> AutomationError {
@@ -78,6 +117,82 @@ fn signal_out(v: f64) -> SignalValue {
         SignalValue::Digital(true)
     } else {
         SignalValue::Analog(v)
+    }
+}
+
+/// automation display style → the station's display mode.
+fn style_in(style: DisplayStyle) -> Result<DisplayMode> {
+    match style {
+        DisplayStyle::Shaded => Ok(DisplayMode::Shaded),
+        DisplayStyle::ShadedEdges => Ok(DisplayMode::ShadedEdges),
+        DisplayStyle::Wireframe => Ok(DisplayMode::Wireframe),
+        DisplayStyle::Points => Ok(DisplayMode::Points),
+        DisplayStyle::BoundingBox => Ok(DisplayMode::BoundingBox),
+        // The vocabulary is non-exhaustive: a style added later.
+        _ => Err(unsupported("this display style", "a later milestone")),
+    }
+}
+
+/// The station's display mode → automation display style.
+fn style_out(mode: DisplayMode) -> DisplayStyle {
+    match mode {
+        DisplayMode::Shaded => DisplayStyle::Shaded,
+        DisplayMode::ShadedEdges => DisplayStyle::ShadedEdges,
+        DisplayMode::Wireframe => DisplayStyle::Wireframe,
+        DisplayMode::Points => DisplayStyle::Points,
+        DisplayMode::BoundingBox => DisplayStyle::BoundingBox,
+    }
+}
+
+/// automation snap style → the viewport's snap mode.
+fn snap_in(style: SnapStyle) -> Result<SnapMode> {
+    match style {
+        SnapStyle::Vertex => Ok(SnapMode::Vertex),
+        SnapStyle::EdgeMidpoint => Ok(SnapMode::EdgeMidpoint),
+        SnapStyle::FaceOrigin => Ok(SnapMode::FaceOrigin),
+        SnapStyle::CircleCentre => Ok(SnapMode::CircleCentre),
+        SnapStyle::Free => Ok(SnapMode::Free),
+        // The vocabulary is non-exhaustive: a style added later.
+        _ => Err(unsupported("this snap style", "a later milestone")),
+    }
+}
+
+/// What the render plan draws for an object, as the automation API
+/// reports it.
+fn drawn_out(draw: ObjectDraw) -> DrawnAs {
+    let nothing = DrawnAs {
+        hidden: false,
+        fill: false,
+        edges: false,
+        points: false,
+        bounding_box: false,
+        transparent: false,
+    };
+    match draw {
+        ObjectDraw::Hidden => DrawnAs {
+            hidden: true,
+            ..nothing
+        },
+        // Shown, but there is no geometry to draw (a work object).
+        ObjectDraw::NoGeometry => nothing,
+        // The box is drawn as solid lines, whatever the opacity.
+        ObjectDraw::BoundingBox { .. } => DrawnAs {
+            bounding_box: true,
+            ..nothing
+        },
+        ObjectDraw::Mesh {
+            fill,
+            points,
+            edges,
+            opacity,
+            ..
+        } => DrawnAs {
+            fill,
+            edges,
+            points,
+            transparent: plan::is_transparent(opacity),
+            ..nothing
+        },
     }
 }
 
@@ -222,6 +337,99 @@ impl AppAutomation {
             }),
         }
     }
+
+    /// The object whose display an operation or probe names. A target has
+    /// no display of its own: naming one says so.
+    fn display_object(&self, id: &EntityId) -> Result<ObjectId> {
+        match self.resolve(id) {
+            Err(AutomationError::UnknownEntity { .. })
+                if self.state.target_by_name(&id.0).is_some()
+                    || self
+                        .state
+                        .cell
+                        .as_ref()
+                        .is_some_and(|c| c.build.target_by_name(&id.0).is_some()) =>
+            {
+                Err(AutomationError::InvalidState {
+                    reason: format!(
+                        "'{id}' is a target, and targets have no display mode, opacity or \
+                         colour — name a part, a fixture, a work object or the robot"
+                    ),
+                })
+            }
+            other => other,
+        }
+    }
+
+    /// The display change an operation asks for, checked, as the
+    /// application's own edit.
+    fn display_edit(
+        &self,
+        obj: ObjectId,
+        id: &EntityId,
+        change: DisplayChange,
+    ) -> Result<DisplayEdit> {
+        let refused = |why: String| AutomationError::InvalidState {
+            reason: format!("cannot change the display of '{id}': {why}"),
+        };
+        match change {
+            DisplayChange::Mode(style) => Ok(DisplayEdit::Mode(style_in(style)?)),
+            DisplayChange::Visible(visible) => Ok(DisplayEdit::Visible(visible)),
+            DisplayChange::Opacity(opacity) => {
+                // Checked as given: the narrowing to f32 below must not
+                // round a value just outside the range into it.
+                if !(0.0..=1.0).contains(&opacity) {
+                    return Err(refused(format!(
+                        "an opacity of {opacity} is not between 0 and 1 (0 is invisible, 1 is \
+                         solid)"
+                    )));
+                }
+                Ok(DisplayEdit::Opacity(opacity as f32))
+            }
+            DisplayChange::ColorRgbLinear(rgb) => {
+                if let Some(bad) = rgb.iter().find(|c| !(0.0..=1.0).contains(*c)) {
+                    return Err(refused(format!(
+                        "a colour value of {bad} is not between 0 and 1"
+                    )));
+                }
+                // The fourth channel is kept: what is drawn uses the opacity.
+                let alpha = self
+                    .state
+                    .station
+                    .object(obj)
+                    .map_or(1.0, |o| o.display.color.0[3]);
+                let [r, g, b] = rgb.map(|c| c as f32);
+                Ok(DisplayEdit::Color(Rgba([r, g, b, alpha])))
+            }
+            // The vocabulary is non-exhaustive: a change added later.
+            _ => Err(unsupported("this display change", "a later milestone")),
+        }
+    }
+
+    /// How an object is displayed and what the render plan draws for it.
+    fn display_report(&self, obj: ObjectId) -> Option<DisplayReport> {
+        let station = &self.state.station;
+        let object = station.object(obj)?;
+        let display = object.display;
+        // Selected and outlined as the window's draw loop decides them; the
+        // pointer is over nothing here.
+        let selected =
+            self.state.selected == Some(obj) || self.state.selection.objects.contains(&obj);
+        let outlined = object
+            .mesh
+            .and_then(|m| station.mesh(m))
+            .is_some_and(plan::outlined);
+        let drawn = drawn_out(plan::object_draw(station, obj, selected, false, outlined));
+        let Rgba([r, g, b, _]) = display.color;
+        Some(DisplayReport {
+            own_mode: style_out(display.mode),
+            effective_mode: style_out(station.effective_mode(obj)?),
+            visible: display.visible,
+            opacity: f64::from(display.opacity()),
+            color_rgb_linear: [r, g, b].map(f64::from),
+            drawn,
+        })
+    }
 }
 
 impl AutomationHook for AppAutomation {
@@ -348,6 +556,48 @@ impl AutomationHook for AppAutomation {
                 Ok(())
             }
             StationOp::SetSignal { .. } => Err(unsupported("signal forcing", "M4")),
+            StationOp::SetDisplay { id, change } => {
+                let obj = self.display_object(&id)?;
+                let edit = self.display_edit(obj, &id, change)?;
+                // What `display.set` calls: one undo step.
+                self.state
+                    .set_display(&[obj], edit, None)
+                    .map(|_| ())
+                    .map_err(|e| AutomationError::InvalidState {
+                        reason: format!("cannot change the display of '{id}': {e}"),
+                    })
+            }
+            StationOp::SetGlobalDisplay { mode } => {
+                let mode = mode.map(style_in).transpose()?;
+                // What `display.global` calls: a setting of the view.
+                self.state.set_global_display(mode);
+                Ok(())
+            }
+            StationOp::SetSnapMode { mode } => {
+                self.state.snap_mode = snap_in(mode)?;
+                Ok(())
+            }
+            StationOp::PlaceTargetOnRay {
+                name,
+                origin_mm,
+                direction,
+            } => {
+                let ray = Ray {
+                    origin: DVec3::from_array(origin_mm),
+                    dir: DVec3::from_array(direction),
+                };
+                // What a click with the Place tool calls after the ray
+                // through its pixel: one undo step.
+                self.state
+                    .place_target_on_ray(ray, name.as_deref())
+                    .map(|_| ())
+                    .map_err(|e| AutomationError::InvalidState {
+                        reason: format!(
+                            "no target was placed on the ray from {origin_mm:?} mm along \
+                             {direction:?}: {e}"
+                        ),
+                    })
+            }
             _ => Err(unsupported("this station operation", "a later milestone")),
         }
     }
@@ -527,6 +777,15 @@ impl AutomationHook for AppAutomation {
                 };
                 Ok(ProbeValue::Log(sim.report.log.clone()))
             }
+            Probe::Display(id) => {
+                let obj = self.display_object(id)?;
+                self.display_report(obj)
+                    .map(ProbeValue::Display)
+                    .ok_or_else(|| unknown(id))
+            }
+            Probe::GlobalDisplay => Ok(ProbeValue::GlobalDisplay(
+                self.state.station.global_mode.map(style_out),
+            )),
             _ => Err(unsupported("this probe", "a later milestone")),
         }
     }
@@ -787,6 +1046,399 @@ mod tests {
         let sim = crate::program::simulate(&direct.station, robot, &direct.program).unwrap();
         assert_eq!(report.log, sim.report.log);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn id(name: &str) -> EntityId {
+        EntityId(name.to_owned())
+    }
+
+    fn display(app: &AppAutomation, name: &str) -> DisplayReport {
+        match app.probe(&Probe::Display(id(name))).unwrap() {
+            ProbeValue::Display(report) => report,
+            other => panic!("expected a display report, got {other:?}"),
+        }
+    }
+
+    fn global(app: &AppAutomation) -> Option<DisplayStyle> {
+        match app.probe(&Probe::GlobalDisplay).unwrap() {
+            ProbeValue::GlobalDisplay(mode) => mode,
+            other => panic!("expected the global display mode, got {other:?}"),
+        }
+    }
+
+    fn set_display(app: &mut AppAutomation, name: &str, change: DisplayChange) {
+        app.perform(StationOp::SetDisplay {
+            id: id(name),
+            change,
+        })
+        .unwrap();
+    }
+
+    /// What is drawn, with only the named parts set.
+    fn drawn(fill: bool, edges: bool, points: bool, bounding_box: bool) -> DrawnAs {
+        DrawnAs {
+            hidden: false,
+            fill,
+            edges,
+            points,
+            bounding_box,
+            transparent: false,
+        }
+    }
+
+    #[test]
+    fn display_ops_round_trip_through_probes() {
+        let mut app = AppAutomation::new(AppState::demo());
+        let before = display(&app, "Plate");
+        assert_eq!(before.own_mode, DisplayStyle::Shaded);
+        assert_eq!(before.effective_mode, DisplayStyle::Shaded);
+        assert!(before.visible);
+        assert_eq!(before.opacity, 1.0);
+        assert_eq!(before.drawn, drawn(true, false, false, false));
+        assert_eq!(global(&app), None);
+
+        // Each mode: the probe reports it, and what the render plan draws.
+        let rows = [
+            (DisplayStyle::Shaded, drawn(true, false, false, false)),
+            (DisplayStyle::ShadedEdges, drawn(true, true, false, false)),
+            (DisplayStyle::Wireframe, drawn(false, true, false, false)),
+            (DisplayStyle::Points, drawn(false, false, true, false)),
+            (DisplayStyle::BoundingBox, drawn(false, false, false, true)),
+        ];
+        for (style, want) in rows {
+            set_display(&mut app, "Plate", DisplayChange::Mode(style));
+            let got = display(&app, "Plate");
+            assert_eq!(got.own_mode, style);
+            assert_eq!(got.effective_mode, style);
+            assert_eq!(got.drawn, want, "{style:?}");
+            // Only the plate changed.
+            assert_eq!(display(&app, "Table").own_mode, DisplayStyle::Shaded);
+        }
+
+        // A global mode decides what is drawn; the own mode stays.
+        app.perform(StationOp::SetGlobalDisplay {
+            mode: Some(DisplayStyle::Wireframe),
+        })
+        .unwrap();
+        assert_eq!(global(&app), Some(DisplayStyle::Wireframe));
+        let plate = display(&app, "Plate");
+        assert_eq!(plate.own_mode, DisplayStyle::BoundingBox);
+        assert_eq!(plate.effective_mode, DisplayStyle::Wireframe);
+        assert_eq!(plate.drawn, drawn(false, true, false, false));
+        let table = display(&app, "Table");
+        assert_eq!(table.own_mode, DisplayStyle::Shaded);
+        assert_eq!(table.effective_mode, DisplayStyle::Wireframe);
+        app.perform(StationOp::SetGlobalDisplay { mode: None })
+            .unwrap();
+        assert_eq!(global(&app), None);
+        assert_eq!(
+            display(&app, "Plate").effective_mode,
+            DisplayStyle::BoundingBox
+        );
+
+        // Hidden, see-through, coloured: read back exactly.
+        set_display(&mut app, "Plate", DisplayChange::Mode(DisplayStyle::Shaded));
+        set_display(&mut app, "Plate", DisplayChange::Visible(false));
+        let hidden = display(&app, "Plate");
+        assert!(!hidden.visible);
+        assert_eq!(
+            hidden.drawn,
+            DrawnAs {
+                hidden: true,
+                ..drawn(false, false, false, false)
+            }
+        );
+        set_display(&mut app, "Plate", DisplayChange::Visible(true));
+        set_display(&mut app, "Plate", DisplayChange::Opacity(0.5));
+        let glassy = display(&app, "Plate");
+        assert_eq!(glassy.opacity, 0.5);
+        assert_eq!(
+            glassy.drawn,
+            DrawnAs {
+                transparent: true,
+                ..drawn(true, false, false, false)
+            }
+        );
+        set_display(
+            &mut app,
+            "Plate",
+            DisplayChange::ColorRgbLinear([0.25, 0.5, 0.75]),
+        );
+        assert_eq!(display(&app, "Plate").color_rgb_linear, [0.25, 0.5, 0.75]);
+
+        // The ops are the application's own display edits: each change of
+        // the plate above is one undo step, and undo takes the last back.
+        // (Four modes of the loop changed something, Shaded did not; then
+        // back to Shaded, hidden, shown, the opacity and the colour.)
+        let steps = app.state.journal.undo_len();
+        assert_eq!(steps, 4 + 5);
+        assert!(app.state.undo().is_ok());
+        assert_eq!(
+            display(&app, "Plate").color_rgb_linear,
+            before.color_rgb_linear
+        );
+        // The global mode was never an undo step.
+        assert_eq!(app.state.journal.undo_len(), steps - 1);
+
+        // Refusals say what is wrong and change nothing.
+        let shown = display(&app, "Plate");
+        for (change, word) in [
+            (DisplayChange::Opacity(1.5), "between 0 and 1"),
+            (DisplayChange::Opacity(f64::NAN), "between 0 and 1"),
+            (
+                DisplayChange::ColorRgbLinear([0.1, -0.2, 0.3]),
+                "between 0 and 1",
+            ),
+        ] {
+            let err = app
+                .perform(StationOp::SetDisplay {
+                    id: id("Plate"),
+                    change,
+                })
+                .unwrap_err();
+            assert!(err.to_string().contains(word), "{change:?}: {err}");
+            assert!(err.to_string().contains("Plate"), "{change:?}: {err}");
+        }
+        assert_eq!(display(&app, "Plate"), shown);
+        // A target has no display; an unknown name is unknown.
+        let err = app.probe(&Probe::Display(id("Target_10"))).unwrap_err();
+        assert!(err.to_string().contains("is a target"), "got: {err}");
+        let err = app
+            .perform(StationOp::SetDisplay {
+                id: id("Target_10"),
+                change: DisplayChange::Visible(false),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("is a target"), "got: {err}");
+        let err = app.probe(&Probe::Display(id("nope"))).unwrap_err();
+        assert!(
+            matches!(err, AutomationError::UnknownEntity { .. }),
+            "got: {err}"
+        );
+        // The robot's links and a work object answer too (no geometry: the
+        // work object draws nothing here, and is not hidden).
+        assert_eq!(
+            display(&app, "IRB4600_link3").drawn,
+            drawn(true, false, false, false)
+        );
+        assert_eq!(
+            display(&app, "wobj_plate").drawn,
+            drawn(false, false, false, false)
+        );
+    }
+
+    #[test]
+    fn a_selected_object_reports_its_outline() {
+        // The probe answers what the window draws: the selection is
+        // outlined, so edges are drawn for a shaded part once selected.
+        let mut app = AppAutomation::new(AppState::demo());
+        assert!(!display(&app, "Plate").drawn.edges);
+        app.perform(StationOp::Select { id: id("Plate") }).unwrap();
+        assert!(display(&app, "Plate").drawn.edges);
+        assert!(!display(&app, "Table").drawn.edges);
+    }
+
+    #[test]
+    fn every_new_op_and_probe_is_wired() {
+        // `perform` and `probe` end in a catch-all that answers
+        // Unsupported, which would hide a variant nobody wired: each of
+        // M2's must answer something else.
+        let mut app = AppAutomation::new(AppState::demo());
+        // The arm aside, so nothing is between a ray from above and the
+        // plate.
+        app.state.set_robot_joint(0, f64::to_radians(-90.0));
+        let ops = [
+            StationOp::SetDisplay {
+                id: id("Plate"),
+                change: DisplayChange::Mode(DisplayStyle::Wireframe),
+            },
+            StationOp::SetDisplay {
+                id: id("Plate"),
+                change: DisplayChange::Visible(true),
+            },
+            StationOp::SetDisplay {
+                id: id("Plate"),
+                change: DisplayChange::Opacity(0.25),
+            },
+            StationOp::SetDisplay {
+                id: id("Plate"),
+                change: DisplayChange::ColorRgbLinear([0.1, 0.2, 0.3]),
+            },
+            StationOp::SetGlobalDisplay {
+                mode: Some(DisplayStyle::Points),
+            },
+            StationOp::SetGlobalDisplay { mode: None },
+            StationOp::SetSnapMode {
+                mode: SnapStyle::FaceOrigin,
+            },
+            StationOp::PlaceTargetOnRay {
+                name: None,
+                origin_mm: [1600.0, 0.0, 5000.0],
+                direction: [0.0, 0.0, -1.0],
+            },
+        ];
+        for op in ops {
+            let what = format!("{op:?}");
+            let result = app.perform(op);
+            assert!(result.is_ok(), "{what}: {result:?}");
+        }
+        for probe in [Probe::Display(id("Plate")), Probe::GlobalDisplay] {
+            let result = app.probe(&probe);
+            assert!(result.is_ok(), "{probe:?}: {result:?}");
+        }
+        // Every display and snap style is wired, each to its own mode.
+        let modes = [
+            (DisplayStyle::Shaded, DisplayMode::Shaded),
+            (DisplayStyle::ShadedEdges, DisplayMode::ShadedEdges),
+            (DisplayStyle::Wireframe, DisplayMode::Wireframe),
+            (DisplayStyle::Points, DisplayMode::Points),
+            (DisplayStyle::BoundingBox, DisplayMode::BoundingBox),
+        ];
+        assert_eq!(modes.map(|m| m.1), DisplayMode::ALL);
+        for (style, mode) in modes {
+            app.perform(StationOp::SetGlobalDisplay { mode: Some(style) })
+                .unwrap();
+            assert_eq!(app.state.station.global_mode, Some(mode));
+            assert_eq!(global(&app), Some(style));
+        }
+        let snaps = [
+            (SnapStyle::Vertex, SnapMode::Vertex),
+            (SnapStyle::EdgeMidpoint, SnapMode::EdgeMidpoint),
+            (SnapStyle::FaceOrigin, SnapMode::FaceOrigin),
+            (SnapStyle::CircleCentre, SnapMode::CircleCentre),
+            (SnapStyle::Free, SnapMode::Free),
+        ];
+        assert_eq!(snaps.map(|s| s.1), SnapMode::ALL);
+        for (style, mode) in snaps {
+            app.perform(StationOp::SetSnapMode { mode: style }).unwrap();
+            assert_eq!(app.state.snap_mode, mode);
+        }
+    }
+
+    #[test]
+    fn a_target_is_placed_on_a_ray_through_the_hook() {
+        let mut app = AppAutomation::new(AppState::demo());
+        app.state.set_robot_joint(0, f64::to_radians(-90.0));
+        app.perform(StationOp::SetSnapMode {
+            mode: SnapStyle::EdgeMidpoint,
+        })
+        .unwrap();
+        // The direction need not be unit length.
+        app.perform(StationOp::PlaceTargetOnRay {
+            name: Some("pEdge".to_owned()),
+            origin_mm: [1550.0, -40.0, 5000.0],
+            direction: [0.0, 0.0, -250.0],
+        })
+        .unwrap();
+        let ProbeValue::Pose(pose) = app.probe(&Probe::EntityPose(id("pEdge"))).unwrap() else {
+            panic!("EntityPose answered with the wrong variant");
+        };
+        assert_eq!(pose.translation_mm, [1600.0, -100.0, 730.0]);
+        assert_eq!(app.state.journal.undo_len(), 1, "one undo step");
+
+        // Refusals name the ray and say why; nothing is added.
+        let targets = app.state.station.targets().len();
+        let cases = [
+            (
+                Some("pEdge"),
+                [1550.0, -40.0, 5000.0],
+                [0.0, 0.0, -1.0],
+                "already used",
+            ),
+            (None, [1550.0, -40.0, 5000.0], [0.0, 0.0, 0.0], "no length"),
+            (
+                None,
+                [1550.0, -40.0, 5000.0],
+                [0.0, f64::NAN, -1.0],
+                "not a number",
+            ),
+            (
+                None,
+                [f64::INFINITY, -40.0, 5000.0],
+                [0.0, 0.0, -1.0],
+                "not a number",
+            ),
+            // Up and away from everything.
+            (None, [1550.0, -40.0, 5000.0], [0.0, 0.0, 1.0], "No surface"),
+        ];
+        for (name, origin_mm, direction, word) in cases {
+            let err = app
+                .perform(StationOp::PlaceTargetOnRay {
+                    name: name.map(str::to_owned),
+                    origin_mm,
+                    direction,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, AutomationError::InvalidState { .. }),
+                "{err:?}"
+            );
+            let text = err.to_string();
+            assert!(text.contains(word), "{word}: {text}");
+            assert!(text.contains("no target was placed on the ray"), "{text}");
+        }
+        assert_eq!(app.state.station.targets().len(), targets);
+        assert_eq!(app.state.journal.undo_len(), 1);
+    }
+
+    #[test]
+    fn trial_copy_carries_templates_clip_and_kept_previews_only() {
+        use crate::api::{Call, Ctx, run};
+        let mut app = AppAutomation::new(AppState::demo());
+        let engine = |app: &mut AppAutomation, line: &str| {
+            let mut ctx = Ctx {
+                app,
+                settings: None,
+            };
+            run(&mut ctx, &Call::parse(line).unwrap()).unwrap()
+        };
+        // Something in every field: a simulation, a clip, a template, a
+        // kept preview (made last: it is for the station as it then is).
+        app.simulate(&SimulationRequest {
+            entry: "main".to_owned(),
+            timeout_s: 30.0,
+        })
+        .unwrap();
+        engine(&mut app, "copy targets=Target_10");
+        app.templates
+            .push(crate::process::ProcessTemplate::plasma_example());
+        engine(
+            &mut app,
+            "preview command=\"move targets=Target_10 d=0,0,5\"",
+        );
+        assert!(app.clip.is_some() && app.last_sim.is_some());
+        assert_eq!((app.templates.len(), app.previews.len()), (1, 1));
+
+        let mut copy = app.trial_copy();
+        // The clip and the templates come along: a command tried on the
+        // copy may paste or name one.
+        assert_eq!(
+            copy.clip.as_ref().map(|c| c.text.as_str()),
+            app.clip.as_ref().map(|c| c.text.as_str())
+        );
+        assert_eq!(copy.templates, app.templates);
+        // The kept previews too: `apply` is itself tried on a copy.
+        assert_eq!(copy.previews, app.previews);
+        // The last simulation does not: a trial is not a run.
+        assert!(copy.last_sim.is_none());
+        // The state is a copy of the station as it is.
+        assert_eq!(
+            crate::agent::Snapshot::take(&copy.state),
+            crate::agent::Snapshot::take(&app.state)
+        );
+
+        // Nothing done to the copy reaches the original.
+        let before = crate::agent::Snapshot::take(&app.state);
+        let undo_before = app.state.journal.undo_len();
+        engine(&mut copy, "apply id=p1");
+        engine(&mut copy, "paste");
+        copy.templates.clear();
+        copy.clip = None;
+        assert_ne!(crate::agent::Snapshot::take(&copy.state), before);
+        assert_eq!(crate::agent::Snapshot::take(&app.state), before);
+        assert_eq!(app.state.journal.undo_len(), undo_before);
+        assert_eq!((app.templates.len(), app.previews.len()), (1, 1));
+        assert!(app.clip.is_some() && app.last_sim.is_some());
     }
 
     #[test]

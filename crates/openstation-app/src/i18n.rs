@@ -1501,7 +1501,7 @@ work_texts! {
     RapidComment => "Targets of {}, made from part edges in OpenStation",
     BackupPathLog => "added PROC {} ({} moves) made from part edges",
     // Paths of an opened backup.
-    NoSurfaceHere => "No surface under the pointer to put a target on.",
+    NoSurfaceHere => "No surface there to put a target on (a hidden part is not hit).",
     PickAPath => "Pick a path",
     PathPickHint => "Pick a path above, click one in the Browser, or add one with + Path. Its moves can then be added, taught, reordered, removed, reversed and moved as a whole.",
     NewPathBackupHint => "Add an empty procedure to the module (Ctrl+Shift+N); add a call to it from main to run it there",
@@ -3005,6 +3005,12 @@ work_texts! {
     DisplayBadColor => "A colour value of {} is not between 0 and 1.",
     DisplayShowOnlyNothing => "Name at least one part to show only it.",
     DisplayGlobalTip => "How every part is drawn. As set: each part in its own display mode (Properties, Display).",
+    // A target placed where a line meets a surface (target.snap, the test
+    // hook's PlaceTargetOnRay), and the snap mode (snap.mode).
+    RayBadOrigin => "The point ({}) has a value that is not a number.",
+    RayNoDirection => "The direction ({}) has no length, or a value that is not a number: give one such as 0,0,-1 (straight down).",
+    PlaceRayBackup => "A backup is open: a new target there belongs to a routine. Use target.snap with path=<routine> to add it as a move.",
+    NoCircleOn => "{} has no exact circles (hole rims) to take a centre from: choose another snap mode, or a part with exact CAD circles.",
 }
 #[cfg(test)]
 mod tests {

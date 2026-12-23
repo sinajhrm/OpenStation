@@ -422,7 +422,7 @@ mod tests {
     fn a_move_on_a_copy_is_seen_and_the_station_stays() {
         let app = crate::hook::AppAutomation::new(AppState::demo());
         let before = Snapshot::take(&app.state);
-        let mut copy = crate::hook::AppAutomation::new(app.state.scratch());
+        let mut copy = app.trial_copy();
         let mut ctx = Ctx {
             app: &mut copy,
             settings: None,
@@ -457,7 +457,7 @@ mod tests {
         // the change card, not run as if nothing changed.
         let app = crate::hook::AppAutomation::new(AppState::demo());
         let before = Snapshot::take(&app.state);
-        let mut copy = crate::hook::AppAutomation::new(app.state.scratch());
+        let mut copy = app.trial_copy();
         let on_copy = |copy: &mut crate::hook::AppAutomation, line: &str| {
             let mut ctx = Ctx {
                 app: copy,
@@ -514,7 +514,7 @@ mod tests {
             let mut app = crate::hook::AppAutomation::new(state.scratch());
             app.state.selected = Some(hidden);
             let before = Snapshot::take(&app.state);
-            let mut copy = crate::hook::AppAutomation::new(app.state.scratch());
+            let mut copy = app.trial_copy();
             let mut ctx = Ctx {
                 app: &mut copy,
                 settings: None,
@@ -527,7 +527,7 @@ mod tests {
         // Both at once: one row for the two.
         let app = crate::hook::AppAutomation::new(state.scratch());
         let before = Snapshot::take(&app.state);
-        let mut copy = crate::hook::AppAutomation::new(app.state.scratch());
+        let mut copy = app.trial_copy();
         let mut ctx = Ctx {
             app: &mut copy,
             settings: None,

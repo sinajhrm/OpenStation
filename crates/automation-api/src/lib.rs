@@ -28,6 +28,10 @@
 //!
 //! v0, designed in M0 ahead of its first real consumer (M2's E2E suite).
 //! Until M2 locks it, surface changes go through `docs/decisions.md`.
+//! M2 added, without changing anything that existed (ADR-002 addendum):
+//! display operations and probes ([`DisplayChange`], [`DisplayReport`]),
+//! the snap mode ([`SnapStyle`]) and placing a target where a ray meets a
+//! surface ([`StationOp::PlaceTargetOnRay`]).
 //! Traceability: [`SimulationReport`] mirrors the north-star assertions
 //! (`docs/north-star.md`): final joint state, ordered I/O trace, cycle time,
 //! deterministic execution log.
@@ -72,6 +76,89 @@ pub enum SignalValue {
     Analog(f64),
 }
 
+/// How an object's geometry is displayed (the station's display modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DisplayStyle {
+    /// Filled, lit surfaces.
+    Shaded,
+    /// Filled surfaces with their edges drawn over them.
+    ShadedEdges,
+    /// Edges only.
+    Wireframe,
+    /// Vertices only.
+    Points,
+    /// The bounding box in place of the geometry.
+    BoundingBox,
+}
+
+/// One change to how an object is displayed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum DisplayChange {
+    /// Its own display mode (a global mode, when one is set, still decides
+    /// what is drawn).
+    Mode(DisplayStyle),
+    /// Shown (`true`) or hidden.
+    Visible(bool),
+    /// Opacity, 0 (invisible) to 1 (solid).
+    Opacity(f64),
+    /// Colour as linear (not gamma-encoded) red, green, blue, each 0 to 1.
+    ColorRgbLinear([f64; 3]),
+}
+
+/// Where on the picked geometry a placed target lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SnapStyle {
+    /// The nearest corner of the face under the hit.
+    Vertex,
+    /// The midpoint of the nearest edge of the face under the hit.
+    EdgeMidpoint,
+    /// The centre of the face under the hit.
+    FaceOrigin,
+    /// The exact centre of the nearest circular edge (exact CAD parts).
+    CircleCentre,
+    /// The hit point itself.
+    Free,
+}
+
+/// What is drawn for an object: the draw decision the renderer follows, as
+/// domain data. Never pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawnAs {
+    /// Nothing is drawn: the object is hidden.
+    pub hidden: bool,
+    /// Filled surfaces are drawn.
+    pub fill: bool,
+    /// Edges are drawn.
+    pub edges: bool,
+    /// Vertices are drawn as points.
+    pub points: bool,
+    /// The bounding box is drawn in place of the geometry.
+    pub bounding_box: bool,
+    /// The geometry is drawn see-through (blended).
+    pub transparent: bool,
+}
+
+/// An object's display state — the answer to [`Probe::Display`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayReport {
+    /// The object's own display mode.
+    pub own_mode: DisplayStyle,
+    /// The mode it is drawn in: the global mode when one is set, else its
+    /// own.
+    pub effective_mode: DisplayStyle,
+    /// Shown (`true`) or hidden.
+    pub visible: bool,
+    /// Opacity, 0 (invisible) to 1 (solid).
+    pub opacity: f64,
+    /// Colour as linear red, green, blue, each 0 to 1.
+    pub color_rgb_linear: [f64; 3],
+    /// What is drawn for it now.
+    pub drawn: DrawnAs,
+}
+
 /// A scripted operation performed on the loaded station — the "user action"
 /// side of an E2E scenario's `WHEN`.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +190,36 @@ pub enum StationOp {
         /// Entity to select.
         id: EntityId,
     },
+    /// Change how one object is displayed (one undo step in the
+    /// application).
+    SetDisplay {
+        /// The object.
+        id: EntityId,
+        /// What changes.
+        change: DisplayChange,
+    },
+    /// Draw every object in one display mode, whatever its own; `None`
+    /// goes back to each object's own mode.
+    SetGlobalDisplay {
+        /// The mode for every object, or `None`.
+        mode: Option<DisplayStyle>,
+    },
+    /// Choose where a placed target lands on the geometry under it.
+    SetSnapMode {
+        /// The snap mode.
+        mode: SnapStyle,
+    },
+    /// Cast a ray and place a target where the current snap mode puts it
+    /// on the first visible surface the ray meets, as a click with the
+    /// target-placing tool does.
+    PlaceTargetOnRay {
+        /// The new target's name; `None` takes the next free default name.
+        name: Option<String>,
+        /// Ray origin in world coordinates, millimetres.
+        origin_mm: [f64; 3],
+        /// Ray direction in world coordinates; it need not be unit length.
+        direction: [f64; 3],
+    },
 }
 
 /// A read-only query over application state — the "assertion" side of an E2E
@@ -120,6 +237,10 @@ pub enum Probe {
     ExecutionLog,
     /// Names of all entities currently in the station.
     EntityList,
+    /// How an object is displayed and what is drawn for it.
+    Display(EntityId),
+    /// The global display mode, if one is set.
+    GlobalDisplay,
 }
 
 /// The answer to a [`Probe`]; variants correspond one-to-one.
@@ -136,6 +257,11 @@ pub enum ProbeValue {
     Log(Vec<String>),
     /// Answer to [`Probe::EntityList`].
     Entities(Vec<EntityId>),
+    /// Answer to [`Probe::Display`].
+    Display(DisplayReport),
+    /// Answer to [`Probe::GlobalDisplay`]: `None` when every object is
+    /// drawn in its own mode.
+    GlobalDisplay(Option<DisplayStyle>),
 }
 
 /// How a simulation run should be executed.
@@ -360,6 +486,64 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("load_station"), "unhelpful message: {msg}");
+    }
+
+    #[test]
+    fn an_older_hook_answers_the_m2_vocabulary_without_a_change() {
+        // The M2 additions are new variants of non-exhaustive enums: a hook
+        // written before them (FakeApp is untouched) still compiles, and
+        // says so for a probe it does not know.
+        let mut app = FakeApp::default();
+        app.load_station(Path::new("sample.station")).unwrap();
+        let plate = EntityId("Plate".to_owned());
+        for op in [
+            StationOp::SetDisplay {
+                id: plate.clone(),
+                change: DisplayChange::Mode(DisplayStyle::Wireframe),
+            },
+            StationOp::SetGlobalDisplay { mode: None },
+            StationOp::SetSnapMode {
+                mode: SnapStyle::EdgeMidpoint,
+            },
+            StationOp::PlaceTargetOnRay {
+                name: Some("p1".to_owned()),
+                origin_mm: [0.0, 0.0, 1000.0],
+                direction: [0.0, 0.0, -1.0],
+            },
+        ] {
+            // Plain data: an operation can be kept, copied and compared.
+            assert_eq!(op.clone(), op);
+            app.perform(op).unwrap();
+        }
+        for probe in [Probe::Display(plate), Probe::GlobalDisplay] {
+            let err = app.probe(&probe).unwrap_err();
+            assert!(
+                matches!(err, AutomationError::Unsupported { .. }),
+                "{probe:?}: {err}"
+            );
+        }
+        // The answers are plain data too.
+        let drawn = DrawnAs {
+            hidden: false,
+            fill: true,
+            edges: false,
+            points: false,
+            bounding_box: false,
+            transparent: true,
+        };
+        let report = DisplayReport {
+            own_mode: DisplayStyle::Shaded,
+            effective_mode: DisplayStyle::Points,
+            visible: true,
+            opacity: 0.5,
+            color_rgb_linear: [0.25, 0.5, 0.75],
+            drawn,
+        };
+        assert_eq!(ProbeValue::Display(report), ProbeValue::Display(report));
+        assert_ne!(
+            ProbeValue::GlobalDisplay(Some(DisplayStyle::Points)),
+            ProbeValue::GlobalDisplay(None)
+        );
     }
 
     #[test]

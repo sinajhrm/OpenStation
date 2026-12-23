@@ -131,6 +131,315 @@ fn sc_m2_03_targets_snap_exactly_to_step_hole_centres() {
     assert_eq!(placed.len(), 4);
 }
 
+fn display_of(app: &dyn AutomationHook, name: &str) -> automation_api::DisplayReport {
+    let ProbeValue::Display(report) = app
+        .probe(&Probe::Display(EntityId(name.to_owned())))
+        .unwrap()
+    else {
+        panic!("Display answered with the wrong variant");
+    };
+    report
+}
+
+fn global_display(app: &dyn AutomationHook) -> Option<automation_api::DisplayStyle> {
+    let ProbeValue::GlobalDisplay(mode) = app.probe(&Probe::GlobalDisplay).unwrap() else {
+        panic!("GlobalDisplay answered with the wrong variant");
+    };
+    mode
+}
+
+fn set_display(app: &mut dyn AutomationHook, name: &str, change: automation_api::DisplayChange) {
+    app.perform(StationOp::SetDisplay {
+        id: EntityId(name.to_owned()),
+        change,
+    })
+    .unwrap();
+}
+
+/// SetSnapMode, then PlaceTargetOnRay straight down from z = 5000 mm at
+/// world (x, y).
+fn place_from_above(
+    app: &mut dyn AutomationHook,
+    snap: automation_api::SnapStyle,
+    name: &str,
+    x: f64,
+    y: f64,
+) {
+    app.perform(StationOp::SetSnapMode { mode: snap }).unwrap();
+    app.perform(StationOp::PlaceTargetOnRay {
+        name: Some(name.to_owned()),
+        origin_mm: [x, y, 5000.0],
+        direction: [0.0, 0.0, -1.0],
+    })
+    .unwrap();
+}
+
+#[test]
+fn sc_m2_13_display_modes_toggle_and_three_snaps_give_exact_poses() {
+    use automation_api::{DisplayChange, DisplayStyle, DrawnAs, SnapStyle};
+    use glam::{DQuat, DVec2, DVec3};
+    use openstation_app::api::{self, Call, Ctx};
+    use openstation_app::state::ClickTool;
+    use viewport::camera::ViewPreset;
+
+    // What each mode draws for a part that is neither selected nor under
+    // the pointer.
+    let nothing = DrawnAs {
+        hidden: false,
+        fill: false,
+        edges: false,
+        points: false,
+        bounding_box: false,
+        transparent: false,
+    };
+    let modes = [
+        (
+            DisplayStyle::Shaded,
+            DrawnAs {
+                fill: true,
+                ..nothing
+            },
+        ),
+        (
+            DisplayStyle::ShadedEdges,
+            DrawnAs {
+                fill: true,
+                edges: true,
+                ..nothing
+            },
+        ),
+        (
+            DisplayStyle::Wireframe,
+            DrawnAs {
+                edges: true,
+                ..nothing
+            },
+        ),
+        (
+            DisplayStyle::Points,
+            DrawnAs {
+                points: true,
+                ..nothing
+            },
+        ),
+        (
+            DisplayStyle::BoundingBox,
+            DrawnAs {
+                bounding_box: true,
+                ..nothing
+            },
+        ),
+    ];
+    let drawn_in = |style: DisplayStyle| {
+        modes
+            .iter()
+            .find(|(s, _)| *s == style)
+            .map(|(_, d)| *d)
+            .unwrap()
+    };
+
+    // GIVEN the demo station saved to a file and loaded through the hook,
+    // the robot jogged aside so that nothing is between a ray from above
+    // and the plate.
+    let dir = scratch("sc-m2-13");
+    let path = dir.join("demo.ostation");
+    archive::save_file(&AppState::demo(), &path).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&path).unwrap();
+    app.perform(StationOp::SetJointValues {
+        id: EntityId("IRB4600".to_owned()),
+        joints: JointValues(vec![-90.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    })
+    .unwrap();
+    let plate_at_first = display_of(&app, "Plate");
+    let table_at_first = display_of(&app, "Table");
+    assert_eq!(plate_at_first.own_mode, DisplayStyle::Shaded);
+    assert_eq!(table_at_first.own_mode, DisplayStyle::Shaded);
+    assert_eq!(global_display(&app), None);
+
+    // WHEN the plate takes each display mode of its own
+    // THEN it reports that mode as its own and as drawn, with what the
+    // renderer is told to draw; the table stays as it was.
+    for (mode, drawn) in modes {
+        set_display(&mut app, "Plate", DisplayChange::Mode(mode));
+        let plate = display_of(&app, "Plate");
+        assert_eq!(plate.own_mode, mode);
+        assert_eq!(plate.effective_mode, mode);
+        assert_eq!(plate.drawn, drawn, "{mode:?}");
+        assert_eq!(display_of(&app, "Table"), table_at_first, "{mode:?}");
+    }
+
+    // WHEN a global mode is set, each in turn
+    // THEN the plate and the table are both drawn in it and keep their own
+    // modes; without one they are drawn in their own again.
+    set_display(
+        &mut app,
+        "Plate",
+        DisplayChange::Mode(DisplayStyle::Wireframe),
+    );
+    for (mode, drawn) in modes {
+        app.perform(StationOp::SetGlobalDisplay { mode: Some(mode) })
+            .unwrap();
+        assert_eq!(global_display(&app), Some(mode));
+        let plate = display_of(&app, "Plate");
+        let table = display_of(&app, "Table");
+        assert_eq!(plate.effective_mode, mode);
+        assert_eq!(table.effective_mode, mode);
+        assert_eq!(plate.own_mode, DisplayStyle::Wireframe, "{mode:?}");
+        assert_eq!(table.own_mode, DisplayStyle::Shaded, "{mode:?}");
+        assert_eq!(plate.drawn, drawn, "{mode:?}");
+        assert_eq!(table.drawn, drawn, "{mode:?}");
+    }
+    app.perform(StationOp::SetGlobalDisplay { mode: None })
+        .unwrap();
+    assert_eq!(global_display(&app), None);
+    let plate = display_of(&app, "Plate");
+    assert_eq!(plate.effective_mode, DisplayStyle::Wireframe);
+    assert_eq!(plate.drawn, drawn_in(DisplayStyle::Wireframe));
+    assert_eq!(display_of(&app, "Table"), table_at_first);
+    set_display(&mut app, "Plate", DisplayChange::Mode(DisplayStyle::Shaded));
+    assert_eq!(display_of(&app, "Plate"), plate_at_first);
+
+    // WHEN the plate is hidden
+    // THEN nothing is drawn for it, and a free target cast at its middle
+    // lands on the table under it (z = 720): what is hidden is not hit.
+    set_display(&mut app, "Plate", DisplayChange::Visible(false));
+    let hidden = display_of(&app, "Plate");
+    assert!(!hidden.visible);
+    assert_eq!(
+        hidden.drawn,
+        DrawnAs {
+            hidden: true,
+            ..nothing
+        }
+    );
+    place_from_above(&mut app, SnapStyle::Free, "pUnder", 1600.0, 0.0);
+    let under = DVec3::from_array(world_translation(&app, "pUnder"));
+    assert!(
+        (under - DVec3::new(1600.0, 0.0, 720.0)).length() < 1e-9,
+        "{under}"
+    );
+    set_display(&mut app, "Plate", DisplayChange::Visible(true));
+    assert_eq!(display_of(&app, "Plate"), plate_at_first);
+
+    // WHEN its opacity is 0.5, and its colour is changed
+    // THEN it is drawn see-through, and both read back exactly.
+    set_display(&mut app, "Plate", DisplayChange::Opacity(0.5));
+    let glassy = display_of(&app, "Plate");
+    assert_eq!(glassy.opacity, 0.5);
+    assert_eq!(
+        glassy.drawn,
+        DrawnAs {
+            transparent: true,
+            ..drawn_in(DisplayStyle::Shaded)
+        }
+    );
+    set_display(&mut app, "Plate", DisplayChange::Opacity(1.0));
+    set_display(
+        &mut app,
+        "Plate",
+        DisplayChange::ColorRgbLinear([0.25, 0.5, 0.75]),
+    );
+    assert_eq!(
+        display_of(&app, "Plate").color_rgb_linear,
+        [0.25, 0.5, 0.75]
+    );
+    set_display(
+        &mut app,
+        "Plate",
+        DisplayChange::ColorRgbLinear(plate_at_first.color_rgb_linear),
+    );
+    assert_eq!(display_of(&app, "Plate"), plate_at_first);
+
+    // WHEN three targets are placed on the plate's top face (300 x 200 at
+    // z = 730, corner at world (1450, -100)) with three snap modes
+    // THEN each is where its snap mode puts it. Vertex: the corner nearest
+    // local (20, 15). Edge midpoint: local (100, 60) is 60 mm from the
+    // y = 0 edge of the outline and 5.5 mm from the diagonal the mesh
+    // splits the face along, so the midpoint is the edge's, (150, 0), not
+    // the diagonal's. Face origin: the face's centre.
+    let rays = [
+        (SnapStyle::Vertex, "pVertex", 1470.0, -85.0),
+        (SnapStyle::EdgeMidpoint, "pEdge", 1550.0, -40.0),
+        (SnapStyle::FaceOrigin, "pFace", 1700.0, 50.0),
+    ];
+    for (snap, name, x, y) in rays {
+        place_from_above(&mut app, snap, name, x, y);
+    }
+    // Exact to the last bit: a corner, and half of a whole number.
+    assert_eq!(world_translation(&app, "pVertex"), [1450.0, -100.0, 730.0]);
+    assert_eq!(world_translation(&app, "pEdge"), [1600.0, -100.0, 730.0]);
+    // The centre is a mean of the face's triangles: within 1e-9 mm.
+    let face = DVec3::from_array(world_translation(&app, "pFace"));
+    assert!(
+        (face - DVec3::new(1600.0, 0.0, 730.0)).length() < 1e-9,
+        "{face}"
+    );
+    // Each target is the tool's frame: Z into the plate, X along world X.
+    let tool_axes = |app: &dyn AutomationHook, name: &str| {
+        let ProbeValue::Pose(p) = app
+            .probe(&Probe::EntityPose(EntityId(name.to_owned())))
+            .unwrap()
+        else {
+            panic!("EntityPose answered with the wrong variant");
+        };
+        let [w, x, y, z] = p.rotation_wxyz;
+        let q = DQuat::from_xyzw(x, y, z, w);
+        (q * DVec3::X, q * DVec3::Z)
+    };
+    for (_, name, _, _) in rays {
+        let (tool_x, tool_z) = tool_axes(&app, name);
+        assert!((tool_z - DVec3::NEG_Z).length() < 1e-12, "{name}: {tool_z}");
+        assert!((tool_x - DVec3::X).length() < 1e-12, "{name}: {tool_x}");
+    }
+
+    // AND a click with the Place tool on the pixel each ray point projects
+    // to, through the fitted Top view, gives the identical pose: the click
+    // and the hook's ray share everything after the ray. (The one step
+    // that reaches past the hook: it has no pixels.)
+    let size = DVec2::new(1280.0, 800.0);
+    app.state.tool = ClickTool::PlaceTarget;
+    app.state.camera.set_preset(ViewPreset::Top);
+    let plate_id = app.state.object_by_name("Plate").unwrap();
+    let bounds = app.state.station.world_bounds(plate_id).unwrap();
+    app.state.camera.fit(bounds, size.x / size.y);
+    for (snap, name, x, y) in rays {
+        app.perform(StationOp::SetSnapMode { mode: snap }).unwrap();
+        let pixel = app
+            .state
+            .camera
+            .project(DVec3::new(x, y, 730.0), size)
+            .unwrap();
+        let clicked = app.state.click_place_target(pixel, size).unwrap();
+        assert_eq!(
+            world_translation(&app, &clicked.name),
+            world_translation(&app, name),
+            "{name}"
+        );
+        let (click_x, click_z) = tool_axes(&app, &clicked.name);
+        let (ray_x, ray_z) = tool_axes(&app, name);
+        assert!((click_x - ray_x).length() < 1e-12, "{name}");
+        assert!((click_z - ray_z).length() < 1e-12, "{name}");
+    }
+
+    // AND a display change is one undo step (the hook has no undo
+    // operation: the engine's, on the same application).
+    let engine = |app: &mut AppAutomation, line: &str| {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap()).unwrap()
+    };
+    let steps = app.state.journal.undo_len();
+    engine(&mut app, "display.set objects=Plate mode=wireframe");
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+    assert_eq!(display_of(&app, "Plate").own_mode, DisplayStyle::Wireframe);
+    engine(&mut app, "undo");
+    assert_eq!(display_of(&app, "Plate"), plate_at_first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn sample_sat_plate() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/samples/plasma-plate.sat")
 }

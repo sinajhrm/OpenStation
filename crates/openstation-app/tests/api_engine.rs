@@ -737,3 +737,271 @@ fn twelve_hundred_backup_targets_turn_in_one_edit() {
     assert!(app.state.cell.as_ref().unwrap().build.is_clean());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn snap_mode_command_sets_the_mode() {
+    use viewport::snap::SnapMode;
+    let mut app = AppAutomation::new(AppState::demo());
+    assert_eq!(app.state.snap_mode, SnapMode::Free);
+    let steps = app.state.journal.undo_len();
+    for (word, mode) in [
+        ("vertex", SnapMode::Vertex),
+        ("edge", SnapMode::EdgeMidpoint),
+        ("face", SnapMode::FaceOrigin),
+        ("circle", SnapMode::CircleCentre),
+        ("free", SnapMode::Free),
+    ] {
+        let out = run(&mut app, &format!("snap.mode mode={word}"));
+        assert_eq!(app.state.snap_mode, mode, "{word}");
+        assert!(out.message.contains(word), "{}", out.message);
+    }
+    // Capitals do not matter; the word must be one of the five.
+    run(&mut app, "snap.mode mode=EDGE");
+    assert_eq!(app.state.snap_mode, SnapMode::EdgeMidpoint);
+    assert!(fails(&mut app, "snap.mode mode=corner").contains("not one of"));
+    assert!(fails(&mut app, "snap.mode").contains("needs mode="));
+    assert_eq!(app.state.snap_mode, SnapMode::EdgeMidpoint, "left as set");
+    // A setting: not an undo step, and no unsaved work.
+    assert_eq!(app.state.journal.undo_len(), steps);
+    assert!(!app.state.is_dirty());
+    // It is the mode the Place tool and target.snap use.
+    run(&mut app, "robot.joints deg=-90,0,0,0,0,0");
+    run(&mut app, "target.snap at=1550,-40,730 name=pEdge");
+    assert_eq!(
+        world(&app, "pEdge").translation,
+        DVec3::new(1600.0, -100.0, 730.0)
+    );
+}
+
+#[test]
+fn target_snap_places_station_and_backup_targets() {
+    use program_ir::ir::MotionKind;
+    use viewport::snap::SnapMode;
+
+    // ---- A station: a new target where the line of sight meets a surface.
+    let mut app = AppAutomation::new(AppState::demo());
+    // The arm aside, so nothing is between the view from above and the
+    // plate (its top is 300 x 200 at z = 730, corner at 1450, -100).
+    run(&mut app, "robot.joints deg=-90,0,0,0,0,0");
+    let steps = app.state.journal.undo_len();
+    // Free (the mode a new station starts in): the point itself.
+    let out = run(&mut app, "target.snap at=1550,-40,730 name=pFree");
+    assert!((world(&app, "pFree").translation - DVec3::new(1550.0, -40.0, 730.0)).length() < 1e-9);
+    assert!(
+        out.message.contains("pFree") && out.message.contains("on Plate"),
+        "{}",
+        out.message
+    );
+    assert!(out.message.contains("free snap"), "{}", out.message);
+    // `at` need not be on the surface: the first surface on the line
+    // through it counts (here from 200 mm above, and from inside the
+    // table).
+    run(&mut app, "target.snap at=1550,-40,930 name=pAbove");
+    run(&mut app, "target.snap at=1550,-40,400 name=pBelow");
+    // Where on the line `at` is does not matter, also far outside the
+    // scene: 20 m under the floor, looking down the same line.
+    run(&mut app, "target.snap at=1550,-40,-20000 name=pFarBelow");
+    for name in ["pAbove", "pBelow", "pFarBelow"] {
+        let p = world(&app, name).translation;
+        assert!(
+            (p - DVec3::new(1550.0, -40.0, 730.0)).length() < 1e-9,
+            "{name}: {p}"
+        );
+    }
+    // mode= is for this call only; the snap mode set stays.
+    let out = run(&mut app, "target.snap at=1550,-40,730 mode=edge name=pEdge");
+    assert_eq!(
+        world(&app, "pEdge").translation,
+        DVec3::new(1600.0, -100.0, 730.0)
+    );
+    assert!(out.message.contains("edge snap"), "{}", out.message);
+    assert_eq!(app.state.snap_mode, SnapMode::Free);
+    // The tool looks into the surface, X along world X.
+    let q = world(&app, "pEdge").rotation;
+    assert!((q * DVec3::Z - DVec3::NEG_Z).length() < 1e-12);
+    assert!((q * DVec3::X - DVec3::X).length() < 1e-12);
+    // In a work object: the same world point, its own value in the frame.
+    run(
+        &mut app,
+        "target.snap at=1470,-85,730 mode=vertex name=pCorner wobj=wobj_plate",
+    );
+    let corner = app.state.target_by_name("pCorner").unwrap();
+    let t = app.state.station.targets().iter().find(|t| t.id == corner);
+    let t = t.unwrap();
+    assert_eq!(t.frame, app.state.object_by_name("wobj_plate").ok());
+    assert_eq!(t.pose.translation, DVec3::ZERO);
+    assert_eq!(
+        world(&app, "pCorner").translation,
+        DVec3::new(1450.0, -100.0, 730.0)
+    );
+    // Looking sideways: the plate's +X side (x = 1750, 200 x 10), its
+    // centre; the tool points along the look direction, into the side.
+    run(
+        &mut app,
+        "target.snap at=1750,20,725 dir=-1,0,0 mode=face name=pSide",
+    );
+    let side = world(&app, "pSide");
+    assert!((side.translation - DVec3::new(1750.0, 0.0, 725.0)).length() < 1e-9);
+    assert!((side.rotation * DVec3::Z - DVec3::NEG_X).length() < 1e-12);
+    // Each target is one undo step; undo takes the last one away.
+    assert_eq!(app.state.journal.undo_len(), steps + 7);
+    run(&mut app, "undo");
+    assert_eq!(app.state.target_by_name("pSide"), None);
+    assert!(app.state.target_by_name("pCorner").is_some());
+    // Without a name: the next free Target_N.
+    let out = run(&mut app, "target.snap at=1550,-40,730");
+    assert!(out.message.contains("Target_50"), "{}", out.message);
+    // A hidden part is not hit: the target lands on the table under it.
+    run(&mut app, "object.hide objects=Plate");
+    let out = run(&mut app, "target.snap at=1600,0,730 name=pUnder");
+    assert!((world(&app, "pUnder").translation - DVec3::new(1600.0, 0.0, 720.0)).length() < 1e-9);
+    assert!(out.message.contains("on Table"), "{}", out.message);
+    run(&mut app, "object.show");
+
+    // Refusals say what to do, and place nothing.
+    let targets = app.state.station.targets().len();
+    let undo = app.state.journal.undo_len();
+    for (line, word) in [
+        ("target.snap", "needs at="),
+        ("target.snap at=1550,-40", "not x,y,z"),
+        ("target.snap at=1550,-40,730 dir=0,0,0", "no length"),
+        ("target.snap at=9000,9000,730", "No surface"),
+        ("target.snap at=1550,-40,730 name=pEdge", "already used"),
+        ("target.snap at=1550,-40,730 name=2nd", "not a RAPID name"),
+        ("target.snap at=1550,-40,730 mode=corner", "not one of"),
+        (
+            "target.snap at=1550,-40,730 mode=circle",
+            "no exact circles",
+        ),
+        (
+            "target.snap at=1550,-40,730 wobj=Table",
+            "not a work object",
+        ),
+        ("target.snap at=1550,-40,730 wobj=nope", "nope"),
+        ("target.snap at=1550,-40,730 path=Path_10", "path.add"),
+        (
+            "target.snap at=1550,-40,730 after=Path_10:1",
+            "opened backup",
+        ),
+    ] {
+        let said = fails(&mut app, line);
+        assert!(said.contains(word), "{line}: {said}");
+    }
+    assert_eq!(app.state.station.targets().len(), targets);
+    assert_eq!(app.state.journal.undo_len(), undo);
+
+    // ---- A backup: the target is a move of a routine.
+    let dir = scratch("snap-backup");
+    let cell_dir = dir.join("cell");
+    write_sample_backup(&cell_dir).unwrap();
+    let mut app = AppAutomation::default();
+    run(&mut app, &format!("open path=\"{}\"", cell_dir.display()));
+    // A plate to place on: its top in the plane of the backup's work
+    // object wTable (origin 1300, -250, 500). The arm aside.
+    let made = run(&mut app, "shape kind=box size=300,200,10 at=1300,-250,490").message;
+    let plate = made.trim_start_matches("created ").to_owned();
+    run(&mut app, "robot.joints deg=-90,0,0,0,0,0");
+    let moves_of = |app: &AppAutomation, routine: &str| {
+        let cell = app.state.cell.as_ref().unwrap();
+        let r = cell.build.routine_by_name(routine).unwrap();
+        cell.build.moves[cell.build.routines[r].moves.clone()].to_vec()
+    };
+    assert_eq!(moves_of(&app, "Seam_1").len(), 6);
+    let steps = app.state.journal.undo_len();
+
+    // path= is needed: it says so, and names what it does with it.
+    let said = fails(&mut app, "target.snap at=1500,-100,500");
+    assert!(
+        said.contains("needs path=") && said.contains("as a move"),
+        "{said}"
+    );
+    // At the end of the routine, written like its last move.
+    let out = run(
+        &mut app,
+        "target.snap at=1500,-100,500 path=Seam_1 name=pNew",
+    );
+    assert!(
+        out.message.contains("pNew") && out.message.contains(&format!("on {plate}")),
+        "{}",
+        out.message
+    );
+    assert!(out.message.contains("to Seam_1"), "{}", out.message);
+    let moves = moves_of(&app, "Seam_1");
+    assert_eq!(moves.len(), 7);
+    let last = &moves[6];
+    assert_eq!(last.target_label, "pNew");
+    assert_eq!(last.kind, MotionKind::Linear);
+    assert_eq!(
+        (last.speed.as_str(), last.zone.as_str(), last.tool.as_str()),
+        ("v500", "z20", "tTorch")
+    );
+    let cell = app.state.cell.as_ref().unwrap();
+    assert!(cell.build.is_clean(), "{:#?}", cell.build.diagnostics);
+    // The robtarget is the snapped point, the tool square to the plate
+    // and turned like the move before it (the sample's tool X runs along
+    // world -X).
+    let new = world(&app, "pNew");
+    assert!((new.translation - DVec3::new(1500.0, -100.0, 500.0)).length() < 1e-6);
+    assert!((new.rotation * DVec3::Z - DVec3::NEG_Z).length() < 1e-6);
+    assert!((new.rotation * DVec3::X - DVec3::NEG_X).length() < 1e-6);
+    // One undo step.
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+
+    // After a move of the routine, with a snap of its own and the next
+    // free name: the plate's corner, written like that move.
+    run(
+        &mut app,
+        "target.snap at=1310,-240,500 mode=vertex path=Seam_1 after=Seam_1:2",
+    );
+    let moves = moves_of(&app, "Seam_1");
+    assert_eq!(moves.len(), 8);
+    let third = &moves[2];
+    assert_eq!(third.target_label, "Target_10");
+    assert_eq!(
+        (third.speed.as_str(), third.zone.as_str()),
+        ("v200", "fine")
+    );
+    assert!(
+        (world(&app, "Target_10").translation - DVec3::new(1300.0, -250.0, 500.0)).length() < 1e-6
+    );
+    assert!(app.state.cell.as_ref().unwrap().build.is_clean());
+    run(&mut app, "undo");
+    assert_eq!(moves_of(&app, "Seam_1").len(), 7);
+
+    // Refusals.
+    for (line, word) in [
+        (
+            "target.snap at=1500,-100,500 path=Seam_1 wobj=wTable",
+            "for a station",
+        ),
+        ("target.snap at=1500,-100,500 path=Nope", "Nope"),
+        ("target.snap at=9000,9000,500 path=Seam_1", "No surface"),
+        (
+            "target.snap at=1500,-100,500 path=Seam_1 name=pNew",
+            "already used",
+        ),
+        // The same name rules as a station target, also for words the
+        // backup's modules never use.
+        (
+            "target.snap at=1500,-100,500 path=Seam_1 name=WHILE",
+            "RAPID reserves",
+        ),
+        (
+            "target.snap at=1500,-100,500 path=Seam_1 name=Offs",
+            "RAPID instruction",
+        ),
+        (
+            "target.snap at=1500,-100,500 path=Seam_1 name=2nd",
+            "not a RAPID name",
+        ),
+        (
+            "target.snap at=1500,-100,500 path=Seam_1 after=GoHome:1",
+            "not a move of that path",
+        ),
+    ] {
+        let said = fails(&mut app, line);
+        assert!(said.contains(word), "{line}: {said}");
+    }
+    assert_eq!(moves_of(&app, "Seam_1").len(), 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}
