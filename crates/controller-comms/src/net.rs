@@ -154,13 +154,6 @@ fn try_addresses(
 /// A listener on the loopback address only (`127.0.0.1`), for the mock
 /// controller; port 0 lets the system pick a free one. A refusal by the
 /// gate is an error of kind `PermissionDenied` with the gate's sentence.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the mock controller (M6-b1) is the first caller outside the tests"
-    )
-)]
 pub(crate) fn listen_loopback(port: u16, gate: Option<&Gate>) -> io::Result<TcpListener> {
     let loopback = Ipv4Addr::LOCALHOST;
     check(gate, &loopback.to_string(), port)

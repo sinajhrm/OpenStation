@@ -7,13 +7,6 @@
 //! MD5 and SHA-1 are used only because those protocols name them. Neither
 //! may be used to protect anything.
 // Shared-primitive candidate: see docs/completion-plan.md (codec)
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "digest.rs uses MD5, SHA-256, hex and base64; SHA-1 and the base64 reader wait for ws.rs (M6-a3) and the mock"
-    )
-)]
 
 /// Feeds `data` to `each` as 64-byte blocks, padded as MD5, SHA-1 and
 /// SHA-256 all pad: a 0x80 byte, zeros, then the bit length in the last

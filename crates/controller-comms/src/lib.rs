@@ -41,6 +41,10 @@
 //! - [`digest`]: HTTP digest and Basic sign-in, and [`Session`], which
 //!   answers a controller's 401 and keeps its cookies;
 //! - [`cookies`]: the session cookies;
+//! - [`mock`]: [`MockController`], a Robot Web Services server on this
+//!   computer that stands in for a controller in tests, demos and dry
+//!   runs, and fails on purpose when told to ([`Fault`]). It does not run
+//!   RAPID, and it proves nothing about a real controller;
 //! - the one place that opens a socket, behind a [`Gate`] (private);
 //! - hashes and base64 for sign-in and the WebSocket handshake (private).
 
@@ -50,6 +54,7 @@ pub mod error;
 pub mod form;
 mod hash;
 pub mod http;
+pub mod mock;
 mod net;
 pub mod xhtml;
 
@@ -57,6 +62,7 @@ pub use cookies::CookieJar;
 pub use digest::{Auth, Secret, Session};
 pub use error::{CtrlState, Doing, NotAllowed, OpMode, RwsError};
 pub use http::{Limits, Phase, Request, Response, TcpTransport, Transport, TransportError};
+pub use mock::{ElogRow, Exchange, Fault, MockController, MockOptions, RmmpScript, RmmpState};
 pub use net::Gate;
 
 /// This crate's version as compiled into the binary.

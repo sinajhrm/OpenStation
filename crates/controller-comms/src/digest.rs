@@ -95,15 +95,16 @@ fn wipe(mut bytes: Vec<u8>) {
 // ---- Challenges -------------------------------------------------------------
 
 /// One challenge of a `WWW-Authenticate` header: a scheme and its
-/// parameters, names in lower case.
+/// parameters, names in lower case. An `Authorization` value has the same
+/// form, which is how the mock controller reads a client's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Challenge {
-    scheme: String,
+pub(crate) struct Challenge {
+    pub(crate) scheme: String,
     params: Vec<(String, String)>,
 }
 
 impl Challenge {
-    fn param(&self, name: &str) -> Option<&str> {
+    pub(crate) fn param(&self, name: &str) -> Option<&str> {
         self.params
             .iter()
             .find(|(n, _)| n == name)
@@ -120,7 +121,7 @@ fn is_token_char(c: char) -> bool {
 /// parameters: a word followed by `=` is a parameter of the challenge in
 /// hand, any other word starts a new challenge. Text that fits neither is
 /// skipped up to the next comma.
-fn challenges(header: &str) -> Vec<Challenge> {
+pub(crate) fn challenges(header: &str) -> Vec<Challenge> {
     let text: Vec<char> = header.chars().collect();
     let blank = |c: char| c == ' ' || c == '\t';
     let skip_blanks = |mut at: usize| {
@@ -376,7 +377,7 @@ fn describe(challenge: &Challenge) -> String {
 // says only that the controller's text is ISO Latin-1 (docs/plan/m6-rws.md,
 // Fact 10). With `charset=UTF-8` the bytes are UTF-8, as RFC 7616 section
 // 3.4 defines. Plain ASCII, the usual case, is the same either way.
-fn credential_bytes(text: &str, utf8: bool) -> Vec<u8> {
+pub(crate) fn credential_bytes(text: &str, utf8: bool) -> Vec<u8> {
     let latin1: Option<Vec<u8>> = text
         .chars()
         .map(|c| u8::try_from(u32::from(c)).ok())
