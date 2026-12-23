@@ -35,6 +35,19 @@ impl HttpRequest {
         }
     }
 
+    /// A form `POST`: the names and values as
+    /// `application/x-www-form-urlencoded` text (see [`form_urlencode`]),
+    /// which is how a token endpoint is asked (RFC 6749 §4.1.3, §6).
+    #[must_use]
+    pub fn post_form(url: impl Into<String>, pairs: &[(&str, &str)]) -> Self {
+        Self {
+            method: "POST".to_owned(),
+            url: url.into(),
+            headers: vec![("Content-Type".to_owned(), FORM_TYPE.to_owned())],
+            body: form_urlencode(pairs).into_bytes(),
+        }
+    }
+
     /// With one more header.
     #[must_use]
     pub fn header(mut self, name: &str, value: &str) -> Self {
@@ -42,22 +55,96 @@ impl HttpRequest {
         self
     }
 
-    /// The request with secret header values hidden (for logs).
+    /// The request with its secrets hidden (for logs): the values of
+    /// headers that sign in, and the values of secret parameters in the
+    /// address and in a form body (keys, tokens, sign-in codes and hints:
+    /// `key`, `code`, `refresh_token`, `id_token_hint`, `login_hint`,
+    /// `code_verifier`, `client_secret` …).
+    ///
+    /// A body that is not a form (JSON) is left as it is, so a body must
+    /// still never be logged: a chat holds the user's text, and a JSON
+    /// sign-in body can hold a code.
     #[must_use]
     pub fn redacted(&self) -> Self {
         let mut r = self.clone();
+        let mut is_form = false;
         for (k, v) in &mut r.headers {
             let k = k.to_ascii_lowercase();
+            if k == "content-type" {
+                is_form = v.trim().to_ascii_lowercase().starts_with(FORM_TYPE);
+            }
             if k == "authorization" || k.contains("key") || k.contains("token") {
-                *v = "••••".to_owned();
+                *v = HIDDEN.to_owned();
             }
         }
-        if let Some(i) = r.url.find("key=") {
-            r.url.truncate(i + 4);
-            r.url.push_str("••••");
+        r.url = redact_url(&r.url);
+        if is_form && let Ok(text) = std::str::from_utf8(&r.body) {
+            r.body = redact_params(text).into_bytes();
         }
         r
     }
+}
+
+/// The content type of a form body.
+const FORM_TYPE: &str = "application/x-www-form-urlencoded";
+
+/// What stands in the place of a hidden value.
+const HIDDEN: &str = "••••";
+
+/// A parameter of this name holds a secret: a key, a token, a password, a
+/// sign-in code (`code`, `device_code`, `user_code`), a PKCE verifier, or a
+/// hint that names the account (`id_token_hint`, `login_hint`). The public
+/// half of PKCE (`code_challenge`) is not one.
+fn is_secret_param(name: &str) -> bool {
+    let name = pct_decode(name).to_ascii_lowercase();
+    name == "code"
+        || name == "code_verifier"
+        || name.ends_with("_code")
+        || name.ends_with("_hint")
+        || ["key", "token", "secret", "password"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
+/// `name=value` parameters (joined by `&`, as in a query or a form body)
+/// with the values of the secret ones hidden.
+fn redact_params(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    // A "#" starts the fragment, which can hold parameters too.
+    for piece in text.split_inclusive(['&', '#']) {
+        let (part, separator) = if piece.ends_with(['&', '#']) {
+            piece.split_at(piece.len() - 1)
+        } else {
+            (piece, "")
+        };
+        match part.split_once('=') {
+            Some((name, _)) if is_secret_param(name) => {
+                out.push_str(name);
+                out.push('=');
+                out.push_str(HIDDEN);
+            }
+            _ => out.push_str(part),
+        }
+        out.push_str(separator);
+    }
+    out
+}
+
+/// The address with the values of its secret parameters hidden.
+pub(crate) fn redact_url(url: &str) -> String {
+    let mut out = match url.find(['?', '#']) {
+        Some(i) => format!("{}{}", &url[..=i], redact_params(&url[i + 1..])),
+        None => url.to_owned(),
+    };
+    // A "key=" that is not a parameter of the query (inside the path, say):
+    // nothing after it is kept.
+    if let Some(i) = out.find("key=")
+        && !out[i + 4..].starts_with(HIDDEN)
+    {
+        out.truncate(i + 4);
+        out.push_str(HIDDEN);
+    }
+    out
 }
 
 /// The head of an answer.
@@ -236,6 +323,116 @@ pub fn form_urlencode(pairs: &[(&str, &str)]) -> String {
     out
 }
 
+/// The value of a hexadecimal digit.
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The text with every `%XX` turned back into its byte.
+///
+/// Written as the URL Standard's percent-decode
+/// (<https://url.spec.whatwg.org/#percent-decode>): a `%` that is not
+/// followed by two hexadecimal digits stays as it is. The bytes are then
+/// read as UTF-8; bytes that are not UTF-8 become U+FFFD, so the result is
+/// always text. A `+` stays a `+`: only a form or a query writes a space
+/// that way (see [`parse_query`]).
+// ASSUMPTION: the M8 stage 3 plan names `pct_decode` and `parse_query` and
+// quotes no decoding rule for them. The rules here are the URL Standard's
+// "percent-decode" and "application/x-www-form-urlencoded parsing" (read
+// 2026-12-23), the reading side of `form_urlencode` above. Logged for
+// docs/decisions.md (M8 stage 3, sign-in flows).
+#[must_use]
+pub fn pct_decode(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        if *first == b'%'
+            && let [high, low, after @ ..] = tail
+            && let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low))
+        {
+            bytes.push((high << 4) | low);
+            rest = after;
+        } else {
+            bytes.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The names and values of a query or a form body
+/// (`code=a%2Fb&state=x+y` gives `code` = `a/b` and `state` = `x y`), in
+/// the order written. A name may come more than once.
+///
+/// Read as the URL Standard's form parser reads it
+/// (<https://url.spec.whatwg.org/#urlencoded-parsing>): the text is split
+/// on `&` and empty pieces are skipped; a piece is split at its first `=`
+/// (without one, the whole piece is the name and the value is empty); `+`
+/// is a space; then [`pct_decode`]. One `?` at the start is dropped, so the
+/// query can be passed as it stands in an address. A `#fragment` is not
+/// looked for: cut it off first.
+#[must_use]
+pub fn parse_query(query: &str) -> Vec<(String, String)> {
+    let decode = |text: &str| pct_decode(&text.replace('+', " "));
+    query
+        .strip_prefix('?')
+        .unwrap_or(query)
+        .split('&')
+        .filter(|piece| !piece.is_empty())
+        .map(|piece| {
+            let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
+            (decode(name), decode(value))
+        })
+        .collect()
+}
+
+/// The longest answer [`fetch`] reads (1 MiB): sign-in answers (tokens,
+/// a server's settings, its keys) are a few kilobytes.
+pub const FETCH_LIMIT: usize = 1 << 20;
+
+/// Send `req` and collect the whole answer: its head and its body. For the
+/// short answers of a sign-in; a chat is streamed with [`Transport::send`].
+///
+/// The status is not looked at: an answer with an error status is returned
+/// like any other, with its body.
+///
+/// # Errors
+/// No answer (see [`HttpError`]), or a body longer than [`FETCH_LIMIT`]:
+/// reading stops there and the error names the host, never the whole
+/// address (it can hold a secret).
+pub fn fetch(
+    t: &dyn Transport,
+    req: &HttpRequest,
+    cancel: &AtomicBool,
+) -> Result<(HttpHead, Vec<u8>), HttpError> {
+    let mut body = Vec::new();
+    let mut too_long = false;
+    let result = t.send(
+        req,
+        &mut |chunk| {
+            if body.len() + chunk.len() > FETCH_LIMIT {
+                too_long = true;
+                return false;
+            }
+            body.extend_from_slice(chunk);
+            true
+        },
+        cancel,
+    );
+    if too_long {
+        let host = Url::parse(&req.url).map_or_else(|_| "the server".to_owned(), |u| u.host);
+        return Err(HttpError::Io(format!(
+            "the answer from {host} is longer than 1 MiB and was not read"
+        )));
+    }
+    result.map(|head| (head, body))
+}
+
 /// The transport of this system.
 #[must_use]
 pub fn system() -> Box<dyn Transport> {
@@ -382,5 +579,290 @@ mod tests {
                 assert_eq!(form_decode(value), text, "{coded}");
             }
         }
+    }
+
+    #[test]
+    fn form_encode_reserved_and_space() {
+        // A code exchange as a form POST (RFC 6749 §4.1.3): the method, the
+        // content type, and the body with ":", "/", "+", "=", "&" encoded
+        // and a space as "+".
+        let r = HttpRequest::post_form(
+            "https://login.example/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", "a/b+c=d&e"),
+                ("redirect_uri", "http://127.0.0.1:51004/cb"),
+                ("scope", "openid offline_access"),
+            ],
+        );
+        assert_eq!(r.method, "POST");
+        assert_eq!(r.url, "https://login.example/token");
+        assert_eq!(
+            r.headers,
+            [(
+                "Content-Type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned()
+            )]
+        );
+        assert_eq!(
+            String::from_utf8(r.body).unwrap(),
+            "grant_type=authorization_code&code=a%2Fb%2Bc%3Dd%26e\
+             &redirect_uri=http%3A%2F%2F127.0.0.1%3A51004%2Fcb&scope=openid+offline_access"
+        );
+        // No pairs: an empty body, still a form.
+        let r = HttpRequest::post_form("https://login.example/token", &[]);
+        assert!(r.body.is_empty());
+        assert_eq!(r.headers.len(), 1);
+    }
+
+    #[test]
+    fn parse_query_plus_and_percent() {
+        let pairs = |q: &str| parse_query(q);
+        let owned = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        // "+" is a space, "%XX" a byte, in names and in values; "%2B" is a
+        // real plus and "%26" / "%3D" do not split.
+        assert_eq!(
+            pairs("code=a%2Fb%2Bc&state=x+y&re+direct=1%262%3D3"),
+            owned(&[("code", "a/b+c"), ("state", "x y"), ("re direct", "1&2=3")])
+        );
+        // A leading "?" is dropped; empty pieces are skipped; a piece
+        // without "=" is a name with an empty value; only the first "="
+        // splits; a name may repeat and the order is kept.
+        assert_eq!(
+            pairs("?a=1&&flag&b=x=y&a=2&=lonely&"),
+            owned(&[
+                ("a", "1"),
+                ("flag", ""),
+                ("b", "x=y"),
+                ("a", "2"),
+                ("", "lonely")
+            ])
+        );
+        assert_eq!(pairs(""), owned(&[]));
+        assert_eq!(pairs("?"), owned(&[]));
+        // Text beyond ASCII comes back from its UTF-8 bytes.
+        assert_eq!(
+            pairs("caf%C3%A9=%E2%82%AC+5"),
+            owned(&[("caf\u{e9}", "\u{20ac} 5")])
+        );
+        // What `form_urlencode` writes reads back, for every ASCII
+        // character and some beyond.
+        let samples: String = (0u8..=0x7f)
+            .map(char::from)
+            .chain(['\u{e9}', '\u{20ac}', '\u{1f916}'])
+            .collect();
+        let written = form_urlencode(&[("all", &samples), (&samples, "x y")]);
+        assert_eq!(
+            pairs(&written),
+            owned(&[("all", &samples), (&samples, "x y")])
+        );
+    }
+
+    #[test]
+    fn pct_decode_keeps_what_is_not_an_escape() {
+        assert_eq!(pct_decode("a%2Fb%2fc"), "a/b/c");
+        // A "+" is not a space here.
+        assert_eq!(pct_decode("x+y%20z"), "x+y z");
+        // "%" without two hexadecimal digits stays as written.
+        assert_eq!(pct_decode("100%"), "100%");
+        assert_eq!(pct_decode("%4"), "%4");
+        assert_eq!(pct_decode("%zz%4g%"), "%zz%4g%");
+        assert_eq!(pct_decode("%%41"), "%A");
+        // Bytes that are not UTF-8 become U+FFFD instead of an error.
+        assert_eq!(pct_decode("a%FFb"), "a\u{fffd}b");
+        assert_eq!(pct_decode(""), "");
+    }
+
+    #[test]
+    fn redacted_hides_hints_and_codes() {
+        // An authorization address for a second sign-in: the hints and
+        // everything secret are hidden, the rest stays readable.
+        let r = HttpRequest {
+            method: "GET".to_owned(),
+            url: "https://auth.example/authorize?response_type=code&client_id=app-1\
+                  &code_challenge=CHALLENGE&code_challenge_method=S256&state=st-1\
+                  &id_token_hint=HINT.JWT.TEXT&login_hint=user%40example.invalid\
+                  &scope=openid+profile"
+                .to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+        .redacted();
+        assert_eq!(
+            r.url,
+            "https://auth.example/authorize?response_type=code&client_id=app-1\
+             &code_challenge=CHALLENGE&code_challenge_method=S256&state=st-1\
+             &id_token_hint=••••&login_hint=••••&scope=openid+profile"
+        );
+        // A callback address and a refresh in a query: the code and the
+        // token are hidden wherever they stand, also last and in a
+        // fragment; a name written with an escape is still recognised.
+        for (url, want) in [
+            (
+                "http://127.0.0.1:1455/auth/callback?code=SECRET-CODE&state=st-1",
+                "http://127.0.0.1:1455/auth/callback?code=••••&state=st-1",
+            ),
+            (
+                "http://127.0.0.1:1455/cb?state=st-1&code=SECRET-CODE",
+                "http://127.0.0.1:1455/cb?state=st-1&code=••••",
+            ),
+            (
+                "https://x.example/t?grant_type=refresh_token&refresh_token=SECRET-RT&a=1",
+                "https://x.example/t?grant_type=refresh_token&refresh_token=••••&a=1",
+            ),
+            (
+                "https://x.example/cb?a=1#access_token=SECRET-AT&token_type=bearer",
+                "https://x.example/cb?a=1#access_token=••••&token_type=••••",
+            ),
+            (
+                "https://x.example/cb?refresh%5Ftoken=SECRET-RT",
+                "https://x.example/cb?refresh%5Ftoken=••••",
+            ),
+            (
+                "https://x.example/d?device_code=SECRET-DC&user_code=WDJB-MJHT&alt=sse",
+                "https://x.example/d?device_code=••••&user_code=••••&alt=sse",
+            ),
+            // The rule that was there before: a key in the query, and
+            // nothing kept after a "key=" outside it.
+            (
+                "https://x.example/y?alt=sse&key=SECRET-KEY",
+                "https://x.example/y?alt=sse&key=••••",
+            ),
+            (
+                "https://x.example/y;key=SECRET-KEY/more",
+                "https://x.example/y;key=••••",
+            ),
+            // Nothing secret: unchanged.
+            (
+                "https://x.example/v1/models?limit=5",
+                "https://x.example/v1/models?limit=5",
+            ),
+        ] {
+            let r = HttpRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+            .redacted();
+            assert_eq!(r.url, want);
+            assert!(!r.url.contains("SECRET"), "{}", r.url);
+        }
+        // A form body: the code, the verifier, the tokens and a client
+        // secret are hidden; the grant type and the client id stay.
+        let r = HttpRequest::post_form(
+            "https://auth.example/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", "SECRET-CODE"),
+                ("code_verifier", "SECRET-VERIFIER"),
+                ("client_id", "app-1"),
+                ("client_secret", "SECRET-CS"),
+                ("refresh_token", "SECRET-RT"),
+                ("token", "SECRET-T"),
+            ],
+        )
+        .redacted();
+        assert_eq!(
+            String::from_utf8(r.body).unwrap(),
+            "grant_type=authorization_code&code=••••&code_verifier=••••&client_id=app-1\
+             &client_secret=••••&refresh_token=••••&token=••••"
+        );
+        // A JSON body is not touched (and so must never be logged).
+        let json = serde_json::json!({"code": "SECRET-CODE"});
+        let r = HttpRequest::post_json("https://x.example/keys", &json).redacted();
+        assert_eq!(r.body, serde_json::to_vec(&json).unwrap());
+    }
+
+    /// A transport that answers with fixed chunks and counts how many the
+    /// reader took.
+    struct Chunks {
+        status: u16,
+        chunks: Vec<Vec<u8>>,
+        taken: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Chunks {
+        fn new(status: u16, chunks: Vec<Vec<u8>>) -> Self {
+            Self {
+                status,
+                chunks,
+                taken: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Transport for Chunks {
+        fn send(
+            &self,
+            _: &HttpRequest,
+            sink: &mut dyn FnMut(&[u8]) -> bool,
+            cancel: &AtomicBool,
+        ) -> Result<HttpHead, HttpError> {
+            use std::sync::atomic::Ordering;
+            for chunk in &self.chunks {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(HttpError::Cancelled);
+                }
+                self.taken.fetch_add(1, Ordering::Relaxed);
+                if !sink(chunk) {
+                    return Err(HttpError::Cancelled);
+                }
+            }
+            Ok(HttpHead {
+                status: self.status,
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            })
+        }
+    }
+
+    #[test]
+    fn fetch_collects_the_body_up_to_the_limit() {
+        use std::sync::atomic::Ordering;
+        let get = |url: &str| HttpRequest {
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let idle = AtomicBool::new(false);
+        // Chunks are joined in order; an error status is an answer like
+        // any other.
+        let t = Chunks::new(400, vec![b"{\"error\":".to_vec(), b"\"x\"}".to_vec()]);
+        let (head, body) = fetch(&t, &get("https://x.example/token"), &idle).unwrap();
+        assert_eq!(head.status, 400);
+        assert_eq!(head.header("content-type"), Some("application/json"));
+        assert_eq!(body, b"{\"error\":\"x\"}");
+        // Exactly the limit is read.
+        let t = Chunks::new(200, vec![vec![b'a'; FETCH_LIMIT - 1], vec![b'b']]);
+        let (_, body) = fetch(&t, &get("https://x.example/"), &idle).unwrap();
+        assert_eq!(body.len(), FETCH_LIMIT);
+        // One byte more: reading stops at that chunk (the third is never
+        // taken), and the error names the host but not the address.
+        let t = Chunks::new(
+            200,
+            vec![vec![b'a'; FETCH_LIMIT], vec![b'b'], b"never read".to_vec()],
+        );
+        let err = fetch(&t, &get("https://big.example/jwks?code=SECRET-CODE"), &idle).unwrap_err();
+        assert_eq!(
+            err,
+            HttpError::Io(
+                "the answer from big.example is longer than 1 MiB and was not read".to_owned()
+            )
+        );
+        assert_eq!(t.taken.load(Ordering::Relaxed), 2);
+        // No answer: the transport's error comes through, and a stop
+        // before the first chunk is a stop.
+        let t = Chunks::new(200, vec![b"x".to_vec()]);
+        let stopped = AtomicBool::new(true);
+        assert_eq!(
+            fetch(&t, &get("https://x.example/"), &stopped),
+            Err(HttpError::Cancelled)
+        );
+        assert_eq!(t.taken.load(Ordering::Relaxed), 0);
     }
 }

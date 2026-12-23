@@ -14,9 +14,10 @@ serde_json = "1"
 # ADR-013: HTTPS through Windows' own WinHTTP (system proxy, PAC, company
 # proxies that sign in, company root certificates) and secrets in Windows
 # Credential Manager - the same windows-sys the app already uses (ADR-012),
-# no new crate.
+# no new crate. Win32_Security_Cryptography is for BCryptGenRandom alone:
+# the random bytes of a sign-in (oauth/random.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Credentials", "Win32_Security_Cryptography"] }
 
 [lints]
 workspace = true

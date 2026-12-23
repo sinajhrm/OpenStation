@@ -1,7 +1,8 @@
 // Shared-primitive candidate: see docs/completion-plan.md (codec)
 //! Hashes, checksums and text encodings the sign-in code needs: SHA-256 and
 //! HMAC-SHA-256 (request signing, PKCE), SHA-1 (the file names of a sign-in
-//! cache), CRC-32 (binary event streams), hex and base64.
+//! cache), CRC-32 (binary event streams), hex, base64 and base64url (PKCE,
+//! identity tokens).
 //!
 //! Private to this crate on purpose: no other crate may come to depend on
 //! `ai-core` for hashing. SHA-256 and HMAC-SHA-256 are the code of
@@ -205,23 +206,34 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// Base64's standard alphabet (RFC 4648 §4).
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// "Not a base64 character" in [`B64_VALUES`].
+/// Base64's URL-safe alphabet (RFC 4648 §5): the standard one with `-` and
+/// `_` as its 62nd and 63rd characters.
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// "Not a base64 character" in [`B64_VALUES`] and [`B64URL_VALUES`].
 const NOT_B64: u8 = 0xff;
 
-/// The value of each byte as a base64 character, [`NOT_B64`] for the rest.
-const B64_VALUES: [u8; 256] = {
+/// The value of each byte as a character of `alphabet`, [`NOT_B64`] for the
+/// rest.
+const fn b64_values(alphabet: &[u8; 64]) -> [u8; 256] {
     let mut values = [NOT_B64; 256];
     let mut n = 0;
     while n < 64 {
-        values[B64[n] as usize] = n as u8;
+        values[alphabet[n] as usize] = n as u8;
         n += 1;
     }
     values
-};
+}
 
-/// The bytes as base64 text (RFC 4648 §4: standard alphabet, padded).
-#[must_use]
-pub(crate) fn b64_encode(bytes: &[u8]) -> String {
+/// The value of each byte as a base64 character, [`NOT_B64`] for the rest.
+const B64_VALUES: [u8; 256] = b64_values(B64);
+
+/// The same for the URL-safe alphabet.
+const B64URL_VALUES: [u8; 256] = b64_values(B64URL);
+
+/// The bytes as base64 text in `alphabet`, with or without the `=` that
+/// fill the last group of four.
+fn b64_encode_with(alphabet: &[u8; 64], padded: bool, bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [
@@ -232,13 +244,19 @@ pub(crate) fn b64_encode(bytes: &[u8]) -> String {
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for (i, shift) in [18u32, 12, 6, 0].iter().enumerate() {
             if i <= chunk.len() {
-                out.push(char::from(B64[((n >> shift) & 63) as usize]));
-            } else {
+                out.push(char::from(alphabet[((n >> shift) & 63) as usize]));
+            } else if padded {
                 out.push('=');
             }
         }
     }
     out
+}
+
+/// The bytes as base64 text (RFC 4648 §4: standard alphabet, padded).
+#[must_use]
+pub(crate) fn b64_encode(bytes: &[u8]) -> String {
+    b64_encode_with(B64, true, bytes)
 }
 
 /// The bytes of base64 text in the standard alphabet; `None` when the text
@@ -251,6 +269,31 @@ pub(crate) fn b64_encode(bytes: &[u8]) -> String {
 /// the project's other decoder (`mcp/src/b64.rs`).
 #[must_use]
 pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    b64_decode_with(&B64_VALUES, text)
+}
+
+/// The bytes as base64url text without padding (RFC 4648 §5: the URL-safe
+/// alphabet; the trailing `=` left out, as RFC 7636 §3 and Appendix A ask
+/// for a PKCE verifier and challenge). Every character of the result is
+/// safe in an address, a form and a file name.
+#[must_use]
+pub(crate) fn b64url_encode(bytes: &[u8]) -> String {
+    b64_encode_with(B64URL, false, bytes)
+}
+
+/// The bytes of base64url text; `None` when the text is not base64url.
+///
+/// The rules of [`b64_decode`] with the URL-safe alphabet: the padding is
+/// normally left out, and when it is there it has to be the right one. The
+/// standard alphabet's `+` and `/` are refused.
+#[must_use]
+pub(crate) fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    b64_decode_with(&B64URL_VALUES, text)
+}
+
+/// The bytes of base64 text whose characters have the values `values`;
+/// `None` when the text is not base64 in that alphabet.
+fn b64_decode_with(values: &[u8; 256], text: &str) -> Option<Vec<u8>> {
     let all = text.as_bytes();
     let data = match all {
         [rest @ .., b'=', b'='] | [rest @ .., b'='] => rest,
@@ -264,7 +307,7 @@ pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let mut acc = 0u32;
     let mut bits = 0u32;
     for &c in data {
-        let value = B64_VALUES[usize::from(c)];
+        let value = values[usize::from(c)];
         if value == NOT_B64 {
             return None;
         }
@@ -527,5 +570,92 @@ mod tests {
         for bad in outside.iter().chain(&too_short).chain(&bad_padding) {
             assert_eq!(b64_decode(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn b64url_rfc4648_vectors() {
+        // RFC 4648 §10, written in the URL-safe alphabet of §5 without the
+        // padding. None of these seven uses the 62nd or 63rd character, so
+        // only the padding differs from the standard form.
+        for (plain, coded) in [
+            ("", ""),
+            ("f", "Zg"),
+            ("fo", "Zm8"),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg"),
+            ("fooba", "Zm9vYmE"),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(b64url_encode(plain.as_bytes()), coded);
+            assert_eq!(b64url_decode(coded).unwrap(), plain.as_bytes());
+        }
+        // The two characters that differ: values 62 and 63 are "-" and "_"
+        // where the standard alphabet has "+" and "/".
+        assert_eq!(b64_encode(&[0xfb, 0xff]), "+/8=");
+        assert_eq!(b64url_encode(&[0xfb, 0xff]), "-_8");
+        assert_eq!(b64url_decode("-_8").unwrap(), [0xfb, 0xff]);
+        // RFC 7636 Appendix B: the 32 octets of its example and the
+        // verifier they encode to.
+        let octets = [
+            116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212,
+            37, 77, 105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
+        ];
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(b64url_encode(&octets), verifier);
+        assert_eq!(b64url_decode(verifier).unwrap(), octets);
+    }
+
+    #[test]
+    fn b64url_round_trip_no_padding() {
+        // Every byte value, at every length up to 256: the text is the
+        // standard form with "-" for "+", "_" for "/" and no "=", it holds
+        // nothing but the URL-safe alphabet, and it reads back.
+        let all: Vec<u8> = (0..=255).collect();
+        let mut seen_minus = false;
+        let mut seen_underscore = false;
+        for len in 0..=all.len() {
+            let coded = b64url_encode(&all[..len]);
+            assert_eq!(coded.len(), (len * 4).div_ceil(3), "{len} bytes");
+            assert!(
+                coded
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "{coded}"
+            );
+            let standard = b64_encode(&all[..len]);
+            assert_eq!(
+                coded,
+                standard
+                    .trim_end_matches('=')
+                    .replace('+', "-")
+                    .replace('/', "_")
+            );
+            seen_minus |= coded.contains('-');
+            seen_underscore |= coded.contains('_');
+            assert_eq!(b64url_decode(&coded).unwrap(), &all[..len], "{len} bytes");
+        }
+        assert!(seen_minus && seen_underscore);
+    }
+
+    #[test]
+    fn b64url_refuses_what_is_not_base64url() {
+        // The standard alphabet's "+" and "/", white space, a lone
+        // character, and padding that does not fill the last group.
+        for bad in [
+            "+/8",
+            "Zm+_",
+            "Zm9v\n",
+            "Zm9v Zm9v",
+            "Z",
+            "Zm9vY",
+            "Zg=",
+            "Zm9v=",
+            "Z=9v",
+        ] {
+            assert_eq!(b64url_decode(bad), None, "{bad:?}");
+        }
+        // The right padding is accepted, as in the standard decoder.
+        assert_eq!(b64url_decode("Zg==").unwrap(), b"f");
+        assert_eq!(b64url_decode("-_8=").unwrap(), [0xfb, 0xff]);
     }
 }

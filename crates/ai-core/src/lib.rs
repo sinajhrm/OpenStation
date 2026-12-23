@@ -11,6 +11,8 @@
 //! - [`http`] / `winhttp`: HTTPS through Windows' own WinHTTP;
 //! - [`sse`]: Server-Sent Events;
 //! - [`secrets`]: keys in the OS credential store, token commands;
+//! - [`oauth`]: signing in with OAuth 2.0 (M8 stage 3) — random bytes from
+//!   the system, PKCE, token answers, identity-token claims;
 //! - [`usage`]: prices, the ledger of spending, budgets;
 //! - [`context`]: how full the context is, and compaction;
 //! - [`timefmt`]: times as text (RFC 3339, the dates of a signed AWS
@@ -32,6 +34,7 @@ pub mod context;
 )]
 mod crypto;
 pub mod http;
+pub mod oauth;
 pub mod providers;
 pub mod secrets;
 pub mod sse;
