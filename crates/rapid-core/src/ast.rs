@@ -8,6 +8,8 @@
 
 use crate::lexer::{Span, fold_ident};
 
+pub mod normalize;
+
 /// An identifier with its original spelling (RAPID compares identifiers
 /// case-insensitively; the semantic layer owns that rule).
 #[derive(Debug, Clone, PartialEq, Eq)]

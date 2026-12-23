@@ -1155,7 +1155,6 @@ pub(crate) fn check_text(
 /// RobotWare 7 or 8 target. The parser reports the bare syntax error; this
 /// says why. `target` is `None` for the union.
 pub(crate) fn check_reserved_switches(
-    source: &str,
     tokens: &[Token],
     target: Option<&Target>,
 ) -> Vec<Diagnostic> {
@@ -1174,7 +1173,11 @@ pub(crate) fn check_reserved_switches(
         let TokenKind::Keyword(kw @ (Kw::Break | Kw::Continue)) = next.kind else {
             continue;
         };
-        let word = next.text(source);
+        // The word is named, not quoted as written: the formatter upper-cases
+        // reserved words, and a parse message must read the same before and
+        // after formatting (the round-trip property, tests/format_roundtrip.rs).
+        // The caret snippet shows the letters as written.
+        let word = if kw == Kw::Break { "Break" } else { "Continue" };
         let mut message = format!(
             "'\\{word}' cannot name an argument: {} is a reserved word in RobotWare 8 (kernel \
              3HAC098388-001 rev C §2.4, p. 24)",
@@ -1650,6 +1653,34 @@ mod tests {
         let rw83 = text_messages(src, &t("8.3"));
         assert_eq!(rw83.len(), 1, "{rw83:?}");
         assert!(rw83[0].starts_with("warning:"), "{rw83:?}");
+    }
+
+    #[test]
+    fn reserved_switch_message_does_not_depend_on_letter_case() {
+        let messages = |switch: &str| -> Vec<String> {
+            let src = format!("MODULE m\nPROC p()\nRaiseToUser {switch};\nENDPROC\nENDMODULE\n");
+            parse_module(&src)
+                .diagnostics
+                .iter()
+                .map(|d| d.message.clone())
+                .filter(|m| m.contains("cannot name an argument"))
+                .collect()
+        };
+        let written = messages("\\Continue");
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(
+            written[0].starts_with("'\\Continue' cannot name an argument: CONTINUE is a reserved"),
+            "{written:?}"
+        );
+        // The formatter writes `\CONTINUE`; the message stays the same.
+        assert_eq!(messages("\\CONTINUE"), written);
+        assert_eq!(messages("\\continue"), written);
+        let other = messages("\\BREAK");
+        assert_eq!(other, messages("\\break"));
+        assert!(
+            other[0].starts_with("'\\Break' cannot name an argument: BREAK is a reserved"),
+            "{other:?}"
+        );
     }
 
     #[test]

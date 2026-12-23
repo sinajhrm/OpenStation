@@ -1,0 +1,318 @@
+== 100-rw6-pos-division.mod for RobotWare 6.10.01 (IRC5) ==
+100-rw6-pos-division.mod:11:17: error: dividing a pos is not supported by RobotWare 6.10.01 (IRC5): the RobotWare 6 kernel adds division of pos in RobotWare 6.13 and scalar vector division of pos in 6.14 (kernel 3HAC050946-001 rev L, revision table pp. 7–8)
+            half := offset / 2;
+                    ^~~~~~~~~~
+
+== 101-rw6-record-comment.mod for RobotWare 6.10.01 (IRC5) ==
+101-rw6-record-comment.mod:8:9: error: a comment on its own line inside a RECORD, other than just before ENDRECORD, is not supported by RobotWare 6.10.01 (IRC5): "In a record definition, it is not allowed to have a comment in a separate line unless it is the last line" (kernel 3HAC050946-001 rev L §2.10 p. 28, §2.14 p. 33)
+            ! the piercing height comes first
+            ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+== 102-rw6-beyond-latin1.mod for RobotWare 6.10.01 (IRC5) ==
+102-rw6-beyond-latin1.mod:7:25: error: the character 'Ω' (U+03A9) is not supported by RobotWare 6.10.01 (IRC5): RobotWare 6 RAPID uses the ISO 8859-1 (Latin-1) character set (kernel 3HAC050946-001 rev L §2.1, p. 19)
+        VAR string unit := "Ω";
+                            ^
+
+== 103-rw6-strformat.mod for RobotWare 6.10.01 (IRC5) ==
+103-rw6-strformat.mod:9:18: error: the function StrFormat is not supported by RobotWare 6.10.01 (IRC5): RobotWare 6 adds it in 6.11 (instructions manual 3HAC050917-001 rev AC, revision table p. 23)
+            label := StrFormat("plate {1}" \Arg1:=NumToStr(plate, 0));
+                     ^~~~~~~~~
+
+== 104-rw6-follow-conveyor.mod for RobotWare 6.10.01 (IRC5) ==
+104-rw6-follow-conveyor.mod:9:42: error: the argument \FollowConveyor of MoveL is not supported by RobotWare 6.10.01 (IRC5): RobotWare 6 adds it in 6.15.07 (instructions manual 3HAC050917-001 rev AC, revision table p. 24)
+            MoveL p_pick, v500, fine, tool0 \FollowConveyor;
+                                             ^~~~~~~~~~~~~~
+
+== 105-rw8-pers-shares-line.mod for RobotWare 8.3 (OmniCore) ==
+105-rw8-pers-shares-line.mod:8:5: error: the PERS declaration of 'feed' sharing its line with other code is not supported by RobotWare 8.3 (OmniCore): "Each persistent declaration must stand alone on its line, with no additional statements following it" (kernel 3HAC098388-001 rev C §2.23, p. 48)
+        PERS num feed := 1500; PERS num kerf := 2;
+        ^~~~~~~~~~~~~~~~~~~~~~
+105-rw8-pers-shares-line.mod:8:28: error: the PERS declaration of 'kerf' sharing its line with other code is not supported by RobotWare 8.3 (OmniCore): "Each persistent declaration must stand alone on its line, with no additional statements following it" (kernel 3HAC098388-001 rev C §2.23, p. 48)
+        PERS num feed := 1500; PERS num kerf := 2;
+                               ^~~~~~~~~~~~~~~~~~~
+
+== 106-rw6-debugbreak.mod for RobotWare 6.10.01 (IRC5) ==
+106-rw6-debugbreak.mod:8:9: error: the instruction DebugBreak is not supported by RobotWare 6.10.01 (IRC5): it is a RobotWare 8 instruction (kernel 3HAC098388-001 rev C §11, p. 141) that the RobotWare 6 instructions manual (3HAC050917-001 rev AC) does not have; RobotWare 6 has the Break instruction for this (p. 53)
+            DebugBreak;
+            ^~~~~~~~~~
+
+== 107-rw6-raisetouser-resume.mod for RobotWare 6.10.01 (IRC5) ==
+107-rw6-raisetouser-resume.mod:12:22: error: the argument \Resume of RaiseToUser is not supported by RobotWare 6.10.01 (IRC5): \Resume is the RobotWare 8 spelling (kernel 3HAC098388-001 rev C §7.3, p. 107); in RobotWare 6 RaiseToUser takes [\Continue] | [\BreakOff] [\ErrorNumber] (instructions manual 3HAC050917-001 rev AC, pp. 584–585)
+            RaiseToUser \Resume;
+                         ^~~~~~
+
+== 108-rw8-raisetouser-continue.mod for RobotWare 8.3 (OmniCore) ==
+108-rw8-raisetouser-continue.mod:15:21: error: '\Continue' cannot name an argument: CONTINUE is a reserved word in RobotWare 8 (kernel 3HAC098388-001 rev C §2.4, p. 24) — RobotWare 8 spells the RaiseToUser switch \Resume (§7.3, p. 107)
+            RaiseToUser \Continue;
+                        ^~~~~~~~~
+108-rw8-raisetouser-continue.mod:15:22: error: expected something else, found 'CONTINUE'
+            RaiseToUser \Continue;
+                         ^~~~~~~~
+
+== 108-rw8-raisetouser-continue.mod for any RobotWare ==
+108-rw8-raisetouser-continue.mod:15:21: error: '\Continue' cannot name an argument: CONTINUE is a reserved word in RobotWare 8 (kernel 3HAC098388-001 rev C §2.4, p. 24) — RobotWare 8 spells the RaiseToUser switch \Resume (§7.3, p. 107); for RobotWare 5 or 6 code, check the program against such a target, where \Continue is a RaiseToUser switch (3HAC050917-001 rev AC, pp. 584–585)
+            RaiseToUser \Continue;
+                        ^~~~~~~~~
+108-rw8-raisetouser-continue.mod:15:22: error: expected something else, found 'CONTINUE'
+            RaiseToUser \Continue;
+                         ^~~~~~~~
+
+== 57-identifier-too-long.mod for any RobotWare ==
+57-identifier-too-long.mod:5:13: error: this name is 33 characters long, but RAPID allows at most 32 — shorten it
+        VAR num a_name_of_thirty_three_characters := 0;
+                ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+== 58-bad-radix-digits.mod for any RobotWare ==
+58-bad-radix-digits.mod:5:23: error: prefixed number has no digits of its base, or ends in characters outside it — hex 0x uses 0-9 and A-F, octal 0o uses 0-7, binary 0b uses 0-1, decimal 0d uses 0-9
+        CONST num mask := 0o9;
+                          ^~~
+58-bad-radix-digits.mod:5:26: error: expected '(', '+', '-', 'NOT', '[', something else, found ';'
+        CONST num mask := 0o9;
+                             ^
+
+== 59-number-runs-into-name.mod for any RobotWare ==
+59-number-runs-into-name.mod:8:18: error: a number runs straight into a name — put a space between them, like '10 TO' instead of '10TO'
+            count := 3count;
+                     ^~~~~~
+59-number-runs-into-name.mod:8:24: error: expected '(', '+', '-', 'NOT', '[', something else, found ';'
+            count := 3count;
+                           ^
+
+== 60-break-outside-loop.mod for any RobotWare ==
+60-break-outside-loop.mod:9:13: error: BREAK may only be used inside a WHILE or FOR loop (kernel §4.8) — in RobotWare 5 and 6, Break is the instruction that stops program execution: check the program against such a target if it is meant for one
+                BREAK;
+                ^~~~~~
+60-break-outside-loop.mod:9:13: error: BREAK is only allowed inside a WHILE or FOR loop
+                BREAK;
+                ^~~~~~
+
+== 61-retry-outside-error-handler.mod for any RobotWare ==
+61-retry-outside-error-handler.mod:7:9: error: RETRY can only appear in the ERROR handler of a routine (kernel §4.13)
+            RETRY;
+            ^~~~~~
+
+== 62-goto-into-statement-list.mod for any RobotWare ==
+62-goto-into-statement-list.mod:8:14: error: GOTO 'inside' would jump into another statement list — a goto may not transfer control into a statement list such as an IF/ELSE branch, a loop or TEST body, or another routine section (kernel §4.7)
+            GOTO inside;
+                 ^~~~~~
+
+== 63-raise-number-out-of-range.mod for any RobotWare ==
+63-raise-number-out-of-range.mod:8:15: error: RAISE error numbers must be integers from 1 to 90 (kernel §4.11); this one is 91
+            RAISE too_high;
+                  ^~~~~~~~
+
+== 64-func-without-return.mod for any RobotWare ==
+64-func-without-return.mod:7:14: error: function 'twice' has no RETURN statement — the evaluation of a function must be terminated by RETURN <value>; (kernel §5.5)
+        FUNC num twice(num v)
+                 ^~~~~
+
+== 65-for-variable-assigned.mod for any RobotWare ==
+65-for-variable-assigned.mod:8:17: error: 'i' is the FOR loop variable — it is read-only inside the loop (kernel §4.18); copy it into a variable and change the copy
+                    i := 9;
+                    ^
+
+== 66-persistent-in-routine.mod for any RobotWare ==
+66-persistent-in-routine.mod:6:18: error: persistent 'counter' is declared inside a routine — persistents can be declared only at module level (kernel §2.23)
+            PERS num counter := 0;
+                     ^~~~~~~
+
+== 67-pers-init-not-literal.mod for any RobotWare ==
+67-pers-init-not-literal.mod:8:24: error: the initial value of persistent 'offset' must be a literal expression — a literal (a sign may precede a number) or an aggregate of literals (kernel §3.3)
+        PERS num offset := base + 5;
+                           ^~~~~~~~
+
+== 68-conditional-arg-required-param.mod for any RobotWare ==
+68-conditional-arg-required-param.mod:10:27: error: a conditional argument '\speed ? …' must name an optional parameter of the calling routine (kernel §3.11) — 'speed' is a required parameter
+            log_move \speed ? speed;
+                              ^~~~~
+68-conditional-arg-required-param.mod:10:27: error: conditional argument '\speed ? …' must name an optional parameter of this routine (kernel §3.11)
+            log_move \speed ? speed;
+                              ^~~~~
+
+== 69-alias-of-alias.mod for any RobotWare ==
+69-alias-of-alias.mod:6:11: error: 'level' is itself an alias type — one alias type cannot be defined upon another (kernel §2.15); define 'sublevel' on the base type instead
+        ALIAS level sublevel;
+              ^~~~~
+
+== 70-duplicate-names.mod for any RobotWare ==
+70-duplicate-names.mod:5:13: error: 'Thing' is already declared in this module as a variable — give one of them another name
+        VAR num Thing := 2;
+                ^~~~~
+70-duplicate-names.mod:8:17: error: 'amount' is already a parameter or local of 'work' — rename one of them
+            VAR num amount;
+                    ^~~~~~
+
+== 71-assign-to-const.mod for any RobotWare ==
+71-assign-to-const.mod:6:9: error: cannot assign to 'max_speed' — it is declared CONST; use VAR or PERS if it must change
+            max_speed := 2000;
+            ^~~~~~~~~
+
+== 72-goto-unknown-label.mod for any RobotWare ==
+72-goto-unknown-label.mod:4:14: error: GOTO target 'finish' is not a label in this routine — declare it as 'finish:' or fix the name
+            GOTO finish;
+                 ^~~~~~
+72-goto-unknown-label.mod:4:9: error: GOTO 'finish' targets a label this routine does not declare
+            GOTO finish;
+            ^~~~~~~~~~~~
+
+== 73-connect-to-proc.mod for any RobotWare ==
+73-connect-to-proc.mod:10:33: error: CONNECT needs a TRAP routine after WITH, but 'not_a_trap' is a procedure
+            CONNECT feeder_int WITH not_a_trap;
+                                    ^~~~~~~~~~
+
+== 74-call-arity-mismatch.mod for any RobotWare ==
+74-call-arity-mismatch.mod:8:9: error: 'move_to' takes 2 required arguments, but 1 was given
+            move_to 5;
+            ^~~~~~~
+
+== 75-unknown-switch-arg.mod for any RobotWare ==
+75-unknown-switch-arg.mod:8:17: error: 'feed' has no optional parameter '\turbo' — its optional parameters are: speed
+            feed 1 \turbo;
+                    ^~~~~
+
+== 76-var-arg-not-lvalue.mod for any RobotWare ==
+76-var-arg-not-lvalue.mod:8:14: error: parameter 'counter' of 'bump' is VAR — the argument must be a variable (or element/component), not a computed value
+            bump 5;
+                 ^
+
+== 77-const-div-zero.mod for any RobotWare ==
+77-const-div-zero.mod:3:25: error: division by zero in a constant expression
+        CONST num broken := 100 / 0;
+                            ^~~~~~~
+
+== 78-const-cycle.mod for any RobotWare ==
+78-const-cycle.mod:3:15: error: constant 'first' is defined in terms of itself — break the cycle
+        CONST num first := second + 1;
+                  ^~~~~
+
+== 79-init-type-mismatch.mod for any RobotWare ==
+79-init-type-mismatch.mod:4:22: error: 'speed' is declared num, but its initializer is a bool
+        VAR num speed := TRUE;
+                         ^~~~
+79-init-type-mismatch.mod:5:23: error: 'ready' is declared bool, but its initializer is a string
+        VAR bool ready := "yes";
+                          ^~~~~
+
+== 80-movej-wrong-shape.mod for any RobotWare ==
+80-movej-wrong-shape.mod:8:9: error: MoveJ expects 4 required arguments (ToPoint, Speed, Zone, Tool; 3HAC16581-1 rev J), found 3
+            MoveJ p10, v1000, z50;
+            ^~~~~~~~~~~~~~~~~~~~~~
+
+== 81-cross-section-goto.mod for any RobotWare ==
+81-cross-section-goto.mod:4:14: error: GOTO 'cleanup' would jump into another statement list — a goto may not transfer control into a statement list such as an IF/ELSE branch, a loop or TEST body, or another routine section (kernel §4.7)
+            GOTO cleanup;
+                 ^~~~~~~
+81-cross-section-goto.mod:4:9: error: GOTO 'cleanup' targets a label in a different routine section (body, BACKWARD, ERROR and UNDO are separate statement lists; kernel §4.7)
+            GOTO cleanup;
+            ^~~~~~~~~~~~~
+
+== 82-computed-value-projection.mod for any RobotWare ==
+82-computed-value-projection.mod:8:18: error: element/component access on a computed value is not supported: assign it to a variable first
+            z_now := CRobT().trans.z;
+                     ^~~~~~~
+82-computed-value-projection.mod:8:18: error: element/component access on a computed value is not supported: assign it to a variable first
+            z_now := CRobT().trans.z;
+                     ^~~~~~~~~~~~~
+
+== 83-late-binding-call.mod for any RobotWare ==
+83-late-binding-call.mod:8:9: error: expected '(', '+', '-', 'BREAK', 'CONNECT', 'CONST' (or 17 more), found '%'
+            %proc_name%;
+            ^
+
+== 84-attribute-order.mod for any RobotWare ==
+84-attribute-order.mod:1:34: error: module attributes go in the order SYSMODULE, NOVIEW, NOSTEPIN, VIEWONLY, READONLY (kernel §9.2) — write SYSMODULE before NOSTEPIN
+    MODULE AttributeOrder (NOSTEPIN, SYSMODULE)
+                                     ^~~~~~~~~
+
+== 85-declaration-order.mod for any RobotWare ==
+85-declaration-order.mod:10:13: error: data declaration 'n' comes after routines — a module lists type definitions first, then data declarations, then routines (kernel §9.2)
+        VAR num n := 0;
+                ^
+
+== 86-local-pers-uninitialized.mod for any RobotWare ==
+86-local-pers-uninitialized.mod:5:20: error: LOCAL persistent 'kept' must be initialized — only system-global persistents may omit the initial value (kernel §2.23)
+        LOCAL PERS num kept;
+                       ^~~~
+
+== 87-var-init-function-call.mod for any RobotWare ==
+87-var-init-function-call.mod:6:28: error: the initializer of 'start_angle' must be a constant expression, but it calls 'Abs' — function calls are not allowed there (kernel §3.2)
+        VAR num start_angle := Abs(-45);
+                               ^~~~~~~~
+
+== 88-connect-routine-variable.mod for any RobotWare ==
+88-connect-routine-variable.mod:11:17: error: CONNECT's target must be a module variable or a VAR/INOUT parameter (kernel §4.15) — 'stop_int' is a routine data object
+            CONNECT stop_int WITH on_stop;
+                    ^~~~~~~~
+
+== 89-const-to-var-param.mod for any RobotWare ==
+89-const-to-var-param.mod:12:15: error: parameter 'value' of 'clamp' is VAR — 'limit' is a constant, which a VAR parameter cannot take (kernel §5.2)
+            clamp limit;
+                  ^~~~~
+
+== 90-unterminated-string.mod for any RobotWare ==
+90-unterminated-string.mod:4:17: error: string is not closed before the end of the line — add a closing '"' (write a literal '"' inside a string by doubling it: "")
+            TPWrite "this string never closes;
+                    ^~~~~~~~~~~~~~~~~~~~~~~~~~
+90-unterminated-string.mod:5:5: error: expected '(', '*', '+', '-', '.', '/' (or 19 more), found 'ENDPROC'
+        ENDPROC
+        ^~~~~~~
+
+== 91-stray-characters.mod for any RobotWare ==
+91-stray-characters.mod:6:16: error: this character cannot start any RAPID token — remove it or, if it belongs in text, put it inside a string literal
+            x := x # 2;
+                   ^
+91-stray-characters.mod:6:18: error: expected '(', '*', '+', '-', '.', '/' (or 13 more), found '2'
+            x := x # 2;
+                     ^
+91-stray-characters.mod:7:14: error: this character cannot start any RAPID token — remove it or, if it belongs in text, put it inside a string literal
+            x := @3;
+                 ^
+91-stray-characters.mod:8:9: error: this character cannot start any RAPID token — remove it or, if it belongs in text, put it inside a string literal
+            $
+            ^
+
+== 92-bad-exponent.mod for any RobotWare ==
+92-bad-exponent.mod:4:25: error: number has a broken exponent — after 'E' write an optional sign and at least one digit, like 1.5E+3
+        CONST num broken := 1.5E+;
+                            ^~~~~
+92-bad-exponent.mod:4:30: error: expected '(', '+', '-', 'NOT', '[', something else, found ';'
+        CONST num broken := 1.5E+;
+                                 ^
+
+== 93-bad-string-escape.mod for any RobotWare ==
+93-bad-string-escape.mod:4:28: error: lone backslash inside a string — write a literal backslash by doubling it (\\), or use \xx with two hex digits for a raw byte
+        CONST string broken := "back \ slash";
+                               ^~~~~~~~~~~~~~
+93-bad-string-escape.mod:4:42: error: expected '(', '+', '-', 'NOT', '[', something else, found ';'
+        CONST string broken := "back \ slash";
+                                             ^
+
+== 94-missing-endif.mod for any RobotWare ==
+94-missing-endif.mod:10:5: error: missing ENDIF — an IF … THEN block ends with ENDIF (kernel §4.16) — found 'ENDPROC'
+        ENDPROC
+        ^~~~~~~
+
+== 95-broken-declaration.mod for any RobotWare ==
+95-broken-declaration.mod:5:13: error: expected something else, found ':='
+        VAR num := 5;
+                ^~
+
+== 96-missing-endproc.mod for any RobotWare ==
+96-missing-endproc.mod:6:5: error: missing ENDPROC — a procedure ends with ENDPROC (kernel §5.4) — found 'PROC'
+        PROC second()
+        ^~~~
+
+== 97-elseif-without-then.mod for any RobotWare ==
+97-elseif-without-then.mod:9:13: error: missing THEN after the ELSEIF condition (kernel §4.16) — found 'n'
+                n := -1;
+                ^
+
+== 98-for-missing-to.mod for any RobotWare ==
+98-for-missing-to.mod:6:22: error: missing TO <end value> after the FOR loop's FROM value (kernel §4.18) — found 'DO'
+            FOR i FROM 1 DO
+                         ^~
+
+== 99-case-missing-colon.mod for any RobotWare ==
+99-case-missing-colon.mod:8:13: error: missing ':' after the CASE values (kernel §4.20) — found 'WaitTime'
+                WaitTime 1;
+                ^~~~~~~~

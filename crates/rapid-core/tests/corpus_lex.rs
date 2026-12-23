@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
+use common::LEX_INVALID;
 use rapid_core::lexer::{TokenKind, lex};
 use std::fs;
 use std::path::PathBuf;
@@ -62,17 +65,9 @@ fn valid_corpus_lexes_without_errors() {
     }
 }
 
-/// Invalid-corpus files that are broken at the *lexical* level. The rest of
-/// `invalid/` lexes cleanly and is caught by the parser instead
-/// (`corpus_parse.rs` asserts every invalid file yields a diagnostic).
-const LEX_INVALID: &[&str] = &[
-    "58-bad-radix-digits.mod",
-    "59-number-runs-into-name.mod",
-    "90-unterminated-string.mod",
-    "91-stray-characters.mod",
-    "92-bad-exponent.mod",
-    "93-bad-string-escape.mod",
-];
+// `LEX_INVALID` (in `common`): the invalid-corpus files that are broken at
+// the *lexical* level. The rest of `invalid/` lexes cleanly and is caught
+// later (`corpus_parse.rs` asserts every invalid file yields a diagnostic).
 
 #[test]
 fn invalid_corpus_still_roundtrips() {

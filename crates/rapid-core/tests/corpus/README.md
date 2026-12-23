@@ -7,6 +7,22 @@
   the error it was written for in `! expect: <text>` lines, which a
   diagnostic of the first failing stage (parse, check, lower) must contain.
 
+Every file, valid or invalid, also takes part in two whole-corpus tests:
+
+- **Diagnostics** (`tests/diagnostics.rs`): each diagnostic of every stage
+  must point at real text and render with its caret under the right
+  character. The rendered diagnostics of the invalid files are pinned in
+  `tests/golden/invalid-diagnostics.txt`. After adding or changing an invalid
+  file, or changing a message, rewrite the snapshot with
+  `OPENSTATION_BLESS=1 cargo test -p rapid-core --test diagnostics`, read the
+  diff, and say why in the change.
+- **Round-trip** (`tests/format_roundtrip.rs`): a file that lexes clean
+  parses to the same syntax tree, with the same parse diagnostics, before and
+  after formatting. A file with a *lexical* error (an error token) gets a
+  weaker property and must be listed in `LEX_INVALID`
+  (`tests/common/mod.rs`); the test fails for a file that is on the wrong
+  side of that list.
+
 ## Target RobotWare (ADR-009)
 
 A file names the RobotWare releases it is written for in `! target:` lines,

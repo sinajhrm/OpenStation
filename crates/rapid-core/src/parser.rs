@@ -58,7 +58,7 @@ const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 pub fn parse_module(source: &str) -> ParseOutcome {
     let tokens = lexer::lex(source);
     let mut outcome = parse_tokens(source, &tokens);
-    let mut hints = target::check_reserved_switches(source, &tokens, None);
+    let mut hints = target::check_reserved_switches(&tokens, None);
     outcome.diagnostics.append(&mut hints);
     outcome
 }
@@ -73,7 +73,7 @@ pub fn parse_module(source: &str) -> ParseOutcome {
 pub fn parse_module_for(source: &str, target: &Target) -> ParseOutcome {
     let tokens = lexer::lex_with(source, target.reserved_words());
     let mut outcome = parse_tokens(source, &tokens);
-    let mut hints = target::check_reserved_switches(source, &tokens, Some(target));
+    let mut hints = target::check_reserved_switches(&tokens, Some(target));
     outcome.diagnostics.append(&mut hints);
     let mut text_diags = target::check_text(source, &tokens, outcome.module.as_ref(), target);
     outcome.diagnostics.append(&mut text_diags);
