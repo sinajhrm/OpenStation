@@ -8,6 +8,7 @@ use crate::i18n::{Text, tr};
 use crate::look::{Pen, Role};
 use crate::program::{self, MoveKind};
 use crate::render::geometry::{self, LineVertex, MeshBuffers};
+use crate::render::plan::{self, EdgeLook, ObjectDraw};
 use crate::render::{DrawItem, EdgeStyle, Globals, SceneCallback, SceneFrame, SceneRenderer};
 use crate::state::{AppState, ClickTool};
 use crate::transform::{Space, Subject};
@@ -32,6 +33,7 @@ mod console;
 mod context;
 mod controller;
 mod delete;
+mod displayview;
 mod dock;
 mod edges;
 mod guard;
@@ -231,6 +233,9 @@ pub struct OpenStationApp {
     /// The cell's (target, work object) selection last frame: a change
     /// made by the cell's own panels moves the focus to the cell.
     last_cell_pick: (Option<usize>, Option<usize>),
+    /// An opacity or colour that was dragged in Properties and is written
+    /// as one `display.set` command when the drag ends (`displayview`).
+    display_drag: Option<displayview::DisplayDrag>,
     /// What the left mouse button does in the viewport.
     tool: Tool,
     /// The gizmo's axes for Move and Rotate.
@@ -555,6 +560,7 @@ impl OpenStationApp {
             cell_ui: cell::CellUi::default(),
             focus: Focus::None,
             last_cell_pick: (None, None),
+            display_drag: None,
             tool: Tool::Select,
             space: Space::World,
             steps: Steps::default(),
@@ -768,6 +774,26 @@ impl OpenStationApp {
         match demo_menu.as_deref() {
             Some("unsaved") => app.pending = Some(guard::Pending::Quit),
             Some("recover") => app.recover_offer = Some(PathBuf::from("demo-autosave.ostation")),
+            // Right-click, then Hide, on the demo plate. The demo's path
+            // runs over the plate's centre, where the scripted pointer
+            // aims: with every kind selectable the click takes a move of
+            // that path, whose menu has no Hide. Parts only, so the click
+            // takes the plate.
+            Some("hide") => {
+                if let Ok(id) = app.automation.state.object_by_name("Plate") {
+                    app.set_focus(Focus::Object(id));
+                }
+                app.automation.state.selection_filter = crate::selection::SelectionFilter::Shapes;
+            }
+            // The plate's Opacity slider in Properties, dragged by the
+            // scripted pointer; the Command line open to show what the
+            // drag became.
+            Some("opacity") => {
+                if let Ok(id) = app.automation.state.object_by_name("Plate") {
+                    app.set_focus(Focus::Object(id));
+                }
+                app.console.open = true;
+            }
             Some("clip") => {
                 if let Ok(id) = app.automation.state.object_by_name("Plate") {
                     app.set_focus(Focus::Object(id));
@@ -1940,45 +1966,56 @@ impl OpenStationApp {
         let hovered = self.hover.as_ref().map(|h| h.what);
 
         for obj in state.station.objects() {
-            if !obj.display.visible {
+            let selected =
+                state.selected == Some(obj.id) || state.selection.objects.contains(&obj.id);
+            // Under the pointer (the selection is not also "hovered").
+            let hover = !selected && hovered == Some(Focus::Object(obj.id));
+            // Edges: the selection outlined bold (a CAD part's real edges,
+            // or a small mesh's), the part under the pointer outlined, the
+            // edge display modes as the Edge pen says.
+            let outlined = obj
+                .mesh
+                .and_then(|m| state.station.mesh(m))
+                .is_some_and(plan::outlined);
+            // What this object draws, from the station as it is this frame
+            // (hidden, its own or the global display mode, its opacity).
+            let draw = plan::object_draw(&state.station, obj.id, selected, hover, outlined);
+            if draw == ObjectDraw::Hidden {
                 continue;
             }
             let Some(world) = state.station.world_pose(obj.id) else {
                 continue;
             };
-            let selected =
-                state.selected == Some(obj.id) || state.selection.objects.contains(&obj.id);
             if obj.kind == ObjectKind::WorkObject && self.show_frames {
                 let pen = if selected { Pen::Selected } else { Pen::Frame };
                 geometry::push_triad(&mut lines, world, 150.0, pen);
             }
             let Some(mesh_id) = obj.mesh else { continue };
-            let mode = state
-                .station
-                .effective_mode(obj.id)
-                .unwrap_or(obj.display.mode);
-            if mode == DisplayMode::BoundingBox {
-                if let Some(mesh) = state.station.mesh(mesh_id)
-                    && let Some(bounds) = mesh.bounds()
-                {
-                    let Rgba([r, g, b, _]) = obj.display.color;
-                    let color = if selected {
-                        crate::look::color(Role::Selected)
-                    } else {
-                        [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255]
-                    };
-                    let pen = if selected {
-                        Pen::Selected
-                    } else {
-                        Pen::Envelope
-                    };
-                    geometry::push_aabb(&mut lines, bounds, world, color, pen);
+            let (mode, opacity) = match draw {
+                ObjectDraw::Hidden | ObjectDraw::NoGeometry => continue,
+                ObjectDraw::BoundingBox { .. } => {
+                    if let Some(mesh) = state.station.mesh(mesh_id)
+                        && let Some(bounds) = mesh.bounds()
+                    {
+                        let Rgba([r, g, b, _]) = obj.display.color;
+                        let color = if selected {
+                            crate::look::color(Role::Selected)
+                        } else {
+                            [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255]
+                        };
+                        let pen = if selected {
+                            Pen::Selected
+                        } else {
+                            Pen::Envelope
+                        };
+                        geometry::push_aabb(&mut lines, bounds, world, color, pen);
+                    }
+                    continue;
                 }
-                continue;
-            }
+                ObjectDraw::Mesh { mode, opacity, .. } => (mode, opacity),
+            };
             let Rgba([r, g, b, _]) = obj.display.color;
             // Selected: toward orange; under the pointer: toward light blue.
-            let hover = !selected && hovered == Some(Focus::Object(obj.id));
             let tint = |c: f32, toward: f32, hot: f32| {
                 if selected {
                     c * 0.55 + toward * 0.45
@@ -1992,7 +2029,7 @@ impl OpenStationApp {
                 tint(r, 1.0, 0.55),
                 tint(g, 0.55, 0.8),
                 tint(b, 0.1, 1.0),
-                obj.display.opacity(),
+                opacity,
             ];
             // A scale drag in progress shows the part stretched about its
             // own origin; the mesh is only rebuilt on release.
@@ -2003,13 +2040,6 @@ impl OpenStationApp {
             {
                 affine *= glam::DAffine3::from_scale(p.scale);
             }
-            // Edges: the selection outlined bold (a CAD part's real edges,
-            // or a small mesh's), the part under the pointer outlined, the
-            // edge display modes as the Edge pen says.
-            let outlined = state
-                .station
-                .mesh(mesh_id)
-                .is_some_and(|m| m.outline().is_some() || m.triangle_count() <= 400);
             let own = if edge_role[3] > 0 {
                 linear(edge_role)
             } else if mode == DisplayMode::Wireframe {
@@ -2017,27 +2047,23 @@ impl OpenStationApp {
             } else {
                 [color[0] * 0.25, color[1] * 0.25, color[2] * 0.25, 1.0]
             };
-            let edges = if selected && outlined && mode != DisplayMode::Points {
-                Some(EdgeStyle {
+            let edges = plan::edge_look(mode, selected, hover, outlined).map(|look| match look {
+                EdgeLook::Selected => EdgeStyle {
                     color: sel_lin,
                     width: sel_w * 0.75,
                     halo: true,
-                })
-            } else if hover && outlined && mode != DisplayMode::Points {
-                Some(EdgeStyle {
+                },
+                EdgeLook::Hovered => EdgeStyle {
                     color: hover_lin,
                     width: hover_w * 0.6,
                     halo: false,
-                })
-            } else if matches!(mode, DisplayMode::ShadedEdges | DisplayMode::Wireframe) {
-                Some(EdgeStyle {
+                },
+                EdgeLook::Own => EdgeStyle {
                     color: own,
                     width: edge_w,
                     halo: false,
-                })
-            } else {
-                None
-            };
+                },
+            });
             items.push(DrawItem {
                 mesh: mesh_id.0,
                 model: glam::DMat4::from(affine).as_mat4().to_cols_array_2d(),
@@ -2485,8 +2511,8 @@ fn push_program_path(state: &AppState, out: &mut Vec<LineVertex>) {
 
 /// An sRGB colour as the renderer's linear colour.
 fn linear(c: [u8; 4]) -> [f32; 4] {
-    let l = |v: u8| (f32::from(v) / 255.0).powf(2.2);
-    [l(c[0]), l(c[1]), l(c[2]), f32::from(c[3]) / 255.0]
+    let [r, g, b] = plan::linear_from_srgb([c[0], c[1], c[2]]);
+    [r, g, b, f32::from(c[3]) / 255.0]
 }
 
 /// Draw the robot's verified maximum wrist reach envelope as three subtle
@@ -2575,6 +2601,9 @@ impl eframe::App for OpenStationApp {
         let frame_start = std::time::Instant::now();
         {
             let _t = crate::perf::span("input+jobs");
+            // First: a display drag that ended last frame becomes its
+            // command before anything else changes the station.
+            self.settle_display_drag(&ctx);
             self.handle_drops(&ctx);
             self.serve_api();
             self.serve_mcp();

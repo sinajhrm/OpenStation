@@ -1,6 +1,7 @@
 //! Undo and redo for everything the user changes in the station — object
-//! and target poses, scaled geometry, imports, placed targets, deletions —
-//! and, in the same order, the opened backup's program edits.
+//! and target poses, scaled geometry, imports, placed targets, deletions,
+//! how an object is displayed — and, in the same order, the opened backup's
+//! program edits.
 //!
 //! Each entry is the operation that takes one change back; applying it
 //! yields the operation that redoes it (and the other way round), so one
@@ -11,7 +12,7 @@
 use crate::i18n::{EditText as E, te};
 use crate::imported::ImportedCell;
 use crate::state::AppState;
-use station_model::scene::{MeshId, ObjectId, Pose, StationObject, Target, TargetId};
+use station_model::scene::{DisplayProps, MeshId, ObjectId, Pose, StationObject, Target, TargetId};
 
 /// One reversible operation on the state.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +79,14 @@ pub enum Step {
         id: ObjectId,
         /// Its name.
         name: String,
+    },
+    /// Draw a station object this way (its display mode, whether it is
+    /// shown, its opacity and colour).
+    ObjectDisplay {
+        /// The object.
+        id: ObjectId,
+        /// How it is drawn.
+        display: DisplayProps,
     },
     /// Undo the opened backup's last program edit.
     CellUndo,
@@ -360,6 +369,14 @@ impl AppState {
                 let before = std::mem::replace(&mut obj.name, name);
                 Ok(Step::ObjectName { id, name: before })
             }
+            Step::ObjectDisplay { id, display } => {
+                let obj = self.station.object_mut(id).ok_or_else(gone)?;
+                let before = std::mem::replace(&mut obj.display, display);
+                Ok(Step::ObjectDisplay {
+                    id,
+                    display: before,
+                })
+            }
             Step::CellUndo => {
                 let cell = self.cell.as_mut().ok_or_else(gone)?;
                 cell.undo().map_err(|e| e.to_string())?;
@@ -459,6 +476,29 @@ impl AppState {
         });
         self.journal.sync_cell(self.cell.as_ref());
         Ok(label)
+    }
+
+    /// Take back the merge with this key — what a slider or colour being
+    /// dragged has changed — when it is the last change, and forget it (it
+    /// cannot be redone). A drag sealed half-way left two steps with the
+    /// key, one on the other: both go. The window does this when a drag
+    /// ends, then makes the whole change again as one command, so the
+    /// Command line shows it. `false` when the last change is not that
+    /// merge (nothing changes then) or its objects are gone.
+    pub(crate) fn take_back_merged(&mut self, key: u64) -> bool {
+        let ours = |j: &Journal| j.undo.last().is_some_and(|e| e.merge == Some(key));
+        if !ours(&self.journal) {
+            return false;
+        }
+        while ours(&self.journal) {
+            let Some(entry) = self.journal.pop_undo() else {
+                break;
+            };
+            if self.apply_step(entry.step).is_err() {
+                return false;
+            }
+        }
+        true
     }
 }
 

@@ -613,12 +613,9 @@ impl OpenStationApp {
                     }
                 }
             });
+            // Through the engine (`display.set`): one undo step for all.
             if let Some(mode) = set_mode {
-                for &id in &sel.objects {
-                    if let Some(o) = self.automation.state.station.object_mut(id) {
-                        o.display.mode = mode;
-                    }
-                }
+                self.set_display_mode(&sel.objects, mode);
             }
         }
 

@@ -1266,7 +1266,10 @@ fn kind_from_name(name: &str) -> Option<ObjectKind> {
     })
 }
 
-fn mode_name(mode: DisplayMode) -> &'static str {
+/// A display mode's word in the station file. The engine's `display.*`
+/// commands use the same words, so the file and the commands speak one
+/// vocabulary.
+pub(crate) fn mode_name(mode: DisplayMode) -> &'static str {
     match mode {
         DisplayMode::Shaded => "shaded",
         DisplayMode::ShadedEdges => "shaded_edges",
@@ -1276,7 +1279,8 @@ fn mode_name(mode: DisplayMode) -> &'static str {
     }
 }
 
-fn mode_from_name(name: &str) -> Option<DisplayMode> {
+/// The display mode a word of the station file names ([`mode_name`]).
+pub(crate) fn mode_from_name(name: &str) -> Option<DisplayMode> {
     Some(match name {
         "shaded" => DisplayMode::Shaded,
         "shaded_edges" => DisplayMode::ShadedEdges,

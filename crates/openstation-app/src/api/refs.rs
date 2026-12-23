@@ -9,7 +9,9 @@
 //! `Path:1-3,5` (1-based positions in the path; an entry without a path
 //! continues the last one), `Path:*` or `@sel`. Paths and moves also take
 //! `using:T` (those with a move to or through the targets `T` names:
-//! a name, a pattern or `@sel`).
+//! a name, a pattern or `@sel`). Parts and work objects also take
+//! `id:<n>`: the one object with that id, whatever it is called (names
+//! need not be unique; `display.list` shows the ids of those that are not).
 
 use super::ApiError;
 use crate::align::{FrameChoice, MoveItem};
@@ -372,7 +374,23 @@ pub(crate) fn moves(state: &AppState, list: &str) -> Result<Moves, ApiError> {
     Ok(Moves::Station(out))
 }
 
-/// The station's parts and work objects of a list (not the robot).
+/// The number of an `id:<n>` entry: one object by its id, whatever it is
+/// called. `None` for anything else (an entry such as `id:left` is a name).
+fn id_entry(e: &str) -> Option<u64> {
+    let (word, digits) = e.split_once(':')?;
+    if !word.eq_ignore_ascii_case("id")
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The station's objects of a list: names (`*` wildcards), `@sel`, `@all`
+/// (the parts and work objects, not the robot), and `id:<n>` — exactly the
+/// object with that id, for when a name is not enough (two objects with
+/// one name, a name with a comma in it).
 pub(crate) fn objects(state: &AppState, list: &str) -> Result<Vec<ObjectId>, ApiError> {
     let movable = |k: ObjectKind| crate::align::movable_kind(k);
     let mut out = Vec::new();
@@ -391,6 +409,15 @@ pub(crate) fn objects(state: &AppState, list: &str) -> Result<Vec<ObjectId>, Api
                 .iter()
                 .filter(|o| movable(o.kind))
                 .for_each(|o| push_unique(&mut out, o.id));
+        } else if let Some(n) = id_entry(e) {
+            let id = ObjectId(n);
+            if state.station.object(id).is_none() {
+                return Err(ApiError::unknown_name(
+                    e,
+                    format!("the station has no object with id {n} (display.list shows the ids)"),
+                ));
+            }
+            push_unique(&mut out, id);
         } else {
             let found: Vec<ObjectId> = state
                 .station
@@ -409,6 +436,48 @@ pub(crate) fn objects(state: &AppState, list: &str) -> Result<Vec<ObjectId>, Api
         }
     }
     Ok(out)
+}
+
+/// What is selected among the station's objects, as `@sel` reads it.
+fn selected_objects(state: &AppState) -> Vec<ObjectId> {
+    let mut out = state.selection.objects.clone();
+    if let Some(id) = state.selected {
+        push_unique(&mut out, id);
+    }
+    out
+}
+
+/// One object as a list entry that names it and nothing else: its name
+/// when that reads back as exactly this object, else `id:<n>` (another
+/// object has the name, or the name has a comma, a `*` or reads as a
+/// keyword).
+pub(crate) fn object_entry(state: &AppState, id: ObjectId) -> String {
+    let by_id = format!("id:{}", id.0);
+    let Some(obj) = state.station.object(id) else {
+        return by_id;
+    };
+    let name = obj.name.as_str();
+    let plain = !name.is_empty() && name.trim() == name && !name.contains([',', '*']);
+    if plain && objects(state, name).is_ok_and(|found| found == [id]) {
+        name.to_owned()
+    } else {
+        by_id
+    }
+}
+
+/// `objects=` for a command on exactly these objects, as a window writes
+/// it: `@sel` when they are what is selected, else one entry each
+/// ([`objects`] reads it back as these objects and no others).
+pub(crate) fn object_list(state: &AppState, ids: &[ObjectId]) -> String {
+    let selected = selected_objects(state);
+    if !ids.is_empty() && ids.len() == selected.len() && ids.iter().all(|id| selected.contains(id))
+    {
+        return "@sel".to_owned();
+    }
+    ids.iter()
+        .map(|id| object_entry(state, *id))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Axes or a frame a command names.
@@ -540,5 +609,64 @@ mod tests {
         assert_eq!(positions("*", 3).unwrap(), [0, 1, 2]);
         assert!(positions("7", 6).is_err());
         assert!(positions("0", 6).is_err());
+    }
+
+    #[test]
+    fn an_object_is_named_by_its_id_whatever_it_is_called() {
+        use station_model::scene::Pose;
+        let mut state = AppState::demo();
+        let plate = state.object_by_name("Plate").unwrap();
+        let mut add = |name: &str| {
+            state
+                .station
+                .add_object(name, ObjectKind::Part, Pose::IDENTITY, None)
+                .unwrap()
+        };
+        let twin = add("plate");
+        let comma = add("bracket, v2");
+        // By name, both plates; by id, one.
+        assert_eq!(objects(&state, "Plate").unwrap(), [plate, twin]);
+        assert_eq!(objects(&state, &format!("id:{}", twin.0)).unwrap(), [twin]);
+        assert_eq!(
+            objects(&state, &format!("ID:{}, id:{}", comma.0, plate.0)).unwrap(),
+            [comma, plate]
+        );
+        // The name with a comma reads as two names, neither a part.
+        assert!(objects(&state, "bracket, v2").is_err());
+        // An id no object has is refused, by that word.
+        let err = objects(&state, "id:987654").unwrap_err();
+        assert_eq!(err.unknown.as_deref(), Some("id:987654"));
+        assert!(err.message.contains("no object with id 987654"), "{err}");
+        // Only digits make an id: anything else is a name.
+        assert_eq!(id_entry("id:12"), Some(12));
+        for name in ["id:", "id:left", "id:-1", "id:1.5", "wid:3", "12"] {
+            assert_eq!(id_entry(name), None, "{name}");
+        }
+        assert!(
+            objects(&state, "id:left")
+                .unwrap_err()
+                .message
+                .contains("no part id:left")
+        );
+
+        // An entry that names one object and nothing else.
+        let table = state.object_by_name("Table").unwrap();
+        assert_eq!(object_entry(&state, table), "Table");
+        assert_eq!(object_entry(&state, plate), format!("id:{}", plate.0));
+        assert_eq!(object_entry(&state, twin), format!("id:{}", twin.0));
+        assert_eq!(object_entry(&state, comma), format!("id:{}", comma.0));
+        assert_eq!(object_entry(&state, ObjectId(987_654)), "id:987654");
+        // A list reads back as exactly its objects.
+        let ids = [comma, table, twin];
+        let list = object_list(&state, &ids);
+        assert_eq!(list, format!("id:{},Table,id:{}", comma.0, twin.0));
+        assert_eq!(objects(&state, &list).unwrap(), ids);
+        // What is selected is `@sel`, in any order.
+        state.selected = Some(twin);
+        state.selection.objects = vec![table];
+        assert_eq!(object_list(&state, &[twin, table]), "@sel");
+        assert_eq!(objects(&state, "@sel").unwrap(), [table, twin]);
+        assert_eq!(object_list(&state, &[table]), "Table");
+        assert_eq!(object_list(&state, &[]), "");
     }
 }

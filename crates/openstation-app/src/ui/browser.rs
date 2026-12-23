@@ -73,9 +73,11 @@ impl OpenStationApp {
         let mut extend: Option<(SelKey, egui::Modifiers)> = None;
         let mut fit: Option<ObjectId> = None;
         let mut menu: Option<super::objmenu::MenuAct> = None;
+        // A row's Visible box ticked or cleared: (the object, shown).
+        let mut show: Option<(ObjectId, bool)> = None;
         let path_sel = self.work.selected_path;
         let mut rows: Vec<SelKey> = Vec::new();
-        let state = &mut self.automation.state;
+        let state = &self.automation.state;
         let groups: [(E, &[ObjectKind]); 3] = [
             (E::GroupRobot, &[ObjectKind::Robot, ObjectKind::Tool]),
             (
@@ -131,9 +133,16 @@ impl OpenStationApp {
                         };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
-                            if let Some(obj) = state.station.object_mut(id) {
-                                ui.checkbox(&mut obj.display.visible, "")
-                                    .on_hover_text(tr(Text::Visible));
+                            if let Some(shown) = state.station.object(id).map(|o| o.display.visible)
+                            {
+                                let mut now = shown;
+                                if ui
+                                    .checkbox(&mut now, "")
+                                    .on_hover_text(tr(Text::Visible))
+                                    .changed()
+                                {
+                                    show = Some((id, now));
+                                }
                             }
                             let resp = super::tree::tree_leaf(
                                 ui,
@@ -316,6 +325,12 @@ impl OpenStationApp {
         }
         if let Some(m) = menu {
             self.run_menu(m);
+        }
+        // Shown or hidden through the engine (one undo step), for every
+        // selected part when the row is one of them.
+        if let Some((id, shown)) = show {
+            let subjects = self.display_subjects(id);
+            self.set_display_call(&subjects, "visible", shown);
         }
     }
 
@@ -521,39 +536,96 @@ impl OpenStationApp {
             };
             self.scale_factor = 1.0;
         }
-        let state = &mut self.automation.state;
-        // Display.
+        // Display: for this part, or for every selected part when it is one
+        // of them. The mode and Visible run through the engine
+        // (`display.set`); the opacity and the colour are dragged and
+        // become one `display.set` when the drag ends (`displayview`).
+        // Where the parts differ the control shows it ("(mixed)", a
+        // half-ticked box) and every choice is sent, so it reaches the
+        // parts that do not have it yet.
+        let subjects = self.display_subjects(id);
+        let shown = self.automation.state.station.object(id).map(|o| o.display);
+        let shared = self.shared_display(&subjects);
+        let mut set: Option<(&str, String)> = None;
+        let mut drag: Option<crate::display::DisplayEdit> = None;
+        // Where the Opacity slider's track is (for the scripted pointer,
+        // which also keeps the section open).
+        let mut opacity_track: Option<egui::Rect> = None;
+        let scripted = self
+            .demo_pointer
+            .as_ref()
+            .is_some_and(super::context::DemoPointer::drags_opacity);
         egui::CollapsingHeader::new(te(E::SectionDisplay))
             .id_salt("props_display")
             .default_open(false)
+            .open(scripted.then_some(true))
             .show(ui, |ui| {
-                let Some(obj) = state.station.object_mut(id) else {
+                let Some(d) = shown else {
                     return;
                 };
-                let mut mode = obj.display.mode;
                 egui::ComboBox::from_id_salt(("mode", id.0))
-                    .selected_text(Self::mode_label(mode))
+                    .selected_text(shared.mode.map_or(
+                        crate::i18n::tw(crate::i18n::WorkText::Mixed),
+                        Self::mode_label,
+                    ))
                     .show_ui(ui, |ui| {
                         for m in DisplayMode::ALL {
-                            ui.selectable_value(&mut mode, m, Self::mode_label(m));
+                            if ui
+                                .selectable_label(shared.mode == Some(m), Self::mode_label(m))
+                                .clicked()
+                                && shared.mode_pick_changes(m)
+                            {
+                                set = Some(("mode", crate::archive::mode_name(m).to_owned()));
+                            }
                         }
                     });
-                obj.display.mode = mode;
-                ui.checkbox(&mut obj.display.visible, tr(Text::Visible));
-                let mut opacity = obj.display.opacity();
+                let (mut visible, mixed) = shared.visible_box();
+                if ui
+                    .add(egui::Checkbox::new(&mut visible, tr(Text::Visible)).indeterminate(mixed))
+                    .clicked()
+                {
+                    set = Some(("visible", visible.to_string()));
+                }
+                let mut opacity = d.opacity();
                 ui.horizontal(|ui| {
                     ui.label(tr(Text::Opacity));
-                    ui.add(crate::ui::kit::slider(&mut opacity, 0.0..=1.0));
+                    let track = ui.spacing().slider_width;
+                    let resp = ui.add(crate::ui::kit::slider(&mut opacity, 0.0..=1.0));
+                    if resp.changed() {
+                        drag = Some(crate::display::DisplayEdit::Opacity(opacity));
+                    }
+                    // The track is the slider's left part; its value box
+                    // follows it.
+                    let mut rect = resp.rect;
+                    rect.set_width(track.min(rect.width()));
+                    opacity_track = Some(rect);
                 });
-                obj.display.set_opacity(opacity);
-                let Rgba([r, g, b, a]) = obj.display.color;
+                let Rgba([r, g, b, a]) = d.color;
                 let mut rgb = [r, g, b];
                 ui.horizontal(|ui| {
                     ui.label(tr(Text::Color));
-                    ui.color_edit_button_rgb(&mut rgb);
+                    if ui.color_edit_button_rgb(&mut rgb).changed() {
+                        drag = Some(crate::display::DisplayEdit::Color(Rgba([
+                            rgb[0], rgb[1], rgb[2], a,
+                        ])));
+                    }
                 });
-                obj.display.color = Rgba([rgb[0], rgb[1], rgb[2], a]);
             });
+        if let Some((key, value)) = set {
+            self.set_display_call(&subjects, key, value);
+        }
+        if let Some(change) = drag {
+            self.drag_display(&subjects, change);
+        }
+        if let Some(track) = opacity_track {
+            let at = |u: f32| {
+                let p = egui::pos2(track.left() + track.width() * u, track.center().y);
+                egui::Rect::from_center_size(p, egui::Vec2::splat(2.0))
+            };
+            self.marks
+                .insert(super::context::MARK_OPACITY_FROM, at(0.8));
+            self.marks.insert(super::context::MARK_OPACITY_TO, at(0.3));
+        }
 
         ui.separator();
         if placeable {

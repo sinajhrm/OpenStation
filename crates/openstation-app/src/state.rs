@@ -561,54 +561,6 @@ impl AppState {
         Ok(name)
     }
 
-    /// Hide one object (right-click ▸ Hide); it is no longer selected.
-    /// Returns its name.
-    pub fn hide_object(&mut self, id: ObjectId) -> Option<String> {
-        let obj = self.station.object_mut(id)?;
-        obj.display.visible = false;
-        let name = obj.name.clone();
-        if self.selected == Some(id) {
-            self.selected = None;
-        }
-        Some(name)
-    }
-
-    /// Show only `id`, the robot (links and tool) and the work objects
-    /// (right-click ▸ Show only this). Returns its name.
-    pub fn show_only(&mut self, id: ObjectId) -> Option<String> {
-        let name = self.station.object(id)?.name.clone();
-        let ids: Vec<ObjectId> = self.station.objects().iter().map(|o| o.id).collect();
-        for other in ids {
-            if let Some(o) = self.station.object_mut(other) {
-                o.display.visible = other == id
-                    || matches!(
-                        o.kind,
-                        ObjectKind::Robot
-                            | ObjectKind::RobotLink
-                            | ObjectKind::Tool
-                            | ObjectKind::WorkObject
-                    );
-            }
-        }
-        Some(name)
-    }
-
-    /// Show every object again (right-click ▸ Show everything). Returns how
-    /// many were hidden.
-    pub fn show_all(&mut self) -> usize {
-        let ids: Vec<ObjectId> = self.station.objects().iter().map(|o| o.id).collect();
-        let mut shown = 0;
-        for id in ids {
-            if let Some(o) = self.station.object_mut(id)
-                && !o.display.visible
-            {
-                o.display.visible = true;
-                shown += 1;
-            }
-        }
-        shown
-    }
-
     /// Mount a tool on the robot (`None`: the flange, `tool0`), as one
     /// undo step.
     ///
@@ -886,6 +838,8 @@ mod tests {
 
     #[test]
     fn hide_show_only_and_show_all_and_what_picking_sees() {
+        // Hiding and showing live in `crate::display` (each one undo step);
+        // this checks what picking sees of them.
         let mut state = AppState::demo();
         let plate = state.object_by_name("Plate").unwrap();
         let table = state.object_by_name("Table").unwrap();
@@ -897,7 +851,7 @@ mod tests {
         assert_eq!(picked(&state), Some(plate));
 
         // Show only the table: the plate goes, the robot and frames stay.
-        assert_eq!(state.show_only(table).as_deref(), Some("Table"));
+        assert_eq!(state.show_only(&[table]), Ok(1));
         assert!(visible(&state, "Table"));
         assert!(!visible(&state, "Plate"));
         assert!(visible(&state, "IRB4600_link3"));

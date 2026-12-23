@@ -24,12 +24,13 @@
 mod aicmds;
 mod assistcmds;
 pub mod commands;
+mod displaycmds;
 mod inspect;
 mod measuring;
 mod refs;
 mod renaming;
 
-pub(crate) use refs::glob;
+pub(crate) use refs::{glob, object_list};
 pub(crate) use renaming::{items as rename_items, plan as rename_preview};
 
 use crate::hook::AppAutomation;
@@ -354,7 +355,7 @@ pub enum Kind {
     Paths,
     /// Moves: `Path:1-3,5`, `Path:*`, `@sel`.
     Moves,
-    /// Parts and work objects: names, `@sel`, `@all`.
+    /// Parts and work objects: names, `@sel`, `@all`, `id:<n>`.
     Objects,
     /// A frame: `world`, `own`, `wobj`, or a target, work object or part.
     Frame,

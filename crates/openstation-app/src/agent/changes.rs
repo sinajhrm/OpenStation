@@ -2,12 +2,13 @@
 //! the station ([`crate::state::AppState::scratch`]) and the copy is
 //! compared with the station — targets, parts and work objects that move,
 //! turn, appear or go; paths whose moves change; backup modules whose text
-//! changes. The rows are what the user reads on the change card (and what
+//! changes; parts displayed differently (hidden, another mode, opacity or
+//! colour). The rows are what the user reads on the change card (and what
 //! an AI client gets back); the new poses are drawn see-through.
 
 use crate::state::AppState;
 use glam::DVec3;
-use station_model::scene::{ObjectKind, Pose};
+use station_model::scene::{DisplayMode, DisplayProps, ObjectKind, Pose, Rgba};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
@@ -27,6 +28,64 @@ pub struct Snapshot {
     paths: BTreeMap<String, Vec<String>>,
     modules: BTreeMap<String, (usize, u64)>,
     joints: [f64; 6],
+    /// How every object is displayed (the robot's links too), by name and
+    /// id: names need not be unique, and every object is compared with
+    /// itself.
+    display: BTreeMap<(String, u64), Shown>,
+}
+
+/// How an object is displayed, in a form that compares and hashes exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Shown {
+    mode: DisplayMode,
+    visible: bool,
+    /// The opacity's bits.
+    opacity: u32,
+    /// The linear colour's bits (red, green, blue).
+    color: [u32; 3],
+}
+
+impl Shown {
+    fn of(d: &DisplayProps) -> Self {
+        let Rgba([r, g, b, _]) = d.color;
+        Self {
+            mode: d.mode,
+            visible: d.visible,
+            opacity: d.opacity().to_bits(),
+            color: [r.to_bits(), g.to_bits(), b.to_bits()],
+        }
+    }
+
+    /// What is different from `before`, in a few words each.
+    fn changes_from(&self, before: &Self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.visible != before.visible {
+            out.push(if self.visible { "shown" } else { "hidden" }.to_owned());
+        }
+        if self.mode != before.mode {
+            out.push(format!(
+                "drawn {} (was {})",
+                crate::archive::mode_name(self.mode),
+                crate::archive::mode_name(before.mode)
+            ));
+        }
+        if self.opacity != before.opacity {
+            out.push(format!(
+                "opacity {:.2} (was {:.2})",
+                f32::from_bits(self.opacity),
+                f32::from_bits(before.opacity)
+            ));
+        }
+        if self.color != before.color {
+            let hex = |c: [u32; 3]| crate::render::plan::hex_from_linear(c.map(f32::from_bits));
+            out.push(format!(
+                "colour #{} (was #{})",
+                hex(self.color),
+                hex(before.color)
+            ));
+        }
+        out
+    }
 }
 
 fn hash_text(s: &str) -> u64 {
@@ -44,6 +103,8 @@ impl Snapshot {
             ..Self::default()
         };
         for o in s.station.objects() {
+            out.display
+                .insert((o.name.clone(), o.id.0), Shown::of(&o.display));
             if matches!(
                 o.kind,
                 ObjectKind::Part
@@ -139,6 +200,7 @@ impl Snapshot {
         for j in self.joints {
             j.to_bits().hash(&mut h);
         }
+        self.display.hash(&mut h);
         h.finish()
     }
 
@@ -190,7 +252,48 @@ impl Snapshot {
         {
             c.rows.push("the robot moves".to_owned());
         }
+        display_rows(&mut c, &self.display, &after.display);
         c
+    }
+}
+
+/// How objects are displayed differently, grouped by the same change (a
+/// part hidden, drawn in another mode, another opacity or colour). Objects
+/// that appear or go are told by their poses, not here. Every object is
+/// compared with itself (name and id), so of two with one name each is
+/// seen.
+fn display_rows(
+    c: &mut Changes,
+    before: &BTreeMap<(String, u64), Shown>,
+    after: &BTreeMap<(String, u64), Shown>,
+) {
+    let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (key, now) in after {
+        if let Some(was) = before.get(key) {
+            let what = now.changes_from(was);
+            if !what.is_empty() {
+                groups.entry(what.join(", ")).or_default().push(&key.0);
+            }
+        }
+    }
+    for (what, names) in groups.iter().take(MAX_ROWS) {
+        match names.as_slice() {
+            [one] => c.rows.push(format!("{one}: {what}")),
+            many => {
+                let shown = if many.len() > 8 {
+                    format!("{} …", many[..8].join(", "))
+                } else {
+                    many.join(", ")
+                };
+                c.rows.push(format!("{} parts {what}: {shown}", many.len()));
+            }
+        }
+    }
+    if groups.len() > MAX_ROWS {
+        c.rows.push(format!(
+            "… {} more display changes",
+            groups.len() - MAX_ROWS
+        ));
     }
 }
 
@@ -345,5 +448,94 @@ mod tests {
             Snapshot::take(&app.state).fingerprint()
         );
         assert!(before.diff(&before).is_empty());
+    }
+
+    #[test]
+    fn display_changes_on_a_copy_are_seen() {
+        // A change to how a part is displayed is a change like any other:
+        // an AI client's `display.set` in Plan or Ask mode must show on
+        // the change card, not run as if nothing changed.
+        let app = crate::hook::AppAutomation::new(AppState::demo());
+        let before = Snapshot::take(&app.state);
+        let mut copy = crate::hook::AppAutomation::new(app.state.scratch());
+        let on_copy = |copy: &mut crate::hook::AppAutomation, line: &str| {
+            let mut ctx = Ctx {
+                app: copy,
+                settings: None,
+            };
+            run(&mut ctx, &Call::parse(line).unwrap()).unwrap();
+        };
+        for line in [
+            "display.set objects=Plate,Table mode=wireframe opacity=0.5",
+            "object.hide objects=IRB4600_link3",
+        ] {
+            on_copy(&mut copy, line);
+        }
+        let after = Snapshot::take(&copy.state);
+        let c = before.diff(&after);
+        assert_eq!(
+            c.rows,
+            [
+                "2 parts drawn wireframe (was shaded), opacity 0.50 (was 1.00): Plate, Table",
+                "IRB4600_link3: hidden",
+            ]
+        );
+        assert!(c.poses.is_empty(), "nothing moves");
+        assert_ne!(before.fingerprint(), after.fingerprint());
+        // A colour, read back as it is typed.
+        on_copy(&mut copy, "display.set objects=Plate color=ff8800");
+        let recoloured = Snapshot::take(&copy.state);
+        let rows = after.diff(&recoloured).rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].starts_with("Plate: colour #ff8800 (was #"),
+            "{rows:?}"
+        );
+        // The global mode is a setting of the view: not a change of the
+        // station.
+        on_copy(&mut copy, "display.global mode=points");
+        assert!(recoloured.diff(&Snapshot::take(&copy.state)).is_empty());
+        // The station itself was not touched.
+        assert_eq!(before, Snapshot::take(&app.state));
+    }
+
+    #[test]
+    fn a_display_change_to_one_of_two_parts_with_one_name_is_seen() {
+        // Names need not be unique (an imported part is named after its
+        // file). Whichever of the two changes, the change is seen: a change
+        // the snapshot misses would run unasked.
+        let mut state = AppState::demo();
+        let first = state.object_by_name("Plate").unwrap();
+        let second = state
+            .station
+            .add_object("Plate", ObjectKind::Part, Pose::IDENTITY, None)
+            .unwrap();
+        for hidden in [first, second] {
+            let mut app = crate::hook::AppAutomation::new(state.scratch());
+            app.state.selected = Some(hidden);
+            let before = Snapshot::take(&app.state);
+            let mut copy = crate::hook::AppAutomation::new(app.state.scratch());
+            let mut ctx = Ctx {
+                app: &mut copy,
+                settings: None,
+            };
+            run(&mut ctx, &Call::parse("object.hide objects=@sel").unwrap()).unwrap();
+            let after = Snapshot::take(&copy.state);
+            assert_eq!(before.diff(&after).rows, ["Plate: hidden"], "{hidden:?}");
+            assert_ne!(before.fingerprint(), after.fingerprint(), "{hidden:?}");
+        }
+        // Both at once: one row for the two.
+        let app = crate::hook::AppAutomation::new(state.scratch());
+        let before = Snapshot::take(&app.state);
+        let mut copy = crate::hook::AppAutomation::new(app.state.scratch());
+        let mut ctx = Ctx {
+            app: &mut copy,
+            settings: None,
+        };
+        run(&mut ctx, &Call::parse("object.hide objects=Plate").unwrap()).unwrap();
+        assert_eq!(
+            before.diff(&Snapshot::take(&copy.state)).rows,
+            ["2 parts hidden: Plate, Plate"]
+        );
     }
 }

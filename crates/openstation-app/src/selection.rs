@@ -1249,24 +1249,6 @@ impl AppState {
         }
         removed
     }
-
-    /// Hide multiple station objects at once; clears them from the selection.
-    pub fn hide_objects(&mut self, ids: &[ObjectId]) -> usize {
-        let mut hidden = 0usize;
-        for &id in ids {
-            if let Some(obj) = self.station.object_mut(id)
-                && obj.display.visible
-            {
-                obj.display.visible = false;
-                hidden += 1;
-            }
-            if self.selected == Some(id) {
-                self.selected = None;
-            }
-            self.selection.objects.retain(|x| *x != id);
-        }
-        hidden
-    }
 }
 
 #[cfg(test)]

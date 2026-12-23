@@ -135,7 +135,8 @@ fn kind_note(k: Kind) -> &'static str {
         }
         Kind::Moves => " — moves: Path:1-3,5 (1-based positions), Path:*, @sel",
         Kind::Objects => {
-            " — parts and work objects: names separated by commas (* wildcards), @sel, @all"
+            " — parts and work objects: names separated by commas (* wildcards), @sel, @all, \
+             id:N (the one object with that id, when two share a name; display_list shows it)"
         }
         Kind::Frame => {
             " — a frame: world, wobj, own, a target, work object or part, or Part.top / \
@@ -1200,6 +1201,7 @@ mod tests {
             "program.check",
             "rapid.read",
             "measure.list",
+            "display.list",
         ] {
             assert!(is_reading(spec(name)), "{name}");
         }
@@ -1215,7 +1217,7 @@ mod tests {
             "view.lines",
             "frame.work",
             "select",
-            "object.hide",
+            "display.global",
             "copy",
             "measure",
             "preview",
@@ -1227,8 +1229,19 @@ mod tests {
             assert!(!is_reading(s), "{name}");
             assert!(!tried_on_copy(s), "{name}");
         }
-        // Changes are tried on a copy.
-        for name in ["align", "move", "undo", "rapid.write", "apply"] {
+        // Changes are tried on a copy: how a part is displayed is saved in
+        // the station file, so hiding one is a change too.
+        for name in [
+            "align",
+            "move",
+            "undo",
+            "rapid.write",
+            "apply",
+            "object.hide",
+            "object.show",
+            "display.set",
+            "display.show-only",
+        ] {
             let s = spec(name);
             assert!(tried_on_copy(s) && !is_reading(s), "{name}");
         }
@@ -1253,6 +1266,124 @@ mod tests {
             };
             let n = call(&mut app, &plan, &tc(&tool_name(s.name), json!({})));
             assert!(matches!(n, Next::Run { .. }), "{}: {n:?}", s.name);
+        }
+    }
+
+    #[test]
+    fn a_display_change_waits_for_the_user_like_any_change() {
+        // Hiding a part or changing how it is drawn is saved in the
+        // station file: an AI client's call is planned, asked or applied
+        // by the mode, and the user reads what it does.
+        let mut app = AppAutomation::new(AppState::demo());
+        let before = Snapshot::take(&app.state);
+        let tools = [
+            (
+                tc("object_hide", json!({"objects": "Plate"})),
+                "Plate: hidden",
+            ),
+            (
+                tc(
+                    "display_set",
+                    json!({"objects": "Plate", "mode": "wireframe"}),
+                ),
+                "Plate: drawn wireframe (was shaded)",
+            ),
+            (
+                tc("display_show_only", json!({"objects": "Table"})),
+                "Plate: hidden",
+            ),
+        ];
+        for (tool, row) in &tools {
+            // Plan: reported, with what it would change; nothing applied.
+            let plan = Env {
+                mode: PermissionMode::Plan,
+                window: false,
+            };
+            let n = call(&mut app, &plan, tool);
+            let Next::Reply(ToolReply::Done(r)) = n else {
+                panic!("{} in Plan: {n:?}", tool.name)
+            };
+            let s = r.structured.unwrap();
+            assert_eq!(s["applied"], false, "{}", tool.name);
+            assert_eq!(s["changes"], json!([row]), "{}", tool.name);
+            // Ask, in the window: a change card with the same row.
+            let win = Env {
+                mode: PermissionMode::Ask,
+                window: true,
+            };
+            let n = call(&mut app, &win, tool);
+            let Next::Approve(a) = n else {
+                panic!("{} in Ask: {n:?}", tool.name)
+            };
+            assert_eq!(a.rows, [(*row).to_owned()], "{}", tool.name);
+            // Auto: it runs, and says what changes.
+            let auto = Env {
+                mode: PermissionMode::Auto,
+                window: false,
+            };
+            let n = call(&mut app, &auto, tool);
+            let Next::Run { changes, .. } = n else {
+                panic!("{} in Auto: {n:?}", tool.name)
+            };
+            assert_eq!(changes, [(*row).to_owned()], "{}", tool.name);
+        }
+        // Deciding ran nothing.
+        assert_eq!(Snapshot::take(&app.state), before);
+        assert_eq!(app.state.journal.undo_len(), 0);
+        // The global mode is a setting of the view: it runs in every mode.
+        let plan = Env {
+            mode: PermissionMode::Plan,
+            window: false,
+        };
+        assert!(matches!(
+            call(
+                &mut app,
+                &plan,
+                &tc("display_global", json!({"mode": "wireframe"}))
+            ),
+            Next::Run { .. }
+        ));
+    }
+
+    #[test]
+    fn a_display_change_to_one_of_two_parts_with_one_name_is_not_run_unasked() {
+        // Two parts may have one name. Hiding the first of them is a change
+        // the user is asked about, like hiding any part (comparing by name
+        // alone saw only the second, so the call ran as if nothing changed).
+        use station_model::scene::{ObjectKind, Pose};
+        let mut app = AppAutomation::new(AppState::demo());
+        let first = app.state.object_by_name("Plate").unwrap();
+        let second = app
+            .state
+            .station
+            .add_object("Plate", ObjectKind::Part, Pose::IDENTITY, None)
+            .unwrap();
+        for id in [first, second] {
+            app.state.selected = Some(id);
+            let tool = tc("object_hide", json!({"objects": "@sel"}));
+            let plan = Env {
+                mode: PermissionMode::Plan,
+                window: false,
+            };
+            let n = call(&mut app, &plan, &tool);
+            let Next::Reply(ToolReply::Done(r)) = n else {
+                panic!("object_hide in Plan: {n:?}")
+            };
+            let s = r.structured.unwrap();
+            assert_eq!(s["applied"], false, "{id:?}");
+            assert_eq!(s["changes"], json!(["Plate: hidden"]), "{id:?}");
+            let ask = Env {
+                mode: PermissionMode::Ask,
+                window: true,
+            };
+            let n = call(&mut app, &ask, &tool);
+            let Next::Approve(a) = n else {
+                panic!("object_hide in Ask: {n:?}")
+            };
+            assert_eq!(a.rows, ["Plate: hidden".to_owned()], "{id:?}");
+            // Nothing was hidden by asking.
+            let shown = |id| app.state.station.object(id).map(|o| o.display.visible);
+            assert_eq!((shown(first), shown(second)), (Some(true), Some(true)));
         }
     }
 

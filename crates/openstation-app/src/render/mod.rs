@@ -3,6 +3,8 @@
 //!
 //! Split of responsibilities:
 //! - [`geometry`] (CPU, unit-tested): vertex layouts and generated lines.
+//! - [`plan`] (CPU, unit-tested): what is drawn for an object of each
+//!   display mode; the draw list and the passes below both follow it.
 //! - [`SceneRenderer`] (GPU): pipelines and buffers; lives in egui's
 //!   `CallbackResources` and is reached from the UI thread via the frame's
 //!   `RenderState` (mesh uploads) and from the paint callback (drawing).
@@ -24,6 +26,7 @@
 //! lines — lines are not hidden by see-through parts.
 
 pub mod geometry;
+pub mod plan;
 
 use eframe::egui_wgpu::{self, wgpu};
 use eframe::wgpu::util::DeviceExt as _;
@@ -99,7 +102,7 @@ pub struct DrawItem {
 
 impl DrawItem {
     fn is_transparent(&self) -> bool {
-        self.color[3] < 0.999
+        plan::is_transparent(self.color[3])
     }
 }
 
@@ -577,9 +580,7 @@ impl SceneRenderer {
         // 1) Opaque fills (depth-writing), their edges, mesh points.
         pass.set_pipeline(&self.mesh_opaque);
         for (i, item) in frame.items.iter().enumerate() {
-            if item.is_transparent()
-                || !matches!(item.mode, DisplayMode::Shaded | DisplayMode::ShadedEdges)
-            {
+            if item.is_transparent() || !plan::passes(item.mode).fill {
                 continue;
             }
             let Some(mesh) = self.meshes.get(item.mesh).and_then(Option::as_ref) else {
@@ -610,7 +611,7 @@ impl SceneRenderer {
 
         pass.set_pipeline(&self.points);
         for (i, item) in frame.items.iter().enumerate() {
-            if item.mode != DisplayMode::Points {
+            if !plan::passes(item.mode).points {
                 continue;
             }
             let Some(mesh) = self.meshes.get(item.mesh).and_then(Option::as_ref) else {
@@ -624,9 +625,7 @@ impl SceneRenderer {
         // 2) Transparent fills, far to near (the frame is pre-sorted).
         pass.set_pipeline(&self.mesh_blend);
         for (i, item) in frame.items.iter().enumerate() {
-            if !item.is_transparent()
-                || !matches!(item.mode, DisplayMode::Shaded | DisplayMode::ShadedEdges)
-            {
+            if !item.is_transparent() || !plan::passes(item.mode).fill {
                 continue;
             }
             let Some(mesh) = self.meshes.get(item.mesh).and_then(Option::as_ref) else {

@@ -2993,6 +2993,18 @@ work_texts! {
     McpStatusClient => "MCP: {}",
     McpStatusTip => "AI applications may work in OpenStation (Preferences, AI applications). Their changes: {}",
     McpPicture => "The 3D view ({} × {} px)",
+    // How parts are displayed (display.* commands, Properties, the menus).
+    JournalDisplay => "Display of {}",
+    JournalHide => "Hide {}",
+    JournalShow => "Show {}",
+    JournalShowOnly => "Show only {}",
+    JournalShowAll => "Show everything",
+    DisplayManyObjects => "{} objects",
+    DisplayNoObject => "That object is no longer in the station.",
+    DisplayBadOpacity => "An opacity of {} is not between 0 and 1 (0 is invisible, 1 is solid).",
+    DisplayBadColor => "A colour value of {} is not between 0 and 1.",
+    DisplayShowOnlyNothing => "Name at least one part to show only it.",
+    DisplayGlobalTip => "How every part is drawn. As set: each part in its own display mode (Properties, Display).",
 }
 #[cfg(test)]
 mod tests {

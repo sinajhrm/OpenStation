@@ -6,7 +6,7 @@
 //! [`OpenStationApp::run_command`] where a command exists, so a menu entry
 //! and its shortcut do the same thing.
 
-use super::shell::{Command, fill, shortcut_text, view_label};
+use super::shell::{Command, shortcut_text, view_label};
 use super::{Focus, OpenStationApp, Tool};
 use crate::i18n::{EditText as E, Text, WorkText as W, te, tr, tw};
 use crate::selection::SelKey;
@@ -390,35 +390,22 @@ impl OpenStationApp {
     }
 
     fn menu_act(&mut self, ctx: &egui::Context, act: Act) {
-        let state = &mut self.automation.state;
+        // Display, Hide and Show only act on every selected part when the
+        // part right-clicked is one of them, through the engine.
+        let subjects = match self.focus {
+            Focus::Object(id) => self.display_subjects(id),
+            _ => Vec::new(),
+        };
         match act {
             Act::Run(c) => self.run_command(ctx, c),
-            Act::Mode(m) => {
-                if let Focus::Object(id) = self.focus
-                    && let Some(o) = state.station.object_mut(id)
-                {
-                    o.display.mode = m;
-                }
-            }
+            Act::Mode(m) => self.set_display_mode(&subjects, m),
             Act::Hide => {
-                if let Focus::Object(id) = self.focus
-                    && let Some(name) = state.hide_object(id)
-                {
-                    self.status = fill(te(E::CtxHidden), &[&name]);
-                    self.set_focus(Focus::None);
+                if !subjects.is_empty() {
+                    self.hide_parts(&subjects);
                 }
             }
-            Act::ShowOnly => {
-                if let Focus::Object(id) = self.focus
-                    && let Some(name) = state.show_only(id)
-                {
-                    self.status = fill(te(E::CtxShownOnly), &[&name]);
-                }
-            }
-            Act::ShowAll => {
-                state.show_all();
-                self.status = te(E::CtxShownAll).to_owned();
-            }
+            Act::ShowOnly => self.show_only_parts(&subjects),
+            Act::ShowAll => self.show_everything(),
             Act::Plate => {
                 if let Some((pixel, vp)) = self.menu_pick {
                     self.program_plate_at(pixel, vp);
@@ -459,8 +446,10 @@ impl OpenStationApp {
 /// called). `inlinerename`: a path renamed in place (a click, a slow
 /// second click on its name, typing, Tab to the next path, typing).
 /// `inlinebad`: a name with a problem while typing. `batchrename`: the
-/// Rename window on every path and their targets.
-pub const DEMO_MENUS: [&str; 47] = [
+/// Rename window on every path and their targets. `opacity`: the plate's
+/// Opacity slider in Properties dragged with the pointer (one `display.set`
+/// in the Command line when the button comes up).
+pub const DEMO_MENUS: [&str; 48] = [
     "context",
     "recent",
     "hover",
@@ -508,6 +497,7 @@ pub const DEMO_MENUS: [&str; 47] = [
     "assistant",
     "assistantauto",
     "aiproviders",
+    "opacity",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays
@@ -577,6 +567,10 @@ pub(super) const MARK_NEAR_CORNER: &str = "viewport-near-corner";
 /// Viewport mark: on the selected part's top face just outside its
 /// largest hole rim.
 pub(super) const MARK_NEAR_RIM: &str = "viewport-near-rim";
+/// Properties ▸ Display: on the Opacity slider near its right end …
+pub(super) const MARK_OPACITY_FROM: &str = "props-opacity-from";
+/// … and near its left end.
+pub(super) const MARK_OPACITY_TO: &str = "props-opacity-to";
 /// Frames a scripted drag takes from press to release.
 const DRAG_FRAMES: u8 = 12;
 
@@ -643,6 +637,8 @@ impl DemoPointer {
                 Step::Wait(0.6),
                 Step::Type("2nd cut"),
             ],
+            // The selected part's Opacity slider dragged from high to low.
+            "opacity" => vec![Step::Drag(MARK_OPACITY_FROM, MARK_OPACITY_TO)],
             _ => return None,
         };
         Some(Self {
@@ -661,6 +657,14 @@ impl DemoPointer {
         // Without a clock (no time in the input) there is nothing to wait
         // on.
         self.next >= self.steps.len() && self.sent_at.is_none_or(|t| now - t >= MENU_SETTLE_S)
+    }
+
+    /// The script drags the Opacity slider: Properties keeps its Display
+    /// section open for it.
+    pub(super) fn drags_opacity(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, Step::Drag(MARK_OPACITY_FROM, _)))
     }
 }
 

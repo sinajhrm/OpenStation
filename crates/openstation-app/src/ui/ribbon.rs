@@ -1463,17 +1463,33 @@ impl OpenStationApp {
                                         go(Act::Cmd(Command::ToggleProjection));
                                     }
                                 });
+                                // The display mode every part is drawn in:
+                                // as each is set, or one of the five modes.
                                 column(ui, |ui| {
-                                    let g = self.automation.state.station.global_mode;
-                                    for (m, label) in [
-                                        (None, tw(W::BtnDisplayAsSet)),
-                                        (Some(DisplayMode::ShadedEdges), tr(Text::ModeShadedEdges)),
-                                        (Some(DisplayMode::Wireframe), tr(Text::ModeWireframe)),
-                                    ] {
-                                        if small(ui, Icon::Box, label, label, true, g == m) {
-                                            go(Act::Display(m));
-                                        }
-                                    }
+                                    let now = self.automation.state.station.global_mode;
+                                    ui.label(
+                                        egui::RichText::new(tr(Text::PanelDisplayModes))
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    egui::ComboBox::from_id_salt("ribbon_display_mode")
+                                        .width(120.0)
+                                        .selected_text(Self::global_display_label(now))
+                                        .show_ui(ui, |ui| {
+                                            for m in super::displayview::GLOBAL_CHOICES {
+                                                if ui
+                                                    .selectable_label(
+                                                        now == m,
+                                                        Self::global_display_label(m),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    go(Act::Display(m));
+                                                }
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text(tw(W::DisplayGlobalTip));
                                 });
                                 column(ui, |ui| {
                                     for v in [ViewPreset::Iso, ViewPreset::Front, ViewPreset::Top] {
@@ -1620,7 +1636,7 @@ impl OpenStationApp {
             Act::Measure => self.toggle_measure(),
             Act::Lines(a) => self.lines_act(a),
             Act::Snap(m) => self.automation.state.snap_mode = m,
-            Act::Display(m) => self.automation.state.station.global_mode = m,
+            Act::Display(m) => self.set_global_display(m),
             Act::SpeedColors => self.trace_by_speed = !self.trace_by_speed,
             Act::Collisions => self.check_collisions(),
             Act::Screenshot => self.request_view_image(&ctx),

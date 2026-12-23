@@ -754,22 +754,89 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Edit,
         run: workobject_create,
     },
+    // How parts are displayed. A part's own display (mode, shown or hidden,
+    // opacity, colour) is saved in the station file, so changing it is an
+    // undo step (`Edit`). The global mode is a setting of the view.
     Spec {
         name: "object.hide",
         summary: "Hide parts",
         params: &[req("objects", Kind::Objects, "the parts")],
-        edits: false,
-        // What shows in the view: not an undo step.
-        kind: CmdKind::Setting,
-        run: object_hide,
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::displaycmds::hide,
     },
     Spec {
         name: "object.show",
-        summary: "Show everything again",
-        params: &[],
+        summary: "Show everything again, or the parts named",
+        params: &[opt(
+            "objects",
+            Kind::Objects,
+            "show these parts (default: everything)",
+        )],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::displaycmds::show,
+    },
+    Spec {
+        name: "display.set",
+        summary: "Set how parts are displayed: mode, shown or hidden, opacity, colour",
+        params: &[
+            opt(
+                "objects",
+                Kind::Objects,
+                "the parts (default: what is selected)",
+            ),
+            opt(
+                "mode",
+                Kind::Choice(super::displaycmds::MODES),
+                "how they are drawn (points: their vertices)",
+            ),
+            opt("visible", Kind::Bool, "shown (true) or hidden (false)"),
+            opt("opacity", Kind::Number, "0 (invisible) to 1 (solid)"),
+            opt(
+                "color",
+                Kind::Text,
+                "sRGB colour as six hexadecimal digits rrggbb (ff8800)",
+            ),
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::displaycmds::set,
+    },
+    Spec {
+        name: "display.global",
+        summary: "Draw every part in one display mode, or each in its own",
+        params: &[req(
+            "mode",
+            Kind::Choice(super::displaycmds::GLOBAL_MODES),
+            "own (each part's own mode), or the mode for every part",
+        )],
         edits: false,
+        // A setting of the view: saved with the station, but not an undo
+        // step and not unsaved work.
         kind: CmdKind::Setting,
-        run: object_show,
+        run: super::displaycmds::global,
+    },
+    Spec {
+        name: "display.list",
+        summary: "List how parts are displayed, and the global display mode",
+        params: &[opt(
+            "objects",
+            Kind::Objects,
+            "these parts (default: every object, the robot and its links too); a name two \
+             objects share is listed with its id:N",
+        )],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::displaycmds::list,
+    },
+    Spec {
+        name: "display.show-only",
+        summary: "Show only these parts (with the robot and work objects); hide the others",
+        params: &[req("objects", Kind::Objects, "the parts to keep shown")],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::displaycmds::show_only,
     },
     Spec {
         name: "object.delete",
@@ -1573,7 +1640,7 @@ fn cell_err(e: crate::imported::CellError) -> ApiError {
     ApiError::new(e.to_string())
 }
 
-fn names(n: usize, what: &str) -> String {
+pub(super) fn names(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -3126,19 +3193,7 @@ fn workobject_create(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiErro
     Ok(Outcome::say(format!("created work object {made}")))
 }
 
-fn object_hide(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
-    let s = state(ctx);
-    let list = refs::objects(s, a.need("objects")?)?;
-    for &o in &list {
-        let _ = s.hide_object(o);
-    }
-    Ok(Outcome::say(format!("hid {}", names(list.len(), "part"))))
-}
-
-fn object_show(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
-    let n = state(ctx).show_all();
-    Ok(Outcome::say(format!("showed {}", names(n, "part"))))
-}
+// `object.hide`, `object.show` and `display.*`: `super::displaycmds`.
 
 fn object_delete(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let s = state(ctx);

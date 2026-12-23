@@ -92,6 +92,9 @@ impl OpenStationApp {
     /// station and simulating go through the window's own paths (they
     /// reset views, run in the background and play back).
     pub(super) fn run_call(&mut self, call: &Call) -> Result<Outcome, ApiError> {
+        // An opacity or colour drag still waiting to be written comes
+        // first, so the Command line keeps the order things happened in.
+        self.finish_display_drag();
         let result = match call.name.to_ascii_lowercase().as_str() {
             "open" => match call.get("path") {
                 Some(p) => {
@@ -140,6 +143,10 @@ impl OpenStationApp {
                 }
                 if call.name.starts_with("select") {
                     self.focus_from_selection();
+                }
+                // What was hidden is no longer selected.
+                if call.name.eq_ignore_ascii_case("object.hide") {
+                    self.after_hide();
                 }
                 // MCP switched on or off: the local API follows.
                 if call.name.starts_with("mcp.") {

@@ -62,6 +62,8 @@
 //! - [`assistant`]: the built-in assistant's chats, settings, spending and
 //!   the exchange without a window (M8 stage 2).
 //! - [`faces`]: faces of parts as frames (`Table.top`) and as a summary.
+//! - [`display`]: how parts are displayed (mode, shown or hidden, opacity,
+//!   colour), each change one undo step, and the station's global mode.
 //! - [`mcpserve`]: the MCP server's ways in (stdio, the window's local
 //!   API, HTTP) and headless serving.
 
@@ -77,6 +79,7 @@ pub mod clipboard;
 pub mod codeassist;
 pub mod codesync;
 pub mod collision;
+pub mod display;
 pub mod edgepath;
 pub mod faces;
 pub mod holes;

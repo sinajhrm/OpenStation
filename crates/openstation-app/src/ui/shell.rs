@@ -378,25 +378,17 @@ impl OpenStationApp {
             Command::CycleTheme => self.cycle_theme(ctx),
             Command::ToggleBrowser => self.show_browser = !self.show_browser,
             Command::ToggleProperties => self.show_properties = !self.show_properties,
-            Command::Hide => match self.focus {
-                Focus::Object(id) => {
-                    if let Some(name) = self.automation.state.hide_object(id) {
-                        self.status = fill(te(E::CtxHidden), &[&name]);
-                        self.set_focus(Focus::None);
-                    }
-                }
-                Focus::Multi if !self.automation.state.selection.objects.is_empty() => {
-                    let ids = self.automation.state.selection.objects.clone();
-                    let n = self.automation.state.hide_objects(&ids);
-                    self.apply_selection_sync();
-                    self.status = fill(tw(W::StatusHiddenMulti), &[&n]);
-                }
-                _ => self.status = tw(W::HideNeedsPart).to_owned(),
-            },
-            Command::ShowAll => {
-                self.automation.state.show_all();
-                self.status = te(E::CtxShownAll).to_owned();
+            // Every selected part, through the engine (`object.hide`,
+            // `object.show`): one undo step each.
+            Command::Hide => {
+                let ids = match self.focus {
+                    Focus::Object(id) => self.display_subjects(id),
+                    Focus::Multi => self.automation.state.selection.objects.clone(),
+                    _ => Vec::new(),
+                };
+                self.hide_parts(&ids);
             }
+            Command::ShowAll => self.show_everything(),
             Command::CreateTarget => self.open_create_target(),
             Command::WorkObject3 => self.open_frame3(),
             Command::Optimize => {
@@ -844,6 +836,7 @@ impl OpenStationApp {
         let mut ribbon_change: Option<super::ribbon::RibbonTab> = None;
         let mut open_recent: Option<PathBuf> = None;
         let mut clear_recent = false;
+        let mut global_display: Option<Option<station_model::scene::DisplayMode>> = None;
         let mut recent_rect = None;
         let mut file_rect = None;
         egui::MenuBar::new().ui(ui, |ui| {
@@ -1007,6 +1000,13 @@ impl OpenStationApp {
                     true,
                 );
             });
+            // View: the display mode every part is drawn in (the ribbon's
+            // View tab has the same list).
+            ui.menu_button(te(E::MenuView), |ui| {
+                if let Some(mode) = self.display_modes_list(ui) {
+                    global_display = Some(mode);
+                }
+            });
             // Quick access: save, undo, redo.
             ui.add_space(6.0);
             let j = &self.automation.state.journal;
@@ -1151,6 +1151,9 @@ impl OpenStationApp {
         }
         if let Some(c) = cmd {
             self.run_command(&ctx, c);
+        }
+        if let Some(mode) = global_display {
+            self.set_global_display(mode);
         }
         if let Some(p) = open_recent {
             self.open_recent(&p);
