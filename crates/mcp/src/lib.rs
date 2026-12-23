@@ -1,6 +1,13 @@
-//! The Model Context Protocol for OpenStation: the server other AI
-//! applications (Claude Desktop, Claude Code, Cursor, VS Code, Codex …)
-//! connect to, so they can work in a station (M8, ADR-013).
+//! The Model Context Protocol for OpenStation (M8, ADR-013), both ways:
+//!
+//! - the **server** other AI applications (Claude Desktop, Claude Code,
+//!   Cursor, VS Code, Codex …) connect to, so they can work in a station;
+//! - the **client** ([`client`]) with which OpenStation's own assistant
+//!   uses the tools of other MCP servers: it finds out which spec
+//!   generation a server speaks, lists and calls its tools, passes the
+//!   server's questions to the user, and gives a call up when it takes
+//!   too long or the user stops it. It talks over a connection the
+//!   application hands it; it never starts a program itself.
 //!
 //! UI-agnostic. It holds:
 //!
@@ -16,16 +23,21 @@
 //!   and Streamable HTTP on the loopback address ([`http`]);
 //! - base64 for images and encoded header values ([`b64`]).
 //!
-//! What the tools, resources and prompts are is the application's
-//! business: it implements [`Handler`].
+//! What the server's tools, resources and prompts are is the
+//! application's business: it implements [`Handler`]. Who answers another
+//! server's questions is too: it implements [`AskUser`].
 
 pub mod b64;
+pub mod client;
 pub mod http;
 pub mod rpc;
 pub mod session;
 pub mod sign;
 pub mod stdio;
 
+pub use client::{
+    AskUser, Client, ClientError, ClientInfo, Conn, Era, ServerAsk, ServerTool, StdioConn,
+};
 pub use serde_json::{Map, Value, json};
 pub use session::{
     Handler, NoPeer, Peer, Question, RpcError, ServerInfo, Session, ToolCall, ToolReply, ToolResult,
@@ -38,7 +50,7 @@ pub const MODERN: &str = "2026-07-28";
 /// first.
 pub const LEGACY: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
-/// Every version this server speaks, newest first.
+/// Every version the server and the client speak, newest first.
 #[must_use]
 pub fn supported_versions() -> Vec<&'static str> {
     let mut v = vec![MODERN];

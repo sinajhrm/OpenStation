@@ -1,6 +1,6 @@
 [package]
 name = "mcp"
-description = "Model Context Protocol server for OpenStation: JSON-RPC 2.0, both spec generations, stdio and loopback-HTTP transports (UI-agnostic)"
+description = "Model Context Protocol server and client for OpenStation: JSON-RPC 2.0, both spec generations, stdio and loopback-HTTP transports (UI-agnostic)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
