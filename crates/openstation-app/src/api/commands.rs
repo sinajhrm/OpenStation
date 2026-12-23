@@ -4,7 +4,7 @@
 //! commands work on its targets, routines and work objects.
 
 use super::refs::{self, Frame, Moves, Targets};
-use super::{ApiError, Args, Ctx, Kind, Outcome, Param, Spec, opt, req};
+use super::{ApiError, Args, CmdKind, Ctx, Kind, Outcome, Param, Spec, opt, req};
 use crate::align::{AlignOptions, MoveChange, OffsetFrame};
 use crate::program::MoveKind;
 use crate::state::AppState;
@@ -31,6 +31,22 @@ const FRAME: Param = opt(
 );
 
 /// Every command, in the order `help` lists them.
+///
+/// Each one declares its [`CmdKind`]: the permission rules for AI clients
+/// follow from it ([`crate::agent`]). How the kind is chosen:
+///
+/// - `Read`: it only reports; nothing in the program is different after.
+/// - `Edit`: it changes the station or the backup as one undo step
+///   (`edits: true`).
+/// - `Setting`: it changes a preference, the view, the selection, the
+///   clipboard, the kept measurements or the assistant: not an undo step.
+/// - `File`: it reads or writes a file the caller names, or replaces the
+///   station. These are the commands that ask in every mode.
+/// - `Controller`: it moves the robot or runs the program on the virtual
+///   controller without changing the saved station.
+///
+/// A command that fits none of these well takes the stricter kind, with a
+/// comment that says why; when in doubt it is not `Read`.
 pub(super) static SPECS: &[Spec] = &[
     // ---- Help and queries
     Spec {
@@ -38,6 +54,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "List the commands, or show one with its arguments",
         params: &[opt("name", Kind::Text, "a command")],
         edits: false,
+        kind: CmdKind::Read,
         run: help,
     },
     Spec {
@@ -59,6 +76,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("path", Kind::Paths, "moves of this path only"),
         ],
         edits: false,
+        kind: CmdKind::Read,
         run: list,
     },
     Spec {
@@ -66,6 +84,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "A target's or part's pose in world coordinates",
         params: &[req("name", Kind::Text, "a target, work object or part")],
         edits: false,
+        kind: CmdKind::Read,
         run: get,
     },
     // ---- Selection and history
@@ -80,6 +99,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("add", Kind::Bool, "add to what is selected"),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: select,
     },
     Spec {
@@ -87,6 +107,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Select nothing",
         params: &[],
         edits: false,
+        kind: CmdKind::Setting,
         run: select_clear,
     },
     Spec {
@@ -94,6 +115,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Undo the last change",
         params: &[],
         edits: true,
+        kind: CmdKind::Edit,
         run: undo,
     },
     Spec {
@@ -101,9 +123,13 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Redo the last undone change",
         params: &[],
         edits: true,
+        kind: CmdKind::Edit,
         run: redo,
     },
     // ---- Files
+    // `station.new`, `open` and `import` are `File` and keep `edits: true`:
+    // they replace the station or add a part to it from a file, so they ask
+    // in every mode and are never tried on a copy.
     Spec {
         name: "station.new",
         summary: "A new empty station with the verified robot",
@@ -112,6 +138,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("table", Kind::Bool, "a table in front of the robot"),
         ],
         edits: true,
+        kind: CmdKind::File,
         run: station_new,
     },
     Spec {
@@ -119,6 +146,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Open a station (.ostation) or a controller backup (folder or .tar)",
         params: &[req("path", Kind::File, "the file or folder")],
         edits: true,
+        kind: CmdKind::File,
         run: open,
     },
     Spec {
@@ -130,6 +158,7 @@ pub(super) static SPECS: &[Spec] = &[
             "where (default: where it was opened)",
         )],
         edits: false,
+        kind: CmdKind::File,
         run: save,
     },
     Spec {
@@ -137,6 +166,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Import a part (STEP, SAT, STL, OBJ)",
         params: &[req("path", Kind::File, "the file")],
         edits: true,
+        kind: CmdKind::File,
         run: import,
     },
     Spec {
@@ -144,6 +174,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Write the opened backup with its edited modules (folder or .tar)",
         params: &[req("path", Kind::File, "where")],
         edits: false,
+        kind: CmdKind::File,
         run: export_backup,
     },
     Spec {
@@ -151,6 +182,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Write the station's program as a program package (.tar)",
         params: &[req("path", Kind::File, "the .tar file")],
         edits: false,
+        kind: CmdKind::File,
         run: export_program,
     },
     Spec {
@@ -158,6 +190,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Write parts as STL (or OBJ for a .obj path)",
         params: &[req("path", Kind::File, "the .stl or .obj file"), OBJECTS],
         edits: false,
+        kind: CmdKind::File,
         run: export_geometry,
     },
     // ---- Moving things
@@ -173,6 +206,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("r", Kind::Vec3, "degrees about X,Y,Z (applied Z, Y, X)"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: move_by,
     },
     Spec {
@@ -186,6 +220,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("r", Kind::Vec3, "orientation, degrees about X,Y,Z"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: place,
     },
     Spec {
@@ -212,6 +247,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("offset", Kind::Number, "mm along the frame's Z"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: align,
     },
     // ---- Targets
@@ -229,6 +265,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("wobj", Kind::Text, "the work object (default: world)"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: target_create,
     },
     Spec {
@@ -236,6 +273,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Turn targets half a turn about their own X (tool Z reversed)",
         params: &[req("targets", Kind::Targets, "the targets")],
         edits: true,
+        kind: CmdKind::Edit,
         run: target_flip,
     },
     Spec {
@@ -246,6 +284,7 @@ pub(super) static SPECS: &[Spec] = &[
             req("deg", Kind::Number, "degrees"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: target_spin,
     },
     Spec {
@@ -256,6 +295,7 @@ pub(super) static SPECS: &[Spec] = &[
             req("mm", Kind::Number, "mm (negative: back out)"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: target_standoff,
     },
     Spec {
@@ -270,6 +310,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: target_delete,
     },
     Spec {
@@ -280,6 +321,7 @@ pub(super) static SPECS: &[Spec] = &[
             req("conf", Kind::Text, "cf1,cf4,cf6,cfx"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: target_conf,
     },
     Spec {
@@ -287,6 +329,8 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Move the robot to a station target",
         params: &[req("target", Kind::Targets, "one target")],
         edits: false,
+        // It moves the robot; the saved station does not change.
+        kind: CmdKind::Controller,
         run: robot_to,
     },
     // ---- Paths
@@ -302,6 +346,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_new,
     },
     Spec {
@@ -326,6 +371,7 @@ pub(super) static SPECS: &[Spec] = &[
             AFTER,
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_add,
     },
     Spec {
@@ -355,6 +401,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_repeat,
     },
     Spec {
@@ -369,6 +416,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_duplicate,
     },
     Spec {
@@ -376,6 +424,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Reverse the order of a path's moves",
         params: &[req("paths", Kind::Paths, "the paths")],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_reverse,
     },
     Spec {
@@ -395,6 +444,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_delete,
     },
     Spec {
@@ -402,6 +452,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Remove every call of paths (and take them out of main); the paths stay",
         params: &[req("paths", Kind::Paths, "the paths")],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_uncall,
     },
     Spec {
@@ -435,6 +486,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("spin", Kind::Number, "turn about the tool's Z (deg)"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: plate_program,
     },
     Spec {
@@ -448,6 +500,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("copy", Kind::Bool, "copy them (the originals stay)"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: steps_move,
     },
     Spec {
@@ -462,6 +515,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("copy", Kind::Bool, "copy them (the originals stay)"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: moves_move,
     },
     Spec {
@@ -523,6 +577,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("dry", Kind::Bool, "only say what each name would become"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: super::renaming::rename,
     },
     // ---- Clipboard
@@ -536,6 +591,9 @@ pub(super) static SPECS: &[Spec] = &[
             opt("moves", Kind::Moves, "moves of one path to copy"),
         ],
         edits: false,
+        // It fills the clipboard: the station is as it was, but something
+        // in the program is not, so it is not `Read`.
+        kind: CmdKind::Setting,
         run: copy,
     },
     Spec {
@@ -576,6 +634,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: paste,
     },
     Spec {
@@ -586,6 +645,7 @@ pub(super) static SPECS: &[Spec] = &[
             req("name", Kind::Text, "the new name"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_rename,
     },
     Spec {
@@ -596,6 +656,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("on", Kind::Bool, "called from main (true)"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_main,
     },
     Spec {
@@ -613,6 +674,7 @@ pub(super) static SPECS: &[Spec] = &[
             AFTER,
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_call,
     },
     Spec {
@@ -620,6 +682,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Turn a station path's targets so their X follows the path",
         params: &[req("paths", Kind::Paths, "the paths")],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_orient,
     },
     Spec {
@@ -634,6 +697,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: path_from_targets,
     },
     // ---- Moves
@@ -647,6 +711,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("kind", Kind::Choice(&["j", "l"]), "j (MoveJ) or l (MoveL)"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: moves_set,
     },
     Spec {
@@ -654,6 +719,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Delete moves",
         params: &[req("moves", Kind::Moves, "the moves")],
         edits: true,
+        kind: CmdKind::Edit,
         run: moves_delete,
     },
     // ---- Parts
@@ -673,6 +739,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("at", Kind::Vec3, "where, world mm"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: shape,
     },
     Spec {
@@ -684,6 +751,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("r", Kind::Vec3, "orientation, degrees about X,Y,Z"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: workobject_create,
     },
     Spec {
@@ -691,6 +759,8 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Hide parts",
         params: &[req("objects", Kind::Objects, "the parts")],
         edits: false,
+        // What shows in the view: not an undo step.
+        kind: CmdKind::Setting,
         run: object_hide,
     },
     Spec {
@@ -698,6 +768,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Show everything again",
         params: &[],
         edits: false,
+        kind: CmdKind::Setting,
         run: object_show,
     },
     Spec {
@@ -705,6 +776,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Delete parts or work objects",
         params: &[req("objects", Kind::Objects, "the parts")],
         edits: true,
+        kind: CmdKind::Edit,
         run: object_delete,
     },
     // ---- Program
@@ -713,6 +785,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Write the station's program as RAPID",
         params: &[],
         edits: true,
+        kind: CmdKind::Edit,
         run: program_sync,
     },
     Spec {
@@ -720,6 +793,9 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Build the program and list its diagnostics",
         params: &[],
         edits: false,
+        // It builds the program to report its diagnostics; the build is
+        // not kept.
+        kind: CmdKind::Read,
         run: program_check,
     },
     Spec {
@@ -727,6 +803,9 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Run the program on the virtual controller (a window plays it back)",
         params: &[opt("entry", Kind::Text, "the routine to run (main)")],
         edits: false,
+        // It runs the program on the virtual controller and keeps the run
+        // for playback; the saved station does not change.
+        kind: CmdKind::Controller,
         run: simulate,
     },
     Spec {
@@ -738,6 +817,9 @@ pub(super) static SPECS: &[Spec] = &[
             "apply the suggested configurations",
         )],
         edits: true,
+        // Without apply= it only reports, but apply=true writes
+        // configurations: the stricter kind.
+        kind: CmdKind::Edit,
         run: reach_check,
     },
     Spec {
@@ -748,6 +830,8 @@ pub(super) static SPECS: &[Spec] = &[
             opt("apply", Kind::Bool, "write them (default: only list)"),
         ],
         edits: true,
+        // As `reach.check`: apply=true writes configurations.
+        kind: CmdKind::Edit,
         run: autoconf,
     },
     // ---- Robot and settings
@@ -756,6 +840,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Set the robot's axes, degrees",
         params: &[req("deg", Kind::Text, "six values a1,…,a6")],
         edits: false,
+        kind: CmdKind::Controller,
         run: robot_joints,
     },
     Spec {
@@ -763,6 +848,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Robot to its all-zero pose",
         params: &[],
         edits: false,
+        kind: CmdKind::Controller,
         run: robot_home,
     },
     Spec {
@@ -777,6 +863,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("fade", Kind::Number, "seconds before it fades"),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: settings_trace,
     },
     Spec {
@@ -801,6 +888,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("invert", Kind::Bool, "the wheel zooms the other way"),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: settings_navigation,
     },
     Spec {
@@ -846,6 +934,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::measuring::view_lines,
     },
     // ---- Measuring and scaling
@@ -911,6 +1000,9 @@ pub(super) static SPECS: &[Spec] = &[
             opt("keep", Kind::Bool, "keep it in the 3D view (M1, M2 …)"),
         ],
         edits: false,
+        // It reads, but keep=true adds a kept measurement (kept with the
+        // station, not an undo step): the stricter kind.
+        kind: CmdKind::Setting,
         run: super::measuring::measure_cmd,
     },
     Spec {
@@ -922,6 +1014,7 @@ pub(super) static SPECS: &[Spec] = &[
             "show lengths in this unit",
         )],
         edits: false,
+        kind: CmdKind::Read,
         run: super::measuring::measure_list,
     },
     Spec {
@@ -929,6 +1022,9 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Remove kept measurements",
         params: &[req("ids", Kind::Text, "M1,M3 … or all")],
         edits: false,
+        // Kept measurements are kept with the station but are not undo
+        // steps (`edits: false`), so this and the next three are `Setting`.
+        kind: CmdKind::Setting,
         run: super::measuring::measure_delete,
     },
     Spec {
@@ -939,6 +1035,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("visible", Kind::Bool, "shown (default) or hidden"),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::measuring::measure_show,
     },
     Spec {
@@ -950,6 +1047,7 @@ pub(super) static SPECS: &[Spec] = &[
             "world, base, tcp, work, target:T, wobj:W, part:P or a name",
         )],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::measuring::measure_frame,
     },
     Spec {
@@ -965,6 +1063,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("decimals", Kind::Text, "0-9, or auto"),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::measuring::measure_units,
     },
     Spec {
@@ -979,6 +1078,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: false,
+        kind: CmdKind::File,
         run: super::measuring::measure_export,
     },
     Spec {
@@ -990,6 +1090,8 @@ pub(super) static SPECS: &[Spec] = &[
             "world, base, wobj:W, part:P, target:T or a name",
         )],
         edits: false,
+        // The work frame is kept with the station but is not an undo step.
+        kind: CmdKind::Setting,
         run: super::measuring::frame_work,
     },
     Spec {
@@ -1028,6 +1130,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: super::measuring::scale,
     },
     // ---- Describing the station (M8: what an AI client reads first)
@@ -1036,6 +1139,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "The station at a glance: robot, parts with sizes and top faces, work objects, paths, targets, the selection",
         params: &[],
         edits: false,
+        kind: CmdKind::Read,
         run: super::inspect::overview,
     },
     Spec {
@@ -1058,6 +1162,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: false,
+        kind: CmdKind::Read,
         run: super::inspect::find,
     },
     Spec {
@@ -1069,6 +1174,7 @@ pub(super) static SPECS: &[Spec] = &[
             "a part, work object, path, routine or target",
         )],
         edits: false,
+        kind: CmdKind::Read,
         run: super::inspect::describe,
     },
     Spec {
@@ -1080,6 +1186,7 @@ pub(super) static SPECS: &[Spec] = &[
             "a backup module (file or MODULE name)",
         )],
         edits: false,
+        kind: CmdKind::Read,
         run: super::inspect::rapid_read,
     },
     Spec {
@@ -1090,6 +1197,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("module", Kind::Text, "the backup module it replaces"),
         ],
         edits: true,
+        kind: CmdKind::Edit,
         run: super::inspect::rapid_write,
     },
     // ---- Changes tried first (M8)
@@ -1098,6 +1206,9 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Try a command on a copy of the station and say what it would change (apply makes it)",
         params: &[req("command", Kind::Text, "the command, as typed")],
         edits: false,
+        // The station is as it was, but the change is kept under an id
+        // for `apply` to make: not `Read`.
+        kind: CmdKind::Setting,
         run: super::aicmds::preview,
     },
     Spec {
@@ -1105,9 +1216,17 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Make a change tried with preview, if the station is as it was",
         params: &[req("id", Kind::Text, "the preview's id (p1, p2 …)")],
         edits: true,
+        kind: CmdKind::Edit,
         run: super::aicmds::apply,
     },
     // ---- AI applications (M8; never offered to an AI client)
+    // The `mcp.*` and `ai.*` commands below are the user's own switches:
+    // `Setting`, except the two lists (`Read`). A few of them also write a
+    // file the user names (`mcp.setup write=`, `ai.chat.export`,
+    // `ai.usage path=`, `ai.prices path=`) or reach a provider (`ai.test`,
+    // `ai.ask`). They are not `File` because `File` is exactly the set of
+    // commands AI clients are asked about in every mode, and these are
+    // never offered to an AI client; they are not `Read` either.
     Spec {
         name: "mcp.serve",
         summary: "Let AI applications on this computer connect over MCP (or not)",
@@ -1117,6 +1236,7 @@ pub(super) static SPECS: &[Spec] = &[
             "true lets them connect (default), false stops it",
         )],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::aicmds::mcp_serve,
     },
     Spec {
@@ -1128,6 +1248,7 @@ pub(super) static SPECS: &[Spec] = &[
             "plan proposes, ask waits for you, auto applies",
         )],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::aicmds::mcp_mode,
     },
     Spec {
@@ -1155,6 +1276,8 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: false,
+        // write=true writes an AI application's settings file.
+        kind: CmdKind::Setting,
         run: super::aicmds::mcp_setup,
     },
     // ---- The assistant (M8 stage 2; never offered to AI clients)
@@ -1196,6 +1319,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("default", Kind::Bool, "use it for new chats"),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::provider_add,
     },
     Spec {
@@ -1203,6 +1327,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "The AI providers set up, and the presets",
         params: &[],
         edits: false,
+        kind: CmdKind::Read,
         run: super::assistcmds::provider_list,
     },
     Spec {
@@ -1210,6 +1335,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Remove an AI provider and its kept key",
         params: &[req("id", Kind::Text, "the provider")],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::provider_remove,
     },
     Spec {
@@ -1217,6 +1343,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Use this AI provider for new chats",
         params: &[req("id", Kind::Text, "the provider")],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::provider_use,
     },
     Spec {
@@ -1227,6 +1354,7 @@ pub(super) static SPECS: &[Spec] = &[
             opt("key", Kind::Text, "the key (hidden in the Command line)"),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::key,
     },
     Spec {
@@ -1246,6 +1374,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::model,
     },
     Spec {
@@ -1257,6 +1386,8 @@ pub(super) static SPECS: &[Spec] = &[
             "the provider (default: the default one)",
         )],
         edits: false,
+        // It sends a request to the provider and spends a few tokens.
+        kind: CmdKind::Setting,
         run: super::assistcmds::test,
     },
     Spec {
@@ -1276,6 +1407,10 @@ pub(super) static SPECS: &[Spec] = &[
             opt("max_turns", Kind::Integer, "most model turns (default 12)"),
         ],
         edits: false,
+        // It runs the assistant, whose own tool calls go through the
+        // permission rules one by one; the command itself is not an undo
+        // step and is not tried on a copy.
+        kind: CmdKind::Setting,
         run: super::assistcmds::ask,
     },
     Spec {
@@ -1283,6 +1418,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Summarize the open chat to free its context (focus: what to keep)",
         params: &[opt("focus", Kind::Text, "what to keep in particular")],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::window_only,
     },
     Spec {
@@ -1290,6 +1426,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "What the assistant may change without asking: plan (proposes only), ask (waits for Apply), auto",
         params: &[req("mode", Kind::Text, "plan, ask or auto")],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::mode,
     },
     Spec {
@@ -1301,6 +1438,7 @@ pub(super) static SPECS: &[Spec] = &[
             "the provider (default: the default one)",
         )],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::window_only,
     },
     Spec {
@@ -1308,6 +1446,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Stop the assistant (what it has not run yet is not run)",
         params: &[],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::window_only,
     },
     Spec {
@@ -1315,6 +1454,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Let the open chat go on past the budget",
         params: &[],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::window_only,
     },
     Spec {
@@ -1322,6 +1462,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Pin a note to the open chat: kept word for word through compaction",
         params: &[req("text", Kind::Text, "the note")],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::window_only,
     },
     Spec {
@@ -1329,6 +1470,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Open a kept chat in the Assistant panel and go on with it",
         params: &[req("id", Kind::Text, "the chat (ai.chat.list)")],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::window_only,
     },
     Spec {
@@ -1336,6 +1478,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "The assistant's chats, newest first",
         params: &[],
         edits: false,
+        kind: CmdKind::Read,
         run: super::assistcmds::chat_list,
     },
     Spec {
@@ -1346,6 +1489,8 @@ pub(super) static SPECS: &[Spec] = &[
             req("path", Kind::File, "where"),
         ],
         edits: false,
+        // It writes a file the user names (see the note above `mcp.serve`).
+        kind: CmdKind::Setting,
         run: super::assistcmds::chat_export,
     },
     Spec {
@@ -1353,6 +1498,7 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Delete a kept chat",
         params: &[req("id", Kind::Text, "the chat")],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::chat_delete,
     },
     Spec {
@@ -1360,6 +1506,8 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "Tokens and money spent today and this month (path= writes every turn as CSV)",
         params: &[opt("path", Kind::File, "a .csv file")],
         edits: false,
+        // It reports, but path= writes a file: not `Read`.
+        kind: CmdKind::Setting,
         run: super::assistcmds::usage,
     },
     Spec {
@@ -1379,6 +1527,7 @@ pub(super) static SPECS: &[Spec] = &[
             ),
         ],
         edits: false,
+        kind: CmdKind::Setting,
         run: super::assistcmds::budget,
     },
     Spec {
@@ -1386,6 +1535,8 @@ pub(super) static SPECS: &[Spec] = &[
         summary: "The price table (US$ per million tokens, dated); path= writes it to edit",
         params: &[opt("path", Kind::File, "a .json file")],
         edits: false,
+        // It reports, but path= writes a file: not `Read`.
+        kind: CmdKind::Setting,
         run: super::assistcmds::prices,
     },
 ];

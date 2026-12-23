@@ -21,7 +21,9 @@ pub(super) fn preview(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiErr
             spec.name
         )));
     }
-    if agent::always_asks(spec.name) {
+    // What is left changes the station: an `Edit` is tried on a copy, a
+    // `File` command (open, import, a new station) is not.
+    if agent::always_asks(spec) {
         return Err(ApiError::new(format!(
             "{} works with files: it is not tried on a copy",
             spec.name

@@ -13,6 +13,8 @@
 //!   window, a question through the client, or (with neither) a preview
 //!   the client applies with `apply` once the user agrees.
 //! - Opening, saving, importing and exporting (files) always ask.
+//! - These rules come from what each command declares it does
+//!   ([`CmdKind`]): [`is_reading`], [`tried_on_copy`] and [`always_asks`].
 //! - **Questions**: a missing required value, or a name that names
 //!   nothing ("table" when the part is `Table_1`), becomes a question for
 //!   the user — through the client when it can ask, in the window, or as
@@ -24,7 +26,7 @@ pub mod fuzzy;
 
 pub use changes::{Changes, Preview, Snapshot};
 
-use crate::api::{self, ApiError, Call, Ctx, Kind, Outcome, Param, Spec};
+use crate::api::{self, ApiError, Call, CmdKind, Ctx, Kind, Outcome, Param, Spec};
 use crate::hook::AppAutomation;
 use crate::settings::PermissionMode;
 use crate::state::AppState;
@@ -63,27 +65,42 @@ pub fn tool_name(command: &str) -> String {
 
 /// Commands no AI client may run: they decide what AI clients may do
 /// (`mcp.*`) or what the assistant costs and where it goes (`ai.*`).
+// Still a rule on the name; a candidate for a flag the command declares.
 fn hidden(command: &str) -> bool {
     command.starts_with("mcp.") || command.starts_with("ai.")
 }
 
-/// Commands that read or write files or replace the station: the user is
-/// asked in every mode, and they are not tried on a copy.
+/// A command that reads or writes files or replaces the station
+/// ([`CmdKind::File`]): the user is asked in every mode, and it is not
+/// tried on a copy.
 #[must_use]
-pub fn always_asks(command: &str) -> bool {
-    matches!(
-        command,
-        "open"
-            | "save"
-            | "import"
-            | "station.new"
-            | "export.backup"
-            | "export.program"
-            | "export.geometry"
-            | "measure.export"
-    )
+pub fn always_asks(spec: &Spec) -> bool {
+    spec.kind == CmdKind::File
 }
 
+/// A command an AI client is offered that only reads
+/// ([`CmdKind::Read`]): nothing is different after it, so a caller that
+/// may only read can run it.
+///
+/// Commands that change a setting, the view or the selection, that move
+/// the robot or run the program, or that work with files are not reading,
+/// even though none of them is an undo step.
+#[must_use]
+pub fn is_reading(spec: &Spec) -> bool {
+    spec.kind == CmdKind::Read && !hidden(spec.name)
+}
+
+/// A command whose change is tried on a copy first ([`CmdKind::Edit`]):
+/// what it would change is known before the user's mode decides, and it is
+/// what a change card shows.
+#[must_use]
+pub fn tried_on_copy(spec: &Spec) -> bool {
+    spec.kind == CmdKind::Edit
+}
+
+/// Commands that delete, or replace the station.
+// Still a rule on the name (the kind does not say it: `open` and `save`
+// are both `File`); a candidate for a flag the command declares.
 fn destructive(command: &str) -> bool {
     command.contains("delete")
         || command.contains("uncall")
@@ -176,15 +193,19 @@ fn tool_of(s: &Spec) -> Value {
         schema["required"] = json!(required);
     }
     let mut desc = format!("{} (OpenStation command `{}`).", s.summary, s.name);
-    if always_asks(s.name) {
+    if always_asks(s) {
         desc.push_str(" It works with files: the user is always asked first.");
-    } else if s.edits {
+    } else if tried_on_copy(s) {
         desc.push_str(
             " It changes the station (one undo step): tried on a copy first; in the user's Ask \
              mode it waits for their approval.",
         );
     }
-    let read_only = !s.edits && !always_asks(s.name);
+    // The hint keeps the meaning it had before commands declared a kind:
+    // neither an undo step nor a file command. It is wider than
+    // `is_reading` (a `Setting` or `Controller` command carries it too);
+    // narrowing it would change what AI clients are told.
+    let read_only = !tried_on_copy(s) && !always_asks(s);
     json!({
         "name": tool_name(s.name),
         "title": title(s.name),
@@ -382,10 +403,11 @@ pub fn call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next {
     if !missing.is_empty() {
         return deliver(env, tc, missing);
     }
-    if always_asks(spec.name) {
+    if always_asks(spec) {
         return file_command(app, env, tc, call);
     }
-    if !spec.edits {
+    // Reading, a setting, the robot or a run: nothing to try on a copy.
+    if !tried_on_copy(spec) {
         return Next::Run {
             call,
             changes: Vec::new(),
@@ -1091,6 +1113,175 @@ mod tests {
             spec_of("path_from_targets").unwrap().name,
             "path.from-targets"
         );
+    }
+
+    /// The commands that asked in every mode when that was a list of names
+    /// in this file, before commands declared a kind. A package that adds
+    /// a File command adds its name here.
+    const FILE_COMMANDS: [&str; 8] = [
+        "open",
+        "save",
+        "import",
+        "station.new",
+        "export.backup",
+        "export.program",
+        "export.geometry",
+        "measure.export",
+    ];
+
+    fn spec(name: &str) -> &'static Spec {
+        api::find(name).unwrap_or_else(|| panic!("there is no command {name}"))
+    }
+
+    #[test]
+    fn the_file_commands_are_the_ones_that_always_ask() {
+        let mut file: Vec<&str> = api::specs()
+            .iter()
+            .filter(|s| s.kind == CmdKind::File)
+            .map(|s| s.name)
+            .collect();
+        file.sort_unstable();
+        let mut listed = FILE_COMMANDS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(file, listed, "the File commands");
+        for s in api::specs() {
+            assert_eq!(
+                always_asks(s),
+                FILE_COMMANDS.contains(&s.name),
+                "{}",
+                s.name
+            );
+        }
+        // Each of them is the user's to decide, even in Auto, and is only
+        // reported in Plan; none is tried on a copy or run.
+        let mut app = AppAutomation::new(AppState::demo());
+        let before = Snapshot::take(&app.state);
+        for name in FILE_COMMANDS {
+            let s = spec(name);
+            let args: Map<String, Value> = s
+                .params
+                .iter()
+                .filter(|p| p.required)
+                .map(|p| (p.key.to_owned(), json!("nowhere/x.ostation")))
+                .collect();
+            let tool = tc(&tool_name(name), Value::Object(args));
+            let auto = Env {
+                mode: PermissionMode::Auto,
+                window: true,
+            };
+            let n = call(&mut app, &auto, &tool);
+            assert!(
+                matches!(n, Next::Approve(Approval { files: true, .. })),
+                "{name} in Auto: {n:?}"
+            );
+            let plan = Env {
+                mode: PermissionMode::Plan,
+                window: true,
+            };
+            let n = call(&mut app, &plan, &tool);
+            let Next::Reply(ToolReply::Done(r)) = n else {
+                panic!("{name} in Plan: {n:?}")
+            };
+            assert!(!r.is_error, "{name}");
+        }
+        assert_eq!(Snapshot::take(&app.state), before);
+        assert!(app.previews.is_empty());
+    }
+
+    #[test]
+    fn reading_is_the_read_kind_among_the_commands_offered() {
+        for name in [
+            "help",
+            "list",
+            "get",
+            "overview",
+            "find",
+            "describe",
+            "program.check",
+            "rapid.read",
+            "measure.list",
+        ] {
+            assert!(is_reading(spec(name)), "{name}");
+        }
+        // Not an undo step, but not reading either: files, settings, the
+        // view, the selection, the clipboard, the robot, a run.
+        for name in [
+            "save",
+            "export.program",
+            "export.backup",
+            "measure.export",
+            "open",
+            "settings.trace",
+            "view.lines",
+            "frame.work",
+            "select",
+            "object.hide",
+            "copy",
+            "measure",
+            "preview",
+            "simulate",
+            "robot.home",
+            "robot.to",
+        ] {
+            let s = spec(name);
+            assert!(!is_reading(s), "{name}");
+            assert!(!tried_on_copy(s), "{name}");
+        }
+        // Changes are tried on a copy.
+        for name in ["align", "move", "undo", "rapid.write", "apply"] {
+            let s = spec(name);
+            assert!(tried_on_copy(s) && !is_reading(s), "{name}");
+        }
+        // The user's own switches are never offered, so never reading for
+        // an AI client, whatever their kind.
+        for name in ["ai.provider.list", "ai.chat.list", "ai.usage", "mcp.mode"] {
+            assert!(!is_reading(spec(name)), "{name}");
+            assert!(spec_of(&tool_name(name)).is_none(), "{name}");
+        }
+        assert_eq!(spec("ai.provider.list").kind, CmdKind::Read);
+        // A reading command is always one of the tools, and runs at once
+        // in every mode, Plan too.
+        let mut app = AppAutomation::new(AppState::demo());
+        for s in api::specs().iter().filter(|s| is_reading(s)) {
+            assert_eq!(spec_of(&tool_name(s.name)).map(|x| x.name), Some(s.name));
+            if s.params.iter().any(|p| p.required) {
+                continue;
+            }
+            let plan = Env {
+                mode: PermissionMode::Plan,
+                window: false,
+            };
+            let n = call(&mut app, &plan, &tc(&tool_name(s.name), json!({})));
+            assert!(matches!(n, Next::Run { .. }), "{}: {n:?}", s.name);
+        }
+    }
+
+    #[test]
+    fn tools_are_described_as_before_commands_declared_a_kind() {
+        // What a client is told about each tool, worked out the old way
+        // (the `edits` flag and the list of file commands).
+        let mut seen = 0;
+        for s in api::specs().iter().filter(|s| !hidden(s.name)) {
+            let files = FILE_COMMANDS.contains(&s.name);
+            let changes = s.edits && !files;
+            let read_only = !s.edits && !files;
+            let n = s.name;
+            assert_eq!(tried_on_copy(s), changes, "{n}: tried on a copy");
+            let t = tool_of(s);
+            assert_eq!(
+                t["annotations"]["readOnlyHint"], read_only,
+                "{n}: readOnlyHint"
+            );
+            assert_eq!(
+                t["annotations"]["idempotentHint"], read_only,
+                "{n}: idempotentHint"
+            );
+            let d = t["description"].as_str().unwrap();
+            assert_eq!(d.contains("It works with files"), files, "{n}: {d}");
+            assert_eq!(d.contains("tried on a copy first"), changes, "{n}: {d}");
+            seen += 1;
+        }
+        assert!(seen > 60, "{seen} tools");
     }
 
     #[test]

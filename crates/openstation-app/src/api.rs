@@ -417,6 +417,28 @@ const fn opt(key: &'static str, kind: Kind, help: &'static str) -> Param {
 /// The handler of a command.
 pub type Handler = fn(&mut Ctx<'_>, &Args<'_>) -> Result<Outcome, ApiError>;
 
+/// What a command does, for permissions and for trying a change on a copy.
+///
+/// Every command declares one ([`Spec::kind`]); the rules for AI clients
+/// ([`crate::agent`]) come from it, not from lists of names. When a command
+/// fits no kind well it takes the stricter one, and never [`CmdKind::Read`]
+/// unless it changes nothing at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdKind {
+    /// Reads the station, the backup or the view; changes nothing.
+    Read,
+    /// Changes the station or the backup (one undo step).
+    Edit,
+    /// Changes a setting, the view or the selection; not part of the
+    /// station file's undo history.
+    Setting,
+    /// Reads or writes a file, or replaces the station: asks in every
+    /// mode, never tried on a copy.
+    File,
+    /// Acts on a controller (virtual or real).
+    Controller,
+}
+
 /// One command of the engine.
 pub struct Spec {
     /// Its name (`target.flip`).
@@ -425,8 +447,14 @@ pub struct Spec {
     pub summary: &'static str,
     /// Its arguments.
     pub params: &'static [Param],
-    /// It changes the station or backup (one undo step).
+    /// It changes the station or backup (one undo step). True for every
+    /// [`CmdKind::Edit`] command, and for the [`CmdKind::File`] commands
+    /// that replace the station or add to it (`open`, `station.new`,
+    /// `import`); false for every other command.
     pub edits: bool,
+    /// What it does, for permissions: chosen for each command, with no
+    /// default.
+    pub kind: CmdKind,
     pub(crate) run: Handler,
 }
 
@@ -739,5 +767,238 @@ mod tests {
         assert_eq!(complete("path.rep"), ["path.repeat"]);
         assert!(complete("path.repeat count_a=3 ").contains(&"step_a=".to_owned()));
         assert!(!complete("path.repeat count_a=3 ").contains(&"count_a=".to_owned()));
+    }
+
+    fn kind_of(name: &str) -> CmdKind {
+        find(name)
+            .unwrap_or_else(|| panic!("there is no command {name}"))
+            .kind
+    }
+
+    #[test]
+    fn every_command_has_a_deliberate_kind() {
+        // `edits` (one undo step) and the kind agree: an Edit is an undo
+        // step, and nothing else is, but for the File commands that replace
+        // the station or add to it.
+        let mut files_that_edit = Vec::new();
+        for s in specs() {
+            match s.kind {
+                CmdKind::Edit => assert!(
+                    s.edits,
+                    "{} is Edit but has edits: false (an Edit is one undo step)",
+                    s.name
+                ),
+                CmdKind::File => {
+                    if s.edits {
+                        files_that_edit.push(s.name);
+                    }
+                }
+                CmdKind::Read | CmdKind::Setting | CmdKind::Controller => assert!(
+                    !s.edits,
+                    "{} is {:?} but has edits: true: a command that is an undo step is Edit \
+                     (File when it replaces the station from a file)",
+                    s.name, s.kind
+                ),
+            }
+        }
+        assert_eq!(
+            files_that_edit,
+            ["station.new", "open", "import"],
+            "the File commands that also change the station (edits: true)"
+        );
+        // The kinds the plan names for commands that exist today.
+        for s in specs() {
+            let n = s.name;
+            let expected = if matches!(n, "help" | "get" | "find" | "describe" | "overview")
+                || n.ends_with(".list")
+                || n.ends_with(".read")
+            {
+                CmdKind::Read
+            } else if matches!(n, "open" | "save" | "import" | "station.new")
+                || n.starts_with("export.")
+            {
+                CmdKind::File
+            } else if n.starts_with("settings.")
+                || matches!(
+                    n,
+                    "select"
+                        | "select.clear"
+                        | "view.lines"
+                        | "measure.units"
+                        | "measure.frame"
+                        | "mcp.serve"
+                        | "mcp.mode"
+                        | "mcp.setup"
+                )
+            {
+                CmdKind::Setting
+            } else if matches!(n, "simulate" | "robot.joints" | "robot.home" | "robot.to") {
+                CmdKind::Controller
+            } else {
+                continue;
+            };
+            assert_eq!(s.kind, expected, "{n}");
+        }
+        // Commands that report but can also change something are not Read.
+        for n in ["measure", "preview", "copy", "reach.check", "ai.usage"] {
+            assert_ne!(kind_of(n), CmdKind::Read, "{n}");
+        }
+        assert_eq!(kind_of("move"), CmdKind::Edit);
+        assert_eq!(kind_of("undo"), CmdKind::Edit);
+        assert_eq!(kind_of("measure.export"), CmdKind::File);
+    }
+
+    /// What a command that only reads must leave as it was.
+    struct Seen {
+        history: crate::journal::Journal,
+        saved_generation: u64,
+        unsaved: bool,
+        station: crate::agent::Snapshot,
+        selection: crate::selection::SelectionSet,
+        kept_measures: usize,
+        hidden_parts: usize,
+        copied: bool,
+        previews: usize,
+        simulated: bool,
+        settings: crate::settings::Settings,
+    }
+
+    impl Seen {
+        fn of(app: &AppAutomation, settings: &crate::settings::Settings) -> Self {
+            let s = &app.state;
+            Self {
+                history: s.journal.clone(),
+                saved_generation: s.saved_generation,
+                unsaved: s.is_dirty(),
+                station: crate::agent::Snapshot::take(s),
+                selection: s.selection.clone(),
+                kept_measures: s.measures.kept.len(),
+                hidden_parts: s
+                    .station
+                    .objects()
+                    .iter()
+                    .filter(|o| !o.display.visible)
+                    .count(),
+                copied: app.clip.is_some(),
+                previews: app.previews.len(),
+                simulated: app.last_sim.is_some(),
+                settings: settings.clone(),
+            }
+        }
+
+        /// What is different in `after`, by name.
+        fn changed(&self, after: &Self) -> Vec<&'static str> {
+            [
+                (self.history != after.history, "the undo history"),
+                (
+                    self.saved_generation != after.saved_generation,
+                    "the saved-state marker",
+                ),
+                (
+                    self.unsaved != after.unsaved,
+                    "whether there is unsaved work",
+                ),
+                (
+                    self.station != after.station,
+                    "the station (targets, parts, paths, RAPID or the robot's axes)",
+                ),
+                (self.selection != after.selection, "the selection"),
+                (
+                    self.kept_measures != after.kept_measures,
+                    "the kept measurements",
+                ),
+                (self.hidden_parts != after.hidden_parts, "what is hidden"),
+                (self.copied != after.copied, "the clipboard"),
+                (self.previews != after.previews, "the kept previews"),
+                (self.simulated != after.simulated, "the last simulation"),
+                (self.settings != after.settings, "the settings"),
+            ]
+            .into_iter()
+            .filter_map(|(differs, what)| differs.then_some(what))
+            .collect()
+        }
+    }
+
+    #[test]
+    fn reading_commands_change_nothing() {
+        /// The Read commands of today that need no value.
+        const TODAY: [&str; 7] = [
+            "help",
+            "overview",
+            "program.check",
+            "measure.list",
+            "rapid.read",
+            "ai.provider.list",
+            "ai.chat.list",
+        ];
+        let mut app = AppAutomation::new(crate::state::AppState::demo());
+        // Settings kept in memory: no file and no key store is touched.
+        let mut settings = crate::settings::Settings::in_memory();
+        // Some work first, so that there is an undo history, unsaved work,
+        // a selection, a hidden part and a robot away from home to disturb.
+        for line in [
+            "move targets=@all d=0,0,5",
+            "measure a=0,0,0 b=100,0,0 keep=true",
+            "object.hide objects=Table",
+            "robot.joints deg=10,-20,30,0,40,0",
+            "select targets=@all",
+        ] {
+            let call = Call::parse(line).unwrap();
+            let mut ctx = Ctx {
+                app: &mut app,
+                settings: Some(&mut settings),
+            };
+            run(&mut ctx, &call).unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        assert!(app.state.is_dirty());
+        assert!(app.state.journal.undo_len() > 0);
+        assert!(!app.state.selection.is_empty());
+
+        // Every Read command that needs no value, as it is …
+        let mut calls: Vec<Call> = specs()
+            .iter()
+            .filter(|s| s.kind == CmdKind::Read && !s.params.iter().any(|p| p.required))
+            .map(|s| Call::new(s.name))
+            .collect();
+        let bare = calls.len();
+        for n in TODAY {
+            assert!(calls.iter().any(|c| c.name == n), "{n} is not run");
+        }
+        // … and today's Read commands that need one, with one.
+        let with_values = [
+            "list what=targets",
+            "list what=paths",
+            "list what=moves",
+            "list what=parts",
+            "list what=workobjects",
+            "list what=modules",
+            "get name=Table",
+            "find text=table",
+            "describe name=Table",
+            "help name=move",
+            "measure.list units=in",
+        ];
+        calls.extend(with_values.iter().map(|l| Call::parse(l).unwrap()));
+
+        let before = Seen::of(&app, &settings);
+        for (i, call) in calls.iter().enumerate() {
+            assert_eq!(kind_of(&call.name), CmdKind::Read, "{call}");
+            let mut ctx = Ctx {
+                app: &mut app,
+                settings: Some(&mut settings),
+            };
+            let r = run(&mut ctx, call);
+            let changed = before.changed(&Seen::of(&app, &settings));
+            assert!(
+                changed.is_empty(),
+                "{call} is a Read command but it changed {}",
+                changed.join(", ")
+            );
+            // Today's Read commands must have run, not just refused (a
+            // later one may need something the demo station lacks).
+            if i >= bare || TODAY.contains(&call.name.as_str()) {
+                assert!(r.is_ok(), "{call}: {r:?}");
+            }
+        }
     }
 }
