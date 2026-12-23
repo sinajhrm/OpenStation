@@ -1,0 +1,3356 @@
+# Decision Log (ADRs) — append-only
+
+**Read when:** making any architecture choice, adding any non-trivial dependency, or recording an assumption. Append entries; superseding an ADR is a new ADR, never an edit.
+**Related:** [architecture.md](architecture.md) · [conventions.md](conventions.md) · [references.md](references.md)
+
+## Format
+
+    ## ADR-NNN: <title> — <date>
+    Status: proposed | accepted | superseded by ADR-MMM
+    Context: <the forces at play>
+    Decision: <what we chose>
+    Consequences: <what this costs/buys us>
+
+Assumptions carried in code as `// ASSUMPTION:` are logged here too (one ADR or a dated assumptions list per milestone — either is fine, consistency within the milestone is not).
+
+---
+
+## ADR-001: UI / 3D stack — 2026-12-03
+
+Status: proposed — **awaiting user approval; no GUI code until approved**
+
+Context: the GUI framework is the one decision that is expensive to reverse. Candidates and criteria were fixed in the M0 pack:
+
+1. Bevy (ECS + renderer) with egui tool panels
+2. Tauri 2 shell with a Three.js / Babylon.js viewport (domain logic stays in Rust)
+3. egui + wgpu (via eframe/winit) with a custom scene layer
+
+### Tradeoff matrix
+
+| Criterion | 1 · Bevy + egui | 2 · Tauri 2 + Three.js | 3 · egui + wgpu custom |
+|---|---|---|---|
+| 500k–1M-tri CAD meshes | **Good** — wgpu renderer, frustum culling, instancing built in | **Risky** — WebGL/WebGPU inside WebView2/WKWebView/webkitgtk; browser GPU blocklists and per-webview variance decide, not us | **Good** — same wgpu as Bevy; we write instancing/culling ourselves, tuned to CAD (static scenes, few materials) |
+| Picking / selection / gizmos | Good — `bevy_picking` in-tree, `transform-gizmo-bevy` | **Best out of box** — three.js raycaster + TransformControls are mature | DIY ray-cast picking + `transform-gizmo-egui`; the BVH we need anyway for `kine` collision (M3) does double duty |
+| Camera work (orbit/pan/zoom/focus) | Plugins exist, CAD feel needs tuning | Mature examples everywhere | Hand-rolled (~300 lines, well-understood); exact CAD feel |
+| Packaging / offline install | ~50 MB+, self-contained | Smallest app, **but** needs system webview: WebView2 (preinstalled Win11, offline bootstrapper on Win10), webkitgtk pain on Linux | **Smallest self-contained** (~20–30 MB), no system dependency beyond GPU drivers |
+| GPU driver pain per OS | wgpu: Vulkan/Metal/DX12 + GL fallback — ours to control | Webview GPU blocklists + compositor quirks — **not ours to control**; worst case for an industrial tool | Same wgpu story as Bevy, minus engine abstraction layers |
+| Maintainability (multi-year industrial tool) | **Churn tax**: breaking 0.x releases ~every 3–4 months; ECS mirrors our domain state into a second world model | Two languages, IPC serialization across the UI↔domain boundary; contradicts "UI → domain crates" direct-call architecture and "Rust-based" charter | Small, stable API surfaces (egui famously so; wgpu migrations mechanical); all state lives in our domain crates, UI reads it directly |
+| Dev velocity | **Fastest to first lit 3D scene**; slower later (fighting ECS for an app-shaped tool) | Fastest UI chrome; viewport + bridge slow and risky | Slowest first week (scene layer is ours: ~M2-sized, bounded); no framework fights after |
+| E2E/testing fit (M0 hook, headless CI) | Headless possible (`bevy_render` off) but engine loop owns control flow | Driving a webview headless across 3 OSes in CI is the clunkiest path | **Best** — plain Rust app loop; hook calls domain code directly; offscreen wgpu for render tests |
+| Accessibility (quality.md) | AccessKit integrated via egui | Full web a11y stack — strongest | AccessKit integrated in egui/eframe |
+
+### Recommendation — option 3: egui + wgpu (eframe) with a custom scene layer
+
+Why: this is an industrial CAD-style tool, not a game — a stable, inspectable, all-Rust stack beats engine convenience. Option 3 is the only candidate where (a) the UI calls domain crates directly with no ECS mirror or IPC bridge (architecture.md's load-bearing rule), (b) the M0 automation hook drives the real app headless on CI without fighting an engine loop or a webview, (c) dependency churn is lowest over a multi-year horizon, and (d) packaging is a single self-contained binary per OS. The cost is honest: M2 spends its first stretch building a viewport layer (mesh store, camera, grid, picking, display modes) instead of importing one — bounded, CAD-shaped work we control, and the picking BVH is shared with M3 collision.
+
+Runner-up: Bevy (option 1), if M2's viewport work overruns its budget — it buys the renderer back at the price of ECS state-mirroring and version churn. Rejected: Tauri (option 2) — the viewport risk sits in webview GPU behavior we cannot control, and the IPC bridge violates the dependency-direction rule.
+
+Consequences: UI crate (post-approval) = `eframe` + `egui` + `wgpu` + `winit`; we own the scene layer; egui/wgpu version bumps are scheduled maintenance; no system webview dependency; i18n via external string catalog (M2), accessibility via AccessKit.
+
+Decision: **accepted — approved by the user 2026-12-03** (explicit approval in chat). GUI work is unblocked. The UI crate is named `openstation-app` (binary `openstation`), built on `eframe`/`egui` with the `wgpu` backend; version pins are recorded in the workspace manifest and below as they land.
+
+---
+
+## ADR-002: `automation-api` crate added to the crate map — 2026-12-03
+
+Status: accepted
+
+Context: M0 requires designing the test-automation hook trait now (architecture.md "Test-automation hook"), but the UI crate that implements it does not exist until ADR-001 is approved, and the E2E harness must link the trait without pulling in any UI. The crate map in architecture.md did not name a home for it; changing the crate map requires an ADR (architecture.md, "Changing this file").
+
+Decision: add one UI-agnostic, zero-dependency crate `automation-api` holding the `AutomationHook` trait and its operation/probe/report vocabulary. The UI crate implements it by delegating to domain crates; the E2E harness consumes it; domain crates never depend on it. v0 surface is deliberately small and `#[non_exhaustive]`; it is locked when its first real consumer lands (M2), and surface changes until then go through this log.
+
+Consequences: the crate map has eight workspace crates plus the future UI crate; architecture.md updated accordingly (same session). No new external dependencies (std only; the error enum hand-implements `Display`/`Error` to keep M0 dependency-free).
+
+---
+
+## ADR-003: M1 lexer design, parser library, test dependencies — 2026-12-03
+
+Status: accepted
+
+Context: M1 requires an industrial-grade RAPID frontend with lossless round-tripping, spans on everything, and no panics on arbitrary input. The milestone constrains the **parser** to `winnow` or `chumsky`; it does not constrain the lexer.
+
+Decision:
+
+1. **Lexer: hand-written**, in `rapid-core::lexer`. Rationale: the losslessness guarantee (trivia tokens; concatenation reproduces the source byte-for-byte) and totality (error tokens, never failures) are easiest to prove and test over a ~400-line hand-rolled scanner with zero dependencies; combinator or lexer-generator layers add nothing at this level. ASCII-case-insensitive keyword table; spans are byte ranges.
+2. **Parser: `chumsky`** (over `winnow`), to be added when the parser lands. Rationale: chumsky is purpose-built for programming-language frontends — error *recovery* (keep parsing after a mistake, emit several good diagnostics per file), span-carrying combinators, and typed rich errors match the M1 diagnostic bar (`file:line:col` + caret). `winnow` is leaner and faster for data formats, but recovery and diagnostics are DIY there, which is where the milestone's quality actually lives. Parse-budget risk (5k lines < 100 ms) is low for either; benchmarked with `criterion` when the parser lands. If chumsky's API fights the lossless-token-stream design in practice, switching is a new ADR.
+3. **Dev-dependency: `proptest 1`** (MIT OR Apache-2.0) in `rapid-core` — property-based tests are mandated by `docs/testing.md` (totality/losslessness over arbitrary input now; parser round-trip and formatter idempotence later).
+
+Consequences: we own ~400 lines of scanner; the parser consumes the token stream (trivia-filtered) rather than raw text; chumsky and criterion enter `Cargo.toml` in the parser session, with version pins recorded here.
+
+---
+
+## M1 lexical assumptions — 2026-12-03 (status moved: A1–A12 settled in "M1 verification log — RAPID kernel 3HAC098388-001" below; `\TLoad` verified 2026-12-04 in "Reference log — RAPID Instructions RW 6"; only A10 remains open)
+
+Per `docs/references.md`: these facts are implemented and marked `ASSUMPTION` in `rapid-core/src/lexer.rs`, pending verification against the Technical reference manual — RAPID kernel (3HAC050946), "Lexical elements" chapter. **User: an excerpt of that chapter (or the RobotStudio-installed PDF) settles all five.** Web verification attempt 2026-12-03 reached only a partial excerpt of RAPID Overview (3HAC050947).
+
+- **A1 — Reserved words.** The 58-word list in `lexer::Kw` (ALIAS … XOR). Confirmed from the 3HAC050947 excerpt: ALIAS, BACKWARD, CONNECT, TRYNEXT, VIEWONLY. The remainder is high-confidence recall, unverified. Risk if wrong: a keyword lexes as an identifier or vice versa; parser-level tests will surface it.
+- **A2 — Identifiers.** Start with a letter; continue letters/digits/underscore; max 32 characters (constant `MAX_IDENT_LEN`, to be enforced by the semantic checker, not the lexer); the language is case-insensitive.
+- **A3 — Comments.** `!` starts a comment reaching end of line; no block comments.
+- **A4 — Numeric literals.** Forms: `12`, `3.14`, `2.`, `.5`, and exponent `1E3` / `2.5E-2` (per the kernel EBNF's optional integer/fraction parts); no hex/octal/binary literals.
+- **A5 — String literals.** Double-quoted; `""` embeds one quote; backslash is an ordinary character (no escape sequences); strings do not span lines.
+
+Corpus note: `rapid-core/tests/corpus/valid/*` are written against the M1 scope list and standard RAPID practice but have not run on a real controller; real exported modules supplied by the user supersede them.
+
+---
+
+## ADR-004: multi-brand direction affirmed by the user — 2026-12-03
+
+Status: accepted
+
+Context: the user directed that OpenStation must be usable for non-ABB robots as well — in the spirit of tools that support a range of robot brands (RoboDK-style). The architecture already carries this ("Language abstraction (multi-brand readiness)" in architecture.md; `program-ir` is language-neutral by contract), and the charter still defers actually building KUKA KRL / FANUC TP / URScript frontends.
+
+Decision: multi-brand support is a confirmed product goal, not just an architectural courtesy. Concretely, from now on: (1) `program-ir` neutrality is a review criterion for every M1 lowering decision — RAPID-only concepts need an explicit neutral generalization or a documented RAPID-extension node; (2) the robot definition schema in `station-model`/`kine` (M2/M3) is brand-neutral from its first version (generic serial-manipulator parameters, not ABB-specific fields); (3) the virtual controller's execution services API stays language-agnostic (it already interprets IR only); (4) UI copy prefers neutral terms where they exist, with brand terms shown in brand contexts. Building non-ABB frontends remains out of scope until the user pulls it in (charter unchanged).
+
+Consequences: slightly more design effort at every IR/schema decision now; a dramatically cheaper path to a second robot brand later. The IR neutrality rule gains a practical test: "could a URScript frontend target this node without touching the interpreter?"
+
+---
+
+## ADR-005: UI stack pins and local-toolchain caveat — 2026-12-03
+
+Status: accepted
+
+Context: ADR-001 approval unblocked the app shell. Implementing it surfaced two facts. (1) The eframe 0.38 dependency set needs `rust-version = 1.95` (workspace floor raised from 1.85; toolchain is stable ≥ 1.100 everywhere we build) and initially resolved an incoherent pair of `windows` crate versions (0.61 for wgpu-hal, 0.62 for gpu-allocator/accesskit) that failed to compile; `cargo update -p wgpu` re-resolved the graph onto `windows 0.62` only. (2) On the local no-admin dev machine, which uses the `x86_64-pc-windows-gnu` toolchain (MSVC Build Tools need admin), **any binary linking `wgpu 30` dies pre-main with STATUS_ACCESS_VIOLATION** — isolated by micro-probes: `windows 0.62` alone OK, `winit 0.30` alone OK, `egui 0.38` alone OK, `wgpu 30` alone crashes; reproduced in debug/release, GNU ld and lld, eframe 0.38 and 0.32, with and without accesskit.
+
+Decision: pin the UI stack as `eframe 0.38.0` (egui 0.38, wgpu 30.0.2), features `accesskit, default_fonts, wgpu, wayland, x11` (no `glow` — single render backend per ADR-001). Local development on the GNU toolchain builds and lints everything but excludes `openstation-app` from *test/run* (`cargo test --workspace --exclude openstation-app`); the app's runtime verification lives in the CI smoke job (SC-M0-01) on MSVC/Linux/macOS runners. The local fix is an MSVC toolchain, which requires a user decision (admin VS Build Tools install, or permitting `cargo install xwin` + `rust-lld`).
+
+Consequences: honest hole until then — the blank-window criterion is implemented but locally unverifiable; everything else stays fully verified locally. When an MSVC toolchain lands, the exclusion is removed the same session.
+
+**Resolution — 2026-12-03, same day:** the user authorized `xwin`. Setup that works with zero admin rights: official `xwin 0.10.0` release binary → `xwin --accept-license splat --disable-symlinks --output %LOCALAPPDATA%\xwin` (the one failing SDK-include alias symlink needs privileges Windows withholds, but only C/C++ *headers* are affected — the `.lib` directories splat completely); `rust-lld.exe` copied as `lld-link.exe`; user-level `~/.cargo/config.toml` sets `[target.x86_64-pc-windows-msvc]` linker to that `lld-link` plus three `-Lnative` paths (crt, sdk/um, sdk/ucrt). Result: `--target x86_64-pc-windows-msvc` builds, the app opens a real "OpenStation" window, `--smoke` exits 0 with its marker, and the FULL workspace test suite + clippy pass on the msvc target with **no exclusions**. The GNU wgpu pre-main crash is thereby confirmed toolchain-specific. Local builds now use the msvc target throughout; the gnu toolchain remains only as the rustup host.
+
+---
+
+## M1 verification log — 2026-12-03 (Technical reference manual RAPID 3HAC16581-1 rev J)
+
+Source: user-supplied official manual (library.e.abb.com, "RAPID Instructions, Functions and Data types", RobotWare 5.13 era, rev J). Verified this session, with section/page cites:
+
+- **Strings (A5 → VERIFIED, lexer corrected):** §3.57 `string`, p. 1195: max 80 chars; `""` embeds a quote; **`\\` embeds a backslash** (the original A5 wrongly allowed lone backslashes — fixed in `lexer.rs`, new error `BadStringEscape`, corpus files 11/93 added). Charset ISO 8859-1 + control characters. New **A6 (open):** `\xx` two-hex-digit raw-byte escape, implied by p. 473's pointer "Use of non printable characters (binary data) in string literals → RAPID kernel, section String literals"; exact grammar needs the kernel manual.
+- **num literals (A4 → partially verified):** §3.34 `num`, p. 1146: integer (`-5`), decimal (`3.45`), exponent (`2E3`, `2.5E-2`); exact-integer range ±8388608. Leading/trailing-dot forms (`.5`, `2.`) remain open (kernel grammar needed).
+- **Instruction signatures (corpus-relevant, all verbatim):** `MoveJ [\Conc] ToPoint [\ID] Speed [\V] | [\T] Zone [\Z] [\Inpos] Tool [\WObj]` · `MoveL … Tool [\WObj] [\Corr]` · `MoveC [\Conc] CirPoint ToPoint …` · `MoveAbsJ [\Conc] ToJointPos [\ID] [\NoEOffs] …` · `WaitDI Signal Value [\MaxTime] [\TimeFlag]` · `WaitTime [\InPos] Time` · `SetDO [\SDelay]|[\Sync] Signal Value` · `CONNECT Interrupt WITH Trap routine` · `ISignalDI [\Single]|[\SingleSafe] Signal TriggValue Interrupt` · `ISignalAI …` · `ITimer [\Single]|[\SingleSafe] Time Interrupt` · `AccSet Acc Ramp` · error constants `ERR_DIVZERO`, `ERR_WAIT_MAXTIME` (used exactly as in the manual's own examples).
+- **Finding — `\TLoad`:** absent from every Move* signature in rev J; it is a later-RobotWare (6.x) addition. The M1 milestone lists it as required surface, so it stays in scope **marked ASSUMPTION** until a RW6 manual excerpt verifies its exact form; corpus file 04 keeps one `\TLoad` usage for that day.
+- **A1/A2/A3 (reserved words, identifier rules, comment syntax): still open** — this manual volume covers instructions/functions/data types, not lexical elements; those live in the RAPID *kernel* / *overview* manuals (3HAC050946 / 3HAC050947). An excerpt of either settles them.
+
+---
+
+## M1 parser session — chumsky pin, statement-grammar verifications, assumptions A7/A8 — 2026-12-03
+
+**Dependency pin (extends ADR-003):** `chumsky = 0.14.2`, `default-features = false, features = ["std", "pratt"]`. The default `stacker` feature spills parser recursion onto heap-allocated segmented stacks but compiles C via `cl.exe`, which the no-admin toolchain lacks (ADR-005). Replacement guard, implemented in `rapid-core::parser`: (1) a token pre-scan rejects nesting deeper than 512 levels (delimiters, block statements, prefix-operator runs) with a diagnostic; (2) the parse runs on a dedicated thread with a 64 MiB stack; a panicking parse (would be a bug) is caught at `join` and becomes a diagnostic, keeping `parse_module` total.
+
+**Statement grammar — VERIFIED (3HAC16581-1 rev J, extraction page markers):**
+
+- Compact IF: `IF <conditional expression> ( <instruction> | <SMT>) ';'` — p. 60.
+- Block IF: `IF <conditional expression> THEN <instruction list> {ELSEIF <conditional expression> THEN <instruction list> | <EIT>} [ELSE <instruction list>] ENDIF` — p. 132.
+- FOR: `FOR <loop variable> FROM <expression> TO <expression> [STEP <expression>] DO <instruction list> ENDFOR` — p. 111.
+- WHILE: `WHILE <conditional expression> DO <instruction list> ENDWHILE` — p. 707.
+- TEST: `TEST Test data {CASE Test value {, Test value} : ...} [DEFAULT: ...] ENDTEST` — p. 551.
+- RETURN: `RETURN [ <expression> ]';'` — p. 368 · RAISE: `RAISE [<error number>] ';'` — p. 338.
+- CONNECT: `CONNECT <connect target> WITH <trap>';'` — p. 66.
+- Module attribute list (by example): `MODULE proc_module (SYSMODULE, NOSTEPIN)` — p. 330; also `MODULE MySysModule (SYSMODULE, NOSTEPIN, VIEWONLY)` elsewhere in the volume. The attribute-list EBNF itself is kernel-manual territory.
+
+**New assumptions (implemented, marked in `parser.rs`, awaiting kernel manual 3HAC050946):**
+
+- **A7 — operator priority (OPEN):** rows (1) `* / DIV MOD` (2) `+ -` binary and unary (3) `< > <> <= >= =` (4) `AND` (5) `XOR OR NOT`; within a row, left to right. Encoded once — the pratt table in `parser.rs` — with gapped binding strengths so each unary operator binds strictly between its neighbouring rows and no result depends on the library's tie-breaking: `NOT a AND b` = `NOT (a AND b)`, `NOT a OR b` = `(NOT a) OR b`, `-a * b` = `-(a * b)`, `-a + b` = `(-a) + b` (each pinned by a unit test). This is the standard RAPID kernel priority table as recalled; rev J's instruction volume does not print it. The kernel manual's "Expressions" chapter confirms or corrects it in one place.
+- **A8 — declaration/parameter grammar (OPEN):** `[LOCAL] [TASK] VAR|PERS|CONST <type> <name> [{dim{,dim}}] [:= <expr>];` · routine bodies are local data declarations first, then statements, then sections in the order `BACKWARD`, `ERROR`, `UNDO` · parameters `[VAR|PERS|INOUT] <type> <name> [{*{,*}}]`; optional parameters `\p [| p …]` share one backslash; the comma before a `\` argument or parameter is optional (corpus files 04/06 use both forms, mirroring the manual's own instruction examples) · `ERROR` may take a parenthesised error-number list · a `.mod` file holds exactly one `MODULE … ENDMODULE`. All standard RAPID practice; the kernel manual settles each point.
+
+Corpus: 15 → 21 files. New valid: 12 (records + module attributes), 13 (BACKWARD/UNDO sections), 14 (nested control flow), 15 (compact-IF variants). New invalid: 94 (missing ENDIF), 95 (broken declaration) — the first *parse*-level invalid files; `corpus_lex.rs` now names the four lex-invalid files explicitly and `corpus_parse.rs` asserts every invalid file yields a diagnostic.
+
+**A9 — semantic-checker scope rules (OPEN, implemented in `rapid-core::check`):** single-module checking only, so (1) a name the module does not declare is **never** an error — I/O signals come from system configuration, data/routines from other modules and the instruction set from the system pool, and a single-file checker calling them undeclared would lie; (2) data, record types and routines share one namespace per scope (duplicates flagged within a scope); (3) a routine's parameters and locals share the routine scope and may shadow module-level names silently; (4) labels are routine-wide (any nesting depth, all sections) and GOTO existence is checked but not block-entry legality; (5) a FOR loop variable is an implicit routine-scoped `num` inside its body; (6) routine-kind misuse (PROC in an expression, FUNC as a statement, TRAP called at all), positional arity (= required parameters), switch names (∈ optional parameters) and writability of VAR/PERS/INOUT arguments are checked for same-module callees only. Each point is standard RAPID practice pending the kernel manual's scope chapter; whole-program checking (multi-module) is future work tied to program loading.
+
+**Formatter design (v1, `rapid-core::format`):** token-stream-driven, not AST-driven — the formatter re-spaces and re-indents the lossless token stream and never adds, drops or reorders a non-trivia token, so comments and blank lines survive verbatim, invalid code still formats (total), and `parse(format(s)) == parse(s)` up to spans by construction (verified structurally over the whole corpus plus hand-reviewed golden snapshots of files 05/06; structural tests alone cannot see layout bugs — a joined `ENDIF y := 2;` line reparses identically — which is what the goldens are for). Fixed style: 4-space indent, one statement per line, UPPERCASE reserved words, spaced binary operators and statement `:=`, tight `\Switch:=value`, blank-line runs collapse to one, no line wrapping. Known v1 edges, all parse-preserving: a parenthesised ERROR-number list lands on its own line; `\V:= -3` gets a space before the sign; `-(x)` prints as `- (x)`. Merge guards keep re-lexing stable (`1 . 5` never becomes the single token `1.5`). Idempotence is tested over the corpus and property-tested over token soup; raw arbitrary input is only guaranteed panic-free (an unterminated string legally swallows the rest of its line on the first pass).
+
+**Benchmark dependency pin (extends ADR-003):** `criterion = 0.7.0`, `default-features = false, features = ["cargo_bench_support"]`. Not 0.8: criterion 0.8 gained a hard dependency on `alloca`, which compiles C via `cl.exe` — the third such casualty on this toolchain (after chumsky's `stacker` and `ring` under `cargo install xwin`, see ADR-005). 0.7 builds pure-Rust with these features. First result, local machine, release profile, msvc target: **5,023-line generated module parses in ≈ 21 ms** (criterion `[20.3 ms, 21.1 ms, 22.7 ms]`, 20 samples) — comfortably inside the 100 ms M1 budget; the acceptance checkbox still waits for CI hardware.
+
+---
+
+## ADR-006: `program-ir` v1 — flat, language-neutral instruction set; RAPID lowering lives in `rapid-core` — 2026-12-03
+
+Status: accepted
+
+Context: M1 is the "frontend to `program-ir`" milestone; the IR node set was contractually deferred to it ("driven by what the RAPID frontend actually needs"). Consumers: the M4 interpreter, M5 path visualization, analysis tools. `architecture.md` names the concepts that must be brand-neutral and first-class: motion instruction, target, tool frame, signal wait, routine call. ADR-004 supplies the review question: *could a URScript frontend target this node without touching the interpreter?*
+
+Decision — the v1 node set and lowering contract:
+
+1. **Shape: per-routine flat instruction arrays** (`pc` = index; `Jump` / `JumpIfNot` + fallthrough; expressions stay trees). Why flat and not a statement tree: RAPID `GOTO` becomes a plain jump; `RETRY` = "re-run the failing pc" and `TRYNEXT` = "failing pc + 1" fall out of a pc machine; single-instruction stepping and motion-blend lookahead (M3/M4) want a linear stream. The manual-verified GOTO limitation (p. 117–118: a label inside IF/TEST/FOR/WHILE is reachable only from inside the same branch/loop) guarantees conforming programs never jump past the hidden-slot initialization a structured header emits.
+2. **Structured lowering, manual-verified semantics:** IF/ELSEIF/ELSE, compact IF and WHILE lower to conditional branches. FOR (p. 108–109, "FOR - Repeats a given number of times"): start/end/step evaluated **once** into hidden slots; absent STEP defaults to 1, or −1 when start > end; continue test is *inclusive between start and end* (either order), exactly as the execution steps state; the counter is a named, routine-scoped slot (shadows outer names, A9) that conforming code only reads. TEST (p. 549–550): subject stored once in a hidden slot, each CASE is an equality-OR chain, first match wins, DEFAULT as else. Labels dissolve into pcs (a trailing label jumps to `body.len()`, the legal "end" pc).
+3. **Neutral first-class instructions** (the architecture-mandated set): `Motion { kind: Joint|Linear|Circular|JointAbsolute, via, target, speed, zone, tool, workobject, extras }`; `SetSignal` (Set→1, Reset→0), `InvertSignal`, `WaitSignal` (WaitDI/WaitDO), `WaitTime`; `Return`, `RaiseError`, `RetryFailed`, `SkipFailed` (TRYNEXT), `ExitProgram` (EXIT); `BindInterrupt` (CONNECT); `Assign`; `CallProcedure`. The RAPID mapping hardcodes only the verified signatures (this file, "Instruction signatures"): positional `[via] target speed zone tool`, `\WObj` → workobject; **every other switch (`\Conc`, `\ID`, `\V`, `\T`, `\Z`, `\Inpos`, `\NoEOffs`, `\Corr`, `\TLoad`, `\MaxTime`, `\TimeFlag`, `\InPos`) passes through as named extras, order preserved** — nothing is dropped. A recognized instruction with the wrong positional shape is a lowering **error** (the signature is verified; silence would be a misparse). Everything else — ConfJ, AccSet, TPWrite, SetDO, user procedures — lowers to `CallProcedure`, resolved same-module or kept symbolic.
+4. **Names:** every declaration carries `identity` (frontend-normalized — RAPID lowercases, implementing its case-insensitivity) plus `display` (original spelling). IR consumers match identity strings exactly; no language's case rule leaks into the M4 linker.
+5. **References:** params/locals/module data resolve to indices at lowering; names the module does not declare stay `External(name)` — signals, system procs, cross-module data (mirrors A9). Linking modules into a task image, and honest "not supported" execution errors for unknown externals, are M4.
+6. **Types:** atomic `Num`/`Bool`/`Str` first-class; `switch` → `Flag` (neutral presence-only parameter type); every other type `Named(identity)`, resolved at link; RECORDs lower to component lists. Array indexing in IR is **1-based** (RAPID/KRL/TP native; a 0-based frontend adjusts). IN params lower by-value, VAR/PERS/INOUT by-reference; optional-parameter alternatives (`\a | b`) keep a shared group id.
+7. **Spans:** `program-ir` owns `Span { start, end }` (byte offsets into the originating source); every instruction, expression and declaration carries one — execution highlighting and runtime errors depend on it. Dependency direction stays `rapid-core` → `program-ir`.
+8. **No serde yet:** programs persist as source and re-lower on load; IR serialization waits for a real consumer (new-dependency rule).
+9. **Shipping with the types:** a structural `validate()` (jump targets ≤ body length, every index in range, walked through all expressions) and a deterministic text dump for golden tests and debugging.
+10. **Lowering contract (`rapid-core::lower`):** total, never panics; input must be a recovered-error-free parse (any `Error` AST node → diagnostic, no IR), and lowering re-checks only what it cannot proceed without (label existence, assignable targets, recognized-instruction shapes) — run the checker first for the rest.
+
+ADR-004 review: the instruction set passes — a URScript frontend emits the same `Motion`/`SetSignal`/`WaitSignal`/`CallProcedure` nodes and the interpreter dispatches on node kind, never on RAPID names. Known debt, deliberately deferred until a second frontend exists: the *values* flowing through `target`/`speed`/`zone` are frontend-defined record types (robtarget, speeddata, …), so brand neutrality today is at the instruction level, not the value level; a canonical pose/speed value vocabulary is a future ADR.
+
+New assumptions (marked in code, awaiting kernel manual 3HAC050946): **A10** — TEST evaluates its subject exactly once (p. 549 presents one "test data" compared against successive values; evaluation count is not stated). **A11** — IN parameters are by-value copies (routine-local writes legal, caller unaffected). **A12** — a GOTO and its label must lie in the same routine *section* (body/BACKWARD/ERROR/UNDO are separate pc spaces; cross-section GOTO is a lowering error). Also noted: routine-level PERS declarations are tolerated by the IR (RAPID-level legality is a kernel-manual question, A8 family). Signal instructions verified this session, verbatim: `Set Signal` · `Reset Signal` · `InvertDO Signal` · `WaitDO Signal Value [\MaxTime] [\TimeFlag]`.
+
+---
+
+## M1 corpus session — corpus 21 → 63; new signature verifications — 2026-12-03
+
+**Verified this session (3HAC16581-1 rev J, verbatim from the extraction):** instructions `WaitUntil [\InPos] Cond [\MaxTime] [\TimeFlag] [\PollRate]` · `ConfJ [\On]|[\Off]` · `ConfL [\On]|[\Off]` · `SingArea [\Wrist]|[\Off]` · `Stop [\NoRegain]|[\AllMoveTasks]` · `StopMove [\Quick] [\AllMotionTasks]` · `StartMove [\AllMotionTasks]` · `TPWrite String [\Num]|[\Bool]|[\Pos]|[\Orient]|[\Dnum]` · `IDelete Interrupt` — functions `Abs (Value)` · `Round (Val [\Dec])` · `Trunc (Val [\Dec])` · `Sin (Angle)` (degrees) · `Cos (Angle)` · `ATan (Value)` · `Offs (Point XOffset YOffset ZOffset)` · `RelTool (Point Dx Dy Dz [\Rx] [\Ry] [\Rz])` · `EulerZYX ([\X]|[\Y]|[\Z] Rotation)` (switch before the positional) · `StrLen (Str)` · `StrPart (Str ChPos Len)` · `NumToStr (Val Dec [\Exp])`.
+
+**Corpus 21 → 63** (39 valid, 24 invalid; the M1 ≥60 floor is now asserted by `corpus_parse.rs`). New valid files 16–39 exercise WaitUntil, signal/interrupt-typed declarations, realistic palletizing/pick-place/welding cells, optional-parameter groups with `|` alternatives and INOUT/VAR modes, conformant-array parameters, nested records, ERROR filters, BACKWARD/UNDO with motion, GOTO state machines (manual-legal jumps only), TEST on strings, deep nesting, verified numeric literal forms, lowercase keywords, comment attachment, LOCAL shadowing, SYSMODULE attribute combos, and minimal declaration shapes. New invalid files are **one per pipeline stage**: 96–99 parse-level (missing ENDPROC, ELSEIF without THEN, FOR without TO, CASE without colon), 70–79 checker-level (duplicates, CONST assignment, unknown GOTO label, CONNECT to a PROC, arity, unknown switch, non-lvalue VAR argument, CONST division by zero, CONST cycle, initializer type mismatch), 80–83 lowering-level (MoveJ wrong shape, cross-section GOTO (A12), projection on a computed value, late-binding `%name%` call — unsupported, diagnosed, never misparsed). `corpus_parse.rs`'s invalid test now runs the full pipeline (parse → check → lower) and requires at least one diagnostic from some stage.
+
+**Finding — alias data types (RESOLVED same session):** checker v1 flagged `VAR errnum x := 0` ("declared errnum, initializer is a num") because it did not know RAPID's alias types. Fixed: `check.rs` now carries `ALIAS_TYPES`, the complete 29-entry table extracted verbatim from rev J's Characteristics blocks ("\<name\> is an alias data type for \<base\>") — 28 aliases of `num` (aiotrigg, btnres, busstate, buttondata, byte, dionum, errdomain, errnum, errtype, event_type, exec_level, handler_type, icondata, identno, intnum, iounit_state, loadidnum, opcalc, opnum, paridnum, paridvalidnum, socketstatus, stoppoint, symnum, testsignal, tpnum, tunetype, uishownum) and `errstr` → `string`. Alias resolution applies to declaration-initializer, assignment and condition type checks; mismatches across different base types still error. The manual's own `CONST dionum close := 1;` example is a unit test and corpus file 17 uses both forms.
+
+---
+
+## Gate waiver: M2 starts with two M1 acceptance boxes open — 2026-12-03
+
+Status: accepted (the user approved starting M2 without a GitHub remote and CI).
+
+M1 is complete locally (corpus 63 ≥ 60, round-trip green, 5k-line parse ≈ 21 ms locally). Two acceptance boxes stay **open, not waived away**: the parse benchmark on CI hardware and the 60 s fuzz run — both need the deferred GitHub remote. They close the session a remote exists; until then M1's roadmap status reads "done locally, 2 CI boxes open".
+
+---
+
+## ADR-007: M2 foundations — `viewport` crate; glam, gltf, stl_io, tobj — 2026-12-03
+
+Status: accepted (user approved both on 2026-12-03)
+
+Context: M2 needs 3D math, mesh import (glTF primary, STL, OBJ) and camera/picking/snapping logic whose exact results the M2 E2E asserts ("create three targets … assert their exact poses"). The crate map had no home for view and interaction math.
+
+Decision:
+- **New crate `viewport`** (UI-agnostic, no rendering deps): camera (arcball orbit/pan/zoom, fit-to-bounds, view-cube presets, near/far clipping), screen→world rays, ray–mesh picking, and snap modes (vertex / edge midpoint / face origin / free point). Dependency direction: `openstation-app` → `viewport` → `station-model`. Mesh data and import live in `station-model` (meshes are station data).
+- **Dependencies** (one line each, per conventions):
+  - `glam` — the de-facto Rust 3D math library (Vec3/Quat/Mat4, f32+f64); pure Rust, no unsafe in our code; used by station-model and viewport.
+  - `gltf` — glTF 2.0 reader (the primary import format per M2 scope); pure Rust.
+  - `stl_io` — STL (ASCII + binary) reader; tiny, pure Rust.
+  - `tobj` — Wavefront OBJ reader; tiny, pure Rust.
+  - Already in the build via eframe (no new top-level cost): `wgpu`, `bytemuck`, `serde`.
+
+Consequences: geometry logic is testable without a GPU or window; the app crate stays a thin renderer + panels layer.
+
+---
+
+## M1 verification log — RAPID kernel 3HAC098388-001 rev C (RobotWare 8.3) — 2026-12-03
+
+Source: *Technical reference manual — RAPID kernel*, 3HAC098388-001 rev C (RobotWare 8.3), the official ABB PDF the user linked (library.e.abb.com). It is the kernel manual the entries above waited for under its older number 3HAC050946. It covers lexical elements, data types, expressions, statements, routine declarations, error recovery, interrupts and task modules. It does **not** list instruction signatures; those stay with 3HAC16581-1 rev J (entries above). Every point below was checked against the extracted text. Code comments carry the cite as `VERIFIED (§x.y)`.
+
+**Assumption verdicts**
+
+| # | Verdict | Cite | Change |
+|---|---|---|---|
+| A1 reserved words | **CORRECTED.** The manual lists 59 words. `BREAK` and `CONTINUE` were missing. `TASK` is *not* reserved. | §2.4 p. 24 | `lexer::Kw` is now the manual's list. `TASK` is parsed contextually (§2.18). BREAK/CONTINUE statements added (§4.8, §4.9). |
+| A2 identifiers | **VERIFIED, extended.** Letters include the ISO 8859-1 letters except × and ÷. Names are case-insensitive, at most 32 characters. | §2.1 p. 21, §2.3 p. 23 | Latin-1 letters now lex as name characters. The parser now reports names over 32 characters; before, the limit was documented but never checked. |
+| A3 comments | **VERIFIED.** `!` runs to the end of the line; there are no block comments. | §2.10 p. 30 | None. Placement rules are listed under gaps. |
+| A4 numbers | **VERIFIED, and CORRECTED.** `.5` and `2.` are legal. **Prefixed integers exist** (`0x`, `0o`, `0b`, `0d`). A number may not run into a following name. | §2.5 p. 25, §2.2 p. 22 | The lexer handles every §2.5 form. New lexical errors: a prefix with no digits of its base, an out-of-range value, and a number running into a name. |
+| A5 strings | **RE-VERIFIED.** | §2.7 p. 27 | None. |
+| A6 `\xx` | **VERIFIED.** `<character code> ::= '\' <hex digit> <hex digit>` | §2.7 p. 27 | ASSUMPTION marker removed. |
+| A7 operator priority | **VERIFIED.** `* / DIV MOD` binds tightest, then `+ -`, then the relational operators, then `AND`, then `XOR OR NOT`; equal priority runs left to right. | §3.1 p. 51–52 | One documented superset stays: a prefix operator after a binary one (`a AND NOT b`). The EBNF does not derive it, but ABB's own examples use it. |
+| A8 declaration and parameter grammar | **VERIFIED, with corrections.** `TASK` combines only with VAR or PERS, never with LOCAL. LOCAL, TASK and PERS may appear only at module level. A module body runs type definitions → data → routines. Attributes appear in table order (SYSMODULE, NOVIEW, NOSTEPIN, VIEWONLY, READONLY), with the stated exclusions. A routine body runs data → statements → BACKWARD → ERROR → UNDO. | §2.18, §2.22–§2.24, §5.2, §5.4–§5.6, §7.2, §9.2 | Parser grammar and checker rules (see the list below). |
+| A9 checker scope policy | **Mostly VERIFIED.** Point 4 is tightened: "A goto statement may not transfer control into a statement list" is now **enforced**. A label must sit in the GOTO's own statement list or one enclosing it. | §2.20, §4.4, §4.7, §5.3 | Checker. |
+| A10 TEST evaluates its subject once | **Still an ASSUMPTION.** §4.20 states that the first matching value wins and when DEFAULT runs, but not how often the subject is evaluated. | §4.20 | The marker stays in `lower.rs`. |
+| A11 IN parameters are by value | **VERIFIED.** "An in parameter is initialized with the value of the argument" and may be assigned like an ordinary routine variable. | §5.2 p. 90, §2.21 | Marker changed to VERIFIED. |
+| A12 GOTO stays in its section | **VERIFIED**, as a corollary of §4.7: BACKWARD, ERROR and UNDO are separate statement lists, and neither encloses the other. | §4.7, §5.4 | Marker changed to VERIFIED. |
+| `\TLoad` | **Still open.** Signatures are not in the kernel manual. Settling it needs the RW 6+ *Instructions, Functions and Data types* volume. (**Resolved 2026-12-04:** VERIFIED in 3HAC050917-001 rev AC, MoveL syntax p. 466; see "Reference log — RAPID Instructions RW 6" below.) | n/a | Corpus 04 keeps its one marked usage. |
+
+**Checker rules added from the manual** (cited per rule in the `rapid-core::check` module doc):
+- **Module:** attribute order and exclusions (§9.2); definition order (§9.2); a global object named like its module (§9.2); empty records (§2.14); an alias defined upon an alias (§2.15).
+- **Data:**
+  - LOCAL, TASK and PERS only at module level (§2.18, §2.23).
+  - LOCAL and TASK persistents initialized (§2.23).
+  - A persistent's initializer is a literal expression (§3.3).
+  - A VAR or CONST initializer, and every array dimension, is a constant expression: no variables, persistents or function calls (§3.2).
+  - Array degree 1–3, with dimensions that are integers > 0 (§2.22–§2.24).
+- **Routines:**
+  - Switch parameters are optional, take no mode and are scalar (§5.2).
+  - BACKWARD appears only in procedures (§5.4–§5.6).
+  - A function contains a RETURN (§5.5).
+- **Statements:**
+  - BREAK and CONTINUE only inside WHILE or FOR (§4.8, §4.9).
+  - RETRY and TRYNEXT only in an ERROR handler (§4.13, §4.14).
+  - RAISE numbers 1..90 (§4.11).
+  - GOTO block entry (§4.7).
+  - The FOR loop variable is read-only (§4.18).
+  - A CONNECT target is a num-typed module variable or a VAR / INOUT parameter (§4.15).
+- **Calls:**
+  - A conditional argument `\p ? q` must name an optional parameter of the calling routine (§3.11).
+  - For same-module callees: the names of named required arguments, and parameter order (§3.11, §4.6).
+  - The access-mode table (§5.2 p. 91), read this way: a blank cell is illegal, and the table has no row for a *persistent* argument, so persistent arguments are not checked.
+- **Types** compare by §2.17 ("equal types": alias names replaced by their definitions; an alias chain is followed even when the alias itself was rejected, so one bad ALIAS yields one diagnostic, not one per use).
+  - A numeric literal serves num and dnum alike: the §2.13 example assigns `value := 2E+43;` to a `VAR dnum`.
+  - num and dnum *values* are unequal types.
+  - Only types the checker knows are compared: the atomic types, pos / orient / pose (§2.14) and this module's records. Installed types such as robtarget may come from elsewhere (A9), so they are not compared.
+  - §4.18 says FOR bounds "must all have num (numeric) type". Whether dnum qualifies is ambiguous, so dnum bounds are not reported.
+
+**Known gaps and manual inconsistencies** (accepted for now, none silent: each case either parses as RW 8.3 allows, or fails with a diagnostic):
+1. **Placeholders** (§2.9: `<SMT>`, `<EXP>`, `<DDN>`, …; programs containing them load, and fail only when a placeholder is executed). Not supported. They fail with a generic parse error, not yet a dedicated "not supported" diagnostic.
+2. **Comment placement** (§2.10): the manual names the lists a comment may stand in. The lexer treats comments as trivia anywhere, which is a superset (for example, a comment inside a multi-line expression is accepted).
+3. **Comments inside RECORD definitions:** rev C's revision table says "Removed limitation about comments in records" (RW 8.3). Earlier RobotWare limited them, in a way no manual on file describes. The toolchain follows RW 8.3 and accepts them.
+4. **Delimiters:** the §2.8 list omits `|` and `%`, yet §5.2 (optional-parameter alternatives) and §4.6 (late binding) use them. Both are lexed. Late-binding calls still fail to parse with a generic `found '%'` message (corpus 83).
+5. **CASE values:** §4.20 says `<test value> ::= <expression>`, but the chapter-10 grammar summary says `<constant expression>`. We follow §4.20 and enforce no constness.
+6. Not enforced yet:
+   - a persistent declaration must "stand alone on its line" (§2.23);
+   - the 80-byte string limit (§2.13; rev J said 80 *characters*, and with RW 8.3's UTF-8 the two differ);
+   - switch parameters used other than through `Present` or as call arguments (§5.2);
+   - `errno` / `intno` as read-only arguments (§5.2 footnote i);
+   - non-switch optional arguments given without a value;
+   - parameters inside constant expressions (§3.2 names only variables, persistents and calls).
+7. **Diagnostic wording:** corpus 95 (a broken declaration) still gets chumsky's generic "found ':='" message.
+
+**Semantics recorded for M4 (the interpreter must honour them):**
+- **Evaluation order:**
+  - The left operand of a binary operator is evaluated before the right one (§3.1).
+  - **AND / OR short-circuit:** "the right operand of the expression will not be evaluated if the result of the operation can be determined after the evaluation of the left operand" (§3.1 p. 52).
+  - Function arguments are evaluated left to right (§3.11).
+- **Variable storage:**
+  - Routine variables and IN parameters are allocated per call; recursion gives each instance its own copy (§2.21).
+  - Variables without an initializer start at 0, 0, FALSE or "" (§2.22).
+  - Updating a persistent also rewrites its declaration's initializer (§2.23).
+- **Statement execution:**
+  - FOR's from / to / step are evaluated once (§4.18). The WHILE condition is tested before each iteration (§4.19).
+  - CONTINUE in a FOR still steps the counter: in §4.9's own example the loop runs for i = 4 and 5 after CONTINUE.
+  - A CONNECT for the same target and the same trap may execute only once per session (§4.15).
+
+**Parser recovery for missing tokens (this session).** A required keyword or separator (THEN after ELSEIF; DO; TO; the CASE/DEFAULT `:`; ENDIF, ENDWHILE, ENDFOR, ENDTEST; ENDPROC, ENDFUNC, ENDTRAP) is optional on a recovery path that names it: "missing ENDIF — an IF … THEN block ends with ENDIF (kernel §4.16) — found 'ENDPROC'".
+- A closing word counts as missing only when the token found instead ends the routine, or closes or continues a *different* block, so nested omissions are reported at the right block.
+- A stray terminator falls back to the old generic recovery instead of being explained as a missing one.
+- Every inserted token leaves a `Stmt::Error` / `Expr::Error` marker, so a recovered parse is still refused by lowering. A recovered tree can never execute as a guessed program.
+
+**Invalid corpus now names its reasons.** Every invalid-corpus file carries `! expect: <text>` lines, and `corpus_parse.rs` requires each text to appear in a diagnostic of the *first* stage that rejects the file (parse → check → lower). A file can no longer pass by failing for an unrelated reason. Adding them exposed real defects, all fixed this session:
+- a cascade of diagnostics for a rejected alias;
+- false type errors on dnum literals and on types declared in other modules;
+- parser diagnostics placed at the wrong token in 94, 97, 98 and 99 (present since the parser first shipped).
+
+**Corpus 63 → 89** (46 valid, 43 invalid). New valid files 40–46: BREAK/CONTINUE, every numeric literal form, Latin-1 names, alias types, named and conditional arguments, TASK/LOCAL data, dnum literals. New invalid files: 57–59 (lexical: 33-character name, bad radix digits, number running into a name) and 60–69, 84–89 (checker rules above). Each quotes or cites the § it tests.
+
+**Corpus signature audit (same session).** Every instruction and function that a valid corpus file calls without declaring it was matched against the manuals on file.
+- **One unverified call, now replaced:** `SpeedLimAxis 1, 90;` in corpus 04, written in the first session. Rev J does not contain `SpeedLimAxis` at all, so it is replaced by the manual's own example `VelSet 50, 800;` (`VelSet Override Max`, rev J p. 662).
+- **Newly verified signatures:** `Incr Name | Dname` (rev J p. 131), `ISleep Interrupt` (p. 198), `IWatch Interrupt` (p. 205), `VectMagn (Vector)` (p. 1080), and `Present` (kernel §5.2).
+- The one `\TLoad` usage in corpus 04 now carries an `! ASSUMPTION:` comment pointing here.
+
+---
+
+## ADR-008: `program-ir` v1.1 — conditional arguments, alias types, evaluation contract — 2026-12-03
+
+Status: accepted (extends ADR-006 within M1 scope; no new crate, no new dependency; superseding nothing)
+
+Context: verifying the kernel manual surfaced three things the v1 IR could not represent or did not state:
+- §3.11 conditional arguments `\Name ? param`, which propagate an optional parameter's presence through call chains;
+- §2.15 alias type definitions, which the M4 linker needs in order to resolve `TypeRef::Named` across modules;
+- §3.1's evaluation-order guarantees.
+
+Decision:
+1. `ArgIr::Conditional { name, param, span }`. `param` indexes the *calling* routine's parameters and must be an optional one; the validator checks this. The argument is passed when that parameter is present and omitted otherwise. Used by both procedure calls and named extras.
+2. `ModuleIr.aliases: Vec<AliasIr { name, local, target, span }>`. `target` is never itself an alias (§2.15).
+3. **Evaluation contract** (doc comments on `BinOpIr`): the left operand is evaluated first. `And` and `Or` short-circuit. `Xor` evaluates both operands.
+4. **Lowering rules:**
+   - BREAK jumps to the loop's end (§4.8). CONTINUE jumps to the WHILE condition, or to the FOR counter update (§4.9's own example).
+   - Named required arguments (`Signal := do1`) lower positionally, after the name is checked against the verified signature (§3.11, §4.6).
+   - A conditional `\WObj ? w` on a motion instruction is **refused** with a diagnostic. The motion node's work object is unconditional, and a silent drop would change which frame the robot moves in.
+
+Consequences: ADR-004 review passes. Presence propagation and short-circuit evaluation are language-neutral (URScript, KRL and TP have analogues or need none). The conditional `\WObj` refusal is a known hole until the motion node grows an optional work object. It is cheap to add when a real program needs it.
+
+---
+
+## Reference log — System parameters 3HAC050948-001 rev AD (RobotWare 6.16.03) — 2026-12-03
+
+Source: *Technical reference manual — System parameters*, 3HAC050948-001 rev AD (RobotWare 6.16.03, the IRC5 generation), the official ABB PDF the user linked. It documents controller configuration (the `.cfg` files), not RAPID. For data types it refers the reader to *RAPID Instructions, Functions and Data types* (3HAC050917-001) throughout. The default text extraction drops some tables, so this log is based on a layout-mode extraction of all 940 pages. Verified facts we can use:
+
+- **ABB publishes one manual set per RobotWare line.**
+  - This manual's reference table (p. 23–24) names the RW 6 set:
+    - 3HAC050917-001 *RAPID Instructions, Functions and Data types*;
+    - 3HAC050946-001 *RAPID kernel*;
+    - 3HAC050947-001 *RAPID Overview*;
+    - IRC5 operating manuals.
+  - The kernel manual on file (3HAC098388-001, RW 8.3) names a different set (p. 9):
+    - 3HAC098387-001 *RAPID Instructions, Functions and Data types*;
+    - 3HAC098389-001 *RAPID Overview*;
+    - 3HAC098390-001 *System parameters*;
+    - "Operating manual - OmniCore".
+
+    Its overview still says "This manual describes RobotWare 7."
+  - Rev J (3HAC16581-1) is RW 5.13 and refers to IRC5 manuals. Its own reference table (rev J p. 13) names the RW 5 siblings: 3HAC16585-1 *RAPID kernel* and 3HAC16580-1 *RAPID overview*.
+- **Versions differ within a line, release by release.**
+  - The revision table (p. 24–30) lists the parameters added, renamed or removed in each release from RW 6.0 to 6.16.03. For example, RapidLogging and StepOutNoStepin arrived in 6.06, QueueBackup in 6.11, and "Use spline parameters" was removed in 6.03.
+  - Rev J shows the same for RAPID: "For RobotWare 5.08 and earlier versions it is not possible to use the instruction IOBusState with optional argument \Phys or \Logic" (rev J p. 157).
+- **Availability also depends on installed options.** Task *Type* "can only be used if you have the option Multitasking" (p. 198), and *Use Mechanical Unit Group* needs MultiMove (p. 202). In rev J, CirPathMode's `\Wrist45` / `\Wrist46` / `\Wrist56` switches each "requires option Wrist Move" (rev J p. 41).
+- **Configuration and backups are tied to the RobotWare version** (p. 35): "Configuration files and backups shall not be loaded into systems running an older RobotWare version than the one they were created in. Configuration files and backups are not guaranteed to be compatible between major releases of RobotWare and may need to be migrated after a RobotWare upgrade."
+  - The six configuration files are SIO.cfg (Communication), SYS.cfg (Controller: "Safety and RAPID specific functions"), EIO.cfg (I/O), MMC.cfg (Man-machine communication), MOC.cfg (Motion) and PROC.cfg (Process).
+  - Parameters left at their default are not written to the file (p. 35).
+  - Relevant to M7.
+- **I/O signals.** Each signal is one of Digital Input, Digital Output, Analog Input, Analog Output, Group Input or Group Output (p. 322).
+  - The signal's name is what RAPID uses when "Accessing the I/O signal (that is reading or writing its value)". It has at most 32 characters, follows the RAPID rules, and "Names differing only in upper and lower case are considered to be equal" (p. 321).
+  - This confirms A9's premise: signal names are declared in EIO.cfg, not in any RAPID module.
+  - The mapping to the RAPID types signaldi … signalgo is in the instructions manual, not here.
+  - Relevant to M4.
+- **Tasks** (relevant to M4):
+  - A task name has at most 30 characters and may not start with a digit (p. 196).
+  - *Type* is NORMAL, STATIC or SEMISTATIC (default SEMISTATIC), and "A task that controls a mechanical unit must be of the type NORMAL" (p. 198).
+  - *Main Entry* names the start routine: at most 32 characters, default `main` (p. 200).
+  - *Check Unresolved References* (p. 199, default 1): "This parameter should be set to 0 if the system is to accept unresolved references in the program while linking a module, or otherwise set to 1. If set to 1, a runtime error will occur on execution of an unresolved reference." The M4 linker must honour this per-task setting. The M1 single-module tolerance (A9) is unaffected.
+- **Module loading** (relevant to M4 and to kernel §2.18's note on task-global data):
+  - A module can be *loaded* (visible) or *installed* (hidden) (p. 127).
+  - An installed *shared* module "is reachable from all the tasks … All data in the module is then shared (that is the same) for all tasks" (p. 128).
+- **RETRY limit** (relevant to M4): *NoOfRetry* (0–1000) "specifies the number of times the routine with a recoverable error is called before the error is reported as fatal and execution is stopped" (p. 156).
+- **SpeedLimAxis exists in RW 6.** The manual names "RAPID instructions SpeedLimAxis and SpeedLimCheckPoint" (p. 362). Their signatures are still not on file, so the corpus-04 replacement logged above stands.
+
+Not in this manual: definitions of RAPID data types (robtarget, tooldata, speeddata, …), instruction signatures, or language rules. Those need 3HAC050917-001 (RW 6) or 3HAC098387-001 (RW 7/8).
+
+---
+
+## ADR-009: user-selectable target RobotWare (controller software profiles) — 2026-12-03
+
+Status: **accepted — approved by the user 2026-12-04** (yes for the first demo, on the condition that support for newer versions is added as well). The first verified profile is IRC5 + RobotWare 6.10, the user's cell. Newer RobotWare (7 and 8, OmniCore) is required as well, not optional: each follows as its manual set arrives. Phase 1 is implemented: see "ADR-009 phase 1 — target RobotWare profiles in `rapid-core`" below. The approval covers the crossing of crates (`rapid-core`, `station-model`, `controller-comms`, `backup`, `virtual-controller`) and milestones (M1, M2, M4, M6, M7) described here.
+
+Context: the user asked that OpenStation not be tied to one RobotWare version, and that users choose the RobotWare they target. Today the toolchain accepts a single language: the union of what the manuals on file allow, checked by RW 8.3 kernel rules, with instruction signatures from RW 5.13 (rev J). The evidence logged above shows that a fixed version would be wrong for real users:
+- **One manual set per RobotWare line.** The RW 5 and RW 6 manuals reference IRC5 manuals; the RW 7/8 kernel references OmniCore.
+- **RAPID changes between versions:**
+  - an argument arrives in a minor release (`IOBusState \Phys`, RW 5.09);
+  - a language rule changes (comments in records, RW 8.3);
+  - the character set changes (ISO 8859-1 in rev J, UTF-8 in RW 8.3);
+  - the string limit is stated as 80 characters (rev J) but 80 bytes (RW 8.3).
+- **Options gate arguments and features:** Wrist Move, Multitasking, MultiMove.
+- **Configuration files and backups:** not guaranteed compatible across major releases, and they must never go to an older RobotWare (sys-params p. 35).
+- **The controller interface changes by generation.** ABB's robotics downloads page reports that RWS 1.0 is not available in RobotWare 7, which ships RWS 2.0. The ROS-Industrial `abb_librws` README calls RobotWare 7.0+ incompatible with its RWS 1.0 client. Both came from a web search on 2026-12-03; verify endpoint-level details at M6.
+
+Feasibility: **yes.** The architecture already keeps every RAPID fact in `rapid-core`, each with a cite, and the IR is version-neutral (ADR-004/006). So the version dimension has one natural home per layer. The cost is data, not code: each version is only as trustworthy as the manual set on file for it.
+
+Decision (proposed):
+1. **A target is a controller software profile:**
+   - the controller family (IRC5 or OmniCore);
+   - the RobotWare version, 2–4 numeric parts compared numerically (6.16.03, 6.08.00.01, 7.19, 8.3);
+   - the installed options. These are optional: when they are unknown, option-gated items are reported as "needs option X", never as errors.
+2. **Version knowledge is data.** Every version-dependent fact is a table row giving:
+   - what it is: a language rule, instruction, argument, function or data type;
+   - its *since* / *until* versions and any required option;
+   - the manual page it comes from.
+
+   There are no version branches scattered through the code.
+3. **Three answers, never a guess:**
+   - *available*;
+   - *not available*: an error naming the version or option that adds it;
+   - *unverified*: a warning naming the missing manual, for example "no RobotWare 6 instructions manual on file".
+4. **One parser** for the union of all versions, plus a target-conformance pass in the checker. The lexer takes the target only if a verified difference makes the union ambiguous (for example, a word that is reserved in some versions only).
+5. **Where it lives** (no new crate, no new dependency):
+   - `rapid-core::target`: the RobotWare profile type and the cited tables. ABB-specific knowledge stays in the RAPID frontend.
+   - `station-model`: a brand-neutral controller-target record (vendor, family, software version, options) saved in `station.json`. The app maps it to the frontend's type; KRL or TP frontends would map the same record to their own profiles (ADR-004).
+   - `controller-comms` (M6): picks the protocol generation from the target, and on connect reads the real controller's version and options, flagging mismatches.
+   - `backup` (M7): records the target and refuses to restore into an older RobotWare.
+   - `virtual-controller` (M4): reads the target for version-dependent runtime behaviour.
+6. **User experience:**
+   - The target is chosen when a station is created, with the newest verified profile suggested.
+   - It is shown with its verification status, for example "RobotWare 6.16 — instructions unverified: manual 3HAC050917-001 not on file".
+   - It can be changed later, which re-checks everything.
+   - Headless use: `--robotware <version>`.
+   - A program with no station is checked against "any RobotWare": the union, today's behaviour.
+
+Consequences:
+- No lock-in to one version. Version differences live in a few reviewable, cited tables, and adding a version is mostly adding rows.
+- Each version needs its manual set; until it is on file, that version runs as "unverified".
+- The test matrix grows: corpus files declare the targets they are valid for (a `! target:` line), and each file runs against each of them.
+
+Rollout if approved:
+1. In `rapid-core`: the target type, tables for the facts already on file, the conformance pass, and per-file targets in the corpus.
+2. With M2's station archive and UI: the target field and selector.
+3. With M4, M6 and M7: their parts as listed above.
+
+Verification effort goes first to the versions the user's controllers run.
+
+---
+
+## Reference log — user cell sample: IRC5, RobotWare 6.10.01, IRB 4600 (backup, station, SAT) — 2026-12-04
+
+Status: **evidence, not a manual.** It shows what one real RobotWare 6.10 system accepted and how its files look; it does not define RAPID semantics, so it settles no assumption (A10 and `\TLoad` stay open: the program uses neither).
+
+Source: three user-supplied files from the user's cell, kept out of git (`RobotStudioExampleFiles/`, private; nothing identifying is recorded here):
+- a controller backup packed as `.tar`, taken by RobotStudio from a virtual controller (`BACKINFO/backinfo.txt`);
+- the RobotStudio station (`.rsstn`), saved by a 2026 release of RobotStudio;
+- the part's CAD as ACIS `.sat`, exported by AutoCAD.
+
+Read as data in an isolated scratch folder. Only the RAPID, SYSPAR and system-information files were extracted; license files, the encrypted PIN file and the FlexPendant DLLs were left in the archive.
+
+**The system** (`BACKINFO/backinfo.txt`, `BACKINFO/version.xml`, `system.xml`, `SYSPAR/MOC.cfg`):
+- RobotWare **6.10.01.00**, on an IRC5: RW 6 is the IRC5 line (references.md), and the station names an IRC5 controller.
+- Robot **IRB 4600-40/2.55 Type C**; MOC.cfg robot type `ROB1_4600_2.55_40`.
+- Options (only what matters to this project is recorded; the full list stays with the private files):
+  - 623-1 Multitasking (the backup has two tasks) and 608-1 World Zones;
+  - 1125-2 SafeMove Pro with its safety module (see the second task below);
+  - a fieldbus option and a PC interface option;
+  - the drive module's calibration and service options (ABB spells one of them "Pendelum Calibration").
+- Tasks:
+  - `T_ROB1` (SYS.cfg `CAB_TASKS`: NORMAL, motion task);
+  - a second task (name redacted 2026-12-04), which holds only `user.sys` and is not listed under `CAB_TASKS`. Its role is [UNVERIFIED]; a `CBC_REPORT.log` in HOME suggests SafeMove's cyclic brake check.
+  - `user.sys` reaches every task through SYS.cfg `CAB_TASK_MODULES -File "HOME:/user.sys" -AllTask`.
+- Backup layout:
+  - `BACKINFO/` (backinfo.txt lists each task's modules);
+  - `HOME/`;
+  - `RAPID/TASK<n>/{PROGMOD,SYSMOD}/`;
+  - `SYSPAR/{EIO,MMC,MOC,PROC,SIO,SYS}.cfg`;
+  - `system.xml`.
+
+  This is M7 test material, subject to the M7 honesty boundary.
+- `SIO.cfg` holds no credential fields (checked with values masked).
+
+**The RAPID** (8 files, 2,259 lines: 4 program modules, `user.sys` per task and in HOME, and an older `MainModule` in HOME):
+- **Constructs used:**
+  - module-level `CONST robtarget` aggregates (991 in the main program module), `TASK PERS wobjdata`, `PERS tooldata`, `VAR num`, `VAR clock`, `(SYSMODULE)`;
+  - procedures with 847 motion instructions in that module (MoveL 520, MoveC 208, MoveJ 119), all with `\WObj:=`;
+  - `Offs()` as MoveC arguments; Set, Reset, WaitDI, WaitTime; user procedure calls;
+  - literals such as `9E+09` and values with a negative exponent (`E-07`); tab and space indentation.
+- **Not exercised:** IF / WHILE / FOR / TEST, functions, error handlers and interrupts. This is the motion-and-data subset that RobotStudio generates.
+- **File form** (RobotStudio's output): compact text (`MoveL p,v10,fine,t\WObj:=w;`, `name:=[...]`), CRLF line endings, no final newline, ASCII only.
+- **Toolchain result** (`rapid_check` example, this session):
+  - all 8 files: 0 errors, 0 warnings; every file lowers to IR;
+  - formatting is idempotent and leaves the IR unchanged (spans aside);
+  - the main program module (about 2,100 lines, about 240 KB) parsed in 32–36 ms in three single release runs. That is a data point, not a benchmark.
+- **Signals:** every signal the program uses is configured in EIO.cfg with the type its instruction needs:
+  - Set/Reset use one DO (the torch trigger; name redacted 2026-12-04);
+  - WaitDI uses three DIs (handshakes with external equipment; names redacted 2026-12-04).
+
+  Signals are configuration, not RAPID declarations, which matches A9's treatment of them as external names. EIO.cfg is real M4 fixture material.
+- **Formatter versus RobotStudio** (not a defect; matters at M5–M7): our formatter adds spaces, converts CRLF to LF and appends a final newline. Whether RobotWare 6.10 loads LF-only modules is [UNVERIFIED]. Writing to a controller or into a backup should keep the original line endings and leave untouched text byte-identical.
+
+**The station file** (inspected only; it is a proprietary format and no importer is planned without user approval):
+- **Container:** a ZIP holding:
+  - `PIM.xml`, an XML object model (`urn:abb-robotics-pim`, document version 6);
+  - `MetaData.xml` and `Preview.png`;
+  - `Streams/*.GeoDataStream.sab` (ACIS binary geometry);
+  - `Streams/*.GfxDataStream.gfx` (graphics data; format unknown).
+- **Contents:**
+  - the robot `IRB4600_40_255_C_01`, from ABB's library `IRB4600_40_255_C_G_01.rslib`, with a `ForwardKinematicsDH` object (these are ABB's shipped library name and RobotStudio's default `_01` instance naming, not user-authored identifiers);
+  - the torch tool and library equipment;
+  - the RAPID program as an object model (997 targets, 852 move instructions, 30 procedures), mirroring the backup's text.
+
+  The backup's RAPID text is the better interchange, because `rapid-core` reads it directly.
+
+**The SAT file:**
+- **Format:** ACIS SAT text, version 7.00 (header `700`), written by AutoCAD (ASM 231.3). Units are millimetres: header scale 1, which also matches the program's coordinates (below).
+- **Geometry:** one solid with 14 faces: 6 planes and 8 cylinders (cone surfaces with zero half-angle). Its edges are 12 lines and 16 circles. It is a **flat plate with eight round through-holes**.
+- **Exact CAD features:** two hole centres equal pierce targets of the main program module (names redacted 2026-12-04; one agrees within 4.7e-7 mm, the other within 4.3e-4 mm). The other plates sit elsewhere in the station. So the program's targets were created from exact B-rep features, not from a mesh.
+
+**Consequences.** Each item below is a proposal or a pointer. Nothing is implemented, and the first two items need the user's approval.
+- **ADR-009:** the first profile to verify is IRC5 + RobotWare 6.10 with the options above. That needs 3HAC050917-001 and 3HAC050946-001 at a revision that covers 6.10.
+- **M2/M5:** this user programs from exact CAD features (hole centres, edges), which STL, OBJ and glTF meshes cannot carry. Proposal: native import of ACIS SAT text, analytic geometry first, keeping B-rep features for snapping. It changes M2's scope.
+- **M3:** the IRB 4600-40/2.55 Type C becomes a priority model.
+  - MOC.cfg gives this system's configured axis bounds in radians:
+    - axis 1: ±3.1416;
+    - axis 2: −1.5708 to 2.618;
+    - axis 3: −3.1416 to 1.309;
+    - axis 4: ±6.98132;
+    - axis 5: −2.18167 to 2.0944;
+    - axis 6: ±6.98132.
+  - Link dimensions are not in the backup and must come from the product specification. The station's DH object may serve only as a cross-check.
+- **North star:** the user's real application, plasma cutting of plates with an IRB 4600, differs from PickAndPlace-01. Adding a second scenario based on it would change acceptance criteria, so it is proposed, not done.
+
+---
+
+## User decisions — 2026-12-04
+
+The user's answers to the questions of session (h) (progress.md):
+1. **ADR-009: accepted, with an amendment.** The user said yes for the first demo, adding that newer versions must be supported as well. The first profile is IRC5 + RobotWare 6.10. RobotWare 7 and 8 (OmniCore) are required follow-ups, each as its manuals arrive.
+2. **Exact-CAD import: approved in principle; the format is open.** If SAT is not freely available for commercial use, other formats are fine; the user has no preference for a particular file format. The format is ADR-010 (below; accepted later the same day, second round).
+3. **The `.rsstn` station format stays unread** unless reading it becomes necessary (the user agreed, as long as it is not required).
+4. **A second north-star scenario based on the plasma cell: approved** (the user said yes). This is an acceptance-criteria change the user approved. north-star.md gains scenario 2. It is synthetic: no names, targets, signals or plate geometry from the user's cell.
+5. **Corpus excerpts from the user's cell sample: not answered.** No excerpt joins the corpus until the user says yes.
+
+The user also supplied three manuals, logged below:
+- the RobotWare 6 instructions manual (3HAC050917-001);
+- the RobotWare 6 kernel (3HAC050946-001);
+- the IRB 4600 product specification (3HAC032885-001).
+
+---
+
+## ADR-009 phase 1 — target RobotWare profiles in `rapid-core` — 2026-12-04
+
+Status: implemented. This is ADR-009 rollout step 1; it adds no new crate and no new Rust dependency.
+
+What exists:
+- **`rapid_core::target`**, a new module:
+  - `Target`: a RobotWare version, its line and, optionally, the installed options.
+    - Versions have 2–4 numeric parts, compared numerically, so `6.10.01` equals `6.10.1`.
+    - Lines map to controllers: RW 5 and 6 to IRC5, RW 7 and 8 to OmniCore.
+    - Construction: `Target::parse("6.10.01")`, `.with_options([…])`.
+  - `Answer`: `Available`, `NotAvailable(why)` (reported as an error) or `Unverified(why)` (a warning). Every `why` names a manual and a page.
+  - Cited tables:
+    - language rules: `FEATURE_ROWS`;
+    - builtins: the generated RW 6 catalog, plus `RW6_ADDED`, `RW6_REMOVED` and `RW8_ONLY`;
+    - optional arguments: `ARG_ROWS`.
+- **Every stage takes a target:** `parser::parse_module_for`, `check::check_module_for` and `format::format_source_for`. The plain functions still check "any RobotWare", the union of the manuals on file.
+  - **Lexer:** the reserved-word list depends on the line (`lexer::lex_with`). RobotWare 5 and 6 do not reserve BREAK or CONTINUE, so `Break;` is the RW 6 instruction and `continue` is a legal RW 6 name.
+  - **Parser:** checks the text-level rules the syntax tree cannot see:
+    - the character set;
+    - comments inside RECORD;
+    - persistent declarations sharing a line.
+
+    It also gives a dedicated error when `\Break` or `\Continue` names an argument where the word is reserved.
+  - **Checker:**
+    - BREAK / CONTINUE statements and pos division;
+    - builtins, told apart as instruction or function by their call site, with their options and their optional arguments;
+    - the data types of declarations, parameters, record components and alias bases.
+
+    Each Unverified reason is reported once per module.
+- **`rapid_check --robotware <version> [--option <name>]…`** prints the target and what the manuals on file cover for it.
+- **Corpus 89 → 100** (48 valid / 52 invalid). Files name their targets in `! target:` lines and run once per target (`tests/common/mod.rs`). New files: valid 47 and 48, invalid 100–108.
+- **Manual tools** (`crates/rapid-core/tools/`, with a README):
+  - what they do: extract a manual PDF's text, index its sections, generate `src/target/rw6_catalog.rs` (690 sections), and diff two kernel manuals;
+  - they are dev-time only: nothing in `cargo build` or `cargo test` runs them;
+  - **justification for their one dependency, `pypdf`** (Python): the extraction step needs a PDF text extractor;
+  - on 2026-12-04 the pipeline re-ran from ABB's PDF and reproduced the committed catalog byte for byte, apart from the two header lines that now point to the README.
+
+Design choices within ADR-009's decision:
+- **Option mismatches are always warnings.** A section's page footer names a function group, which need not match the option's name on a controller, so a name mismatch says "check the controller's options".
+- **One error per cause.** When a release does not have a builtin, no option warning follows the error.
+- **Coverage ends are explicit constants:**
+  - RW 6 kernel: up to 6.16.03;
+  - RW 6 instructions: up to 6.16.04;
+  - RW 8 kernel: 8.0 to 8.3.
+
+  The following are Unverified, and the warning names the missing manual:
+  - releases past these ends;
+  - RW 5's language rules;
+  - all of RW 7.
+- **RW 8 builtins are not judged**, because the RW 7/8 instructions manual (3HAC098387-001) is not on file. The exceptions are what the RW 8 kernel itself defines: `DebugBreak` and RaiseToUser `\Resume`.
+- **"Any RobotWare" keeps hints for RW 5 and 6.** A BREAK outside a loop, or a `\Continue` argument, mentions how RobotWare 5 and 6 read it, so someone who forgot `--robotware` learns why the check failed.
+
+**Assumption A13 — how revision tables are read.** ABB's revision tables record changes to the documentation, not to the software. We read them as follows:
+- "Added X" under "Released with RobotWare R" means X first shipped in R. "Removed X" means X is gone from R on.
+- Entries that only move or complete documentation get no row: EGM, the Integrated Vision chapter, and "added missing argument".
+- A plural entry ("added new instructions …, see X") gives a row to the named X only.
+
+Risk: a builtin documented later than it shipped would be reported missing from releases that had it. The rows sit in one reviewable table (`RW6_ADDED`, `ARG_ROWS`), so a false error is a one-row fix. The code marks them "assumption A13".
+
+[UNVERIFIED]:
+- No program has been checked on real controllers of each version. The only real evidence is the user's RW 6.10.01 backup, which checks clean.
+- RW 5's language rules: its kernel, 3HAC16585-1, is not on file.
+- RobotWare 7 entirely.
+
+Next: rollout step 2, with M2. The station archive gets a target field, and the app gets a target selector.
+
+---
+
+## Reference log — RAPID kernel RW 6 versus RW 8 (3HAC050946-001 rev L vs 3HAC098388-001 rev C) — 2026-12-04
+
+Source: *Technical reference manual — RAPID kernel*, 3HAC050946-001 rev L (RobotWare 6.16.03), the official ABB PDF the user linked (search.abb.com). It was compared with rev C of the RW 7/8 kernel (logged above) using `crates/rapid-core/tools/kernel_diff.py`. Page numbers are each manual's own. Apart from what follows, the two kernels match: the other differences are cross-references, the index, the contact pages and motion-error-handling documentation (M4 material).
+
+| Difference | RobotWare 6 (rev L) | RobotWare 8 (rev C) | Where it lives now |
+|---|---|---|---|
+| Reserved words | 57: the RW 8 list without BREAK and CONTINUE (§2.4 p. 22) | 59 (§2.4 p. 24) | `ReservedWords::Rw6` and `::Rw8` |
+| Loop exits | No BREAK or CONTINUE statements. `Break` is the breakpoint routine: "The Break (breakpoint) procedure causes a temporary stop of program execution" (built-in routines, p. 135). | §4.8 p. 75 and §4.9 p. 76. The breakpoint routine is `DebugBreak` (§11 p. 141). | `BreakContinue`, `RW8_ONLY` |
+| Character set and strings | ISO 8859-1 (§2.1 p. 19). Strings hold 0–80 *characters* (p. 32). Programs "have ASCII format" (p. 149). | UTF-8, but only in comments and strings (§2.1 p. 21, pp. 27, 30). Strings hold at most 80 *bytes* (p. 34). Programs "have UTF8 format" (p. 155). | `BeyondLatin1Text`. The length limit is still not enforced (gap 6 above). |
+| Comments inside RECORD | "not allowed to have a comment in a separate line unless it is the last line" (§2.10 p. 28, §2.14 p. 33). The revision table documents this from RW 6.07 (p. 7). | The revision table "removed" the limitation in RW 8.3 (p. 9), and §2.10 (p. 30) no longer has it, but §2.14 (p. 35) still does. | `RecordOwnLineComment`: Unverified for RW 8.3, because the manual contradicts itself, and for RW 6.0–6.06, which the table does not cover. |
+| A persistent on its own line | No such rule (§2.23 p. 46). | "Each persistent declaration must stand alone on its line" (§2.23 p. 48). | `PersistentSharesLine` |
+| pos / num | "Division of pos" added in RW 6.13, "scalar vector division of pos" in 6.14 (revision table pp. 7–8). The operator table gives pos / num (p. 63). | In the operator table (p. 65). | `PosDivision`: Unverified in 6.13, where the two entries disagree. |
+| RaiseToUser switch | `\Continue` (p. 103) | `\Resume` (§7.3 p. 107) | `ARG_ROWS`, and the reserved-switch error |
+
+The other entries of the rev L revision table (RW 6.01 to 6.16.03, pp. 7–8) only add or correct documentation: NOSTEPIN modules, motion error handling, backward-execution limits, `.eng` text files, the company name. They give no rows.
+
+---
+
+## Reference log — RAPID Instructions, Functions and Data types RW 6 (3HAC050917-001 rev AC) — 2026-12-04
+
+Source: *Technical reference manual — RAPID Instructions, Functions and Data types*, 3HAC050917-001 rev AC (RobotWare 6.16.04), 1,848 pages, the official ABB PDF the user linked (search.abb.com). It is the RW 6 volume the entries above waited for.
+- **`\TLoad` is VERIFIED** (the last open item from rev J):
+  - MoveL's syntax (p. 466) has `[ '\' TLoad ':=' < persistent (PERS) of loaddata > ]` after `\WObj` and `\Corr`, and the page's own example uses it.
+  - The same syntax puts `[ '\' ID ':=' < expression (IN) of identno > ]` directly after ToPoint. Corpus 04 had `MoveL \ID:=11, p20, …`, with `\ID` before ToPoint; it now reads `MoveL p20 \ID:=11, …`. The checker does not yet check argument order for builtins, which is why this went unnoticed.
+  - Corpus 04's `! ASSUMPTION:` comment now reads VERIFIED. The file is checked for "any RobotWare", 6.10.01 and 8.3.
+- **The section catalog.** All 690 sections of chapters 1–3 (instructions, functions, data types) are in `src/target/rw6_catalog.rs`. Each row gives the section's first page and the RobotWare option its page footer names, for example "608-1 World Zones" for WZFree.
+  - Two footers name no option (SiClose and GetNextOption), so those rows have none.
+  - Two footer typos are normalized: "Robor Reference Interface" and "Integrated Vison".
+- **The revision table** (pp. 20–25), read under A13, gives these rows:
+  - **73 builtins added** after RobotWare 6.0 (`RW6_ADDED`). For example, StrFormat arrived in 6.11 (p. 23) and ReadDnum in 6.16 (p. 25).
+  - **2 instructions removed:** DitherAct and DitherDeact, in 6.05 (p. 21).
+  - **Optional arguments added** (`ARG_ROWS`):
+    - `\Arg3`–`\Arg6` of StrFormat and TextGet, in 6.12 (p. 23);
+    - `\Compact` of NumToStr and DnumToStr, in 6.14 (p. 23);
+    - GetTime `\MSec` (p. 24), WaitUntil `\ErrorNumber` (p. 24), and the Wait* time-out signals (p. 24), all in 6.14;
+    - MoveL and TriggL `\FollowConveyor`, in 6.15.07 (p. 24);
+    - ReadStr `\Status`, in 6.15.08 (p. 25).
+- **Version facts the checker relies on:**
+  - Break is an instruction: "Break - Break program execution" (p. 53, RobotWare Base).
+  - RaiseToUser takes `[\Continue] | [\BreakOff] [\ErrorNumber]` (pp. 584–585), and "can only be used in an error handler in a nostepin routine" (p. 584). Corpus 47 respects that.
+- **Still open:**
+  - **A10** (TEST evaluates its subject once): this manual does not define statements.
+  - The RW 5.13 volume (rev J) has no tables built from it, so RobotWare 5 builtins are not judged.
+
+---
+
+## Reference log — IRB 4600 product specification 3HAC032885-001 rev AK — 2026-12-04
+
+Source: *Product specification — IRB 4600*, 3HAC032885-001 rev AK, the official ABB PDF the user linked (library.e.abb.com). It is the robot data source for M2/M3. Read as extracted text, in default and layout mode.
+- **Variants** (p. 15): -60/2.05, -45/2.05, -40/2.55 and -20/2.50, named as handling capacity in kg / reach in m. The user's robot is the **IRB 4600-40/2.55**.
+- **Axis working ranges** (p. 62):
+  - axis 1: +180° to −180°;
+  - axis 2: +150° to −90°;
+  - axis 3: +75° to −180°;
+  - axis 4: +400° to −400° by default;
+  - axis 5: +120° to −125° (±120° on the -20/2.50 only);
+  - axis 6: +400° to −400° by default.
+
+  Axes 4 and 6 can be extended in software, up to ±201 and ±241 revolutions. **These match, axis by axis, the bounds in the user's MOC.cfg**, converted from radians (reference log above). So the backup's configuration is the factory default range.
+- **Dimensions** (p. 16): a drawing labels lengths C–F. For the 40/2.55 they are C 1,922 mm, D 1,095 mm, E 1,586 mm, F 1,270 mm, a mapping taken from the layout-mode table. Which length each letter measures is shown only in the drawing, so they are **not** kinematic parameters yet. M3 must take link lengths from the drawing or another cited ABB source, never from guesses or from the station file's DH object, which serves only as a cross-check.
+
+---
+
+## ADR-010: exact-CAD import format — 2026-12-04
+
+Status: **accepted — approved by the user 2026-12-04** (the user left the choice of 3D format to the best option and said STEP is fine for the demo test): STEP is the primary format and the demo target, per decision 1 below. (2026-12-05: decision 2, the SAT 7.0 reader, is built — see "Exact-CAD SAT reader" below.) The user does not know whether their AutoCAD can write STEP (they did not know, and asked for the best possible approach), so the narrow SAT 7.0 fallback (decision 2) stays planned for their real parts; the demo does not wait on it. Any reader library this ADR leads to is still a new top-level dependency and needs its own approval. (The user had approved exact-CAD import in principle earlier the same day, format open.)
+
+Context:
+- **Meshes cannot carry the features the user programs from.** In the user's cell sample, two hole centres of the SAT part equal pierce targets to within 0.0005 mm (reference log above). A mesh (glTF, STL, OBJ) turns a circle into a polygon whose centre is no vertex.
+- **What the user has:** AutoCAD writing ACIS SAT 7.0. The user: if SAT is not freely available for commercial use, other formats are fine; they have no preference for a particular file format.
+- **Research.** A research subagent searched the web on 2026-12-04. The facts below are as its report gives them, with its sources in brackets. None has been re-checked by hand, so all are **[UNVERIFIED]** until re-checked at implementation time.
+
+  **ACIS SAT**
+  - Spatial, which owns ACIS, calls SAT "an open format, so applications that don't use ACIS can also read and write it" [1]. It publishes no specification or terms on that page.
+  - The only public specification found is the 2001 "SAT Format 7.0" chapter. A third party hosts it, and it carries no licence text [2]. It leaves the meaning of entity fields to the ACIS class reference, which is not public.
+  - Later format changes were not published [3]. "ACIS" and "SAT" are Spatial trademarks [4].
+  - **Licence:** no licence, EULA or patent term restricting an independent reader was found, but none was confirmed absent either. Open Cascade sells a SAT reader that it says "does not require any third-party license" [5].
+  - **Version churn:** each ACIS release writes a new SAT version; ACIS 2026 1.0 writes v36 [1]. Autodesk's kernel forked from ACIS 7.0 in 2001 [19], and AutoCAD removed its output-version setting (ACISOUTVER) in 2013 [20]. The user's file is version 700, the version of the public document, but whether AutoCAD always writes 700 is unconfirmed.
+  - **Open readers:**
+    - ezdxf (MIT): flat-faced polyhedra only [7][8];
+    - InventorLoader (GPL-2.0) [9][10];
+    - LibreDWG (GPL-3.0): raw data only [11][12];
+    - three Rust crates, all created in 2026 and pre-1.0: acadrust (MPL-2.0) [13][14], acis-core / cq-acis (MIT, "experimental") [15][16], and cadmpeg-codec-sat (Apache-2.0, partial) [17][18].
+
+  **STEP (ISO 10303)**
+  - **Licence:** the Library of Congress lists Part 21 with "No licensing or patent issues" [21]. ISO sells the standard's text, but the EXPRESS schemas are a free official download, to be used unmodified under clauses of ISO's customer licence [22][23][24].
+  - **Rust readers; none is production-grade:**
+    - ruststep (Apache-2.0): "DO NOT USE FOR PRODUCT" [25][26];
+    - truck-stepio (Apache-2.0): planes, cylinders, cones, spheres, tori and B-splines [27][28][29];
+    - monstertruck-io (Apache-2.0), a fork of truck [30][31];
+    - step-io (MIT/Apache-2.0): "experimental" [32][33];
+    - foxtrot: meshes only, a proof of concept [34][35].
+  - **OpenCASCADE (OCCT)** is LGPL-2.1 with the Open CASCADE exception, and its free core reads STEP and IGES [36][37].
+    - Rust bindings: opencascade / occt-sys (LGPL-2.1, "a major work in progress") [38][39][40], and cadrum (an MIT wrapper that statically links OCCT 8.0.2 on Windows, macOS and Linux) [41][42].
+    - Statically linking LGPL code carries distribution obligations, so this route needs legal review.
+
+  **IGES**
+  - 5.3 (1996) is the last version.
+  - No usable Rust reader: monstertruck-io's IGES reader is unimplemented, cadmpeg-codec-iges is unverified, and brepkit-io is AGPL-3.0 [31][43][44][45].
+
+  **The user's tools**
+  - Plain AutoCAD 2026 exports SAT (ACISOUT) and IGES (IGESEXPORT), but not STEP [46][47][48][49]. Autodesk: "AutoCAD does not support export to STEP." STEPOUT exists in the AutoCAD Mechanical toolset [50]. Autodesk's product page says AutoCAD includes that toolset, but the page body could not be read [51].
+  - RobotStudio's kernel is ACIS, and SAT is its native format. An optional CAD converter imports IGES and STEP AP203/AP214, according to an undated ABB specification [52] and a Spatial case study [53]. The list for current RobotStudio versions is unconfirmed.
+
+Decision (proposed):
+1. **STEP (AP203, AP214 and AP242) is the primary exact-CAD format.** It is royalty-free and patent-free, and every major CAD system exports it.
+   - Our own reader maps the B-rep subset we need into `station-model`: planes, cylinders, cones, spheres, tori, lines, circles and ellipses, with B-spline surfaces later.
+   - It keeps faces, edges and their analytic parameters, so snapping can use hole centres and axes.
+   - truck-stepio, monstertruck-io and step-io are code to evaluate, not to depend on yet. Adopting one is a separate dependency approval.
+2. **A narrow SAT 7.0 text reader is the fallback,** if the user's AutoCAD cannot write STEP (no Mechanical toolset).
+   - It covers the same analytic subset.
+   - It refuses spline and procedural surfaces with a clear message and never approximates silently.
+   - Its open risk is SAT's unconfirmed licensing: Spatial calls the format open but grants nothing in writing.
+3. **OCCT through cadrum is the escape hatch, not the plan.** It has the best coverage, but it brings a C++ build and LGPL obligations. It needs legal review and the user's approval first.
+4. **IGES is skipped.**
+5. **Mesh import stays.** glTF, STL and OBJ remain the display-geometry formats; the exact import adds features and replaces nothing.
+
+Consequences:
+- M2's scope gains exact-geometry import and snapping to B-rep features. The milestone file records this as pending until this ADR is accepted.
+- Test parts must be synthetic, or used with the user's permission: the user's SAT file stays private.
+- Questions for the user (answered 2026-12-04, second round — see "User decisions" below):
+  1. Does your AutoCAD have STEPOUT (the Mechanical toolset)? — the user did not know; resolve only when their real parts matter.
+  2. Do you approve STEP as the primary format, with our own reader? — Yes (STEP is fine for the demo test).
+  3. Each reader crate, if one is adopted, needs approval when it is proposed. — Unchanged.
+
+Sources (as the research report gave them):
+1. https://www.spatial.com/resources/glossary/sat-file-type
+2. https://paulbourke.net/dataformats/sat/sat.pdf
+3. https://en.wikipedia.org/wiki/ACIS
+4. https://doc.spatial.com/
+5. https://github.com/Open-Cascade-SAS/OCCT-Components/tree/main/Exchange/ACIS_ImportExport
+6. https://groups.google.com/g/oce-dev/c/7erPlPpJrsM (a 2016 forum thread: second-hand account of Spatial pointing a developer to its paid libraries in 2009)
+7. https://api.github.com/repos/mozman/ezdxf
+8. https://ezdxf.readthedocs.io/en/stable/acis.html
+9. https://github.com/jmplonka/InventorLoader
+10. https://api.github.com/repos/jmplonka/InventorLoader
+11. https://api.github.com/repos/LibreDWG/libredwg
+12. https://lists.libreplanet.org/archive/html/libredwg/2010-02/msg00049.html
+13. https://docs.rs/crate/acadrust/latest
+14. https://docs.rs/crate/acadrust/latest/source/src/entities/acis/mod.rs
+15. https://crates.io/api/v1/crates/acis-core
+16. https://github.com/monozukuri-ai/cq-acis
+17. https://crates.io/api/v1/crates/cadmpeg-codec-sat
+18. https://github.com/cadmpeg/cadmpeg
+19. https://en.wikipedia.org/wiki/ShapeManager
+20. https://help.autodesk.com/cloudhelp/2026/ENU/AutoCAD-Core/files/GUID-5647ACE3-412E-48A6-8C1B-6B0EE09F5E3F.htm
+21. https://loc.gov/preservation/digital/formats/fdd/fdd000448.shtml
+22. https://standards.iso.org/iso/10303/
+23. https://standards.iso.org/iso/ts/10303/-442/ed-7/tech/express/
+24. https://www.mbx-if.org/home/mbx/resources/express-schemas/
+25. https://crates.io/api/v1/crates/ruststep
+26. https://docs.rs/crate/ruststep/latest/source/README.md
+27. https://crates.io/api/v1/crates/truck-stepio
+28. https://docs.rs/truck-stepio/latest/truck_stepio/in/index.html
+29. https://api.github.com/repos/ricosjp/truck
+30. https://crates.io/api/v1/crates/monstertruck-io
+31. https://github.com/virtualritz/monstertruck
+32. https://crates.io/api/v1/crates/step-io
+33. https://github.com/elgar328/step-io
+34. https://github.com/Formlabs/foxtrot
+35. https://api.github.com/repos/Formlabs/foxtrot
+36. https://occt3d.com/dev/doc/overview/html/occt_public_license.html
+37. https://occt3d.com/open-cascade-technology/index.html
+38. https://github.com/bschwind/opencascade-rs
+39. https://crates.io/api/v1/crates/opencascade
+40. https://crates.io/api/v1/crates/occt-sys
+41. https://crates.io/api/v1/crates/cadrum
+42. https://github.com/lzpel/cadrum
+43. https://en.wikipedia.org/wiki/IGES
+44. https://crates.io/api/v1/crates/cadmpeg-codec-iges
+45. https://crates.io/api/v1/crates/brepkit-io
+46. https://help.autodesk.com/cloudhelp/2026/ENU/AutoCAD-Core/files/GUID-A72DB257-3410-4792-B548-6B9FC1DED72B.htm
+47. https://help.autodesk.com/cloudhelp/2026/ENU/AutoCAD-Core/files/GUID-2C08F928-710D-4E3D-B02C-EDFF67C28809.htm
+48. https://help.autodesk.com/cloudhelp/2026/ENU/AutoCAD-Core/files/GUID-C3F00D33-08E9-47DB-9608-94A366E48319.htm
+49. https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-Core/files/GUID-F61C578E-A246-417F-B826-6FB87BF03EF9.htm
+50. https://help.autodesk.com/cloudhelp/2026/ENU/AutoCAD-Mechanical/files/GUID-1C9AFFCF-20C8-475A-83A1-255161A04A4B.htm
+51. https://www.autodesk.com/uk/products/autocad/included-toolsets/autocad-mechanical
+52. https://library.e.abb.com/public/c71333738041cd32c1257b4400523c88/ (ABB RobotStudio product specification PDF; the report gave the file name truncated)
+53. https://www.spatial.com/case-studies/abb-robotics
+
+---
+
+## User decisions — 2026-12-04, second round
+
+The user's answers to the session (i) report, including the calls the user delegated (the user asked us to choose the best option in each):
+
+1. **STEPOUT in their AutoCAD: unknown.** The user did not know and asked for the best possible approach. Call: build the demo on synthetic STEP files; whether their AutoCAD exports STEP is resolved only when importing their real parts matters, and the narrow SAT 7.0 fallback (ADR-010 decision 2) stays planned for that day.
+2. **ADR-010: accepted.** The user asked for the best option for 3D files and said STEP is fine for the demo test. STEP (AP203/AP214/AP242) with our own reader is the primary exact-CAD format; ADR-010's status line now records this.
+3. **Corpus excerpts from the cell sample: delegated.** Call: **the corpus stays fully synthetic.** Constructs the user's backup exercises are covered by writing equivalent synthetic files — never by copying text, names or coordinates. Nothing is lost (the constructs are what the tests need) and the promise that their program never enters git holds unconditionally.
+4. **RobotWare 7/8 manuals: deferred.** The user wants the initial version up and running first, with more added afterwards. No RW 7/8 catalog work until the initial version runs end-to-end; the RW 8 kernel rules already on file stay.
+5. **Identifiers quoted in "Reference log — user cell sample": delegated.** Call: redacted today, in place — four signal names, one task name and two robtarget names replaced by descriptions (marked "redacted 2026-12-04"). ABB's own default names (`T_ROB1`, the shipped `.rslib` name and its `_01` instance) stay, since they identify the robot model, not the user. This is a privacy redaction to an otherwise append-only log. **Publication (2026-12-23):** the repository was published as one new commit made from the redacted files. The local history before that commit still carries the old text; it is kept offline and must never be pushed.
+
+---
+
+## User decision — cross-milestone vertical slice through M3–M7 — 2026-12-04
+
+The user wants OpenStation to create robot programs, not only to be the graphical part it was then: create and edit 3D files, create a backup of the program, simulate it in the virtual controller and so on, without the work taking decades to finish, and told us to go ahead.
+
+Read as approval (hard rule 2's "unless the user approves") to build a vertical slice across milestones while M2 still has open boxes: M3 kinematics for the user's robot, an M4 virtual-controller executor, an M5 program-building slice (targets → RAPID → check → simulate), the M2 station archive, and an M7-slice backup/transfer package — demo value first, breadth later. Milestone acceptance criteria themselves are unchanged; the boxes a slice does not cover stay open and honest in `docs/roadmap.md` / `docs/progress.md`.
+
+---
+
+## Reference log — IRB 4600-40/2.55 kinematics from the PS figures — 2026-12-04
+
+The dimension figures of 3HAC032885-001 rev AK carry their numbers only in vector drawings, invisible to text extraction (the earlier log's C–F letters were table fragments, not link data). Resolved by rasterizing the PDF pages with Windows.Data.Pdf and reading the rendered images directly: pages 16 (dimensions), 37–39 (calibration pose and movement directions), 62 (working ranges), 63 (working-range table), 65 (axis speeds).
+
+**Link parameters (p. 16 drawing, mm)** — encoded in `kine::model::RobotModel::irb4600_40_255`: d1 = 495 (base → axis 2), a1 = 175 (axis 1 → axis 2, radial), a2 = 1095 (axis 2 → axis 3; equals the p. 16 table's D), a3 = 175 (axis 3 → axis-4 line, up), d4 = 1270 (to the wrist center along the axis-4 line), d6 = 135 (wrist center → flange face). Axis-4 line height 495+1095+175 = 1765 matches the drawing.
+
+**Independent cross-check (p. 63 working-range table, -40/2.55 column)**: with L2 = √(a3²+d4²) = 1282.0 — A = d1+a2+L2 = 2872 ✓, E = a2+L2−a1 = 2202 ✓, F = a1+a2+L2 = 2552 ✓ (all exact to the table's mm rounding; also 2.05-reach variants check out with their own d4′ = 960, a2′ = 900). These identities are unit tests (`fk::tests::reach_matches_working_range_table`, `model::tests::irb4600_constants_cross_check`).
+
+**Axis directions (p. 39, §1.4.4.2** — "the positive direction is the same for all 6-axis robots"): axis 1 positive = counter-clockwise seen from above (+Z); axes 2, 3, 5 positive about +Y at the zero pose (arm tips forward, forearm/flange tip down) — consistent with axis 3's asymmetric range (+75 down / −180 folded up-back) and the envelope shape. Axis limits (p. 62) equal the user's MOC.cfg bounds axis-for-axis. Max speeds for -40/2.55 (p. 65): axes 1–3 175°/s, axes 4–5 250°/s, axis 6 360°/s.
+
+**Zero (calibration) pose** (pp. 37, 16): lower arm vertical, upper arm horizontal; flange at (1580, 0, 1765), flange normal along +X.
+
+---
+
+## M3 assumptions A14–A17 — 2026-12-04
+
+**A14 — axes 4 and 6 positive sign.** The §1.4.4.2 figure's arrows for axes 4/6 are too small to read a sign from the rendering. Assumed: right-hand rotation about the outgoing forearm/flange axis (+X at zero). Their ranges are symmetric (±400°), so FK/IK self-consistency is unaffected; only sign agreement with a real controller's jog is at stake. Verify against the real cell or RobotStudio before M6 transfer of programs that depend on axis-4/6 sign. Marked in `kine::model`.
+
+**A15 — no acceleration model.** `kine::motion` v1 runs every axis at constant speed (synchronized). Real controllers ramp (QuickMove), so simulated cycle times are lower bounds. Durations must be presented as approximate until a velocity-profile model lands. Marked in `kine::motion`.
+
+**A16 — flange frame orientation.** Flange frame at zero pose: Z out of the flange (+X world), X down (−Z world), Y = +Y world. ABB's tool0 convention has not been verified against controller data yet; everything inside OpenStation is self-consistent, but robtarget orientations exchanged with a real controller depend on this. Verify before M6. Marked in `kine::model`.
+
+**A17 — cfx front/behind sign mapping.** `confdata` is verified from 3HAC050917-001 rev AC §3.20 (quadrants; cfx = axis-5-negative +1, wrist center behind lower arm +2, behind axis 1 +4), but the manual defines front/behind in figures (xx0500002400–03) that are not machine-readable. The sign mapping is chosen so the calibration pose family yields cfx = 0 (matching ABB's conventional home configuration [0,0,0,0]). Marked in `kine::ik::conf_data`.
+
+**Dependencies:** `kine` uses `glam` (ADR-007 math stack) and `station-model` (reuses `Pose` so robot poses compose with scene poses without conversion); dev-dependency `proptest` (already in the workspace via `station-model`). No new workspace dependency.
+
+---
+
+## Reference log — RAPID data and semantics for the M4 executor — 2026-12-04
+
+Everything the `virtual-controller` crate encodes was read from the scratchpad
+text of the two manuals this session; each item has a citing comment and a test.
+
+From **3HAC050917-001 rev AC** (RAPID instructions/functions/data types, RW 6):
+- `orient` §3.50: `[q1, q2, q3, q4]` with **q1 the scalar part**; `[1,0,0,0]`
+  is no rotation; Example 1 (frame turned so z′ = x, x′ = −z) gives
+  `[0.707, 0, 0.707, 0]` — reproduced as a unit test (`value::tests`).
+- `speeddata` §3.75: `[v_tcp mm/s, v_ori °/s, v_leax, v_reax]`; the predefined
+  `vN` rows are `[N, 500, 5000, 1000]` for N ∈ {5…7000}; `vrotN` =
+  `[0,0,0,N]`; `vlinN` = `[0,0,N,0]`. **`vmax` is robot-dependent** per the
+  section's note, so `sysdata` deliberately has no `vmax` (honest error).
+- `zonedata` §3.102: `[finep, pzone_tcp, pzone_ori, pzone_eax, zone_ori,
+  zone_leax, zone_reax]`; `fine` is the stop point; the z0…z200 table is
+  encoded row-for-row (`pzone_eax = zone_leax = pzone_ori`,
+  `zone_reax = zone_ori` in every predefined row).
+- `tooldata` §3.87 (`tool0`), `wobjdata` §3.99 (`wobj0`; target frame =
+  `uframe ∘ oframe`), `confdata` §3.20 (logged with A17), `Offs` §2.75
+  (displacement in the work-object frame).
+- `jointtarget` §3.38-area: `robax` component order `rax_1…rax_6` in degrees.
+
+From **3HAC050946-001 rev L** (RAPID kernel, RW 6):
+- §3.12 operator table (p. 63): `+` concatenates strings; `pos` has
+  vector +, −, scalar · and ·⁄; `pos * pos` is the **cross product**;
+  `orient * orient` links rotations; `=`/`<>` compare values of any equal
+  type (deep); `<`/`<=`/`>`/`>=` are num-only; DIV/MOD operands "must
+  represent an integer value".
+- Defaults (p. 47): uninitialized `num` = 0, `bool` = FALSE, `string` = "";
+  composites element-wise.
+- §7.1 Error recovery (pp. 97–98), implemented as written: an error
+  transfers control to the routine's error handler; `ERRNO` holds the most
+  recent error number; the handler leaves via `RETRY` (re-run the failed
+  statement), `TRYNEXT` (continue after it), `RETURN`, or `RAISE`
+  (propagate; code-less `RAISE` is handler-only and re-raises the current
+  error); **reaching the end of an error handler calls the system error
+  handler, which "just reports the error and stops the execution"** — the
+  executor was corrected to stop there during this session (a draft had it
+  returning normally; the draft assumption "A21" is retired as verified
+  wrong before ever being committed). Errors inside a handler are not
+  recoverable.
+
+**A16 support upgraded (still open until controller contact):** §3.50's
+Example 1 and §3.87's tool0 narration ("the wrist coordinate system", TCP
+straight out of the flange) independently match the A16 flange-frame
+convention in `kine::model`. A16 stays listed only for on-controller
+confirmation before M6.
+
+---
+
+## M4 assumptions A18–A23 — 2026-12-04
+
+**A18 — fly-by zones execute as stop points.** Zone data is decoded and
+`finep` respected, but zN corner paths are not blended: every motion stops at
+its target. Simulated cycle times are slightly long and corner paths differ
+from a real controller inside the zone radius. Logged once per run in the
+execution log. Marked in `virtual-controller::exec`.
+
+**A19 — runtime faults end the run; only `RAISE` is handler-recoverable.**
+Kernel §7.1's own example recovers from `ERR_DIVZERO` in an error handler;
+the v1 executor instead stops with an honest error for faults (division by
+zero, bad operands, unreachable targets, out-of-range indices), because
+mapping faults to ERRNO numbers requires ABB's predefined `errnum` values,
+which have not been verified and must not be guessed. Upgrade path: verify
+the `ERR_*` table, then convert fault sites to raisable errors.
+
+**A20 — speeddata caps joint moves via the TCP chord.** For
+MoveJ/MoveAbsJ the duration is max(slowest-axis time, straight-line TCP
+distance ÷ v_tcp, reorientation ÷ v_ori). A real controller integrates TCP
+speed along the curved path, so simulated joint-move durations are
+approximate (and with A15's missing acceleration model, lower bounds).
+Marked in `virtual-controller::exec::joint_motion_duration`.
+
+**A21 — retired.** The draft assumption about error-handler fall-through was
+settled from kernel §7.1 before commit (see the reference log above); the
+number is not reused.
+
+**A22 — by-reference parameters are copy-in / copy-out.** `VAR`/`PERS`/INOUT
+arguments are evaluated at the call, and the final parameter values are
+written back to the caller's data objects when the routine returns. True
+aliasing is observationally different only through interrupts or two
+parameters referencing the same object — neither exists in v1. CONST can
+never be passed by reference (checked). Marked in
+`virtual-controller::exec::call_routine`.
+
+**A23 — MOD takes the dividend's sign.** DIV truncates toward zero and MOD
+is the matching remainder (`a - b·trunc(a/b)`); the kernel says "integer
+modulo; remainder" without a negative-operand example. RAPID checkers reject
+non-integer operands, which the executor enforces. Marked in
+`virtual-controller::exec::eval_binary`.
+
+**Engine guards (not semantics):** instruction budget (default 2,000,000),
+virtual-time cap (600 s), call depth 128, 64 RETRYs per error — each stops
+the run with a message naming the limit, so runaway programs end honestly
+instead of hanging the simulation.
+
+**Dependencies:** `virtual-controller` uses `program-ir` (the only program
+form it accepts), `kine` (motion), `station-model` (`Pose`), `glam`
+(ADR-007). No new external dependency.
+
+---
+
+## M5 slice — program generation conventions — 2026-12-04
+
+The Program panel builds rows (MoveJ/MoveL × target × predefined speed ×
+predefined zone) and `openstation-app::program` turns them into a RAPID
+module that goes through the real M1 toolchain (parse + check against the
+station's target RobotWare, 6.10.01 by default, then lower) and runs on the
+M4 virtual controller; the sampled trajectory drives the viewport robot.
+
+Conventions encoded there:
+- A robtarget is written in the frame of the work object its target is
+  parented to (`\WObj:=<name>`, uframe = the object's world pose, oframe
+  identity); frameless targets are written in world coordinates with the
+  default `wobj0`.
+- Orientation: the tool-less flange convention of
+  `robot::flange_pose_for_target` (tool z against the target's +Z), so
+  "Move to" in the jog panel and the generated program agree.
+- confdata is computed by IK, seeded row to row from home; a row that IK
+  cannot reach is written `[0, 0, 0, 0]` and fails at simulation time with
+  the real reach error (generation never blocks on reachability).
+- Identifiers are validated per kernel §2.3 (letter, then
+  letters/digits/`_`, ≤ 32 chars); reserved-word and duplicate-name
+  collisions are deliberately left to the parser/checker, whose
+  diagnostics carry spans.
+- The hook's `build_program`/`simulate` run the same pipeline headless;
+  `simulate` drives the station robot to the run's final joints and keeps
+  the report for the log/signal probes.
+
+**Dependencies:** `openstation-app` now depends on `rapid-core`,
+`program-ir` and `virtual-controller` — all workspace crates, no new
+external dependency.
+
+---
+
+## M2 archive + M7 slice — `.ostation` files and transfer packages — 2026-12-04
+
+Station persistence and the first restorable-backup slice, in one commit:
+
+- **`.ostation` format 1** (`openstation-app::archive`): a single UTF-8
+  JSON document, `{"format": "ostation", "version": 1.0, ...}` with
+  `objects` (name/kind/pose/parent/mesh/display), `meshes` (flat `f64`
+  positions + flat index triples), `targets`, `global_mode`, the `robot`
+  (model name + base pose + joints — its link objects are *not* stored;
+  the loader respawns them from the model), the `program` rows and the
+  target RobotWare. Save→load→save is byte-identical (test), and a
+  simulation run before saving equals one run after loading
+  (`simulation_is_identical_across_the_archive`). Unknown `format`,
+  bad `version`, and parts attached to robot links are refused with
+  named-field errors, never a panic.
+- **Own JSON, own SHA-256.** Rule 6 gates new top-level dependencies, so
+  instead of serde/serde_json and a hash crate: `openstation-app::jsonio`
+  (recursive-descent parser + writer, depth-capped, exact `f64`
+  round-trip via shortest-representation formatting) and
+  `backup::sha256` (FIPS 180-4, pinned by the NIST known-answer vectors
+  in its tests). Precedent: the own PNG writer in `shot.rs`. If a future
+  milestone needs general-purpose serialization, revisit with an ADR.
+- **`backup` crate** (new, UI-agnostic): `package::create/verify/restore`
+  — a package directory with `MANIFEST.sha256` (`<hex>  <relative path>`,
+  sorted) and `PACKAGE.txt` label. `verify` names the first tampered
+  file with expected/actual hashes; `restore` verifies first, stages to
+  `<dest>.partial`, then renames, so a broken source never half-writes
+  the destination. Manifest paths are confined (no `..`, no absolute, no
+  backslash) against archive-traversal writes.
+- **Transfer package ≠ RobotWare backup.** "Export package" writes
+  `RAPID/TASK1/PROGMOD/<module>.mod` plus `station.ostation` under a
+  manifest. The directory shape mirrors the controller convention so the
+  `.mod` is easy to find, but `PACKAGE.txt` states explicitly that this
+  is NOT a RobotWare `.backup` and cannot be restored from the
+  FlexPendant; a real backup needs `BACKINFO`/system data we do not
+  generate. Producing controller-loadable backups stays an open M7
+  criterion.
+- **UI**: toolbar "Save station" / "Export package"; dropping a
+  `.ostation` file loads it (any other extension still imports as
+  geometry). Loading resets the renderer's resident meshes
+  (`SceneFrame::reset_meshes`) — mesh uploads are otherwise idempotent
+  per index and stale geometry would survive a station swap.
+
+**Dependencies:** `openstation-app` now also depends on `backup` — a
+workspace crate; still no new external dependency.
+
+---
+
+## Reference log — motion realism (MoveC, corner zones, acceleration) — 2026-12-04
+
+Verified from the manuals on file before implementing `kine::path` and the
+executor's motion queue:
+
+- **MoveC** (3HAC050917-001 rev AC §1.145, pp. 406–412): the TCP "is moved
+  circularly at a constant programmed velocity"; the tool "is reoriented
+  at a constant velocity from the orientation at the start position to
+  the orientation at the destination point"; "the reorientation is
+  performed relative to the circular path", so an orientation that is
+  path-fixed at both ends stays path-fixed throughout (implemented as
+  q(u) = R_axis(sweep·u)·slerp(q₀, R_axis(sweep)⁻¹q₁, u), which has
+  exactly that property — a unit test pins it); "the orientation in the
+  circle point is not reached. It is only used to distinguish between
+  two possible directions of reorientation" (implemented: the slerp
+  branch whose sampled orientation at the circle point lies nearer the
+  programmed one wins); collinear points "result in a linear movement"
+  (implemented + logged); minimum 0.1 mm between each pair of the three
+  points (hard error); sweeps over 240° or a circle point outside 25–75%
+  of the arc are what "Restrict placing of circle points" = Yes refuses —
+  since that parameter's default is not stated, OpenStation executes them
+  with a warning naming the parameter. `\Conc` (p. 407) and the fly-by
+  note ("the subsequent instruction is executed some time before the
+  robot has reached the programmed zone") document execution running
+  ahead of motion — see A28.
+- **zonedata** (same manual §3.102, pp. 1822–1827): a fly-by position
+  "is never attained"; "a corner path is generated as soon as the edge
+  of the corner zone is reached"; `pzone_tcp` is "the size (the radius)
+  of the TCP zone in mm"; `pzone_ori`/`zone_ori` govern a separate,
+  larger reorientation zone (not modeled yet — A27); "reduced corner
+  zones" when points are close, details in the RAPID Overview manual
+  (3HAC050947-001, not on file — A26 halving cap). Predefined table
+  re-confirmed (z0 0.3 mm … z200 200 mm).
+- **Maximum TCP acceleration** (PS IRB 4600 3HAC032885-001 rev AK §1.5.5
+  p. 51): controlled motion at nominal load, IRB 4600-40/2.55: **49 m/s²**
+  (table also gives 69–96 m/s² E-stop values; gravity included; higher
+  possible below nominal load — QuickMove2). Stored on the model as
+  `max_tcp_accel`; planners clamp to it.
+
+### M4 assumptions, continued (A24–A28)
+
+- **A24 — working planning accelerations.** The controller's QuickMove
+  profile is load- and pose-dependent and not published. Planning uses
+  TCP 15 m/s² (< the verified 49 m/s² maximum) and 20 rad/s²
+  reorientation (`kine::path::{PLANNING_TCP_ACCEL, PLANNING_ORI_ACCEL}`).
+  Upgrade path: AccSet support, then ramps identified from controller
+  logs over RWS (M6).
+- **A25 — axis accelerations.** Not published; each axis is modeled as
+  ramping to its maximum speed in 0.25 s (`RobotModel::axis_accel`).
+- **A26 — corner curve shape.** ABB documents where the corner starts
+  (the zone-radius sphere) and that the position is never attained, not
+  the curve itself. OpenStation uses a tangent-matched cubic Hermite
+  between the zone entry and exit points, and caps the radius at half of
+  each adjacent segment (the manual's "reduced corner zones" rule lives
+  in the RAPID Overview manual, not on file; half-length is the safe
+  geometric bound).
+- **A27 — reorientation zone not modeled.** Orientation interpolates per
+  segment and reaches each programmed via orientation at the corner
+  apex; `pzone_ori`/`zone_ori` (which start reorientation earlier) are
+  ignored for now.
+- **A28 — no prefetch.** Logic between zoned moves executes when the
+  path reaches the junction (the queue flushes), not "some time before"
+  as the documented look-ahead does. Zones on *joint* moves still run as
+  stop points (A18 narrowed to joint moves only). Consequence: a Set
+  between two zoned MoveLs lands at the corner time; on a real
+  controller it can fire earlier.
+
+Engine note: consecutive zoned `MoveL`/`MoveC` queue up (look-ahead cap
+50) and plan as one blended path through `kine::path::plan_path`; any
+instruction with an observable effect, a joint move, a tool change, a
+`fine` zone or program end flushes the queue. The report now carries a
+TCP trace (`RunReport::tcp_trace`) sampled with the trajectory.
+
+App-layer note (same day): program rows carry `MoveKind`
+(Joint/Linear/Circular{via}); generation refuses a MoveC whose circle
+point and destination sit in different work objects (one `\WObj`
+argument covers both robtargets, §1.145) with both names in the error.
+`.ostation` stays **format 1** — rows gained `"kind"`
+(`movej`/`movel`/`movec`) plus `"via"` for movec, additively; the loader
+still accepts the pre-MoveC `"linear"` bool, and the id map remaps the
+circle point like any target reference. `program::build_source` /
+`simulate_source` expose the unchanged parse→check→lower→execute
+pipeline for hand-written module text (the UI's RAPID tab); entry stays
+`main`. Dev flag `--demo-sim [fraction]` (main.rs) exists solely so
+smoke screenshots can verify the TCP-trace draw path headless.
+
+---
+
+## User decisions — 2026-12-04, third round
+
+The user's direction, in summary: the roadmap need not always be followed;
+adding standout features while OpenStation is being developed is always
+encouraged; choose the best solutions for the gaps that were mentioned
+and keep developing the software; a demo app does not mean fewer
+features; use our own judgement to solve issues and build outstanding
+features that make it better than RobotStudio or other rivals.
+
+Recorded as standing policy:
+- **Roadmap order is advisory from here on** (supersedes the hard rule 2
+  gate for this project phase); milestone files remain the acceptance
+  record, and every feature still lands with the full DoD gate.
+- **Polish and differentiating features are in scope** without separate
+  approval, provided domain facts stay verified-or-marked and the
+  dependency gate (rule 6) still applies.
+- Delegated: the choice of solution for the named gaps (zones, MoveC,
+  acceleration, M2 close-out items).
+
+---
+
+## Setup-and-run scripts — provisioning strategy — 2026-12-04
+
+User request: a cross-platform setup-and-run script. Decisions
+(no new crate dependency; tooling only):
+
+- **Three files, one command set.** `openstation.cmd` (launcher) +
+  `scripts/openstation.ps1` (Windows PowerShell 5.1-compatible, ASCII) and
+  `openstation.sh` (POSIX sh; hands over to the PowerShell script under Git
+  Bash/MSYS/Cygwin). Commands: *(none)*, `setup`, `run`, `build`, `test`,
+  `check`, `smoke`, `doctor`, `help`.
+- **Verify by doing, not by guessing.** Readiness is decided by a *link
+  probe*: a dependency-free hello-world built with the same cargo
+  configuration as the real build. It replaces brittle detection of Visual
+  Studio / cargo-config linkers, and reports a broken toolchain in seconds.
+  A stamp in the build folder (target + `rustc -vV`) lets everyday commands
+  skip the probe until the toolchain changes.
+- **Windows linker routes** (ADR-005 made repeatable): Visual Studio Build
+  Tools through winget (needs admin), or the no-admin kit — pinned xwin
+  0.10.0 (archive and executable SHA-256 pinned in the script), `xwin
+  splat` into `%LOCALAPPDATA%\xwin`, the toolchain's `rust-lld.exe` copied
+  to `lld-link.exe`, and a `[target.x86_64-pc-windows-msvc]` table appended
+  to the user-level cargo config (backup kept; an existing table the script
+  did not write is never modified). The kit requires the GNU-hosted
+  toolchain, as ADR-005 found.
+- **Licenses are the user's to accept.** The Microsoft CRT/SDK license is
+  shown with its link and the kit proceeds only after the user types
+  `accept` or passes `--accept-microsoft-license`; `--yes` never implies
+  it. The script passes no winget agreement-acceptance flags.
+- **No silent toolchain downloads.** The scripts set `RUSTUP_AUTO_INSTALL=0`
+  (verified on rustup 1.29.3: a missing pinned toolchain errors instead of
+  downloading) and install the pinned toolchain explicitly in `setup`.
+- **The app starts in `Documents/OpenStation`** (`OPENSTATION_WORKDIR`
+  overrides): the app resolves save/export paths against its working
+  folder, and user stations must not land in the source checkout.
+- **OneDrive checkouts build into `%LOCALAPPDATA%\openstation-target`**
+  unless `CARGO_TARGET_DIR` is set (sync churn; this project's own setup).
+- Verified facts behind the pins: the rustup-init and xwin download URLs
+  and hashes, the winget package id, xwin's CLI flags and license prompt,
+  and the Linux build needing only a C toolchain (cargo tree + build.rs
+  reading: wayland-sys `dlopen`, x11-dl tolerant of missing pkg-config).
+- `// ASSUMPTION:` (marked in `openstation.sh`): the Linux **run-time
+  library names** checked by `doctor` (libX11.so.6, libxkbcommon-x11.so.0,
+  libwayland-client.so.0, libxkbcommon.so.0, libvulkan.so.1, libEGL.so.1)
+  and the **apt/dnf/pacman package lists** come from the dependency tree
+  and package indexes from memory, not from a run on a real Linux machine.
+  They are advisory in `doctor` (never fail it). Remove this note when the
+  Linux smoke job runs for real.
+
+---
+
+## User decisions — 2026-12-04, fourth round: the controller-backup loop
+
+The user supplied two real cell backups (extracted folders and the `.tar`
+files, kept private and git-ignored) and directed: do not stop until a
+user can **(1) import those packages, (2) see the paths and targets in
+the 3D environment, (3) edit them, (4) run the simulation on the virtual
+controller, (5) create a backup of the new program ready to be downloaded
+to the real controller** — as the bare minimum, to be surpassed.
+
+Recorded consequences:
+
+- **Scope change, charter boundary.** `docs/charter.md` put RobotWare
+  backup production out of scope. The user's requirement (5) supersedes
+  that, in this precise form: **OpenStation re-emits a backup it has
+  read, with the edited RAPID module files replaced and every other byte
+  unchanged.** It still never fabricates a backup (system identity,
+  licenses, safety configuration, system parameters pass through
+  uninterpreted). A `.tar` is patched in place; a folder is copied file
+  for file. Export mirrors the import form.
+- **Observed archive dialect** (both user archives; byte-level inspection
+  of headers only): classic V7 tar — no `ustar` magic, type flag NUL for
+  files and `5` for directories, numeric fields space-padded octal
+  (size: digits then one space; checksum: 6 columns, NUL, space), a `./`
+  root entry, forward-slash paths. `backup::tar` preserves each field's
+  layout when it rewrites size and checksum, so an unedited export is
+  byte-identical (verified on both archives).
+- **Observed index** (`BACKINFO/backinfo.txt`, RW 6.10.01): `>>SYSTEM_ID:`,
+  `>>PRODUCTS_ID:` (with `RobotWare Version:` and the option/robot lines),
+  `>>HOME:`, `>>SYSPAR:`, one `>>TASKn: (NAME,,)` section per task listing
+  `PROGMOD\Name.mod @ ` / `SYSMOD\Name.sys @ ` lines, `>>EOF:`. It carries
+  no per-file checksum; nothing else in `BACKINFO` that we can read does.
+- `// ASSUMPTION` **A29 — an edited backup restores.** That a controller
+  restores a backup whose module text was changed is *not* verified from
+  a manual on file (the Operating manual is not on file) nor on a real or
+  virtual controller. Supporting evidence only: the index has no
+  integrity data, and sys-params p. 35 restricts restores by RobotWare
+  version, not by content. The app says so on export; the user's first
+  restore should be on a virtual controller. Remove when verified.
+- **Privacy** (standing): the samples stay out of git; tests use synthetic
+  backups with invented names and values in the same layout; the system
+  id is parsed but never logged or displayed.
+
+## Task images, simulated inputs, programmed configurations — 2026-12-04
+
+Status: accepted (no new crate, no new dependency). Second slice of the
+controller-backup loop; delivers the "linking modules into a task image"
+that ADR-006 point 5 deferred to M4.
+
+- **Task image — `rapid_core::task`.** A task's modules are linked at the
+  source level: their bodies are joined inside one synthetic module and a
+  segment table maps every merged offset back to `(module, offset)`, so
+  diagnostics, runtime errors and edits keep pointing into the user's own
+  files. Why source level: check, lower and the virtual controller work
+  on one module; a symbol-table linker across `ModuleIr`s would touch all
+  three (a cross-crate refactor) for the same result.
+  - The image is built in three passes — every module's type definitions,
+    then data, then routines — because a module lists them in that order
+    (kernel §9.2, verified in the M1 log, A8); appending whole bodies puts
+    one module's data after another's routines. Each declaration's text,
+    with the comments and `LOCAL`/`TASK` prefix above it, is copied
+    verbatim; the split is lexical (`RECORD…ENDRECORD`, `ALIAS…;`,
+    `VAR|PERS|CONST…;`, `PROC|FUNC|TRAP…END…`), so it does not depend on
+    the parser's error recovery.
+  - The image links; it does not judge a module's own layout. Per-module
+    rules (declaration order, a global object named like its module) are
+    checked by checking each module alone.
+  - **Not modeled, reported instead of guessed:** `LOCAL` declarations
+    with the same name in two modules show up as duplicates in the image;
+    module attributes are dropped (they govern viewing/stepping rights,
+    not execution); a global object named like *another* module is not
+    detected.
+- **Programmed configuration on `MoveJ` — VERIFIED** (3HAC050917-001 rev
+  AC §1.54 `ConfJ`, pp. 158–159): configuration control is on by default,
+  and then "the robot moves to the programmed position with configuration
+  parameters equal or close to the given configuration parameters in the
+  confdata". `kine::ik::solve_with_conf` therefore prefers the solution
+  whose `confdata` equals the target's `robconf` (axes 4 and 6 are also
+  tried one turn up and down, inside their limits) and the executor uses
+  it for every `MoveJ`. This replaces the earlier "programmed confdata is
+  not enforced" note for joint moves.
+  - `// ASSUMPTION` **A31 — what "close" means.** The manual does not
+    define the metric. When no solution matches exactly we take, in
+    order: the same arm configuration (`cfx` and `cf1`) with the smallest
+    axis-4/axis-6 quadrant difference, then the solution nearest the
+    current posture — and the run says which one it used. Still subject
+    to A17 (the `cfx` front/behind sign mapping).
+  - **Not yet modeled:** the `ConfJ`/`ConfL` instructions themselves, and
+    `ConfL` monitoring on linear and circular moves (§1.55, pp. 160–161:
+    the robot takes the closest configuration and, with monitoring on —
+    the default — the program stops if the programmed configuration will
+    not be attained). Linear moves here follow the path continuously and
+    do not compare the result with `robconf`; a pre-flight report is the
+    planned place for that comparison.
+- `// ASSUMPTION` **A30 — simulated inputs.** A real cell answers the
+  program: an arc-established or clamp-closed input comes on some time
+  after the output that asks for it. With no cell model, a wait on an
+  input that nothing in the program drives would never end (the default
+  stays that honest error). `ExecOptions::simulated_input_s = Some(t)`
+  instead answers such a wait after `t` seconds by setting the signal to
+  the awaited value; the event is flagged `simulated` in the I/O trace,
+  logged, and noted once per run. This is a simulation convention, not a
+  claim about any cell's timing: cycle times computed with it include an
+  invented response time and are labeled so.
+- **Execution marks.** The run report now carries, per executed motion,
+  signal change and wait, the virtual start/end time and the source span
+  (`ExecMark`). Purpose: a program pointer during playback and per-step
+  statistics. No semantic content.
+- **Static outline — `virtual_controller::inspect`.** Declared data with
+  start values (evaluated by the engine's own initializer code) and, per
+  routine, the motions, calls, signal changes and waits in source order
+  with spans. Positional, not behavioral: a routine with jumps is flagged
+  rather than interpreted.
+
+## Imported cells — model, edits, export gates; A32; configuration evidence — 2026-12-04
+
+Status: accepted (no new crate, no new dependency). Third slice of the
+controller-backup loop: `openstation_app::imported`, a UI-free model of
+one imported backup that the UI, the automation hook and the
+`cell_report` example share.
+
+- **What is placed in 3D.** Every `robtarget` and `wobj`/`tooldata` the
+  task declares with a literal start value (the engine's own initializer
+  evaluates it, `inspect::outline`), plus every motion argument written as
+  an expression the engine can evaluate outside a routine (e.g. `Offs` on
+  a literal target). World pose = work object (`uframe` ∘ `oframe`) ∘
+  target; a work object moved by the robot (`robhold`) or with a
+  programmed `ufprog` is shown but not edited. Circular moves are drawn
+  with the same `kine::path` arc the executor runs; `MoveAbsJ` through FK.
+- **Edits are text patches.** A target, work-object frame, speed or zone
+  edit rewrites only the numeric literal(s) inside the declaration that
+  changed (separator style and untouched components preserved), maps the
+  patch back into the user's module through the task image, and rebuilds.
+  An edit is refused when the value is not a literal aggregate or not
+  finite, when a speed/zone name is neither predefined (sysdata) nor
+  declared, or when the rebuilt program no longer builds (the patch is
+  then rolled back). Undo restores the module text. Whole-module text
+  edits (the RAPID tab) are kept even when they do not build — the
+  diagnostics say why and export waits.
+- **Export gates.** Export refuses when the build has errors or when an
+  edited module has an error its original did not. It writes a plain-text
+  change report next to the export (edits, verification, whether the
+  program was simulated after the last edit, and the unverified points
+  A29/A30/A32) — a report, not part of the backup.
+- `// ASSUMPTION` **A32 — robot base = world.** Sys-params p. 811–812
+  defines the robot's base frame (x, y, z in meters relative to the world
+  frame) but not the configuration attribute names it is stored under in
+  `MOC.cfg`, and the user's `MOC.cfg` (inspected locally, attribute names
+  only) carries no base-frame attribute in its `ROBOT` section. Imported
+  cells therefore put the base at the world origin and say so in the
+  cell's notes. If a real cell has a moved base, every world pose shown
+  is offset by it (relative motion and robot-frame IK are unaffected only
+  when the work objects are calibrated in the same world). Remove when
+  the attribute is verified and read.
+- **A17 evidence from the user's two backups (counts only).** For each of
+  the 1,046 literal targets, the IK solution nearest the programmed
+  posture was compared with the programmed `robconf`: `cfx` agrees on
+  all 1,046 (programmed values 0 and 1 both occur), so the front/behind
+  sign mapping of A17 is consistent with real data — supporting, not
+  verifying. All disagreements are in `cf1` (axis-1 quadrant): 222 in one
+  backup (221 of them programmed one quadrant below the model), 1 in the
+  other, plus 2 that differ only in `cf4`/`cf6`. The model's axis-1 angle
+  is not near a quadrant boundary for most of them (< 1°: 38; 1–5°: 39;
+  5–15°: 120; ≥ 15°: 25). Explanations not yet separable: a robot base
+  rotated relative to world (A32), or `robconf` values left from before a
+  work-object recalibration. Consequence: the preflight report shows
+  "other arm configuration" for those targets instead of hiding them, and
+  `MoveJ` falls back per A31. Neither backup contains `ConfJ`, `ConfL`,
+  `SingArea`, `AccSet`, `VelSet` or `PathResol`, so controller defaults
+  apply to both.
+- **Cell UI (`ui/cell.rs`).** The cell is the single source of truth for
+  its targets and work objects; the station holds only the robot, and
+  the cell's geometry is drawn from the build (cached line vertices,
+  rebuilt when the revision, selection or reach check changes). Runs go
+  to a `std::thread` with an owned `SimJob` (no new dependency) and are
+  polled each frame; the result carries its revision, so a run older
+  than the latest edit is labeled stale. Playback rate defaults to the
+  smallest of ×1…×200 that plays the cycle in about a minute. Clicks pick
+  targets (9 px) before paths (5 px) before station objects. New flags
+  `--open <path>` and `--select <target>` (verification shots).
+- **Fix: egui discard passes.** egui 0.38 reruns a pass when a widget
+  needs a sizing pass (a `Grid`'s first appearance) and drops the first
+  pass's paint callbacks. The viewport handed its one-time mesh uploads
+  to such a callback and the robot was never drawn after opening a
+  backup. The viewport now skips building its frame when
+  `Context::will_discard()` is true (egui's documented early-out).
+
+## Run insights: closest approaches and speed — 2026-12-04
+
+- **What is measured, from the simulation only.** Peak TCP speed; peak
+  TCP speed in MoveL/MoveC; smallest |A5| in MoveL/MoveC; per axis the
+  smallest distance to either limit of the robot model. All come from the
+  virtual controller's samples (0.02 s), so they inherit its motion model
+  (A20 joint-move timing, modeled accelerations), and the panel says so.
+- **Wrist only in MoveL/MoveC.** A5 = 0 aligns axes 4 and 6 (the kine
+  crate's wrist-singularity flag). Joint moves interpolate the axes
+  directly and never solve the inverse kinematics along the way, so A5
+  passing 0 in a joint move is not reported; in linear and circular moves
+  the joints are solved from the TCP path all along. This is the
+  kinematics of our simulator, not a statement about ABB's planner.
+- **What counts as speed.** The first trace sample is the flange; the
+  traced point jumps by the tool length at the first move and whenever
+  the tool changes. A step is a speed only when both samples lie in one
+  timed instruction, or across two back-to-back moves (no wait between)
+  that name the same tool (RAPID names compared case-insensitively). The
+  heat map draws other steps grey. Found on the sample: without this the
+  "peak" was the tool length over one sample (≈15 000 mm/s).
+- **The 5° highlight** is a display threshold chosen by OpenStation, not
+  an ABB limit; the hint text says so.
+- **Found on a real backup (local check, not committed):** from the
+  all-zero start pose a program whose first move is a MoveL crawls out of
+  the wrist singularity in our planner (≈17 mm/s for ≈140 s of a 292 s
+  cycle). The simulated cycle time therefore depends on the start pose;
+  documented in USER_GUIDE ("jog to where the real robot starts").
+- **`ui::Startup`** bundles the startup flags (was six positional
+  arguments); new dev flag `--speed-colors`.
+- **Slow moves (part 2).** The planner (`kine::path`) stretches a whole
+  linked chain uniformly when any sample would exceed an axis speed
+  limit; the engine only logs the factor. Rather than widen the
+  virtual-controller API, the app measures each MoveL/MoveC against its
+  speed data: least time = max(path length / v_tcp, flange rotation /
+  v_ori), both × override as the engine applies them; path length from
+  the motion steps of the trace, rotation from FK at the move's ends.
+  Flagged when the run took > 2× that and ≥ 0.5 s longer — OpenStation's
+  thresholds, chosen to leave out acceleration-bound short stop-point
+  moves (labeled in the UI, not ABB values). Speed data is the static
+  value (`inspect` operand value); moves whose speed is a routine
+  parameter are skipped. The engine, too, times a move from its speed
+  argument alone (`exec.rs`, speed and override), so the two agree.
+- **Warm start.** `RunSettings::warm_start` runs the entry once and
+  measures a second run from its final joints; if the first run stops
+  with an error, the measured run starts from the given joints and says
+  so (`RunStart::FirstRunFailed`). Default stays "robot's pose now" (what
+  the user sees is what runs). Local evidence on the user's backup #2:
+  cold 292.2 s with one move flagged (140.0 s vs 7.8 s allowed); warm
+  152.2 s, nothing flagged, A5 never nearer 0° than 48.6° in MoveL/MoveC.
+  Backup #1: nothing flagged either way (3001.6 s cold, 2998.5 s warm).
+
+## I/O check against EIO.cfg; A33, A34 — 2026-12-04
+
+- **`backup::cfg`** reads a controller configuration file read-only:
+  domain from the header, type sections, instances as attribute lists.
+  No new dependency.
+- `// ASSUMPTION` **A33 — `.cfg` syntax.** The system-parameters manual
+  on file (3HAC050948-001) names the files and the I/O signal fields
+  (name, signal type; p. 321–322) but its extracted text does not spell
+  out the file syntax. The reader follows the layout both of the user's
+  RW 6.10.01 backups contain (checked locally with every value masked):
+  header `EIO:CFG_1.0:6:1::`, `#` comments, `TYPE:` lines at column 0,
+  indented `-Attribute value` instances (quoted or bare values, bare
+  flags such as `-Invert`), `\` continuations, blank lines between
+  instances. Lines that fit none of that are counted, never guessed at,
+  and the cell notes say how many. Both real files read with none left
+  over. Retire when the manual's syntax section is on file.
+- `// ASSUMPTION` **A34 — the signal type each instruction takes.**
+  `Set`, `Reset`, `InvertDO`, `WaitDO` take a digital output and
+  `WaitDI` a digital input. Their syntax is verified (M1 signal
+  instructions, above); the argument data types (`signaldo` /
+  `signaldi`) are read from the instruction names. The I/O tab labels a
+  type mismatch with "assumption A34". Retire with the data-type lines
+  of 3HAC050917-001.
+- **What is checked.** Each signal instruction the simulator runs, by
+  name (case-insensitive, sysparam p. 321) against `EIO_SIGNAL`: missing
+  from EIO.cfg, or another type than the instruction takes. Signals
+  read in expressions or used by other instructions (`SetDO`,
+  `PulseDO`, …, lowered as calls today) are not checked; the tab says
+  which instructions are. Without an EIO.cfg nothing is checked, and the
+  tab says so.
+- **I/O tab.** One row per configured signal (type, device, which
+  instructions use it, "not used") plus the program's signals EIO.cfg
+  lacks; "Now" is the last run's value at the playback time, inputs the
+  simulator answered marked as such (A30). Problems link to the RAPID
+  tab. Dev flag `--tab <run|edit|rapid|io|export>`.
+- **Fix: narrow windows.** At 640 px (a disconnected desktop session
+  clamps windows to that) the right panel overlapped the 3D view. Cause:
+  egui anchors a right panel where its previous width put it, then widens
+  it to fit its content (the I/O grid) past the window's edge. The
+  right panel now scrolls both ways inside its width; both side panels
+  are capped at a share of the window (28 % / 42 %, ≥ 160 px); the
+  status line truncates and shows the drop hint only from 1100 px.
+  Verified by logging the panel rects (removed) and screenshots.
+
+## Exact-CAD STEP reader (ADR-010 decision 1); reference log — STEP entities; A35 — 2026-12-04
+
+Design:
+- **Our own reader, no new dependency** (ADR-010: candidate crates are
+  code to evaluate, not to depend on). `station_model::step::part21`
+  parses the exchange structure; `station_model::step` maps the B-rep
+  subset to display geometry plus exact features. `station-model` owns
+  it because it is "station data model, persistence" (architecture.md)
+  and import already lives there; no crate boundary moves.
+- **Subset.** Surfaces PLANE, CYLINDRICAL_SURFACE, CONICAL_SURFACE,
+  SPHERICAL_SURFACE, TOROIDAL_SURFACE; curves LINE, CIRCLE, ELLIPSE, and
+  SURFACE_CURVE / SEAM_CURVE / TRIMMED_CURVE unwrapped to their 3D curve;
+  faces (ADVANCED_FACE, FACE_SURFACE) of every CLOSED_SHELL and
+  OPEN_SHELL in the file, whatever refers to them (solids, voids,
+  surface models), each face once; units from GLOBAL_UNIT_ASSIGNED_CONTEXT (SI
+  prefixes, CONVERSION_BASED_UNIT). Anything else — B-spline surfaces
+  and curves above all — makes the face be **skipped and listed**, never
+  approximated. Assembly transforms (ITEM_DEFINED_TRANSFORMATION,
+  MAPPED_ITEM) are not applied; a note says so.
+- **Tessellation, per face, in (u, v)**: unwrap the periodic parameter,
+  triangulate with ear clipping (holes bridged), flip interior edges
+  toward Delaunay **in the surface's metric** (u scaled by the radius),
+  then split interior edges longer than the chord-tolerance step; lift
+  onto the surface; orient each triangle along the face's outward
+  normal (σu × σv × same_sense). Boundary edges are sampled once per
+  EDGE_CURVE and never split, so neighbouring faces share vertices and
+  the part is watertight. Found on the first screenshot: without the
+  flips, ear-clipping fans on a hole wall were split again and again
+  (one Ø30 × 10 mm wall: 78 → 25 180 triangles; the plate 101 060); with
+  them each wall is a 78-triangle strip and the plate 652.
+- **OpenStation's numbers, not the standard's:** chord tolerance
+  0.05 mm, angular step clamped to 2°–10°, 12 refinement passes, a flip
+  budget of n·(16 + min(n, 2048)).
+- **Exact features.** Every CIRCLE an edge uses becomes a
+  `CircleFeature` (f64 centre, unit axis, radius, swept angle), deduped
+  geometrically. The Circle-centre snap picks, on the clicked part, the
+  circle whose plane contains the hit (tolerance 0.01 mm + 1e-6·|p|),
+  nearest by rim distance, and returns its centre **unrounded**
+  (E2E SC-M2-03 compares bit-for-bit). Tool Z = −(axis facing the
+  clicked face's normal), as for the other snaps.
+- **`.ostation`** gains optional per-mesh `outline` and `circles`; files
+  without them load unchanged, so the archive version stays 1. Found
+  while testing: loading renumbers object ids densely (by design since
+  the archive's first version — parents are remapped), so a station
+  saved after adding a part is byte-identical only from its first
+  reload on; the test checks that fixed point and the part's data.
+
+Reference log (research subagent, 2026-12-04; labels as it gave them:
+[V] verbatim from the page, [S] the fetch tool's summary, [U]
+unconfirmed):
+- SMRL Part 42, geometry schema —
+  https://www.steptools.com/stds/smrl/data/resource_docs/geometric_and_topological_representation/sys/4_schema.htm
+  - [V] circle λ(u) = C + R(cos(u)x + sin(u)y), radius > 0; ellipse
+    implicit form with semi_axis_1 and semi_axis_2 (the printed
+    parametrisation repeats R1, read as a typo for R2 [U]).
+  - [V] axis2_placement_3d: axis is the local Z; ref_direction gives the
+    local X by projection; [V] first_proj_axis / build_axes
+    (https://www.steptools.com/stds/stp_aim/html/t_first_proj_axis.html):
+    default X is (1,0,0) projected, or (0,1,0) when Z is ±X; default Z
+    (0,0,1).
+  - [V] "The geometric direction of a curve is the direction of
+    increasing parameter value"; angles in the current plane-angle unit.
+  - [S] plane, cylinder, cone, sphere and torus parametric forms and
+    normals (cylinder normal away from the axis; cone normal sign flips
+    where R + v·tan α < 0; torus normal away from the nearest point of
+    the major circle).
+- SMRL Part 42, topology schema —
+  https://www.steptools.com/stds/smrl/data/resource_docs/geometric_and_topological_representation/sys/5_schema.htm
+  - [V] edge_curve same_sense "a logical flag which indicates whether
+    (TRUE), or not (FALSE)" — the rest of the sentence was not read.
+  - [S] face_bound orientation TRUE: the loop keeps its sense; loops run
+    counter-clockwise seen with the face normal toward the viewer;
+    face_surface same_sense TRUE: surface normal agrees with the face.
+  - [V] open_shell (cfs_faces) and shell_based_surface_model
+    (sbsm_boundary) attributes, from the STEP Tools AIM pages
+    (https://www.steptools.com/stds/stp_aim/html/).
+- Part 21 — https://en.wikipedia.org/wiki/ISO_10303-21 and
+  https://www.steptools.com/stds/step/ : [V] `#n` instance names, `$`
+  unset, `*` derived, `.ENUM.`, quoted strings, parenthesised lists,
+  complex instances, the HEADER entities and section keywords.
+- ADVANCED_FACE was not found in what was read.
+
+- `// ASSUMPTION` **A35 — STEP conventions read only in summary, and the
+  sample's layout.** (1) The loop convention: a face lies to the left
+  of its bounds seen from the face's front, and face_bound orientation
+  FALSE reverses a loop; (2) ADVANCED_FACE same_sense as for
+  face_surface; (3) the surface forms and normals above ([S]); (4) Part
+  21 details not found on any fetched page: `''` as the apostrophe
+  escape inside strings and `/* … */` comments; (5) the product and
+  context entities `step::sample` writes, modelled on common exporter
+  output. Evidence so far: the synthetic plate in three hole styles,
+  inch units, cones, tori and sphere caps read watertight with outward
+  normals (tests). Retire when the ISO text of these clauses is on file
+  **and** a part exported by a commercial CAD system (the user's, or a
+  public sample with a known licence) imports watertight, outward and
+  with its holes at the CAD's coordinates.
+
+## CAD holes in an opened backup — 2026-12-04
+
+- **What.** With a backup open, a STEP part dropped into the station is
+  an ordinary station object; `openstation_app::holes` compares every
+  cell target that has a world pose with the world circles of the
+  visible parts (`Station::world_circles`) and keeps each target's best
+  relation: on a centre, near a centre, or on a rim. Recomputed per frame
+  (targets × circles; parts move without the program changing).
+- **Tolerances — OpenStation's choices, labeled in the UI, not ABB
+  values.** On a centre ≤ 0.01 mm (positions are written with five
+  decimals, so a snapped target lands far inside). Near = within ±0.5 mm
+  of the hole's plane and inside half the radius: where a pierce point
+  meant for the centre sits, while rim and lead-in points lie farther
+  out. Rim = in the plane and within 0.5 mm of the radius. A target more
+  than 0.5 mm off the plane (an approach point above the hole) is not
+  compared. Ranking: on a centre, then near (nearer first), then rim
+  (smaller offset first).
+- **Snapping moves the position only.** The hole's axis need not be the
+  tool's axis (torches are often tilted on purpose), so the orientation
+  literal is never touched; `ImportedCell::move_targets_to` converts each
+  world point into the target's work object (first use) and patches only
+  the position, all targets in one edit (one undo step), refusing
+  non-literal targets and unplaceable work objects without changing
+  anything. Whether a controller accepts the edited backup stays A29.
+- **Hidden parts are left out** of the check, so hiding is the way to
+  compare against one part of several.
+- **No hook change.** SC-M7-03 drives the same `AppState` functions the
+  Edit tab calls and observes through `EntityPose` and the exported
+  files, like SC-M2-03; `automation-api` (ADR-002) stays as it is.
+
+## Configuration chooser; station targets editable; programmed path — 2026-12-04
+
+Status: accepted (no new crate, no new dependency). Answers the user's
+questions on how to move the targets or choose the robot's configuration
+at a specific target, and why the path was not shown in the station.
+
+- **Configuration options at a target** (`ImportedCell::conf_options`).
+  Every in-limit inverse-kinematics solution at the target's pose (tool
+  of its first use, robot base = world per A32), each with its `confdata`
+  from `kine::ik::conf_data` (A17). Axes 4 and 6 of the IRB 4600 turn
+  more than once around, so each solution is also listed one whole turn
+  up and down where the limits allow ("whole-turn variants", hidden by
+  default). Per option: programmed or not, the axis nearest a limit, and
+  the largest single-axis change from the previous point (the move
+  before the target's first use, in the same routine).
+- **Which option the program uses.** "MoveJ uses this" is
+  `solve_with_conf` (§1.54 verified; A31 for "close"). For a target
+  reached by MoveL or MoveC, "arrives here" follows that move from the
+  previous point's own solution in steps of 5 mm / 2° with
+  `kine::path::Segment`'s interpolation (what the executor runs), keeping
+  the branch nearest the previous step. The step sizes are OpenStation's
+  choice, small enough that consecutive solutions stay on one branch away
+  from singularities. When it arrives in a configuration other than the
+  programmed one, the Edit tab says so, in two levels:
+  - **a note** when the arm configuration (`cfx`) is the same and the
+    axis-1/4/6 quadrants differ by one at most. Evidence (counts only,
+    local probe, not committed): on the larger of the user's two
+    backups — a program that runs on the real robot — 149 of 686
+    linear-approach targets arrive that way (Δ`cf1` = +1: 35; Δ`cf1`,
+    Δ`cf4`, Δ`cf6` = +1, +1, −1: 114), on the smaller 1 of 31 (Δ`cf6`
+    = −1). Either a controller tolerates that, or the model's base or
+    frames differ from the cell (A32); flagging them as stops would be
+    149 false alarms on a working program.
+  - **a warning** otherwise, citing §1.55 (`ConfL` monitoring on by
+    default: a controller stops when the programmed configuration will
+    not be attained; decisions.md "MoveJ honors the programmed
+    configuration").
+  Both say the tolerance a controller applies is **not modeled**.
+- **Writing a choice** (`ImportedCell::set_target_conf`) patches only the
+  robconf aggregate (`[cf1,cf4,cf6,cfx]`, path 2 of the robtarget
+  literal, separator style kept), one undo step, logged in the change
+  report. The written values are the model's: on the larger of the user's two
+  backups 222 targets disagree with the model in `cf1` (A17 evidence
+  above), so a value written there inherits that open question; the
+  chooser's hint names A32.
+- **Thresholds, OpenStation's, labeled in the UI:** A5 within 10° of 0
+  (wrist singularity) and an axis within 10° of its limit are flagged.
+- **Quadrant numbers at a boundary (kine).** `ik::quadrant` now counts an
+  angle within 1e-9 quadrant (≈ 1e-7°) below a boundary as on it. A tool
+  pointing straight down has axis 4 at exactly 0°, and −1e-12 of
+  floating-point noise made that quadrant −1: the chooser offered
+  `cf4 = −1`, and once written the reach check could disagree with it.
+  Re-running `cell_report --conf-analysis` on both real backups gives the
+  same counts as before (774 / 222 and 49 / 2 / 1).
+- **Station targets are editable after placing.**
+  `Station::set_target_world_pose` re-expresses a world pose in the
+  target's work object (it stays parented). The jog panel's selected
+  target gets world position/rotation fields and nudges; the hook's
+  `SetEntityPose` now also accepts a station target by name (no API
+  change, ADR-002). Editing a target drops the last run's trace so the
+  only path drawn is the current one. Station targets still have no
+  stored configuration: the generated program computes it by IK, chained
+  row to row (program.rs), so the chooser is for imported cells only.
+- **The station program's path is drawn before any run**: from the
+  robot's flange through each row's target, MoveC along the executor's
+  arc. A joint move is drawn as a straight line, as in imported cells: it
+  says where the move goes, not the TCP's real curve (the trace after a
+  run shows that).
+- **UI fixes found on the way.** The side panel's scroll area scrolls
+  both ways, and egui widens a `Ui` to its widest child, so the pose
+  editor's 422 px grid (row labels beside three fields) pushed every
+  later label past the panel's edge and hid the Z field at the default
+  width. Labels now sit above the fields, the content is capped at the
+  visible width, and the station panel defaults to 340 px. New flag
+  `--sample-cell` opens the synthetic sample backup (verification shots).
+
+## ADR-011: direct manipulation and the editing shell — 2026-12-05
+
+Status: accepted. One new dependency (`rfd`). Answers the user's request
+for a more modern, industry-ready and less messy UI, as 3D objects still
+could not be moved easily by dragging them or by choosing a rotation or
+scaling mode (user granted autonomy over the approach the same day).
+
+- **Transform gizmo, math in `viewport::gizmo` (UI-agnostic).** Move
+  (axis arrows, plane squares, view-plane centre), Rotate (three axis rings
+  with front/back halves, a view ring) and Scale (axis boxes, uniform
+  centre). Screen-constant size (96 px axes). Drags: along an axis = the
+  closest point between the pick ray and the axis line; in a plane = the
+  ray–plane hit; rotate = the accumulated signed angle of ring-plane hits,
+  falling back to the screen tangent when the ring is seen edge-on
+  (|n·view| < 0.17); scale = parameter ratio along the axis (floored at
+  0.2 of the axis length) or screen-distance ratio for uniform, clamped to
+  [0.001, 1000]. Steps (10 mm, 15°, 0.1) when snapping is on; holding Ctrl
+  inverts it. World or Local axes (X); Scale always uses the object's own.
+  9 unit tests.
+- **What a drag changes** (`openstation_app::transform`). Station parts and
+  station targets move live and are recorded once on release. A backup's
+  target or work object is previewed as a ghost and patched once on
+  release through the existing minimal text patches
+  (`ImportedCell::set_target_world`, `set_frame_user`), so the RAPID text,
+  the build check and the rollback rule are the same as the Properties
+  editor's. Refused with a reason: robot links (placed by the robot's
+  setup), a target whose value is not a literal, a work object held by the
+  robot, scaling anything but a part/fixture/obstacle with a mesh.
+- **Scale is baked** into a new mesh (`Mesh::scaled`; meshes are
+  append-only so undo swaps the mesh id back). Exact CAD circles survive
+  uniform scaling and scaling that keeps their plane round
+  (`CircleFeature::scaled`); others are dropped and the status says how
+  many no longer snap. A pose carries no scale (`Pose` stays rigid; robot
+  kinematics and RAPID frames have none).
+- **One undo history** (`openstation_app::journal`). Every station edit
+  (move, rotate, scale, import, place target, delete) records its inverse
+  step; undo applies it and records the redo. A backup's own text history
+  (`ImportedCell::undo/redo`, now with redo) is interleaved as
+  `CellUndo`/`CellRedo` entries kept in step with the cell's depth each
+  frame, so Ctrl+Z walks back through both in the order they happened.
+  Number-field drags fold into one entry until the mouse button comes up.
+  Capped at 500 entries. Deleting a target that program rows use is
+  refused (the rows would dangle).
+- **Shell.** Menu bar (File, Edit, View, Tools, Simulation, Help), a tool
+  bar (Select Q / Move W / Rotate E / Scale R / Place target T, World/Local,
+  Snap and its steps, Undo/Redo, views, Fit, Run), a status bar (message,
+  selection, tool · space, snap chip), a Browser on the left (backup:
+  Program / Station tabs; station: robot, parts, work objects, targets with
+  visibility and context menus) and Properties on the right (placement,
+  size and scale with unit presets, display; target frame and editor).
+  Every menu item, button and key goes through one `run_command`. The
+  shortcuts window (F1) lists the same table the key handler uses, so it
+  cannot drift. Camera: left-drag orbits, right/middle/Shift-drag pans,
+  the wheel zooms toward the pointer (`Camera::zoom_at`); an axis triad
+  in the corner snaps to Front/Right/Top. Dark theme with one accent.
+- **New dependency `rfd = "0.18"`** (MIT): native Open/Save/folder dialogs
+  (Win32 IFileDialog, macOS NSOpenPanel, XDG portal on Linux); egui has
+  none, and typing paths was the only way to open a backup. Pure Rust
+  bindings to the OS dialogs; default features. Cargo.lock gains two
+  packages (`rfd`, `objc2-uniform-type-identifiers`); everything else it
+  uses is already in the tree through eframe/winit. Linux runs need an XDG
+  desktop portal — **[UNVERIFIED]** (no Linux machine; same as CI).
+- **Fonts.** The default egui font has no arrows (→, ▶): user-facing
+  strings that used "→" (the backup change report and edit log) now say
+  "to". Found in the screenshots, not assumed.
+- **Verification without a person at the mouse.** `--demo-drag` feeds real
+  pointer events through eframe's `raw_input_hook` (hover, press on a
+  handle, 12 moves, release) before a `--smoke-shot`, so the screenshot
+  shows the whole mouse path working; used for Move, Rotate, Scale on a
+  station part and Move on a backup target. Interactive use by a person
+  is the user's to confirm.
+
+## Auto-configure a routine — 2026-12-05
+
+Status: accepted (no new crate, no new dependency). The user approved the
+next parts (dragging targets, auto-configure with a preview, SAT parts).
+This is OpenStation's own design, not a copy of any vendor's "auto
+configuration" command: it only writes what the preview lists, and only
+the rows the user keeps.
+
+- **The walk** (`ImportedCell::auto_configure(routine, seed)`). The
+  routine's moves are taken in written order, the way the robot executes
+  them. A MoveJ puts the robot in its programmed configuration
+  (`solve_with_conf`, A31 for "closest"). A MoveL or MoveC is followed from
+  the robot's current axes in 5 mm / 2° steps, keeping the nearest branch
+  (`follow_path`, as in the configuration chooser). Its start pose is the
+  current tool's TCP at those axes (forward kinematics), so a tool change
+  between moves is handled. A MoveAbsJ continues the walk from its written
+  axes (`CellMove::joints`, new) when they are known before the program
+  runs. A destination or tool known only at run time, or a stationary
+  tool, restarts the walk. A routine that starts with a MoveL has no known
+  start (it depends on the caller) and that move is listed as skipped.
+  Branches and loops are not followed. Compared with the chooser, which
+  starts each target from the previous point's own solution, the walk
+  chains each arrival into the next move.
+- **Rows.** One per target whose arrival differs from the written
+  `robconf` (in order of first arrival), classed as: another arm
+  configuration (`cfx`), another axis-1 quadrant (`cf1`), wrist quadrants
+  only (`cf4`/`cf6`), or not whole numbers. A row is **blocked** (not
+  writable) when the routine reaches the target in different
+  configurations, when a MoveJ of the routine also goes to it (MoveJ goes to
+  the written configuration: changing it would move that MoveJ), or when the
+  configuration is not written as a literal.
+- **Pre-selection is OpenStation's choice**, stated in the UI. A row is
+  pre-selected when nothing blocks it, it changes the arm configuration
+  or the axis-1 quadrant, no other routine uses the target, and the model
+  can put the robot in the *written* configuration at that pose. If the
+  model cannot, the written value is not just "another branch" by the
+  model's account, and the model itself may be what is off (A32: base
+  frame not read from MOC). Wrist-only rows are listed, never
+  pre-selected (the chooser treats them as a note: the 2026-12-04 entry).
+- **Write** (`ImportedCell::set_target_confs`) patches only each target's
+  robconf aggregate, all rows in **one undo step**. It skips rows already
+  equal to the written value, and is logged per target in the change
+  report. `set_target_conf` (the chooser's Use) now goes through it.
+- **UI.** Tools ▸ Auto-configure routine (Ctrl+K), or the "Auto-configure
+  <routine>" section under the routine's Shift block in Properties.
+  Preview first. The summary counts moves followed, those ending at
+  declared targets, and those arriving as written. Each row's name selects
+  the arriving move. The model warning and skipped moves (with reasons)
+  are shown. Select suggested / all / none, then Write N. The preview is
+  recomputed after every edit while open.
+- **Evidence on the user's backups (counts only, `cell_report --auto-conf`,
+  local, not committed).**
+  - Larger backup: 26 routines, 730 MoveL/MoveC followed, all to declared
+    targets, 581 arriving as written. All **149** proposals are an axis-1
+    quadrant where the model *cannot* stand in the written configuration,
+    so **none is pre-selected**. 25 of 122 MoveJ cannot match their
+    written configuration exactly. The 149 are the same targets the
+    chooser's note found (2026-12-04 entry: Δ`cf1` = +1).
+  - Smaller backup: 31 followed, 30 as written, 1 wrist-only proposal, and
+    9 MoveL skipped as the first motion of a routine.
+  - Both backups run on the real robot as written, so OpenStation
+    proposing nothing to write on them is the right outcome. The
+    consistent `cf1` offset on the larger one is the strongest evidence yet
+    for A32. The user has been asked whether the robot base is rotated or
+    offset.
+- **UI fix found on the way.** A scroll area inside the side panel's
+  scroll area sized itself from the panel's *visible* remainder and
+  collapsed to egui's 64 px minimum near the bottom of a long panel (the
+  rows list was cut). Every fixed-height inner list now sets
+  `min_scrolled_height` to its `max_height`: auto-configure rows, Run-tab
+  routine times and log, export report, browser target rows, station
+  program log, RAPID editor, generated source.
+
+## Exact-CAD SAT reader (ADR-010 decision 2); reference log — SAT 7.0; A36 — 2026-12-05
+
+Status: accepted (no new crate, no new dependency). The user made it
+conditional: skip SAT if reading or editing it needs a licence.
+
+- **Licence check.** The public chapter (below) says of ACIS save files:
+  "These files have an open format so that external applications, even
+  those not based on ACIS, can have access to the ACIS geometric model."
+  Its extracted text has no copyright, licence or permission notice
+  (searched). ADR-010's research found no term restricting an independent
+  reader either (still [UNVERIFIED] there). Conclusion: **reading needs no
+  licence, as far as found.** OpenStation only **reads** SAT. It writes
+  no SAT: a SAT part is edited as a station object (placement, scale) like
+  any other part. "ACIS" and "SAT" are used only to name the format.
+- **Design.** `station_model::sat`, our own reader, beside
+  `station_model::step`. It shares STEP's face tessellation and part
+  assembly. The STEP module now exposes, inside the crate only, its
+  surface and curve types, `tessellate`, `sample_edge` and `assemble`.
+  STEP's behaviour is unchanged: its tests pass as before. No crate
+  boundary moves. `import::Format::Sat` (`.sat`) feeds the same importer
+  path: the File menu, drag-drop, `--open`, and Circle-centre snapping.
+- **Subset.** Faces on `plane-surface` and on circular `cone-surface`
+  (cylinders and cones), bounded by `straight-curve` and `ellipse-curve`
+  (circles become exact `CircleFeature`s), plus degenerate edges (a cone
+  apex). Bodies, lumps, shells, faces, loops and coedges are walked along
+  their `next` chains. Each chain has a guard, so a broken file cannot
+  loop forever. A body transform is applied; a mirroring or shearing one
+  is refused for that body. Units come from the header (an unstated unit
+  is taken as millimetres, with a note). Anything else is **skipped and
+  listed with its reason, never approximated**: spheres and tori (their
+  layout is not in the chapter), splines, elliptical cones, other curves.
+  Only versions 700–799 are read. Others are refused with a message
+  suggesting SAT 7.0 or STEP, because their layouts were not checked
+  (ACIS changed the format with each release).
+- **Every face is checked**: its boundary must lie on the surface as read,
+  within max(0.001 mm, 1e-6 × size), or the face is skipped and the
+  distance reported. This is the guard on A36.
+
+Reference log — "SAT Format 7.0", Chapter 2 "SAT Save File Format" (2001,
+hosted by a third party at https://paulbourke.net/dataformats/sat/sat.pdf;
+downloaded 2026-12-05 into an isolated folder and its text extracted
+locally). Verified from that text:
+- The header's three lines:
+  - version, record count (0 means an end marker is needed), body count,
+    history flag;
+  - product, ACIS version and date as counted strings;
+  - millimetres per unit (≤ 0 = unknown), then resabs and resnor.
+- Records:
+  - an optional `-n` sequence number, then the type identifier (derived
+    names joined by `-`, leaf first, e.g. `plane-surface`), then the data;
+  - `#` ends a record; `$n` is a pointer and `$-1` is null;
+  - `@n` counted strings (7.0), and `{ … }` subtypes with `ref n`;
+  - since 7.0, an entity-ID integer follows the attribute pointer;
+  - `End-of-ACIS-data`, and history-section markers.
+- The worked example's layouts:
+  - topology: `body`, `lump`, `shell`, `face` (sense `forward`/`reversed`,
+    `single`/`double`), `loop`, `coedge`, `edge`, `vertex`, `point`;
+  - geometry: `plane-surface` (root, normal, u direction, `forward_v`,
+    ranges) and `ellipse-curve` (centre, normal, major axis, ratio, range);
+  - `transform`: nine rotation numbers row by row, translation, scale and
+    three flags. The example maps local z to world y with rows
+    (1,0,0), (0,0,−1), (0,1,0) and translation (0,10,0), which fixes the
+    row-vector order.
+- `cone::restore_data`: the base ellipse, the sine and cosine of the
+  half-angle, the u scale (since 4.0), the sense, and the surface ranges.
+  A range end is `I` (infinite) or `F` and a value.
+- Not in the chapter, and therefore not read: the meaning of most class
+  fields, which it leaves to the non-public ACIS class reference, and the
+  sphere, torus and spline layouts.
+
+- `// ASSUMPTION` **A36 — SAT fields the chapter does not settle, and the
+  AutoCAD dialect.**
+  1. Files AutoCAD writes as version 700 carry one more pointer before
+     each non-attribute entity's data, and edges carry their parameters
+     and a convexity string. This was observed from the token patterns of
+     the user's file only (counts and shapes, no values). Topology fields
+     are therefore read as the **last** pointers before the first word,
+     which fits both layouts.
+  2. `straight-curve` is a root point, a direction and a range.
+  3. An ellipse's minor axis is normal × major, scaled by the ratio.
+  4. A cone's normal points away from its axis when the cosine is
+     positive, and the radius grows along the normal when sine and cosine
+     share a sign. A cone face that fits only mirrored is read mirrored,
+     with a note.
+  5. A transform is applied as (p · R) · scale + t.
+
+  **Evidence:**
+  - The synthetic plate reads closed, consistently oriented, outward and
+    with bit-exact circles in three record layouts, including AutoCAD's.
+    It reads the same way under inch units and the chapter's transform.
+  - The user's real AutoCAD part (private, not committed; counts only):
+    14 of 14 faces read, none skipped, 16 exact full circles (8 holes ×
+    2 rims), every mesh edge used once in each direction, positive volume
+    (outward normals), 41 ms to read. It shows in the app as exact CAD
+    (screenshot kept locally).
+
+  **Retire A36 when** a SAT 7.x file from a second writer (or the ACIS
+  class reference for these fields) agrees. Until then, the per-face
+  boundary check turns any mismatch into a listed, skipped face rather
+  than a wrong shape.
+
+## Shell conveniences: Open recent, right-click menu, hover — 2026-12-05
+
+Status: accepted (no new crate, no new dependency). This follows the
+user's request to make it industry-ready software, with no need to ask for
+permission, and builds on ADR-011's shell.
+
+- **Open recent** (`openstation_app::recent`). It keeps the last 10
+  paths, newest first, without duplicates (compared without case on
+  Windows), stored as absolute paths. A path is added when a backup or
+  station opens, a station is saved, or a part is imported. The Sample
+  cell is not added: it is not a file of the user's.
+  - **Storage.** A plain UTF-8 text file, one path per line, in the
+    platform's per-user settings folder: `%APPDATA%\OpenStation\recent.txt`,
+    `~/Library/Application Support/OpenStation/recent.txt`, or
+    `$XDG_CONFIG_HOME/openstation/recent.txt` (else
+    `~/.config/openstation/recent.txt`). It is written to a temporary file
+    first, then renamed. Paths are read from `std::env`; no crate such as
+    `dirs` is needed for three variables.
+  - **Errors.** A store that cannot be written leaves the list in memory
+    and says so in the status line. Unreadable lines are ignored.
+  - **Verification runs** (`--smoke`, `--smoke-shot`) keep the list in
+    memory, so tests and screenshots never change the user's list.
+  - A path is user data. It stays on the user's machine and is never
+    logged, so samples' private names never reach the repo.
+- **Right-click in the 3D view.**
+  - A click without a drag selects what is under the pointer, exactly as
+    a left click would. Then egui's `context_menu` opens; a right-drag
+    still pans.
+  - Its entries are the commands the menus and shortcuts already run
+    (`run_command`), shown with their shortcuts, so each action has one
+    code path.
+  - Hide, Show only this and Show everything are `AppState::{hide_object,
+    show_only, show_all}`, which are unit-tested. Show only keeps the
+    robot, its links, the tool and work objects: hiding the robot is a
+    Browser tick box away. Visibility is a view setting and is not
+    recorded in the undo history (as with the Browser's tick boxes).
+- **Hover highlight.** Picking runs again only when the pointer moves, and
+  not during drags. A hovered part is tinted toward light blue, and a
+  station target is shown larger. The name label is not drawn for the
+  selection, which the status bar already names.
+- **Verification.** `--demo-menu context|recent|hover|hide` drives real
+  pointer events through eframe's input hook at places the UI reports as
+  it lays itself out. It waits a fixed 0.6 s of egui time for menus to
+  fade in before the screenshot. These are screenshots, not E2E
+  scenarios (roadmap: "Still unmapped").
+
+## Programming from scratch: new station, paths, shapes, paths from part edges — 2026-12-07
+
+Status: accepted (no new crate, no new dependency). This follows the
+user's 2026-12-07 request: shapes, moving and aligning in the Geometry
+tab; a tree of every path; paths along part edges with automatic targets,
+lead-in/out and direction; the same features in a new station as with a
+backup open; and File ▸ New station asking for the robot.
+
+- **Program model: paths are procedures.**
+  - `program::Program` holds `paths: Vec<ProgramPath { name, in_main,
+    rows }>`.
+  - The generated module declares one PROC per path, and `main` calls the
+    paths marked `in_main`, in order, with procedure calls (ProcCall,
+    3HAC050917-001 p. 552, verified earlier).
+  - Path names are checked as RAPID identifiers (kernel §2.3: a letter
+    first, at most 32 characters) and against every other name in the
+    station.
+  - An empty path is written as an empty procedure; the M1 checker accepts
+    it.
+  - Simulating one path runs that procedure as the entry.
+- **`.ostation` format 2.0.**
+  - `program.paths: [{name, main, rows}]`, plus an optional top-level
+    `name`, written only when set, so other stations keep their bytes.
+  - Format 1.0 still loads: its `program.rows` become Path_10 (nothing,
+    when empty).
+  - Builds before this one refuse 2.0 with the version message.
+- **Undo for program edits.**
+  - `journal::Step::Program` swaps the whole program, which is small.
+  - `Step::Batch` applies steps in order with rollback, so "path + its
+    targets" is one undo step both ways.
+  - Edits in the path editor record only when the program changed.
+- **New station: robots offered.** Only models whose kinematics and axis
+  limits this build carries from ABB data (`references.md`). Today that is
+  the IRB 4600-40/2.55. The table is OpenStation's own 800 × 600 block,
+  not a product.
+- **Placed targets: convention fix.**
+  - (Superseded 2026-12-07, see the last section: a target is now the tool frame.) A station target kept Z out of the surface, and the program wrote
+    the tool frame as target ∘ Rx(π) (`robot::flange_pose_for_target`).
+  - Click-placing stored the snap's tool frame (Z into the surface) as the
+    target, so the program's tool pointed out of the part. It now stores
+    tool ∘ Rx(π).
+  - SC-M2-03 asserts the tool frame.
+  - Targets placed in stations saved before this keep the old orientation
+    (no migration: the archive cannot tell placed targets from typed ones).
+- **Shapes** (`station_model::shapes`).
+  - Box (low corner at the pose), cylinder and cone (base centre), sphere
+    (centre).
+  - Their meshes carry CAD edges and exact full-circle `CircleFeature`s
+    for rims, so snapping and paths use the true circle.
+- **Exact bounds** (`AppState::exact_world_bounds`).
+  - Mesh vertices are placed in world in f64, then widened by each full
+    circle's true half-extent r·√(1 − (a·e)²) along each world axis.
+  - Align and "rotate through its centre" use it, so a faceted cylinder is
+    centred on its axis. With mesh bounds it was 0.025 mm off.
+  - Partial arcs (fillets) are not used for widening: their extent is
+    under the mesh's already.
+- **Edge picking** (`station_model::curves`, `edgepath.rs`).
+  - Curves are built per mesh from its CAD edges and exact circles, and
+    joined where ends meet within 0.05 mm. A pick is within 8 px of the
+    pointer.
+  - A pick's side is the face beside the edge whose normal is most toward
+    the eye. "The loop" is that face's boundary chain through the edge.
+  - Picks of one closed chain become one contour.
+- **Toolpath conventions** (`station_model::toolpath`). These are
+  OpenStation's choices, **not RAPID or ABB rules**, and they are shown in
+  the panel.
+  - **Tool frame.** Z into the face beside the edge. X either along world
+    X projected ("keeps its turn") or along the travel direction.
+  - **Approach.** A joint move to the approach height along the face
+    normal, then a linear move down, which stops (`fine`) at the start.
+  - **Leads.**
+    - A line lead runs square to the contour: from the chosen side onto
+      the start point, and away from the end point for a lead-out. An arc
+      lead is a quarter circle of the given radius, tangent to the contour.
+    - Both go on the outside or inside of the loop (by the contour's
+      winding about its normal; an open chain uses its left side).
+    - A lead-out ends with `fine`.
+  - **Overlap** runs a closed loop past its start along the contour.
+  - **Arcs.**
+    - Exact arcs become MoveC with the arc's midpoint as the circle
+      point, at most π per MoveC.
+    - Polyline edges (meshes without CAD) become MoveL.
+  - **Speeds and zones.** The leads and the contour use the process speed
+    and zone; the approach and depart use the travel ones. The very last
+    move is `fine`.
+  - **Reach.** It is checked with IK from the robot's joints, seeded move
+    to move, including MoveC circle points. With a backup open, it uses
+    the chosen tool's `tframe`.
+- **Into an opened backup** (`ImportedCell::add_routine`,
+  `AppState::create_edge_path_in_backup`).
+  - **Where the lines go.** The robtarget declarations go before the
+    module's first routine and the PROC before `ENDMODULE`. This is
+    VERIFIED as A8 (kernel 3HAC098388-001 §2.22–§2.24: type definitions,
+    then data, then routines).
+  - **Line endings.** New lines end as the module's lines do (controllers
+    write CRLF).
+  - **Names.** `<path>_10, _20, …`, checked free in every module of the
+    task, whole word and ignoring case.
+  - **Declarations.** The same `CONST robtarget` literal the station
+    generator writes.
+    - Positions are local to the chosen work object.
+    - Configurations come from the modeled robot through IK. A32 (the
+      base frame) and A31 apply, as for every configuration OpenStation
+      writes.
+  - **Build gate.** The cell is rebuilt with the module's RobotWare, and
+    an addition that does not build is refused (the existing patch gate).
+  - **Defaults.** Module, tool and work object default to what the
+    backup's moves use most; ties go to the first.
+- **UI strings.** About 210 new strings live in `i18n::WorkText` (English
+  only, like the rest), with a test that every one is filled in.
+- **Verification.** E2E SC-M2-07 and SC-M7-06. Screenshots come from
+  `--demo-work new|geometry|edges|path` (a dev flag that builds a small
+  cell and calls the same functions the buttons call) and
+  `--sample-cell --tool edges --tab edges`.
+
+---
+
+(ADRs accumulate below)
+
+## Backup path editing, themes, changeable shortcuts, targets are tool frames — 2026-12-07
+
+- **A station target is the tool frame** (supersedes the 2026-12-07
+  "Programming from scratch" note that a station target keeps Z out of
+  the surface with the tool frame at target ∘ Rx(π)). VERIFIED against
+  the RAPID data types reference 3HAC050917-001 §3.50 (`robtarget.rot`
+  is the orientation of the tool frame in the work object): the robot's
+  TCP takes the target's position and orientation. The user reported the
+  flipped frames as a defect. `.ostation` format 3; versions 1–2 load with
+  every target composed with Rx(π), which leaves the generated RAPID
+  unchanged. Backups were already right (their robtargets are read as
+  written).
+- **Backup path edits** are text patches located by the toolchain
+  (`CellMove` keeps the statement and operand spans). An instruction is
+  moved or removed only when it has its lines to itself; one inside a
+  compact IF or sharing a line is left to the RAPID editor. New
+  robtargets are declared `CONST` after the module's last robtarget before
+  its first routine (A8 module layout), named `Target_10`, `Target_20`, …
+  Reversal: the first instruction goes to the old last destination; the
+  others run the old stretches backwards; each zone travels with its
+  target. Refused for routines with branches, MoveAbsJ, a starting MoveC,
+  or several tools/work objects.
+- **Settings** (`settings.rs`): `settings.txt` beside `recent.txt`,
+  `name = value` lines, unknown lines skipped, never written by
+  verification runs. **Themes** use egui styles only; the 3D background
+  comes from `App::clear_color`. **Shortcuts** have stable ids; user keys
+  replace a command's defaults; assigning a taken key removes it from its
+  owner; the keymap in force lives in egui context data so every menu
+  shows it. Previous/next move use Page Up/Page Down because egui shows
+  `[`/`]` by name.
+- No new dependency.
+
+## Robot tool, program-from-scratch flow, export into a controller backup — 2026-12-08
+
+- **Tool**: `ToolDef { name, tframe, mass_kg, cog }` on the robot, written
+  as `PERS tooldata name := [TRUE, [[x,y,z],[q]], [mass, [cog], [1,0,0,0],
+  0, 0, 0]];` — the layout the toolchain already decodes from backups
+  (`value::decode_tooldata`, tooldata 3HAC050917-001); the load's axes of
+  moment are written as the identity and its inertia as 0 (OpenStation's
+  defaults; the user's own tools may need real values). A mass above 0 is
+  OpenStation's rule. The shape is a cosmetic body to the TCP, parented to
+  link 6 at the flange's zero pose so FK carries it.
+- **Create target / Repeat path / Synchronize**: as described in USER_GUIDE.
+  The RAPID code is kept with the station (`.ostation` "rapid"); export
+  writes the code, not a fresh generation.
+- **Export into a controller backup**: the code replaces the program
+  module declaring `main` (else the one named like the program module);
+  the motion task's other program modules leave the copy, files and their
+  lines in `BACKINFO/backinfo.txt`; the whole task must build first.
+  **A37 — ASSUMPTION**: a controller loads, for a task, exactly the modules
+  its backup index lists (so dropping a module's line and file removes it
+  from the restored task). Not verified on a controller; restore on a
+  virtual controller first (with A29).
+- `backup::tar::build` (was test-only) writes a new archive: RobotStudio's
+  space-padded dialect when every path fits 100 bytes, else ustar; longer
+  names are refused, never truncated.
+- New station is empty by default (no table), per the user's flow.
+
+## Program package export, tidier panels — 2026-12-08 (2)
+
+- The user asked for a `.tar` without an old backup. OpenStation writes a
+  **program package**, not a system backup: a controller backup also holds
+  the controller's own identity and system files, which a new station does
+  not have and which OpenStation must not invent. Contents: `<stem>/`
+  `README.txt`, `BACKINFO/backinfo.txt` (comment lines saying what it is,
+  RobotWare version, robot type, task T_ROB1 and its module — so
+  OpenStation opens it again), `RAPID/TASK1/PROGMOD/<Module>.mod` (CRLF,
+  ISO 8859-1), `RAPID/TASK1/PROGMOD/<Module>.pgf`.
+  **A38 — ASSUMPTION**: the RobotWare 6 program file is the small XML list
+  `<?xml …?><Program><Module>X.mod</Module></Program>` that the
+  FlexPendant's Load Program reads; not verified against an ABB manual.
+  The code must build before anything is written.
+- Panels: the Paths tab and the Browser show one line per move; the
+  selected move is edited in a form below the list. The toolbar holds
+  tools, space/snap, undo/redo, Fit + a View menu, and Run/Play.
+
+## Orientation optimizer, 3-point work object, modern look — 2026-12-08 (3)
+
+- User: implement the features RobotMaster has, and a more modern, tidy
+  UI. Chosen: RobotMaster's signature **orientation optimization** (turn
+  map + automatic smooth turn), a **3-point work-object calibration**, and
+  a visual refresh.
+- Optimizer (`optimize.rs`): turns about the tool's Z only (position and
+  approach axis kept); IK `nearest_to_seed`, chained along the path per
+  turn; cells rated by OpenStation's margins (10° from any limit, |A5| ≥
+  10°); dynamic programming cost = per-cell penalties (up to 4 each) + 0.02
+  per step of turn change + 0.5 × the largest axis change / flip threshold
+  + 50 for a flip (> 45°) + a slight preference for the turn as written.
+  These numbers are ours, not ABB's. Backup apply writes orientation and
+  robconf in one patch set (`set_targets_world_conf`); a station target's
+  configuration is still computed at RAPID generation (IK chained from
+  home), which can differ from the plan's when several exist.
+- 3 points: X toward the second point, Y in the plane toward the third, Z
+  = X × Y; refused when the points are within 1 mm of one line. Backup:
+  `TASK PERS wobjdata` with ufprog TRUE, the layout the toolchain reads.
+- Look: `ui/kit.rs` (card, segmented, primary, group, legend); theme
+  layers and spacing in `ui/keys.rs`. No new dependency.
+
+## Ribbon interface, Code tab with IntelliSense, Controller tab — 2026-12-09
+
+- User: it should look like finished end-user software, with a ribbon-like menu
+  for Home, Geometry, Controller and Code and IntelliSense, plus at least four
+  or five more useful features. Chosen: a five-tab ribbon (Home, Geometry,
+  Simulation, Controller, Code) in place of the Edit / View / Tools / Path
+  / Simulation menus and the toolbar; File stays a menu. The ribbon calls
+  the same `Command` dispatch as the shortcuts, so it is a view over the
+  existing actions, not a second implementation.
+- Icons are painted with egui shapes (`ui/icons.rs`): no icon font, no
+  image files, no new dependency; they follow the theme and accent.
+- IntelliSense (`codeassist.rs`) is a token-level index, not a second
+  parser: declarations at bracket depth 0 (PROC / FUNC / TRAP; VAR / PERS
+  / CONST type name) across every module of the task. RAPID's own names
+  come from rapid-core's RobotWare 6 catalogue through
+  `target::rw6_catalog()`, a read-only view of the table the target
+  checks already use: no new RAPID facts. Order: declared names first,
+  then RAPID's, shorter names first. Templates (`MoveL ToPoint, v100, z10,
+  tool0;` …) are written in the form OpenStation's RAPID generator already
+  emits; their values are ordinary predefined data the user types over.
+  Check builds a clone of the backup with the edited modules; Apply goes
+  through `set_module_text` (one undo step per module).
+- Controller tab: motors, Auto/Manual, speed override, program pointer
+  and event log belong to OpenStation's virtual controller, and the panel
+  says so. Manual caps the speed override at 25 % as OpenStation's
+  stand-in for reduced speed — not ABB's manual-mode TCP speed limit.
+- Tool collisions (`collision.rs`): the segment from the flange to 5 mm
+  short of the TCP (tool0: a 50 mm stub), sampled along the last run (at
+  most 2000 samples), ray-tested against visible parts, fixtures and
+  obstacles (`viewport::pick::ray_mesh`); first hit per stretch, at most
+  50 listed. The arm's links are not checked (said in the panel). The 5 mm
+  and 50 mm are OpenStation's choices.
+- Measure snaps like target placement; Save view image crops the 3D view
+  from egui's screenshot and writes it with OpenStation's own
+  `shot::write_png`. No new dependency in this change.
+
+## Launcher: sources put back with older dates — 2026-12-09
+
+- Incident: `openstation.cmd` failed with E0432/E0433 (`curves`,
+  `toolpath`, `shapes` not found in `station_model`, `edges` not in
+  `viewport`) while the same checkout built in other build folders. Cargo
+  1.100 listed station-model and viewport as Fresh and passed rustc
+  artifacts built at 08:48 that morning from older files: station-model's
+  dep-info names no curves.rs, shapes.rs or toolpath.rs, like the
+  station-model in the untracked `crates.zip` of 2026-12-07, and the
+  viewport artifact had no `edges` module (E0433). The current
+  files are dated 2026-12-07/08, older than that build, so cargo, which
+  compares dates, kept the old code. Fixed by `cargo clean -p` of the ten
+  workspace members in the launcher's debug folder (third-party crates
+  kept).
+- Guard (`scripts/openstation.ps1`): after every build attempt of `build`,
+  `run`, `smoke`, `test` and `check` the launcher writes
+  `<target>/<triple>/<profile>/.openstation-sources`: a line
+  `openstation-sources 1`, the attempt's start (UTC ticks), then
+  `<sha256> <path>` for every file under `crates/`. Before the next
+  attempt, a file whose hash differs from the record while its date is not
+  newer than the record's start marks its workspace package (the longest
+  manifest folder from `cargo metadata` containing it), and
+  `cargo clean -p <name> --target <triple>` (with `--release` for the
+  release record) removes that package's compiled code for that profile.
+- The record is written after every attempt, not only after successful
+  ones. A build that compiles and then fails (the exe locked by a running
+  app) leaves code compiled from the files as they were; a record written
+  only on success then hid a later restore. That first design failed the
+  test and was changed before commit. Hashes are taken after the attempt,
+  with its start time, so edits made during a build are left to cargo's own
+  date check. No record is written when the check could not run or a clean
+  failed, so the next run looks again.
+- `cargo clean -p` rather than new dates on the files: the guard never
+  changes the user's source files (they live in OneDrive); the cost is
+  recompiling that package and what depends on it, only when it triggers.
+  Package names, not package IDs: cargo 1.100 warns that the URL part of an
+  ID is ignored ("cleaning all versions of `station-model`"); each member
+  name occurs once in Cargo.lock, and a same-named dependency added later
+  would only be compiled again too.
+- Not chosen: cargo's own content-hash freshness (`-Zchecksum-freshness`)
+  is unstable and needs nightly; the pinned toolchain is stable.
+- `check` uses the debug record even with `--release`: its steps build in
+  the debug profile.
+- Gap: `openstation.sh` (Linux/macOS) has no such guard yet; there is no
+  POSIX shell on this machine to test one. The guide says what to do there.
+
+## ADR-012: the system clipboard on Windows without eframe's clipboard feature — 2026-12-09
+
+Status: accepted (user request 2026-12-09: copy and paste must
+work everywhere; the user has told me not to wait for permission on such
+work). Found: the app was built with eframe's default features off and
+without `clipboard`, so egui-winit used its in-process fallback — text
+copied in OpenStation never reached other programs and text copied
+elsewhere could not be pasted into its fields.
+
+- **Not chosen: eframe's `clipboard` feature.** It brings `arboard`, which
+  on Windows depends on `clipboard-win` and `error-code`, both **BSL-1.0**;
+  `docs/conventions.md` allows only MIT / Apache-2.0 / BSD / ISC / Zlib.
+  (It would also bring `image` with PNG/JPEG decoders for image
+  clipboards, which OpenStation does not need.)
+- **Chosen: `osclip`, the Win32 clipboard through `windows-sys` 0.61**
+  (MIT OR Apache-2.0, already in the build through winit and wgpu; new
+  direct dependency on Windows only, features `Win32_Foundation`,
+  `Win32_System_DataExchange`, `Win32_System_Memory`, `Win32_System_Ole`;
+  Cargo.lock gains no package). `get_text` / `set_text` of
+  `CF_UNICODETEXT`, CRLF out and LF in. This is the project's **first
+  `unsafe` code**: one module with `#[allow(unsafe_code)]`, a `// SAFETY:`
+  line at each call, and a unit test that round-trips Unicode text through
+  the real clipboard and puts the user's text back (it leaves a clipboard
+  holding an image or files alone and only checks reading then).
+- **How egui gets it.** egui-winit turns Ctrl+C/X/V into `Copy` / `Cut` /
+  `Paste(text)` events and emits no `Paste` when its own clipboard is
+  empty. So the app puts an invisible primer (U+200B) on egui's clipboard
+  in the first frame, replaces every `Paste` event's text with the system
+  clipboard's in `raw_input_hook` (text fields then paste text from other
+  programs), and sends every `CopyText` a frame produced to the system
+  clipboard (never the primer). Verification runs (`--smoke`,
+  `--smoke-shot`) do none of this: they must not touch the user's
+  clipboard.
+- **macOS / Linux**: copy and paste stay inside OpenStation —
+  **[UNVERIFIED] / not built**. Options for later: approve BSL-1.0 (and
+  enable eframe's feature), or bridge NSPasteboard / X11+Wayland the same
+  way.
+
+## Clipboard, calls between paths, drag and drop, reach check, dialogs, unsaved work — 2026-12-09 (c)
+
+Status: accepted (user requests 2026-12-09: copy and paste of paths,
+targets and any objects; drag and drop of process and path shortcuts
+into each other in the Program section; file dialogs instead of typed
+paths; theming and a tidy UI; features an industrial user needs; and
+an automatic check, in the simulation phase, that the robot can reach and
+follow a path with the best configurations, trying earlier targets'
+configurations and suggesting suitable ones). No new crate; one new dependency (ADR-012).
+
+- **Clipboard model** (`openstation_app::clipboard`). A copy is a `Clip`:
+  objects (with their mesh and exact circles and world pose), targets
+  (with their world pose and work-object name), whole paths, or a path's
+  steps, plus the targets those use, plus the RAPID text for the system
+  clipboard. Pasted into the station it came from (a per-state
+  `StationUid`) it shares meshes and targets; into another station it
+  brings them (targets at the same world pose, in a work object of the
+  same name when there is one, else the world). Names: `<name>_2`, `_3`, …
+  cut to RAPID's 32 characters. One undo step per paste (`Step::Batch` of
+  the program and the made targets/objects). The robot, its links and its
+  tool are not copied. A backup's moves, routines and targets are copied
+  and pasted as RAPID text (`ImportedCell::{moves_text, insert_lines,
+  routine_text, paste_routine, target_text, paste_target}`), indented like
+  their new neighbours with the module's line ends, refused with nothing
+  changed when the program would stop building (the same rule as every
+  backup edit); RAPID from other programs pastes the same way (a text with
+  a `PROC`/`FUNC`/`TRAP` line is a routine, one `… robtarget …` line a
+  target, anything else instruction lines).
+- **Calls between paths** (`program::PathCall`). A path keeps its moves
+  (`rows`) and, separately, calls placed by the number of moves before
+  them (`at`); `ProgramPath::order` merges them (calls before move `k`
+  first, in list order). This keeps every row-index-based feature
+  (editor, optimizer, edges, archive) unchanged. Edits that move steps work
+  on the merged list (`steps` / `set_steps`); removing a move keeps the
+  calls between the other moves; swapping moves keeps calls between them.
+  Reversing a path keeps each call at the target where it runs (a call
+  after move i−1 goes after move n−i+1 of the reversed path; one before
+  the first move closes it) — OpenStation's rule. A call that would make a
+  path run itself again is refused with the loop (`Program::call_problem`,
+  `call_cycle`) and generation refuses such a program too. Renaming a
+  path renames its calls; deleting it removes them. RAPID: a call is the
+  callee's name and `;` (ProcCall, 3HAC050917-001 p. 552 in the RW 6
+  catalogue, as `main` already used).
+- **`.ostation` format 4**: `program.paths[].calls[]` (`at`, `path`) and
+  `program.confs[]` (`target`, `conf` [cf1, cf4, cf6, cfx]). Written only
+  when there are calls or given configurations — other stations stay
+  version 3 byte for byte — so an older build refuses such a file instead
+  of dropping them. Versions 1–3 still load.
+- **Drag and drop** (egui's `DragAndDrop` payloads; a drag-only
+  `interact` over each row so clicks still reach the row underneath).
+  Station tree: a path onto a path or a step → `add_call` there; steps →
+  `move_steps` (Ctrl: copy); a target → a move (MoveJ into an empty path,
+  else MoveL, the default speeds). Backup tree: a routine onto a routine
+  or move → `insert_call` (not onto itself); moves → `move_moves` (one
+  edit: removals and the insertion in one patch set; Ctrl: their text is
+  inserted); a target → `backup_add_move` written like its neighbour. The
+  path editor's rows drag to reorder. A label at the pointer says what
+  letting go does; Esc cancels (egui). Verified with real pointer events
+  (`--demo-menu dragcall`: press on a path's name, 10 moves, release on
+  another's; the status and tree show the call).
+- **Reach and configuration check** (`openstation_app::reach`). The
+  program is walked in the order it runs (main's paths, calls expanded,
+  16 deep at most). Joint moves: a given configuration if the target has
+  one, else the previous target's arm configuration (cfx) when the target
+  can be reached in it (nearest such solution), else an earlier target's
+  ("earlier configuration"), else the nearest solution ("arm turns over"
+  when cfx changes, informational). Linear and circular moves are followed
+  from the robot's axes along the executor's own segment geometry
+  (`kine::path::Segment`) in steps of at most 5 mm / 2°, nearest IK
+  solution each step; a step that turns an arm axis more than 10° or a
+  wrist axis more than 30°, a step out of reach, or a change of cfx breaks
+  the move. Then every IK solution at the stretch's start target (its
+  MoveJ) is tried for the whole stretch; the one nearest to the axes
+  before that MoveJ is suggested, the others listed. A target no
+  configuration reaches gets the smallest tool turn about its axis that
+  reaches it (15° steps, up to ±180°). These steps and thresholds are
+  OpenStation's choices, not ABB values.
+  - **ConfL, VERIFIED**: "Monitoring of the configuration (ConfL \On) is
+    active by default"; with it "program execution stops as soon as there
+    is a risk that the configuration of the programmed position will not
+    be attained from the current position" (3HAC050917-001 rev AC §1.55,
+    pp. 160–161); for 6-axis serial link robots "the configuration
+    supervision will check that axes 1, 4, and 6 will not move more than
+    180 degrees, and that the ordered movement does not require a change
+    in cfx" (§3.20 confdata, p. 1651). The check applies exactly that to
+    each linear/circular move's written configuration.
+  - **A39 — ASSUMPTION**: the "programmed position" the supervision
+    compares with is taken as the IK solution with the written confdata
+    nearest the move's start (A31's reading of "close", the same
+    `solve_with_conf`). The manual says the decision "varies between robot
+    types" and gives the 6-axis rule, not how the programmed axes are
+    chosen.
+  - **The written robconf changed**: `generate_source` writes, per target,
+    the configuration given to it (`Program::confs`, set by Apply), else
+    the one the robot arrives in when the same walk runs from the home
+    position (`reach::written_confs`; paths `main` does not call are
+    walked after it), else the old declaration-order IK chain. Before,
+    every target was chained through IK in declaration order from home,
+    which could disagree with the order the program runs. All 627 tests
+    pass unchanged (the demo and edge programs write the same confs).
+  - Applying a suggestion pins the configuration on the target (one undo
+    step); a target never pinned stays the walk's.
+  - With a backup open the check made with each run (and on Reach check /
+    Preflight) is `ImportedCell::auto_configure` for the entry and every
+    routine it calls (directly or through others) — the existing walk —
+    shown per routine with its rows and "leaves the reach" moves, and one
+    write of the pre-selected rows (`set_target_confs`).
+- **File dialogs**: the backup Export tab (Save `.tar` / folder / changed
+  modules folder), the Export window (base and destination chosen, Write
+  asks for a destination when none is chosen), Open path (Choose a file…,
+  Choose a folder…, a pasted path still works), Save view image (Save
+  dialog), File ▸ Export geometry (STL/OBJ: `station_model::export`,
+  binary STL and OBJ in world mm, read back by the station's importer in a
+  unit test), Code ▸ Open module… / Save module as… (RAPID files read as
+  UTF-8, else ISO-8859-1).
+- **Unsaved work** (`openstation_app::recovery`, `ui::guard`). The
+  journal counts every change, undo and redo (`Journal::generation`);
+  the state is unsaved while it differs from the count at the last save,
+  open or backup write. The title shows `*`. Quit (the window's close
+  request is cancelled and asked about), New station, Open (a station or
+  backup — after its dialog), Open recent, drag-drop of a station or
+  backup, Sample cell and Close backup ask Save / Don't save / Cancel;
+  Save writes a station (Save as when it has no file) or a backup to a
+  `.tar` chosen in a dialog. Autosave: every 2 minutes while a station
+  has unsaved changes, `<settings folder>/autosave/<pid>.ostation`
+  (written to a temporary file, then renamed); each run holds
+  `<pid>.lock` open. On Windows the lock is opened without sharing
+  (`OpenOptionsExt::share_mode(0)`), so a second run tells a running one's
+  copy from one left behind; elsewhere a copy counts as left behind after
+  an hour **[UNVERIFIED]**. The next start offers the newest one left
+  behind (Open, Throw away, Not now). Backups are not autosaved (their
+  edits are text patches; write the backup). Verification runs neither ask
+  nor autosave.
+- **Look**: a View ribbon tab (themes as pictures, accent swatches, size,
+  panels, gradient or plain 3D background, display modes, views,
+  Preferences, Shortcuts); a theme button and Preferences at the right of
+  the menu row; Undo/Redo icons; segmented tabs always one line (a size
+  smaller when narrow, then shared out evenly and shortened, full name on
+  hover); the Home ribbon fits a 1280-pixel window (Freehand as an icon
+  grid, Reach check in Program) and keeps one height with a backup open;
+  a vertical gradient behind the 3D scene (an egui mesh under the scene
+  callback, which does not clear colour), per theme.
+- Verification: unit tests per module; E2E SC-M7-10; screenshots of the
+  tree after a scripted drag (dark, light), the reach card (station, and a
+  backup's Run tab), the View tab, the unsaved-changes question and a
+  copy-paste of a part. Not covered by tests: a person dragging with the
+  mouse (the scripted drag uses the same events), the native dialogs (they
+  need a person), the system clipboard with other programs beyond the
+  osclip round trip.
+
+## Code to station, align to a frame, the snap preview — 2026-12-09 (d)
+
+Status: accepted (user request 2026-12-09: sync from the Code side to the
+station side; move or align geometry relative to a custom coordinate system,
+such as a target or a work object, in both orientation and position, with the
+same feature for moving and orienting paths; and see, before clicking, exactly
+where the object will snap). No new crate, no new
+dependency.
+
+- **Code to station** (`openstation_app::codesync`). The code is built by
+  the backup toolchain (`imported::build_texts`, the same parse, check,
+  lower and placement as an opened backup's task), so it takes exactly
+  what the simulator runs. Mapping: fixed `wobjdata` (not `robhold`, with
+  `ufprog`) → station work object of that name at `uframe ∘ oframe`
+  (matched by name, case-insensitively, as RAPID compares names; moved or
+  added); `robtarget` with a static value → station target of that name
+  in the work object of its first use (one no move uses keeps a station
+  target's work object), at the written pose; the tool most taken moves
+  use → robot tool with `tload`'s mass and centre of gravity in the layout
+  `ToolDef::rapid_decl` writes (`tool0` → none; a stationary tool keeps
+  the robot's); every procedure without parameters except `main` → a path
+  from `CellRoutine::order` (moves and calls in written order; new in the
+  build); `main` with only calls of paths, each once → those paths called
+  from main in that order, else a path `MainPath` (free name) holding
+  main's moves and calls, which main calls. Poses compare as RAPID writes
+  them (6 decimals, `q` and `−q` one orientation), so taking the
+  station's own code changes nothing and records no undo step.
+  Configurations: pinned (`Program::confs`) where Synchronize to RAPID
+  would write another one (`program::written_target_confs`, the same
+  function `generate_source` now uses), repeated until nothing differs.
+  Speed or zone data the code declares itself (the station writes only
+  predefined data) → the nearest predefined one by TCP speed / zone radius
+  read from the executor's predefined table (`sysdata`), ties to the slower
+  / smaller; a speed computed at run time → v200 (the speed Teach gives);
+  a zone not known → `fine` (a stop point, never a corner the user did
+  not write). Each such substitution is named in the report — these
+  choices are OpenStation's, not ABB's.
+- **Status**: `RapidCode::station_from` keeps the code text the station
+  was last taken from; while the code is that text and the station did not
+  change, the status is in sync even where the code holds more than the
+  station writes (comments, I/O, other instructions). Saved as an optional
+  `rapid.station_from` key (readers that do not know it ignore it; the
+  file version is unchanged).
+- **Conflicts ask (M5 scope "never a silent overwrite")**: Synchronize to
+  RAPID over a hand-edited code and To station over a station changed
+  since the code was written open a question — the code, the station, or
+  cancel — instead of overwriting.
+- **Align to a frame** (`openstation_app::align`). `D = dest ∘ from⁻¹`
+  with `dest = to ∘ Tz(offset) ∘ Rz(turn) ∘ [Rx(π) when flipped]`
+  (position only: a translation; orientation only: the turn about
+  `from`'s origin). Parts take `D ∘ world`; a station path's targets each
+  take `D ∘ world`, kept in their work object (one `Step::Batch` of
+  `TargetPose`); a backup routine uses `backup_transform_routine`
+  (unchanged). Flip, turn and offset work in the destination frame. A
+  picked point's axes: the subject's own, the surface's (the snap's
+  approach frame, Z into the face — the existing `viewport::snap`
+  convention) or the world's.
+- **Snap preview**: the snap a click would make is computed when the
+  pointer moves (and the mode changes) while a point is picked — not each
+  frame — with `viewport::snap::{face_outline, snapped_circle}` (new,
+  read-only: the outline the corner/edge snaps choose from, the rim a
+  circle-centre snap takes) and the cached face index.
+- **Interface glyphs**: egui's bundled fonts have no `▸`, `→` or `●`
+  (U+25B8, U+2192, U+25CF) in the proportional face; such texts drew a
+  box. A unit test checks every character of `i18n.rs` (and the
+  characters the UI code writes) against the bundled fonts; menu paths in
+  messages use `>`.
+- **Geometry ribbon**: its View group keeps Fit only (display modes and
+  views are on the View tab and the 3D right-click menu) so the tab fits
+  1280 points with Align.
+- Verification: unit tests (codesync 6, align 5, viewport snap 1, glyphs
+  1), E2E SC-M7-11 and SC-M5-02 (M5 acceptance 1 ticked), screenshots with
+  scripted pointer events. A person picking and applying with the mouse is
+  [UNVERIFIED] (the scripted runs hover only).
+
+## Offset in a chosen frame, orthographic view, process templates, one-click plate programs; A40 — 2026-12-11
+
+Status: accepted (user request 2026-12-11: offset targets by typed values
+in a chosen coordinate system — local, one of the work objects, or even
+another selected target; switch to an orthographic view; items in the left
+pane could not be expanded; define and use templates that set the speed
+for specific sections of the program; create the same program for another
+plate with a single click). No new crate, no new dependency.
+
+- **Offset in a frame** (`align::{OffsetFrame, offset_in_frame,
+  relative_to}`, `AppState::offset_targets`). Typed values `d` (mm) and a
+  turn `R` (Rz·Ry·Rx, degrees) are given in the axes `A` of the frame the
+  user chooses — each target's work object (the default), the world, the
+  target's own tool axes, or any frame of the scene (another target, a work
+  object, a part): `t' = t + A·d`, `r' = (A·R·A⁻¹)·r` (the turn about the
+  target's own origin, axes of the frame). The card shows the single
+  target's pose in that frame, `frame⁻¹ ∘ world`. Several targets: one
+  `Step::Batch` of `TargetPose`, one undo step. A backup target goes
+  through `ImportedCell::transform_targets` (the minimal text patch).
+- **Orthographic view** (`viewport::camera::Camera::orthographic`). Half
+  the view height is `distance · tan(fov/2)`, so the target's depth looks
+  the same size in both projections and switching does not jump; near is
+  `distance − 1.5 R` (may be negative: an orthographic camera sees behind
+  its eye point), depth 0..1 as the perspective matrix. Rays are parallel
+  to the view direction, from the pixel's point on the near plane.
+- **Tree rows click and drag**: in egui 0.38 a drag-only widget over a
+  clickable row takes a click from neither (the hit test prefers the
+  drag widget, which ignores clicks). Rows now sense click-and-drag on one
+  response: a click on the triangle area (or a double click) expands or
+  collapses, a click elsewhere selects, a drag moves.
+- **Sections** (`ProgramPath::section_of`): the moves between two
+  instructions or calls of a path (an I/O switch, a wait, a call ends a
+  section). "Speed for this section" gives each of them one speed; the
+  moves of other sections keep theirs.
+- **Process templates** (`openstation_app::process`). A template holds a
+  speed and zone per section role (`toolpath::Role`: Approach, Lead-in,
+  Process, Lead-out, Depart), the leads, overlap, approach/depart
+  distances, the outline's and the holes' directions, holes first or not,
+  instructions at the hook points, and a cut-speed table by thickness.
+  The library is a JSON file beside the settings (`processes.json`, the
+  same `jsonio`); verification runs keep it in memory. A path made with a
+  template carries a tag (template name, the role of every move, the plate
+  thickness; `.ostation` 4 key `process`, readers that do not know it
+  ignore it), so "Apply to its paths" re-applies changed section speeds;
+  stops and path ends keep `fine`.
+- **One-click plate** (`AppState::{plate_features, program_plate}`). The
+  face under the click: every edge curve of the part lying in the clicked
+  plane (within 0.05 mm + 10⁻⁵ of the thickness) is chained into closed
+  loops (`edge_loop`); the
+  largest loop by area is the outline, the others are holes; the
+  thickness is the part's extent along the face normal. Order: from the
+  robot's TCP, the nearest loop each time (holes first by default, so the
+  part does not move while its holes are cut), each loop started at its
+  point nearest where the last ended; leads on the scrap side (inside a
+  hole, outside the outline). After creating, the reach check runs and its
+  configuration suggestions are pinned (as Apply on the reach card). With
+  a controller backup open the same plan becomes a routine of the
+  backup's most used module, tool and work object (the Edges tool's
+  `create_multi_edge_path_in_backup`), the custom speed declared beside it
+  unless the task already has that name.
+- **Custom speeds**: a table speed that is not a predefined `vN` is written
+  as `CONST speeddata vCut<mm/s>[_<tenth>] := [v_tcp, v_ori, v_leax,
+  v_reax]` with `v_ori`, `v_leax`, `v_reax` copied from the predefined
+  `v100` of the RW 6 sysdata the simulator uses (only the TCP speed is
+  the table's). Code → Station keeps a declared speeddata's name and value
+  (`Program::speeds`) instead of the nearest predefined speed.
+- **A40 — ASSUMPTION**: the example plasma template's numbers — travel
+  v1000/z20, lead-in/out v20/z1, process v50/z1, arc lead-in 5 mm, line
+  lead-out 3 mm, 2 mm overlap, 30 mm approach/depart, outline clockwise and
+  holes counter-clockwise, `Set doTorch;` + `WaitTime 0.5;` before the
+  lead-in, `Reset doTorch;` after the lead-out, and the cut table 3 mm →
+  60, 6 → 40, 12 → 25, 25 → 12 mm/s — are placeholders chosen to make a
+  plausible program, NOT a cutter manufacturer's chart; the window says so
+  and the user is expected to put their cutter's values in. `doTorch` is a
+  name, not a signal of the user's I/O configuration. Clockwise outline /
+  counter-clockwise holes (seen from above the face) keeps the part on the
+  right of travel, the side usually given as the better cut edge with a
+  clockwise gas swirl — a common shop convention, not verified against a
+  cutter's manual here; it is a setting. Removal: a
+  user's cutter chart replaces the table (no code change needed).
+- Verification: unit tests (camera 10, align 6, process 6, codesync 6),
+  E2E SC-M2-12, screenshots with scripted pointer events (`--demo-menu
+  plate`: the window and a real click programming the STEP plate;
+  `platemenu`; `ortho`; `treetoggle`). A person using the mouse is
+  [UNVERIFIED] beyond the scripted events.
+
+## Tree selection, the Move window with previews, configuration previews, the Simulations manager, trace modes — 2026-12-14
+
+- **One selection for every tree** (`selection::{SelKey, tree_click}`,
+  `ui/treesel.rs`). The trees used to keep two selections (`tree_pick` for
+  the highlighted step, `AppState::selection` for Properties and 3D), and
+  only Ctrl worked on some rows. Now every row is a `SelKey` (object,
+  target, path, station move, backup routine, backup move, backup target);
+  each tree reports its rows in drawing order every frame, and the next
+  frame's click uses them: plain click = that row (the anchor), Ctrl =
+  toggle (the anchor moves), Shift = the rows between the anchor and the
+  click (the anchor stays), Ctrl+Shift = that range added. A range keeps
+  to the clicked row's kind (a Shift+click on a target does not take the
+  moves in between). A plain click on a move still focuses its target for
+  the gizmo; the selection is the move.
+- **Properties of everything selected**: a path or routine selected stands
+  for all its moves (`station_moves`, `backup_moves`) and targets (a
+  MoveC's circle point included). Speed, zone and MoveJ/MoveL go to all at
+  once; a combo shows the shared value or "(mixed)". A backup's J↔L change
+  is one minimal patch of the instruction keyword per move
+  (`ImportedCell::set_moves_kind`; MoveC and MoveAbsJ are left: their
+  arguments differ). MoveC rows of a station path keep their type (setting
+  a kind would drop the circle point).
+- **The Move window** (`align::{MoveItem, MoveChange, plan_move,
+  apply_move}`, `ui/movewin.rs`) replaces the target Position & offset
+  card, the multi-selection's world-offset grid and its tool-axis buttons,
+  and the backup target's pose fields and nudges; the Align window became
+  its second tab (with "the selection" as one more subject). The preview
+  and Apply run the same `plan_move`, so what the see-through copies show
+  is what Apply writes (SC-M7-12 asserts it). Station items are one
+  `Step::Batch`; backup targets are grouped by equal world motion, one
+  `transform_targets` edit per group (one for a rigid motion or an offset
+  in a shared frame). Parts keep their live placement fields in
+  Properties.
+- **See-through previews**: moved parts are drawn again at their new pose
+  with a translucent fill (the renderer's transparent pass; lines have no
+  alpha, so they are a light blue), with what hangs on them; targets get a
+  triad and a line from where they are. The preview robot draws each link
+  mesh at `base ∘ fk::link_transforms(joints)` and the tool on link 6, in
+  green; a configuration under the pointer sets it for the frame (panels
+  in separate OS windows draw after the 3D view, so last frame's value is
+  kept one more frame and a repaint asked). The station's
+  `station_conf_joints` solves the configuration nearest the current axes
+  (exact confdata match only). Auto-configure rows carry the axes they
+  arrive with (`arrives_joints`) and, when the model can stand so, the
+  written configuration's (`programmed_joints`).
+- **Simulations manager** (`ui/simman.rs`). One run plays at a time (one
+  robot): the active run is `last_sim` + `play_t`; up to six others wait
+  with their own position and rate, and a backup run's insights go with
+  it (activated again through `record_run`). Backup runs are computed on
+  threads, up to three at once (each job owns a snapshot of the build).
+  **Stop** of a computation drops its handle: the thread runs to its own
+  end (bounded by the run's instruction and time limits) and its result is
+  discarded — the virtual controller has no cancel hook, and adding one to
+  `virtual-controller::exec` crosses a crate boundary (CLAUDE.md: ask
+  first). A run finishing while another plays waits in the list.
+- **Trace modes** (`settings::TraceMode`, `trace = stay|fade|until_cleared`,
+  `trace_fade_s`): Stays (today's look), Fades (only the last N seconds
+  behind the tool, coloured toward the 3D background — lines have no
+  alpha), Until cleared (where the tool went is kept as world segments
+  across runs, at most 400 000). Clear trace: nothing drawn so far stays;
+  the trace starts again from the tool's time (in Stays: hidden until the
+  next run). A station edit still drops the active run (its trace no
+  longer matches) but keeps what Until cleared holds.
+- **Small details**: the glyph test now also reads every string literal of
+  the UI code (it found two "→" and a "✕" that showed as boxes; now "–"
+  and "×"); the backup ribbon's Auto-configure button reads "Configure"
+  (tooltip unchanged) so Export .tar is no longer cut off at 1600 px; the
+  plate tool draws the face's outline and numbered holes under the
+  pointer before the click.
+- No new dependency, no new domain assumption.
+- Verification: unit tests (selection 2, align 1, settings 1, simman 1,
+  imported 1 extended, i18n glyph test extended), E2E SC-M7-12, screenshots
+  (`--demo-menu movewin|confghost|treeshift|simman`, `--sample-cell --tab
+  run`). Hover previews and Shift/Ctrl clicks by a person's mouse are
+  [UNVERIFIED] (driven programmatically).
+
+## The OpenStation API (command engine), per-kind menus, background edits, arithmetic in fields — 2026-12-14 (b)
+
+- **One command engine** (`openstation_app::api`): a command is a `Call`
+  — a name and `key=value` arguments with a text form a person types
+  (`moves.set moves=Seam_1:2-5 speed=v500`). Each command is a `Spec`
+  (name, one line of help, its `Param`s, a handler) in one table
+  (`api/commands.rs`); `run` checks the arguments (unknown key, missing
+  value) before the handler runs, and the handler calls the same
+  `AppState` / `ImportedCell` functions the windows call, so every change
+  is one undo step as before. Names (`api/refs.rs`) are the station's or,
+  with a backup open, the backup's: lists, `*` wildcards, `@sel`, `@all`,
+  `path:…`, `wobj:…`, moves as `Path:2-5`. Values take arithmetic
+  (`calc`). Chosen over a typed Rust enum per command: one place lists a
+  command with its help and completion, adding one is one table entry,
+  and the text form is the same for the Command line, scripts and what
+  the windows log. Rust callers use `api::run` on an `AppAutomation`.
+- **The windows run commands too**: the right-click menus, the
+  multi-selection Properties, Repeat path, Duplicate and the Move
+  window's Apply build `Call`s and run them through `run_call` (shown in
+  the Command line); what a command cannot name (a point picked in 3D) is
+  applied directly as before. Not every older panel button goes through
+  the engine yet (the single-item editors call `AppState` directly); every
+  change they make has an engine command with the same effect except the
+  ones listed as open in progress.md.
+- **Window commands** (open a dialog, change the view) stay the shell's
+  `Command`s; the Command line runs them by their shortcut ids
+  (`view.top`; `ui.` prefix when an engine command shares the name).
+  Headless (`--script`, `--exec`) has no window: only engine commands.
+- **No socket server**: an API other processes can call while the window
+  is open (localhost) was not added — it needs a decision on who may
+  connect; scripts and the CLI cover automation for now.
+- **Background work** (`jobs::Progress`, `ui/tasks.rs`): a task runs on a
+  thread and returns a closure the window runs when it is done. A backup
+  command that can be long runs on a **clone** of the `ImportedCell`
+  (with the selection and the robot's axes) in a temporary `AppState`;
+  the clone takes the backup's place only when the backup's revision is
+  unchanged (else the result is dropped and the status says so). Other
+  backup commands wait (refused with "Wait for …", queued from the
+  Command line). Progress comes from `ImportedCell::set_progress`: the
+  target loops report steps, a rebuild reports its phase; Cancel is
+  checked between steps (nothing has changed then). Opening a backup and
+  reading a part file run in the background too; verification runs
+  (`--smoke`) do it at once.
+- **One edit for many backup targets**: `apply_move` used to group
+  targets by equal world motion — a turn about each target's own axes
+  gave one group (one patch set and one build) per target: 6.7 s for 100
+  targets in a release build. Now targets that share one motion are one
+  `transform_targets`, all others one `set_targets_world` (one patch set,
+  one build): 71 ms for 100, 0.5 s for 1200 in a debug test build.
+- **Repeat path for a backup** (`ImportedCell::repeat_routine`): the
+  routine's text and its targets' declarations copied with whole-word
+  renames (outside strings and comments), new names none of the words
+  written in any module; written in one patch set (declarations after the
+  module's robtargets, routines after the original, calls after the
+  original's in `main`), then the copies' poses in a second (their
+  declarations exist only then); the two history entries are squashed
+  into one undo step (`squash_history`). Duplicate with new targets is a
+  repeat of 2 at zero offset, not called anywhere; with the same targets
+  it is the routine pasted after itself. The station's Duplicate kept its
+  meaning (shared targets); "new targets" is a pattern of 2 at zero
+  offset.
+- **One menu per kind** (`ui/objmenu.rs`): path, move, target, work
+  object, part, module; used by both trees, the Browser and the 3D view
+  (`menu_for_keys` picks the menu when everything selected is of one
+  kind). A menu on a selected row acts on the selection of its kind.
+- **Align picks targets and work objects** under the pointer (10 px)
+  before a surface point, the station's and the backup's; the snap
+  preview rings it with its name.
+- **Arithmetic** (`calc`, own parser, no dependency): + − × ÷ % ^,
+  parentheses, `pi`, `e`, sqrt/abs/round/floor/ceil/min/max/hypot/exp and
+  trigonometry in degrees (the unit of every angle field); a unit after a
+  number (`mm`, `deg`, `°`) is ignored; nesting is limited (64) so a
+  pathological paste cannot exhaust the stack. Every `DragValue`/`Slider`
+  is made by `kit::num`/`kit::slider` with it as the parser; a test fails
+  when one is made directly.
+- No new dependency, no new assumption, no RAPID fact.
+
+## Speed: optimized launcher build, one edit for many, all cores; delete questions, Paste placed, plate alignment — 2026-12-15
+
+User: still too slow; deleting more than 50 targets took over two
+minutes, plate programs took long; progress for long work; delete of a
+path main calls should ask about its calls, the path and its targets;
+select a path's targets and the paths using a target; copy and paste
+everything, asking where it goes; plate programs with optional target
+alignment; every new feature in the command engine.
+
+- **Measured before changing** (throwaway probes, not committed; the
+  user's large backup, 996 targets, 240 KB of RAPID): a backup rebuild
+  is 0.46 s in the debug build the launcher ran and 0.06 s optimized —
+  the parser (chumsky) is ~30 ms of it optimized. Deleting 50 used
+  targets one at a time (each its own build): 22.8 s debug, 2.7 s
+  optimized; in one patch set: 0.46 s / 0.055 s. With the backup open no
+  frame of the optimized window took 12 ms (`--perf-log`); debug frames
+  12–40 ms, mostly the trees.
+- **The launcher starts the app optimized** (`openstation.cmd`,
+  `openstation.sh`: no command, `start`, `run` imply `--release`;
+  `--debug` opts out; build/test/check/smoke stay debug). A build
+  setting, no dependency. The first optimized build takes minutes
+  (dependencies), later ones under a minute (53 s here).
+- **One edit for many** (`imported/delete.rs`): `delete_targets(list,
+  with_moves)`, `delete_routines(list, calls, targets)`,
+  `remove_calls_to`, `reverse_routines` — one patch set, one build, one
+  undo step; `delete_target`/`delete_routine` are the one-item case.
+  A routine's "own" targets are those its moves use whose names appear
+  nowhere else in the task (word counts outside strings and comments:
+  the declaration only, besides the routine) — anything else named
+  elsewhere stays. Calls are the outline's call steps (`inspect::Step::
+  Call` spans), removed only when they have their lines to themselves.
+  The station's twins (`bulk.rs`): `delete_targets(ids, with_moves)`,
+  `delete_paths(list, calls, targets)` (main's call goes with a path;
+  other paths' calls only with `calls`), `remove_calls_to`,
+  `delete_objects` — one journal step each.
+- **Every backup edit command runs in the background** (`ui/tasks.rs`):
+  instead of a list of "long" commands, every command with `edits` runs
+  on the backup's clone except those that need the window or the
+  station (open, save, import, export, undo/redo, robot, selection,
+  object, simulate, paste, plate.program).
+- **All cores without a dependency**: `jobs::par_map` (std scoped
+  threads, results in order, a panicking chunk redone on the caller) for
+  the optimizer's turn map (one chained row per spin; 1200 points × 72
+  spins: 36 ms optimized on 12 cores) and the reach pre-check (one solve
+  per target). rayon was not added (it would be a new top-level
+  dependency; std covers it).
+- **`--perf-log file`** (`perf.rs`): named spans per frame (input,
+  menu+ribbon, panels by kind, viewport parts, windows); frames ≥ 12 ms
+  written with their parts. Off unless asked (one atomic load per span).
+- **Delete questions** (`ui/delete.rs`): a path with callers or own
+  targets asks three ticks (calls, path, own targets); a called path
+  cannot go while its calls stay; targets used by moves ask "with those
+  moves" or "only the unused ones". The answer is an engine command.
+- **What uses what**: `using:` in path and move references
+  (`select paths=using:pEdge`, `moves=using:@sel`); menus: Select its
+  targets (paths), Select paths / moves using it (targets).
+- **Paste placed** (`clipboard::PasteOptions`, `ui/pastewin.rs`): new or
+  shared targets; a world motion (identity; `to ∘ from⁻¹` for "from one
+  frame onto another"; `F ∘ offset ∘ F⁻¹` for an offset in frame F); new
+  station targets go into the "to" work object. Shared targets never
+  move (refused). A backup's targets are copied with the world pose of
+  the work object their moves use, so a pasted (not yet used, so written
+  in the world) declaration moves as it stood there; a routine with new
+  targets is the duplicate-with-new-targets of the routine of that name
+  in this backup, then its targets moved — squashed into one undo step.
+  The clip lives in `AppAutomation` (commands `copy`, `paste`), so it
+  outlives the station it came from. Ctrl+V opens the window (Enter
+  pastes; it remembers the answer); a backup's instruction lines paste
+  at once.
+- **Plate alignment** (`process::{TargetAlign, AlignX}`,
+  `program_plate_aligned`): tool X by the planner's orientation (along
+  the path, a fixed world direction, toward/away from the robot base
+  projected on the face), then a turn about each target's own Z, Y, X —
+  before the reach check pins configurations; the journal steps are
+  joined (`Journal::join_last`), a backup's edits squashed
+  (`ImportedCell::join_edits_since`). Geometry only: no claim about push
+  or drag angles of any process (the sign is stated as a turn about
+  tool Y).
+- Command engine: `copy`, `paste`, `path.uncall`, `plate.program`;
+  `target.delete … moves=`, `path.delete … calls= targets=` (backup
+  too), `path.reverse` of several backup routines in one edit,
+  `object.delete` one undo step.
+- No new dependency, no new assumption, no RAPID fact.
+
+## Stopping simulations, the local API, a self-contained Windows program, the transfer archive — 2026-12-15 (b)
+
+User (to the two open questions — a cancel hook inside the virtual
+controller, and an API other programs can call while the window is
+open): the choice was left to us; the main aim is to make creating
+programs for the robot as easy as possible for the user, without
+limiting the features the user can control.
+Also: after each successful build, put the most updated version of
+everything in an archive to move to another system and run it,
+cross-platform. Both questions are approved by this answer (it crosses
+into `virtual-controller`, a crate boundary CLAUDE.md asks about).
+
+- **Stop and progress in the virtual controller**
+  (`virtual_controller::exec::ExecOptions::{stop, progress_ms}`,
+  `exec::STOPPED`): an `Arc<AtomicBool>` checked at every instruction (in
+  the existing instruction budget) ends the run with the error `stopped`,
+  the report holding what ran; an `Arc<AtomicU64>` gets the virtual time
+  in ms. Both `None` by default: nothing changes for other callers. Used
+  by backup runs (`SimJob::{stop_flag, progress}`: Simulations ▸ Stop and
+  Stop all end the computation instead of abandoning it; each row shows
+  the robot time reached) and by the station's Simulate, which now runs in
+  the background (`program::run_source` with `RunControls`; the task bar
+  shows the robot time, Cancel stops it). A long motion plan between two
+  instructions is not interruptible (rare; the next instruction stops it).
+- **The local API** (`openstation_app::server`): TCP on 127.0.0.1 only
+  (non-loopback peers closed), a line protocol — first line `token <key>`,
+  then one line of commands in the API's text form per request, one JSON
+  line back (`ok`, `message`, `rows`). Off by default (Edit ▸ Preferences ▸
+  Automation; port 47815, kept in settings). The key: 128 bits from the
+  standard library's randomly keyed hasher (OS-seeded) + time + pid, new
+  each start, compared in constant time; written with the port to
+  `api.txt` beside the settings (removed when the server stops). Why a
+  key: localhost is reachable by every local process and by web pages in
+  a browser (they can POST to 127.0.0.1); an HTTP request's first line is
+  never the key, so it is turned away before anything runs (tested). Why
+  not HTTP/JSON-RPC: no dependency, trivially scriptable (Python
+  `socket`), one command language with the Command line. Commands run on
+  the window's thread through `run_call` (shown in the Command line, one
+  undo step); headless `openstation-app --serve [port]` serves an empty
+  station. Client: `scripts/openstation_client.py` (standard library
+  only). No new dependency.
+- **A self-contained Windows program**: `.cargo/config.toml` in the
+  checkout links the C runtime statically for `x86_64-pc-windows-msvc`
+  (`-C target-feature=+crt-static`). Before, the optimized exe imported
+  `VCRUNTIME140.dll`, which a fresh Windows PC may not have; now it needs
+  nothing installed. Cargo merges this with the linker settings setup
+  writes in `~/.cargo/config.toml` (the xwin kit has `libcmt.lib`,
+  `libvcruntime.lib`, `libucrt.lib`; Visual Studio Build Tools have them
+  too). One full rebuild of both profiles after the change. Other targets
+  are untouched.
+- **The transfer archive** (`openstation.cmd pack`, `openstation.sh
+  pack`, and automatically after every successful build of the app —
+  start, run, build, smoke; `OPENSTATION_NO_PACK=1` skips):
+  `dist/OpenStation-transfer.zip` on Windows (.NET `ZipArchive`: forward
+  slashes, `.sh`/`.py` with LF; Windows PowerShell 5.1's
+  `Compress-Archive` writes backslashes, which other systems read as file
+  names) and `.tar.gz` from `openstation.sh` (keeps exec bits). Contents:
+  what git tracks plus new files it does not ignore (private samples,
+  build output, archives excluded), the optimized program of the building
+  system under `bin/<system>/`, and a generated `TRANSFER.md` (version,
+  commit, how to run on each system). Skipped when nothing is newer than
+  the archive. `--offline-sources` adds `cargo vendor` output (measured:
+  429 crates, 22 k files, 468 MB) and a `.cargo/config.toml` that uses it,
+  for computers without internet — not by default (size, time).
+- `--api PORT` / `--api-file PATH` (verification): the window serves the
+  API for one run without changing the preference; a `--smoke-shot`
+  waits until a client's commands are done.
+- No new dependency, no new assumption, no RAPID fact.
+
+## Everything selected acted on, patterns with copies left out, one Rename, mouse modes, tidier Properties — 2026-12-17
+
+User: right-click ▸ Select its targets must really select them so their
+properties can be changed (they could only be edited after a box
+selection); Repeat path should let copies be left out, seen from above;
+a unified rename for paths, targets and the rest; dragging several paths
+onto main made one call; such mistakes must never happen for other
+features either; every feature in the command engine (a rule); more panning /
+zooming / turning modes, choosing the best; a tidier right pane without
+losing features.
+
+- **Selection after a command**: `select …` now ends in the same
+  synchronisation a box selection uses (`apply_selection_sync`), so one
+  thing is focused and several are the multi-selection Properties edits.
+  The old path focused the first target only.
+- **Lists everywhere, one edit**: drags carry every selected path, target
+  or move (`TreeDrag::{Paths, Targets}`, `CellDrag::{Routines, Targets}`,
+  ordered as the tree shows them) and run engine commands; `path.call
+  to=` and `path.add target=` take lists (station: one
+  `insert_steps`, one undo step; backup: `insert_calls` /
+  `insert_target_moves`, one patch and one build); new `steps.move` and
+  `moves.move` (move or copy); several backup routines copy and paste as
+  `CellClip::Routines` (pasted one after another, joined into one undo
+  step, all taken back if one fails). A command that needs one thing
+  (`robot.to`) refuses a list naming several. A path is never made to
+  call itself (left out, reported).
+- **Pattern copies left out**: `workflow::Pattern::skip` (0-based `(a,
+  b)`; the original always stays), `path.repeat … skip=a:b,…` (1-based,
+  within the box). The Repeat window draws the instances from above
+  (step A and B's X/Y; a schematic grid when they coincide from above);
+  a click toggles a copy.
+- **Rename** (`openstation_app::rename`, `ui/rename.rs`, F2, command
+  `rename name= to=`): a station path (`rename_path`, its calls follow),
+  target and work object (RAPID identifier rules, unique), part or
+  obstacle (any non-empty unique name) — new journal steps
+  `TargetName` / `ObjectName`; a backup's routine, target or work object
+  renamed as a whole word in every module (`ImportedCell::rename`;
+  strings and `!` comments untouched; identifier check; name in use
+  refused), one apply and one build. RAPID's identifier rule is the one
+  already verified (A2).
+- **Mouse modes** (`settings::NavMode`, `ui/navigation.rs`): Standard
+  (unchanged default), Middle button turns (SolidWorks style), Ctrl and
+  Ctrl+Shift with the left button, Middle button turns with Shift+middle
+  panning, Alt with the mouse buttons; turning about the point under the
+  pointer (`Camera::orbit_about`, the point stays on its pixel —
+  unit-tested; marked while turning), zoom toward the pointer, inverted
+  wheel; `settings.navigation`. The SolidWorks mapping was checked against
+  SolidWorks' own online help (middle-drag rotates, Ctrl+middle pans,
+  Shift+middle zooms). **No preset is named after RobotStudio**: ABB's
+  documentation could not be fetched here (403) and no reliable second
+  source was found, so its mapping is not claimed; the modes are named by
+  their buttons. The best default, as asked: Standard stays (no user's habits
+  broken); turning about the pointer is on by default because it keeps
+  the part under the cursor in view.
+- **Tidier Properties**: cards (kind, name, Rename… on top; a short
+  property table; actions) for backup targets, routines, work objects and
+  moves and for station parts and targets; less used sections
+  (configurations, holes, display, auto-configure) start closed with
+  their explanation on the header's hover; Scale presets moved into a
+  Units menu; Delete… on a station target always asks. The 3D part menu
+  lost its repeated entries (one Program a plate, on the face clicked).
+  Preferences scrolls (`min_scrolled_height`) and puts short choices in
+  rows.
+- No new dependency, no new assumption, no RAPID fact beyond A2.
+
+## Clear 3D lines and a measuring tool — 2026-12-17 (b)
+
+User: lines, targets and paths were hard to see — make every 3D line's
+stroke customizable in Preferences, with preset thicknesses and colours on
+the View tab, the selected thing bold; and a fully fledged measuring
+tool: units switched by hotkeys, measurements relative to any user frame
+(default: the station's own), scaling relative to a frame's axes, impressive overall.
+
+- **Why the lines were hard to see**: they were drawn with wgpu's
+  `LineList` topology, which is always one pixel wide (wide lines are not
+  portable in WebGPU). Now every line is an instanced screen-space band
+  (two triangles per segment, `render/mod.rs`, `scene.wgsl`), as wide as
+  its **pen** says, with an optional outline (halo) drawn under it and a
+  separate pass for what lies behind solids (hidden / dimmed / shown per
+  pen). No new dependency.
+- **Pens and roles** (`openstation_app::look`): 14 pens set the width and
+  "behind solids" (Grid, World axes, Frames, Targets, Paths, Selected,
+  Under the pointer, Previews, Tool trace, Measurements, Reach and boxes,
+  Check marks, Tool and running move, Part edges); 18 colour roles set the
+  colour (MoveJ/L/C, trace, axes, grid …). A weight (0.7×, 1×, 1.5×, 2.2×)
+  multiplies every width; widths are clamped to 0.5–12 screen points.
+  Colour sets: Standard (the default), Vivid, Colour-blind safe
+  (the Okabe–Ito palette: Okabe & Ito, "Color Universal Design",
+  2002/2008), Print (darker, for the light theme; Auto picks it there).
+  The selected path/target/frame uses the Selected pen (3.8 pt default)
+  and is drawn after the rest. Kept in the per-user settings file as
+  `lines.*` lines; one global (`look::sync` each frame, a generation
+  counter) feeds the renderer and the overlays.
+- **Measuring** (`openstation_app::measure`, `ui/measurewin.rs`): seven
+  kinds (distance, chain, angle, circle, point, frame to frame,
+  clearance). Points are anchored — a free point, a point on a part (kept
+  in the part's frame so it follows the part), or a whole frame (target,
+  work object, part, robot base, TCP) — so kept measurements are read
+  again from the live station every frame. Readings are in a chosen frame:
+  `measure.frame` (none → the station's **work frame**, new
+  `AppState::work_frame`, the frame teaching already used — one default
+  for both, as the user asked). Frame to frame gives the turn as Z-Y-X
+  Euler angles (glam's `EulerRot::ZYX`) and the total turn.
+  Clearance is the nearest point over the part's triangles (Ericson,
+  "Real-Time Collision Detection", §5.1.5), cached per frame in the
+  window. A closed chain's area is Newell's (half the length of the sum
+  of edge cross products: right for any planar polygon, a best-fit for a
+  bent one). A circle through three points is the circumcircle; an exact
+  hole is the CAD circle (STEP/SAT) nearest the click.
+- **Units**: mm, cm, m, in (25.4 mm exactly), ft (304.8 mm exactly), µm;
+  degrees or radians; decimals per unit unless set. Only the display
+  changes: typed numbers in the rest of the program stay millimetres and
+  degrees (the engine's contract). Kept in the settings as `measure.*`.
+- **Scaling** (`AppState::scale_items`, command `scale`): about a fixed
+  point along a frame's axes. A part's mesh is scaled in its own frame:
+  per-axis factors only when its axes lie along the frame's (otherwise
+  the result would be sheared, which a part pose cannot hold) — refused
+  with the reason, uniform always allowed. Exact circles are kept when
+  they stay circles (`CircleFeature::scaled`) and dropped otherwise
+  (reported). Work objects and targets move (their orientation kept);
+  parents before children so nothing moves twice; one `Step::Batch`. A
+  backup's targets: one `set_targets_world` edit, one build.
+- **Saved with the station**: optional keys `work_frame`, `measures`
+  (each kept measurement as its `measure` command text) and
+  `measure_frame` in the `.ostation`; older files read unchanged, no
+  version bump (a newer file opened by an older build ignores them).
+- **UI rules kept**: every window action runs an engine command
+  (`view.lines`, `measure`, `measure.*`, `frame.work`, `scale`); the
+  Preferences sliders keep a draft while dragged and commit through the
+  engine on release (one settings write). `#` starts a comment in a
+  command, so colours are typed `ff8800` or quoted.
+- **Ribbon room**: the Geometry tab overflowed at 1600 px with the new
+  group, so its View group left (the View tab has it) and Measure is one
+  large button; the kinds are in the window and in the 3D right-click
+  ▸ Measure menu.
+- No new dependency, no RAPID or robot fact.
+
+## Rename in place and many at once, with the targets of the paths — 2026-12-18
+
+User: rename by a slow second click on a tree row's name; rename many
+selected things at once from a template with prefixes and suffixes,
+iterating through them; rename sub-items too (several paths, and the move
+instructions inside them); research it; keep the command engine complete.
+
+- **Research** (how others do it):
+  - Windows Explorer's slow click: a click on an item that is already
+    selected starts renaming only when no other click comes within the
+    double-click time (Raymond Chen, *The Old New Thing*,
+    devblogs.microsoft.com/oldnewthing); Tab / Shift+Tab while renaming
+    commits and moves to the next / previous file (winaero.com, "Rename
+    files consecutively with Tab key in File Explorer").
+  - PowerToys PowerRename (learn.microsoft.com/windows/powertoys/
+    powerrename): find/replace on names, a counter with start, increment
+    and padding.
+  - RobotStudio: users ask for renaming targets with a start number and
+    increment and find it limited (forums.robotstudio.com "small feature
+    request"; tech-community.robotics.abb.com "Rename targets in one
+    rutine"); a known add-in renames a path's `Target_xxx` to `pxxx`
+    ("Puime's AddIn 4.0"). Renaming targets *through* the paths that use
+    them is the missing piece; we do that.
+- **In place** (`ui/inline_rename.rs`): the trees call one hook after each
+  renamable row. A plain click on the name of the row(s) standing for the
+  one selected thing starts a wait of egui's double-click time
+  (`InputOptions::max_double_click_delay`, 0.3 s, at least 0.25 s); any
+  other press, a drag, or a selection change cancels it; a double-click
+  never starts it. The field is drawn over the label on the row that was
+  clicked (its egui id: a path shown both at its place and as a call opens
+  where it was clicked). Esc is handled before the keyboard shortcuts and
+  consumed (egui drops a field's focus on Esc at the start of the frame,
+  so the shortcut for Esc would otherwise also clear the selection). Focus
+  is followed by the field's id in egui's memory, not `Response::
+  has_focus`, which in egui 0.38 is also false while the OS window lacks
+  the keyboard (found with the scripted run: Tab was missed). Commits run
+  the engine's `rename` through the command queue (a backup's in the
+  background, queued behind a running edit).
+- **A move is renamed by its target**: a RAPID move instruction has no
+  name of its own (`MoveL p10, v100, z1, tool0`); what the tree shows for
+  a move is its target. Renaming a move renames that target, and every
+  move to it follows. A backup move without a named target (an inline
+  expression) has nothing to rename and says so.
+- **One check for every way in** (`rename::name_problem`): empty; a RAPID
+  name (letter, then letters/digits/`_`, at most 32 — the existing
+  `program::check_ident`); not a reserved word (`rapid_core::lexer::Kw`,
+  verified list); not the name of a RobotWare 6 instruction, function or
+  data type (`rapid_core::target::rw6_catalog`, manual 3HAC050917-001) —
+  **an OpenStation choice, not a cited RAPID rule**, so a target is never
+  called `MoveL` or `Offs`; paths and routines are not called `main`, and
+  a backup's `main` keeps its name; not in use (a station's paths, targets
+  and objects; a backup's every word, as before) unless this batch renames
+  that name away; not given twice in the batch. The single `rename
+  name= to=` now goes through the same plan (before, a path could be
+  renamed to `MoveL`).
+- **Many at once** (`rename::{Pattern, Batch, Plan}`): Find/Replace on the
+  name first (ASCII capitals ignored unless asked), then the template's
+  tokens `{name}` `{num}` (the digits the name ends with) `{n}` `{n:K}`
+  (K ≤ 12) `{path}` (a path's own new name; a target's: the new name of
+  the path it is renamed for) `{wobj}`, then prefix and suffix; an unknown
+  token or an unclosed brace is an error before anything is planned.
+  Targets of the paths named: in the order their moves first use them,
+  each once (the first path wins), the counter starting again in each
+  path unless asked (`each=false`); the preview notes the other paths that
+  use a renamed target (their moves follow).
+- **Applying**: nothing changes while any row has a problem. A station's
+  renames are simultaneous — path names by index and calls remapped
+  through one old→new map, so swaps work — recorded as one `Step::Batch`
+  (the program before, then each target's and object's old name). A
+  backup's: `ImportedCell::rename_many` validates all pairs, builds one
+  whole-word map and patches every module in one pass (one edit, one
+  build, one undo step); `rename` is now that with one pair. 1 200 targets
+  of a routine: 0.96 s in the debug test build, 0.117 s optimized, one build.
+- **Engine**: `rename` takes `name=` lists, `*` patterns, `@sel`, moves
+  (`Path:1-3`), `path:P` / `wobj:W` (their targets); `to=A,B,C` or
+  `template=` `prefix=` `suffix=` `find=` `replace=` `case=` `start=`
+  `step=` `digits=`; `targets=` `tstart=` `tstep=` `tdigits=` `each=`;
+  `dry=true` lists `old -> new` rows with problems and notes. The Rename
+  window's preview is `api::rename_preview` on the very call the window
+  sends (with the names in use gathered once per program state), so the
+  window and the command can never disagree.
+- No new dependency.
+
+## ADR-013: AI assistant, MCP server and extensions (M8) — 2026-12-21
+
+**Status:** approved by the user on 2026-12-21: the scope, the crate-map change and the acceptance criteria in [milestones/m8-ai.md](milestones/m8-ai.md). architecture.md is updated to match.
+
+**Context.** The user asked for three things:
+- a harness that connects OpenStation to any LLM provider, with conventional and modern authentication, compaction, context control and usage control;
+- a way for users to develop the features they need inside OpenStation, in a Developer section switched on in Preferences;
+- an MCP server so other AI apps can build robot programs in the station, fully practical and asking the user when input is needed.
+
+**Decisions (the user's answers, 2026-12-21).**
+- **Building features**: extensions first, then a source mode.
+- **Extension language**: Python. The user asked for the easiest option for extension authors and lifted the constraints of this build PC.
+  - Engineers and AI models know Python best, and its libraries (numpy, scipy, openpyxl) are what extension authors want. It is also the norm for CAD and robotics extensibility (Blender, FreeCAD, RoboDK, Rhino).
+  - Extensions run as separate processes speaking JSON-RPC to OpenStation through an SDK, so a crash cannot take OpenStation down. KiCad's move to an out-of-process plugin API was for the same reason.
+  - Considered and set aside:
+    - Rhai: AI models write it less reliably.
+    - JavaScript (Boa): larger, and less familiar to robot engineers than Python.
+    - Starlark: not real Python, so no libraries.
+    - CPython embedded in the process: no sandbox, a crash takes the app down, and it ties OpenStation to one Python version.
+- **Python runtime**: managed by OpenStation with `uv`. The user approved the PSF licence of the runtime, which is outside the MIT/Apache/BSD/ISC/Zlib list. It is not linked; it is downloaded like the build tools.
+- **MCP**:
+  - It works on the open window, else a headless instance.
+  - This computer only: stdio, and loopback HTTP with the local-API key and an `Origin` check.
+  - Both spec generations: 2026-07-28 (stateless) and 2025-06-18 / 2025-11-25 (`initialize`).
+  - Questions go through the client's input request, then the window, then text.
+- **Providers**: all kinds. **Secrets**: the OS credential store.
+- **Permissions**: Plan / Ask / Auto, default Ask, with an always-ask list. The same rules cover the assistant, MCP clients and extensions.
+- **Data to cloud providers**: sent freely (the user's decision), with a per-chat sent-data log.
+- **Usage**: token and money budgets, with a dated, editable price table. No IT policy file.
+- **Placement**: new milestone M8, worked now while the M2–M7 open items stay open. The user approved working it out of roadmap order.
+
+**Architecture (approved).**
+- Two new UI-agnostic crates, with no rendering dependency:
+  - `ai-core`: providers, wire formats, authentication, HTTP, streaming, context, compaction, usage, secrets.
+  - `mcp`: JSON-RPC 2.0, MCP server and client, transports.
+- The station tool layer, the assistant session and the extension host live in `openstation-app`, which owns `AppState` and the command engine. Dependency direction is unchanged.
+- **Offline-first**: network is also used for AI providers, but only when the user switches the assistant on. With it and MCP off, OpenStation opens no network connection, and that is tested.
+
+**Dependencies (planned; a justification line is added when each is added).**
+- `serde_json` (MIT/Apache), direct.
+- **Windows HTTPS through WinHTTP** in the existing `windows-sys`. There is no new crate, and company proxies (PAC/WPAD, NTLM/Kerberos proxy sign-in) and company root certificates work as they do in the browser. A Rust TLS stack would not handle authenticated proxies.
+- **macOS/Linux HTTPS**: `ureq` + `rustls` + `rustls-platform-verifier`.
+- **Secrets**: `keyring` for macOS/Linux; Windows Credential Manager through `windows-sys`.
+- **Not taken**:
+  - `tokio`/`rmcp`: OpenStation runs on std threads, and an own MCP layer keeps both spec generations.
+  - Markdown or tokenizer crates.
+  - An RSA crate: Google service accounts go through a token helper.
+
+**Facts to verify when building** (references.md policy):
+- every provider endpoint and field, every auth flow, and the MCP spec text;
+- Sign in with ChatGPT eligibility for an open-source desktop app (documented for open-source apps; untried);
+- that Claude subscription sign-in is reserved for Anthropic's own apps (reported February 2026), checked on Anthropic's page before the UI says so;
+- prices and context windows, shipped dated with sources.
+
+**Sources.**
+- MCP changelog 2026-07-28: https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/changelog.mdx
+- Sign in with ChatGPT: https://developers.openai.com/siwc/quickstart
+- Claude subscription sign-in in third-party apps (reported): https://winbuzzer.com/2026/02/19/anthropic-bans-claude-subscription-oauth-in-third-party-apps-xcxwbn/
+
+## M8 stage 1: the station tool layer and the MCP server — 2026-12-21
+
+Built to ADR-013, verified against the MCP specification texts of 2026-07-28 and 2025-11-25 (pages read 2026-12-21; see the sources in [milestones/m8-ai.md](milestones/m8-ai.md)).
+
+- **New crate `mcp`** (UI-agnostic; depends only on `serde_json`). It holds JSON-RPC, the protocol for both generations, the stdio and HTTP transports, base64, and SHA-256/HMAC.
+  - **Dependency: `serde_json`** (MIT OR Apache-2.0), direct in `mcp` and `openstation-app`. MCP and AI applications' settings files are deep, varied JSON. It was already in the build through gltf. No new crate entered `Cargo.lock`.
+- **Versions.** 2026-07-28 requests are recognised by `_meta["io.modelcontextprotocol/protocolVersion"]`. Anything else belongs to the 2025 handshake.
+  - `initialize` answers the client's version when it is 2025-11-25, 2025-06-18 or 2025-03-26, and otherwise the newest of those (the 2025 specs: answer another version, not an error).
+  - `server/discover` lists only 2026-07-28 in `supportedVersions`. The −32022 error lists all four.
+- **Questions across rounds.** A 2026 client retrying after `input_required` sends only that round's `inputResponses`, so the answers of earlier rounds go back as `requestState`.
+  - The spec says the server must check it, so it is HMAC-SHA-256 signed, under a key made fresh each run.
+  - SHA-256 is written again in `mcp` (the `backup` crate has its own): a UI-agnostic protocol crate does not depend on the backup crate. Both are checked against FIPS 180-4 vectors.
+- **Tool names.** Engine commands become tools with `.` and `-` turned into `_` (`path.from-targets` → `path_from_targets`). Dots are allowed by MCP, but AI providers' tool APIs commonly allow only letters, digits, `_` and `-`.
+  - Every tool has an output schema, so every result carries `structuredContent`: `ok`, `command`, `message`, `rows`, `changes`, `applied`, `preview`.
+  - `mcp.*` commands are not offered, so a client cannot raise its own permissions.
+- **Changes are tried on a copy.** `AppState::scratch` copies the station, program, backup and journal (`RobotInstance` became `Clone`). The difference is listed: moves grouped by the same offset and turn, new and deleted things, paths, module texts, the robot. It does not touch the user's redo history, unlike running and undoing the change.
+  - A preview kept for `apply` carries a fingerprint of the station. If the station changed since, `apply` refuses.
+  - In headless Ask mode, calling `apply` on a preview is the user's consent: the client showed the preview first.
+- **Always asks, in every mode:** `open`, `save`, `import`, `station.new`, `export.*`, `measure.export`. They are not tried on a copy. Plan refuses them.
+- **Unknown names.** The engine's `ApiError` gained `unknown`, set where a name names nothing. The tool layer turns it into "which did you mean?", with the names alike, ranked by `agent::fuzzy`:
+  - the same letters and digits;
+  - one name containing the other;
+  - shared words, split at case, digits and punctuation;
+  - edit distance with neighbour swaps (optimal string alignment).
+- **Face frames** (`faces.rs`). `Part.top`, `Part.bottom`, `Part.±x`, `Part.±y`, `Part.center`, `Part.largest` are frames computed from the part's mesh in world coordinates.
+  - A side is the outermost flat region facing that world direction: normals within ~5°, on the farthest plane within max(0.5 mm, 1e-4 × the part's diagonal).
+  - The frame sits at the area-weighted centre, Z along the outward normal, X along the part's X laid onto the face.
+  - `refs::frame` accepts them wherever a frame is taken (`align to=`, `place frame=`, `move frame=`). An exact name always wins, so a name with a dot still works.
+- **The window's port.** MCP shares the local API's port and key.
+  - A connection that sends `mcp` after the key speaks MCP over lines: that is what `openstation-app --mcp` forwards to.
+  - `POST /mcp` with `Authorization: Bearer <key>` is Streamable HTTP.
+  - Behaviour change: any other HTTP request on the port now gets an HTTP 404, where it used to get a JSON line. Nothing reaches the window either way (`local_api_stop.rs` checks both, with MCP off and on).
+  - Turning MCP on starts the local API server if it was off. The line commands then also answer holders of the key, which is the same trust: the key file.
+- **Questions to a 2025 client over HTTP** are not carried: there is no server stream, and the spec's server-to-client requests travel on SSE. The window asks instead, or the text fallback does. On stdio, 2025 clients get `elicitation/create` (form mode named only for 2025-11-25).
+- **`view`** crops the window's screenshot to the 3D view and shrinks it to at most 1 024 px (mean of the covered pixels).
+  - It is encoded by a new compressing PNG writer (`shot::encode_png_small`): rows filtered None/Sub/Up, then fixed-Huffman deflate with LZ77 (RFC 1951). A 760 × 801 view went from 2.4 MB to 235 KB.
+  - A test inflates it back to the pixels.
+  - Headless has no renderer, so `view` says so (an offscreen render is open work).
+- **Adding OpenStation to AI applications** (`mcp.setup`). Formats were read from each application's documentation on 2026-12-21:
+  - Claude Code: `claude mcp add --transport stdio --scope user openstation -- <exe> --mcp`, shown to run.
+  - Claude Desktop: `claude_desktop_config.json`, under `mcpServers`.
+  - VS Code with GitHub Copilot: `~/.copilot/mcp-config.json` (or `$COPILOT_HOME`), under `mcpServers` with `type: stdio`.
+  - Codex: `~/.codex/config.toml`, `[mcp_servers.openstation]`.
+  - Cursor: its documentation URL redirected to an unrelated host, so its entry is shown, not written [UNVERIFIED].
+  - Writing keeps every other setting. It is two clicks (*Write its settings*, then confirm) and is never offered to AI clients.
+- **Sources read 2026-12-21:**
+  - https://code.claude.com/docs/en/mcp
+  - https://modelcontextprotocol.io/docs/develop/connect-local-servers
+  - https://code.visualstudio.com/docs/agents/reference/mcp-configuration
+  - https://learn.chatgpt.com/docs/extend/mcp?surface=cli (the Codex MCP page's redirect)
+
+## Microsoft Copilot as an MCP client — 2026-12-21
+
+The user asked for a Microsoft Copilot section. Microsoft's pages, read 2026-12-21, show several routes, and only some reach a local stdio server.
+
+- **GitHub Copilot, VS Code and CLI**: `~/.copilot/mcp-config.json` (or `$COPILOT_HOME`), under `mcpServers`, `type: stdio`. This was already offered as "VS Code (GitHub Copilot)"; it is now listed as "GitHub Copilot (VS Code, CLI)" (id `github-copilot`, `vscode` still accepted).
+- **GitHub Copilot in Visual Studio** (2026, or 2022 17.14+): `%USERPROFILE%\.mcp.json`, under `servers`. Microsoft's page shows `servers`, but its text also speaks of "an array of server objects … `transport`", which contradicts the example. The entry follows the example: `{"type": "stdio", "command", "args"}` [UNVERIFIED in Visual Studio].
+- **Windows on-device agent registry (ODR).**
+  - Hosts listed by Microsoft: GitHub Copilot agent mode in Visual Studio and VS Code, Windows' Settings and File Explorer connectors, Microsoft Agent Framework. Microsoft Copilot and Microsoft 365 Copilot are not listed.
+  - A local server is registered with `odr.exe mcp add <MCPB manifest.json>`. It needs Windows build 26220.7262 or later, and the pages mark it pre-release.
+  - Directly installed (unpackaged) servers run only when the user turns on Settings > System > Advanced > AI components > *Reduce protections for agent connectors*. Contained servers must be MSIX-packaged.
+  - Windows needs `_meta["com.microsoft.windows"].static_responses` with `initialize` and `tools/list`, and the manifest's `name` and `version` must match the server's answers.
+  - OpenStation therefore writes an MCPB 0.3 binary manifest (`server.mcp_config.command` = the program's absolute path, `args: ["--mcp"]`) beside its settings (`mcp-bundle\manifest.json`). It fills `static_responses` with the server's own answers, produced by the same protocol code, so they match. On the user's confirming click it runs `odr.exe mcp add`.
+  - The MCPB spec gives no rule on an absolute command path outside a bundle, so this is an ASSUMPTION. `odr.exe` is not on this PC, so registration is [UNVERIFIED]. Whether a contained or unprotected ODR server can reach the window's 127.0.0.1 port is not stated by Microsoft [UNVERIFIED]; headless mode works without it.
+- **Microsoft 365 Copilot and Copilot Studio**: "a working MCP server with a publicly accessible HTTPS endpoint"; Copilot Studio takes a server URL, Streamable HTTP. OpenStation's MCP stays on this computer (the user's decision, ADR-013), so these are shown with why, not offered.
+- **Consumer Microsoft Copilot**: no official page found that lets users add their own MCP servers. It is not offered.
+- **Sources (read 2026-12-21):**
+  - https://learn.microsoft.com/en-us/windows/ai/mcp/overview
+  - https://learn.microsoft.com/en-us/windows/ai/mcp/odr-tool
+  - https://learn.microsoft.com/en-us/windows/ai/mcp/servers/mcp-manual
+  - https://learn.microsoft.com/en-us/windows/ai/mcp/servers/mcp-server-overview
+  - https://learn.microsoft.com/en-us/windows/ai/mcp/servers/mcp-containment
+  - https://learn.microsoft.com/en-us/windows/ai/mcp/servers/mcp-mcpb
+  - https://github.com/modelcontextprotocol/mcpb/blob/main/MANIFEST.md
+  - https://learn.microsoft.com/en-us/visualstudio/ide/mcp-servers
+  - https://learn.microsoft.com/en-us/microsoft-copilot-studio/mcp-add-existing-server-to-agent
+  - https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/plugin-type-mcp-servers
+  - https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/configure-plugin-mcp-servers
+- **Update, same day: Microsoft 365 Copilot and Copilot Studio removed.** The user asked to remove them unless there is a workaround. The only one is to expose OpenStation's MCP server on the internet through a tunnel (dev tunnels and the like), with a published Microsoft 365 plugin or agent pointing at it. That contradicts the user's ADR-013 decision to keep the server on this computer only, so the entry is gone. `mcp.setup client=microsoft-365` no longer exists.
+
+## M8 stage 2: the assistant and its providers — 2026-12-21
+
+Built to ADR-013 on the user's request to continue developing the harness and the assistant integration, researching and choosing the best approaches.
+
+- **New crate `ai-core`** (UI-agnostic): wire formats, streaming (SSE), sign-in, keys, retries, context estimates, compaction requests, usage, prices and budgets.
+  - **Dependencies:** `serde_json` (already in the build) and, on Windows, the `windows-sys` 0.61 the app already uses (ADR-012) with the features `Win32_Networking_WinHttp` and `Win32_Security_Credentials`. No new crate entered `Cargo.lock`.
+  - **`unsafe`:** the WinHTTP and Credential Manager calls are FFI. Each block has a `SAFETY:` note (buffers sized by the API's own answer, handles closed by a guard).
+- **Our own wire formats, no SDKs.** There is no official Rust SDK for any of these providers, and a C compiler is not available on this PC. Four formats cover every preset:
+  - Anthropic Messages (`anthropic-version: 2026-10-21`): adaptive thinking shown as summaries, `output_config.effort`, top-level `cache_control`, `eager_input_streaming` on tools, and server-side `fallbacks: "default"` with the `server-side-fallback-2026-07-01` beta for the models that take it. No `temperature` (refused on this API version) and no forced `tool_choice` (refused by the current models).
+  - OpenAI Responses (`store: false`): stateless; reasoning items come back with `encrypted_content` and are sent back as they came.
+  - OpenAI Chat Completions: for OpenAI-compatible servers (Ollama, LM Studio, OpenRouter, company gateways). `max_completion_tokens` for OpenAI itself, `max_tokens` for the rest. A tool result's picture goes in a user message after it, because tool messages are text only.
+  - Gemini `streamGenerateContent?alt=sse`: `thoughtSignature` stays in the part it came with. Google now recommends its Interactions API for new work, but `generateContent` is still supported and its function-calling replay is documented, so stage 2 uses it.
+- **HTTPS through WinHTTP.** Windows handles the proxy, PAC files, company proxies that sign in, and company root certificates. Local servers (`localhost`, `127.0.0.1`, `::1`) skip the proxy. macOS and Linux get a transport in stage 3; until then `ai_core::http::system()` there answers "not available on this system".
+- **Keys:** in Windows Credential Manager (generic credentials, `OpenStation/ai/<provider>`, kept on this computer), from an environment variable, or from a token command whose answer is kept for its time-to-live. For example, `ant auth print-credentials --access-token` signs in with the Claude Console without a key. A command's token is forgotten after a 401 or 403.
+  - Keys are never in settings, chats, logs or the transfer archive. `key=`, `token=`, `secret=`, `password=` and `api_key=` show as `••••` in the Command line and its history.
+- **Retries:** at most 4, for 408, 409, 429, 500, 502, 503, 504, 529, a dropped connection or an "overloaded" event, and only before anything was shown.
+  - The wait is OpenAI's `Retry-After-Ms`, else `Retry-After` (at most 60 s), else 1, 2, 4, 8 s.
+  - `x-should-retry: false` and money 429s (quota, billing, credit) are not retried.
+- **The chat (`assistant::Session`).**
+  - One model turn at a time runs on a worker thread, so the window never waits. Stop drops the turn at once (the thread ends by itself), and tool calls not run yet are answered "stopped".
+  - Tool calls go through the same tool layer and cards as MCP clients. The window runs them with its change and question cards; `ai.ask` and scripts run them at once.
+  - Its system prompt and tools are fixed when the chat starts. Its history is append-only until a compaction. Anthropic's preserved thinking and every provider's prompt cache need an unchanged prefix.
+  - Words typed after a stopped round, or after a summary, join that user message rather than starting a second user message in a row.
+  - 40 turns in a row without the user pause the chat and ask how to go on: an OpenStation choice, a guard against loops.
+- **Modes.** The assistant has its own Plan / Ask / Auto (`ai.mode`, kept in `ai.json`, default Ask), apart from what MCP clients may do (`mcp.mode`): two kinds of trust. Without a window, Ask works as Plan because nobody is there to approve. The always-ask list (opening, saving, importing, new station, exports) holds in every mode, as for MCP.
+- **AI clients get no `ai.*` command.** Over MCP, an AI cannot read keys, raise a budget, or change the assistant's mode.
+- **Compaction: the "simple" shape**, which keeps preserved thinking valid.
+  - The conversation becomes one message: the summary, then the last two requests and the answers since, word for word, then the pinned notes.
+  - It never happens in the middle of a tool round. Automatically, it happens when the context passes its share (default 80 %) and the messages hold enough to be worth it (a quarter of that share, at most 4 000 tokens). Instructions and tool definitions are not counted there, because a summary cannot shrink them.
+  - The summarizer gets the transcript without what the user left out, and the focus they gave (`ai.compact focus=`). The transcript the user sees keeps everything, with a marker where it was summarized.
+- **Context estimates:** 3.6 characters a token and 1 600 tokens a picture, corrected after each turn by what the provider counted. The meter shows the parts (instructions, tools, messages, pictures).
+- **Usage and budgets.**
+  - Every turn goes to `ai-usage.jsonl` beside the settings, with its cost when the model is priced (`ai.usage path=` writes CSV).
+  - Budgets per chat, day and month, in money and tokens. Near the budget (80 %) the panel warns. At 100 % nothing is sent until the user says go on for this chat (`ai.continue`).
+  - The prices are a dated catalog (US$ per million tokens, read 2026-12-21) that the user can override with `prices.json` (`ai.prices path=` writes a template). A gateway's `provider/model` name finds the model's price.
+- **Not done in stage 2** (unticked in the milestone): budgets per provider; tool search (the small tool set — `command` with `help` — stands in for models with little context); per-message cost shown in the chat (it is in the ledger); a live check with a real provider.
+- **ASSUMPTIONS:** the OpenRouter preset's model `openrouter/auto` and the Ollama preset's `qwen3` are names from those services' documentation pages as read, not checked against a running server. The price catalog is as read on 2026-12-21 and can be wrong later, which is why it is editable.
+- **Chats** are kept in `ai-chats/<id>.json` beside the settings, pictures included as base64 (a `view` is about 200–300 KB). Verification runs keep everything in memory: settings, keys, chats and the ledger.
+- **Command names:** `ai.continue` (not `ai.go_on`): engine names are lowercase letters, `.` and `-`.
+- **Sources (read 2026-12-21):**
+  - Anthropic: the claude-api reference bundled with Claude Code (Messages API, adaptive thinking, effort, prompt caching, refusals and fallbacks, preserved thinking, compaction guidance); https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
+  - OpenAI: https://developers.openai.com/api/reference/resources/responses/methods/create.md · https://developers.openai.com/api/reference/resources/responses/streaming-events.md · https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create.md · https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events.md · https://developers.openai.com/api/docs/guides/function-calling.md · https://developers.openai.com/api/docs/guides/images-vision.md · https://developers.openai.com/api/docs/guides/reasoning.md · https://developers.openai.com/api/docs/guides/rate-limits.md · https://developers.openai.com/api/docs/guides/error-codes.md · https://developers.openai.com/api/docs/models.md · https://developers.openai.com/api/docs/pricing.md
+  - Gemini: the Gemini API documentation (generateContent, function calling, thinking and thought signatures, pricing), read by a research agent; its page addresses were not recorded.
+  - Local servers: https://docs.ollama.com/api/openai-compatibility · https://docs.ollama.com/capabilities/tool-calling · https://lmstudio.ai/docs/developer/openai-compat
+
+---
+
+## Publication and the plan to finish — 2026-12-23
+
+**The plan.** The user asked for a plan to finish every milestone, research into the best way to do it, and then the work. The result is [completion-plan.md](completion-plan.md): 198 work packages, each with a brief in `docs/plan/`.
+- **Method.** One researcher per area wrote a brief with sourced facts. A second agent re-checked each brief against its sources (about 480 facts confirmed, about 160 corrected). A critic compared the briefs and found 26 conflicts and 11 items no brief covered. Each brief was then brought in line with one list of decisions.
+- **The decisions** are in [plan/README.md](plan/README.md) (D1–D31 and the lead notes). Each becomes an entry here when its package is built. Those that change the crate map, an earlier ADR, the licence list or the reading of an acceptance box wait for the user and are listed in completion-plan.md, "Decisions waiting for the user".
+
+**The remote.** The user gave a GitHub repository for CI and decided, asked directly:
+- the repository will be public;
+- commits carry the GitHub no-reply address, set for this repository only;
+- the history is published as one new commit made from the checked files; the local history before it stays offline and is never pushed (it still holds the text redacted on 2026-12-04);
+- licence texts `LICENSE-MIT` and `LICENSE-APACHE` are added, with the copyright holder "The OpenStation Authors".
+
+**Before publication.** Every tracked file was read in full by auditing agents (about 165,000 lines in two passes, the second because two groups of files had only been pattern-scanned), and the whole tree was swept with patterns. Changed as a result:
+- the reference log of the user's cell sample: the part's dimensions, a detail of the cell, the controller's full option list and the exact build numbers are generalised, and the default module name of the user's program is no longer written out;
+- word-for-word quotations of the user's chat messages in this log, in progress.md and in one milestone file are replaced by paraphrases that keep each decision and its date;
+- one nickname of a real backup in progress.md;
+- the notes about the history rewrite, now done;
+- `README.md` describes the program (it still described the original documentation pack); `.gitignore` also keeps local archives and per-user tool settings out.
+
+This is a privacy redaction to an otherwise append-only log, like the one of 2026-12-04. Nothing technical was removed: counts, timings and the facts each ADR rests on are unchanged.
+
+**A licence finding to settle.** The allowed list is MIT / Apache-2.0 / BSD / ISC / Zlib (conventions.md). Since ADR-001 the UI library has brought in, through its text rendering:
+- `epaint_default_fonts 0.38.0`: `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0` (its fonts are compiled into the program);
+- `yoke`, `zerofrom`: `Unicode-3.0`; `unicode-properties`: `(MIT OR Apache-2.0) AND Unicode-3.0`.
+
+These are permissive licences for fonts and Unicode data, but they are outside the list, and nothing recorded an exception. Accepting them (with their texts in the third-party notices that the release packages add) is the user's decision and is asked for. The alternative is replacing the UI library's fonts and text shaping.

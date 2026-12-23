@@ -1,0 +1,428 @@
+//! OpenAI Chat Completions (`POST /chat/completions`), streamed — what
+//! Ollama, LM Studio, llama.cpp, vLLM, OpenRouter, LiteLLM and many
+//! gateways speak. Verified against OpenAI's reference and Ollama's and LM
+//! Studio's compatibility pages, read 2026-12-21 (decisions.md, M8 stage 2):
+//!
+//! - `stream_options: {include_usage: true}`: a last chunk with empty
+//!   `choices` carries the usage (`prompt_tokens` includes the cached ones);
+//! - tool calls arrive in `delta.tool_calls` pieces, joined by `index`
+//!   (a server sending the arguments whole is read too);
+//! - a tool message takes text only: a result's pictures follow in a user
+//!   message;
+//! - `max_completion_tokens` for OpenAI itself, `max_tokens` for the other
+//!   servers (both accepted by Ollama; widely taken elsewhere);
+//! - a server's own thinking deltas (`reasoning_content`, `reasoning`) are
+//!   shown as thinking.
+
+use super::{Decoder, Provider, WireError};
+use crate::chat::{ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage};
+use crate::http::HttpRequest;
+use crate::sse;
+use serde_json::{Value, json};
+
+fn data_url(media_type: &str, data: &str) -> String {
+    format!("data:{media_type};base64,{data}")
+}
+
+fn messages(req: &ChatRequest<'_>) -> Vec<Value> {
+    let mut out = Vec::new();
+    if !req.system.is_empty() {
+        out.push(json!({"role": "system", "content": req.system}));
+    }
+    for m in req.messages {
+        match m.role {
+            Role::User => {
+                let mut pictures = Vec::new();
+                let mut content = Vec::new();
+                for p in &m.parts {
+                    match p {
+                        Part::ToolResult {
+                            id,
+                            parts,
+                            is_error,
+                            ..
+                        } => {
+                            let mut text: String = parts
+                                .iter()
+                                .filter_map(|q| match q {
+                                    Part::Text(t) => Some(t.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if *is_error {
+                                text = format!("The tool failed: {text}");
+                            }
+                            if text.is_empty() {
+                                "(no output)".clone_into(&mut text);
+                            }
+                            out.push(json!({"role": "tool", "tool_call_id": id, "content": text}));
+                            for q in parts {
+                                if let Part::Image { media_type, data } = q {
+                                    pictures.push(json!({"type": "image_url", "image_url": {"url": data_url(media_type, data)}}));
+                                }
+                            }
+                        }
+                        Part::Text(t) if !t.is_empty() => {
+                            content.push(json!({"type": "text", "text": t}))
+                        }
+                        Part::Image { media_type, data } => {
+                            content.push(json!({"type": "image_url", "image_url": {"url": data_url(media_type, data)}}));
+                        }
+                        _ => {}
+                    }
+                }
+                if !pictures.is_empty() {
+                    let mut c =
+                        vec![json!({"type": "text", "text": "The picture the tool returned:"})];
+                    c.extend(pictures);
+                    out.push(json!({"role": "user", "content": c}));
+                }
+                if !content.is_empty() {
+                    let only_text = content.iter().all(|c| c["type"] == "text");
+                    if only_text {
+                        let t: Vec<&str> =
+                            content.iter().filter_map(|c| c["text"].as_str()).collect();
+                        out.push(json!({"role": "user", "content": t.join("\n")}));
+                    } else {
+                        out.push(json!({"role": "user", "content": content}));
+                    }
+                }
+            }
+            Role::Assistant => {
+                let text = m.text();
+                let calls: Vec<Value> = m
+                    .tool_calls()
+                    .map(|(id, name, input)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": input.to_string()}}))
+                    .collect();
+                let mut a = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+                if !calls.is_empty() {
+                    a["tool_calls"] = json!(calls);
+                }
+                out.push(a);
+            }
+        }
+    }
+    out
+}
+
+/// The request.
+#[must_use]
+pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
+    let mut body = json!({
+        "model": req.model,
+        "messages": messages(req),
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if p.base_url.contains("api.openai.com") {
+        body["max_completion_tokens"] = json!(req.max_output);
+    } else {
+        body["max_tokens"] = json!(req.max_output);
+    }
+    if !req.tools.is_empty() {
+        body["tools"] = json!(req
+            .tools
+            .iter()
+            .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))
+            .collect::<Vec<_>>());
+    }
+    if let Some(e) = req.effort {
+        body["reasoning_effort"] = json!(e.id());
+    }
+    HttpRequest::post_json(
+        format!("{}/chat/completions", p.base_url.trim_end_matches('/')),
+        &body,
+    )
+}
+
+/// A call being read.
+#[derive(Debug, Default)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+    shown: bool,
+}
+
+/// A Chat Completions stream being read.
+#[derive(Debug)]
+pub struct Stream {
+    model: String,
+    text: String,
+    thinking: String,
+    calls: Vec<(u64, Call)>,
+    finish: Option<String>,
+    usage: Usage,
+    any: bool,
+}
+
+impl Stream {
+    /// A stream from `model`.
+    #[must_use]
+    pub fn new(model: &str) -> Self {
+        Self {
+            model: model.to_owned(),
+            text: String::new(),
+            thinking: String::new(),
+            calls: Vec::new(),
+            finish: None,
+            usage: Usage::default(),
+            any: false,
+        }
+    }
+}
+
+impl Decoder for Stream {
+    fn on_event(&mut self, ev: &sse::Event, out: &mut Vec<Event>) -> Result<(), WireError> {
+        if ev.data.trim() == "[DONE]" {
+            return Ok(());
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&ev.data) else {
+            return Ok(());
+        };
+        if let Some(e) = v.get("error") {
+            let msg = e
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| e.to_string(), str::to_owned);
+            return Err(WireError {
+                message: msg,
+                retryable: false,
+            });
+        }
+        self.any = true;
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+            let n = |x: Option<&Value>| x.and_then(Value::as_u64).unwrap_or(0);
+            let details = u.get("prompt_tokens_details");
+            let cached = n(details.and_then(|d| d.get("cached_tokens")));
+            let written = n(details.and_then(|d| d.get("cache_write_tokens")));
+            self.usage = Usage {
+                input: n(u.get("prompt_tokens")).saturating_sub(cached + written),
+                cache_read: cached,
+                cache_write: written,
+                output: n(u.get("completion_tokens")),
+            };
+        }
+        let Some(choice) = v
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        else {
+            return Ok(());
+        };
+        if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish = Some(f.to_owned());
+        }
+        let Some(d) = choice.get("delta") else {
+            return Ok(());
+        };
+        if let Some(t) = d
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            self.text.push_str(t);
+            out.push(Event::Text(t.to_owned()));
+        }
+        for k in ["reasoning_content", "reasoning"] {
+            if let Some(t) = d.get(k).and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                self.thinking.push_str(t);
+                out.push(Event::Thinking(t.to_owned()));
+            }
+        }
+        for (pos, c) in d
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let index = c.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+            if !self.calls.iter().any(|(i, _)| *i == index) {
+                self.calls.push((index, Call::default()));
+            }
+            let Some((_, call)) = self.calls.iter_mut().find(|(i, _)| *i == index) else {
+                continue;
+            };
+            if let Some(id) = c.get("id").and_then(Value::as_str) {
+                id.clone_into(&mut call.id);
+            }
+            if let Some(f) = c.get("function") {
+                if let Some(n) = f.get("name").and_then(Value::as_str) {
+                    call.name.push_str(n);
+                }
+                match f.get("arguments") {
+                    Some(Value::String(a)) => call.args.push_str(a),
+                    Some(o @ Value::Object(_)) => call.args = o.to_string(),
+                    _ => {}
+                }
+            }
+            if !call.shown && !call.name.is_empty() {
+                call.shown = true;
+                out.push(Event::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<Turn, WireError> {
+        if !self.any {
+            return Err(WireError {
+                message: "the answer was empty".to_owned(),
+                retryable: true,
+            });
+        }
+        let mut parts = Vec::new();
+        if !self.thinking.is_empty() {
+            parts.push(Part::Thinking(self.thinking));
+        }
+        if !self.text.is_empty() {
+            parts.push(Part::Text(self.text));
+        }
+        let mut calls = self.calls;
+        calls.sort_by_key(|(i, _)| *i);
+        let n = calls.len();
+        for (k, (_, c)) in calls.into_iter().enumerate() {
+            let args = if c.args.trim().is_empty() {
+                "{}".to_owned()
+            } else {
+                c.args
+            };
+            parts.push(Part::ToolCall {
+                id: if c.id.is_empty() {
+                    format!("call_{k}")
+                } else {
+                    c.id
+                },
+                name: c.name,
+                input: serde_json::from_str(&args).unwrap_or_else(|_| json!({"_unparsed": args})),
+            });
+        }
+        let stop = match self.finish.as_deref() {
+            _ if n > 0 => Stop::ToolUse,
+            Some("stop") | None => Stop::EndTurn,
+            Some("length") => Stop::MaxTokens,
+            Some("content_filter") => Stop::Refusal("content_filter".to_owned()),
+            Some(o) => Stop::Other(o.to_owned()),
+        };
+        let message = Message {
+            role: Role::Assistant,
+            parts,
+            native: None,
+        };
+        let value = json!(message.to_json());
+        Ok(Turn {
+            message: Message {
+                native: Some(Native {
+                    kind: super::Kind::OpenAiChat,
+                    model: self.model,
+                    value,
+                }),
+                ..message
+            },
+            usage: self.usage,
+            stop,
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::chat::ToolSpec;
+
+    const STREAM: &str = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"look\"},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Checking.\"},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"text\\\":\"}}]},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"table\\\"}\"}}]},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":12,\"total_tokens\":102,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n\
+data: [DONE]\n\n";
+
+    #[test]
+    fn pieces_join_and_pictures_follow_the_tool_message() {
+        let mut p = sse::Parser::new();
+        let mut s: Box<dyn Decoder> = Box::new(Stream::new("qwen3"));
+        let mut out = Vec::new();
+        for e in p.feed(STREAM.as_bytes()) {
+            s.on_event(&e, &mut out).unwrap();
+        }
+        assert!(out.contains(&Event::ToolCall {
+            id: "call_9".into(),
+            name: "find".into()
+        }));
+        let t = s.finish().unwrap();
+        assert_eq!(t.stop, Stop::ToolUse);
+        assert_eq!(
+            t.usage,
+            Usage {
+                input: 50,
+                cache_read: 40,
+                cache_write: 0,
+                output: 12
+            }
+        );
+        assert_eq!(
+            t.message.tool_calls().next().unwrap().2,
+            &json!({"text": "table"})
+        );
+        let result = Message {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "call_9".into(),
+                name: "view".into(),
+                parts: vec![
+                    Part::Text("ok".into()),
+                    Part::Image {
+                        media_type: "image/png".into(),
+                        data: "AA==".into(),
+                    },
+                ],
+                is_error: false,
+            }],
+            native: None,
+        };
+        let msgs = vec![Message::user("hi"), t.message, result];
+        let pr = super::super::presets()
+            .into_iter()
+            .find(|x| x.provider.id == "ollama")
+            .unwrap()
+            .provider;
+        let r = request(
+            &pr,
+            &ChatRequest {
+                model: "qwen3",
+                system: "sys",
+                messages: &msgs,
+                tools: &[ToolSpec {
+                    name: "find".into(),
+                    description: "d".into(),
+                    schema: json!({"type": "object"}),
+                }],
+                max_output: 4096,
+                effort: None,
+            },
+        );
+        assert_eq!(r.url, "http://localhost:11434/v1/chat/completions");
+        let b: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(b["max_tokens"], 4096);
+        assert_eq!(b["stream_options"]["include_usage"], true);
+        let m = b["messages"].as_array().unwrap();
+        assert_eq!(m[0]["role"], "system");
+        assert_eq!(
+            m[2]["tool_calls"][0]["function"]["arguments"],
+            "{\"text\":\"table\"}"
+        );
+        assert_eq!(m[3]["role"], "tool");
+        assert_eq!(m[3]["tool_call_id"], "call_9");
+        assert_eq!(m[4]["content"][1]["type"], "image_url");
+        assert!(b.get("reasoning_effort").is_none());
+    }
+}

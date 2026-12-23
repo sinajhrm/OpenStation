@@ -1,0 +1,16 @@
+[package]
+name = "mcp"
+description = "Model Context Protocol server for OpenStation: JSON-RPC 2.0, both spec generations, stdio and loopback-HTTP transports (UI-agnostic)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# ADR-013: MCP messages are deep, varied JSON. serde_json (MIT OR
+# Apache-2.0) is already in the build through gltf; no async runtime and no
+# MCP SDK (own protocol layer keeps both spec generations on std threads).
+serde_json = "1"
+
+[lints]
+workspace = true

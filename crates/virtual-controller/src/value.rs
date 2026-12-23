@@ -1,0 +1,554 @@
+//! Runtime values and the record shapes the engine understands.
+//!
+//! Every RAPID value reaching the engine is one of four forms: a number, a
+//! boolean, a string, or an aggregate (records and arrays both; RAPID's
+//! aggregate syntax is positional). Component access by name needs the
+//! record's component order; user records come from the module's IR, and
+//! the built-in record shapes below are verified from the RAPID
+//! Instructions/Functions/Data-types manual 3HAC050917-001 rev AC (each
+//! shape cites its section).
+
+use glam::{DQuat, DVec3};
+use station_model::scene::Pose;
+
+/// One runtime value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    /// RAPID `num` (IEEE double semantics per ADR-006).
+    Num(f64),
+    /// RAPID `bool`.
+    Bool(bool),
+    /// RAPID `string`.
+    Str(String),
+    /// A record or array value, components/elements in order.
+    Aggregate(Vec<Value>),
+}
+
+impl Value {
+    /// Human word for error messages.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Num(_) => "num",
+            Self::Bool(_) => "bool",
+            Self::Str(_) => "string",
+            Self::Aggregate(_) => "aggregate",
+        }
+    }
+
+    /// The number inside, or an error naming what was there.
+    pub fn as_num(&self) -> Result<f64, String> {
+        match self {
+            Self::Num(n) => Ok(*n),
+            other => Err(format!("expected a num, got a {}", other.kind())),
+        }
+    }
+
+    /// The boolean inside, or an error naming what was there.
+    pub fn as_bool(&self) -> Result<bool, String> {
+        match self {
+            Self::Bool(b) => Ok(*b),
+            other => Err(format!("expected a bool, got a {}", other.kind())),
+        }
+    }
+
+    /// The string inside, or an error naming what was there.
+    pub fn as_str(&self) -> Result<&str, String> {
+        match self {
+            Self::Str(s) => Ok(s),
+            other => Err(format!("expected a string, got a {}", other.kind())),
+        }
+    }
+
+    /// The aggregate items inside, or an error naming what was there.
+    pub fn as_aggregate(&self) -> Result<&[Value], String> {
+        match self {
+            Self::Aggregate(items) => Ok(items),
+            other => Err(format!("expected an aggregate, got a {}", other.kind())),
+        }
+    }
+}
+
+/// A record type's components, in declaration order, as
+/// `(component name, component type name)` — both lowercase.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordShape {
+    /// Type name, lowercase (RAPID identity form).
+    pub name: &'static str,
+    /// `(name, type)` pairs, in order.
+    pub components: &'static [(&'static str, &'static str)],
+}
+
+impl RecordShape {
+    /// Position and type of a component, by name.
+    #[must_use]
+    pub fn component(&self, name: &str) -> Option<(usize, &'static str)> {
+        self.components
+            .iter()
+            .position(|(n, _)| *n == name)
+            .map(|i| (i, self.components[i].1))
+    }
+}
+
+/// Built-in record shapes (3HAC050917-001 rev AC): `pos` §3.54, `orient`
+/// §3.50 (q1 is the scalar component), `pose` §3.55, `confdata` §3.20,
+/// `robjoint`/`extjoint`/`jointtarget` §3.26 (`robax.rax_1` spelling shown
+/// in §2.30's example), `robtarget` §3.71, `speeddata` §3.75, `zonedata`
+/// §3.102, `loaddata` §3.38 (structure visible in §3.87's `tool0`),
+/// `tooldata` §3.87, `wobjdata` §3.99.
+pub const BUILTIN_RECORDS: &[RecordShape] = &[
+    RecordShape {
+        name: "pos",
+        components: &[("x", "num"), ("y", "num"), ("z", "num")],
+    },
+    RecordShape {
+        name: "orient",
+        components: &[("q1", "num"), ("q2", "num"), ("q3", "num"), ("q4", "num")],
+    },
+    RecordShape {
+        name: "pose",
+        components: &[("trans", "pos"), ("rot", "orient")],
+    },
+    RecordShape {
+        name: "confdata",
+        components: &[
+            ("cf1", "num"),
+            ("cf4", "num"),
+            ("cf6", "num"),
+            ("cfx", "num"),
+        ],
+    },
+    RecordShape {
+        name: "robjoint",
+        components: &[
+            ("rax_1", "num"),
+            ("rax_2", "num"),
+            ("rax_3", "num"),
+            ("rax_4", "num"),
+            ("rax_5", "num"),
+            ("rax_6", "num"),
+        ],
+    },
+    RecordShape {
+        name: "extjoint",
+        components: &[
+            ("eax_a", "num"),
+            ("eax_b", "num"),
+            ("eax_c", "num"),
+            ("eax_d", "num"),
+            ("eax_e", "num"),
+            ("eax_f", "num"),
+        ],
+    },
+    RecordShape {
+        name: "robtarget",
+        components: &[
+            ("trans", "pos"),
+            ("rot", "orient"),
+            ("robconf", "confdata"),
+            ("extax", "extjoint"),
+        ],
+    },
+    RecordShape {
+        name: "jointtarget",
+        components: &[("robax", "robjoint"), ("extax", "extjoint")],
+    },
+    RecordShape {
+        name: "speeddata",
+        components: &[
+            ("v_tcp", "num"),
+            ("v_ori", "num"),
+            ("v_leax", "num"),
+            ("v_reax", "num"),
+        ],
+    },
+    RecordShape {
+        name: "zonedata",
+        components: &[
+            ("finep", "bool"),
+            ("pzone_tcp", "num"),
+            ("pzone_ori", "num"),
+            ("pzone_eax", "num"),
+            ("zone_ori", "num"),
+            ("zone_leax", "num"),
+            ("zone_reax", "num"),
+        ],
+    },
+    RecordShape {
+        name: "loaddata",
+        components: &[
+            ("mass", "num"),
+            ("cog", "pos"),
+            ("aom", "orient"),
+            ("ix", "num"),
+            ("iy", "num"),
+            ("iz", "num"),
+        ],
+    },
+    RecordShape {
+        name: "tooldata",
+        components: &[
+            ("robhold", "bool"),
+            ("tframe", "pose"),
+            ("tload", "loaddata"),
+        ],
+    },
+    RecordShape {
+        name: "wobjdata",
+        components: &[
+            ("robhold", "bool"),
+            ("ufprog", "bool"),
+            ("ufmec", "string"),
+            ("uframe", "pose"),
+            ("oframe", "pose"),
+        ],
+    },
+];
+
+/// Look up a built-in record shape by lowercase type name.
+#[must_use]
+pub fn builtin_record(name: &str) -> Option<&'static RecordShape> {
+    BUILTIN_RECORDS.iter().find(|r| r.name == name)
+}
+
+// ---- Decoders for motion-relevant records ------------------------------
+
+fn three_nums(v: &Value, what: &str) -> Result<DVec3, String> {
+    let items = v.as_aggregate().map_err(|e| format!("{what}: {e}"))?;
+    if items.len() != 3 {
+        return Err(format!(
+            "{what}: expected 3 components, got {}",
+            items.len()
+        ));
+    }
+    Ok(DVec3::new(
+        items[0].as_num().map_err(|e| format!("{what}: {e}"))?,
+        items[1].as_num().map_err(|e| format!("{what}: {e}"))?,
+        items[2].as_num().map_err(|e| format!("{what}: {e}"))?,
+    ))
+}
+
+/// Decode a `pos` value (mm).
+pub fn decode_pos(v: &Value) -> Result<DVec3, String> {
+    three_nums(v, "pos")
+}
+
+/// Decode an `orient` value: `[q1, q2, q3, q4]` with q1 the scalar
+/// (3HAC050917-001 §3.50: `[1, 0, 0, 0]` is no rotation).
+pub fn decode_orient(v: &Value) -> Result<DQuat, String> {
+    let items = v.as_aggregate().map_err(|e| format!("orient: {e}"))?;
+    if items.len() != 4 {
+        return Err(format!(
+            "orient: expected 4 components, got {}",
+            items.len()
+        ));
+    }
+    let q1 = items[0].as_num().map_err(|e| format!("orient: {e}"))?;
+    let q2 = items[1].as_num().map_err(|e| format!("orient: {e}"))?;
+    let q3 = items[2].as_num().map_err(|e| format!("orient: {e}"))?;
+    let q4 = items[3].as_num().map_err(|e| format!("orient: {e}"))?;
+    let q = DQuat::from_xyzw(q2, q3, q4, q1);
+    if !q.is_finite() || q.length_squared() < 1e-12 {
+        return Err("orient: quaternion is not normalizable".to_owned());
+    }
+    Ok(q.normalize())
+}
+
+/// Decode a `pose` value (`[trans, rot]`).
+pub fn decode_pose(v: &Value) -> Result<Pose, String> {
+    let items = v.as_aggregate().map_err(|e| format!("pose: {e}"))?;
+    if items.len() != 2 {
+        return Err(format!("pose: expected 2 components, got {}", items.len()));
+    }
+    Ok(Pose {
+        translation: decode_pos(&items[0])?,
+        rotation: decode_orient(&items[1])?,
+    })
+}
+
+/// A decoded `robtarget` (external axes are carried but not driven).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RobTarget {
+    /// TCP position in the work-object frame (mm).
+    pub trans: DVec3,
+    /// TCP orientation in the work-object frame.
+    pub rot: DQuat,
+    /// `[cf1, cf4, cf6, cfx]` as written.
+    pub robconf: [f64; 4],
+}
+
+impl RobTarget {
+    /// The pose part.
+    #[must_use]
+    pub fn pose(&self) -> Pose {
+        Pose {
+            translation: self.trans,
+            rotation: self.rot,
+        }
+    }
+}
+
+/// Decode a `robtarget` value.
+pub fn decode_robtarget(v: &Value) -> Result<RobTarget, String> {
+    let items = v.as_aggregate().map_err(|e| format!("robtarget: {e}"))?;
+    if items.len() != 4 {
+        return Err(format!(
+            "robtarget: expected 4 components, got {}",
+            items.len()
+        ));
+    }
+    let conf = items[2]
+        .as_aggregate()
+        .map_err(|e| format!("robtarget.robconf: {e}"))?;
+    if conf.len() != 4 {
+        return Err(format!(
+            "robtarget.robconf: expected 4 components, got {}",
+            conf.len()
+        ));
+    }
+    let mut robconf = [0.0; 4];
+    for (slot, item) in robconf.iter_mut().zip(conf.iter()) {
+        *slot = item
+            .as_num()
+            .map_err(|e| format!("robtarget.robconf: {e}"))?;
+    }
+    Ok(RobTarget {
+        trans: three_nums(&items[0], "robtarget.trans")?,
+        rot: decode_orient(&items[1]).map_err(|e| format!("robtarget.rot: {e}"))?,
+        robconf,
+    })
+}
+
+/// Decode a `jointtarget`'s robot axes (degrees, as written).
+pub fn decode_jointtarget(v: &Value) -> Result<[f64; 6], String> {
+    let items = v.as_aggregate().map_err(|e| format!("jointtarget: {e}"))?;
+    if items.len() != 2 {
+        return Err(format!(
+            "jointtarget: expected 2 components, got {}",
+            items.len()
+        ));
+    }
+    let robax = items[0]
+        .as_aggregate()
+        .map_err(|e| format!("jointtarget.robax: {e}"))?;
+    if robax.len() != 6 {
+        return Err(format!(
+            "jointtarget.robax: expected 6 components, got {}",
+            robax.len()
+        ));
+    }
+    let mut out = [0.0; 6];
+    for (slot, item) in out.iter_mut().zip(robax.iter()) {
+        *slot = item
+            .as_num()
+            .map_err(|e| format!("jointtarget.robax: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// A decoded `speeddata` (only the TCP and reorientation parts drive the
+/// robot; external-axis speeds are carried for diagnostics).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Speed {
+    /// TCP speed in mm/s.
+    pub v_tcp: f64,
+    /// Reorientation speed in degrees/s.
+    pub v_ori_deg: f64,
+}
+
+/// Decode a `speeddata` value (§3.75: `[v_tcp, v_ori, v_leax, v_reax]`).
+pub fn decode_speeddata(v: &Value) -> Result<Speed, String> {
+    let items = v.as_aggregate().map_err(|e| format!("speeddata: {e}"))?;
+    if items.len() != 4 {
+        return Err(format!(
+            "speeddata: expected 4 components, got {}",
+            items.len()
+        ));
+    }
+    let v_tcp = items[0].as_num().map_err(|e| format!("speeddata: {e}"))?;
+    let v_ori = items[1].as_num().map_err(|e| format!("speeddata: {e}"))?;
+    if !(v_tcp.is_finite() && v_tcp > 0.0 && v_ori.is_finite() && v_ori > 0.0) {
+        return Err("speeddata: v_tcp and v_ori must be positive".to_owned());
+    }
+    Ok(Speed {
+        v_tcp,
+        v_ori_deg: v_ori,
+    })
+}
+
+/// Decode a `zonedata` value to the one bit the v1 engine uses: stop point
+/// or fly-by (§3.102: `finep`).
+pub fn decode_zone_is_fine(v: &Value) -> Result<bool, String> {
+    let items = v.as_aggregate().map_err(|e| format!("zonedata: {e}"))?;
+    let Some(first) = items.first() else {
+        return Err("zonedata: empty aggregate".to_owned());
+    };
+    first.as_bool().map_err(|e| format!("zonedata.finep: {e}"))
+}
+
+/// The parts of a `zonedata` the motion engine uses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zone {
+    /// Stop point (`finep`, §3.102): the remaining components are unused.
+    pub fine: bool,
+    /// TCP corner-zone radius in mm (`pzone_tcp`, §3.102).
+    pub pzone_tcp: f64,
+}
+
+/// Decode a `zonedata` record (§3.102). For a stop point the radius is 0;
+/// for a fly-by point `pzone_tcp` must be a non-negative number.
+pub fn decode_zonedata(v: &Value) -> Result<Zone, String> {
+    let fine = decode_zone_is_fine(v)?;
+    if fine {
+        return Ok(Zone {
+            fine,
+            pzone_tcp: 0.0,
+        });
+    }
+    let items = v.as_aggregate().map_err(|e| format!("zonedata: {e}"))?;
+    let Some(p) = items.get(1) else {
+        return Err("zonedata: missing pzone_tcp".to_owned());
+    };
+    let pzone_tcp = p.as_num().map_err(|e| format!("zonedata.pzone_tcp: {e}"))?;
+    if !pzone_tcp.is_finite() || pzone_tcp < 0.0 {
+        return Err(format!(
+            "zonedata.pzone_tcp must be a non-negative radius in mm, got {pzone_tcp}"
+        ));
+    }
+    Ok(Zone { fine, pzone_tcp })
+}
+
+/// A decoded `tooldata` (only the frame drives motion in v1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tool {
+    /// True when the robot holds the tool (§3.87).
+    pub robhold: bool,
+    /// TCP frame in the wrist (flange) coordinate system.
+    pub tframe: Pose,
+}
+
+/// Decode a `tooldata` value.
+pub fn decode_tooldata(v: &Value) -> Result<Tool, String> {
+    let items = v.as_aggregate().map_err(|e| format!("tooldata: {e}"))?;
+    if items.len() != 3 {
+        return Err(format!(
+            "tooldata: expected 3 components, got {}",
+            items.len()
+        ));
+    }
+    Ok(Tool {
+        robhold: items[0]
+            .as_bool()
+            .map_err(|e| format!("tooldata.robhold: {e}"))?,
+        tframe: decode_pose(&items[1]).map_err(|e| format!("tooldata.tframe: {e}"))?,
+    })
+}
+
+/// A decoded `wobjdata` (fixed user frames only in v1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wobj {
+    /// True when the robot holds the work object (§3.99).
+    pub robhold: bool,
+    /// True for a fixed user frame.
+    pub ufprog: bool,
+    /// `uframe ∘ oframe`: the object frame in world coordinates.
+    pub object_frame: Pose,
+}
+
+/// Decode a `wobjdata` value.
+pub fn decode_wobjdata(v: &Value) -> Result<Wobj, String> {
+    let items = v.as_aggregate().map_err(|e| format!("wobjdata: {e}"))?;
+    if items.len() != 5 {
+        return Err(format!(
+            "wobjdata: expected 5 components, got {}",
+            items.len()
+        ));
+    }
+    let uframe = decode_pose(&items[3]).map_err(|e| format!("wobjdata.uframe: {e}"))?;
+    let oframe = decode_pose(&items[4]).map_err(|e| format!("wobjdata.oframe: {e}"))?;
+    Ok(Wobj {
+        robhold: items[0]
+            .as_bool()
+            .map_err(|e| format!("wobjdata.robhold: {e}"))?,
+        ufprog: items[1]
+            .as_bool()
+            .map_err(|e| format!("wobjdata.ufprog: {e}"))?,
+        object_frame: uframe.compose(oframe),
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn num(n: f64) -> Value {
+        Value::Num(n)
+    }
+    fn agg(items: Vec<Value>) -> Value {
+        Value::Aggregate(items)
+    }
+
+    #[test]
+    fn orient_scalar_first() {
+        // §3.50: [1, 0, 0, 0] is no rotation.
+        let q = decode_orient(&agg(vec![num(1.0), num(0.0), num(0.0), num(0.0)])).unwrap();
+        assert!(q.angle_between(DQuat::IDENTITY) < 1e-12);
+        // §3.50 example 1: (0.707, 0, 0.707, 0) maps z' to +X (straight
+        // ahead).
+        let q = decode_orient(&agg(vec![
+            num(std::f64::consts::FRAC_1_SQRT_2),
+            num(0.0),
+            num(std::f64::consts::FRAC_1_SQRT_2),
+            num(0.0),
+        ]))
+        .unwrap();
+        let z = q * DVec3::Z;
+        assert!((z - DVec3::X).length() < 1e-9);
+    }
+
+    #[test]
+    fn robtarget_decodes() {
+        let rt = decode_robtarget(&agg(vec![
+            agg(vec![num(100.0), num(-50.0), num(730.0)]),
+            agg(vec![num(0.0), num(0.0), num(1.0), num(0.0)]),
+            agg(vec![num(0.0), num(0.0), num(0.0), num(0.0)]),
+            agg(vec![num(9e9); 6]),
+        ]))
+        .unwrap();
+        assert_eq!(rt.trans, DVec3::new(100.0, -50.0, 730.0));
+        assert_eq!(rt.robconf, [0.0; 4]);
+        // [0,0,1,0] = 180° about y.
+        assert!((rt.rot * DVec3::Z + DVec3::Z).length() < 1e-9);
+    }
+
+    #[test]
+    fn malformed_values_error_with_context() {
+        let err = decode_speeddata(&agg(vec![num(100.0)])).unwrap_err();
+        assert!(err.contains("speeddata"), "{err}");
+        let err = decode_orient(&agg(vec![num(0.0); 4])).unwrap_err();
+        assert!(err.contains("normalizable"), "{err}");
+        let err = decode_pos(&Value::Bool(true)).unwrap_err();
+        assert!(err.contains("pos"), "{err}");
+    }
+
+    #[test]
+    fn builtin_shapes_are_findable() {
+        assert_eq!(builtin_record("robtarget").unwrap().components.len(), 4);
+        assert_eq!(
+            builtin_record("zonedata").unwrap().components[0],
+            ("finep", "bool")
+        );
+        // Nested component typing: robtarget.trans is a pos; pos.z is num.
+        let (i, ty) = builtin_record("robtarget")
+            .unwrap()
+            .component("trans")
+            .unwrap();
+        assert_eq!((i, ty), (0, "pos"));
+        assert_eq!(
+            builtin_record("pos").unwrap().component("z").unwrap(),
+            (2, "num")
+        );
+        assert!(builtin_record("nosuchtype").is_none());
+    }
+}

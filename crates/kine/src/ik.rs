@@ -1,0 +1,634 @@
+//! Closed-form inverse kinematics for offset-spherical-wrist arms, with
+//! RAPID `confdata` and singularity reporting.
+//!
+//! The solver decouples position and orientation at the wrist center
+//! (axes 4–6 intersect there): two shoulder branches (axis 1), two elbow
+//! branches (planar two-link in the arm plane), and two wrist branches
+//! (XYX Euler split of the remaining rotation) give up to eight solutions,
+//! filtered by joint limits.
+//!
+//! `confdata` semantics are verified from the RAPID instructions manual
+//! 3HAC050917-001 rev AC §3.20 (pp. 1649–1654): `cf1`/`cf4`/`cf6` are the
+//! quadrant numbers of axes 1/4/6 (quadrant 0 = 0°–90°, 1 = 90°–180°,
+//! −1 = −90°–0°, …) and `cfx` selects one of eight configurations from
+//! three predicates — axis-5 sign (+1 when negative), wrist center behind
+//! the lower arm (+2), wrist center behind axis 1 (+4).
+
+use std::f64::consts::{PI, TAU};
+
+use glam::{DMat3, DVec3};
+use station_model::scene::Pose;
+
+use crate::fk;
+use crate::model::{Family, JointLimit, RobotModel};
+
+/// Wrap an angle to `[−π, π)`.
+#[must_use]
+pub fn wrap_angle(a: f64) -> f64 {
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+/// RAPID robot configuration data (3HAC050917-001 rev AC §3.20).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfData {
+    /// Quadrant of axis 1.
+    pub cf1: i32,
+    /// Quadrant of axis 4.
+    pub cf4: i32,
+    /// Quadrant of axis 6.
+    pub cf6: i32,
+    /// Configuration selector 0–7 (6-axis serial robots).
+    pub cfx: i32,
+}
+
+/// Quadrant number of an angle: 0 for 0°–90°, 1 for 90°–180°, −1 for
+/// −90°–0°, and so on (3HAC050917-001 rev AC §3.20, 6-axis robots).
+///
+/// An angle within a hair (1e-9 of a quadrant, about 1e-7°) below a
+/// boundary counts as on it: a tool pointing straight down has axis 4 at
+/// exactly 0°, and floating-point noise of −1e-12 must not make that
+/// quadrant −1.
+#[must_use]
+pub fn quadrant(angle: f64) -> i32 {
+    const BOUNDARY_EPS: f64 = 1e-9;
+    let q = (angle.to_degrees() / 90.0 + BOUNDARY_EPS).floor();
+    // Angles are bounded by joint limits (±400° → quadrants ±5), so the
+    // conversion cannot truncate.
+    q as i32
+}
+
+/// Compute [`ConfData`] for a joint vector of an offset-spherical-wrist
+/// model. Returns `None` for other families.
+///
+/// The front/behind predicates: the wrist center is *in front of axis 1*
+/// when its radial coordinate in the arm plane is positive, and *in front
+/// of the lower arm* when the elbow bends the calibration-pose way
+/// (`sin(θ₃+χ) > 0`).
+// ASSUMPTION: A17 — §3.20 defines the cfx predicates with figures
+// (xx0500002400–03) that are not machine-readable; the sign mapping here is
+// chosen so the calibration pose family yields cfx = 0 (docs/decisions.md).
+#[must_use]
+pub fn conf_data(model: &RobotModel, joints: &[f64; 6]) -> Option<ConfData> {
+    let p = model.offset_wrist_params()?;
+    let w = fk::wrist_center(model, joints)?;
+    let (s1, c1) = joints[0].sin_cos();
+    let radial = c1 * w.x + s1 * w.y;
+    let elbow_front = (joints[2] + p.chi()).sin() >= 0.0;
+    let mut cfx = 0;
+    if joints[4] < 0.0 {
+        cfx += 1;
+    }
+    if !elbow_front {
+        cfx += 2;
+    }
+    if radial < 0.0 {
+        cfx += 4;
+    }
+    Some(ConfData {
+        cf1: quadrant(joints[0]),
+        cf4: quadrant(joints[3]),
+        cf6: quadrant(joints[5]),
+        cfx,
+    })
+}
+
+/// One inverse-kinematics solution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IkSolution {
+    /// Joint angles, axes 1–6 (rad), within limits.
+    pub joints: [f64; 6],
+    /// RAPID configuration data for these angles.
+    pub conf: ConfData,
+    /// True when axes 4 and 6 are aligned (axis 5 near zero): the split
+    /// between θ₄ and θ₆ was taken from the seed (or 0) rather than the
+    /// pose.
+    pub wrist_singular: bool,
+}
+
+/// Everything a solve produces.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IkSolutions {
+    /// In-limit solutions, deduplicated; axes 4 and 6 wrapped to `[−π, π)`.
+    pub solutions: Vec<IkSolution>,
+    /// True when at least one branch reached the wrist center before limit
+    /// filtering — false means the pose is geometrically out of reach.
+    pub reachable: bool,
+    /// True when the wrist center lies on the axis-1 line, making θ₁
+    /// arbitrary (taken from the seed, or 0).
+    pub shoulder_singular: bool,
+}
+
+/// Why a solve could not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IkError {
+    /// The target pose has non-finite or degenerate components.
+    InvalidPose,
+}
+
+impl std::fmt::Display for IkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPose => write!(f, "target pose is not a finite rigid transform"),
+        }
+    }
+}
+
+impl std::error::Error for IkError {}
+
+const SINGULAR_EPS: f64 = 1e-9;
+
+/// All in-limit solutions for a flange pose (base frame), with singular
+/// splits taken from `seed` when given.
+///
+/// # Errors
+///
+/// [`IkError::InvalidPose`] when the pose is not a finite rigid transform.
+pub fn solve_flange_seeded(
+    model: &RobotModel,
+    flange: &Pose,
+    seed: Option<&[f64; 6]>,
+) -> Result<IkSolutions, IkError> {
+    let Family::OffsetSphericalWrist(p) = model.family;
+    if !flange.translation.is_finite()
+        || !flange.rotation.is_finite()
+        || flange.rotation.length_squared() < 1e-12
+    {
+        return Err(IkError::InvalidPose);
+    }
+    let rot = flange.rotation.normalize();
+    let seed1 = seed.map_or(0.0, |s| s[0]);
+    let seed4 = seed.map_or(0.0, |s| s[3]);
+
+    // Wrist center: the flange origin sits d6 beyond it along the flange
+    // normal (local +Z).
+    let w = flange.translation - p.d6 * (rot * DVec3::Z);
+
+    let mut out = IkSolutions::default();
+    let r_xy = w.x.hypot(w.y);
+    out.shoulder_singular = r_xy < SINGULAR_EPS;
+    let theta1_candidates: Vec<f64> = if out.shoulder_singular {
+        vec![wrap_angle(seed1)]
+    } else {
+        let front = w.y.atan2(w.x);
+        vec![front, wrap_angle(front + PI)]
+    };
+
+    let l1 = p.a2;
+    let l2 = p.l2();
+    let chi = p.chi();
+
+    let mut raw: Vec<(bool, [f64; 6])> = Vec::new();
+    for theta1 in theta1_candidates {
+        let (s1, c1) = theta1.sin_cos();
+        let radial = c1 * w.x + s1 * w.y;
+        // Planar two-link problem in the arm plane, (radial, z).
+        let dx = radial - p.a1;
+        let dz = w.z - p.d1;
+        let d2 = dx * dx + dz * dz;
+        let cos_c = (d2 - l1 * l1 - l2 * l2) / (2.0 * l1 * l2);
+        if cos_c.abs() > 1.0 + 1e-9 {
+            continue; // This shoulder branch cannot reach the wrist center.
+        }
+        out.reachable = true;
+        let c0 = cos_c.clamp(-1.0, 1.0).acos();
+        let elbows = if c0 < SINGULAR_EPS || (PI - c0) < SINGULAR_EPS {
+            vec![c0] // Stretched or folded flat: both elbows coincide.
+        } else {
+            vec![c0, -c0]
+        };
+        for c in elbows {
+            let theta3 = wrap_angle(c - chi);
+            let theta2 = wrap_angle(dx.atan2(dz) - (l2 * c.sin()).atan2(l1 + l2 * c.cos()));
+
+            // Remaining rotation for the wrist: Q = R₁₂₃ᵀ·R·R_Mᵀ must equal
+            // Rx(θ₄)·Ry(θ₅)·Rx(θ₆) (axes 4/6 along +X, axis 5 along +Y at
+            // zero pose, all in base frame).
+            let r123 = glam::DQuat::from_rotation_z(theta1)
+                * glam::DQuat::from_rotation_y(theta2 + theta3);
+            let q = DMat3::from_quat(
+                (r123.inverse() * rot * model.flange_zero.rotation.inverse()).normalize(),
+            );
+            let q00 = q.x_axis.x;
+            let q10 = q.x_axis.y;
+            let q20 = q.x_axis.z;
+            let q01 = q.y_axis.x;
+            let q02 = q.z_axis.x;
+            let s5 = (1.0 - q00.clamp(-1.0, 1.0).powi(2)).max(0.0).sqrt();
+            if s5 < SINGULAR_EPS {
+                // Axes 4 and 6 aligned. θ5 = 0 (or π): only the sum
+                // (difference) of θ4 and θ6 is determined; split per seed.
+                let theta4 = wrap_angle(seed4);
+                let q11 = q.y_axis.y;
+                let q21 = q.y_axis.z;
+                let combined = q21.atan2(q11);
+                let (theta5, theta6) = if q00 > 0.0 {
+                    (0.0, wrap_angle(combined - theta4))
+                } else {
+                    (PI, wrap_angle(theta4 - combined))
+                };
+                raw.push((true, [theta1, theta2, theta3, theta4, theta5, theta6]));
+            } else {
+                let t5 = s5.atan2(q00.clamp(-1.0, 1.0));
+                let t4 = q10.atan2(-q20);
+                let t6 = q01.atan2(q02);
+                raw.push((false, [theta1, theta2, theta3, t4, t5, t6]));
+                raw.push((
+                    false,
+                    [
+                        theta1,
+                        theta2,
+                        theta3,
+                        wrap_angle(t4 + PI),
+                        -t5,
+                        wrap_angle(t6 + PI),
+                    ],
+                ));
+            }
+        }
+    }
+
+    for (singular, joints) in raw {
+        if !model.within_limits(&joints) {
+            continue;
+        }
+        let duplicate = out.solutions.iter().any(|s| {
+            s.joints
+                .iter()
+                .zip(joints.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-7)
+        });
+        if duplicate {
+            continue;
+        }
+        let conf = conf_data(model, &joints).unwrap_or_default();
+        out.solutions.push(IkSolution {
+            joints,
+            conf,
+            wrist_singular: singular,
+        });
+    }
+    Ok(out)
+}
+
+/// All in-limit solutions for a flange pose; singular splits use 0.
+///
+/// # Errors
+///
+/// [`IkError::InvalidPose`] when the pose is not a finite rigid transform.
+pub fn solve_flange(model: &RobotModel, flange: &Pose) -> Result<IkSolutions, IkError> {
+    solve_flange_seeded(model, flange, None)
+}
+
+/// Shift `angle` by whole turns toward `seed`, staying within `limit`.
+/// Only meaningful for axes whose working range exceeds one turn.
+fn unwrap_toward(angle: f64, seed: f64, limit: &JointLimit) -> f64 {
+    if limit.max - limit.min <= TAU {
+        return angle;
+    }
+    let base_k = ((seed - angle) / TAU).round();
+    let mut best = angle;
+    let mut best_dist = f64::INFINITY;
+    for dk in [-1.0, 0.0, 1.0] {
+        let candidate = angle + (base_k + dk) * TAU;
+        if limit.contains(candidate) {
+            let dist = (candidate - seed).abs();
+            if dist < best_dist {
+                best = candidate;
+                best_dist = dist;
+            }
+        }
+    }
+    if best_dist.is_finite() { best } else { angle }
+}
+
+/// The in-limit solution nearest to `seed` (sum of squared joint
+/// differences), with axes 4 and 6 unwrapped by whole turns toward the
+/// seed. `None` when the pose has no in-limit solution.
+///
+/// # Errors
+///
+/// [`IkError::InvalidPose`] when the pose is not a finite rigid transform.
+pub fn nearest_to_seed(
+    model: &RobotModel,
+    flange: &Pose,
+    seed: &[f64; 6],
+) -> Result<Option<IkSolution>, IkError> {
+    let all = solve_flange_seeded(model, flange, Some(seed))?;
+    let mut best: Option<IkSolution> = None;
+    let mut best_dist = f64::INFINITY;
+    for sol in &all.solutions {
+        let mut joints = sol.joints;
+        for (i, j) in joints.iter_mut().enumerate() {
+            *j = unwrap_toward(*j, seed[i], &model.limits[i]);
+        }
+        let dist: f64 = joints
+            .iter()
+            .zip(seed.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        if dist < best_dist {
+            best_dist = dist;
+            let conf = conf_data(model, &joints).unwrap_or_default();
+            best = Some(IkSolution {
+                joints,
+                conf,
+                wrist_singular: sol.wrist_singular,
+            });
+        }
+    }
+    Ok(best)
+}
+
+/// How well a solution honors a programmed configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfMatch {
+    /// All four `confdata` components match.
+    Exact,
+    /// The arm configuration (`cfx`) and the axis-1 quadrant match; the
+    /// axis-4 or axis-6 quadrant differs.
+    Arm,
+    /// No in-limit solution has the programmed arm configuration; this is
+    /// the solution nearest to the seed.
+    Nearest,
+}
+
+/// The in-limit solution that honors a programmed configuration: the one
+/// whose [`ConfData`] equals `want` (axes 4 and 6 are also tried one whole
+/// turn either way, since their quadrant numbers go beyond ±180°), else
+/// the closest one in the same arm configuration, else the solution nearest
+/// to `seed`. Ties go to the candidate nearest to `seed`. `None` when the
+/// pose has no in-limit solution.
+///
+/// VERIFIED: with configuration control on (the default) "the robot moves
+/// to the programmed position with configuration parameters equal or close
+/// to the given configuration parameters in the confdata" (3HAC050917-001
+/// rev AC §1.54 `ConfJ`, pp. 158–159).
+///
+/// # Errors
+///
+/// [`IkError::InvalidPose`] when the pose is not a finite rigid transform.
+// ASSUMPTION: A31 — the manual does not define "close"; the order used
+// here (same arm configuration with the smallest axis-4/6 quadrant
+// difference, then nearest to the seed) is ours (docs/decisions.md). The
+// comparison itself rests on A17's cfx mapping.
+pub fn solve_with_conf(
+    model: &RobotModel,
+    flange: &Pose,
+    seed: &[f64; 6],
+    want: ConfData,
+) -> Result<Option<(IkSolution, ConfMatch)>, IkError> {
+    let all = solve_flange_seeded(model, flange, Some(seed))?;
+    let mut exact: Option<(f64, IkSolution)> = None;
+    let mut arm: Option<((i32, f64), IkSolution)> = None;
+    for sol in &all.solutions {
+        for k4 in [-1.0, 0.0, 1.0] {
+            for k6 in [-1.0, 0.0, 1.0] {
+                let mut joints = sol.joints;
+                joints[3] += k4 * TAU;
+                joints[5] += k6 * TAU;
+                if !model.limits[3].contains(joints[3]) || !model.limits[5].contains(joints[5]) {
+                    continue;
+                }
+                let Some(conf) = conf_data(model, &joints) else {
+                    continue;
+                };
+                let dist: f64 = joints
+                    .iter()
+                    .zip(seed.iter())
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum();
+                let candidate = IkSolution {
+                    joints,
+                    conf,
+                    wrist_singular: sol.wrist_singular,
+                };
+                if conf == want {
+                    if exact.as_ref().is_none_or(|(d, _)| dist < *d) {
+                        exact = Some((dist, candidate));
+                    }
+                } else if conf.cfx == want.cfx && conf.cf1 == want.cf1 {
+                    let off = (conf.cf4 - want.cf4).abs() + (conf.cf6 - want.cf6).abs();
+                    let better = arm
+                        .as_ref()
+                        .is_none_or(|((o, d), _)| off < *o || (off == *o && dist < *d));
+                    if better {
+                        arm = Some(((off, dist), candidate));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, sol)) = exact {
+        return Ok(Some((sol, ConfMatch::Exact)));
+    }
+    if let Some((_, sol)) = arm {
+        return Ok(Some((sol, ConfMatch::Arm)));
+    }
+    Ok(nearest_to_seed(model, flange, seed)?.map(|sol| (sol, ConfMatch::Nearest)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::fk::flange_pose;
+    use crate::model::RobotModel;
+    use proptest::prelude::*;
+
+    fn pose_distance(a: &Pose, b: &Pose) -> (f64, f64) {
+        let dt = (a.translation - b.translation).length();
+        let dq = a.rotation.angle_between(b.rotation);
+        (dt, dq)
+    }
+
+    #[test]
+    fn a_programmed_configuration_is_honored_from_any_seed() {
+        let model = RobotModel::irb4600_40_255();
+        // Postures in different arm configurations and wrist quadrants,
+        // including axes 4 and 6 beyond half a turn.
+        let postures: [[f64; 6]; 4] = [
+            [0.3, 0.2, 0.1, 0.4, 0.6, -0.2],
+            [-1.2, 0.5, -0.3, -2.0, -0.7, 2.5],
+            [0.8, -0.2, 0.4, 3.6, 0.9, -3.4],
+            [2.4, 0.3, 0.2, 1.0, -1.1, 0.3],
+        ];
+        for joints in postures {
+            assert!(model.within_limits(&joints), "{joints:?}");
+            let flange = flange_pose(&model, &joints);
+            let want = conf_data(&model, &joints).unwrap();
+            // A seed far from the posture: nearest-to-seed alone would be
+            // free to pick another configuration.
+            let seed = [0.0, 0.0, 0.0, 0.0, 0.5, 0.0];
+            let (sol, matched) = solve_with_conf(&model, &flange, &seed, want)
+                .unwrap()
+                .unwrap();
+            assert_eq!(matched, ConfMatch::Exact, "{joints:?}");
+            assert_eq!(sol.conf, want);
+            for (a, b) in sol.joints.iter().zip(joints.iter()) {
+                assert!((a - b).abs() < 1e-6, "{:?} vs {joints:?}", sol.joints);
+            }
+            let (dt, dq) = pose_distance(&flange_pose(&model, &sol.joints), &flange);
+            assert!(dt < 1e-6 && dq < 1e-9);
+        }
+    }
+
+    #[test]
+    fn an_impossible_configuration_degrades_step_by_step() {
+        let model = RobotModel::irb4600_40_255();
+        let joints = [0.3, 0.2, 0.1, 0.4, 0.6, -0.2];
+        let flange = flange_pose(&model, &joints);
+        let real = conf_data(&model, &joints).unwrap();
+        // Same arm configuration, an axis-6 quadrant no solution has.
+        let odd_wrist = ConfData { cf6: 9, ..real };
+        let (sol, matched) = solve_with_conf(&model, &flange, &joints, odd_wrist)
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched, ConfMatch::Arm);
+        assert_eq!((sol.conf.cfx, sol.conf.cf1), (real.cfx, real.cf1));
+        // An arm configuration that does not exist at all: nearest to seed.
+        let no_arm = ConfData { cfx: 99, ..real };
+        let (sol, matched) = solve_with_conf(&model, &flange, &joints, no_arm)
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched, ConfMatch::Nearest);
+        for (a, b) in sol.joints.iter().zip(joints.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn home_pose_recovered_with_seed() {
+        let m = RobotModel::irb4600_40_255();
+        let home = [0.0; 6];
+        let pose = flange_pose(&m, &home);
+        let sol = nearest_to_seed(&m, &pose, &home).unwrap().unwrap();
+        for (a, b) in sol.joints.iter().zip(home.iter()) {
+            assert!((a - b).abs() < 1e-9, "{:?}", sol.joints);
+        }
+        // Home has axis 5 at zero: the wrist is singular there.
+        assert!(sol.wrist_singular);
+        assert_eq!(
+            sol.conf,
+            ConfData {
+                cf1: 0,
+                cf4: 0,
+                cf6: 0,
+                cfx: 0
+            }
+        );
+    }
+
+    #[test]
+    fn generic_pose_recovered_exactly() {
+        let m = RobotModel::irb4600_40_255();
+        let d = f64::to_radians;
+        let j = [d(10.0), d(20.0), d(-30.0), d(40.0), d(50.0), d(60.0)];
+        let pose = flange_pose(&m, &j);
+        let report = solve_flange(&m, &pose).unwrap();
+        assert!(report.reachable);
+        assert!(report.solutions.len() >= 2, "{}", report.solutions.len());
+        for sol in &report.solutions {
+            assert!(m.within_limits(&sol.joints));
+            let back = flange_pose(&m, &sol.joints);
+            let (dt, dq) = pose_distance(&pose, &back);
+            assert!(dt < 0.01 && dq < f64::to_radians(0.01), "dt={dt} dq={dq}");
+        }
+        let sol = nearest_to_seed(&m, &pose, &j).unwrap().unwrap();
+        for (a, b) in sol.joints.iter().zip(j.iter()) {
+            assert!((a - b).abs() < 1e-6, "{:?}", sol.joints);
+        }
+        assert!(!sol.wrist_singular);
+        // Natural front/elbow-front pose with positive axis 5: cfx = 0.
+        assert_eq!(sol.conf.cfx, 0);
+    }
+
+    #[test]
+    fn axis4_turns_unwrap_toward_seed() {
+        let m = RobotModel::irb4600_40_255();
+        let d = f64::to_radians;
+        // 350° and −10° are the same rotation; the seed asks for the turn.
+        let j_turned = [d(5.0), d(30.0), d(-20.0), d(350.0), d(45.0), d(-350.0)];
+        let j_wrapped = [d(5.0), d(30.0), d(-20.0), d(-10.0), d(45.0), d(10.0)];
+        let pose = flange_pose(&m, &j_wrapped);
+        let sol = nearest_to_seed(&m, &pose, &j_turned).unwrap().unwrap();
+        assert!((sol.joints[3] - d(350.0)).abs() < 1e-6, "{:?}", sol.joints);
+        assert!((sol.joints[5] - d(-350.0)).abs() < 1e-6, "{:?}", sol.joints);
+        // Quadrants follow the unwrapped angles (§3.20: quadrants are not
+        // bounded to one turn).
+        assert_eq!(sol.conf.cf4, 3);
+        assert_eq!(sol.conf.cf6, -4);
+    }
+
+    #[test]
+    fn out_of_reach_reported() {
+        let m = RobotModel::irb4600_40_255();
+        let pose = Pose {
+            translation: DVec3::new(10_000.0, 0.0, 0.0),
+            ..Pose::IDENTITY
+        };
+        let report = solve_flange(&m, &pose).unwrap();
+        assert!(!report.reachable);
+        assert!(report.solutions.is_empty());
+    }
+
+    #[test]
+    fn invalid_pose_rejected() {
+        let m = RobotModel::irb4600_40_255();
+        let pose = Pose {
+            translation: DVec3::new(f64::NAN, 0.0, 0.0),
+            ..Pose::IDENTITY
+        };
+        assert_eq!(solve_flange(&m, &pose), Err(IkError::InvalidPose));
+    }
+
+    #[test]
+    fn quadrants_match_manual_examples() {
+        // 3HAC050917-001 §3.20: quadrant 1 is 90°–180°, −1 is −90°–0°.
+        assert_eq!(quadrant(f64::to_radians(100.0)), 1);
+        assert_eq!(quadrant(f64::to_radians(-10.0)), -1);
+        assert_eq!(quadrant(0.0), 0);
+        assert_eq!(quadrant(f64::to_radians(89.9)), 0);
+        assert_eq!(quadrant(f64::to_radians(370.0)), 4);
+        // Floating-point noise just below a boundary counts as on it …
+        assert_eq!(quadrant(-1e-12), 0);
+        assert_eq!(quadrant(std::f64::consts::FRAC_PI_2 - 1e-12), 1);
+        assert_eq!(quadrant(-std::f64::consts::FRAC_PI_2 - 1e-12), -1);
+        // … a real angle below it does not.
+        assert_eq!(quadrant(f64::to_radians(-0.001)), -1);
+        assert_eq!(quadrant(f64::to_radians(89.999)), 0);
+    }
+
+    proptest! {
+        // M3 acceptance: IK→FK round-trip within 0.01 mm / 0.01°
+        // (docs/milestones/m3-kinematics.md). Ranges stay a hair inside the
+        // limits so ±180° wrap ties cannot flip a branch.
+        #[test]
+        fn ik_fk_roundtrip(
+            j1 in -179.9f64..179.9,
+            j2 in -89.9f64..149.9,
+            j3 in -179.9f64..74.9,
+            j4 in -399.9f64..399.9,
+            j5 in -124.9f64..119.9,
+            j6 in -399.9f64..399.9,
+        ) {
+            let m = RobotModel::irb4600_40_255();
+            let joints = [
+                j1.to_radians(), j2.to_radians(), j3.to_radians(),
+                j4.to_radians(), j5.to_radians(), j6.to_radians(),
+            ];
+            let pose = flange_pose(&m, &joints);
+            let sol = nearest_to_seed(&m, &pose, &joints).unwrap();
+            prop_assert!(sol.is_some(), "no solution for {joints:?}");
+            let sol = sol.unwrap();
+            let back = flange_pose(&m, &sol.joints);
+            let (dt, dq) = pose_distance(&pose, &back);
+            prop_assert!(dt < 0.01, "translation error {dt} mm");
+            prop_assert!(dq < f64::to_radians(0.01), "rotation error {dq} rad");
+            // Seeded with the generating joints, the solver returns them.
+            for (a, b) in sol.joints.iter().zip(joints.iter()) {
+                prop_assert!((a - b).abs() < 1e-6, "{:?} vs {joints:?}", sol.joints);
+            }
+        }
+    }
+}

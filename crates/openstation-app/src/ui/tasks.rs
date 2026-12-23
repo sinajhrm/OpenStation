@@ -1,0 +1,255 @@
+//! Work done in the background with a progress bar: the window stays
+//! responsive (the 3D view turns, panels scroll) while a long edit, an
+//! opening or an import runs on another thread.
+//!
+//! A backup edit runs on a copy of the backup; when it is done the copy
+//! takes the backup's place — unless the backup changed meanwhile, then
+//! the result is dropped and the status bar says so (edits are refused
+//! while it runs, so that only happens when something bypassed them).
+//! The status bar shows each task with its phase, a progress bar and a
+//! Cancel button.
+
+use super::OpenStationApp;
+use crate::api::{self, ApiError, Call, Ctx, Outcome};
+use crate::hook::AppAutomation;
+use crate::i18n::{WorkText as W, tw};
+use crate::jobs::Progress;
+use crate::paths::fill;
+use eframe::egui;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+/// What a finished task does to the window (on the window's thread).
+pub(super) type Finish = Box<dyn FnOnce(&mut OpenStationApp) + Send>;
+
+/// One task running.
+pub(super) struct Task {
+    label: String,
+    progress: Arc<Progress>,
+    started: Instant,
+    handle: JoinHandle<Finish>,
+    /// It works on a copy of the opened backup.
+    edits_backup: bool,
+}
+
+/// The tasks running.
+#[derive(Default)]
+pub(super) struct Tasks {
+    list: Vec<Task>,
+}
+
+impl Tasks {
+    /// Some task works on a copy of the backup: other edits wait.
+    pub(super) fn backup_busy(&self) -> Option<&str> {
+        self.list
+            .iter()
+            .find(|t| t.edits_backup)
+            .map(|t| t.label.as_str())
+    }
+
+    /// Any task running.
+    pub(super) fn any(&self) -> bool {
+        !self.list.is_empty()
+    }
+}
+
+/// Engine commands that change things but stay on the window's thread with
+/// a backup open: they open or save files, change the station, the robot,
+/// the history or settings, or play back. Every other command that changes
+/// something runs in the background there (every backup edit rebuilds the
+/// whole program).
+const ON_THE_WINDOW: [&str; 16] = [
+    "open",
+    "station.new",
+    "save",
+    "import",
+    "undo",
+    "redo",
+    "export.backup",
+    "export.program",
+    "export.geometry",
+    "settings.trace",
+    "robot.to",
+    "robot.joints",
+    "robot.home",
+    "simulate",
+    "paste",
+    "plate.program",
+];
+
+/// A command that runs in the background with a backup open.
+fn in_background(name: &str) -> bool {
+    api::find(name).is_some_and(|s| s.edits)
+        && !ON_THE_WINDOW.iter().any(|n| n.eq_ignore_ascii_case(name))
+        && !name.starts_with("object.")
+        && !name.starts_with("select")
+}
+impl OpenStationApp {
+    /// Start work on another thread. `work` gets the progress to report
+    /// to and returns what to do with its result on the window's thread.
+    pub(super) fn spawn_task(
+        &mut self,
+        label: String,
+        edits_backup: bool,
+        work: impl FnOnce(Arc<Progress>) -> Finish + Send + 'static,
+    ) {
+        let progress = Arc::new(Progress::new());
+        let p = Arc::clone(&progress);
+        let handle = std::thread::spawn(move || work(p));
+        self.status = fill(tw(W::TaskStarted), &[&label]);
+        self.tasks.list.push(Task {
+            label,
+            progress,
+            started: Instant::now(),
+            handle,
+            edits_backup,
+        });
+    }
+
+    /// Apply the tasks that finished (each frame).
+    pub(super) fn poll_tasks(&mut self, ctx: &egui::Context) {
+        if self.tasks.list.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        let (done, running): (Vec<Task>, Vec<Task>) = std::mem::take(&mut self.tasks.list)
+            .into_iter()
+            .partition(|t| t.handle.is_finished());
+        self.tasks.list = running;
+        for task in done {
+            match task.handle.join() {
+                Ok(finish) => finish(self),
+                Err(_) => {
+                    self.status = fill(tw(W::TaskPanicked), &[&task.label]);
+                    self.console_failed();
+                }
+            }
+        }
+        // Commands typed after one that went to the background.
+        self.drain_console_queue();
+    }
+
+    /// Run an engine command, in the background when it can take long on
+    /// the opened backup (on a copy of it, swapped in when done). Returns
+    /// `None` when it went to the background.
+    pub(super) fn run_call_maybe_background(
+        &mut self,
+        call: &Call,
+    ) -> Option<Result<Outcome, ApiError>> {
+        let long = self.automation.state.cell.is_some() && in_background(&call.name);
+        if !long {
+            return Some(self.run_call(call));
+        }
+        if let Some(busy) = self.tasks.backup_busy() {
+            let e = ApiError::new(fill(tw(W::TaskBusy), &[&busy]));
+            self.status.clone_from(&e.message);
+            return Some(Err(e));
+        }
+        let Some(cell) = self.automation.state.cell.clone() else {
+            return Some(self.run_call(call));
+        };
+        let revision = cell.revision();
+        // What the command reads besides the backup: the selection and the
+        // robot (a seed for configurations).
+        let selection = self.automation.state.selection.clone();
+        let robot_joints = self.automation.state.robot.as_ref().map(|r| r.joints);
+        let call = call.clone();
+        // What it is: the command as typed (shortened).
+        let text = call.to_text();
+        let label = if text.chars().count() > 56 {
+            format!("{}…", text.chars().take(55).collect::<String>())
+        } else {
+            text
+        };
+        self.spawn_task(label, true, move |progress| {
+            let mut state = crate::state::AppState::default();
+            let mut cell = cell;
+            // The copy reports into the task's progress bar.
+            cell.set_progress(Some(progress));
+            if let Some(j) = robot_joints {
+                state.robot = crate::robot::spawn_irb4600(&mut state.station, cell.base).ok();
+                if let Some(r) = state.robot.as_mut() {
+                    r.set_joints(&mut state.station, j);
+                }
+            }
+            state.cell = Some(cell);
+            state.selection = selection;
+            let mut app = AppAutomation::new(state);
+            let result = {
+                let mut ctx = Ctx {
+                    app: &mut app,
+                    settings: None,
+                };
+                api::run(&mut ctx, &call)
+            };
+            let mut edited = app.state.cell.take();
+            if let Some(c) = edited.as_mut() {
+                c.set_progress(None);
+            }
+            Box::new(move |app: &mut OpenStationApp| {
+                app.finish_backup_call(&call, revision, edited, result);
+            })
+        });
+        None
+    }
+
+    /// A backup command done on a copy: the copy takes the backup's place
+    /// when the backup did not change meanwhile.
+    fn finish_backup_call(
+        &mut self,
+        call: &Call,
+        revision: u64,
+        edited: Option<crate::imported::ImportedCell>,
+        result: Result<Outcome, ApiError>,
+    ) {
+        let unchanged = self
+            .automation
+            .state
+            .cell
+            .as_ref()
+            .is_some_and(|c| c.revision() == revision);
+        let result = match (result, edited) {
+            (Ok(outcome), Some(cell)) if unchanged => {
+                self.automation.state.cell = Some(cell);
+                let state = &mut self.automation.state;
+                state.journal.sync_cell(state.cell.as_ref());
+                Ok(outcome)
+            }
+            (Ok(_), _) => Err(ApiError::new(fill(tw(W::TaskStale), &[&call.name]))),
+            (Err(e), _) => Err(e),
+        };
+        if result.is_err() {
+            self.console_failed();
+        }
+        self.after_call(call, &result);
+    }
+
+    /// The tasks in the status bar: phase, a progress bar, Cancel.
+    pub(super) fn tasks_status(&mut self, ui: &mut egui::Ui) {
+        for task in &self.tasks.list {
+            let phase = task.progress.phase();
+            let secs = task.started.elapsed().as_secs_f32();
+            let text = if phase.is_empty() {
+                format!("{} · {secs:.0} s", task.label)
+            } else {
+                format!("{} · {phase} · {secs:.0} s", task.label)
+            };
+            let bar = match task.progress.fraction() {
+                Some(f) => egui::ProgressBar::new(f).show_percentage(),
+                None => egui::ProgressBar::new(0.0).animate(true),
+            };
+            ui.add(bar.desired_width(140.0).desired_height(14.0))
+                .on_hover_text(&text);
+            ui.label(egui::RichText::new(text).small());
+            if ui
+                .small_button(tw(W::TaskCancel))
+                .on_hover_text(tw(W::TaskCancelTip))
+                .clicked()
+            {
+                task.progress.cancel();
+            }
+            ui.separator();
+        }
+    }
+}

@@ -1,0 +1,880 @@
+//! The user's preferences, kept between runs: the theme, the accent
+//! colour, the size of the interface and the keyboard shortcuts they
+//! changed.
+//!
+//! A plain text file of `name = value` lines next to the recent-files list
+//! ([`default_store`]). Lines it does not understand are skipped, so a
+//! file from a newer build still loads; a missing or unreadable file is
+//! the defaults, and a failed save leaves the settings in memory — the
+//! preferences must never stop the app. Verification runs keep them in
+//! memory only ([`Settings::in_memory`]).
+//!
+//! Shortcuts are stored by command id as text (`Ctrl+Shift+Z`); what the
+//! ids and the keys mean is the UI's business (`ui::keys`).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// What an AI client (an MCP client, later the assistant) may do without
+/// asking (M8, ADR-013). In every mode files outside the work folder,
+/// running code it just wrote and anything on a real controller ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionMode {
+    /// Reads and proposes: nothing changes.
+    Plan,
+    /// Reads freely; every change waits for the user (the default).
+    #[default]
+    Ask,
+    /// Changes go straight in, one undo step each.
+    Auto,
+}
+
+impl PermissionMode {
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 3] = [Self::Plan, Self::Ask, Self::Auto];
+
+    /// The name in the settings file and in commands.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// The mode of a name.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.id().eq_ignore_ascii_case(id.trim()))
+    }
+}
+
+/// The look of the interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    /// Dark panels (the default).
+    #[default]
+    Dark,
+    /// Light panels.
+    Light,
+    /// Black panels, white text and strong outlines.
+    HighContrast,
+}
+
+impl Theme {
+    /// Every theme, in menu order.
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::HighContrast];
+
+    /// The name in the settings file.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::HighContrast => "contrast",
+        }
+    }
+
+    /// From its name in the settings file.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.id() == id)
+    }
+
+    /// The theme after this one (View ▸ Theme cycles).
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::HighContrast,
+            Self::HighContrast => Self::Dark,
+        }
+    }
+}
+
+/// The colour of selections, links and the active tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Accent {
+    /// Blue (the default).
+    #[default]
+    Blue,
+    /// Teal.
+    Teal,
+    /// Green.
+    Green,
+    /// Amber.
+    Amber,
+    /// Red.
+    Red,
+    /// Violet.
+    Violet,
+}
+
+impl Accent {
+    /// Every accent, in menu order.
+    pub const ALL: [Self; 6] = [
+        Self::Blue,
+        Self::Teal,
+        Self::Green,
+        Self::Amber,
+        Self::Red,
+        Self::Violet,
+    ];
+
+    /// The name in the settings file.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Teal => "teal",
+            Self::Green => "green",
+            Self::Amber => "amber",
+            Self::Red => "red",
+            Self::Violet => "violet",
+        }
+    }
+
+    /// From its name in the settings file.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// The colour, sRGB.
+    #[must_use]
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Blue => [56, 132, 230],
+            Self::Teal => [22, 160, 160],
+            Self::Green => [56, 160, 84],
+            Self::Amber => [214, 140, 24],
+            Self::Red => [214, 76, 70],
+            Self::Violet => [140, 104, 226],
+        }
+    }
+}
+
+/// Smallest and largest interface scale.
+pub const SCALE_RANGE: (f32, f32) = (0.8, 1.6);
+
+/// What the 3D view keeps of where the robot's tool went (its TCP trace).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TraceMode {
+    /// The last run's whole path stays: the part travelled bright, the rest
+    /// dimmed (until the next run, or Clear trace).
+    #[default]
+    Stay,
+    /// Only the last seconds behind the tool, fading out.
+    Fade,
+    /// Where the tool went stays, over run after run, until Clear trace.
+    UntilCleared,
+}
+
+impl TraceMode {
+    /// Every mode, in the order offered.
+    pub const ALL: [Self; 3] = [Self::Stay, Self::Fade, Self::UntilCleared];
+
+    /// The settings file's word.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Stay => "stay",
+            Self::Fade => "fade",
+            Self::UntilCleared => "until_cleared",
+        }
+    }
+
+    /// The mode a settings-file word names.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
+}
+
+/// Which mouse buttons (and keys) turn, pan and zoom the 3D view. The
+/// wheel zooms in every mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NavMode {
+    /// Left button turns, right or middle button pans (Shift+left pans).
+    #[default]
+    Standard,
+    /// Middle button turns, Ctrl+middle pans, Shift+middle zooms; the left
+    /// button selects (SolidWorks' middle-button scheme).
+    CadMiddle,
+    /// Ctrl+Shift+left turns, Ctrl+left pans, Ctrl+right zooms, middle
+    /// pans; the left button alone selects.
+    CtrlLeft,
+    /// Middle button turns, Shift+middle pans, Ctrl+middle zooms.
+    MiddleShift,
+    /// Alt+left turns, Alt+middle pans, Alt+right zooms.
+    AltButtons,
+}
+
+impl NavMode {
+    /// Every mode, in the order offered.
+    pub const ALL: [Self; 5] = [
+        Self::Standard,
+        Self::CadMiddle,
+        Self::CtrlLeft,
+        Self::MiddleShift,
+        Self::AltButtons,
+    ];
+
+    /// The settings file's (and the engine's) word.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::CadMiddle => "cad",
+            Self::CtrlLeft => "ctrl",
+            Self::MiddleShift => "middle",
+            Self::AltButtons => "alt",
+        }
+    }
+
+    /// The mode a word names.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.id() == id)
+    }
+}
+
+/// Shortest and longest fading trace (seconds of the run).
+pub const TRACE_FADE_RANGE: (f64, f64) = (0.2, 120.0);
+
+fn clamp_fade(s: f64) -> f64 {
+    if s.is_finite() {
+        s.clamp(TRACE_FADE_RANGE.0, TRACE_FADE_RANGE.1)
+    } else {
+        3.0
+    }
+}
+
+/// The preferences and where they are kept (`None`: memory only).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    theme: Theme,
+    accent: Accent,
+    scale: f32,
+    /// The 3D view's background: a gradient (the default) or one colour.
+    gradient: bool,
+    /// What stays of the tool's trace.
+    trace: TraceMode,
+    /// How long a fading trace is (seconds of the run).
+    trace_fade_s: f64,
+    /// Changed shortcuts: command id → keys as text; empty text means the
+    /// command has no shortcut.
+    keys: BTreeMap<String, String>,
+    /// Mouse buttons for turning, panning and zooming the 3D view.
+    nav: NavMode,
+    /// Turn about the point under the pointer (else the view's centre).
+    orbit_at_pointer: bool,
+    /// Zoom toward the pointer (else the view's centre).
+    zoom_at_pointer: bool,
+    /// The wheel zooms the other way.
+    invert_zoom: bool,
+    /// Other programs on this computer may drive the window (`server`).
+    api_server: bool,
+    /// The port the API listens on.
+    api_port: u16,
+    /// AI applications on this computer may connect over MCP (M8).
+    mcp_server: bool,
+    /// What AI clients may do without asking.
+    ai_mode: PermissionMode,
+    /// The assistant's providers, default and budget (`ai.json` beside
+    /// this file; in memory for verification runs).
+    pub ai: crate::assistant::AiSettings,
+    /// How lines look in the 3D view (widths, colours, hidden parts).
+    strokes: crate::look::Strokes,
+    /// Measuring: units and decimals.
+    measure_units: crate::measure::Units,
+    store: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            accent: Accent::default(),
+            scale: 1.0,
+            gradient: true,
+            trace: TraceMode::default(),
+            trace_fade_s: 3.0,
+            keys: BTreeMap::new(),
+            nav: NavMode::default(),
+            orbit_at_pointer: true,
+            zoom_at_pointer: true,
+            invert_zoom: false,
+            api_server: false,
+            api_port: crate::server::DEFAULT_PORT,
+            mcp_server: false,
+            ai_mode: PermissionMode::Ask,
+            ai: crate::assistant::AiSettings::in_memory(),
+            strokes: crate::look::Strokes::default(),
+            measure_units: crate::measure::Units::default(),
+            store: None,
+        }
+    }
+}
+
+/// The settings file: `settings.txt` in the folder of the recent-files
+/// list ([`crate::recent::default_store`]). `None` when the environment
+/// names no such folder.
+#[must_use]
+pub fn default_store() -> Option<PathBuf> {
+    crate::recent::default_store().map(|p| p.with_file_name("settings.txt"))
+}
+
+fn clamp_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1)
+    } else {
+        1.0
+    }
+}
+
+impl Settings {
+    /// Defaults kept in memory only (verification runs, tests).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    /// The settings stored at `store` (defaults where the file is missing,
+    /// unreadable or says nothing); later changes are saved there.
+    #[must_use]
+    pub fn load(store: PathBuf) -> Self {
+        let mut out = std::fs::read_to_string(&store)
+            .map(|text| Self::parse(&text))
+            .unwrap_or_default();
+        out.ai =
+            crate::assistant::AiSettings::load(store.parent().map(std::path::Path::to_path_buf));
+        out.store = Some(store);
+        out
+    }
+
+    /// Read `name = value` lines; anything else is skipped.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        let mut out = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((name, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (name, value) = (name.trim(), value.trim());
+            match name {
+                "theme" => {
+                    if let Some(t) = Theme::from_id(value) {
+                        out.theme = t;
+                    }
+                }
+                "accent" => {
+                    if let Some(a) = Accent::from_id(value) {
+                        out.accent = a;
+                    }
+                }
+                "scale" => {
+                    if let Ok(s) = value.parse::<f32>() {
+                        out.scale = clamp_scale(s);
+                    }
+                }
+                "background" => match value {
+                    "gradient" => out.gradient = true,
+                    "plain" => out.gradient = false,
+                    _ => {}
+                },
+                "trace" => {
+                    if let Some(m) = TraceMode::from_id(value) {
+                        out.trace = m;
+                    }
+                }
+                "api_server" => out.api_server = value == "on",
+                "mcp_server" => out.mcp_server = value == "on",
+                "ai_mode" => {
+                    if let Some(m) = PermissionMode::from_id(value) {
+                        out.ai_mode = m;
+                    }
+                }
+                "navigation" => {
+                    if let Some(m) = NavMode::from_id(value) {
+                        out.nav = m;
+                    }
+                }
+                "orbit_about" => out.orbit_at_pointer = value != "centre",
+                "zoom_toward" => out.zoom_at_pointer = value != "centre",
+                "invert_zoom" => out.invert_zoom = value == "on",
+                "api_port" => {
+                    if let Ok(p) = value.parse::<u16>()
+                        && p >= 1024
+                    {
+                        out.api_port = p;
+                    }
+                }
+                "trace_fade_s" => {
+                    if let Ok(s) = value.parse::<f64>() {
+                        out.trace_fade_s = clamp_fade(s);
+                    }
+                }
+                _ if out.strokes.read_line(name, value) => {}
+                _ if out.measure_units.read_line(name, value) => {}
+                _ => {
+                    if let Some(id) = name.strip_prefix("key.")
+                        && !id.is_empty()
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                    {
+                        out.keys.insert(id.to_owned(), value.to_owned());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The file's text for these settings.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut text = String::from("# OpenStation preferences\n");
+        text.push_str(&format!("theme = {}\n", self.theme.id()));
+        text.push_str(&format!("accent = {}\n", self.accent.id()));
+        text.push_str(&format!("scale = {}\n", self.scale));
+        let background = if self.gradient { "gradient" } else { "plain" };
+        text.push_str(&format!("background = {background}\n"));
+        text.push_str(&format!("trace = {}\n", self.trace.id()));
+        text.push_str(&format!("trace_fade_s = {}\n", self.trace_fade_s));
+        text.push_str(&format!("navigation = {}\n", self.nav.id()));
+        let at = |b: bool| if b { "pointer" } else { "centre" };
+        text.push_str(&format!("orbit_about = {}\n", at(self.orbit_at_pointer)));
+        text.push_str(&format!("zoom_toward = {}\n", at(self.zoom_at_pointer)));
+        let inv = if self.invert_zoom { "on" } else { "off" };
+        text.push_str(&format!("invert_zoom = {inv}\n"));
+        let api = if self.api_server { "on" } else { "off" };
+        text.push_str(&format!("api_server = {api}\n"));
+        text.push_str(&format!("api_port = {}\n", self.api_port));
+        let mcp = if self.mcp_server { "on" } else { "off" };
+        text.push_str(&format!("mcp_server = {mcp}\n"));
+        text.push_str(&format!("ai_mode = {}\n", self.ai_mode.id()));
+        text.push_str(&self.strokes.to_lines());
+        text.push_str(&self.measure_units.to_lines());
+        for (id, keys) in &self.keys {
+            text.push_str(&format!("key.{id} = {keys}\n"));
+        }
+        text
+    }
+
+    /// The theme.
+    #[must_use]
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// The accent colour.
+    #[must_use]
+    pub fn accent(&self) -> Accent {
+        self.accent
+    }
+
+    /// The interface scale (1 = the system's size).
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Whether the 3D view's background is a gradient.
+    #[must_use]
+    pub fn gradient(&self) -> bool {
+        self.gradient
+    }
+
+    /// A gradient behind the 3D view, or one colour.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_gradient(&mut self, on: bool) -> Result<(), String> {
+        self.gradient = on;
+        self.save()
+    }
+
+    /// The mouse buttons of the 3D view.
+    #[must_use]
+    pub fn nav(&self) -> NavMode {
+        self.nav
+    }
+
+    /// Turning about the point under the pointer.
+    #[must_use]
+    pub fn orbit_at_pointer(&self) -> bool {
+        self.orbit_at_pointer
+    }
+
+    /// Zooming toward the pointer.
+    #[must_use]
+    pub fn zoom_at_pointer(&self) -> bool {
+        self.zoom_at_pointer
+    }
+
+    /// The wheel zooms the other way.
+    #[must_use]
+    pub fn invert_zoom(&self) -> bool {
+        self.invert_zoom
+    }
+
+    /// How the 3D view is turned, panned and zoomed (all at once).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_navigation(
+        &mut self,
+        nav: NavMode,
+        orbit_at_pointer: bool,
+        zoom_at_pointer: bool,
+        invert_zoom: bool,
+    ) -> Result<(), String> {
+        self.nav = nav;
+        self.orbit_at_pointer = orbit_at_pointer;
+        self.zoom_at_pointer = zoom_at_pointer;
+        self.invert_zoom = invert_zoom;
+        self.save()
+    }
+
+    /// Whether other programs on this computer may drive the window.
+    #[must_use]
+    pub fn api_server(&self) -> bool {
+        self.api_server
+    }
+
+    /// The port the local API listens on.
+    #[must_use]
+    pub fn api_port(&self) -> u16 {
+        self.api_port
+    }
+
+    /// Let other programs on this computer drive the window, or not.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_api_server(&mut self, on: bool) -> Result<(), String> {
+        self.api_server = on;
+        self.save()
+    }
+
+    /// The local API's port (1024 or above).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_api_port(&mut self, port: u16) -> Result<(), String> {
+        self.api_port = port.max(1024);
+        self.save()
+    }
+
+    /// Whether AI applications may connect over MCP.
+    #[must_use]
+    pub fn mcp_server(&self) -> bool {
+        self.mcp_server
+    }
+
+    /// Let AI applications on this computer connect over MCP, or not (it
+    /// shares the local API's port and key).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_mcp_server(&mut self, on: bool) -> Result<(), String> {
+        self.mcp_server = on;
+        self.save()
+    }
+
+    /// What AI clients may do without asking.
+    #[must_use]
+    pub fn ai_mode(&self) -> PermissionMode {
+        self.ai_mode
+    }
+
+    /// Choose what AI clients may do without asking.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_ai_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
+        self.ai_mode = mode;
+        self.save()
+    }
+
+    /// How lines look in the 3D view.
+    #[must_use]
+    pub fn strokes(&self) -> &crate::look::Strokes {
+        &self.strokes
+    }
+
+    /// Choose how lines look in the 3D view.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_strokes(&mut self, strokes: crate::look::Strokes) -> Result<(), String> {
+        self.strokes = strokes;
+        self.save()
+    }
+
+    /// The units measurements are shown in.
+    #[must_use]
+    pub fn measure_units(&self) -> crate::measure::Units {
+        self.measure_units
+    }
+
+    /// Choose the units measurements are shown in.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_measure_units(&mut self, units: crate::measure::Units) -> Result<(), String> {
+        if self.measure_units == units {
+            return Ok(());
+        }
+        self.measure_units = units;
+        self.save()
+    }
+
+    /// What stays of the tool's trace.
+    #[must_use]
+    pub fn trace(&self) -> TraceMode {
+        self.trace
+    }
+
+    /// How long a fading trace is (seconds of the run).
+    #[must_use]
+    pub fn trace_fade_s(&self) -> f64 {
+        self.trace_fade_s
+    }
+
+    /// Choose what stays of the tool's trace.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_trace(&mut self, mode: TraceMode) -> Result<(), String> {
+        self.trace = mode;
+        self.save()
+    }
+
+    /// How long a fading trace is (clamped to [`TRACE_FADE_RANGE`]).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_trace_fade_s(&mut self, s: f64) -> Result<(), String> {
+        self.trace_fade_s = clamp_fade(s);
+        self.save()
+    }
+
+    /// The shortcuts the user changed: command id → keys as text (empty:
+    /// no shortcut).
+    #[must_use]
+    pub fn keys(&self) -> &BTreeMap<String, String> {
+        &self.keys
+    }
+
+    /// Choose the theme.
+    ///
+    /// # Errors
+    /// Why the settings could not be saved; they are kept in memory.
+    pub fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
+        self.theme = theme;
+        self.save()
+    }
+
+    /// Choose the accent colour.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_accent(&mut self, accent: Accent) -> Result<(), String> {
+        self.accent = accent;
+        self.save()
+    }
+
+    /// Choose the interface scale (clamped to [`SCALE_RANGE`]).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_scale(&mut self, scale: f32) -> Result<(), String> {
+        self.scale = clamp_scale(scale);
+        self.save()
+    }
+
+    /// Give a command other keys (`Some("")`: none), or its default back
+    /// (`None`).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_key(&mut self, id: &str, keys: Option<&str>) -> Result<(), String> {
+        match keys {
+            Some(k) => {
+                self.keys.insert(id.to_owned(), k.trim().to_owned());
+            }
+            None => {
+                self.keys.remove(id);
+            }
+        }
+        self.save()
+    }
+
+    /// Every shortcut back to its default.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn reset_keys(&mut self) -> Result<(), String> {
+        self.keys.clear();
+        self.save()
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if let Some(dir) = store.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        // Write beside it, then replace: a crash never leaves half a file.
+        let tmp = store.with_extension("txt.tmp");
+        std::fs::write(&tmp, self.to_text()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, store).map_err(|e| format!("{}: {e}", store.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-settings-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn preferences_are_kept_between_runs() {
+        let dir = scratch("keep");
+        let store = dir.join("settings").join("settings.txt");
+        let mut s = Settings::load(store.clone());
+        assert_eq!(
+            s,
+            Settings {
+                store: Some(store.clone()),
+                // The assistant's settings live beside them (ai.json).
+                ai: crate::assistant::AiSettings::load(
+                    store.parent().map(std::path::Path::to_path_buf)
+                ),
+                ..Settings::default()
+            }
+        );
+        s.set_theme(Theme::Light).unwrap();
+        s.set_accent(Accent::Amber).unwrap();
+        s.set_scale(1.25).unwrap();
+        s.set_key("tool.move", Some("G")).unwrap();
+        s.set_key("simulate", Some("")).unwrap();
+        // A new run reads the same preferences.
+        let again = Settings::load(store.clone());
+        assert_eq!(again, s);
+        assert_eq!(again.theme(), Theme::Light);
+        assert_eq!(again.accent(), Accent::Amber);
+        assert!((again.scale() - 1.25).abs() < 1e-6);
+        assert_eq!(again.keys().get("tool.move").map(String::as_str), Some("G"));
+        assert_eq!(again.keys().get("simulate").map(String::as_str), Some(""));
+        // One default back, then all of them.
+        s.set_key("simulate", None).unwrap();
+        assert!(
+            !Settings::load(store.clone())
+                .keys()
+                .contains_key("simulate")
+        );
+        s.reset_keys().unwrap();
+        assert!(Settings::load(store).keys().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_trace_setting_is_kept_and_checked() {
+        let dir = scratch("trace");
+        let store = dir.join("settings.txt");
+        let mut s = Settings::load(store.clone());
+        assert_eq!(s.trace(), TraceMode::Stay);
+        assert!((s.trace_fade_s() - 3.0).abs() < 1e-12);
+        s.set_trace(TraceMode::Fade).unwrap();
+        s.set_trace_fade_s(7.5).unwrap();
+        let again = Settings::load(store.clone());
+        assert_eq!(again.trace(), TraceMode::Fade);
+        assert!((again.trace_fade_s() - 7.5).abs() < 1e-12);
+        s.set_trace(TraceMode::UntilCleared).unwrap();
+        assert_eq!(Settings::load(store).trace(), TraceMode::UntilCleared);
+        // Out of range, not a number, an unknown word: kept in bounds.
+        s.set_trace_fade_s(1e9).unwrap();
+        assert!((s.trace_fade_s() - TRACE_FADE_RANGE.1).abs() < 1e-12);
+        let p = Settings::parse("trace = sometimes\ntrace_fade_s = NaN\n");
+        assert_eq!(p.trace(), TraceMode::Stay);
+        assert!((p.trace_fade_s() - 3.0).abs() < 1e-12);
+        for m in TraceMode::ALL {
+            assert_eq!(TraceMode::from_id(m.id()), Some(m));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_lines_and_bad_values_fall_back_to_defaults() {
+        let s = Settings::parse(
+            "# a comment\n\
+             theme = neon\n\
+             accent = violet\n\
+             scale = 9\n\
+             future.option = 3\n\
+             key.view.top = Ctrl+7\n\
+             key. = X\n\
+             key.bad id = X\n\
+             no equals sign\n",
+        );
+        assert_eq!(s.theme(), Theme::Dark);
+        assert_eq!(s.accent(), Accent::Violet);
+        assert!((s.scale() - SCALE_RANGE.1).abs() < 1e-6);
+        assert_eq!(s.keys().len(), 1);
+        assert_eq!(s.keys().get("view.top").map(String::as_str), Some("Ctrl+7"));
+        // The text round-trips.
+        assert_eq!(Settings::parse(&s.to_text()), s);
+        assert_eq!(Settings::parse("scale = NaN").scale(), 1.0);
+    }
+
+    #[test]
+    fn an_unwritable_store_keeps_the_settings_in_memory() {
+        let dir = scratch("blocked");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("settings");
+        std::fs::write(&blocker, "not a folder").unwrap();
+        let mut s = Settings::load(blocker.join("settings.txt"));
+        assert!(s.set_theme(Theme::HighContrast).is_err());
+        assert_eq!(s.theme(), Theme::HighContrast);
+        // In memory: nothing is written.
+        let mut memory = Settings::in_memory();
+        memory.set_theme(Theme::Light).unwrap();
+        assert_eq!(memory.theme(), Theme::Light);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn themes_and_accents_have_stable_names() {
+        for t in Theme::ALL {
+            assert_eq!(Theme::from_id(t.id()), Some(t));
+        }
+        for a in Accent::ALL {
+            assert_eq!(Accent::from_id(a.id()), Some(a));
+        }
+        assert_eq!(Theme::Dark.next().next().next(), Theme::Dark);
+        if let Some(p) = default_store() {
+            assert_eq!(p.file_name().unwrap(), "settings.txt");
+        }
+    }
+}

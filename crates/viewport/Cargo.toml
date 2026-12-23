@@ -1,0 +1,18 @@
+[package]
+name = "viewport"
+description = "UI-agnostic view and interaction math: camera, picking, snapping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# 3D math (ADR-007).
+glam = "0.34.3"
+station-model = { path = "../station-model" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

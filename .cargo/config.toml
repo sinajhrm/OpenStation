@@ -1,0 +1,10 @@
+# Build settings that travel with the checkout (docs/decisions.md, 2026-12-15).
+#
+# Windows: the C runtime is linked into the program (crt-static), so the
+# optimized openstation-app.exe runs on any 64-bit Windows 10/11 PC without
+# the Visual C++ Redistributable - the transfer archive's prebuilt program
+# needs nothing installed. Merged with the linker settings in the user's own
+# ~/.cargo/config.toml (setup writes those).
+# LNK4099 (no debug info for an object of the static C runtime) is noise.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/IGNORE:4099"]

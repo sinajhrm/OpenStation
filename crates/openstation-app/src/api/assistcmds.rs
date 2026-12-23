@@ -1,0 +1,661 @@
+//! The assistant's commands (M8 stage 2): providers and keys, models,
+//! asking, chats, usage, budgets and prices. Never offered to AI clients
+//! ([`crate::agent`] hides `ai.*`): only the user sets these.
+//!
+//! Keys typed here are hidden in the Command line and its history
+//! ([`super::Call::masked`]).
+
+use super::{ApiError, Args, Ctx, Outcome};
+use crate::assistant::{self, AiSettings};
+use ai_core::providers::{self, Auth, KeyPlace, Kind, Provider};
+use ai_core::{Effort, secrets};
+
+/// Run `f` on the assistant's settings: the window's, else those on disk
+/// (saved after a change).
+fn with_ai<R>(
+    ctx: &mut Ctx<'_>,
+    change: bool,
+    f: impl FnOnce(&mut AiSettings) -> Result<R, ApiError>,
+) -> Result<R, ApiError> {
+    match ctx.settings.as_deref_mut() {
+        Some(s) => {
+            let r = f(&mut s.ai)?;
+            if change {
+                s.ai.save().map_err(ApiError::new)?;
+            }
+            Ok(r)
+        }
+        None => {
+            let mut a = AiSettings::load(AiSettings::folder());
+            let r = f(&mut a)?;
+            if change {
+                a.save().map_err(ApiError::new)?;
+            }
+            Ok(r)
+        }
+    }
+}
+
+fn default_place(kind: Kind) -> KeyPlace {
+    match kind {
+        Kind::Anthropic => KeyPlace::XApiKey,
+        Kind::Gemini => KeyPlace::GoogApiKey,
+        _ => KeyPlace::Bearer,
+    }
+}
+
+fn place(word: &str) -> KeyPlace {
+    match word.to_ascii_lowercase().as_str() {
+        "x-api-key" => KeyPlace::XApiKey,
+        "x-goog-api-key" => KeyPlace::GoogApiKey,
+        "bearer" | "authorization" => KeyPlace::Bearer,
+        other => KeyPlace::Header(other.strip_prefix("header:").unwrap_or(other).to_owned()),
+    }
+}
+
+/// `auth=key|none|env:VAR|helper:<command>`.
+fn auth(word: &str, kind: Kind, at: Option<&str>) -> Result<Auth, ApiError> {
+    let p = at.map_or_else(|| default_place(kind), place);
+    let w = word.trim();
+    Ok(if w.eq_ignore_ascii_case("none") {
+        Auth::None
+    } else if w.eq_ignore_ascii_case("key") {
+        Auth::StoredKey(p)
+    } else if let Some(v) = w.strip_prefix("env:") {
+        Auth::EnvKey(p, v.trim().to_owned())
+    } else if let Some(c) = w.strip_prefix("helper:") {
+        Auth::Helper {
+            command: c.trim().to_owned(),
+            place: p,
+            ttl_s: 300,
+        }
+    } else {
+        return Err(ApiError::new(format!(
+            "auth={word} is not key, none, env:VAR or helper:<command>"
+        )));
+    })
+}
+
+/// `ai.provider.add`.
+pub(super) fn provider_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let presets = providers::presets();
+    let mut p = match a.text("preset") {
+        Some(want) => {
+            let by_number = want
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| presets.get(n.wrapping_sub(1)));
+            let found = by_number.or_else(|| {
+                presets.iter().find(|x| {
+                    x.provider.id.eq_ignore_ascii_case(want)
+                        || x.title
+                            .to_ascii_lowercase()
+                            .contains(&want.to_ascii_lowercase())
+                })
+            });
+            found
+                .ok_or_else(|| {
+                    ApiError::new(format!(
+                        "there is no preset {want} (1–{}: {})",
+                        presets.len(),
+                        presets
+                            .iter()
+                            .map(|x| x.provider.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?
+                .provider
+                .clone()
+        }
+        None => {
+            let kind = Kind::from_id(a.need("kind")?).ok_or_else(|| {
+                ApiError::new("kind= is anthropic, openai-responses, openai-chat or gemini")
+            })?;
+            Provider {
+                id: a.need("id")?.to_owned(),
+                kind,
+                base_url: a.need("url")?.to_owned(),
+                model: a.need("model")?.to_owned(),
+                auth: Auth::StoredKey(default_place(kind)),
+                headers: Vec::new(),
+                effort: None,
+                max_output: 32_000,
+                context_window: None,
+                compact_tools: false,
+            }
+        }
+    };
+    if let Some(id) = a.text("id") {
+        id.clone_into(&mut p.id);
+    }
+    if let Some(u) = a.text("url") {
+        u.clone_into(&mut p.base_url);
+    }
+    if let Some(m) = a.text("model") {
+        m.clone_into(&mut p.model);
+    }
+    if let Some(w) = a.text("auth") {
+        p.auth = auth(w, p.kind, a.text("place"))?;
+    }
+    if let Some(e) = a.text("effort") {
+        p.effort = Some(
+            Effort::from_id(e)
+                .ok_or_else(|| ApiError::new("effort= is low, medium, high, xhigh or max"))?,
+        );
+    }
+    if let Some(n) = a.num("max_output")? {
+        p.max_output = n.clamp(256.0, 256_000.0) as u32;
+    }
+    if let Some(n) = a.num("context")? {
+        p.context_window = Some(n.max(1000.0) as u64);
+    }
+    p.compact_tools = a.flag_or("compact", p.compact_tools)?;
+    ai_core::http::Url::parse(&p.base_url).map_err(|e| ApiError::new(e.to_string()))?;
+    let make_default = a.flag_or("default", false)?;
+    let id = p.id.clone();
+    let local = p.is_local();
+    with_ai(ctx, true, |ai| {
+        ai.providers.retain(|x| !x.id.eq_ignore_ascii_case(&id));
+        ai.providers.push(p);
+        if make_default || ai.default.is_none() {
+            ai.default = Some(id.clone());
+        }
+        Ok(Outcome::say(format!(
+            "provider {id} set up{}",
+            if local {
+                " (on this computer or network: nothing leaves it)"
+            } else {
+                ""
+            }
+        )))
+    })
+}
+
+/// `ai.provider.list`.
+pub(super) fn provider_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    with_ai(ctx, false, |ai| {
+        let store = ai.secrets();
+        let rows: Vec<String> = ai
+            .providers
+            .iter()
+            .map(|p| {
+                let key = match &p.auth {
+                    Auth::None => "no sign-in".to_owned(),
+                    Auth::StoredKey(_) => {
+                        if store
+                            .get(&secrets::key_name(&p.id))
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            "key kept".to_owned()
+                        } else {
+                            "no key yet (ai.key)".to_owned()
+                        }
+                    }
+                    Auth::EnvKey(_, v) => format!("key from {v}"),
+                    Auth::Helper { command, .. } => format!("token from `{command}`"),
+                };
+                format!(
+                    "{}{} — {} {} at {} ({key}{})",
+                    p.id,
+                    if ai.default.as_deref() == Some(p.id.as_str()) {
+                        " (default)"
+                    } else {
+                        ""
+                    },
+                    p.kind.id(),
+                    p.model,
+                    p.base_url,
+                    if p.is_local() { ", local" } else { "" }
+                )
+            })
+            .collect();
+        let presets: Vec<String> = providers::presets()
+            .iter()
+            .enumerate()
+            .map(|(i, x)| format!("preset {}: {} — {}", i + 1, x.title, x.note))
+            .collect();
+        let mut all = rows.clone();
+        all.extend(presets);
+        Ok(Outcome {
+            message: format!("{} provider(s)", rows.len()),
+            rows: all,
+            reloaded: false,
+        })
+    })
+}
+
+/// `ai.provider.remove`.
+pub(super) fn provider_remove(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.need("id")?.to_owned();
+    with_ai(ctx, true, |ai| {
+        let before = ai.providers.len();
+        ai.providers.retain(|x| !x.id.eq_ignore_ascii_case(&id));
+        if ai.providers.len() == before {
+            return Err(ApiError::new(format!("there is no provider {id}")));
+        }
+        let _ = ai.secrets().delete(&secrets::key_name(&id));
+        if ai
+            .default
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(&id))
+        {
+            ai.default = ai.providers.first().map(|p| p.id.clone());
+        }
+        Ok(Outcome::say(format!("provider {id} and its key removed")))
+    })
+}
+
+/// `ai.provider.use`.
+pub(super) fn provider_use(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.need("id")?.to_owned();
+    with_ai(ctx, true, |ai| {
+        let p = ai
+            .provider(Some(&id))
+            .ok_or_else(|| ApiError::new(format!("there is no provider {id}")))?
+            .id
+            .clone();
+        ai.default = Some(p.clone());
+        Ok(Outcome::say(format!("new chats use {p}")))
+    })
+}
+
+/// `ai.key`.
+pub(super) fn key(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.need("provider")?.to_owned();
+    let key = a.text("key").unwrap_or("").to_owned();
+    with_ai(ctx, false, |ai| {
+        let p = ai
+            .provider(Some(&id))
+            .ok_or_else(|| ApiError::new(format!("there is no provider {id}")))?;
+        let name = secrets::key_name(&p.id);
+        if key.is_empty() {
+            ai.secrets().delete(&name).map_err(ApiError::new)?;
+            return Ok(Outcome::say(format!("the key of {} is forgotten", p.id)));
+        }
+        ai.secrets().set(&name, &key).map_err(ApiError::new)?;
+        Ok(Outcome::say(format!(
+            "the key of {} is kept in {}",
+            p.id,
+            if ai.in_memory_only() {
+                "memory (this run only)"
+            } else {
+                "the system's credential store"
+            }
+        )))
+    })
+}
+
+/// `ai.model`.
+pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.text("provider").map(str::to_owned);
+    let model = a.text("model").map(str::to_owned);
+    let effort = a
+        .text("effort")
+        .map(|e| {
+            Effort::from_id(e)
+                .ok_or_else(|| ApiError::new("effort= is low, medium, high, xhigh or max"))
+        })
+        .transpose()?;
+    with_ai(ctx, true, |ai| {
+        let want = id.clone().or_else(|| ai.default.clone());
+        let p = ai
+            .providers
+            .iter_mut()
+            .find(|p| want.as_deref().is_none_or(|w| p.id.eq_ignore_ascii_case(w)))
+            .ok_or_else(|| ApiError::new("no provider is set up (ai.provider.add)"))?;
+        if let Some(m) = &model {
+            m.clone_into(&mut p.model);
+        }
+        if effort.is_some() {
+            p.effort = effort;
+        }
+        Ok(Outcome::say(format!(
+            "{} uses {}{}",
+            p.id,
+            p.model,
+            p.effort
+                .map_or_else(String::new, |e| format!(", effort {}", e.id()))
+        )))
+    })
+}
+
+/// `ai.test`: one tiny request.
+pub(super) fn test(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.text("provider").map(str::to_owned);
+    let (p, store) = with_ai(ctx, false, |ai| {
+        Ok((
+            ai.provider(id.as_deref())
+                .cloned()
+                .ok_or_else(|| ApiError::new("no provider is set up (ai.provider.add)"))?,
+            ai.in_memory_only(),
+        ))
+    })?;
+    let secrets_store = AiSettings::secrets_for(store);
+    let transport = ai_core::http::system();
+    let helpers = ai_core::secrets::Helpers::default();
+    let client = ai_core::Client {
+        transport: transport.as_ref(),
+        secrets: secrets_store,
+        helpers: &helpers,
+    };
+    let msgs = [ai_core::Message::user("Reply with the single word OK.")];
+    let started = std::time::Instant::now();
+    let turn = client
+        .turn(
+            &p,
+            &ai_core::ChatRequest {
+                model: &p.model,
+                system: "",
+                messages: &msgs,
+                tools: &[],
+                max_output: 512,
+                effort: Some(Effort::Low),
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .map_err(|e| ApiError::new(format!("{}: {e}", p.id)))?;
+    Ok(Outcome {
+        message: format!(
+            "{} answers ({} ms): {}",
+            p.id,
+            started.elapsed().as_millis(),
+            assistant::short(&turn.message.text(), 60)
+        ),
+        rows: vec![format!(
+            "tokens: {} in, {} out",
+            turn.usage.total_input(),
+            turn.usage.output
+        )],
+        reloaded: false,
+    })
+}
+
+/// `ai.ask` without a window: a whole exchange, tools and all (Plan or
+/// Auto; Ask works as Plan here, since nobody is there to approve).
+pub(super) fn ask(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let text = a.need("text")?.to_owned();
+    let id = a.text("provider").map(str::to_owned);
+    let turns = a.count_or("max_turns", 12)?;
+    let ai = match ctx.settings.as_deref() {
+        Some(s) => s.ai.clone(),
+        None => AiSettings::load(AiSettings::folder()),
+    };
+    let mode = ai.mode;
+    let p = ai
+        .provider(id.as_deref())
+        .cloned()
+        .ok_or_else(|| ApiError::new("no provider is set up (ai.provider.add)"))?;
+    let transport: std::sync::Arc<dyn ai_core::http::Transport> =
+        std::sync::Arc::from(ai_core::http::system());
+    let mut log = Vec::new();
+    let chat = assistant::ask_headless(ctx.app, &ai, transport, &p, &text, mode, turns, &mut |e| {
+        if let ai_core::Event::Notice(n) = e {
+            log.push(n.clone());
+        }
+    })
+    .map_err(ApiError::new)?;
+    let mut rows = log;
+    rows.extend(assistant::markdown(&chat).lines().map(str::to_owned));
+    Ok(Outcome {
+        message: format!(
+            "answered with {} ({} tokens{})",
+            p.id,
+            chat.usage.total(),
+            if chat.cost > 0.0 {
+                format!(", ${:.4}", chat.cost)
+            } else {
+                String::new()
+            }
+        ),
+        rows,
+        reloaded: false,
+    })
+}
+
+/// `ai.chat.list`.
+pub(super) fn chat_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    with_ai(ctx, false, |ai| {
+        let chats = ai
+            .chats_dir()
+            .map(|d| assistant::load_chats(&d))
+            .unwrap_or_default();
+        Ok(Outcome {
+            message: format!("{} chat(s)", chats.len()),
+            rows: chats
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} — {} ({}, {} tokens)",
+                        c.id,
+                        c.title,
+                        c.provider,
+                        c.usage.total()
+                    )
+                })
+                .collect(),
+            reloaded: false,
+        })
+    })
+}
+
+/// `ai.chat.export`.
+pub(super) fn chat_export(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.need("id")?.to_owned();
+    let path = a.need("path")?.to_owned();
+    with_ai(ctx, false, |ai| {
+        let chats = ai
+            .chats_dir()
+            .map(|d| assistant::load_chats(&d))
+            .unwrap_or_default();
+        let c = chats
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| ApiError::new(format!("there is no chat {id}")))?;
+        let text = if path.to_ascii_lowercase().ends_with(".json") {
+            serde_json::to_string_pretty(&c.to_json()).unwrap_or_default()
+        } else {
+            assistant::markdown(c)
+        };
+        std::fs::write(&path, text).map_err(|e| ApiError::new(format!("{path}: {e}")))?;
+        Ok(Outcome::say(format!("chat written to {path}")))
+    })
+}
+
+/// `ai.chat.delete`.
+pub(super) fn chat_delete(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.need("id")?.to_owned();
+    with_ai(ctx, false, |ai| {
+        let dir = ai
+            .chats_dir()
+            .ok_or_else(|| ApiError::new("chats are not kept in this run"))?;
+        let f = dir.join(format!("{id}.json"));
+        std::fs::remove_file(&f).map_err(|_| ApiError::new(format!("there is no chat {id}")))?;
+        Ok(Outcome::say(format!("chat {id} deleted")))
+    })
+}
+
+/// `ai.usage`.
+pub(super) fn usage(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let path = a.text("path").map(str::to_owned);
+    with_ai(ctx, false, |ai| {
+        let ledger = ai.ledger();
+        let now = ai_core::usage::now();
+        let (_, day, month) = ledger.totals("", now);
+        if let Some(p) = &path {
+            std::fs::write(p, ledger.csv()).map_err(|e| ApiError::new(format!("{p}: {e}")))?;
+        }
+        let state = ai.budget.check(&ledger, "", now);
+        Ok(Outcome {
+            message: format!(
+                "today {} tokens, ${:.2}; this month {} tokens, ${:.2}",
+                day.tokens, day.usd, month.tokens, month.usd
+            ),
+            rows: vec![
+                format!("turns kept: {}", ledger.entries().len()),
+                match state {
+                    ai_core::usage::BudgetState::Fine => "within the budget".to_owned(),
+                    ai_core::usage::BudgetState::Warn(s) => format!("near the budget: {s}"),
+                    ai_core::usage::BudgetState::Over(s) => format!("over the budget: {s}"),
+                },
+                if month.unpriced > 0 {
+                    format!(
+                        "{} turn(s) this month without a price (ai.prices)",
+                        month.unpriced
+                    )
+                } else {
+                    String::new()
+                },
+                path.map_or_else(String::new, |p| format!("CSV written to {p}")),
+            ]
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .collect(),
+            reloaded: false,
+        })
+    })
+}
+
+/// `ai.budget`.
+pub(super) fn budget(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let f = |k: &str| -> Result<Option<Option<f64>>, ApiError> {
+        Ok(a.num(k)?.map(|v| (v > 0.0).then_some(v)))
+    };
+    let (cu, du, mu) = (f("chat_usd")?, f("day_usd")?, f("month_usd")?);
+    let (ct, dt, mt) = (f("chat_tokens")?, f("day_tokens")?, f("month_tokens")?);
+    let at = a.num("compact_at")?;
+    with_ai(ctx, true, |ai| {
+        let b = &mut ai.budget;
+        if let Some(v) = cu {
+            b.chat_usd = v;
+        }
+        if let Some(v) = du {
+            b.day_usd = v;
+        }
+        if let Some(v) = mu {
+            b.month_usd = v;
+        }
+        if let Some(v) = ct {
+            b.chat_tokens = v.map(|x| x as u64);
+        }
+        if let Some(v) = dt {
+            b.day_tokens = v.map(|x| x as u64);
+        }
+        if let Some(v) = mt {
+            b.month_tokens = v.map(|x| x as u64);
+        }
+        if let Some(v) = at {
+            ai.compact_at = Some((if v > 1.0 { v / 100.0 } else { v }).clamp(0.3, 0.98));
+        }
+        let money = |v: Option<f64>| v.map_or_else(|| "none".to_owned(), |x| format!("${x:.2}"));
+        let tokens = |v: Option<u64>| v.map_or_else(|| "none".to_owned(), |x| x.to_string());
+        let b = &ai.budget;
+        Ok(Outcome {
+            message: "budget set (warn at 80 %, ask at 100 %)".to_owned(),
+            rows: vec![
+                format!(
+                    "per chat: {}, {} tokens",
+                    money(b.chat_usd),
+                    tokens(b.chat_tokens)
+                ),
+                format!(
+                    "per day: {}, {} tokens",
+                    money(b.day_usd),
+                    tokens(b.day_tokens)
+                ),
+                format!(
+                    "per month: {}, {} tokens",
+                    money(b.month_usd),
+                    tokens(b.month_tokens)
+                ),
+                format!(
+                    "compact at {:.0} % of the context",
+                    ai.compact_at.unwrap_or(0.8) * 100.0
+                ),
+            ],
+            reloaded: false,
+        })
+    })
+}
+
+/// `ai.prices`.
+pub(super) fn prices(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let path = a.text("path").map(str::to_owned);
+    with_ai(ctx, false, |ai| {
+        let t = ai.prices();
+        let rows: Vec<String> = t
+            .entries()
+            .iter()
+            .map(|m| match m.price {
+                Some(p) => format!(
+                    "{}: ${} in, ${} cached, ${} out per 1M; {} tokens of context — {}",
+                    m.id, p.input, p.cache_read, p.output, m.context, m.source
+                ),
+                None => format!(
+                    "{}: no price; {} tokens of context — {}",
+                    m.id, m.context, m.source
+                ),
+            })
+            .collect();
+        if let Some(p) = &path {
+            let template: Vec<serde_json::Value> = t
+                .entries()
+                .iter()
+                .filter_map(|m| {
+                    let pr = m.price?;
+                    Some(serde_json::json!({
+                        "model": m.id, "input": pr.input, "cache_read": pr.cache_read,
+                        "cache_write": pr.cache_write, "output": pr.output,
+                        "context": m.context, "max_output": m.max_output, "source": m.source,
+                    }))
+                })
+                .collect();
+            std::fs::write(
+                p,
+                serde_json::to_string_pretty(&template).unwrap_or_default(),
+            )
+            .map_err(|e| ApiError::new(format!("{p}: {e}")))?;
+        }
+        Ok(Outcome {
+            message: format!(
+                "{} models priced (US$ per million tokens; check before relying on them){}",
+                rows.len(),
+                path.map_or_else(String::new, |p| format!(
+                    "; table written to {p} (edit it, save as prices.json beside the settings)"
+                ))
+            ),
+            rows,
+            reloaded: false,
+        })
+    })
+}
+
+/// `ai.compact`, `ai.new`, `ai.stop`, `ai.continue`, `ai.pin`, `ai.chat.open`:
+/// the window's Assistant panel runs them (an open chat is there).
+pub(super) fn window_only(_: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    Err(ApiError::new(
+        "this is for the open chat in the Assistant panel (the OpenStation window)",
+    ))
+}
+
+/// `ai.mode`.
+pub(super) fn mode(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let word = a.need("mode")?;
+    let m = crate::settings::PermissionMode::from_id(word)
+        .ok_or_else(|| ApiError::new(format!("mode={word} is plan, ask or auto")))?;
+    with_ai(ctx, true, |ai| {
+        ai.mode = m;
+        Ok(Outcome::say(match m {
+            crate::settings::PermissionMode::Plan => {
+                "the assistant proposes changes and makes none"
+            }
+            crate::settings::PermissionMode::Ask => "the assistant's changes wait for your Apply",
+            crate::settings::PermissionMode::Auto => {
+                "the assistant's changes go straight in (one undo step each)"
+            }
+        }))
+    })
+}

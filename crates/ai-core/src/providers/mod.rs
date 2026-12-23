@@ -1,0 +1,529 @@
+//! Providers: which wire format, where, which model, and how to sign in.
+//!
+//! Four wire formats cover every provider (ADR-013): Anthropic Messages,
+//! OpenAI Responses, OpenAI Chat Completions (also what Ollama, LM Studio,
+//! llama.cpp, vLLM, OpenRouter, LiteLLM, Mistral, xAI, DeepSeek and Groq
+//! speak) and Google Gemini. Each turns a [`ChatRequest`] into an HTTP
+//! request and the streamed answer back into [`Event`]s and a [`Turn`].
+
+pub mod anthropic;
+pub mod gemini;
+pub mod openai_chat;
+pub mod openai_responses;
+
+use crate::chat::{ChatRequest, Effort, Event, Turn};
+use crate::http::HttpRequest;
+use crate::sse;
+use serde_json::{Value, json};
+
+/// A wire format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// Anthropic Messages (`/v1/messages`).
+    Anthropic,
+    /// OpenAI Responses (`/v1/responses`).
+    OpenAiResponses,
+    /// OpenAI Chat Completions (`/v1/chat/completions`) and compatible
+    /// servers.
+    OpenAiChat,
+    /// Google Gemini (`:streamGenerateContent`).
+    Gemini,
+}
+
+impl Kind {
+    /// Every format.
+    pub const ALL: [Self; 4] = [
+        Self::Anthropic,
+        Self::OpenAiResponses,
+        Self::OpenAiChat,
+        Self::Gemini,
+    ];
+
+    /// Its name in settings.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAiResponses => "openai-responses",
+            Self::OpenAiChat => "openai-chat",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    /// The format a name means.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.id().eq_ignore_ascii_case(id.trim()))
+    }
+}
+
+/// Where a key goes in a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyPlace {
+    /// `x-api-key: <key>` (Anthropic).
+    XApiKey,
+    /// `Authorization: Bearer <key>` (OpenAI and most others; tokens).
+    Bearer,
+    /// `x-goog-api-key: <key>` (Gemini).
+    GoogApiKey,
+    /// A header of this name (`api-key` for Azure).
+    Header(String),
+}
+
+impl KeyPlace {
+    fn id(&self) -> String {
+        match self {
+            Self::XApiKey => "x-api-key".to_owned(),
+            Self::Bearer => "bearer".to_owned(),
+            Self::GoogApiKey => "x-goog-api-key".to_owned(),
+            Self::Header(h) => format!("header:{h}"),
+        }
+    }
+
+    fn from_id(s: &str) -> Self {
+        match s {
+            "x-api-key" => Self::XApiKey,
+            "x-goog-api-key" => Self::GoogApiKey,
+            s => s
+                .strip_prefix("header:")
+                .map_or(Self::Bearer, |h| Self::Header(h.to_owned())),
+        }
+    }
+
+    /// The header for a key or token.
+    #[must_use]
+    pub fn header(&self, key: &str) -> (String, String) {
+        match self {
+            Self::XApiKey => ("x-api-key".to_owned(), key.to_owned()),
+            Self::Bearer => ("Authorization".to_owned(), format!("Bearer {key}")),
+            Self::GoogApiKey => ("x-goog-api-key".to_owned(), key.to_owned()),
+            Self::Header(h) => (h.clone(), key.to_owned()),
+        }
+    }
+}
+
+/// How a provider is signed in to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Auth {
+    /// No sign-in (servers on this computer or in the plant).
+    None,
+    /// A key kept in the OS credential store under the provider's id.
+    StoredKey(KeyPlace),
+    /// A key in an environment variable.
+    EnvKey(KeyPlace, String),
+    /// A command whose output is a token (company single sign-on,
+    /// `ant auth print-credentials --access-token`, `gcloud …`), kept for
+    /// `ttl_s` seconds.
+    Helper {
+        /// The command line.
+        command: String,
+        /// Where the token goes.
+        place: KeyPlace,
+        /// How long a token is reused (s).
+        ttl_s: u64,
+    },
+}
+
+impl Auth {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::None => json!({"type": "none"}),
+            Self::StoredKey(p) => json!({"type": "stored", "place": p.id()}),
+            Self::EnvKey(p, v) => json!({"type": "env", "place": p.id(), "var": v}),
+            Self::Helper {
+                command,
+                place,
+                ttl_s,
+            } => json!({"type": "helper", "place": place.id(), "command": command, "ttl_s": ttl_s}),
+        }
+    }
+
+    fn from_json(v: &Value) -> Self {
+        let place = KeyPlace::from_id(v.get("place").and_then(Value::as_str).unwrap_or("bearer"));
+        match v.get("type").and_then(Value::as_str).unwrap_or("none") {
+            "stored" => Self::StoredKey(place),
+            "env" => Self::EnvKey(
+                place,
+                v.get("var")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            "helper" => Self::Helper {
+                command: v
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                place,
+                ttl_s: v.get("ttl_s").and_then(Value::as_u64).unwrap_or(300),
+            },
+            _ => Self::None,
+        }
+    }
+}
+
+/// A provider the user set up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Provider {
+    /// The user's name for it (`anthropic`, `ollama`, `company-gateway`).
+    pub id: String,
+    /// Its wire format.
+    pub kind: Kind,
+    /// Its address (`https://api.anthropic.com`, `http://localhost:11434/v1`).
+    pub base_url: String,
+    /// The model used.
+    pub model: String,
+    /// How it is signed in to.
+    pub auth: Auth,
+    /// More headers (gateways).
+    pub headers: Vec<(String, String)>,
+    /// How hard to think (models that take it).
+    pub effort: Option<Effort>,
+    /// Most output tokens per turn.
+    pub max_output: u32,
+    /// The context window when known better than the catalog (tokens).
+    pub context_window: Option<u64>,
+    /// Send the small tool set (one tool for every command), for models
+    /// with little context.
+    pub compact_tools: bool,
+}
+
+impl Provider {
+    /// The provider runs on this computer or in the plant (nothing leaves
+    /// the network): its address is local.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        crate::http::Url::parse(&self.base_url).is_ok_and(|u| u.is_local())
+    }
+
+    /// As JSON (no secrets: keys live in the OS store).
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "kind": self.kind.id(),
+            "base_url": self.base_url,
+            "model": self.model,
+            "auth": self.auth.to_json(),
+            "headers": self.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+            "effort": self.effort.map(Effort::id),
+            "max_output": self.max_output,
+            "context_window": self.context_window,
+            "compact_tools": self.compact_tools,
+        })
+    }
+
+    /// A provider saved with [`Provider::to_json`].
+    #[must_use]
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        Some(Self {
+            id: s("id")?,
+            kind: Kind::from_id(&s("kind")?)?,
+            base_url: s("base_url")?,
+            model: s("model")?,
+            auth: v.get("auth").map_or(Auth::None, Auth::from_json),
+            headers: v
+                .get("headers")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|h| {
+                            Some((
+                                h.get(0)?.as_str()?.to_owned(),
+                                h.get(1)?.as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            effort: s("effort").and_then(|e| Effort::from_id(&e)),
+            max_output: v
+                .get("max_output")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(16_000),
+            context_window: v.get("context_window").and_then(Value::as_u64),
+            compact_tools: v
+                .get("compact_tools")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+}
+
+/// A ready-made provider to start from (the user adds the key).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preset {
+    /// Its name in menus.
+    pub title: &'static str,
+    /// The provider it makes.
+    pub provider: Provider,
+    /// What the user must do (where the key comes from).
+    pub note: &'static str,
+}
+
+fn preset(
+    title: &'static str,
+    id: &str,
+    kind: Kind,
+    base_url: &str,
+    model: &str,
+    auth: Auth,
+    note: &'static str,
+) -> Preset {
+    Preset {
+        title,
+        provider: Provider {
+            id: id.to_owned(),
+            kind,
+            base_url: base_url.to_owned(),
+            model: model.to_owned(),
+            auth,
+            headers: Vec::new(),
+            effort: None,
+            max_output: 32_000,
+            context_window: None,
+            compact_tools: false,
+        },
+        note,
+    }
+}
+
+/// The ready-made providers. Addresses and model names are each
+/// provider's documented ones (decisions.md, M8 stage 2); the local
+/// servers use their documented default ports.
+#[must_use]
+pub fn presets() -> Vec<Preset> {
+    let mut v = vec![
+        preset(
+            "Anthropic (Claude), API key",
+            "anthropic",
+            Kind::Anthropic,
+            "https://api.anthropic.com",
+            "claude-opus-5-5",
+            Auth::StoredKey(KeyPlace::XApiKey),
+            "A key from the Claude Console (console.anthropic.com).",
+        ),
+        preset(
+            "Anthropic (Claude), Console sign-in with ant",
+            "anthropic-console",
+            Kind::Anthropic,
+            "https://api.anthropic.com",
+            "claude-opus-5-5",
+            Auth::Helper {
+                command: "ant auth print-credentials --access-token".to_owned(),
+                place: KeyPlace::Bearer,
+                ttl_s: 300,
+            },
+            "Sign in once with `ant auth login` (Anthropic's CLI); OpenStation asks it for a token.",
+        ),
+        preset(
+            "OpenAI, API key",
+            "openai",
+            Kind::OpenAiResponses,
+            "https://api.openai.com/v1",
+            "gpt-6.2-sol",
+            Auth::StoredKey(KeyPlace::Bearer),
+            "A key from platform.openai.com.",
+        ),
+        preset(
+            "Google Gemini, API key",
+            "gemini",
+            Kind::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-helium",
+            Auth::StoredKey(KeyPlace::GoogApiKey),
+            "A key from Google AI Studio (aistudio.google.com).",
+        ),
+        preset(
+            "Ollama (this computer)",
+            "ollama",
+            Kind::OpenAiChat,
+            "http://localhost:11434/v1",
+            "qwen3",
+            Auth::None,
+            "Ollama running here; nothing leaves this computer. Pull a model with tools first.",
+        ),
+        preset(
+            "LM Studio (this computer)",
+            "lmstudio",
+            Kind::OpenAiChat,
+            "http://localhost:1234/v1",
+            "local-model",
+            Auth::None,
+            "LM Studio's server running here; nothing leaves this computer.",
+        ),
+        preset(
+            "OpenRouter",
+            "openrouter",
+            Kind::OpenAiChat,
+            "https://openrouter.ai/api/v1",
+            "openrouter/auto",
+            Auth::StoredKey(KeyPlace::Bearer),
+            "A key from openrouter.ai; one key for many models (set the model to one from its list).",
+        ),
+        preset(
+            "Any OpenAI-compatible server",
+            "custom",
+            Kind::OpenAiChat,
+            "https://example.invalid/v1",
+            "model",
+            Auth::StoredKey(KeyPlace::Bearer),
+            "A company gateway (LiteLLM, Portkey), vLLM, llama.cpp, Mistral, xAI, DeepSeek, Groq: its address, model and key.",
+        ),
+    ];
+    for p in &mut v {
+        if p.provider.is_local() {
+            p.provider.compact_tools = true;
+        }
+    }
+    v
+}
+
+/// Why a stream could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireError {
+    /// What the provider said.
+    pub message: String,
+    /// Trying again may work (overloaded, a server error mid-stream).
+    pub retryable: bool,
+}
+
+impl WireError {
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+}
+
+/// A turn being read from a stream.
+pub trait Decoder: Send {
+    /// One event of the stream.
+    ///
+    /// # Errors
+    /// The provider sent an error in the stream.
+    fn on_event(&mut self, ev: &sse::Event, out: &mut Vec<Event>) -> Result<(), WireError>;
+    /// The stream ended: the turn.
+    ///
+    /// # Errors
+    /// The stream ended without a turn.
+    fn finish(self: Box<Self>) -> Result<Turn, WireError>;
+}
+
+/// The HTTP request for a turn (without sign-in headers).
+#[must_use]
+pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
+    let mut r = match p.kind {
+        Kind::Anthropic => anthropic::request(p, req),
+        Kind::OpenAiResponses => openai_responses::request(p, req),
+        Kind::OpenAiChat => openai_chat::request(p, req),
+        Kind::Gemini => gemini::request(p, req),
+    };
+    for (k, v) in &p.headers {
+        r = r.header(k, v);
+    }
+    r
+}
+
+/// A decoder for a turn of this provider.
+#[must_use]
+pub fn decoder(p: &Provider) -> Box<dyn Decoder> {
+    match p.kind {
+        Kind::Anthropic => Box::new(anthropic::Stream::new(&p.model)),
+        Kind::OpenAiResponses => Box::new(openai_responses::Stream::new(&p.model)),
+        Kind::OpenAiChat => Box::new(openai_chat::Stream::new(&p.model)),
+        Kind::Gemini => Box::new(gemini::Stream::new(&p.model)),
+    }
+}
+
+/// The provider's error message in an error body (JSON or text).
+#[must_use]
+pub fn error_message(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+        for path in [
+            &["error", "message"][..],
+            &["message"][..],
+            &["error"][..],
+            &["detail"][..],
+        ] {
+            let mut cur = &v;
+            let mut found = true;
+            for k in path {
+                match cur.get(*k) {
+                    Some(n) => cur = n,
+                    None => {
+                        found = false;
+                        break;
+                    }
+                }
+            }
+            if found && let Some(s) = cur.as_str() {
+                return s.to_owned();
+            }
+        }
+        if let Some(arr) = v.as_array()
+            && let Some(m) = arr
+                .first()
+                .and_then(|e| e.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+        {
+            return m.to_owned();
+        }
+    }
+    let t = text.trim();
+    if t.len() > 400 {
+        format!(
+            "{}…",
+            &t[..t.char_indices().nth(400).map_or(t.len(), |(i, _)| i)]
+        )
+    } else {
+        t.to_owned()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn providers_round_trip_and_presets_are_sane() {
+        for p in presets() {
+            assert_eq!(
+                Provider::from_json(&p.provider.to_json()).unwrap(),
+                p.provider
+            );
+            assert!(
+                crate::http::Url::parse(&p.provider.base_url).is_ok(),
+                "{}",
+                p.title
+            );
+        }
+        assert!(
+            presets()
+                .iter()
+                .any(|p| p.provider.is_local() && p.provider.compact_tools)
+        );
+        assert_eq!(
+            error_message(br#"{"type":"error","error":{"type":"x","message":"bad key"}}"#),
+            "bad key"
+        );
+        assert_eq!(
+            error_message(br#"[{"error":{"code":429,"message":"quota"}}]"#),
+            "quota"
+        );
+        assert_eq!(error_message(b"plain text"), "plain text");
+        assert_eq!(
+            KeyPlace::Bearer.header("k"),
+            ("Authorization".into(), "Bearer k".into())
+        );
+    }
+}

@@ -1,0 +1,113 @@
+//! OpenStation application: the thin UI layer over the domain crates
+//! (`docs/architecture.md`) plus its test-automation facade.
+//!
+//! Stack per ADR-001 (approved 2026-12-03): `eframe`/`egui` with the `wgpu`
+//! backend. Everything that is not drawing or input lives below this crate;
+//! what must be testable without a window lives in [`state`] and [`hook`]
+//! and is exercised headless by the integration tests.
+//!
+//! Modules:
+//! - [`state`]: the domain-side application state (station, camera,
+//!   selection, snap, program) — no UI types.
+//! - [`program`]: the M5 slice — program rows → RAPID source → M1
+//!   toolchain → M4 virtual controller, plus trajectory sampling.
+//! - [`hook`]: `automation_api::AutomationHook` implemented over that state.
+//! - [`render`]: the wgpu scene renderer and its CPU-side geometry.
+//! - [`ui`]: the egui shell (panels, viewport, input, smoke driving).
+//! - [`i18n`]: every user-visible string.
+//! - [`shot`]: the dependency-free PNG writer for verification screenshots.
+//! - [`holes`]: program targets checked against exact CAD hole centres.
+//! - [`transform`]: the gizmo's drags (move, rotate, scale) on station
+//!   things and a backup's targets and work objects.
+//! - [`journal`]: undo/redo of station changes and program edits in one
+//!   history.
+//! - [`recent`]: the File ▸ Open recent list, kept between runs.
+//! - [`paths`]: the station program's paths as the user edits them
+//!   (create, rename, reorder, reverse, teach).
+//! - [`modeling`]: a new station for a chosen robot, basic shapes, and
+//!   moving parts by amounts, alignment and point to point.
+//! - [`edgepath`]: paths made from the edges of parts, with leads,
+//!   direction and approach, into the station program or a backup.
+//! - [`cellpaths`]: programming an opened backup's paths — add, teach and
+//!   place moves, move or turn a whole path.
+//! - [`workflow`]: create targets, nest paths, synchronize to RAPID,
+//!   write the program into a controller backup `.tar`.
+//! - [`optimize`]: the orientation optimizer (tool spin per point,
+//!   chosen for reach, limits and the wrist singularity).
+//! - [`codeassist`]: the RAPID editor's declarations index, completions,
+//!   go-to-definition and colours.
+//! - [`collision`]: the tool's body checked against parts along a run.
+//! - [`settings`]: the user's theme and keyboard shortcuts, kept between
+//!   runs.
+//! - [`clipboard`]: copy, cut, paste and duplicate of station objects,
+//!   targets, paths and moves, within a station and between stations.
+//! - [`osclip`]: the system clipboard (text in and out of other
+//!   programs).
+//! - [`reach`]: the reach and configuration check run with each
+//!   simulation, and the configurations the RAPID is written with.
+//! - [`recovery`]: autosave of unsaved work, and recovery of what a run
+//!   that did not end normally left behind.
+//! - [`calc`]: arithmetic typed into number fields (`100+25`, `(400-12)/2`).
+//! - [`jobs`]: progress of work on another thread (bars, Cancel).
+//! - [`api`]: the command engine — every change to a station or backup as
+//!   a command with a text form, run by the windows, the Command line,
+//!   scripts and tests.
+//! - [`look`]: how lines look in the 3D view (pens, widths, colours).
+//! - [`measure`]: measurements in the 3D view (distances, angles, circles,
+//!   frames, clearances), their units and reference frames, and scaling
+//!   by them.
+//! - [`agent`]: the station's tools for AI clients (M8): every engine
+//!   command as a typed tool, the station described, changes previewed on
+//!   a copy and approved, questions for the user.
+//! - [`assistant`]: the built-in assistant's chats, settings, spending and
+//!   the exchange without a window (M8 stage 2).
+//! - [`faces`]: faces of parts as frames (`Table.top`) and as a summary.
+//! - [`mcpserve`]: the MCP server's ways in (stdio, the window's local
+//!   API, HTTP) and headless serving.
+
+pub mod agent;
+pub mod align;
+pub mod api;
+pub mod archive;
+pub mod assistant;
+pub mod bulk;
+pub mod calc;
+pub mod cellpaths;
+pub mod clipboard;
+pub mod codeassist;
+pub mod codesync;
+pub mod collision;
+pub mod edgepath;
+pub mod faces;
+pub mod holes;
+pub mod hook;
+pub mod i18n;
+pub mod imported;
+pub mod jobs;
+pub mod journal;
+pub mod jsonio;
+pub mod look;
+pub mod mcpserve;
+pub mod measure;
+pub mod modeling;
+pub mod optimize;
+pub mod osclip;
+pub mod paths;
+pub mod perf;
+pub mod process;
+pub mod program;
+pub mod program_ops;
+pub mod reach;
+pub mod recent;
+pub mod recovery;
+pub mod rename;
+pub mod render;
+pub mod robot;
+pub mod selection;
+pub mod server;
+pub mod settings;
+pub mod shot;
+pub mod state;
+pub mod transform;
+pub mod ui;
+pub mod workflow;

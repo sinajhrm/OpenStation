@@ -1,0 +1,31 @@
+[package]
+name = "rapid-core"
+description = "RAPID frontend: lexer, parser, semantic checks, formatter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Parser combinators (ADR-003). default `stacker` feature disabled: it builds
+# C via cl.exe, which this no-admin setup lacks (ADR-005); the parser guards
+# recursion depth itself instead.
+chumsky = { version = "0.14.2", default-features = false, features = ["std", "pratt"] }
+# The lowering target: RAPID compiles into the language-neutral IR
+# (docs/architecture.md dependency direction; ADR-006).
+program-ir = { path = "../program-ir" }
+
+[dev-dependencies]
+# Parse-budget benchmark (M1 acceptance: 5k lines < 100 ms); pre-approved in
+# ADR-003. Minimal features: no plot generation, just the bench harness.
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+# Property-based testing is mandated by docs/testing.md; justification in
+# docs/decisions.md (ADR-003).
+proptest = "1"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "parse_bench"
+harness = false

@@ -1,0 +1,22 @@
+[package]
+name = "ai-core"
+description = "LLM providers for OpenStation's assistant: wire formats, streaming, auth, secrets, context, compaction, usage and prices (UI-agnostic)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# ADR-013: provider requests and responses are deep, varied JSON; already in
+# the build (gltf, mcp), MIT OR Apache-2.0.
+serde_json = "1"
+
+# ADR-013: HTTPS through Windows' own WinHTTP (system proxy, PAC, company
+# proxies that sign in, company root certificates) and secrets in Windows
+# Credential Manager - the same windows-sys the app already uses (ADR-012),
+# no new crate.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Credentials"] }
+
+[lints]
+workspace = true

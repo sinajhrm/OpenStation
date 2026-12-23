@@ -1,0 +1,1952 @@
+# Progress Log — session summaries
+
+**Read when:** session start (always, with [roadmap.md](roadmap.md)). **Update:** session end (always) — this is a CLAUDE.md rule, not a courtesy.
+**Related:** [roadmap.md](roadmap.md) · [../CLAUDE.md](../CLAUDE.md) (Current status line)
+
+## Format (latest session at the top)
+
+    ### Session <date> — <focus>
+    - Done:
+    - Stubbed (honest):
+    - [UNVERIFIED]: (anything you could not actually run)
+    - How to run what exists (verified this session):
+    - Next:
+
+## Log
+
+### Session 2026-12-23 — the plan to finish every milestone, research briefs, publication
+
+Request: plan what is left and how to do it, research the best approach with as many agents as needed, then build it. During the session the user also gave a GitHub repository for CI.
+
+- **Done (plan and research):**
+  - [completion-plan.md](completion-plan.md): what is open (45 acceptance boxes), what needs a person, 198 work packages and their order. [plan/packages.tsv](plan/packages.tsv) holds every package with its dependencies and status.
+  - 22 briefs in `docs/plan/`, one per area. Each was written by a researcher with sourced facts, re-checked by a second agent against the sources (about 480 facts confirmed, about 160 corrected), compared with the others by a critic (26 conflicts, 11 uncovered items), and brought in line with one list of decisions ([plan/README.md](plan/README.md)).
+  - Two findings worth knowing now: the virtual controller notes `CONNECT` but interrupts never fire (M4-b), and the UI library's fonts and Unicode data carry licences outside the allowed list (decisions.md, 2026-12-23).
+- **Done (publication):**
+  - Every tracked file read in full by auditing agents before going public; the reference log of the user's cell sample generalised further; verbatim quotations of chat messages replaced by paraphrases; `README.md` rewritten for the program; licence texts added.
+  - The history is published as one commit under the GitHub no-reply address. The local history before it stays offline.
+- **Stubbed (honest):** nothing built in this entry; it is plan, research and publication only.
+- **[UNVERIFIED]:**
+  - The briefs' facts are checked against documentation, not against a running controller, provider or account.
+  - macOS and Linux have never compiled this code; the first CI runs will show what fails.
+- **How to run what exists (verified this session):**
+  - `cargo fmt --all --check` clean and `cargo check --workspace --all-targets` finished without errors after the documentation and comment edits (no behaviour changed since the 806-test run of 2026-12-21).
+- **Next:** the first waves of packages from `plan/packages.tsv` (ready first: ENG-1, M1-a1, M2-d1, M3-c1, M6-a1a, M2-c1, M8-3b-1), and the user's answers to "Decisions waiting for the user" in completion-plan.md.
+### Session 2026-12-21 (b) — M8 stage 2: the assistant and its providers
+
+User: continue developing the harness and the assistant integration, researching and choosing the best approaches available.
+
+- **Done:**
+  - **`ai-core` crate** (UI-agnostic; `serde_json` plus the existing `windows-sys`, no new third-party crate).
+    - Four wire formats: Anthropic Messages, OpenAI Responses, OpenAI Chat Completions (also for Ollama, LM Studio, OpenRouter and gateways), Gemini `streamGenerateContent`.
+    - SSE parsing; HTTPS through WinHTTP (system proxy; local servers skip it).
+    - Keys in Windows Credential Manager, from environment variables, or from token commands (`ant auth print-credentials`).
+    - Retries honouring `Retry-After-Ms` / `Retry-After`; money 429s and `x-should-retry: false` are not retried.
+    - Context estimates calibrated by the provider's counts; compaction requests.
+    - A dated price table with the user's `prices.json`; the usage ledger (JSON lines, CSV); budgets.
+  - **`assistant::Session`.**
+    - One model turn at a time on a worker thread; Stop drops it at once.
+    - The tool round goes through the MCP tool layer; the window answers with its change and question cards.
+    - Budget check before every request (`ai.continue` goes past it).
+    - Automatic compaction only between tool rounds. The summary keeps the pins and the last two requests with their answers, word for word.
+    - The headless `ai.ask` runs on the same engine.
+  - **Assistant panel** (dock section, Ctrl+L, the new AI ribbon tab):
+    - provider, Plan / Ask / Auto, and a context meter with its parts, the chat's tokens and cost, and Compact;
+    - streamed answers with thinking summaries, and tool rows showing their arguments as commands;
+    - the `@` completion of station names; pins, leave-out and copy;
+    - the budget card; kept chats; Export chat.
+  - **Preferences ▸ AI providers:** presets, Add, key (password field), Test on a thread, default, Remove, budgets, compact share, usage.
+  - **Engine commands:** `ai.mode`, `ai.new`, `ai.stop`, `ai.continue`, `ai.pin`, `ai.chat.open`. Window-only ones refuse without a window. `ai.ask` now uses the assistant's own mode, not the MCP mode. Keys are masked in the Command line and its history.
+  - **E2E SC-M8-02** (`tests/assistant_chat.rs`, 11 tests, scripted provider):
+    - the worked example in Auto, and Plan;
+    - budgets; the small tool set;
+    - automatic compaction, and a 30-round chat summarized repeatedly with every tool pair intact;
+    - Stop mid-round; Compact with a focus, then resume;
+    - parallel tool calls; the `ai.*` commands.
+  - Three verification scenes: `--demo-menu assistant`, `assistantauto`, `aiproviders`. They use a scripted provider and never touch real settings.
+- **Stubbed (honest):**
+  - Budgets per provider; tool search; a fallback model beyond Anthropic's server-side one; parallel-call tests for OpenAI and Gemini; cost shown per message (it is in the ledger).
+  - All of these are noted unticked in [milestones/m8-ai.md](milestones/m8-ai.md).
+- **[UNVERIFIED]:**
+  - A live chat with any real provider (no key or local model server available). HTTPS itself was checked: api.anthropic.com answered the expected 401 without a key.
+  - macOS/Linux (no HTTPS transport yet); CI.
+  - A Claude Code session using OpenStation's MCP tools (still pending from stage 1).
+- **How to run what exists (verified this session):**
+  - `cargo test --workspace`: 806 passed / 0 failed (41 suites).
+  - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all --check` clean.
+  - Screenshots with `--smoke-shot`:
+    - `--demo-menu assistant`: a change card waiting in Ask;
+    - `--demo-menu assistantauto`: done in Auto, the plate on the table;
+    - `--demo-menu aiproviders`: Preferences.
+  - `openstation.cmd smoke` passed and `doctor` was all ok.
+  - To try it for real: Preferences ▸ AI providers ▸ Add (for example Ollama with a pulled tool-capable model, or Anthropic with a key) ▸ Test, then Ctrl+L and ask.
+- **Next:**
+  - A live check with a provider once the user gives a key or runs a local model.
+  - Close the stage 2 gaps: budgets per provider, a fallback model, parallel-call tests, tool search.
+  - Stage 3: sign-in breadth (OAuth PKCE, device code, cloud accounts), and HTTPS on macOS/Linux.
+### Session 2026-12-21 — M8 designed with the user; stage 1: the station tool layer and the MCP server
+
+User: a full harness for any LLM provider (auth, compaction, context and usage control), users building their own features inside OpenStation (a Developer section), and an MCP server so other AI applications build robot programs in the station (fully practical, asking for the user's input when required). The user asked to be questioned thoroughly before the design was settled.
+
+- **Done (design):**
+  - Three rounds of questions. The answers are in [milestones/m8-ai.md](milestones/m8-ai.md) and ADR-013 (approved).
+  - M0–M7 milestone status lines brought in line with the roadmap.
+- **Done (stage 1):**
+  - **`mcp` crate.** Both spec generations: 2026-07-28 stateless with `server/discover`, `input_required` and a signed `requestState`; the 2025 `initialize`, `elicitation/create` and HTTP sessions. Transports: stdio and Streamable HTTP (key, `Origin`, header checks).
+  - **The tool layer (`agent`).**
+    - Every engine command is a tool, plus `view`.
+    - Every change is tried on a copy (`AppState::scratch`) and the difference listed.
+    - Plan / Ask / Auto; files always ask.
+    - Misspelt names and missing values become questions.
+    - Resources, prompts and a primer.
+  - **New engine commands:** `overview`, `find`, `describe`, `rapid.read`, `rapid.write`, `preview`, `apply`, `mcp.serve`, `mcp.mode`, `mcp.setup`.
+  - **Face frames** (`Part.top` …) in every frame argument.
+  - **The window side.**
+    - MCP on the local API's port: the line bridge for `--mcp`, and `POST /mcp`.
+    - AI request and AI question cards, with see-through ends in the 3D view.
+    - `view` pictures, compressed by a new deflate PNG writer: 760 × 801 in 235 KB.
+    - Preferences ▸ AI applications (on/off, mode, who called, *Add OpenStation to* five applications); a status-bar chip.
+  - **Microsoft Copilot section** (added at the user's request) in Preferences and `mcp.setup`:
+    - GitHub Copilot in VS Code and CLI, and in Visual Studio (`%USERPROFILE%\.mcp.json`);
+    - Windows agents: an MCPB manifest with the server's own `initialize` and `tools/list` answers, registered by `odr.exe mcp add`;
+    - Microsoft 365 Copilot / Copilot Studio removed at the user's request: the only workaround (a tunnel exposing OpenStation online, plus a published tenant agent) breaks the user's decision to keep the server on this computer only.
+
+    Screenshot `--demo-menu aisetup`; 775 tests after it. ODR registration is [UNVERIFIED]: no `odr.exe` on this PC.
+  - **Claude Code** (with the user's OK): `openstation` added to its user settings. The registered binary answered a 2026-07-28 handshake directly. The CLI's health check was skipped because the folder is not trusted. Using it in a Claude Code session is still to be done.
+  - **`--mcp`**: forwards to the open window, else serves headless (`--open`, `--headless`, `--api-file`). `--serve` serves MCP too.
+  - **E2E SC-M8-01** (`tests/mcp_station.rs`, 7 tests), 16 tests in `mcp`, and unit tests in the new modules.
+  - The existing `local_api_stop.rs` refusal test updated: HTTP on the port now gets 404 instead of a JSON line. It also checks with MCP on.
+- **Stubbed (honest):**
+  - `view` without a window says it needs the window (no offscreen renderer yet).
+  - Questions to a 2025 client over HTTP are not carried; the window asks, or text does.
+- **[UNVERIFIED]:**
+  - A live session with Claude Code (needs the user's OK to add the server to its settings), Claude Desktop, VS Code, Codex and Cursor.
+  - *Write its settings* into real user files (unit-tested merge only).
+  - Cursor's settings format (documentation not reachable, so shown only).
+  - macOS/Linux; CI.
+- **How to run what exists (verified this session):**
+  - `cargo test --workspace`: 774 passed / 0 failed (37 suites).
+  - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all --check` clean.
+  - Screenshots with `--smoke-shot`: `--demo-menu aicard`, `--demo-menu aiask --theme light`, `--preferences-ai`.
+  - A live bridge: a window with `--mcp-window --api 0 --api-file <f>`, and `openstation-app --mcp --api-file <f>` fed 2025 JSON lines. It answered `find`, and `view` returned the 3D view as a PNG.
+  - `openstation.cmd smoke` passed and `doctor` was all ok.
+  - Two of the user's own OpenStation windows (optimized build) were running and were left alone.
+- **Next:**
+  - The live check with Claude Code once the user agrees.
+  - Stage 2: `ai-core` and the assistant (Windows HTTPS through WinHTTP, Anthropic / OpenAI / Gemini / compatible, streaming, tools through this layer, context meter, compaction, budgets).
+### Session 2026-12-18 — Rename in place and many at once, with the targets of the paths
+
+User: a slow second click on a tree item's name should start renaming;
+rename several selected items at once with a template and prefixes /
+suffixes, iterating through them; rename sub-items too (several paths
+and the move instructions inside them); research it; smooth, fast,
+flawless; the command engine updated too.
+- Done:
+  - **Research** (decisions entry): Explorer's slow click and Tab-to-next,
+    PowerRename's counter, RobotStudio users' "rename targets" limits.
+  - **Domain** (`rename.rs`): `Pattern` (tokens `{name}` `{num}` `{n}`
+    `{n:K}` `{path}` `{wobj}`, prefix/suffix, find/replace), `Batch`,
+    `Plan` with per-row problems and notes, one `name_problem` for every
+    way in (RAPID name, reserved words, RW6 instruction/function/type
+    names as an OpenStation choice, `main`, in use, given twice),
+    `rename_plan` (paths' targets in move order, counted again per path),
+    `apply_rename_plan` (simultaneous, swaps, one `Step::Batch`; a
+    backup: `ImportedCell::rename_many`, one edit, one build). Single
+    `rename` goes through the same plan (a path could be renamed `MoveL`
+    before).
+  - **Engine**: `rename` takes lists, patterns, `@sel`, moves,
+    `path:`/`wobj:`, `to=` lists, `template=` … `targets=` …, `dry=true`
+    (`api/renaming.rs`); `api::rename_preview` for the window.
+  - **In place** (`ui/inline_rename.rs`): slow click (double-click time,
+    cancelled by any press/drag), F2, Enter / click away / Esc / Tab /
+    Shift+Tab, red problem under the field; hooked into the station tree
+    (paths incl. call rows, moves, work objects, targets), the Browser
+    (parts, work objects, targets) and the backup tree (routines incl.
+    call rows, moves with a named target, targets, work objects); the
+    typed text starts where the label did (egui 0.38 ignores
+    `TextEdit::margin` once a frame is given: the margin is in the frame). Focus
+    followed by id in egui memory (`Response::has_focus` needs the OS
+    window focused — the scripted run caught Tab being missed).
+  - **Rename window** (`ui/rename.rs`, rewritten): template with token and
+    preset menus, counter, before/after, find/replace, their targets,
+    preview table sized to the room left, Rename N; menus: Rename N…,
+    Rename targets… (path), Rename its target(s)… (moves), Rename its
+    targets… (work object); Properties of several: Rename N….
+  - Picking a backup work object clears the selection (it is the one
+    thing selected); the path tree's dead rename field removed.
+  - Demo steps Wait / Type / Key / ClickName for real scripted pointer and
+    key events; scenes `inlinerename`, `inlinebad`, `batchrename`.
+  - E2E **SC-M7-18** (`tests/batch_rename.rs`, 5 tests) + 3 new unit tests
+    in `rename.rs`, 2 in `ui/inline_rename.rs`.
+- Stubbed (honest): nothing reported done that is not.
+- [UNVERIFIED]: a person's slow click with the system's own double-click
+  time (egui's 0.3 s is used; the scripted run sends real pointer events
+  through the same input path); renaming in place inside a docked-out OS
+  window; macOS/Linux; CI (no remote).
+- How to run what exists (verified this session): `cargo test
+  --workspace` 744 passed / 0 failed (34 suites); `cargo clippy
+  --workspace --all-targets -- -D warnings` and `cargo fmt --all --check`
+  clean; `--smoke-shot` with `--demo-menu inlinerename` (station: Cut_A
+  renamed by slow click + typing + Tab, Cut_B open with the next name),
+  `--demo-menu inlinerename --sample-cell` (GoHome renamed everywhere in
+  the background, Seam_1 open), `--demo-menu inlinebad` (light, red
+  problem), `--demo-menu batchrename` (station and `--sample-cell
+  --theme light`), `--demo-menu multitargets` (Rename 3…), `--demo-menu
+  pathmenu` (Rename…, Rename targets…); 1 200 backup targets renamed in
+  0.96 s (debug test build) and 0.117 s (`--release`); `openstation.cmd smoke` passed
+  and `doctor` all ok.
+- Next: Paste 3D preview; remaining single-item editors into the engine;
+  launcher guard against two concurrent builds.
+### Session 2026-12-17 (b) — Clear 3D lines and a measuring tool
+
+User: lines, targets and paths are hard to see — every 3D line's stroke
+customizable in Preferences, preset thicknesses and colours on the View
+tab, the selected thing bold, a clearer 3D view; and a fully fledged
+measuring tool (units by hotkeys, measured relative to any frame, the
+station's own frame by default, scaling relative to a frame's axes,
+and impressive overall).
+- Done:
+  - **Lines**: wide instanced screen-space lines with an outline and a
+    behind-solids pass in place of one-pixel `LineList` hairlines
+    (`render/mod.rs`, `scene.wgsl`, `render/geometry.rs`); 14 pens
+    (width, behind solids) and 18 colour roles, weights, colour sets
+    incl. colour-blind safe (`look.rs`); the selection drawn bold over
+    the rest; View ▸ Lines group (`ui/linesview.rs`); Preferences ▸ 3D
+    lines (sliders with a draft, committed on release); `view.lines`.
+  - **Measure tool** (D, Geometry ▸ Measure, right-click ▸ Measure):
+    `measure.rs` (units, anchors that follow parts and frames, seven
+    kinds, readings in a frame, the book of kept measurements, CSV,
+    scaling) and `ui/measurewin.rs` (window, live drawing with X/Y/Z
+    legs, labels that step aside, keys D/L/A/C/P/T/N, X/Y/Z, U/V, R/W,
+    Enter, Backspace, Ctrl+C, Esc; Pick a frame in 3D; Scale by
+    measuring); Preferences ▸ Measuring; commands `measure`,
+    `measure.list|delete|show|frame|units|export`, `frame.work`, `scale`
+    (`api/measuring.rs`).
+  - **The station's work frame** (`AppState::work_frame`): teaching's "In
+    frame" and the measuring default are one; saved in the `.ostation`
+    with the kept measurements and the measuring frame (optional keys).
+  - `FrameChoice::{RobotBase, Tcp}`; Align's 3D pick offers them while
+    measuring.
+  - Ribbon: Geometry ▸ Measure one button, Geometry's View group gone
+    (overflow at 1600 px), View ▸ 3D view Gradient toggle + Fit.
+  - E2E **SC-M7-17** (`tests/lines_measure.rs`, 7 tests incl. an exact
+    hole of the STEP sample) + 5 unit tests in `measure.rs`.
+- Stubbed (honest): nothing reported done that is not; the Measure
+  window's CSV dialog is skipped in smoke mode (the command is tested).
+- [UNVERIFIED]: picking every kind with a real mouse (the demo drives the
+  tool's pick functions; screenshots show the result); line widths on
+  macOS/Linux GPUs; CI (no remote).
+- How to run what exists (verified this session): `cargo test
+  --workspace` 734 passed / 0 failed (33 suites); `cargo clippy
+  --workspace --all-targets -- -D warnings` and `cargo fmt --all --check`
+  clean; screenshots with `--smoke-shot` for `--demo-menu measure`
+  (dark and `--theme light`), `--demo-menu lines`, `--demo-menu context`
+  (the Measure submenu), `--preferences`; `openstation.cmd smoke` passed
+  (debug build, 50 s, window opened and closed cleanly);
+  `openstation.cmd doctor` all ok.
+- Next: the Paste window's 3D preview; the remaining single-item editors
+  into the engine; a launcher guard against two concurrent builds; the
+  user trying every measuring kind by hand.
+
+### Session 2026-12-17 — Everything selected acted on, patterns with copies left out, one Rename, mouse modes, tidier Properties
+
+User: Select its targets must really select them (they could only be
+edited after a box selection); Repeat path should leave out copies, seen
+from above; a unified rename; dragging several paths onto main made one
+call — such mistakes must never happen for other features either; every
+feature in the command engine (a rule); more turning/panning/zooming
+modes; a tidier right pane without losing features.
+- Done:
+  - **Selection after commands**: `select …` ends in the box selection's
+    sync (`apply_selection_sync`); station "Selection (4 targets)" and
+    backup "Selection (5 targets)" with the batch section, through the
+    menu's own action (screenshots).
+  - **The first-item-only class audited and fixed**: tree drags of paths,
+    routines, targets and moves carry the whole selection (station and
+    backup) and run engine commands; `path.call to=` and `path.add
+    target=` take lists (one undo step / one backup edit); `steps.move`,
+    `moves.move`; several backup routines copy/paste (`CellClip::Routines`);
+    `robot.to` refuses several; self-calls left out.
+  - **Pattern**: `Pattern::skip`, `path.repeat … skip=`, the Repeat
+    window's top view with click-to-leave-out, Keep all / Invert.
+  - **Rename** (F2, Edit menu, every per-kind menu, Properties cards;
+    `rename.rs`, `ui/rename.rs`, `ImportedCell::rename`, journal
+    `TargetName`/`ObjectName`, command `rename`).
+  - **Mouse modes** (`settings::NavMode`, `ui/navigation.rs`,
+    `Camera::orbit_about`, Preferences ▸ Mouse, `settings.navigation`).
+  - **Tidier UI**: Properties cards (backup target/routine/frame/move,
+    station part/target), less used sections closed, Units menu, one
+    Program a plate in the 3D part menu, Preferences scrolls and puts
+    short choices in rows, Repeat layout smaller.
+  - **Launchers**: the transfer archive leaves out an optimized program
+    older than the sources (a debug-only build left it behind) and says
+    so (`openstation.ps1`, `openstation.sh`).
+  - Demo scenes `--demo-menu selecttargets|rename|dragcalls`; `repeat`
+    shows a copy left out. E2E **SC-M7-16** (`tests/multi_rename_pattern.rs`,
+    4 tests).
+- Stubbed (honest): no RobotStudio-named mouse preset (its mapping could
+  not be checked, decisions.md).
+- [UNVERIFIED]: each mouse mode with a real mouse (mapping unit-tested,
+  scripted drags use the left button only); a person's F2 / Rename typing
+  (driven through the same `rename` call); `openstation.sh` guard not run
+  (no POSIX shell here); CI (no remote).
+- How to run what exists (verified this session): `cargo test --workspace`
+  718 passed / 0 failed (32 suites); clippy -D and fmt clean; screenshots
+  with `--smoke-shot` for `--demo-menu selecttargets|dragcalls|repeat|rename`
+  (station and `--sample-cell`), `--preferences`, `--select Plate|Target_20`;
+  `openstation.cmd smoke` passed (debug, 55 s); `openstation.cmd doctor`
+  all ok; `openstation.cmd pack` with a scratch target folder holding an
+  old exe printed the leave-out line; the user's own `openstation.cmd`
+  start (11:53) built the optimized app from these sources, wrote the
+  archive (343 entries, 10 MB, exe 11:54, nothing private) and started it.
+  My concurrent `openstation.cmd run -- --smoke` raced with theirs and
+  reported the exe missing while theirs relinked it (not a build fault).
+- Next: the Paste window's 3D preview; the remaining single-item editors
+  into the engine; a guard in the launcher against two runs building at
+  once.
+
+### Session 2026-12-15 (b) — Stopping simulations, the local API, the transfer archive, a self-contained Windows program
+
+User, to the two open questions (a cancel hook inside the virtual
+controller; an API other programs can call while the window is open):
+left the choice to us, aiming at making the creation of robot
+programs as easy as possible without limiting the
+features; and after each successful build put the latest of everything
+in an archive to transfer to another system and run it, cross-platform.
+- Done:
+  - **Stop in the virtual controller** (`ExecOptions::{stop,
+    progress_ms}`, `exec::STOPPED`, unit test): Simulations ▸ Stop / Stop
+    all end a backup's computation at its next instruction (no thread left
+    running), each row shows the robot time reached; the station's
+    Simulate runs in the background (`program::run_source`,
+    `RunControls`) with the robot time and Cancel.
+  - **The local API** (`server.rs`): 127.0.0.1 only, off by default
+    (Preferences ▸ Automation, port 47815), a 128-bit key in `api.txt`
+    beside the settings, one command line in → one JSON line out, commands
+    through `run_call` (Command line, one undo step); `--serve` headless;
+    `--api`/`--api-file` for verification; `scripts/openstation_client.py`
+    (stdlib); Copy a Python example.
+  - **Self-contained Windows program**: `.cargo/config.toml`
+    (`crt-static`, LNK4099 silenced): the optimized exe imports no
+    VCRUNTIME/UCRT DLL (checked) — full rebuilds: release 4m 17s, debug
+    2m 53s in the launcher's folder.
+  - **Transfer archive** after every successful app build and with
+    `pack` (`openstation.cmd` → `dist/OpenStation-transfer.zip`,
+    `openstation.sh` → `.tar.gz`): 338 entries, 9.9 MB, forward slashes,
+    LF scripts, `bin/windows-x64/openstation-app.exe`, `TRANSFER.md`; no
+    private samples, build output or archives; skipped when up to date;
+    `--offline-sources` adds `cargo vendor` (468 MB measured);
+    `OPENSTATION_NO_PACK=1`.
+  - E2E **SC-M7-15** (`tests/local_api_stop.rs`, 3 tests).
+- Stubbed (honest): a long motion plan between two instructions cannot be
+  interrupted (the next instruction stops); the station's single-path
+  Simulate still runs on the window's thread; the API answers commands one
+  at a time on the window's thread (a backup's long edit there is not
+  backgrounded); doctor still reports the debug app.
+- [UNVERIFIED]: `openstation.sh pack` and the archive built on Linux /
+  macOS; the packed exe on a second, fresh Windows PC (it ran here from a
+  folder outside the checkout); a person ticking Automation by hand.
+- How to run what exists (verified this session): `openstation.cmd run --
+  --smoke` (static optimized build, then the archive written, app ok);
+  `openstation.cmd pack` ("up to date"); `openstation.cmd smoke` passed;
+  `openstation.cmd doctor` all ok; the archive extracted to %TEMP% and its
+  exe run with `--smoke-shot` (exit 0) and `--version`;
+  `openstation-app --serve 47911 --api-file …` +
+  `python scripts/openstation_client.py --api-file …` (8 commands, a path
+  built, "builds"); the window with `--api 47913 … --smoke-shot` driven by
+  the Python client (screenshot shows PyPath); `cargo test --workspace`
+  710 passed / 0 failed (31 suites); clippy -D and fmt clean.
+- Next: the Paste window's 3D preview; the remaining editors into the
+  engine; a background path for long API commands on a backup.
+
+### Session 2026-12-15 — Speed (optimized launcher build, one edit for many, all cores, background), delete questions, what uses what, Paste placed onto frames, plate target alignment
+
+User: OpenStation still too slow (deleting 50+ targets took over two
+minutes, plate programs slow) and no progress for long work; make every
+feature as fast as possible (threads or whatever fits); deleting a path
+main calls should ask — its calls, the path, its targets, each optional;
+select the targets a path uses and vice versa; copy/paste for every
+kind of object, asking where it goes; plate programs with optional
+target alignment; never forget the command engine.
+- Done:
+  - **Measured first** (throwaway probes, deleted): the launcher ran the
+    *debug* build — a backup rebuild 0.46 s there, 0.06 s optimized
+    (parser ~30 ms of it); every backup delete was its own build.
+    50 used targets of the user's large backup deleted one by one:
+    22.8 s debug / 2.7 s optimized; now in one edit: **0.46 s / 0.055 s**.
+    Real SAT plate programmed: 134 ms debug / 30 ms optimized. With the
+    large backup open, no optimized frame ≥ 12 ms (`--perf-log`, new).
+  - **Launcher starts the optimized app** (`openstation.cmd` verified:
+    `run -- --smoke` built release in 53 s and ran; `--debug` opts out).
+  - **One edit for many** (`imported/delete.rs`, `bulk.rs`):
+    `delete_targets(…, with_moves)`, `delete_routines(…, calls,
+    targets)`, `remove_calls_to`, `reverse_routines`; station
+    `delete_targets`, `delete_paths`, `remove_calls_to`,
+    `delete_objects` — one build / one undo step each.
+  - **Every command that edits a backup runs in the background** with
+    the progress bar (rule instead of a list; `ui/tasks.rs`).
+  - **All cores**: `jobs::par_map` (std scoped threads) for the
+    optimizer's turn map (1200 × 72: 36 ms optimized) and the reach
+    pre-check; a plate program plans once (was twice).
+  - **Delete questions** (`ui/delete.rs`): a called path — remove its
+    calls / delete the path / delete its own targets (ticks); used
+    targets — with their moves, or only the unused. Delete key and menus.
+  - **What uses what**: path menu Select its targets; target menu Select
+    paths / moves using it; `using:` in references.
+  - **Paste window** (`ui/pastewin.rs`, `clipboard::PasteOptions`,
+    `ImportedCell::{paste_targets, paste_routine_placed}`): new/shared
+    targets; where it was / from one frame onto another / offset in a
+    frame; several paths, backup targets and routines copyable; clip in
+    `AppAutomation`.
+  - **Plate alignment** (`process::TargetAlign`, `program_plate_aligned`,
+    window section): tool X template / along path / ±X ±Y / toward /
+    away from the robot; turns about tool Y, X, Z; before the reach
+    check; one undo step.
+  - **Engine**: `copy`, `paste`, `path.uncall`, `plate.program`;
+    `target.delete moves=`, `path.delete calls= targets=` (backup too),
+    `path.reverse` one edit, `object.delete` one step.
+  - E2E **SC-M7-14** (`tests/delete_paste_plate.rs`, 5 tests).
+- Stubbed (honest): the Paste window has no 3D preview of where things
+  land; plate alignment's "like a target" X is not offered (world
+  directions and the robot are); the parser itself was not made faster
+  (chumsky ~30 ms per rebuild of a 240 KB task optimized — fine for one
+  edit, the reason many edits must be one); the trees still cost
+  10–20 ms per frame in the debug build (fine optimized). Earlier stubs
+  stand (engine commands missing for: renaming a backup routine, display
+  colour, process templates' editing, paths from edges, the optimizer's
+  apply, code edits, I/O and controller tabs; no localhost API; no
+  virtual-controller cancel hook).
+- [UNVERIFIED]: a person clicking the delete questions, Paste window and
+  plate alignment (screenshots + engine tests); `openstation.sh` (no
+  POSIX shell here); CI / macOS / Linux.
+- How to run what exists (verified this session): `openstation.cmd`
+  (now optimized; `openstation.cmd run -- --smoke` ran clean),
+  `openstation.cmd smoke` passed, `openstation.cmd doctor` all ok;
+  `cargo test --workspace` 704 passed / 0 failed (30 suites); clippy
+  `--workspace --all-targets -D warnings` clean; `cargo fmt --check`
+  clean; screenshots `--demo-menu delpath|paste|platealign`,
+  `--sample-cell --demo-menu delpath|deltargets|paste|pathmenu`;
+  `openstation-app --script x.oscmd` with `station.new`, `import`,
+  `plate.program part=… x=robot lead=5`, `save` ran in 0.2 s (debug).
+- Next: a 3D preview in the Paste window; engine commands for the
+  remaining editors; ask the user about the virtual-controller cancel
+  hook and a localhost API (both still open).
+
+### Session 2026-12-14 (b) — The OpenStation API, one menu per kind of thing, background edits with progress, Repeat/Duplicate for backups, Align to targets, arithmetic in fields
+
+User: the UI is messy — every feature of a kind of thing where the thing
+is (right-click a path for path features; the same for every kind); Align
+of a part onto another object could not take targets; edit common
+properties of several selected things (speed of several instructions);
+long work (orientation of 1200 targets) in the background with a progress
+bar; everything the UI does doable through an OpenStation API (a command
+engine); arithmetic in every number field; where did path nesting /
+multiplying go; Duplicate of a path should ask new targets or shared.
+- Done:
+  - **Command engine** `openstation_app::api` (`api.rs`, `api/commands.rs`,
+    `api/refs.rs`): ~50 commands (help/list/get, select, undo/redo,
+    station.new/open/save/import/export.*, move/place/align,
+    target.create/flip/spin/standoff/delete/conf, robot.to/joints/home,
+    path.new/add/repeat/duplicate/reverse/delete/rename/main/call/orient/
+    from-targets, moves.set/delete, shape, workobject.create, object.*,
+    program.sync/check, simulate, reach.check, autoconf, settings.trace);
+    names with wildcards, `@sel`, `@all`, `path:`, `wobj:`, move positions;
+    arithmetic in values. Used by the menus, multi-selection Properties,
+    Repeat, Duplicate and the Move window's Apply (`run_call`, shown in the
+    **Command line** panel `ui/console.rs`: Ctrl+`, Tab completion,
+    history, `help`, `run path=…`, window commands by shortcut id). CLI
+    without a window: `--script file.oscmd`, `--exec "…"` (`main.rs`).
+  - **Background tasks** (`jobs::Progress`, `ui/tasks.rs`): status-bar bar
+    (percentage or moving), phase, Cancel; a backup command that can be
+    long runs on a clone of the backup, swapped in if the backup did not
+    change; others wait / queue. Opening a backup and reading a part file
+    in the background (at once in `--smoke`).
+  - **One edit for many backup targets** (`ImportedCell::set_targets_world`;
+    `apply_move` no longer makes one build per target): 100 targets turned
+    about their own axes 6.7 s → 71 ms (release, timed in a throwaway probe
+    this session); 1200 in 0.54 s in the debug test (`api_engine`).
+  - **Repeat path for backup routines** (`ImportedCell::repeat_routine`,
+    `AppState::{repeat_path, pattern_preview}`, one undo step, two builds),
+    with see-through copies in 3D (station too); back in the ribbon in both
+    modes (Home ▸ Path programming), in every path menu.
+  - **Duplicate path asks** new targets (copies) or same targets (shared)
+    (`AppState::duplicate_path`, `ImportedCell::duplicate_routine_*`,
+    `path.duplicate`, the question window in `ui/clip.rs`).
+  - **Per-kind right-click menus** (`ui/objmenu.rs`): path, move, target,
+    work object, part, module; in the station tree, a backup's tree, the
+    Browser and 3D (`menu_for_keys`), acting on the selection.
+  - **Batch properties**: Targets (n) — Flip Z, Spin, Along tool Z, one
+    configuration for all of a backup's targets with "(mixed)"; moves and
+    paths through the engine.
+  - **Align picks targets / work objects** in 3D (`frame_at`), ringed with
+    their name before the click.
+  - **Arithmetic** (`calc.rs`) in every `DragValue`/`Slider`
+    (`kit::{num, slider}`; a test fails on one made directly).
+  - Ribbon Home regrouped so Export fits (Run, Export, To RAPID, Reach
+    check, Configure under Program; Repeat, Work object, Optimize under
+    Path programming).
+  - E2E **SC-M7-13** (`tests/api_engine.rs`, 5 tests).
+- Stubbed (honest): not every older single-item editor goes through the
+  engine yet (they call `AppState` directly; each has an engine command
+  with the same effect, except those below); engine commands missing for:
+  renaming a backup routine, a backup target's or work object's typed
+  pose in a picked frame, display colour, process templates, Program a
+  plate, paths from edges, the optimizer's apply, the code editor's text
+  edits, the I/O and controller tabs. No API for other processes while
+  the window is open (no socket server: who may connect is the user's to
+  decide). Simulations still cannot be cancelled mid-computation (no
+  cancel hook in `virtual-controller`; Cancel/Stop abandons). Auto-
+  configure and the optimizer compute on the window's thread (fast on the
+  samples; not measured on 1200-target routines).
+- [UNVERIFIED]: a person's clicks on the new menus, Cancel during a real
+  long task, the Command line typed by hand (all driven programmatically
+  or by scripted pointer events); CI / macOS / Linux.
+- Screenshots verified (Windows, local, 1600×1000, `--smoke-shot`):
+  `--demo-work calls --demo-menu pathmenu` (station path menu; ribbon with
+  Export visible), `--sample-cell --demo-menu pathmenu` (routine menu; the
+  call tree main → GoHome / Seam_1 / GoHome), `console` (four commands and
+  their results), `repeat` (5 see-through copies, window beside the view),
+  `dupask`, `multitargets` (Selection (3 targets), Targets (3) section,
+  configuration fields), `tasks` (a staged task at 45 % with Cancel).
+- Tests: **689 passed, 0 failed** (workspace, 29 suites,
+  `--target x86_64-pc-windows-msvc`); clippy `--workspace --all-targets
+  -D warnings` clean; `cargo fmt --all --check` clean.
+- How to run what exists (verified this session): `openstation.cmd`
+  starts the app; Ctrl+` opens the Command line, `help` lists the
+  commands. Without a window:
+  `target\…\openstation-app.exe --exec "station.new; target.create name=a at=1500,0,800; list what=targets"`
+  or `--script file.oscmd` (a file of commands; exit 1 at the first that
+  fails).
+- Next: route the remaining single-item editors through the engine; ask
+  the user about a localhost API for other programs and about the
+  `virtual-controller` cancel hook; measure auto-configure/optimizer on a
+  1200-target routine and thread them if slow.
+
+### Session 2026-12-14 — Tree selection like a file list, properties of everything selected, the Move window with previews, configuration previews, Simulations manager, trace modes
+
+User: Shift+click range selection did not work in the tree view — make
+every select/deselect/change-properties feature work everywhere, and let
+several selected items' properties be changed; a preview before applying
+for configurations, AutoPath and moving objects; the robot's trace should
+fade, stay, or be cleared by a click (in settings); the Simulation tab
+should manage, stop and resume every simulation; every move / translate /
+orient feature in one window that adapts to what is selected, with fewer
+clicks.
+- Done:
+  - One selection model for every tree (`selection::{SelKey, tree_click}`,
+    `ui/treesel.rs`; `ui/work.rs`, `ui/browser.rs`, `ui/cell.rs`): click,
+    Shift (range of the same kind, anchor kept), Ctrl (toggle),
+    Ctrl+Shift (add range); paths and backup routines selectable; the rows'
+    drawing order is collected per frame. `station_targets` /
+    `backup_targets` include MoveC circle points.
+  - Properties for several: moves (and paths' / routines' moves) speed,
+    zone, MoveJ/MoveL with "(mixed)" (`ImportedCell::{set_moves_kind,
+    declared_data_names}`); paths: called from main, reverse each,
+    simulate, delete (`ui/selectview.rs`).
+  - The Move window (`align::{MoveItem, MoveChange, plan_move,
+    apply_move}`, `ui/movewin.rs`, Ctrl+M, Home ▸ Freehand icon,
+    Geometry ▸ Move…, Edit menu, right-click menus, Properties): Offset &
+    position (frame, pose in it, typed offsets, Opposite, steps and turns
+    in one grid, tool axis) and Align (folded in; "the selection" as a
+    subject). See-through copies for typed values, typed pose and the
+    button under the pointer; children of a moved work object/part and its
+    targets follow in the preview. Replaces `ui/offset.rs` (deleted), the
+    multi grid/tool buttons, the backup target pose fields/nudges.
+  - Previews: see-through robot (`movewin::push_robot_ghost`) for the conf
+    chooser rows, auto-configure rows (`AutoConfRow::{arrives_joints,
+    programmed_joints}`) and the reach check's Give … buttons
+    (`AppState::station_conf_joints`); plate face outline + numbered holes
+    under the pointer before the click (`ui/process.rs`). AutoPath (From
+    edges) already previewed live.
+  - Simulations manager (`ui/simman.rs`, station and backup): active run
+    with play/pause/stop and progress, up to 6 earlier runs (play again,
+    remove), up to 3 backup runs computed at once with Stop (abandon),
+    Pause all / Resume / Stop all. Station run callers no longer reset
+    playback before a build (a failed build leaves the run playing).
+  - Trace: `settings::TraceMode` (Stays / Fades N s / Until cleared,
+    saved), in the card and Edit ▸ Preferences; Clear trace.
+  - Details found on screenshots: "→"/"✕" boxes fixed and the glyph test
+    extended to all UI literals; backup ribbon no longer cuts Export .tar
+    ("Configure"); a single item's pose shown read-only above the Move
+    button; "-0.00" never shown; the Move window opens over the right
+    panel so the preview stays visible.
+  - E2E SC-M7-12 (`e2e/scenarios/SC-M7-12-selection-move-window-previews-simulations.md`).
+- Stubbed (honest): Stop of a backup computation abandons the thread (it
+  runs to its own end, result dropped) — a real cancel needs a hook in
+  `virtual-controller::exec` (cross-crate: ask). Instruction and call
+  rows of the station tree are not part of the multi-selection. The
+  station's Escape does not close the Move window.
+- [UNVERIFIED]: a person's mouse on Shift/Ctrl clicks and hover previews
+  (screens driven programmatically / by `--demo-menu` setup); CI / macOS /
+  Linux (no remote).
+- Screenshots verified (Windows, local, 1600×1000): `--demo-menu movewin`
+  (plate + 2 targets, offset typed, light-blue copy), `confghost` (green
+  see-through robot in another configuration at Target_10), `treeshift`
+  (3 moves highlighted, Moves (3) Speed/Zone (mixed)), `simman` (run
+  paused at 1.1/1.8 s, earlier run, Fades 2 s), `--sample-cell --tab run`
+  (same card in a backup; ribbon fits).
+- Tests: **674 passed, 0 failed** (28 suites,
+  `cargo test --workspace --target x86_64-pc-windows-msvc`); clippy
+  `-D warnings` and `cargo fmt --check` clean.
+- How to run what exists (verified this session): `openstation.cmd smoke`
+  and `openstation.cmd doctor` (with `CARGO_TARGET_DIR` =
+  `%LOCALAPPDATA%\openstation-target-verify`, the user's app being open)
+  passed; `openstation-app --demo-menu movewin` opens the station with the
+  Move window and its preview.
+- Next: a cancel hook for backup runs (ask: crosses into
+  virtual-controller); the robot base question (A32); edge picking on the
+  user's real parts.
+### Session 2026-12-11 — Offset in a chosen frame, orthographic view, tree fix, process templates, one-click plate programs
+
+User: offset targets by typed values relative to a coordinate system they
+choose (work object, local, another target…) and see the pose in it;
+orthographic camera; tree rows in Paths & targets could not be expanded
+(move cursor) — keep dragging but allow expand/collapse and editing; program
+templates (a speed per section of a program, e.g. fast travel, slow near the
+tool, plasma cut speed by plate thickness); the same program for another
+plate with a single click on its face.
+- Done:
+  - Committed the 2026-12-10 a–c work first as found (cd73bf0; 659/0
+    tests, clippy, fmt, privacy grep clean before committing).
+  - Tree: rows sense click-and-drag on one response (`ui/tree.rs`,
+    `ui/work.rs`, `ui/cell.rs`, 7 drag overlays): the triangle / double
+    click toggles, a click selects, a drag moves. A move's right-click menu
+    sets Move type, Speed, Zone, **Speed for this section**
+    (`ProgramPath::section_of`: between instructions and calls).
+  - Offset card (`ui/offset.rs`, `align::{OffsetFrame, offset_in_frame,
+    relative_to}`, `AppState::offset_targets`): Relative to work object /
+    world / own axes / any scene frame; pose fields in that frame; X/Y/Z,
+    Rx/Ry/Rz offset, Opposite, Clear, steps; station (one undo step) and
+    backup targets; replaces the old target editor in Properties and in the
+    multi-selection.
+  - Orthographic camera (`viewport::camera`: projection, rays, clip planes;
+    View ribbon toggle, key 5, Views submenu).
+  - Process templates + one-click plate (`process.rs`, `ui/process.rs`):
+    library file, editor window, plate face → loops/holes/thickness, path
+    with roles, table speed as custom `speeddata` (`Program::speeds`,
+    `.ostation` 4), reach-check configurations pinned, Apply to its paths;
+    Home ▸ Plate (new painted icon), Ctrl+Shift+K, part right-click
+    **Program this plate** (programs the right-clicked face directly); with
+    a backup open a routine in the backup (`create_multi_edge_path_in_backup_with`,
+    speed declared once).
+  - Code → Station keeps a declared speeddata's name/value (`codesync`).
+  - Selection and snap bars moved to the windows' layer (they drew over
+    open windows).
+  - E2E SC-M2-12 (`e2e/scenarios/SC-M2-12-offset-ortho-templates-plate.md`).
+- Stubbed (honest): "Speed for this section" and the template tag are for
+  station paths; a backup routine made by Program a plate is not re-applied
+  by Apply to its paths (it has no tag) and its configurations are not
+  pinned (the station reach check does not walk backup routines).
+- [UNVERIFIED]: a person clicking by hand (screens were driven by scripted
+  pointer events); the plasma example's numbers (A40 placeholders, not a
+  cutter chart); CI / macOS / Linux (no remote).
+- Screenshots verified (Windows, local, 1280×800 at 125 %):
+  `--demo-menu plate` (window + a real scripted click: "Path_20: 4 hole(s) +
+  outline, 10.0 mm thick, cut at vCut25, 46 moves"), `platemenu` (Program
+  this plate, Ctrl+Shift+K), `ortho`, `treetoggle` (Path_10 collapsed by a
+  click on its triangle), `dragcall` (drag still nests a call), the offset
+  card (Target_20: 250, 150, 0 / Rx 180 in wobj_plate). Home ribbon with
+  Plate still fits 1280 points.
+- Tests: **668 passed, 0 failed** (28 suites,
+  `cargo test --workspace --target x86_64-pc-windows-msvc`); clippy
+  `-D warnings` and `cargo fmt --check` clean.
+- How to run what exists (verified this session): `openstation.cmd smoke`
+  and `openstation.cmd doctor` (with `CARGO_TARGET_DIR` =
+  `%LOCALAPPDATA%\openstation-target-verify`, the user's app being open)
+  passed; `openstation-app --demo-menu plate` opens the station with the
+  STEP plate, Program a plate armed, and clicks it.
+- Next: template tags and Apply for backup routines; a plate's
+  configurations in a backup; the user's own cutter chart and signal names;
+  A32 robot base; MoveC arcs vs CAD circles.
+
+### Session 2026-12-10 (c) — Multi-edge single path + hook instructions, polished icon tree, fixed-width panes & dockable OS windows
+
+User: asked to select multiple straight/circular edges into ONE single path
+where each edge has its own lead-in/out and full properties plus extra
+instructions/calls from other modules before/after lead-in/out or approach;
+make the left tree view look cleaner and more professional; fix the left pane
+moving on its own when the main window is resized; and make all sections
+dockable with their own window when undocked.
+- Done:
+  - `program.rs` & `archive.rs`: added `PathInstruction`, `PathStep::Instr`,
+    and `StepRef::Instr` to `ProgramPath` with `.ostation` v4 persistence and
+    verbatim RAPID statement emission in `push_path` (plus clipboard/paths/reach
+    support).
+  - `edgepath.rs`: added `HookPoint` (7 ordered injection hooks:
+    `BeforeApproach`, `AfterApproach`, `BeforeLeadIn`, `AfterLeadIn`,
+    `BeforeLeadOut`, `AfterLeadOut`, `AfterDepart`), `EdgeInstruction`,
+    `EdgeSegmentSpec`, `MultiEdgePathPlan`, `available_module_procs`,
+    `edge_segment_summary`, `plan_multi_edge_path_with`,
+    `create_multi_edge_path` (station), and `create_multi_edge_path_in_backup`
+    (backup cross-module procedure calls + RAPID instructions, one undo step),
+    with 2 new unit tests.
+  - `ui/edges.rs`: upgraded **From edges** with `Single edge | Face loop`
+    mode, `Keep adding edges`, numbered **Picked edges** card (`^`, `v`, `×`,
+    `Apply to all`), per-edge leads/direction/approximation/speeds/offsets
+    editor, **Module instructions & calls** UI (`From module…` dropdown
+    listing every `PROC` across all backup modules / station paths + custom
+    RAPID statement box + hook-point selector), and numbered `#1`, `#2`, … 3D
+    overlay pills with active gold edge highlighting.
+  - `ui/tree.rs`, `ui/work.rs`, `ui/cell.rs`, `ui/browser.rs`: upgraded to a
+    clean icon-driven tree with painted vector icons (`Program`, `Path`,
+    `Call`, `J`/`L`/`C` motion pills, amber instruction chevron, RGB 3-axis
+    WorkObject triad, reach-tinted Target crosshairs, `Module`, `Robot`,
+    `Part`), full-width 22 px rows with subtle accent bar on selection,
+    vertical hierarchy guide lines, right-aligned metadata badges clamped to
+    the inner clip rect, compact backup status header card, and `?` drag-help
+    tooltip button.
+  - `ui/dock.rs`, `ui.rs`, `ui/ribbon.rs`, `ui/cell.rs`: built a full
+    dockable layout manager (`DockPanel`: `PathsTargets`, `Station`,
+    `Properties`, `Geometry`, `Program`, `Simulation`, `Robot`, `Controller`;
+    `DockSlot`: `Left`, `Right`, `Bottom`, `Window`, `Hidden`). Fixed the
+    left-pane drift bug by replacing shifting `size_range` panels with
+    `exact_size` panels + custom interactive splitters whose stored widths
+    (`left_width`, `right_width`, `bottom_height`) never change when resizing
+    the main OS window. Undocked sections open in their own independent native
+    OS windows (`show_viewport_immediate`) with one-click re-dock controls,
+    close-to-redock behavior, and **View ▸ Panels ▸ Reset layout**.
+  - E2E scenario `SC-M2-11` (`e2e/scenarios/SC-M2-11-multi-edge-hooks-and-docking.md`,
+    `crates/openstation-app/tests/e2e_scenarios.rs`).
+- Stubbed (honest): none.
+- [UNVERIFIED]: live interactive dragging of undocked OS windows across
+  monitors and interactive main-window corner resizing by hand; CI / macOS /
+  Linux (no remote).
+- Screenshots verified (Windows, local):
+  - `--demo-work edges`: multi-edge `#1` / `#2` pills in 3D, `Picked edges (2)` card with `^ v ×` and `Apply to all`, `Editing #2 (Arc · 251.2 mm)`, full right-dock tab names unclipped.
+  - `--demo-work calls --demo-menu dragcall`: polished station tree with painted icons, vertical guide lines, right-aligned badges (`19 · 2.12 m`, `×1`), no triangles on empty paths.
+  - `--sample-cell`: compact `sample-cell` green-dot card, `Call tree | By module`, painted icons, vertical guides, zero duplicate widget IDs.
+  - `--ribbon view`: View ribbon with `Reset layout` + `Overlays`, `[J]`/`[L]`/`[C]` move pills with right-aligned speed/zone badges, dock headers (`Undock` + `...`).
+- Tests: **659 passed, 0 failed, 0 ignored** (`cargo test --workspace --target x86_64-pc-windows-msvc`),
+  `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  and `cargo fmt --check` clean.
+- How to run what exists (verified this session):
+  `cargo test --workspace --target x86_64-pc-windows-msvc` (659/0),
+  `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`,
+  `cargo run -p openstation-app --target x86_64-pc-windows-msvc` (or `openstation.cmd`).
+- Next: interactive testing with the user's real RobotStudio backups and
+  multi-monitor undocking; A32 robot base frame; MoveC arcs vs CAD circles.
+
+### Session 2026-12-10 (b) — Hierarchical Paths & targets tree, empty-node fix, and OLP productivity tools
+
+User: reported that the Paths & targets tree view was messy — paths and
+processes should be nested under their parent tree, collapsible/expandable,
+with no misleading disclosure triangle on empty nodes — and asked us to
+research and proactively add useful OLP features.
+- Done:
+  - `ui/tree.rs`: shared tree widget primitives (`tree_node`, `section_header`,
+    `tree_toolbar`, `paint_triangle`, `ExpandCmd`) that omit the disclosure
+    triangle whenever a node has no children (keeping clean 14 px column
+    alignment), plus live search filter + Expand all (`+`) / Collapse all (`−`)
+    controls across every browser tree.
+  - `program_ops.rs` (UI-agnostic domain module): cycle-safe call-tree builders
+    (`station_call_roots`, `cell_call_roots`, `cell_routine_callees`), path
+    length computation (`station_path_length_mm`, `cell_routine_length_mm`,
+    `format_length`), and atomic one-undo-step OLP operations:
+    `transform_targets_local`, `flip_targets_z`, `spin_targets_z`,
+    `offset_targets_local_z`, `orient_path_along_tangent`,
+    `create_path_from_targets` (with optional nearest-neighbor greedy sort),
+    and `set_station_moves_props`.
+  - `imported.rs` & `imported/pathedit.rs`: `ImportedCell::transform_targets_local`
+    and `ImportedCell::set_moves_motion` for atomic multi-target local-frame
+    transforms and bulk speed/zone updates on backup programs.
+  - `ui/work.rs`, `ui/cell.rs`, `ui/browser.rs`: rebuilt Paths & targets
+    (station & backup) and Station browsers with hierarchical parent→callee
+    nesting (`main (Program)` → called paths → nested `PathCall` children →
+    moves + `Other paths`; backup `Call tree` / `By module` toggle with
+    recursive routine nesting and unique call-site IDs when a routine is
+    called multiple times; collapsible work objects under `Targets` omitting
+    triangles when empty; path length badges in `mm` / `m`; `Orient along path`
+    in Path right-click menu; single-target **Tool orientation & standoff**
+    controls in Properties).
+  - `ui/selectview.rs`: expanded multi-selection Properties panel with bulk
+    Flip Z (180°), Spin Z, Local tool-Z standoff shift (station & backup),
+    Create path from targets (with nearest-neighbor option), bulk move
+    speed/zone/`MoveJ`/`MoveL` (station & backup), and bulk 3D shape display
+    mode.
+  - `ui/ribbon.rs` & `ui.rs`: added **View ▸ Overlays** group (**Targets**,
+    **Paths**, **Work objects**, **Grid**, **Reach envelope** from verified
+    `kine::model::OffsetWristParams` shoulder height `d1` and max wrist reach,
+    and **Follow robot** auto-IK on click); compacted `Panels` & `Settings`
+    groups so the View ribbon fits cleanly at 1280 px.
+  - E2E scenario `SC-M2-10` (`e2e/scenarios/SC-M2-10-hierarchical-tree-and-olp-tools.md`,
+    `crates/openstation-app/tests/e2e_scenarios.rs`).
+- Stubbed (honest): none.
+- [UNVERIFIED]: live interactive clicking/expanding/filtering and clicking
+  Overlay toggles by hand in the desktop window; CI / macOS / Linux (no remote).
+- Screenshots verified (Windows, local):
+  - Station nested calls (`--demo-work calls` & `--demo-work calls --demo-menu dragcall`): confirmed `main (Program)` → child paths, nested `Path_20` inside `Path_30`, NO triangles on empty `Path_10`/`Path_30`, length badges (`2.12 m`), collapsible `World` work object.
+  - Backup call tree (`--sample-cell`): confirmed `Call tree | By module`, `main` → `GoHome`, `Seam_1` (`6 · 1.07 m · +2`), `GoHome` with zero duplicate widget IDs, collapsible `wobj0` / `wTable`.
+  - View ribbon (`--ribbon view`): confirmed all groups including `Overlays` and `Settings` fit cleanly at 1280 px.
+  - Target Properties (`--select Target_10`): confirmed **Tool orientation & standoff** controls (`Flip Z (180°)`, `-90°`/`-15°`/`+15°`/`+90°`, `Shift tool Z`).
+- Tests: **655 passed, 0 failed, 0 ignored** (`cargo test --workspace --target x86_64-pc-windows-msvc`),
+  `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  and `cargo fmt --check` clean.
+- How to run what exists (verified this session):
+  `cargo test --workspace --target x86_64-pc-windows-msvc` (655/0),
+  `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`,
+  `cargo run -p openstation-app --target x86_64-pc-windows-msvc` (or `openstation.cmd`).
+- Next: interactive testing with the user's real RobotStudio backups; A32
+  robot base frame; MoveC arcs vs CAD circles.
+
+### Session 2026-12-10 — 3D box selection, selection modes, and separate station vs robot program saving
+
+User: wanted to drag-select targets/paths/3D shapes in the 3D viewport, choose
+a selection mode (e.g. only paths / targets / 3D shapes), and save a station
+file (`.ostation`) separately from exporting a robot program / controller
+backup (`.tar`).
+- Done:
+  - `selection.rs` (UI-agnostic domain module): `SelectionFilter` (`All`,
+    `Shapes`, `Targets`, `Paths`), `SelectionSet` (multi-selection across
+    station objects, station targets, station path moves, backup targets,
+    backup moves), `station_move_polylines` (shared between 3D drawing and
+    picking), `pick_station_move`, `pick_shape`, exact 2D Liang-Barsky
+    segment-rect intersection and `box_select` (left-to-right Window vs
+    right-to-left Crossing), plus bulk `translate_objects`,
+    `translate_targets` (one `Step::Batch` undo step), `delete_path_moves`,
+    `hide_objects`, and `multi_selection_bounds`.
+  - `ui/selectview.rs` + viewport/shell/ribbon/browser/cell/clip/context
+    integration: `Tool::BoxSelect` (`B`, `Icon::BoxSelect` in Home ▸ Freehand
+    and floating top-of-viewport **Selection bar**), `Ctrl+left-drag`
+    marquee in Select tool, `Shift`/`Alt` add/remove, live Window/Crossing
+    overlay with count badge, `Command::CycleSelectFilter` (`M`), clickable
+    Selection mode filter in the viewport bar, Edit menu and status bar,
+    `Ctrl+click` multi-select in 3D and browser, multi-selection highlighting
+    in 3D for shapes/targets/paths (station and backup), and a
+    Multi-selection Properties panel (Move by offset, Fit, Copy, Hide,
+    Delete, item list).
+  - Station vs robot program separation: `Command::Save` (`Ctrl+S`) and
+    `Command::SaveAs` (`Ctrl+Shift+S`) always save `.ostation` station files
+    even when a controller backup is open (never redirecting to `.tar`
+    export); File menu clearly separates Station save from Robot backup /
+    program export; `archive.rs` persists an optional `"backup"` block
+    (`origin` + edited modules via `ImportedCell::restore_module_texts`) so
+    reopening `.ostation` restores both 3D station geometry and the linked
+    backup with unsaved RAPID edits (or falls back cleanly with a load note
+    if the backup moved); `guard.rs` saves `.ostation` cleanly on leave.
+  - E2E scenario `SC-M2-09` (`e2e/scenarios/SC-M2-09-box-select-and-station-save.md`,
+    `crates/openstation-app/tests/e2e_scenarios.rs`).
+- Stubbed (honest): none.
+- [UNVERIFIED]: live interactive mouse dragging and native OS Save dialogs by
+  hand; CI / macOS / Linux (no remote).
+- Tests: **649 passed, 0 failed, 0 ignored** (`cargo test --workspace --target x86_64-pc-windows-msvc`),
+  `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`
+  and `cargo fmt --check` clean; smoke screenshot verified.
+- How to run what exists (verified this session):
+  `cargo test --workspace --target x86_64-pc-windows-msvc` (649/0),
+  `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`,
+  `cargo run -p openstation-app --target x86_64-pc-windows-msvc` (or `openstation.cmd`).
+  In the app: use the top Selection bar (`All` / `3D shapes` / `Targets` / `Paths`
+  + `Box select` or `B` / `Ctrl+drag`), and `File ▸ Save station` (`Ctrl+S`)
+  independently from `File ▸ Export robot backup…` / `Export program (.tar)…`.
+- Next: interactive mouse verification with the user's real backups; A32
+  robot base frame; MoveC arcs vs CAD circles.
+
+### Session 2026-12-09 (e) — a backup opens in the station's window
+
+User: a program imported from a RobotStudio backup could not be edited and
+the window switched to a different UI; the UI should be the same
+whatever the source is — and asked for speed.
+- Done: the backup panel uses the station's tabs, order and names
+  (Properties, Geometry, Program, Simulation, Robot; Backup became Program ▸
+  Backup), and opens on Properties (`CellTab` default Edit, was Run); the
+  Browser tab is "Paths & targets" in both; the backup tree lists every
+  routine flat as "name · n moves" with numbered moves like station rows
+  (open when the task has at most 8 routines), modules in their own section,
+  targets under their work objects in the virtualized list (the separate
+  Work objects section folded into it); no idle banner over the 3D view;
+  Sync to RAPID in the ribbon in both modes (with a backup it says its RAPID
+  is written as edits are made); Auto-configure takes Repeat path's slot with
+  a backup, so the Home ribbon keeps its width.
+- Screenshots reviewed (sample backup): the window after opening
+  (Properties, the Paths tree), Program ▸ Paths with a move selected, the
+  Home ribbon fitting 1280 points.
+- Tests: 642 passed, 0 failed; clippy `-D warnings`, `fmt --check` clean.
+- [UNVERIFIED]: the user's own RobotStudio backups in the new layout by
+  hand (they open and build in tests of earlier sessions; the layout is
+  shared code). Edits a backup cannot take (an expression target, a
+  stationary tool) stay refused as before, with the reason.
+- Next: Repeat path for a backup's routine; the Station tab's contents
+  with a backup.
+
+### Session 2026-12-09 (d) — code to station, align to a frame, where a click snaps
+
+User: sync from the Code (virtual controller) side to the station, not
+only station to code; move and align geometry relative to a custom frame
+(a target, a work object, …) in position and orientation — e.g. a vertex
+of a part onto a target in the target's orientation — and the same for
+paths; the 3D view shows no snapping indicator (the user wants to see,
+before clicking, exactly where the object will snap).
+- Done: `codesync` (`AppState::sync_from_rapid` / `sync_from_code`: the
+  module built by the backup toolchain — `imported::build_texts`, new —
+  into work objects, targets, the robot tool with its `tload`, paths from
+  procedures with calls (`CellRoutine::order`, new), `main`'s order or a
+  `MainPath`, pinned configurations where the station would write others
+  (`program::written_target_confs`, shared with `generate_source`), one
+  undo step (`Step::TargetFrame`, `Station::set_target_frame`), a report of
+  what stays in the code; `RapidCode::station_from` so the status reads in
+  sync, saved as an optional `.ostation` key). UI: Code ▸ To station,
+  Controller ▸ Synchronize, Program ▸ RAPID button, Ctrl+Shift+U, a report
+  card. `align` (frame maths: position / orientation / both, flip, turn,
+  offset; `FrameChoice` over world, objects, targets, backup targets and
+  work objects, picked points; `align_object_to`; `transform_path` moves a
+  station path as one body) and `ui::align` (window, Pick in 3D with axes,
+  preview of both frames and the landed box / path line; Geometry ▸ Align,
+  Ctrl+Shift+G, right-click on parts, paths, backup routines). `ui::snapview`
+  (the snap computed under the pointer each move while a point is picked:
+  face outline, corner / edge / hole rim taken, snapped point, target frame,
+  label; snap-mode bar at the top of the view; `viewport::snap::
+  {face_outline, snapped_circle}`, `AppState::snap_face_outline`). E2E
+  SC-M7-11.
+- Found and fixed on review: the interface font has no `▸`, `→`, `●` —
+  eight older messages, my new texts and the call-loop message showed
+  boxes, the backup target list's reach dot too; a test now checks every
+  interface character against egui's bundled fonts. Scripted pointer runs
+  lost the pointer to the real mouse once the window opened under it (and a
+  first fix that filtered pointer events dropped the script's own events
+  when eframe carries input over) — the script now re-sends its position
+  each frame. The Geometry ribbon ran off 1280 px with Align: its View
+  group keeps Fit only (the rest is on the View tab).
+- M5 acceptance 1 ticked: SC-M5-02 (four targets on the table fixture, a
+  path, Synchronize to RAPID, v200 → v50 in the text, To station: the
+  rows read v1000/v200/v50/v200, no target moved, the run is longer, code
+  and station in sync). Conflicts now ask which side wins (Synchronize to
+  RAPID over hand-edited code; To station over a changed station).
+- Tests: 642 passed, 0 failed (`cargo test --workspace`, Windows, this
+  session; 627 before); clippy `-D warnings` and `fmt --check` clean.
+- Screenshots reviewed (debug build, verify folder, scripted pointer): the
+  Place tool over the plate's corner (Vertex: outline, corner, frame,
+  "Vertex · Plate [1750.00, 100.00, 730.00] mm"), over the STEP plate beside
+  a hole (Circle centre: the rim, the exact centre [1600, 250, 730]), the
+  Align window with the plate's corner onto Target_40 (flip, 30°: "moves
+  158.11 mm and turns 30.00°", both frames, the landed box), a path aligned
+  onto a picked frame (90°), Code to station after an edit in the Code tab
+  (report: 1 target changed, a WaitTime stays in the code), the Controller
+  and Geometry ribbons at 1280 points.
+- [UNVERIFIED]: a person clicking Pick in 3D and Apply with the mouse
+  (the scripted runs hover only; the picking and applying logic is covered
+  by unit and E2E tests); Code to station on a hand-written module with
+  several tools or robot-held work objects beyond the unit tests' cases.
+- How to run (verified this session): `openstation.cmd` — `test` 641/0
+  (before SC-M5-02 was added; `cargo test --workspace` 642/0 after),
+  `smoke` passed (window opened and closed), `doctor` all ok (sources).
+  In the app: Code ▸ To station; Geometry ▸ Align; the Place tool (T) shows
+  the snap preview.
+- Next: arm-link collisions; parameter hints in the Code tab; Code to
+  station for robot-held work objects and stationary tools; A32 from the
+  user.
+
+### Session 2026-12-09 (c) — copy/paste everywhere, calls and drag and drop, reach check, dialogs, unsaved work, View tab
+
+User: copy and paste paths, targets and any objects; drag and drop
+process and path shortcuts into each other in the Program section; file
+dialogs instead of text boxes; a follow-up on the theming and UI tidying
+still missing; features an industrial user needs; and (mid-session) an automatic
+check in the simulation phase that the robot reaches and follows each path
+with the best configurations, trying earlier targets' configurations and
+suggesting configurations where it cannot.
+- Done: system clipboard on Windows (`osclip`, ADR-012 — eframe's
+  clipboard feature refused: BSL-1.0 crates; first `unsafe` code, one
+  module, SAFETY comments, real-clipboard round-trip test); `clipboard`
+  (copy/cut/paste/duplicate of objects, targets, paths, steps, within and
+  between stations; a backup's moves/routines/targets as RAPID text, build
+  checked; RAPID from other programs pastes into a backup); `PathCall`
+  (calls between paths in the model, RAPID, reverse, rename, delete, loop
+  refusal, `.ostation` 4); drag and drop in the Paths & targets tree, the
+  path editor and a backup's Program tree; `reach` (the check made with
+  every station simulation and on Reach check; ConfL rule VERIFIED from
+  the RW 6 manual §1.55 and §3.20 p. 1651; A39; written robconfs now from
+  the same walk; Apply pins configurations) and the backup Run tab's check
+  (auto-configure over the run's routines); file dialogs (backup Export
+  tab, Export window, Open path, Save view image, Export geometry STL/OBJ
+  — `station_model::export` —, Code Open/Save module); unsaved-work
+  question, `*` title, autosave and recovery (`recovery`, `ui::guard`);
+  View ribbon tab, theme button, Edit menu, Home ▸ Clipboard, Undo/Redo
+  icons, one-line panel tabs, a Home ribbon that fits 1280 px, a 3D
+  gradient background. E2E SC-M7-10.
+- Tests: 627 passed, 0 failed (`cargo test --workspace`, Windows, this
+  session; 601 before); clippy `-D warnings` and `fmt --check` clean.
+- Screenshots reviewed (debug build, verify folder): the tree after a
+  scripted drag of a path onto a path (dark and light: "Path_30 now calls
+  Path_20", `→ Path_20` in the tree and the editor), the reach card (19 of
+  19 as planned on the edge path; first version flagged an axis-1
+  quadrant change as "arm turns over" — fixed to compare cfx only), the
+  backup Run tab's check (Seam_1: pStart, pEdge reached in another
+  configuration), the View tab, the unsaved-changes question, a copy-paste
+  of the demo plate (Plate_2, selected). Fixed on review: the Home ribbon
+  ran off a 1280-pixel window; panel tabs were shortened to "Prop…".
+- [UNVERIFIED]: copy/paste with other programs on macOS/Linux (in-app
+  only there); autosave's left-behind detection off Windows; the native
+  dialogs and a person dragging with the mouse (scripted pointer events
+  and the hook cover the logic); a controller running a program whose
+  robconfs came from the walk (A29-like: confirm on a RobotStudio VC).
+- How to run (verified this session): `openstation.cmd` — see the
+  launcher check at the end of this entry.
+- Next: arm-link collisions; parameter hints in the Code tab; the same
+  clipboard bridge for macOS/Linux (or BSL-1.0 approval); A32 from the user.
+
+### Session 2026-12-09 (b) — launch failed on a stale build cache; launcher guard
+
+User: `openstation.cmd` failed with 12 errors (E0432/E0433: `curves`,
+`toolpath`, `shapes` not in `station_model`, `edges` not in `viewport`)
+right after the ribbon commit. Cause (decisions.md, "Launcher: sources put
+back with older dates"): the launcher's debug cache held station-model and
+viewport compiled at 08:48 from older files, and the current files, dated
+2026-12-07/08, looked older than that build to cargo. Done: cleared the
+debug cache of the ten workspace crates (third-party crates kept) and
+rebuilt exactly as the launcher does (71 s, all nine crates of the app
+compiled); the debug app starts with the ribbon (screenshot). Launcher
+guard in `scripts/openstation.ps1`: a SHA-256 record of every file under
+`crates\` after every build attempt; before the next, the packages of files
+changed with an older date are cleaned; `doctor` row `sources`; help note.
+Verified through `openstation.cmd` in a separate build folder (the user's
+OpenStation was running from the default one): the morning situation
+(cache from other content, file back with its old date) is caught and the
+build succeeds; plain cargo reports Fresh for a changed file kept at its
+old date (negative control); a build failing at its last step (exe locked)
+followed by a restore is caught; repeat builds compile nothing (3-5 s);
+`openstation.cmd smoke` passes (Code tab screenshot); `openstation.cmd
+test`: 601 passed, 0 failed. The first design wrote the record only
+after successful builds; the test showed a build failing at its last step
+then hid a later restore, so it was changed before commit. A slip in my
+test harness (a `[string]` parameter turned `$null` into '') wrote an empty
+lib.rs twice during the test; the harness restored the original bytes and
+date, and git shows the file unchanged. Not done / [UNVERIFIED]: the same
+guard in `openstation.sh` (no POSIX shell here). station-model was cleared
+from the user's debug cache once more after an early test run, so the next
+launch compiles it again (about a minute).
+Also found while checking the docs: text written by my PowerShell doc
+scripts was garbled (UTF-8 read as Windows-1252, so an em dash became three
+other characters), because Windows PowerShell 5.1 reads a .ps1 saved without
+a byte-order mark in the ANSI code page. Repaired in the docs of 027397e
+(c017ec7: 36 lines, each exactly its garbled line repaired) and, from an
+earlier session, in the comments of kine/src/path.rs (4eeae62: comments only;
+clippy and the kine tests pass). A scan of every tracked text file finds no
+other case. Doc scripts are now kept ASCII-only or read as UTF-8 explicitly.
+### Session 2026-12-09 (a) — ribbon interface, Code tab with IntelliSense, Controller tab
+
+User: it should look like finished end-user software — a ribbon with Home,
+Geometry, Controller and Code, the Code tab with IntelliSense recommending
+routines from other modules — and at least four or five more useful
+features. Done: ribbon (`ui/ribbon.rs`, painted icons `ui/icons.rs`, menu
+row in `ui/shell.rs`); Code tab (`ui/code.rs`, `codeassist.rs`: index over
+every module, completion with module and line, F12 definition, Ctrl+F
+find, format, check with a problems list, apply, run, outline;
+`rapid_core::target::rw6_catalog`); Controller tab (`ui/controller.rs`:
+motors, Auto/Manual, speed override, program pointer, Start/Stop, event
+log); Simulation panel (`ui/simview.rs`); extras: tool collision check
+(`collision.rs`), measure distance, save view image, event log, problems
+list. E2E SC-M7-09. Tests: 601 passed, 0 failed (`cargo test
+--workspace`, Windows, this session); clippy `-D warnings`, `fmt --check`
+clean. Screenshots reviewed: every ribbon tab on the demo station, Code
+and Controller on the sample cell, the completion list (`--demo-menu
+complete`: TorchOn/TorchOff from Service.sys offered in MainModule),
+Measure (`--demo-menu measure`, two scripted clicks: 297.82 mm), Tool
+collisions (`--demo-menu collisions`: none in 938 positions). Fixed on
+review: ribbon groups took the full width (only one showed), code wrapped
+under the line numbers, the controller panel overlapped the 3D view, the
+Motors button showed the action instead of the state, the completion list
+was see-through. [UNVERIFIED]: Save view image (click only, no test);
+collisions of the arm's links (not built). Not done: parameter hints in
+the editor; a real controller behind the Controller tab (M6). Next: A32
+from the user; arm-link collisions; parameter hints.
+### Session 2026-12-08 (z) — RobotMaster-style orientation optimizer, 3-point work object, modern look
+
+Done: `optimize.rs` (turn map, DP profile, verdict, station and backup
+plans, apply in one undo step with robconf for backups); `workflow::
+frame_from_points` + `AppState::work_object_from_points` +
+`ImportedCell::add_work_object`; UI `ui/optimizer.rs` (map, pins, verdict,
+joints chart), 3-point window, `ui/kit.rs` and the refreshed theme
+(segmented tabs, cards, toolbar groups, accent Run). E2E SC-M7-08. Tests:
+594 passed, 0 failed (`cargo test --workspace`, Windows, this session); clippy `-D warnings`, `fmt
+--check` clean. Screenshots reviewed: optimizer (station, backup, light
+theme), 3-point window. Not done: tool tilt (lead/lag) optimization,
+collision checking, external axes. Next: collision check along paths;
+tool geometry from a part; A32 from the user.
+### Session 2026-12-08 (y) — program package .tar without a backup, tidier panels
+
+User 2026-12-08: create the .tar file on its own, without needing an old
+.tar file, and the UI looked too messy. Done: `AppState::write_program_tar`
+(program package: module, .pgf, index, README; reopens in OpenStation,
+builds, runs) as the Export window's default; Browser **+ Add** menu;
+one-line move lists with a selected-move form (station and backup alike);
+toolbar with a View menu, steps only when snapping. E2E SC-M2-08 extended
+(package written with no backup, reopened, built, simulated). Tests: 587
+passed, 0 failed (`cargo test --workspace`, Windows, this session); clippy
+`-D warnings`, `fmt --check` clean. Screenshots reviewed: Paths tab,
+Export window. [UNVERIFIED]: a FlexPendant loading the .pgf (A38), a
+controller restoring an edited backup (A29). Next: tool geometry from a
+part; Repeat path for backup routines; A32 from the user.
+### Session 2026-12-08 (x) — robot tool, program from scratch to a controller .tar
+
+User request 2026-12-08: a customizable robot tool (saved, drawn in 3D),
+and the RobotStudio-style flow: empty station → geometry → targets
+(Create target, AutoPath with its options) → visual programming with
+nesting → Synchronize to RAPID → export to a .tar. Design: decisions.md
+"Robot tool, program-from-scratch flow, export into a controller backup —
+2026-12-08". No new dependency; `backup` gains a public tar builder.
+
+- Done: `robot::ToolDef` + `RobotInstance::{set_tool, tcp_world,
+  flange_for_target}`, tool in New station / Robot tab / archive / RAPID /
+  simulation / teach / edge paths; New station empty by default;
+  `workflow.rs` (`create_target`, `pattern_path`, `sync_to_rapid`,
+  `rapid_status`, `write_into_backup`); `toolpath` start/end offset and
+  Linear/Constant approximation; `Irc5Backup::without_files`, folder → tar
+  export, `tar::build`; `ImportedCell::only_program_module`; UI
+  `ui/programming.rs`, RAPID tab as code section; shortcuts Ctrl+Shift+A /
+  Ctrl+Shift+P / Ctrl+Shift+Y / Ctrl+E. E2E SC-M2-08; SC-M7-02 now checks
+  the folder → .tar export it used to refuse; SC-M2-07 asks for the table.
+- Tests: 586 passed, 0 failed (`cargo test --workspace`, Windows, this
+  session); clippy `-D warnings`, `fmt --check` clean.
+- Screenshots reviewed (release): New station with tool, Robot tab with the
+  tool drawn, Create target, Repeat path, Export, From edges options.
+- Stubbed / not done: Repeat path for a backup's routine (station paths
+  only); tool geometry from an imported part (a generic shape is drawn).
+- [UNVERIFIED]: a controller loading the written .tar (A29, A37); CI.
+- How to run (verified this session): `openstation.cmd`, File ▸ New station.
+- Next: tool geometry from a part; Repeat for backup routines; A32 (robot
+  base) from the user.
+### Session 2026-12-07 (w) — editing a backup's paths, themes, changeable shortcuts, target orientation fix
+
+The user asked for a tidier UI, themes, shortcuts, and could not edit,
+add targets to or move paths of an imported ABB backup. Mid-session they
+reported that the robot matched a target's position but not its
+orientation. Design: decisions.md "Backup path editing, themes,
+changeable shortcuts, targets are tool frames — 2026-12-07". No new crate,
+no new dependency.
+
+- Done:
+  - **Target orientation fix**: a station target is now the tool frame
+    (as a robtarget); the robot's TCP takes its whole pose. Root cause:
+    targets stored Z-out-of-surface and the flange put on target ∘ Rx(π)
+    (frames flipped). Station format v3; v1/v2 targets turned on load
+    (same RAPID). Tests `state::the_robot_takes_each_targets_position_and_orientation`,
+    `archive::targets_of_older_files_are_turned_into_tool_frames`.
+  - **Backup path editing** (`imported/pathedit.rs`, `cellpaths.rs`,
+    `ui/cell/path.rs`): insert/teach/place/remove/reorder moves,
+    MoveJ↔MoveL, split/join MoveC, retarget, reverse, speed/zone for all,
+    move/turn the whole path (panel and gizmo `Subject::CellRoutine`),
+    add/delete a path, add a call; Browser right-click menus. E2E SC-M7-07.
+  - **Themes** (dark/light/high contrast, accent, size) and **changeable
+    shortcuts** (`settings.rs`, `ui/keys.rs`), Path menu, grouped tabs.
+- Tests: 579 passed, 0 failed (`cargo test --workspace`, Windows, this
+  session); clippy `-D warnings` and `fmt --check` clean.
+- Screenshots reviewed (release): Paths tab dark and light, Preferences in
+  high contrast, Keyboard shortcuts window, demo robot on Target_40.
+- [UNVERIFIED]: a controller loading an edited backup (A29); CI and
+  macOS/Linux (no remote).
+- How to run what exists (verified this session): `openstation.cmd`, or
+  `cargo run --release -p openstation-app --target x86_64-pc-windows-msvc
+  -- --sample-cell --select pEdge --tab path` to open the sample backup on
+  its path editor.
+- Next: ask the user about the robot base (A32); edge picking on the
+  user's real parts; SetDO/PulseDO lowering.
+### Session 2026-12-07 (v) — programming from scratch: New station, several paths, Geometry tab, paths from part edges
+
+This session answers the user's 2026-12-07 request. The Geometry tab
+needed shapes and basic moving and aligning. The Program side needed a
+tree of every path, paths made from the edges of parts in 3D (targets
+made automatically, lead-in/out, direction), and the same features with a
+backup open or in a new station. **File ▸ New station** was also missing:
+it asks for the robot. Design: decisions.md "Programming from scratch:
+new station, paths, shapes, paths from part edges — 2026-12-07". No new
+crate, no new dependency.
+
+- Done:
+  - **File ▸ New station (Ctrl+N)** (`modeling::NewStation`,
+    `AppState::new_station`): name, robot (verified models only: IRB
+    4600-40/2.55), RobotWare, base, optional table; one empty path; the
+    name is in the title and the archive.
+  - **Several paths** (`program::ProgramPath`; `paths.rs`):
+    - one PROC per path, called from main in order;
+    - add, rename, delete (with unused targets), reverse, reorder, in/out
+      of main, one speed/zone for all moves, add a move, teach MoveJ/MoveL
+      in a work object;
+    - simulate one path or main;
+    - all journaled (`Step::Program`, `Step::Batch`).
+  - **`.ostation` 2.0**: paths and the station name; 1.0 still loads (its
+    rows become Path_10).
+  - **Geometry tab** (`modeling.rs`, `ui/shapes.rs`, `station_model::shapes`):
+    - box/cylinder/cone/sphere with exact rims;
+    - work objects;
+    - move/rotate by amounts;
+    - align per axis on exact bounds (`exact_world_bounds`: mesh vertices
+      in f64 widened to full circles' true extent), with presets and a
+      default reference of the part underneath;
+    - place point to point with face mating.
+  - **Paths from part edges** (`edgepath.rs`, `ui/edges.rs`,
+    `station_model::{curves, toolpath}`, `viewport::edges`):
+    - picking: edge picking with hover, one-click face loops,
+      Shift/Ctrl picking;
+    - geometry: chaining into contours; exact arcs from CAD circles;
+    - options: direction/start, line/arc leads in or out, overlap,
+      approach/depart, speeds/zones, tool turn, work object;
+    - preview: live 3D preview with arrows, stops and unreachable rings,
+      with a reach check for the backup's own tool when a backup is open;
+    - Create is one undo step.
+  - **Into a backup**: `ImportedCell::{name_free, add_routine}` and
+    `AppState::create_edge_path_in_backup`:
+    - robtargets before the module's first routine, the PROC before
+      ENDMODULE (kernel A8), lines ending as the module's do;
+    - refused if the build breaks;
+    - module/tool/work object default to what the backup's moves use most
+      (`backup_defaults`).
+  - **UI**:
+    - Browser **Paths & targets** tree with context menus;
+    - Program ▸ Paths / From edges / RAPID;
+    - the Edges tool (P);
+    - the backup panel gains Geometry and From edges;
+    - `--demo-work new|geometry|edges|path`;
+    - 211 new UI strings (`WorkText`).
+  - **Fixed**: targets placed by clicking were stored as the tool frame,
+    so the program's tool pointed out of the part. SC-M2-03 now asserts the
+    tool frame.
+  - Tests: 14 new unit tests (paths 4, modeling 5, edgepath 3, archive 1,
+    arc helper 1), plus new tests in `station_model::{shapes, curves,
+    toolpath}` and `viewport::edges`. E2E **SC-M2-07** (new station →
+    shapes → align → edges path with leads → build → simulate →
+    save/reopen → undo) and **SC-M7-06** (sample backup → plate on wTable →
+    edges path into Seams.mod with tTorch → build → run the new PROC →
+    export adds lines only, CRLF → reopen → undo). A wrong expectation in
+    the new program test (a path run alone is not always faster than
+    main) was corrected to check which moves ran.
+- Verified (real output, local Windows):
+  - `cargo test --workspace` **555 passed, 0 failed** (e2e_scenarios 14
+    passed). It ran in a separate target folder: the user's running debug
+    app held the default one's exe.
+  - `cargo clippy --workspace --all-targets -- -D warnings` exit 0;
+    `cargo fmt --all -- --check` exit 0.
+  - Release screenshots (scratchpad, not committed):
+    - `--demo-work new`: the New station dialog;
+    - `--demo-work geometry`: the Geometry tab with Align defaulting to the
+      plate under the boss;
+    - `--demo-work edges`: 2 contours, 19 moves, 1651.3 mm, "The robot
+      reaches every move", arrows on plate and rim;
+    - `--demo-work path`: Path_20 with 19 moves in the tree and the editor,
+      robot mid-path, "Simulation finished: 18.95 s virtual cycle time";
+    - `--sample-cell --tool edges --tab edges`: backup panel defaulting to
+      Seams.mod and tTorch.
+- [UNVERIFIED]:
+  - A person clicking edges and the Geometry buttons with a mouse: the
+    screenshots are driven by `--demo-work`, which calls the same
+    functions the buttons call; real pointer picking of edges was not
+    scripted.
+  - A controller loading a backup with an added procedure (A29, as for
+    every exported backup).
+  - Edge picking on the user's real SAT/STEP parts (only shapes and the
+    synthetic plate tested).
+  - CI and macOS/Linux (no remote).
+- How to run what exists (verified this session): `openstation.cmd`. Then:
+  - File ▸ New station → Create;
+  - Geometry tab → Create shape (a box on the table);
+  - press P, click the box's top edge → Create path;
+  - Browser ▸ Paths & targets → right-click the path → Simulate this path.
+
+  Or see it at once:
+  `openstation-app --demo-work path --smoke-shot shot.png` (release exe).
+- Next:
+  - Ask the user about the robot base (A32).
+  - Edge picking on the user's real parts.
+  - A move's tool/work object per path.
+  - MoveC arcs vs CAD circles.
+  - SetDO/PulseDO lowering.
+
+### Session 2026-12-05 (u) — shell conveniences: Open recent, right-click menu in 3D, hover highlight
+
+This session continues the user's request to make it industry-ready software, with no need to ask for permission. Design: decisions.md "Shell conveniences: Open recent, right-click menu, hover — 2026-12-05". No new crate, no new dependency.
+
+- Done:
+  - **File ▸ Open recent** (`openstation_app::recent::RecentFiles`):
+    - the last 10 backups, stations and parts opened, saved or imported, newest first, without duplicates;
+    - numbered entries with the full path on hover, and Clear the list;
+    - a missing file is dropped, with a status message, when picked;
+    - stored in the per-user settings folder; smoke runs keep the list in memory.
+  - **Right-click in the 3D view** (`ui/context.rs`). It selects what is under the pointer, then opens its menu:
+    - parts: Move/Rotate/Scale, Fit selected, Display ▸ mode, Hide, Show only this, Delete;
+    - station targets: Move/Rotate, Move the robot here, Fit selected, Delete;
+    - a backup's targets and work objects: Move/Rotate, Fit selected;
+    - empty space: Fit all, Views ▸, Import part, Place target;
+    - Show everything, whenever something is hidden.
+    Entries show their shortcuts and go through `run_command`. Visibility actions are `AppState::{hide_object, show_only, show_all}`. Left- and right-click share one `select_at`. "Move the robot here" shares `move_robot_to` with the Robot tab.
+  - **Hover highlight.** A hovered part is tinted toward light blue; a hovered station target gets a bigger triad and a light-blue cross. The name label is drawn beside the pointer.
+  - **`--demo-menu context|recent|hover|hide`** (dev): real pointer events through the input hook, at places the UI reports while laying out.
+  - Tests: 4 `recent` unit tests (order, dedupe, cap, persistence; relative paths and junk lines; an unwritable store; the store's location) and 1 `state` test (hide / show only / show everything, and what picking then hits).
+- Verified (real output, local Windows):
+  - Gate: `cargo test --workspace` **519 passed, 0 failed**; `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo fmt --all --check` exit 0.
+  - Release screenshots, all from the final build:
+    - `--select Plate --demo-menu context`: the Plate menu with W/E/R/F/Delete shortcuts.
+    - `--demo-menu hide`: right-click, then Hide; the Plate is gone, its Browser box unticked, the status reads "Hid Plate (Show everything brings it back).", and nothing is selected.
+    - `--demo-menu hover`: the Table tinted, with its name at the pointer.
+    - `--open …step --open …sat --demo-menu recent`: Open recent lists the SAT, then the STEP, then Clear the list.
+  - After those runs, `%APPDATA%\OpenStation\recent.txt` did not exist: smoke runs did not write the user's list.
+- [UNVERIFIED]:
+  - The list saved and read back across two real (non-smoke) runs. That is unit-tested against a temp folder only; I did not start the app interactively.
+  - The menu on a backup's target, and on a station target, which were not screenshotted (same code path as a part's, different entries).
+  - macOS/Linux settings paths (no machine).
+- How to run what exists (verified this session): `openstation-app --select Plate --demo-menu context --smoke-shot shot.png` (the release exe) shows the menu. In normal use, right-click a part in the 3D view, or open **File ▸ Open recent**.
+- Next:
+  - Ask the user about the robot base (A32).
+  - MoveC arcs vs CAD circles.
+  - SetDO/PulseDO lowering.
+  - A Show/Hide entry for backup work objects.
+
+### Session 2026-12-05 (t) — SAT 7.x exact-CAD import (ADR-010 decision 2)
+
+The third of the next parts the user approved, which they made conditional: skip SAT if reading or editing it needs a licence. Licence check: the public SAT 7.0 chapter calls the format open to applications not based on ACIS and carries no licence notice, so reading needs none as far as found. OpenStation only reads SAT. Design and evidence: decisions.md "Exact-CAD SAT reader (ADR-010 decision 2); reference log — SAT 7.0; A36". No new crate, no new dependency.
+
+- Done:
+  - **`station_model::sat::read`** (own reader):
+    - Tokenizer: pointers, counted strings, subtypes, sequence numbers, end and history markers.
+    - Header: versions 700–799 only, unit in mm.
+    - Topology walked along guarded `next` chains; body transforms applied.
+    - Faces on planes, cylinders and circular cones, bounded by lines, circles and ellipses.
+    - Every face's boundary is checked against its surface; anything else is skipped with its reason.
+    - Reads both the chapter's record layout and AutoCAD's (A36).
+  - **Shared tessellation.** The STEP module exposes, inside the crate only, its surface and curve types, `tessellate`, `sample_edge` and `assemble`, so SAT faces become the same watertight mesh, CAD outline and exact circles. STEP's behaviour is unchanged.
+  - **`station_model::sat::sample`**: a synthetic plate writer in three layouts, with tweaks for tests. `e2e/samples/plasma-plate.sat` is the north-star plate in AutoCAD's layout.
+  - **Import wiring:**
+    - `import::Format::Sat` (`.sat`);
+    - the File ▸ Open / Import filters, drag-drop and `--open`;
+    - texts now say "exact CAD" (STEP or SAT) instead of STEP only.
+  - Tests:
+    - 8 unit tests: three layouts give one mesh, closed and outward with bit-exact circles; inch units; the chapter's transform; a mirroring transform refused; an unknown unit noted; versions and broken files refused; a spline face skipped; a boundary off its surface skipped; the tokenizer; the committed sample.
+    - 1 importer test (SAT and STEP give the same circles).
+    - E2E **SC-M2-06** (bit-exact hole-centre snaps from the SAT file).
+- Verified (real output, local Windows):
+  - Gate: `cargo test --workspace` **514 passed, 0 failed** (28 suites); `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo fmt --all --check` exit 0.
+  - E2E suite: 12 passed.
+  - The user's real AutoCAD SAT part, by a local probe deleted before commit (counts only): 14 of 14 faces, 0 skipped, 16 exact full circles, every mesh edge used once each way, positive volume, 41 ms.
+  - Release screenshots (scratchpad):
+    - the user's part opened with `--open`: "Exact CAD: 16 circular edges";
+    - the committed sample: 652 triangles and 8 exact circles, the same as its STEP twin.
+- [UNVERIFIED]:
+  - SAT files from writers other than this one AutoCAD (A36).
+  - SAT versions other than 700, which are refused by design.
+  - Dropping a `.sat` by hand: it goes through the same `import_path` as `--open`.
+- How to run what exists (verified this session): `openstation-app --open e2e\samples\plasma-plate.sat --place 1450,100,720` (the release exe; I verified it with `--smoke-shot`). The same arguments after `openstation.cmd run --release --` should work, but I did not re-run the script this session. Then pick **Place target** (T) and the **Circle centre** snap, and click beside a hole.
+- Next: a recent-files list; viewport right-click menu; hover highlight; MoveC arcs vs CAD circles. Ask the user about the robot base (A32): the 149 axis-1 offsets point at it.
+
+### Session 2026-12-05 (s) — auto-configure a routine (preview, one undo step)
+
+The second of the next parts the user approved. Design: decisions.md "Auto-configure a routine — 2026-12-05". No new crate, no new dependency.
+
+- Done:
+  - **`ImportedCell::auto_configure(routine, seed)`**:
+    - Walks the routine's moves in written order: MoveJ to the written configuration; MoveL/MoveC followed in 5 mm / 2° steps from the current axes; MoveAbsJ from its written axes (new `CellMove::joints`). The start pose comes from forward kinematics with the current tool.
+    - One row per target whose arrival differs, with: class (arm / axis 1 / wrist / unreadable), the move it is reached from, blocked (arrives differently / also a MoveJ destination / not a literal), whether the model can stand in the written configuration, whether other routines share the target, and `suggested`.
+    - Counts: followed, to declared targets, arriving as written, MoveJ mismatches. Skipped moves carry a reason.
+  - **`ImportedCell::set_target_confs`**: a batch robconf write, one undo step. `set_target_conf` (the chooser's Use) now uses it.
+  - **UI**: Tools ▸ Auto-configure routine (Ctrl+K; listed in F1) or the routine section in Properties. It contains:
+    - Preview, a summary, the model warning (A32), and skipped moves (hover for reasons);
+    - Select suggested / all / none;
+    - rows with a checkbox, a name link that selects the move, written vs arriving conf, and details;
+    - Write N.
+    The section opens scrolled into view. `--auto-conf` flag for verification shots.
+  - **Fix**: fixed-height lists inside the side panel collapsed to 64 px near the bottom of a long panel (egui sizes a nested scroll area from the visible remainder). Every one now sets `min_scrolled_height`.
+  - E2E **SC-M7-05**; unit tests `auto_configure_proposes_the_arrivals_and_writes_them_in_one_step` and `auto_configure_goes_on_from_a_move_abs_j`. `cell_report --auto-conf` probe (counts only).
+- Verified (real output, local Windows):
+  - Gate: `cargo test --workspace` **504 passed, 0 failed** (28 suites); `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo fmt --all --check` exit 0.
+  - E2E suite: 11 passed.
+  - Release screenshot (scratchpad) of `--sample-cell --select pEdge --auto-conf`: "5 linear/circular moves followed, 4 of them to declared targets: 2 arrive as written; 2 targets reached in another configuration (0 suggested)". Rows: pStart and pEdge `[0, 0, 0, 0] to [-1, 0, -1, 0]`. The model warning is shown. The Run tab was re-checked after the list-height fix.
+  - Probe on the user's backups (counts only):
+    - Larger: 730 followed, 581 as written. 149 proposals, all axis-1 where the model cannot stand in the written configuration, so none is pre-selected. 25 of 122 MoveJ do not match exactly.
+    - Smaller: 31 followed, 30 as written, 1 wrist-only row, 9 routine-first MoveL skipped.
+- [UNVERIFIED]:
+  - Clicking Write by hand. The click path is the same `set_target_confs` call SC-M7-05 drives.
+  - Whether a controller accepts the configurations OpenStation would write (A29; A32 for the model's base frame).
+- How to run what exists (verified this session): `openstation.cmd run --release -- --sample-cell`. Click pEdge in 3D and press **Ctrl+K**; the Auto-configure section opens with its preview. Tick rows and press **Write**; **Ctrl+Z** undoes. I verified it with `--select pEdge --auto-conf --smoke-shot`, not by hand.
+- Next: SAT parts (ADR-010 #2, skipped if reading SAT needs a license); a recent-files list; viewport right-click menu; MoveC arcs vs CAD circles. Ask the user about the robot base (A32): the 149 axis-1 offsets point at it.
+
+### Session 2026-12-05 (r) — transform gizmo, one undo history, industry UI shell
+
+The user asked for the next parts (drag targets in 3D, auto-configure a routine with a preview, SAT parts unless a license is needed), and for a modern, less messy, industry-ready UI where 3D objects can be moved, rotated and scaled by dragging. They gave me autonomy over how. This session built the drag-and-undo foundation and the shell. Design in decisions.md **ADR-011**. One new dependency: `rfd` (native file dialogs).
+
+- Done:
+  - **`viewport::gizmo`** (UI-agnostic math): Move (arrows, plane squares, view-plane centre), Rotate (axis rings with front/back halves, view ring, edge-on tangent fallback), Scale (axis boxes, uniform centre). Screen-constant size, hit testing, snapping steps, World/Local axes. 9 unit tests.
+  - **`openstation_app::transform`**: one drag model for station parts and targets (live) and a backup's targets and work objects (ghost preview, then one minimal text patch on release through `set_target_world` / `set_frame_user`). Refusals come with a reason (robot links, non-literal targets, robot-held work objects, scaling non-parts). Scale is baked into a new mesh (`Mesh::scaled`), and exact circles are kept where they stay round (`CircleFeature::scaled`).
+  - **`openstation_app::journal`**: one undo/redo history for moves, rotations, scales, imports, placed and deleted targets and parts. Backup text edits are interleaved as `CellUndo`/`CellRedo` and kept in step with `ImportedCell`'s depth, which gained `redo()`. Number-field drags fold into one step. `Station` gained remove/insert/mesh-swap operations with `InUse`/`DuplicateId` errors.
+  - **UI shell** (`ui/shell.rs`, `ui/browser.rs`, `ui/handles.rs`):
+    - menu bar with native dialogs;
+    - toolbar: tools Q/W/E/R/T, World/Local, Snap with steps, Undo/Redo, views, Fit, Run;
+    - status bar with chips;
+    - Browser (backup: Program/Station tabs; station tree with visibility and context menus);
+    - Properties (placement, size and scale with unit presets, display; target editor);
+    - keyboard shortcuts with the F1 window built from the same table;
+    - camera: right-drag pan, zoom toward the pointer (`Camera::zoom_at`), corner axis triad;
+    - dark theme.
+    The old toolbar, Display panel and jog-panel target editor are gone; their functions moved into menus, toolbar and Properties.
+  - Clicking a station target's triad selects it. Imports and placed targets are selected, so the next drag needs no extra click.
+  - Fixes found by screenshot: the UI font has no "→" or "▶" (the change report and edit log read "to"); stale text pointing at "Objects" and "Place targets"; the shortcuts window was cut at egui's 420 px default window height.
+  - `--tool`, `--shortcuts`, `--demo-drag` (scripted pointer events through eframe's `raw_input_hook`). E2E **SC-M2-05**.
+- Verified (real output, local Windows):
+  - Gate: `cargo test --workspace` **501 passed, 0 failed**; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo fmt --all --check` exit 0.
+  - Release screenshots, scratchpad only, all driven by `--demo-drag`:
+    - Move on the demo Plate: "Move Plate by [96.2, 0.0, 0.0] mm", X 1450 → 1546.21, Undo enabled.
+    - Rotate: "Rotate Plate by 48.7° about Z", Rz 48.690°.
+    - Scale: "× [1.699, 1.000, 1.000]", size 300 → 509.6 mm.
+    - Move on the sample backup's pEdge: declaration patched, "1 edit(s) not written yet" in the title.
+  - Also screenshotted: the shortcuts window (grouped, complete) and the station and cell layouts at 1280×800.
+- [UNVERIFIED]:
+  - A person dragging with a real mouse. The pointer path is verified with injected events, not by hand.
+  - The native dialogs: they open only on a click, so no screenshot shows them. On Linux they need an XDG portal (no Linux machine).
+  - Work-object drags in a backup are covered by the `set_frame_user` path's existing tests and by `transform` unit tests, not by a screenshot.
+- How to run what exists (verified this session): `openstation.cmd run --release -- --sample-cell` opens the sample backup. Click a target, press **W** and drag an arrow; **Ctrl+Z** undoes it. Without flags the demo station opens: click the plate, press **E** or **R**. **F1** lists every shortcut. I ran these with `--smoke-shot` / `--demo-drag`, not by hand.
+- Next: auto-configure a routine (preview list, one undo step; mind the 222 `cf1` disagreements and quadrant-only arrivals on the larger backup); SAT parts (ADR-010 #2; check whether reading SAT needs a license first); a recent-files list; MoveC arcs vs CAD circles.
+
+### Session 2026-12-04 (q) — configuration chooser; station targets editable; programmed path before simulating
+
+The user asked: is `openstation.cmd` the latest version, how do I move targets or choose the robot's configuration at a target, and why is no path shown in the station? Findings:
+- `openstation.cmd` rebuilds the current source every time. It is a debug build unless `--release` is given.
+- Backup targets were already movable (Edit tab).
+- Station targets could not be moved after placing.
+- There was no configuration choice anywhere.
+- The demo station drew no programmed path until Simulate, and then only the TCP trace.
+- Backups did draw paths. On the smaller backup the moves are short and spread out, so they need **Fit selected**.
+
+Built all three gaps. Design in decisions.md "Configuration chooser; station targets editable; programmed path". No new dependency.
+
+- Done:
+  - **Configuration chooser** (backup Edit tab, under the selected target): `ImportedCell::conf_options` lists every in-limit IK solution (whole turns of axes 4/6 on request) with its `confdata`, the axes, the largest change from the previous point, A5-near-0 and near-limit flags (10°, ours). Tags:
+    - **programmed**;
+    - **MoveJ uses this** (`solve_with_conf`, A31);
+    - **arrives here by MoveL/MoveC from …**: the move is followed from the previous point in 5 mm / 2° steps with `kine::path::Segment`, keeping the nearest branch.
+
+    When a linear approach arrives in a non-programmed configuration, the panel shows either an orange warning (another arm configuration; §1.55) or a grey note (same `cfx`, quadrants off by one). The two levels come from a counts-only probe on the user's backups: on the larger one, 149 of 686 linear-approach targets of a working program arrive one quadrant off. The tolerance is not modeled. **Show** sets the robot's joints. **Use** → `ImportedCell::set_target_conf` patches only the robconf aggregate (one undo step, in the change report).
+  - **kine fix**: `ik::quadrant` counts an angle within 1e-9 quadrant below a boundary as on it. Axis 4 at −1e-12 for a tool pointing straight down read as `cf4 = −1`. `cell_report --conf-analysis` on both real backups gives the same counts as before (774 exact / 222 other arm; 49 / 2 / 1; counts only).
+  - **Station targets editable after placing**:
+    - `Station::set_target_world_pose` keeps the target in its work object.
+    - Jog panel: the selected target gets world X/Y/Z and rotation fields, Apply/Reset and ±X/Y/Z nudges, and a yellow cross in 3D.
+    - The hook's `SetEntityPose` accepts a station target by name.
+    - Editing drops the old run's trace.
+  - **Station programmed path before simulating**: from the flange through each row's target (MoveJ grey, MoveL cyan, MoveC violet along the executor's arc).
+  - **UI fix found by screenshot**: the pose editor grid (row labels beside three fields, 422 px) hid the Z field at the panel's default width. It also widened the layout, so every later label ran past the panel's edge (egui widens a `Ui` to its widest child inside a both-ways scroll area). The fix:
+    - labels now sit above X/Y/Z fields;
+    - panel text is capped at the visible width;
+    - the station panel defaults to 340 px.
+  - Flag `--sample-cell`.
+  - E2E **SC-M7-04** (pEdge: other arm → arrived option → Show → Use → reach "programmed", MoveL arrives in it, builds, runs; export changes one line, the robconf only). E2E **SC-M2-04** (Target_20 +20 mm X through the hook → reads back, generated RAPID changes in its declaration only, builds, run differs).
+- Verified (real output, local Windows):
+  - Gate: `cargo test --workspace` **28 suites, 481 passed, 0 failed**; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo fmt --all --check` exit 0.
+  - New tests: `configurations_at_a_target_are_listed_and_one_is_written_back`; the quadrant boundary cases in `quadrants_match_manual_examples`; `set_target_world_pose` in `targets_resolve_through_their_work_object`; the hook station-target test; SC-M7-04 and SC-M2-04.
+  - Release screenshots (scratchpad only):
+    - the sample cell's Edit tab for pEdge shows X/Y/Z, "Configurations (4)", the orange arrives-in note and rows with Show/Use;
+    - the demo station shows the grey MoveJ from the flange and the cyan MoveL and violet MoveC arc on the plate before any run, with Target_10 highlighted and its editor;
+    - the larger real backup (private, scratchpad only): the Edit tab of a target shows "Configurations (4)" with the programmed one tagged "programmed · MoveJ uses this".
+- [UNVERIFIED]:
+  - The Show / Use / Apply / Nudge clicks were not scripted in the UI; their state calls are tested.
+  - The chooser was looked at on one target of one real backup only. The arrival counts come from a local probe (not committed).
+  - Configurations written for a cell whose robot base is not at the world origin (A32).
+  - Whether a controller's `ConfL` tolerance accepts a given arrival.
+- How to run what exists (verified this session): `openstation.cmd run --release -- --sample-cell --select pEdge --tab edit` opens the sample backup with pEdge's configurations. Add `--smoke-shot <png>` to only take a screenshot; that is what I ran. Plain `openstation.cmd --release` starts the demo station with the programmed path drawn. Pick a target next to **Move to** to edit it.
+- Next: SAT fallback (ADR-010 #2) for the user's AutoCAD parts; MoveC arcs vs CAD circles; a 3D drag handle for targets; "auto-configure a routine" (write the arrived configuration for each linear target, with a preview — mind the 222 `cf1` disagreements on the larger backup); SetDO/PulseDO lowering; the user restores an export to settle A29.
+
+### Session 2026-12-04 (p) — exact-CAD STEP import (hole-centre snapping, CAD edges, placement); CAD holes in opened backups
+
+Wow layer continued (the backup directive asked to go beyond the minimum; next item from session (o): cell geometry). ADR-010 decision 1 built; design, STEP reference log and A35 in decisions.md "Exact-CAD STEP reader". No new dependency. Commits: `64a0e1a` (STEP import), then this session's CAD-holes commit.
+
+- Done (part 2) — **CAD holes in an opened backup** (decisions.md "CAD holes in an opened backup"):
+  - `holes`: each cell target against the visible parts' exact circles. It is on a centre (≤ 0.01 mm), near a centre (in plane ± 0.5 mm, inside half the radius), or on a rim (± 0.5 mm of the radius). These are OpenStation's tolerances, labeled. `Station::world_circles`.
+  - Edit tab **CAD holes** section (summary, "Snap N near targets", near/rim lists with **Snap** and selection). The selected target's line ("0.854 mm from the centre of a Ø30 mm CAD hole" + Snap). 3D marks: magenta halo, the way to the centre and a flag through the hole for near targets; a green halo for targets on a centre.
+  - `ImportedCell::move_targets_to`: world points → each target's work object, position-only patches, one undo step. `AppState::{hole_matches, snap_targets_to_holes, align_object_to_frame}`. **Put on work object…** in the placement editor; **+ STEP plate** also with a backup open.
+  - `--open` repeats (a backup, then parts); dev flag `--place x,y,z`.
+  - E2E **SC-M7-03**: sample backup + STEP plate with a hole 0.854 mm beside pStart → near → Snap → on the centre through the hook → export changes exactly one line (`pStart:=[[100.8,99.7,0],[0,0,1,0],…`) → reload on the centre.
+  - Verified (real output): gate **28 suites, 476 passed, 0 failed**, clippy/fmt clean. New tests: `holes` (2), `world_circles` (1), `move_targets_to` in a turned work object (1), state flow incl. hide + align (1), E2E SC-M7-03. Release screenshots (scratchpad): the selected pStart's magenta line + Snap; the CAD holes section ("0 on a centre · 1 near · 0 on a rim", pStart Ø30 0.854 mm); the 3D halo and flag. The first shot showed the halo dashed against the face, so it is now drawn 0.5 mm off both sides.
+  - [UNVERIFIED]: the Snap and **Put on work object…** clicks were not scripted in the UI (their state functions are tested); the check has only been run on the synthetic sample. The user's real backups have not been paired with a CAD part, since their part is SAT and private.
+- Done (part 1):
+  - **`station_model::step`**: Part 21 parser (`part21`), B-rep reader for planes, cylinders, cones, spheres and tori bounded by lines, circles, ellipses and seam/surface curves, with units from the file. Faces are tessellated in parameter space (ear clipping with hole bridges in `triangulate`, Lawson flips in the surface metric, interior-only refinement), watertight and outward. Unsupported faces are skipped and listed; assembly placements are noted. Output: mesh + real CAD edges (`Mesh::outline`) + exact `CircleFeature`s (f64).
+  - **Circle centre snap** (`viewport::snap`): exact hole centre in the clicked face, tool Z into the hole.
+  - **App**: `.step`/`.stp` by drag-drop and `--open`; the imported part opens selected with a **placement editor** (x/y/z, rotation about Z); **+ STEP plate** demo button; **Fit selected**; CAD edges in Shaded + edges / Wireframe; the part's exact-circle count under Objects; `.ostation` keeps outline and circles.
+  - **Fix found by screenshot**: the first import reported 101 060 triangles for the 4-hole plate. Ear-clipping fans on each hole wall were refined again and again (78 → 25 180 per wall). Lawson flips in the surface metric make each wall a 78-triangle strip: the plate is now **652 triangles**, with a test bound (≤ 700).
+  - Sample `e2e/samples/plasma-plate.step` (synthetic, generated; a test keeps it equal to `step::sample::plate_step`, `OPENSTATION_BLESS=1` rewrites it). Scenario **SC-M2-03**; M2's STEP acceptance box ticked.
+- Verified this session (real output, local Windows):
+  - Gate: `cargo test --workspace` **28 suites, 470 passed, 0 failed**; clippy `--workspace --all-targets -D warnings` clean; `cargo fmt --all --check` exit 0.
+  - New tests: part21 (3), triangulate (5), step reader (7: every hole style exact and watertight, inch units, cone/apex, torus/sphere cap, unsupported and broken entities, committed sample), mesh outline (1), import (1), snap (2), state (1, incl. Fit selected), archive (1), E2E SC-M2-03.
+  - Release screenshots (640×480, scratchpad only): `--open e2e/samples/plasma-plate.step` reports "652 triangles, 8 exact circles", with the part's entry open; a station with the plate on the table and four Circle-centre targets, framed by `--select PlasmaPlate`, in Wireframe shows only the CAD edges (outline + 8 rims, no diagonals), with each target triad at a hole centre and Z down the hole.
+- Found while testing: `.ostation` loading renumbers object ids (by design; parents are remapped), so a station saved after adding a part is byte-identical only from its first reload on. The new archive test checks that fixed point.
+- [UNVERIFIED]: a STEP file from a commercial CAD exporter (A35; only the project's own synthetic files have been read); B-spline faces (refused, by design); the placement editor and Fit selected buttons are verified through their state functions and screenshots, not scripted clicks. Everything in session (o)'s list still stands.
+- How to run what exists (verified this session): `openstation-app.exe --open e2e\samples\plasma-plate.step --select plasma-plate --demo-mode wireframe` imports the plate at the station origin (under the robot base), selected and framed, with only its CAD edges drawn and "652 triangles, 8 exact circles" in the status line. In the app, place it with its Position fields, or press **+ STEP plate** to get it on the table. Then set **Snap → Circle centre**, turn on **Place targets**, and click beside a hole. The click path is the one SC-M2-03 drives; the click itself was not scripted in the UI.
+- How to run part 2 (verified this session): `openstation-app.exe --open <sample backup folder> --open e2e\samples\plasma-plate.step --place 1340.8,-205.3,490 --select plasma-plate --tab edit` shows the CAD holes section with pStart 0.854 mm from a hole centre. I ran it on the copy of the sample backup that SC-M7-03 writes; **Sample cell** writes the same files to `%TEMP%\OpenStation\sample-cell`. In the app: **Sample cell**, **+ STEP plate**, place it, then use the Edit tab.
+- Next: the SAT fallback (ADR-010 decision 2) so the user's own AutoCAD parts can be checked, or MoveC arcs checked against CAD circles (the hole-cutting paths); lower `SetDO`/`PulseDO`; the user restores an export to settle A29.
+
+### Session 2026-12-04 (o) — wow layer 1: run insights (closest approaches, speed heat map, slow moves, warm start)
+
+Continuing the backup directive: go beyond the minimum. Design notes: decisions.md "Run insights" and "I/O check against EIO.cfg". Commits: `3ca0722` (closest approaches + heat map), `ba338c0` (slow moves + warm start), then this session's I/O commit.
+
+- Done (part 3):
+  - **I/O check + I/O tab**: `backup::cfg` reads `SYSPAR/EIO.cfg` (A33: syntax as observed in the user's RW 6.10 files); the program's `Set`/`Reset`/`InvertDO`/`WaitDI`/`WaitDO` are checked for signals missing from EIO.cfg and for type mismatches (A34); the tab lists every signal (type, device, users, "not used") with its value at the playback time; problems open the RAPID tab. Dev flag `--tab`.
+  - **Narrow-window layout fix** (found while screenshotting at 640 px — the desktop session was disconnected): right panel scrolls both ways, side panels capped by window share, status line truncates.
+  - Verified (real output): gate **28 suites, 448 passed, 0 failed**, clippy/fmt clean; new tests `backup::cfg` (2) and `signals_are_checked_against_the_io_configuration` (missing signal, DI/DO mismatch, no EIO.cfg). Release screenshots (640×480, local only): sample I/O tab mid-seam (doTorch DO = 1, diArcOk "1 (answered)"); both real backups: 5 signals each, 5 / 7 signal instructions, 0 problems, one configured output "not used" in each, no unreadable EIO.cfg lines. Panel rects logged before/after the layout fix: right panel [501.5–770.3] (past the 640 px window) → [371.2–640.0].
+- Done (part 2):
+  - **Slower than their speed data** in the Run tab: MoveL/MoveC that took > 2× what their speed data allows and ≥ 0.5 s longer (OpenStation thresholds, labeled), most time lost first, each with **Go**; `imported::slow_moves`, `CellMove::speed_data`.
+  - **Start from**: robot's pose now / where a cycle ends (warm start: run once, measure the second run; `RunStart` says which happened); "Run again from where a cycle ends" beside a slow-move warning; dev flag `--warm-start`.
+  - Verified (real output): gate **28 suites, 445 passed, 0 failed**, clippy/fmt clean. Local probe + release screenshots on backup #2: cold 292.2 s with 1 move flagged (140.0 s vs 7.8 s allowed, 132.2 s over) and the button shown; warm 152.2 s, labeled, nothing flagged. Backup #1: nothing flagged (3001.6 s cold / 2998.5 s warm).
+- Done (part 1):
+  - Run tab **Closest approaches**: peak TCP speed (overall and in MoveL/MoveC), A5's nearest approach to 0° in MoveL/MoveC, every axis's smallest limit margin — each with **Go** (jumps playback there; the running line follows). Under-5° lines highlighted (OpenStation's display threshold, labeled).
+  - **Speed heat map** of the TCP trace (blue → red; grey where the traced point jumps between tools).
+  - `imported::{MotionSpan, PathStats, tcp_speeds}`; `RunInsights::{path, tcp_speed}`. Speed counts only motion of one tool — the screenshot of the first version showed a 14 962 mm/s "peak" that was the tool length over one sample; fixed and tested.
+  - `ui::Startup` replaces six positional startup arguments; dev flag `--speed-colors`.
+- Verified this session (real output, local Windows):
+  - Gate: fmt `--check` exit 0; clippy `--workspace --all-targets -D warnings` clean; `cargo test --workspace` **28 suites, 443 passed, 0 failed**.
+  - Release screenshots (local only): sample cell (overall peak 2755 mm/s in the first MoveJ, 500 mm/s in MoveL/MoveC = the program's v500, A5 51.8°); both real backups (panel and heat map drawn; backup #1 peak in MoveL/MoveC 150 mm/s = its programmed speed; backup #2's v1000 MoveL peaks at 744 mm/s over a 0.11 s move).
+  - A local probe (not committed) found that backup #2's first MoveL, started from the all-zero pose (A5 = 0), crawls at ≈17 mm/s for ≈140 s of its 292 s simulated cycle — documented in USER_GUIDE; a start-pose choice is next.
+- [UNVERIFIED]: Go buttons and the checkbox verified via screenshots of their state (`--speed-colors`, `--demo-sim`), not scripted clicks. Everything in session (n)'s list still stands.
+- How to run what exists (verified this session): `openstation-app.exe --open "<backup>" --demo-sim 0.4 --speed-colors` shows the panel and heat map at startup (add `--warm-start` for a warm-start run); in the app, set **Start from**, **Simulate**, then read **Closest approaches** in the Run tab.
+- Next: cell geometry (SAT/STEP, ADR-010) so fixtures and parts appear; lower `SetDO`/`PulseDO` once their signatures are verified (today they run as calls, unchecked); the user restores an export on a RobotStudio VC to settle A29.
+
+### Session 2026-12-04 (n) — the controller-backup loop: import → 3D → edit → simulate → export
+
+User directive (decisions.md "fourth round"): import the two extracted IRC5 backups, see paths and targets in 3D, edit them, simulate on the virtual controller, write a controller-ready backup — the bare minimum, to be surpassed. Commits: `bae4894` (backup read/re-emit), `65f8d9e` (task image, MoveJ robconf, simulated inputs), `4d69136` (imported-cell model + hook + E2E SC-M7-02), and this session's UI commit.
+
+- Done:
+  - **Read and re-emit backups** (`bae4894`): `backup::irc5` reads a RobotWare 6 backup folder or `.tar` (index, tasks, modules, every file; system id parsed, never shown) and writes it again with chosen files replaced, every other byte unchanged; `backup::tar` is an own classic-tar reader/patcher (V7 + ustar) preserving header layout — an unedited export of both user archives is byte-identical.
+  - **Whole tasks run** (`65f8d9e`): `rapid_core::task` links a task's modules (types → data → routines, verbatim, with a map back to each file); `MoveJ` honors the programmed configuration (§1.54 verified; A31 for "close"); simulated cell inputs (A30); execution marks; `inspect::outline`.
+  - **Imported cell** (`4d69136`): `openstation_app::imported` — build for the backup's RobotWare, place work objects/tools/targets/moves in world coordinates, minimal text-patch edits with undo, reach pre-flight, runs with statistics and a located program pointer, export gated on clean build + per-module checks with a change report; hook `load_station` opens backups, `SetEntityPose` edits targets, `simulate` runs any procedure; E2E SC-M7-02.
+  - **Application UI** (this commit): toolbar Backup box / drag-drop / `--open` / Sample cell; left panel tree (modules → routines → moves, work objects, reach-colored target list with filter, located diagnostics); 3D work objects, reach-colored targets with approach axes, colored paths, selection, running move, tool on the flange; click-to-pick targets and paths; Run tab (background thread, entry, speed override, A30 response time, statistics, outputs table, time per routine, playback rate, running line, log), Edit tab (speed/zone, target pose in work object/world, nudge, Move robot here, work-object frame, routine shift, undo/revert), RAPID tab (module text + diagnostics), Export tab (backup / changed modules, change report). Viewport overlay with virtual time and the running line. Patch edits that would break the build are rolled back. Fixed: meshes lost on egui discard passes (robot vanished after opening a backup).
+  - Counts-only evidence on the user's two backups (decisions.md "Imported cells"): backup #1 — 5 modules, 996 targets, 852 moves, 30 routines, builds clean, `main` simulates 3001.6 s virtual in ~0.5 s; backup #2 — 7 modules, 52 targets, 44 moves, 22 routines, builds clean, 292.2 s. `cfx` agrees with the model on all 1,046 targets (A17 supported); cf1 differences characterized, cause open (A32).
+- Verified this session (real output, local Windows):
+  - Gate: `cargo fmt --all --check` exit 0; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` **28 suites, 442 passed, 0 failed** (incl. 15 imported-cell unit tests and 5 E2E scenarios).
+  - `cell_report --edit-check` on both folders and both `.tar` files: one module changed, every edited target read back, build clean.
+  - Release binary screenshots (`--smoke-shot`, kept local, never committed): sample cell with `--demo-sim 0.55` (Run tab, program pointer, outputs table, robot mid-arc); sample cell with `--select pEdge` (Edit tab: move and target editors, routine shift); both real backups with `--demo-sim 0.4` (all targets/paths drawn with reach colors, robot mid-program, running line in the overlay).
+- Stubbed (honest):
+  - No cell geometry (the station's SAT/`.rsstn` is not read; ADR-010 STEP reader still open) — the 3D view shows robot, frames, targets and paths only.
+  - Text → structured view is rebuild-only (the RAPID tab replaces a module's text; no syntax highlighting).
+  - `ConfL` monitoring and the `ConfJ`/`ConfL` instructions are not modeled (neither user backup uses them).
+- [UNVERIFIED]:
+  - **A controller restoring an edited backup (A29)** — the export is byte-faithful except the edited modules, but no controller has restored one. Advice in the app, the change report and USER_GUIDE: restore on a RobotStudio virtual controller first.
+  - Robot base frame from `MOC.cfg` not read (A32).
+  - The UI's click paths (Edit/Export/Run buttons) were verified by screenshots of their panels and by the hook E2E driving the same `ImportedCell` calls, not by scripted clicks.
+  - CI / macOS / Linux (no remote).
+- How to run what exists (verified this session): `cargo build --release -p openstation-app --target x86_64-pc-windows-msvc`, then `openstation-app.exe --open "<backup folder or .tar>"` (add `--demo-sim 0.4` to simulate at startup, `--select <target>` to open a target's editor); or start the app normally and paste the path into the toolbar's **Backup:** box / drop the folder into the window. `cargo run --release -p openstation-app --target x86_64-pc-windows-msvc --example cell_report -- <backup> [--edit-check] [--conf-analysis]` prints a counts-only report.
+- Next: the wow layer — read the cell's geometry (SAT/STEP, ADR-010) so fixtures and parts appear; check program signals against `EIO.cfg`; path-quality analytics (speed/accel heatmap, near-singularity and axis-limit margins along the run); the user restores an exported backup on a RobotStudio VC to settle A29.
+
+### Session 2026-12-04 (m) — cross-platform setup-and-run scripts
+
+User request: a cross-platform setup-and-run script. Design notes: decisions.md "Setup-and-run scripts — provisioning strategy".
+
+- Done:
+  - `openstation.cmd` + `scripts/openstation.ps1` (Windows; PowerShell 5.1-compatible, ASCII) and `openstation.sh` (POSIX sh). Same command set: *(none)* = set up if needed, build, start; `setup` (`--dry-run`, `--yes`, `--linker vs|xwin`, `--accept-microsoft-license`), `run`, `build`, `test`, `check`, `smoke`, `doctor`, `help`; `--release`; `--` passes arguments to the app or cargo.
+  - Readiness = a **link probe** (hello-world built with the real cargo configuration) + a stamp in the build folder; Rust via rustup (checksum-checked `rustup-init.exe` on Windows); Windows linker via VS Build Tools (winget) or the ADR-005 no-admin kit (pinned xwin 0.10.0, SHA-256 of archive and exe pinned; user-level cargo `[target]` table appended with a backup, foreign tables never touched); Microsoft license shown and accepted only by the user; `RUSTUP_AUTO_INSTALL=0` so nothing downloads silently.
+  - App starts in `Documents/OpenStation` (`OPENSTATION_WORKDIR`); OneDrive checkouts build into `%LOCALAPPDATA%\openstation-target`.
+  - `.gitattributes`: `*.cmd`/`*.bat` are CRLF. USER_GUIDE "Setting up and running" rewritten around the launchers.
+- Verified this session (Windows 11, real output):
+  - `openstation.cmd help` exit 0; unknown command / `run --dry-run` / `--linker foo` exit 2 with the right message.
+  - `openstation.cmd doctor` exit 0 in 4 s: rustup 1.29.3, rustc 1.100.1 (GNU host), components, target std, link probe, linker from the user cargo config, app binary, work folder all reported.
+  - `setup --dry-run` on this (already provisioned) machine: "ready … setup would change nothing". With a deliberately broken linker override (`CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=no-such-linker.exe`): dry-runs print the VS command / the xwin plan; non-interactive `setup` refuses without `--linker`; `--linker vs` refuses without consent; `doctor` exits 1 with `MISSING link probe  error: linker 'no-such-linker.exe' not found`; `run` stops before any long build.
+  - `openstation.cmd build` exit 0; `smoke -- --demo-sim 0.75` exit 0 with a 4 MB screenshot written and "smoke: window opened and closed cleanly"; `test -p kine` → 37 passed; `openstation.cmd check` → format ok, clippy ok, tests ok, **394 passed**, exit 0.
+  - No-admin kit end to end in isolation (script copied outside the user profile, `CARGO_HOME` pointed at a throwaway folder holding an unrelated config): probe fails with "linker `link.exe` not found" → `setup --linker xwin` reuses the libraries already on disk, backs up the config, appends the `[target.x86_64-pc-windows-msvc]` table, and the probe then links; a second run changes nothing (still one table).
+  - `openstation.sh`: `dash -n` and `bash -n` clean; under Git's `sh` it forwards to PowerShell (help 0, unknown 2, doctor 0); with the test-only `OPENSTATION_PLATFORM=linux` the Linux code paths run under dash and bash (help, usage errors, `doctor`, `setup --dry-run`) — on a Windows machine, so that proves the script logic, not Linux itself.
+- [UNVERIFIED]:
+  - Every **install** branch: the rustup download+install (Windows and Unix), `winget install` of the Build Tools, a fresh xwin download + `xwin splat` driven by the script, including the typed license acceptance (the recipe itself is ADR-005-verified and the pinned hashes were checked against the published release, but the script reused the libraries already on this machine).
+  - `openstation.sh` on real Linux and macOS, including the apt/dnf/pacman package lists and the run-time library names (marked `ASSUMPTION` in the script and in decisions.md), `xcode-select` handling, and `xvfb-run` smoke.
+  - Windows-on-ARM (the script builds the x64 program and notes it runs under emulation).
+- How to run what exists (verified this session): double-click `openstation.cmd`, or in a terminal `.\openstation.cmd` (start), `.\openstation.cmd doctor`, `.\openstation.cmd check`, `.\openstation.cmd run -- --demo-sim 0.75`.
+- Next: the user's backup-import directive (import the two extracted IRC5 backups → paths/targets in 3D → edit → simulate → export a controller-ready backup).
+
+### Session 2026-12-04 (l) — real motion (trapezoids, fly-by zones, MoveC) + MoveC rows, RAPID text tab, TCP trace, cylinder robot shells
+
+User directive this round (decisions.md "third round"): roadmap order advisory, wow factors encouraged, solution choice delegated. Commits: `79b6778` (kine motion/path + executor queue), `824cc1f` (app layer: MoveC rows, RAPID tab, trace), plus the robot-visuals commit.
+
+- Done:
+  - **Real motion model** (`79b6778`, all semantics manual-verified first — decisions.md "Reference log — motion realism"): `kine::motion` rewritten around trapezoidal speed profiles (per-axis-synchronized joint moves, uniform stretch for TCP caps); new `kine::path` — multi-segment cartesian paths: lines, exact circumcircle arcs with the documented MoveC orientation behavior (§1.145: path-relative reorientation, circle-point orientation only disambiguates, collinear → linear, 0.1 mm minimums, restrict-placing warnings), tangent-matched corner blends capped at the zone radius and half-segment lengths (zonedata §3.102: blending starts at `pzone_tcp`, the via point is never attained), forward/backward velocity passes (accel-, v_ori- and stop-limited), IK sampling with joint-speed stretch; `RobotModel` stores the verified 49 m/s² max TCP accel (PS §1.5.5); working accelerations/corner shape are A24–A28. Executor: cartesian moves queue (look-ahead 50) and plan as one blended path; I/O, waits, logs, joint moves, tool changes, fine zones and program end flush in order; A18 narrowed to joint moves; `RunReport::tcp_trace` added.
+  - **MoveC end-to-end + RAPID tab + trace** (this commit): `ProgramRow.kind: MoveKind{Joint,Linear,Circular{via}}`; Program panel rows pick MoveJ/MoveL/MoveC with a circle-point combo (RAPID argument order), + MoveC button; generation emits `MoveC Cir, To, …` and refuses cross-wobj circle points by name; `.ostation` rows store `kind`/`via` (still format 1; legacy `linear` loads); demo program is 3 rows ending in a half-circle arc entered through a z10 corner (demo cycle 1.82 s); Program panel gains **Rows / RAPID tabs** — the RAPID tab edits module text (prefilled), **Generate from rows / Check / Simulate text** run the real pipeline via new `program::build_source`/`simulate_source`; the **TCP trace** draws in the viewport (traversed bright / remainder dim, follows playback); dev flag `--demo-sim [fraction]` simulates at startup for headless screenshots.
+  - **Robot visuals** (third commit): new `Mesh::capped_cylinder` in station-model (watertight capped cylinder / cone frustum, 3–256 segments, degenerate input sanitized; tests assert closedness via edge counts and outward winding via signed volume) and `robot::link_shells` rebuilt from cylinders/frustums/boxes at the verified p. 16 anchors — pedestal + turret, axis-2/-3 housings with nested hubs, tapered lower arm, elbow riser, upper-arm tube, wrist yoke with tilting drum, flange disc. Still a marked approximation (module doc), not CAD.
+  - **Gates** (run this session, real output): workspace tests **394 passed / 0 failed** after the visuals commit (kine 37, virtual-controller 36, openstation-app lib 50 + 4 E2E, station-model 22, rapid-core 184, backup 8, rest unchanged); `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo fmt --check` exit 0; `--smoke-shot` screenshots visually confirmed after each commit (3-row panel with MoveC row; `--demo-sim 0.75` shows the orange/dim TCP trace with the robot parked mid-MoveL on the programmed line; the cylinder-shell robot posed correctly by FK).
+- Stubbed (honest):
+  - RAPID tab is text-only: no text→rows import, no syntax highlighting; entry fixed to `main`.
+  - Reorientation zones (A27), prefetch timing (A28), AccSet, WaitSignal scripting, ERR_* table (A19) unchanged.
+  - Trace colors fixed (not yet configurable); trace is TCP-only (no per-axis speed overlay).
+- [UNVERIFIED]: CI-shaped checks (no remote, user-deferred); real-controller comparison of the motion timing (A24/A25 are assumptions — cycle times are plausible, not calibrated).
+- How to run what exists (verified this session): `cargo run -p openstation-app --target x86_64-pc-windows-msvc` — the Program panel now has Rows/RAPID tabs; row 3 of the demo is `MoveC | Target_30 | Target_40 | v500 | fine`; Simulate then Play animates the robot along the blended path with the TCP trace in orange. `cargo run -p openstation-app --target x86_64-pc-windows-msvc -- --smoke-shot shot.png --demo-sim 0.75` captures that state headless. Tests: `cargo test --workspace --target x86_64-pc-windows-msvc`.
+- Next: M2 close-out (transform gizmos, STEP reader ADR-010, perf box) or M6 RWS groundwork (the user has a real IRC5 cell); WaitSignal scripting + ERR_* table on the M4 backlog.
+
+### Session 2026-12-04 (k) — user-approved vertical slice: robot in the station (M3), virtual controller (M4), program panel (M5), .ostation archive + transfer package (M2+M7 slice), E2E scenario suite
+
+User directive: create a robot program, create a backup of it, simulate it in the virtual controller and so on, and go ahead with it — explicit approval to cut across milestones. Four commits: `a32b107` (M3 slice), `26593f2` (M4 executor), `2a88675` (M5 program slice), `4ad7107` (archive + package), plus this session-close commit (E2E suite + docs).
+
+- Done:
+  - **M3 slice — `kine` crate + robot in the station** (`a32b107`): IRB 4600-40/2.55 model (axes, limits, lengths from the product specification per references.md), FK, closed-form IK with confdata (cf1/cf4/cf6/cfx) and singularity flags, joint-move and linear-move planning (speeddata-scaled); `openstation-app::robot` spawns base+6 links in the station, jog panel (sliders, Home, Move to target via IK nearest-to-seed), flange/conf readout.
+  - **M4 slice — `virtual-controller` crate** (`26593f2`): `value`/`sysdata` (typed RAPID values, vN/zN/fine/tool0/wobj0 decoding) and `exec` — an IR interpreter: expressions per kernel §3.12 operator table (ADR-008 semantics), routine calls with positional/optional/switch parameters and ByRef copy-in/copy-out, slot init order, **error handling per kernel §7.1** (handler entry sets ERRNO, RETRY (≤64)/TRYNEXT/RETURN/RAISE, handler fall-through = system error handler stops the run), I/O trace with virtual time, motion through `kine` (MoveJ/MoveL/MoveAbsJ; per-axis limit checks naming the axis; MoveC is an honest error), engine guards (2M instructions / 600 s virtual / depth 128). Assumptions A18–A23 logged in decisions.md (A21 retired — settled from the kernel text).
+  - **M5 slice — Program panel** (`2a88675`): rows (MoveJ/MoveL × target × speed × zone) → generated RAPID module (wobj-relative robtargets, IK-seeded confdata) → **the real M1 toolchain checks it against the station's RobotWare (6.10.01)** → lowers → runs on the M4 executor → sampled trajectory animates the viewport robot (Play/Pause). Hook: `build_program`, `simulate` (drives the robot to the final joints), ExecutionLog/Signal probes. Demo program ends on Target_20 with flange error < 0.1 mm (asserted in tests).
+  - **M2 archive + M7 slice** (`4ad7107`): `.ostation` format 1 (own minimal JSON in `jsonio` — rule-6 dependency gate, no serde), save→load→save byte-identical, **simulation identical across the archive**; `backup` crate — own SHA-256 (FIPS 180-4, NIST known-answer tests), package create/verify/restore (tamper names the file, restore stages then renames, manifest paths confined); toolbar **Save station / Export package**, drop a `.ostation` to load it; hook `load_station` loads real archives; renderer drops resident meshes on station swap.
+  - **E2E scenario suite** (this commit): `crates/openstation-app/tests/e2e_scenarios.rs` drives the app through `Box<dyn AutomationHook>` only; scenarios SC-M2-02 (archive round-trip), SC-M3-01 (jog within limits), SC-M5-01 (deterministic build+simulate), SC-M7-01 (package export→verify→restore→identical log; flipped byte caught by name). Scenario files added under `e2e/scenarios/`; feature↔scenario mapping updated in roadmap.md.
+  - **Gates** (all run this session, real output): workspace tests **367 passed / 0 failed** (27 suites) before the E2E suite, **+4 E2E** after (`cargo test -p openstation-app --test e2e_scenarios`: 4 passed); `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo fmt --check` exit 0; toolbar screenshot with the new buttons visually verified (`--smoke-shot`).
+- Stubbed (honest):
+  - MoveC parses/lowers but the executor refuses it with a named error.
+  - Zones execute as fine (A18 — warning emitted); no acceleration model (A20/A15); conf is checked but not enforced on MoveJ (warning).
+  - ERR_* constants are unknown names to the executor (A19): runtime faults end the run unless a handler RAISEs; making them ERRNO-recoverable needs the verified ERR_* table.
+  - The transfer package is **not** a RobotWare .backup (label says so); nothing talks to a controller yet (M6).
+  - Program panel is one-way (rows → RAPID); no text→rows sync; tool0/wobj-of-target only.
+  - Signal forcing via the hook answers Unsupported (no WaitSignal scripting yet).
+- [UNVERIFIED]:
+  - Everything CI-shaped: 3-OS builds, xvfb smoke, coverage gate, corpus bench on CI hardware, 60 s fuzz (no GitHub remote — user-deferred).
+  - IK against the real controller's solutions (verified against own FK round-trips + geometry only).
+- How to run what exists (verified this session):
+  - `cargo run -p openstation-app --target x86_64-pc-windows-msvc` — 3D window: demo station (table, plate, work object, IRB 4600, 2 targets, 2-row program). Jog the robot in the Robot panel; edit rows in the Program panel; **Simulate** builds+runs and reports cycle time; **Play** animates the run. **Save station** writes `station.ostation` beside the exe's working directory (drop the file back in to load); **Export package** writes `MainModule_package/` with the hashed manifest. Drop `.gltf/.glb/.stl/.obj` to import geometry.
+  - `cargo test --workspace --target x86_64-pc-windows-msvc` — all suites incl. the E2E scenarios; `cargo run -p rapid_check -- --robotware 6.10.01 <file.mod>` still checks RAPID files standalone.
+- Next:
+  - M2 close-out: transform gizmos, STEP reader (ADR-010), IRB link meshes (visual), 1M-triangle perf box, display-mode E2E, RobotWare field editable in UI.
+  - M4/M5 backlog: MoveC, WaitSignal + signal forcing, ERR_* table (A19 upgrade), builtin argument-order check (M1 gap), acceleration model.
+  - M6/M7 real loop: RWS client, then controller-loadable backups; the history before publication is never pushed.
+
+### Session 2026-12-04 (j) — M2 3D window live: wgpu renderer, Display Modes panel, camera, pick/snap; ADR-010 accepted; identifier redaction
+
+- Done:
+  - **Second-round user decisions** recorded (decisions.md "User decisions — 2026-12-04, second round"): ADR-010 **accepted** (STEP primary; the user said STEP is fine for the demo test); their AutoCAD's STEP ability unknown → SAT 7.0 fallback stays planned; corpus stays **fully synthetic** (delegated call); RW 7/8 deferred until the initial version runs; identifier cleanup delegated → the user-authored names in the cell reference log (4 signals, 1 task, 2 robtargets) are **redacted in place**; ABB-default names stay. **Publication note** logged: the history before publication is never pushed (old commits still carry the names). north-star scenario 2 plate = synthetic STEP; M2 exact-CAD acceptance bullet now binding.
+  - **M2 3D window** (commit this session): the app opens on a live scene.
+    - `openstation-app` restructured as lib + bin: `state` (headless domain state), `hook` (automation facade over that state), `render` (wgpu renderer + CPU geometry), `ui` (egui shell), `i18n` (every UI string), `shot` (dependency-free PNG writer).
+    - Renderer inside egui's pass (paint callback, Depth32Float from `depth_buffer: 32`): pipelines for shaded fills (flat normals via screen-space derivatives — no normal attribute), shaded+edges, wireframe (unique mesh edges), vertices (instanced screen-space quads), colored world-space lines (grid, world axes, wobj/target triads, bounding boxes); opacity via a separate blend pipeline, transparent items sorted far-to-near; per-object uniforms with dynamic offsets; gamma-encode flag for non-sRGB surfaces; wgpu 30 forbids depth bias on line topology → edge bias lives in the shader.
+    - Display Modes panel (global override + per-object mode/visibility/opacity/color), toolbar (7 view presets, Fit, snap-mode picker, Place-targets toggle), status bar, drag-drop import of glTF/STL/OBJ, demo station (Table, Plate, wobj_plate, Target_10).
+    - Hook now drives the real state headless: Select, SetEntityPose (world→local re-expression, quaternion validated), EntityList (objects + targets), EntityPose (objects, then targets); later features still answer `Unsupported` naming their milestone.
+    - Dev flags: `--smoke-shot <png>` (screenshot of the live window via egui `request_screenshot` + our PNG writer) and `--demo-mode <mode>`.
+- Stubbed (honest): station archive (load_station → Unsupported), transform gizmos, M2 E2E scenarios (the hook vocabulary for display modes/snapping is not extended yet), STEP import (ADR-010 implementation not started), IRB 1200/4600 models, 1M-triangle performance check. The `--demo-mode`/`--smoke-shot` flags are dev aids, not the E2E suite.
+- [UNVERIFIED]:
+  - opacity blending (`mesh_blend` pipeline) renders but no screenshot exercised opacity < 1;
+  - Shaded+edges combined mode (both its pipelines verified separately: shaded in the default shot, edges in the wireframe shot);
+  - point-sprite pixel size on high-DPI scales (logical vs physical px);
+  - macOS/Linux behaviour (no CI yet, user-waived).
+- Test evidence (this session, quoted from logs in the scratchpad):
+  - `cargo fmt --all --check` exit 0; `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` exit 0.
+  - `cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast` exit 0: 27 `test result:` lines, **279 passed**, 0 FAILED (19 new in openstation-app: i18n 1, geometry 5, shot 4, state 4, hook 5).
+  - `--smoke-shot` runs exit 0 and print `smoke: window opened and closed cleanly` for default, `--demo-mode wireframe`, `points`, `bbox`; all four PNGs read back and visually confirmed (scene, panel, toolbar, grid, triads, correct mode rendering).
+  - wgpu validation error found and fixed this session: depth bias on LineList rejected → shader-side bias.
+- How to run what exists (verified this session): `cargo run -p openstation-app --target x86_64-pc-windows-msvc` opens the demo station (drag = orbit, middle/Shift-drag = pan, scroll = zoom, toolbar = views/snap, left panel = display modes, drop mesh files to import). `cargo run -p openstation-app --target x86_64-pc-windows-msvc -- --smoke-shot shot.png` saves a screenshot and exits. rapid_check as in session (i).
+- Next: extend the automation vocabulary (display-mode/snap/import ops + probes) and write the SC-M2 E2E scenarios; transform gizmos with numeric readout; station archive with target-RobotWare field (ADR-009 step 2); STEP reader start (ADR-010); IRB 1200/4600 descriptions from the cited PS; 1M-triangle perf check; builtin argument-order check (M1 follow-up).
+
+### Session 2026-12-04 (i) — ADR-009 accepted and phase 1 built: RAPID checks per target RobotWare; RW 6 manuals verified; ADR-010 proposed (exact-CAD format)
+
+- Done:
+  - **User decisions recorded** (decisions.md, "User decisions — 2026-12-04"):
+    - ADR-009 is accepted. IRC5 + RobotWare 6.10 comes first, and newer RobotWare (7/8, OmniCore) is required too.
+    - Exact-CAD import is approved in principle, with the format left open; that question is ADR-010.
+    - `.rsstn` stays unread unless it becomes necessary.
+    - North-star scenario 2 is approved.
+    - Corpus excerpts from the user's sample: no answer yet, so none were added.
+  - **ADR-009 phase 1** (decisions.md, "ADR-009 phase 1"): the new module `rapid_core::target`, and a target-aware variant of each stage (`parse_module_for`, `check_module_for`, `format_source_for`).
+    - **Reserved words per line:** RW 5/6 allow `Break;` and a name `continue`.
+    - **Cited language rules:** BREAK/CONTINUE, pos division, comments in RECORD, character set, and persistents sharing a line.
+    - **Builtins:** the 690-section RW 6 catalog with each section's option, plus the additions, removals and new optional arguments from the revision table (assumption A13).
+    - **Three answers:** available; not available, reported as an error naming the release; unverified, reported as a warning naming the missing manual.
+    - **`rapid_check`** gains `--robotware <version>` and `--option <name>`.
+  - **Manuals read** (the user's links):
+    - RW 6 kernel 3HAC050946-001 rev L, diffed against the RW 8 kernel (7 language differences, each now handled in `target.rs` or the lexer);
+    - RW 6 instructions 3HAC050917-001 rev AC: **`\TLoad` verified** (MoveL syntax, p. 466);
+    - IRB 4600 product specification 3HAC032885-001 rev AK: the axis ranges on p. 62 match the backup's MOC.cfg axis by axis.
+
+    Each has a reference log in decisions.md, and references.md now lists them.
+  - **Corpus 89 → 100** (48 valid / 52 invalid). Files name their targets in `! target:` lines and run once per target. Corpus 04's `\ID`, which stood before ToPoint against the RW 6 MoveL syntax, is fixed.
+  - **Manual tools** committed in `crates/rapid-core/tools/` (README there). The catalog pipeline was re-run from ABB's PDF and reproduced the committed catalog byte for byte, apart from the two header lines that now point to the README. These are dev-time Python scripts, using pypdf, with the justification in decisions.md.
+  - **ADR-010, proposed:** the exact-CAD format.
+    - STEP is the primary format, read by our own reader.
+    - A narrow SAT 7.0 reader is the fallback, if the user's AutoCAD cannot write STEP.
+    - OCCT is an escape hatch only, needing legal review.
+    - IGES is skipped.
+
+    The research facts are listed there with 53 sources, marked [UNVERIFIED].
+  - **Docs:**
+    - north-star.md gains scenario 2, "PlasmaCut-01": a synthetic IRB 4600 plasma cell, with no data from the user's cell;
+    - m2-3d-station.md: status, plus the exact-CAD scope, pending ADR-010, with its proposed acceptance criterion marked not binding;
+    - the architecture.md crate line.
+- Stubbed (honest):
+  - **RobotWare 8 builtins are not judged.** The RW 7/8 instructions manual (3HAC098387-001) is not on file. Only `DebugBreak` and RaiseToUser `\Resume`, which the RW 8 kernel defines, are checked.
+  - **RobotWare 7** is entirely unverified: every rule there is reported as such.
+  - **RobotWare 5 builtins are not judged** (no tables have been built from rev J yet). RW 5 reserved words follow RW 6, an inference documented in `target.rs`.
+  - **ADR-009 step 2**, the station's target field and the target selector, is not started. It comes with M2's station archive.
+  - **Exact-CAD import:** nothing is built.
+  - **Known gap found this session:** the order of a builtin's arguments is not checked. `MoveL \ID:=11, p20, v500 \T:=4, fine, gripper \WObj:=fixture1;` passes with 0 diagnostics (a probe run this session), although the RW 6 syntax puts `\ID` after ToPoint.
+- [UNVERIFIED]:
+  - ADR-010's research facts: a subagent's web research, not re-checked.
+  - Assumption A13, the reading of ABB's revision tables as release history.
+  - No version profile has been tried against a real controller.
+  - Still open: A10, and whether RobotWare 6.10 loads LF-only modules.
+- Test evidence (this session, on the final code):
+  - `cargo fmt --all --check`: exit 0.
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: exit 0.
+  - `cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast`: exit 0. There were 25 `test result: ok` lines, **262 passed**, 0 `FAILED` lines and 0 `panicked` lines.
+    - rapid-core: unit tests 184, corpus_lex 4, corpus_parse 3, format_roundtrip 6, lexer_properties 2, lowering 5, parser_properties 2.
+    - The corpus counts valid=48, invalid=52, total=100.
+  - `rapid_check` on the backup's 8 files printed `TOTAL files=8 errors=0 warnings=0 format_failures=0` and exit 0 in each of four runs: for 6.10.01, for 6.10.01 with two `--option`s, for 8.3, and with no target.
+  - Negative runs:
+    - invalid/103 (StrFormat) for 6.10.01 exits 1 with "the function StrFormat is not supported by RobotWare 6.10.01 (IRC5): RobotWare 6 adds it in 6.11 (instructions manual 3HAC050917-001 rev AC, revision table p. 23)";
+    - the same file for 8.3 exits 0;
+    - `--robotware 6.x` exits 2 with a usage message.
+  - Catalog regeneration printed `pages: 1848`, `sections: 690`, `rows: 690`; the text and TSV are identical to the session's first extraction.
+- How to run what exists (verified this session, Windows PowerShell):
+
+      $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\openstation-tools;$env:PATH"
+      $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\openstation-target"   # keeps target/ out of OneDrive sync
+      cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast
+      cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      cargo fmt --all --check
+      # Check RAPID files for a target RobotWare; leave out --robotware to check for "any RobotWare":
+      cargo run --release -p rapid-core --example rapid_check --target x86_64-pc-windows-msvc -- --robotware 6.10.01 <file.mod|file.sys>...
+      # Name each installed option (--option "608-1 World Zones" ...) so option-gated builtins can be judged.
+
+  The catalog regeneration steps are in `crates/rapid-core/tools/README.md`.
+- Next:
+  1. **User:**
+     - Does your AutoCAD have STEPOUT (the Mechanical toolset)?
+     - Do you approve ADR-010, or adjust it?
+     - Corpus excerpts: permission still open.
+     - For the newer-version profiles: the RW 7/8 instructions manual (3HAC098387-001), and a RobotWare 7 kernel if RW 7 matters.
+  2. Resume M2:
+     1. wgpu renderer;
+     2. Display Modes panel and i18n;
+     3. camera input and view cube;
+     4. pick/snap targets and gizmos;
+     5. AutomationHook ops and the SC-M2 E2E scenario;
+     6. the station archive, with its target-RobotWare field (ADR-009 step 2);
+     7. IRB 1200/4600 descriptions from cited ABB data;
+     8. the 1M-triangle performance check.
+  3. M1 follow-up: check the argument order of builtins against cited syntax (the `\ID` gap above).
+
+### Session 2026-12-04 (h) — the user's cell sample (IRC5, RW 6.10.01, IRB 4600): a real RAPID program validated; `rapid_check` example
+
+- Done:
+  - **Inspected the user's three sample files:** a RobotStudio virtual-controller backup (`.tar`), the RobotStudio station (`.rsstn`) and the part's CAD (`.sat`).
+    - They were read as data in an isolated scratch folder; nothing in them was run, and license files and DLLs were not extracted.
+    - They are kept out of git (`.gitignore`, commit 5e1e5b8) because they carry serial numbers, personal paths, network addresses and license files.
+    - The anonymous facts are in decisions.md, "Reference log — user cell sample": RobotWare 6.10.01 on IRC5, IRB 4600-40/2.55 Type C, the options, tasks and backup layout, the station's container and contents, and the SAT geometry.
+  - **First validation on a real program.** All 8 RAPID files of the backup (2,259 lines; the main program module alone has 991 robtargets and 847 motion instructions):
+    - 0 errors and 0 warnings;
+    - every file lowers to IR;
+    - formatting is idempotent and leaves the IR unchanged.
+
+    The program uses only the motion-and-data subset RobotStudio generates (no IF/WHILE/FOR/TEST, functions, error handlers or interrupts), so this complements the corpus and does not replace it.
+  - **New developer tool, `crates/rapid-core/examples/rapid_check.rs`.** For each file given on the command line it:
+    - parses, checks and lowers the file;
+    - checks that formatting is idempotent and preserves the IR;
+    - prints diagnostics and a summary line.
+
+    Exit status: 0 clean, 1 on any error, 2 on a usage error. It reads files as data, and a file that is not UTF-8 is decoded as ISO-8859-1 and flagged. There is no new dependency or library change.
+  - **Cross-checks:**
+    - every signal the program uses is configured in EIO.cfg with the type its instruction needs;
+    - two SAT hole centres equal pierce targets in the main program module to within 0.0005 mm, so the user programs from exact CAD features.
+- Stubbed (honest): nothing new. SAT import, any `.rsstn` reading, ADR-009 and a second north-star scenario are proposals only (decisions.md, the reference log's "Consequences").
+- [UNVERIFIED]:
+  - whether RobotWare 6.10 loads LF-only module files (our formatter writes LF; RobotStudio writes CRLF with no final newline);
+  - the role of the backup's second, non-motion task (name redacted 2026-12-04; decisions.md reference log);
+  - SAT units are inferred (header scale 1, which matches the program's mm coordinates), not taken from a format specification.
+- Test evidence (this session, on the committed code plus the new example):
+  - `cargo fmt --check`: exit 0.
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: exit 0, with rapid-core re-checked.
+  - `cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast`: exit 0; 25 `test result: ok` lines, 242 passed, 0 `FAILED`, 0 panicked.
+  - `rapid_check` on the backup's 8 files: exit 0, `TOTAL files=8 errors=0 warnings=0 format_failures=0`.
+  - Negative runs: invalid corpus files 57 and 58 exit 1 with their expected diagnostics; no arguments exits 2; a missing file exits 1.
+- How to run what exists (verified this session): the session (f) commands are unchanged. To check any RAPID files, for example a controller backup's `RAPID\TASK1\PROGMOD\*.mod`:
+
+      cargo run --release -p rapid-core --example rapid_check --target x86_64-pc-windows-msvc -- <file.mod|file.sys>...
+- Next:
+  1. **User decisions:**
+     - ADR-009, now with a concrete first profile: IRC5 + RW 6.10;
+     - native SAT import added to M2's scope (proposal);
+     - confirm that the `.rsstn` format stays unread;
+     - a second north-star scenario based on the plasma cell;
+     - permission to put minimized, anonymized excerpts of the sample into the corpus.
+  2. Manuals for the RW 6.10 profile: 3HAC050917-001 and 3HAC050946-001 at a revision covering 6.10.
+  3. Then resume M2 (the wgpu renderer comes next).
+
+### Session 2026-12-03 (g) — System parameters manual (RW 6.16.03) reviewed; ADR-009 proposed: user-selectable target RobotWare
+
+- Done:
+  - **Read the user-supplied *System parameters* manual** (3HAC050948-001 rev AD, RobotWare 6.16.03; all 940 pages, in layout mode because the default extraction drops tables).
+    - It configures the controller through its `.cfg` files and does **not** define RAPID data types; it points to 3HAC050917-001 for those.
+    - Facts logged in decisions.md with page cites: the I/O signal types and naming rules (which confirm A9's premise), task settings (Type, Main Entry, Check Unresolved References), installed and shared modules, NoOfRetry, the six configuration files, and the rule that configurations and backups must never go to an older RobotWare.
+  - **Feasibility study: a user-selectable target RobotWare.** Evidence from all three manuals on file:
+    - each RobotWare line has its own manual set;
+    - features are gated by minor version (IOBusState `\Phys`, RW 5.09) and by installed option (Wrist Move, Multitasking, MultiMove);
+    - configurations and backups are not compatible across major versions.
+
+    A web check on RWS generations completes the picture (RWS 1.0 is not in RW 7, which ships RWS 2.0). Verdict: feasible. Written up as **ADR-009, status proposed**; it needs the user's approval because it spans crates and milestones.
+  - **references.md:** the System parameters manual is added, along with a table of manual-set IDs per RobotWare line (RW 5.x, 6.x, 7/8), each ID taken from a manual's own reference table.
+  - **Citation audit:** page numbers re-derived from hard page markers. The IOBusState cite is corrected to rev J p. 157; last session's rev J cites (131, 198, 205, 662, 1080) are confirmed.
+- Stubbed (honest): nothing of ADR-009 is implemented. This session produced a design and documentation only; no code changed.
+- [UNVERIFIED]:
+  - The RWS 1.0 / 2.0 split comes from ABB's downloads page and the `abb_librws` README via web search, not from an RWS reference. Verify at M6.
+  - The RW 6 and RW 7/8 instruction manuals (3HAC050917-001, 3HAC098387-001) and the RW 6 kernel (3HAC050946-001) are still not on file.
+- Test evidence: no code changed since commit 5571bde. The gates quoted in session (f) were run this session on that code: `cargo test` exit 0 (242 passed), clippy and fmt exit 0.
+- How to run what exists: unchanged from session (f).
+- Next:
+  1. **User decision on ADR-009:** approve or adjust it, and say which RobotWare versions to verify first.
+  2. If approved: build phase 1 in `rapid-core` (the target type, cited tables for the facts already on file, the conformance pass, `! target:` lines in the corpus), then resume M2, with the target field going into the station archive.
+  3. Manuals that would turn "unverified" profiles into verified ones:
+     - RW 6: 3HAC050917-001 and 3HAC050946-001;
+     - RW 7/8: 3HAC098387-001.
+
+### Session 2026-12-03 (f) — M1 kernel verification (3HAC098388-001 rev C, RW 8.3); M2 paused for it
+
+- Done:
+  - **The kernel manual arrived** (user link: *Technical reference manual — RAPID kernel*, 3HAC098388-001 rev C, RobotWare 8.3). Every open M1 assumption was settled against it. Verdicts: A1 corrected (59 reserved words; BREAK/CONTINUE added; TASK not reserved), A2 verified and extended (Latin-1 letters), A3/A5/A6/A7/A11/A12 verified, A4 corrected (prefixed integers `0x`/`0o`/`0b`/`0d` exist), A8 verified with corrections, A9 tightened. Full table, rules and gaps are in decisions.md, "M1 verification log — RAPID kernel 3HAC098388-001"; the source is added to references.md.
+  - **Lexer:** the manual's exact reserved-word list; Latin-1 identifier letters; every numeric-literal form of §2.5, including prefixed integers and out-of-range errors; "a number runs straight into a name" (§2.2).
+  - **Parser:** BREAK / CONTINUE; ALIAS definitions; contextual TASK; named arguments (`Signal := do1`); conditional arguments (`\Name ? param`); the 32-character name limit, now actually reported.
+    - **Missing-token recovery** names the missing word where it belongs, for example "missing ENDIF … (kernel §4.16) — found 'ENDPROC'", and leaves error markers, so a recovered parse is still refused by lowering.
+  - **Checker:** new manual-cited rules across module, data, routine, statement and call checks, each with its § in the `check` module doc; the list is in decisions.md.
+    - Types compare by §2.17, and only between types the checker knows. This removed false errors on dnum literals (§2.13) and on types declared in other modules.
+    - A rejected ALIAS no longer cascades into one error per use.
+  - **IR (ADR-008):**
+    - `ArgIr::Conditional` and `ModuleIr.aliases`;
+    - an AND/OR short-circuit evaluation contract (§3.1);
+    - BREAK/CONTINUE lowering; CONTINUE in a FOR steps the counter (§4.9's own example);
+    - named required arguments lowered positionally;
+    - a conditional `\WObj` on motion is refused, not dropped.
+  - **Formatter and property tests:** the new tokens and constructs (BREAK, CONTINUE, ALIAS, TASK, `?`, prefixed numbers) are added to the token-soup proptests.
+  - **Corpus 63 → 89** (46 valid / 43 invalid). Every invalid file now carries `! expect: <text>` lines, and `corpus_parse.rs` fails any file rejected for a different reason than the one it was written for. That stricter test exposed the false positives and misplaced parser diagnostics fixed above.
+  - **Corpus signature audit:** every instruction and function the valid corpus calls was matched against the manuals. One unverified call turned up: `SpeedLimAxis 1, 90;` in corpus 04, from the first session, which is not in rev J. It is replaced by the manual's own `VelSet 50, 800;`. Incr, ISleep, IWatch and VectMagn are now verified, and the `\TLoad` line carries an `! ASSUMPTION:` comment.
+- Stubbed (honest), each a logged gap rather than a silent misparse:
+  - RAPID placeholders (§2.9) fail with a generic parse error, not a dedicated "not supported" one.
+  - Comment placement (§2.10) is accepted anywhere (a superset).
+  - Not enforced: the "PERS alone on its line" rule, the 80-byte string limit, switch-parameter use outside `Present` and calls, and errno/intno read-only.
+  - A conditional `\WObj` on motion is refused at lowering.
+  - Late-binding calls still fail with a generic `found '%'` message.
+- [UNVERIFIED]:
+  - **A10** (TEST evaluates its subject once): the manual is silent.
+  - **`\TLoad`**: needs the RW 6+ *Instructions, Functions and Data types* volume.
+  - **RobotWare-version differences:** the kernel manual is RW 8.3, the instruction volume predates RW 6, and RW 6/7 controllers may differ; for example, comments in records were limited before RW 8.3.
+  - The corpus has never run on a real controller.
+  - Everything that needs the GitHub remote (CI bench, fuzz, mac/linux).
+- Test evidence (ran this session, quoted):
+  - `cargo fmt --check` → exit 0.
+  - `cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast` → exit 0, both before and after the final corpus-04 edit. **25 suites, `test result: ok` ×25, 242 passed, 0 uppercase `FAILED` lines, 0 `panicked` lines.**
+    - rapid-core unit **165 passed**: check 57, lower 39, parser 32, lexer 24, format 9, diag 3, version 1.
+    - corpus_lex 4, corpus_parse 3, format_roundtrip 5, lexer_properties 2, lowering 5, parser_properties 2.
+    - program-ir 7 (validate 5, text 1, version 1), station-model 20, viewport 19, automation-api 4, openstation-app 2, skeletons 1 each.
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` → exit 0. It was re-run after touching `rapid-core`/`program-ir` to force a re-check: `Checking program-ir … Checking rapid-core … Finished`.
+  - `cargo test -p rapid-core --target x86_64-pc-windows-msvc --test corpus_parse` → `test result: ok. 3 passed`; the corpus counts valid=46 invalid=43 total=89.
+- How to run what exists (verified this session, Windows PowerShell): use the environment lines from session (d), then
+
+      cargo test --workspace --target x86_64-pc-windows-msvc --no-fail-fast
+      cargo test -p rapid-core --target x86_64-pc-windows-msvc --test corpus_parse   # corpus: valid clean, invalid for the stated reason
+      cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      cargo fmt --check
+
+- Next:
+  1. Resume M2: wgpu renderer → Display Modes panel + i18n → camera input + view cube → pick/snap targets + gizmos → AutomationHook ops + SC-M2 E2E → station archive → IRB 1200/4600 from verified ABB data → 1M-triangle perf check.
+  2. Waiting on the user (no action until provided):
+     - the RW 6+ instructions volume (settles `\TLoad`);
+     - the RobotWare version of the target controller (decides whether pre-8.3 rules such as the record-comment limitation matter);
+     - real exported RAPID modules for the corpus;
+     - the GitHub remote.
+
+### Session 2026-12-03 (e) — M2 started (user waiver); geometry core: station-model + viewport
+
+- Done:
+  - **User decisions recorded:** M2 may start with M1's two CI-only boxes open (gate waiver in decisions.md); ADR-007 approved — new `viewport` crate + deps `glam`, `gltf`, `stl_io`, `tobj` (justified in decisions.md; architecture.md crate map updated).
+  - `station-model::mesh` — validated indexed triangle `Mesh` (mm, f32): bounds, face/vertex normals, sorted unique edges (wireframe/edges modes), transformed append, `cuboid` helper; `Aabb` with corners/edges.
+  - `station-model::import` — glTF 2.0 (`.gltf`/`.glb`, embedded or external buffers; textures never decoded; node hierarchy baked via an explicit stack; strips/fans converted; points/lines counted and skipped), STL (ASCII + binary), OBJ (triangulated, materials ignored) → one mesh per file in station convention **mm, Z-up**. glTF defaults follow its spec's fixed units/axes (metres, +Y up → ×1000, rotate to Z-up); STL/OBJ default to mm, Z-up (overridable). Every failure is a typed error, never a panic.
+  - `station-model::scene` — `Station` scene graph: objects (kind, `f64` pose, parent link, mesh ref, display props), reparenting that preserves world pose and refuses cycles, world poses/bounds, targets relative to work objects, per-object `DisplayProps` (5 modes, visibility, clamped opacity, colour) and a global display-mode override.
+  - `viewport` (new) — orbit `Camera` (Z-up; basis derived from yaw/pitch so straight-down views have no singularity; pan scaled to the viewport, zoom clamps, fit-to-bounds on the narrower FOV, 7 view-cube presets, scene-aware near/far), hand-written view/projection matrices (glam 0.34 dropped its matrix constructors) with depth 0..1 for wgpu, picking rays, `project`; `pick` (two-sided Möller–Trumbore, slab test, nearest visible object with world point + viewer-facing normal); `snap` — Vertex / EdgeMidpoint / FaceOrigin / Free on the **planar face outline** (coplanar flood fill), so CAD triangulation diagonals never attract snaps (caught by reviewing my own test expectations before the first run), and a deterministic target orientation (Z into the surface; documented as a UI convention, not a robot fact).
+- Stubbed (honest): nothing in the app yet — renderer, Display Modes panel, i18n strings, camera input, gizmos, test-hook ops, station archive format, robot descriptions (IRB 1200/4600 need verified ABB product data first) are all still to do. No M2 acceptance criterion is met yet.
+- [UNVERIFIED]: performance on a ≥1M-triangle glTF (no such file loaded yet; brute-force picking is O(triangles) per click and may need a BVH).
+- Test evidence (ran this session, quoted): `cargo test --workspace --target x86_64-pc-windows-msvc` → exit 0, **25 suites, 0 not-ok** — station-model unit **20 passed** (mesh 6, import 6 incl. glTF mm/Z-up conversion and binary STL, scene 7, version 1), viewport unit **19 passed** (camera 8 incl. depth-range and project→ray round trip, pick 5 incl. a proptest, snap 6). `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` → exit 0; `cargo fmt --check` → exit 0.
+- How to run what exists (verified this session): same commands as session (d); the new crates run with `cargo test -p station-model -p viewport --target x86_64-pc-windows-msvc`.
+- Next: wgpu renderer inside the egui app (shaded / edges / wireframe / points / bbox passes) → Display Modes panel + i18n string table → camera input + view cube → pick/snap target creation → test-hook ops + SC-M2 E2E scenario → station archive → robot descriptions from verified ABB data → 1M-triangle perf check.
+
+### Session 2026-12-03 (d) — M1 parser: chumsky AST, diagnostics, recovery; corpus 21
+
+- Done:
+  - `rapid-core::diag` — `Diagnostic` (severity/span/message), `LineIndex` (byte offset → 1-based line/char-column), and `render()` producing `file:line:col: severity: message` plus a caret `^~~~` snippet (M1 diagnostic bar).
+  - `rapid-core::ast` — full-fidelity spanned AST: module (attributes), data/record/routine declarations (params with optional groups `\p | p`, dims), all verified statements (block+compact IF, WHILE, FOR..STEP, TEST/CASE/DEFAULT, GOTO/label, RETURN, RAISE, RETRY, TRYNEXT, EXIT, CONNECT), expressions (nums/strings/bools, refs, calls, `{}` indexing, `.` components, unary/binary ops, aggregates, parens) + explicit `Error` nodes for recovered regions.
+  - `rapid-core::parser` — chumsky 0.14.2 (`default-features = false`, `features = ["std","pratt"]`; the default `stacker` needs `cl.exe` we don't have, ADR-005). `parse_module(&str) -> ParseOutcome { module, diagnostics }` is **total**: lexer error tokens become diagnostics; a token pre-scan rejects >512-deep nesting; the parse runs on a 64 MiB-stack thread with panic-to-diagnostic at `join`. Statement-level and declaration-level error recovery (skip to `;`/sync keyword → `Stmt::Error`/`Decl::Error`, rest of the file keeps parsing). Operator priority = assumption **A7**, encoded once in the pratt table with gapped strengths (unary ops bind strictly between rows); declaration/parameter grammar = assumption **A8** — both logged in decisions.md with the statement-grammar page citations (Compact IF p. 60, block IF p. 132, FOR p. 111, WHILE p. 707, TEST p. 551, RETURN p. 368, RAISE p. 338, CONNECT p. 66, module attrs p. 330).
+  - Corpus 15 → 21: +4 valid (records+attributes, BACKWARD/UNDO, nested control, compact-IF variants), +2 invalid at *parse* level (missing ENDIF, broken declaration). `corpus_lex.rs` now pins the four lex-invalid files by name; new `corpus_parse.rs` asserts **every valid file parses with zero diagnostics** and every invalid file reports ≥1.
+  - Found & fixed during corpus design: declaration recovery originally refused to consume a leading declaration keyword, so `VAR num := 5;` (broken after its own starter) killed the whole module; recovery now consumes the first token unconditionally (except `ENDMODULE`).
+  - **Parse benchmark (criterion 0.7, `benches/parse_bench.rs`):** a generated, realistic, clean-parsing **5,023-line module parses in ≈ 21 ms** on this machine (criterion `[20.3, 21.1, 22.7] ms`, release, msvc target) — 5× inside the 100 ms budget. criterion 0.8 was rejected: its `alloca` dep compiles C via the missing `cl.exe` (pattern logged in decisions.md).
+  - **Semantic checker v1 (`rapid-core::check`, same session):** single-module analysis — duplicate names per scope (module/record/routine, case-insensitive) · GOTO/label resolution (routine-wide, duplicates flagged) · same-module call checks (PROC/FUNC/TRAP misuse, positional arity = required params, switch names ∈ optional params, VAR/PERS/INOUT arguments must be lvalues) · assignment to CONST · CONNECT target must be a TRAP · declaration-initializer, assignment and condition type checks where both sides are trivially known (literals, direct refs, unary ops, known-FUNC returns) · `CONST num` folding with division-by-zero, variable-reference and cycle diagnostics. Unknown names are deliberately tolerated (assumption A9 in decisions.md — signals/builtins/other modules). 20 unit tests; the valid corpus must now parse **and check** clean (`corpus_parse.rs` extended).
+  - **Formatter v1 (`rapid-core::format`, same session):** token-stream-driven (no token added/dropped/reordered ⇒ parse preserved by construction; comments and blank lines survive; total on any input). Style: 4-space indent, one statement/line, UPPERCASE keywords, spaced operators and `:=`, tight `\Switch:=value`, blank runs collapse to one. Tests: **round-trip** — every valid corpus file formats, reparses clean, and yields a span-stripped-identical AST (the M1 acceptance property); idempotence over the whole corpus (valid + invalid) and over token soup (proptest); hand-reviewed golden snapshots of 05/06 pin exact layout (a golden eyeball caught `ENDIF y := 2;` line-joining that structural tests cannot see — fixed, regression-tested).
+  - **IR v1 + lowering (`program-ir::ir/validate/text` + `rapid-core::lower`, same session; ADR-006):** the language-neutral node set is real — per-routine **flat instruction arrays** (pc-indexed, `Jump`/`JumpIfNot` + fallthrough; `RETRY` = re-run failing pc) with first-class neutral `Motion`/`SetSignal`/`InvertSignal`/`WaitSignal`/`WaitTime`/`BindInterrupt` instructions and a symbolic `External` escape for link-time names (M4). FOR lowers to the **manual-verified** scaffold (p. 108–109: bounds evaluated once, default step 1/−1, inclusive between-bounds test); TEST stores its subject once (A10); GOTO backpatches within its section (A12); Move\*/Set/Reset/InvertDO/WaitDI/WaitDO/WaitTime lower only on their verified shapes — wrong shapes are **errors**, never silent. Lowering is total; recovered ASTs are refused with diagnostics. `program-ir` ships a structural validator (all indices + jump targets in range) and a deterministic text dump; a hand-reviewed golden IR dump of 05-control-flow pins resolution and jump layout. New deps: none external — `rapid-core` now depends on `program-ir` (the architecture's stated direction).
+  - **Corpus 21 → 63 (same session; M1 floor of 60 met and asserted):** 24 new valid files (16–39: WaitUntil, realistic palletize/pick-place/weld cells, optional-parameter groups, conformant arrays, nested records, ERROR filters, BACKWARD/UNDO motion, GOTO state machines, TEST on strings, deep nesting, numeric literal forms, lowercase keywords, comment torture, LOCAL shadowing, SYSMODULE attrs, minimal shapes) and 18 new invalid files split by pipeline stage (96–99 parse, 70–79 checker, 80–83 lowering — incl. late-binding `%name%` as a diagnosed-unsupported construct). 21 new instruction/function signatures verified verbatim first (decisions.md "M1 corpus session"). `corpus_parse.rs` invalid test now exercises parse → check → lower and `corpus_has_at_least_60_files` pins the floor. Found: checker v1 lacks alias types (`VAR errnum x := 0` false-positive) — next increment.
+  - **Checker: alias data types (same session):** the complete 29-entry alias table extracted verbatim from rev J ("… is an alias data type for …" — 28 → num, errstr → string) now resolves before every type comparison (initializers, assignments, conditions), so `VAR errnum e := 0` and the manual's own `CONST dionum close := 1` check clean while `VAR dionum x := TRUE` still errors. 2 new unit tests; corpus 17 exercises both forms.
+- Stubbed (honest): task linking (multi-module name resolution, `External` → real targets) and IR execution are M4 by design. IR value-level neutrality (canonical pose/speed vocabulary) deferred until a second frontend exists — ADR-006 records the debt. Element/component access on a *computed* value (e.g. `f(x).y`) is refused with a diagnostic, not lowered. Checker is v1: no record-component type lookup, no builtin-instruction registry (unknown callees unchecked), no whole-program (multi-module) resolution — scope policy in A9. Late-binding calls (`%"name"%`) lex but do not parse (no grammar rule yet). cargo-fuzz targets not set up — libFuzzer wants clang/nightly this no-admin box lacks; they belong in nightly CI once the GitHub remote exists. `Expr::Num` stores the parsed `f64` only; exact literal text stays recoverable via the span.
+- [UNVERIFIED]: A7 operator priority and A8 declaration/parameter grammar against the kernel manual (3HAC050946) — implemented per standard RAPID and pinned by unit tests either way; new **A10** (TEST subject evaluated once), **A11** (IN params by-value), **A12** (GOTO stays in its section) — same manual dependency; corpus files 12–15 not run on a real controller; everything listed in session (c) that needs the GitHub remote.
+- Test evidence (ran this session, quoted): `cargo test --workspace --target x86_64-pc-windows-msvc` → exit 0, all **23 suites ok, 0 not-ok** (re-run clean after the corpus grew to 63) — rapid-core unit **106 passed** (lexer 20, diag 3, parser 22, checker 22, formatter 9, **lower 29**, version 1), program-ir unit **6 passed** (validate 4, text dump 1, version 1), **lowering 5 passed** (all 39 valid files parse→check→lower→validate clean, refusal of recovered parses, golden IR dump, 2 totality/soundness proptests), corpus_lex 4, **corpus_parse 3** (60-file floor, valid parse+check, invalid full-pipeline), format_roundtrip 5 (round-trip + idempotence over all 63 files), lexer/parser properties 2+2, automation-api 4, openstation-app 2, skeletons 5×1. `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` → exit 0 (one `large_enum_variant` finding fixed by boxing `Motion`). `cargo fmt --check` → exit 0. Bench (earlier this session): `parse/module_5023_lines time: [20.288 ms 21.143 ms 22.710 ms]`.
+- How to run what exists (verified this session, Windows PowerShell):
+
+      $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\openstation-tools;$env:PATH"
+      $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\openstation-target"   # keeps target/ out of OneDrive sync
+      cargo test --workspace --target x86_64-pc-windows-msvc
+      cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      cargo run -p openstation-app --target x86_64-pc-windows-msvc    # blank window; add --smoke for the self-test
+
+- Next:
+  1. **M1 gate decision for the user:** everything locally doable is done (corpus 63 ✓, round-trip ✓, bench 21 ms local ✓); the two remaining acceptance boxes — bench on CI hardware, 60 s fuzz — need the deferred GitHub remote. Either provide the remote to close M1, or approve starting M2 with those two boxes outstanding (CLAUDE.md rule 2 requires your call).
+  2. **Waiting on user (no action until provided):** GitHub remote (CI + mac/linux SC-M0-01 + nightly fuzz job + bench-on-CI-hardware checkbox); RAPID kernel/overview manual excerpt (closes A1–A3, A6–A12; `\TLoad` RW6 signature); real exported RAPID modules to grow the corpus further.
+
+### Session 2026-12-03 (c) — MSVC toolchain landed; window VERIFIED on Windows
+
+- Done:
+  - User authorized xwin. Working no-admin MSVC setup (full recipe in ADR-005 resolution): xwin 0.10.0 `splat --disable-symlinks` into `%LOCALAPPDATA%\xwin` (include-alias symlink fails without privileges — harmless, libs complete: crt 41 / um 482 / ucrt files verified incl. msvcrt.lib, kernel32.lib, ucrt.lib); `rust-lld.exe` copied to `%LOCALAPPDATA%\openstation-tools\lld-link.exe`; `~/.cargo/config.toml` (user-level, outside repo) points `[target.x86_64-pc-windows-msvc]` at that linker + the three `-Lnative` lib dirs.
+  - **SC-M0-01 verified on Windows (quoted from this session):** `--version` → `openstation 0.0.1` exit 0 · `--smoke` → `smoke: window opened and closed cleanly` exit 0 · windowed launch → process alive with OS `MainWindowTitle = 'OpenStation'`.
+  - **Full workspace suite on `--target x86_64-pc-windows-msvc`, no exclusions:** all crates ok — automation-api 4, openstation-app 2, lexer 20, corpus 3, properties 2, skeletons 6×1; 0 failed. Clippy `-D warnings` on the msvc target: Finished clean.
+  - GNU incident root-cause confirmed toolchain-specific (same code runs under msvc). The `--exclude openstation-app` caveat is retired; local work now uses the msvc target for everything.
+  - Failed detours, for the record: `cargo install xwin` cannot build here (its `ring` dep needs a real C compiler; the rustup gnu `gcc` is link-only) — the official release binary was used instead, per user authorization.
+- Stubbed (honest): unchanged from session (b) — window intentionally blank until M2; hook impl answers not-yet-supported.
+- [UNVERIFIED]: window on macOS + Linux and the whole CI matrix (needs the deferred GitHub remote); A1–A3 + A6 lexical facts (need kernel/overview manual); `\TLoad` RW6+ signature.
+- How to run what exists (verified this session, Windows PowerShell):
+
+      $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\openstation-tools;$env:PATH"
+      $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\openstation-target"   # keeps target/ out of OneDrive sync
+      cargo run  --target x86_64-pc-windows-msvc -p openstation-app            # opens the OpenStation window
+      cargo test --target x86_64-pc-windows-msvc --workspace                   # full suite, no exclusions
+      cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      cargo fmt --all --check
+
+- Next: parser session (chumsky AST over the token stream, corpus → 60, criterion bench, fuzz targets); kernel/overview manual excerpt when available; GitHub remote whenever you want CI + mac/linux verification.
+
+### Session 2026-12-03 (b) — ADR-001 approved; app shell; manual verification
+
+- Done:
+  - **ADR-001 accepted** (explicit approval by the user) → UI crate `openstation-app` built on eframe 0.38/egui/wgpu: blank window, `--smoke` (open → render → self-close → marker line) and `--version` flags, and the app-side `AutomationHook` implementation answering honestly with "lands in M<n>" errors. Crate map updated (architecture.md); pins + caveats in ADR-005.
+  - **ADR-004**: user direction recorded — multi-brand (non-ABB) support is a product goal; IR/schema neutrality is now a review criterion (RoboDK-style breadth, RAPID first).
+  - **Official manual verified** (user-supplied 3HAC16581-1 rev J, downloaded + text-extracted): string rules (§3.57) → **lexer corrected** (`\\` doubling enforced, `BadStringEscape` error, `\xx` hex escapes as new assumption A6); num literal forms (§3.34) partially verify A4; all corpus-used instruction signatures verified verbatim (Move*/WaitDI/WaitTime/SetDO/CONNECT/ISignal*/ITimer/AccSet, ERR_ constants). Finding: `\TLoad` does not exist in rev J Move* — RW6+ addition, kept as assumption. Full log: decisions.md "M1 verification log". Corpus now 15 files (11-string-escapes, 93-bad-string-escape added).
+  - CI: `e2e-smoke` job added (runs the real app with `--smoke` on 3 OSes; Linux under xvfb + mesa-vulkan). Scenario `e2e/scenarios/SC-M0-01-app-launches.md`; roadmap feature↔scenario row added.
+  - M0 checkboxes ticked where true (CHANGELOG/guide; ADR-001 approved); the two CI-dependent boxes stay open, annotated.
+- Stubbed (honest): app window is intentionally empty (M2 fills it); `AutomationHook` app impl returns not-yet-supported for everything.
+- **Toolchain incident (local only):** on this no-admin machine's `x86_64-pc-windows-gnu` toolchain, ANY binary linking `wgpu 30` crashes pre-main (STATUS_ACCESS_VIOLATION, "unknown module"). Isolated via micro-probes: `windows 0.62` OK, `winit 0.30` OK, `egui 0.38` OK, `wgpu 30` alone crashes; reproduced debug/release, GNU ld and lld, eframe 0.38 and 0.32, ±accesskit. MSVC escape routes all need user action: VS Build Tools (admin) or `cargo install xwin` (sandbox denied this session). Until then local runs/tests exclude the app: `cargo test --workspace --exclude openstation-app`. The app still builds, clippy-passes and fmt-passes locally.
+- [UNVERIFIED]:
+  - SC-M0-01 smoke + full CI matrix: needs a GitHub remote (user deferred) — the app has never actually been seen running anywhere yet.
+  - A1–A3 lexical facts (reserved words / identifiers / comments): need the RAPID *kernel* or *overview* manual (3HAC050946 / 3HAC050947); the supplied volume doesn't cover lexical elements. A6 (`\xx` escape) likewise.
+  - `\TLoad` exact RW6+ signature.
+- Test evidence (ran this session): `cargo test --workspace --exclude openstation-app` → all ok (automation-api 4; skeletons 6×1; lexer unit **20**; corpus 3; properties 2; 0 failed). `cargo clippy --workspace --all-targets -- -D warnings` → Finished. `cargo fmt --all --check` → exit 0. `cargo test -p openstation-app` on win-gnu → STATUS_ACCESS_VIOLATION (the incident above, quoted from the run).
+- How to run what exists (verified this session, Windows PowerShell):
+
+      $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\openstation-tools;$env:PATH"
+      $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\openstation-target"   # keeps target/ out of OneDrive sync
+      cargo test --workspace --exclude openstation-app
+      cargo clippy --workspace --all-targets -- -D warnings
+      cargo fmt --all --check
+
+  (`cargo run -p openstation-app` is the app entry point but does NOT run on this machine's GNU toolchain — see incident; on MSVC/Linux/macOS it should open the blank window, unverified.)
+- Next:
+  1. **User decision (one of):** (a) allow `cargo install xwin --locked` + running it (then I set up MSVC locally and verify the window), (b) install VS Build Tools yourself (admin), or (c) leave local app verification to CI once a remote exists.
+  2. **User (optional):** kernel/overview manual excerpt ("Lexical elements" / "Basic elements") → closes A1–A3, A6.
+  3. Parser session: chumsky AST over the token stream, first declarations/statements, corpus → 60, criterion bench, fuzz targets.
+
+### Session 2026-12-03 — M0 foundation + M1 lexer
+
+- Done:
+  - Dev machine had no Rust/git and no admin rights: installed rustup (stable 1.100.1, `x86_64-pc-windows-gnu` host — MSVC needs admin for Build Tools) and MinGit per-user. GNU-target quirk: `dlltool` needs an assembler; fixed with an `llvm-ar`-as-dlltool shim in `%LOCALAPPDATA%\openstation-tools` (copied from the rustup `llvm-tools` component). CI still covers MSVC via `windows-latest`.
+  - Git repo initialized (branch `main`); 7 commits, all `M<n>:`-formatted.
+  - Cargo workspace: 8 crate skeletons (`program-ir`, `rapid-core`, `station-model`, `kine`, `virtual-controller`, `controller-comms`, `backup`, `automation-api`), each with a doc-comment contract and smoke tests; workspace lints deny unsafe and warn on unwrap/expect/panic/todo.
+  - `automation-api`: v0 `AutomationHook` trait + op/probe/report vocabulary (ADR-002), traceable to the north-star assertions; proven implementable + object-safe by an in-crate fake.
+  - GitHub Actions matrix CI (`.github/workflows/ci.yml`): fmt, clippy `-D warnings`, build, test on ubuntu/windows/macos.
+  - CHANGELOG.md, docs/USER_GUIDE.md created.
+  - **ADR-001 written** (tradeoff matrix; recommends egui + wgpu/eframe; runner-up Bevy) — **awaiting user approval; no GUI code written**.
+  - M1 begun per m0 step 5: hand-written RAPID lexer in `rapid-core` — total (never panics; error tokens with actionable messages), lossless (byte-for-byte round-trip, trivia preserved), spans on every token; ASCII-case-insensitive keyword table (58 reserved words). ADR-003 records lexer design + chumsky as the parser choice.
+  - Corpus: 10 valid + 3 invalid files under `rapid-core/tests/corpus/`; corpus harness asserts zero error tokens (valid), ≥1 (invalid), and round-trip + span tiling for all; proptest properties: totality/losslessness over arbitrary input, clean lexing over RAPID-ish token soup.
+- Stubbed (honest): the 7 domain crates are contract-doc skeletons with no domain logic; `AutomationHook` has no real implementor yet (first real one is the UI crate after ADR-001, consumed by E2E in M2); no parser/AST/checker/formatter yet.
+- [UNVERIFIED]:
+  - CI on the three OSes — no GitHub remote exists; the workflow file has never run. Next session with a remote: push and watch Actions.
+  - "Blank application window on 3 OSes" (M0 acceptance) — blocked by the ADR-001 gate, intentionally not attempted.
+  - Corpus files against a real controller; lexical facts A1–A5 (see decisions.md, "M1 lexical assumptions") against the RAPID kernel manual.
+- Test evidence (ran this session, quoted): `cargo test --workspace` → suites all `ok`, including `rapid-core` unit `18 passed; 0 failed`, corpus `3 passed; 0 failed`, properties `2 passed; 0 failed`; `cargo clippy --workspace --all-targets -- -D warnings` → `Finished`; `cargo fmt --all --check` → exit 0.
+- How to run what exists (verified this session, Windows PowerShell):
+
+      $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\openstation-tools;$env:PATH"
+      $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\openstation-target"   # keeps target/ out of OneDrive sync
+      cargo test --workspace
+      cargo clippy --workspace --all-targets -- -D warnings
+      cargo fmt --all --check
+
+  (`openstation-tools` on PATH is only needed on this GNU-toolchain machine; a normal MSVC or Linux/macOS setup runs bare `cargo test --workspace`. There is no runnable application yet — by design, pre-ADR-001.)
+- Next:
+  1. **User:** approve/adjust ADR-001 (egui + wgpu recommended) — unblocks the app shell and the blank-window criterion.
+  2. **User:** create a GitHub remote (or say where to push) so CI can run; then verify the 3-OS matrix.
+  3. **User (when convenient):** RAPID kernel manual excerpt ("Lexical elements") or real exported `.mod` files — settles assumptions A1–A5 and seeds the corpus with ground truth.
+  4. Parser session: chumsky AST with spans over the token stream, first statements/declarations, corpus → 60 files, criterion parse benchmark, fuzz targets.

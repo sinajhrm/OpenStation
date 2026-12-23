@@ -1,0 +1,821 @@
+//! The 3D view's right-click menu and hover highlight, and the scripted
+//! pointer (`--demo-menu`) that opens a menu for verification screenshots.
+//!
+//! A right-click selects what is under the pointer, as a left click would,
+//! then offers what can be done to it. Its entries go through
+//! [`OpenStationApp::run_command`] where a command exists, so a menu entry
+//! and its shortcut do the same thing.
+
+use super::shell::{Command, fill, shortcut_text, view_label};
+use super::{Focus, OpenStationApp, Tool};
+use crate::i18n::{EditText as E, Text, WorkText as W, te, tr, tw};
+use crate::selection::SelKey;
+use eframe::egui;
+use glam::DVec2;
+use station_model::scene::{DisplayMode, ObjectKind};
+use viewport::camera::ViewPreset;
+
+/// What the pointer is over in the 3D view.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Hover {
+    /// An object or a station target.
+    pub(super) what: Focus,
+    pub(super) name: String,
+}
+
+/// Display modes in the order the menus list them.
+const MODES: [DisplayMode; 5] = [
+    DisplayMode::Shaded,
+    DisplayMode::ShadedEdges,
+    DisplayMode::Wireframe,
+    DisplayMode::Points,
+    DisplayMode::BoundingBox,
+];
+
+/// Views in the order the menus list them.
+const VIEWS: [ViewPreset; 7] = [
+    ViewPreset::Iso,
+    ViewPreset::Front,
+    ViewPreset::Back,
+    ViewPreset::Left,
+    ViewPreset::Right,
+    ViewPreset::Top,
+    ViewPreset::Bottom,
+];
+
+/// A menu entry for a command, with its shortcut.
+fn item(ui: &mut egui::Ui, cmd: &mut Option<Command>, c: Command, label: &str, on: bool) {
+    let mut b = egui::Button::new(label);
+    if let Some(s) = shortcut_text(ui.ctx(), c) {
+        b = b.shortcut_text(s);
+    }
+    if ui.add_enabled(on, b).clicked() {
+        *cmd = Some(c);
+    }
+}
+
+/// What one right-click menu entry asks for, done after the menu is drawn.
+enum Act {
+    Run(Command),
+    Mode(DisplayMode),
+    Hide,
+    ShowOnly,
+    ShowAll,
+    /// Program the face under the right-click with the plate template.
+    Plate,
+}
+
+impl OpenStationApp {
+    /// Pick what the pointer is over (objects and station targets), unless
+    /// a drag is on. Picks again only when the pointer moved.
+    pub(super) fn update_hover(
+        &mut self,
+        response: &egui::Response,
+        rect: egui::Rect,
+        vp: DVec2,
+        busy: bool,
+    ) {
+        let dragging = busy
+            || response.dragged()
+            || self.automation.state.transforming()
+            || self.hover_handle.is_some();
+        let Some(pos) = response.hover_pos().filter(|_| !dragging) else {
+            self.hover = None;
+            self.hover_at = None;
+            return;
+        };
+        let px = DVec2::new(f64::from(pos.x - rect.min.x), f64::from(pos.y - rect.min.y));
+        if self.hover_at == Some(px) {
+            return;
+        }
+        self.hover_at = Some(px);
+        let filter = self.automation.state.selection_filter;
+        let what = if filter.allows_targets()
+            && let Some(t) = self.pick_station_target(px, vp)
+        {
+            Some(Focus::Target(t))
+        } else if filter.allows_shapes() {
+            let shapes_only = filter == crate::selection::SelectionFilter::Shapes;
+            crate::selection::pick_shape(&self.automation.state, px, vp, shapes_only)
+                .map(Focus::Object)
+        } else {
+            None
+        };
+        self.hover = what.and_then(|w| {
+            let name = match w {
+                Focus::Object(id) => self.automation.state.station.object(id)?.name.clone(),
+                Focus::Target(id) => self
+                    .automation
+                    .state
+                    .subject_name(crate::transform::Subject::Target(id)),
+                Focus::Cell | Focus::None | Focus::Multi => return None,
+            };
+            Some(Hover { what: w, name })
+        });
+    }
+
+    /// The hovered thing's name beside the pointer (not for the selection,
+    /// which the status bar names).
+    pub(super) fn hover_label(&self, ui: &egui::Ui) {
+        let Some(h) = &self.hover else { return };
+        if h.what == self.focus {
+            return;
+        }
+        let Some(pos) = ui.ctx().pointer_hover_pos() else {
+            return;
+        };
+        let painter = ui.painter();
+        let galley = painter.layout_no_wrap(
+            h.name.clone(),
+            egui::FontId::proportional(13.0),
+            ui.visuals().strong_text_color(),
+        );
+        let at = pos + egui::vec2(16.0, 18.0);
+        let frame = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(6.0, 3.0));
+        painter.rect(
+            frame,
+            4.0,
+            ui.visuals().window_fill.gamma_multiply(0.92),
+            ui.visuals().window_stroke,
+            egui::StrokeKind::Outside,
+        );
+        painter.galley(at, galley, ui.visuals().strong_text_color());
+    }
+
+    /// The right-click menu for what has the focus (set by the right-click).
+    pub(super) fn viewport_menu(&mut self, ui: &mut egui::Ui) {
+        let mut cmd: Option<Command> = None;
+        let mut act: Option<Act> = None;
+        let mut menu: Option<super::objmenu::MenuAct> = None;
+        // What the menu is for, as the trees name it: the selection when
+        // the thing clicked is in it.
+        let sel = &self.automation.state.selection;
+        let keys: Vec<SelKey> = match self.focus {
+            Focus::Object(id) if sel.objects.len() > 1 && sel.objects.contains(&id) => {
+                sel.objects.iter().map(|&o| SelKey::Object(o)).collect()
+            }
+            Focus::Object(id) => vec![SelKey::Object(id)],
+            Focus::Target(id) if sel.targets.len() > 1 && sel.targets.contains(&id) => {
+                sel.targets.iter().map(|&t| SelKey::Target(t)).collect()
+            }
+            Focus::Target(id) => vec![SelKey::Target(id)],
+            Focus::Cell => self.cell_ui.picked_key().into_iter().collect(),
+            Focus::Multi => sel.keys(),
+            Focus::None => Vec::new(),
+        };
+        let tool_items = |ui: &mut egui::Ui, cmd: &mut Option<Command>, tools: &[Tool]| {
+            for &t in tools {
+                item(ui, cmd, Command::Tool(t), t.label(), true);
+            }
+        };
+        match self.focus {
+            Focus::Object(id) => {
+                let Some(obj) = self.automation.state.station.object(id) else {
+                    return;
+                };
+                let (name, kind, mode) = (obj.name.clone(), obj.kind, obj.display.mode);
+                ui.label(egui::RichText::new(name).strong());
+                ui.separator();
+                tool_items(ui, &mut cmd, &[Tool::Move, Tool::Rotate, Tool::Scale]);
+                let movable = matches!(
+                    kind,
+                    ObjectKind::Part
+                        | ObjectKind::Fixture
+                        | ObjectKind::Obstacle
+                        | ObjectKind::WorkObject
+                );
+                if !movable {
+                    item(ui, &mut cmd, Command::MoveWindow, tw(W::MoveWinOpen), false);
+                }
+                ui.separator();
+                ui.menu_button(te(E::CtxDisplay), |ui| {
+                    for m in MODES {
+                        if ui.radio(mode == m, Self::mode_label(m)).clicked() {
+                            act = Some(Act::Mode(m));
+                        }
+                    }
+                });
+                let hide = ui.button(te(E::CtxHide));
+                self.marks.insert(MARK_CTX_HIDE, hide.rect);
+                if hide.clicked() {
+                    act = Some(Act::Hide);
+                }
+                if ui.button(te(E::CtxShowOnly)).clicked() {
+                    act = Some(Act::ShowOnly);
+                }
+                ui.separator();
+                // Everything a part or work object can do (`objmenu`); its
+                // Program a plate… programs the face right-clicked here.
+                if let Some(chosen) = self.menu_for_keys(ui, &keys) {
+                    menu = match chosen {
+                        Some(super::objmenu::MenuAct::Plate(_))
+                            if matches!(kind, ObjectKind::Part | ObjectKind::Fixture)
+                                && self.menu_pick.is_some() =>
+                        {
+                            act = Some(Act::Plate);
+                            None
+                        }
+                        other => other,
+                    };
+                }
+            }
+            Focus::Target(id) => {
+                let name = self
+                    .automation
+                    .state
+                    .subject_name(crate::transform::Subject::Target(id));
+                ui.label(egui::RichText::new(name).strong());
+                ui.separator();
+                tool_items(ui, &mut cmd, &[Tool::Move, Tool::Rotate]);
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::FitSelected,
+                    tr(Text::FitSelected),
+                    true,
+                );
+                ui.separator();
+                // Everything a target can do (`objmenu`).
+                if let Some(chosen) = self.menu_for_keys(ui, &keys) {
+                    menu = chosen;
+                }
+            }
+            Focus::Cell => {
+                if let Some(s) = self.gizmo_subject() {
+                    let name = self.automation.state.subject_name(s);
+                    ui.label(egui::RichText::new(name).strong());
+                    ui.separator();
+                }
+                tool_items(ui, &mut cmd, &[Tool::Move, Tool::Rotate]);
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::FitSelected,
+                    tr(Text::FitSelected),
+                    true,
+                );
+                ui.separator();
+                // The backup's target, move or routine: its own menu.
+                match self.menu_for_keys(ui, &keys) {
+                    Some(chosen) => menu = chosen,
+                    None => {
+                        let movable = !self.move_items().is_empty();
+                        item(
+                            ui,
+                            &mut cmd,
+                            Command::MoveWindow,
+                            tw(W::MoveWinOpen),
+                            movable,
+                        );
+                        item(ui, &mut cmd, Command::AlignFrame, tw(W::MenuAlign), movable);
+                    }
+                }
+            }
+            Focus::Multi => {
+                let summary = self.automation.state.selection.summary();
+                ui.label(egui::RichText::new(summary).strong());
+                ui.separator();
+                // All of one kind: that kind's menu, on all of them.
+                if let Some(chosen) = self.menu_for_keys(ui, &keys) {
+                    ui.separator();
+                    item(ui, &mut cmd, Command::Escape, tw(W::MultiSelClear), true);
+                    if let Some(m) = chosen {
+                        self.run_menu(m);
+                    }
+                    if let Some(c) = cmd {
+                        self.menu_act(ui.ctx(), Act::Run(c));
+                    }
+                    return;
+                }
+                let movable = !self.move_items().is_empty();
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::MoveWindow,
+                    tw(W::MoveWinOpen),
+                    movable,
+                );
+                item(ui, &mut cmd, Command::AlignFrame, tw(W::MenuAlign), movable);
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::FitSelected,
+                    tr(Text::FitSelected),
+                    true,
+                );
+                if !self.automation.state.selection.objects.is_empty() {
+                    item(ui, &mut cmd, Command::Hide, te(E::CtxHide), true);
+                }
+                ui.separator();
+                clip_items(ui, &mut cmd, self.can_copy());
+                item(ui, &mut cmd, Command::Delete, te(E::MenuDelete), true);
+                ui.separator();
+                item(ui, &mut cmd, Command::Escape, tw(W::MultiSelClear), true);
+            }
+            Focus::None => {
+                item(ui, &mut cmd, Command::FitAll, te(E::FitAllHint), true);
+                ui.menu_button(te(E::CtxViews), |ui| {
+                    for v in VIEWS {
+                        item(ui, &mut cmd, Command::View(v), view_label(v), true);
+                    }
+                    ui.separator();
+                    let mut ortho = self.automation.state.camera.orthographic;
+                    if ui.checkbox(&mut ortho, tw(W::MenuProjection)).clicked() {
+                        cmd = Some(Command::ToggleProjection);
+                    }
+                });
+                ui.separator();
+                item(ui, &mut cmd, Command::Paste, tw(W::MenuPaste), true);
+                item(ui, &mut cmd, Command::ImportPart, te(E::MenuImport), true);
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::Tool(Tool::Place),
+                    Tool::Place.label(),
+                    true,
+                );
+            }
+        }
+        // Measure: from the point right-clicked, or any kind.
+        ui.separator();
+        let mut measure_kind = None;
+        let mut from_here = false;
+        ui.menu_button(tw(W::MeasureTitle), |ui| {
+            if self.menu_pick.is_some() && ui.button(tw(W::MeasureFromHere)).clicked() {
+                from_here = true;
+                ui.close();
+            }
+            for k in crate::measure::Kind::ALL {
+                if ui
+                    .button(k.label())
+                    .on_hover_text(super::measurewin::kind_tip(k))
+                    .clicked()
+                {
+                    measure_kind = Some(k);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(k) = measure_kind {
+            self.open_measure(k);
+        }
+        if from_here && let Some((pixel, vp)) = self.menu_pick {
+            if self.measure.is_none() {
+                self.open_measure(crate::measure::Kind::Distance);
+            }
+            self.measure_click(pixel, vp);
+        }
+        let hidden = self
+            .automation
+            .state
+            .station
+            .objects()
+            .iter()
+            .any(|o| !o.display.visible);
+        if hidden {
+            ui.separator();
+            if ui.button(te(E::CtxShowAll)).clicked() {
+                act = Some(Act::ShowAll);
+            }
+        }
+        if let Some(c) = cmd {
+            act = Some(Act::Run(c));
+        }
+        if let Some(a) = act {
+            self.menu_act(ui.ctx(), a);
+        }
+        if let Some(m) = menu {
+            self.run_menu(m);
+        }
+    }
+
+    fn menu_act(&mut self, ctx: &egui::Context, act: Act) {
+        let state = &mut self.automation.state;
+        match act {
+            Act::Run(c) => self.run_command(ctx, c),
+            Act::Mode(m) => {
+                if let Focus::Object(id) = self.focus
+                    && let Some(o) = state.station.object_mut(id)
+                {
+                    o.display.mode = m;
+                }
+            }
+            Act::Hide => {
+                if let Focus::Object(id) = self.focus
+                    && let Some(name) = state.hide_object(id)
+                {
+                    self.status = fill(te(E::CtxHidden), &[&name]);
+                    self.set_focus(Focus::None);
+                }
+            }
+            Act::ShowOnly => {
+                if let Focus::Object(id) = self.focus
+                    && let Some(name) = state.show_only(id)
+                {
+                    self.status = fill(te(E::CtxShownOnly), &[&name]);
+                }
+            }
+            Act::ShowAll => {
+                state.show_all();
+                self.status = te(E::CtxShownAll).to_owned();
+            }
+            Act::Plate => {
+                if let Some((pixel, vp)) = self.menu_pick {
+                    self.program_plate_at(pixel, vp);
+                }
+            }
+        }
+    }
+}
+
+// ---- Scripted pointer (`--demo-menu`) ---------------------------------------
+
+/// The menus `--demo-menu` can open.
+/// `complete`: the Code tab's completion list (with `--ribbon code`).
+/// `measure`: the Measure tool with kept measurements (an angle, a closed
+/// chain, a clearance from the TCP) and a live distance, made through the
+/// engine. `lines`: View ▸ Lines bold and vivid, a path selected.
+/// `collisions`: Simulation ▸ Tool collisions after the demo's run.
+/// `snap`, `snaprim`: the Place tool's snap preview near the plate's
+/// corner, near the STEP plate's hole rim.
+/// `align`, `alignpath`: Align to a frame with its preview (nothing
+/// applied). `tostation`: the code edited, then Code → Station (with
+/// `--ribbon code`). `plate`: Program a plate, then a real click on the
+/// STEP plate's top face programs it. `platemenu`: the plate's right-click
+/// menu (Program this plate). `movewin`: the Move window with an offset
+/// typed and its see-through preview. `confghost`: the robot see-through
+/// in another configuration. `treeshift`: a Shift range of moves in the
+/// tree. `simman`: two runs in the Simulations card, the trace fading.
+/// `pathmenu`: a path's right-click menu in the tree (station or backup).
+/// `console`: the Command line after a few commands. `repeat`: Repeat
+/// path with its see-through copies. `dupask`: Duplicate's question.
+/// `multitargets`: three targets selected (their batch section).
+/// `tasks`: a staged background task in the status bar. `delpath` /
+/// `deltargets`: the delete questions. `paste`: the Paste window (a path,
+/// from one frame onto another). `platealign`: Program a plate with its
+/// targets aligned. `selecttargets`: a path's menu ▸ Select its targets
+/// (the menu's own action). `rename`: the Rename window on a path.
+/// `dragcalls`: two paths selected, one dragged onto a third (both are
+/// called). `inlinerename`: a path renamed in place (a click, a slow
+/// second click on its name, typing, Tab to the next path, typing).
+/// `inlinebad`: a name with a problem while typing. `batchrename`: the
+/// Rename window on every path and their targets.
+pub const DEMO_MENUS: [&str; 47] = [
+    "context",
+    "recent",
+    "hover",
+    "hide",
+    "complete",
+    "measure",
+    "collisions",
+    "dragcall",
+    "unsaved",
+    "recover",
+    "clip",
+    "snap",
+    "snaprim",
+    "align",
+    "alignpath",
+    "tostation",
+    "treetoggle",
+    "ortho",
+    "plate",
+    "platemenu",
+    "movewin",
+    "confghost",
+    "treeshift",
+    "simman",
+    "pathmenu",
+    "console",
+    "repeat",
+    "dupask",
+    "multitargets",
+    "tasks",
+    "delpath",
+    "deltargets",
+    "paste",
+    "platealign",
+    "selecttargets",
+    "rename",
+    "dragcalls",
+    "lines",
+    "inlinerename",
+    "inlinebad",
+    "batchrename",
+    "aicard",
+    "aiask",
+    "aisetup",
+    "assistant",
+    "assistantauto",
+    "aiproviders",
+];
+
+/// One scripted pointer event, at a place the UI reports while it lays
+/// itself out (`OpenStationApp::marks`).
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// Move the pointer to the mark's centre.
+    Hover(&'static str),
+    /// Press and release a button there.
+    Click(&'static str, egui::PointerButton),
+    /// Press on the first mark, move to the second in steps, release
+    /// there (drag and drop).
+    Drag(&'static str, &'static str),
+    /// A primary click 7 points in from the mark's left edge (a tree row's
+    /// triangle).
+    ClickLeft(&'static str),
+    /// A primary click on a tree row's name (50 points in).
+    ClickName(&'static str),
+    /// Nothing for this long, s (egui time).
+    Wait(f64),
+    /// Typed text.
+    Type(&'static str),
+    /// A key pressed and released.
+    Key(egui::Key, egui::Modifiers),
+}
+
+/// A short scripted pointer sequence (dev, verification screenshots): real
+/// events through eframe's input hook, one per frame, each waiting until
+/// the UI has laid out its mark.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DemoPointer {
+    steps: Vec<Step>,
+    /// Index of the next step; a click takes three frames.
+    next: usize,
+    phase: u8,
+    /// When the last event was sent (egui time, s): menus open and fade
+    /// in after it.
+    sent_at: Option<f64>,
+    /// Where the script put the pointer last.
+    at: Option<egui::Pos2>,
+    /// When a Wait step began.
+    wait_from: Option<f64>,
+}
+
+/// How long a menu takes to open and fade in fully, s.
+const MENU_SETTLE_S: f64 = 0.6;
+
+/// Viewport mark: where the selected part is on screen (or the view's
+/// centre).
+pub(super) const MARK_SUBJECT: &str = "viewport-subject";
+/// Viewport mark: the first part or fixture that is not selected (or the
+/// view's centre).
+pub(super) const MARK_OTHER: &str = "viewport-other";
+/// The File menu button.
+pub(super) const MARK_FILE: &str = "menu-file";
+/// The Open recent entry inside the File menu.
+pub(super) const MARK_RECENT: &str = "menu-file-recent";
+/// The right-click menu's Hide entry.
+const MARK_CTX_HIDE: &str = "context-hide";
+/// The Paths & targets tree: the first path's header …
+pub(super) const MARK_TREE_PATH0: &str = "tree-path-0";
+/// … and the second's.
+pub(super) const MARK_TREE_PATH1: &str = "tree-path-1";
+/// Viewport mark: on the selected part's top face near a corner (the
+/// scripted snap hover).
+pub(super) const MARK_NEAR_CORNER: &str = "viewport-near-corner";
+/// Viewport mark: on the selected part's top face just outside its
+/// largest hole rim.
+pub(super) const MARK_NEAR_RIM: &str = "viewport-near-rim";
+/// Frames a scripted drag takes from press to release.
+const DRAG_FRAMES: u8 = 12;
+
+impl DemoPointer {
+    pub(super) fn for_menu(menu: &str) -> Option<Self> {
+        let steps = match menu {
+            "context" => vec![
+                Step::Hover(MARK_SUBJECT),
+                Step::Click(MARK_SUBJECT, egui::PointerButton::Secondary),
+            ],
+            "recent" => vec![
+                Step::Click(MARK_FILE, egui::PointerButton::Primary),
+                Step::Hover(MARK_RECENT),
+            ],
+            "hover" => vec![Step::Hover(MARK_OTHER)],
+            // Measuring is on from the start: two clicks, two parts.
+            // The pointer over another part: the snap under it, the
+            // finished distance staying.
+            "measure" => vec![Step::Hover(MARK_OTHER)],
+            // Right-click the selected part, then Hide: it goes and the
+            // status bar says so.
+            "hide" => vec![
+                Step::Hover(MARK_SUBJECT),
+                Step::Click(MARK_SUBJECT, egui::PointerButton::Secondary),
+                Step::Click(MARK_CTX_HIDE, egui::PointerButton::Primary),
+            ],
+            // Drag the first path onto the second: it calls it.
+            "dragcall" | "dragcalls" => vec![Step::Drag(MARK_TREE_PATH0, MARK_TREE_PATH1)],
+            // Hover where the Place tool would snap.
+            "snap" => vec![Step::Hover(MARK_NEAR_CORNER)],
+            "snaprim" => vec![Step::Hover(MARK_NEAR_RIM)],
+            // A click on a path row's triangle in the Paths & targets tree.
+            "treetoggle" => vec![Step::ClickLeft(MARK_TREE_PATH1)],
+            // A right-click on a path row: its menu.
+            "pathmenu" => vec![
+                Step::Hover(MARK_TREE_PATH1),
+                Step::Click(MARK_TREE_PATH1, egui::PointerButton::Secondary),
+            ],
+            // Program a plate is armed: one click on the plate's face.
+            "plate" => vec![
+                Step::Hover(MARK_NEAR_RIM),
+                Step::Click(MARK_NEAR_RIM, egui::PointerButton::Primary),
+            ],
+            "platemenu" => vec![
+                Step::Hover(MARK_NEAR_RIM),
+                Step::Click(MARK_NEAR_RIM, egui::PointerButton::Secondary),
+            ],
+            // A click selects the path, a slow second click on its name
+            // opens it for typing; Tab renames it and goes to the next.
+            "inlinerename" => vec![
+                Step::ClickName(MARK_TREE_PATH0),
+                Step::Wait(0.7),
+                Step::ClickName(MARK_TREE_PATH0),
+                Step::Wait(0.6),
+                Step::Type("Cut_Front"),
+                Step::Key(egui::Key::Tab, egui::Modifiers::NONE),
+                Step::Wait(0.3),
+                Step::Type("Cut_Back"),
+            ],
+            "inlinebad" => vec![
+                Step::ClickName(MARK_TREE_PATH1),
+                Step::Wait(0.7),
+                Step::ClickName(MARK_TREE_PATH1),
+                Step::Wait(0.6),
+                Step::Type("2nd cut"),
+            ],
+            _ => return None,
+        };
+        Some(Self {
+            steps,
+            next: 0,
+            phase: 0,
+            sent_at: None,
+            at: None,
+            wait_from: None,
+        })
+    }
+
+    /// All events sent and the menu has had time to open (`now`: egui
+    /// time, s).
+    pub(super) fn done(&self, now: f64) -> bool {
+        // Without a clock (no time in the input) there is nothing to wait
+        // on.
+        self.next >= self.steps.len() && self.sent_at.is_none_or(|t| now - t >= MENU_SETTLE_S)
+    }
+}
+
+impl OpenStationApp {
+    /// Feed the next scripted event, once the UI has laid out its target.
+    pub(super) fn demo_pointer_events(&mut self, raw: &mut egui::RawInput) {
+        let before = raw.events.len();
+        self.demo_pointer_step(raw);
+        // The scripted pointer stays where the script put it: the real
+        // mouse, wherever it is on the desktop the window opened on, does
+        // not move it (a move of its own comes last and wins).
+        if raw.events.len() == before
+            && let Some(at) = self.demo_pointer.as_ref().and_then(|d| d.at)
+        {
+            raw.events.push(egui::Event::PointerMoved(at));
+        }
+    }
+
+    fn demo_pointer_step(&mut self, raw: &mut egui::RawInput) {
+        if self.frames < 3 {
+            return;
+        }
+        let Some(d) = self.demo_pointer.as_mut() else {
+            return;
+        };
+        let Some(&step) = d.steps.get(d.next) else {
+            return;
+        };
+        // Steps that need no place on screen.
+        match step {
+            Step::Wait(s) => {
+                let (Some(now), from) = (raw.time, d.wait_from) else {
+                    d.next += 1;
+                    return;
+                };
+                match from {
+                    None => d.wait_from = Some(now),
+                    Some(f) if now - f >= s => {
+                        d.wait_from = None;
+                        d.next += 1;
+                    }
+                    Some(_) => {}
+                }
+                return;
+            }
+            Step::Type(text) => {
+                raw.events.push(egui::Event::Text(text.to_owned()));
+                d.sent_at = raw.time;
+                d.next += 1;
+                return;
+            }
+            Step::Key(key, modifiers) => {
+                let event = |pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                };
+                raw.events.push(event(d.phase == 0));
+                d.sent_at = raw.time;
+                d.phase += 1;
+                if d.phase == 2 {
+                    d.phase = 0;
+                    d.next += 1;
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mark = match step {
+            Step::Hover(m)
+            | Step::Click(m, _)
+            | Step::Drag(m, _)
+            | Step::ClickLeft(m)
+            | Step::ClickName(m) => m,
+            Step::Wait(_) | Step::Type(_) | Step::Key(..) => return,
+        };
+        let Some(rect) = self.marks.get(mark) else {
+            return;
+        };
+        d.sent_at = raw.time;
+        let pos = match step {
+            Step::ClickLeft(_) => egui::pos2(rect.left() + 7.0, rect.center().y),
+            Step::ClickName(_) => egui::pos2(rect.left() + 50.0, rect.center().y),
+            _ => rect.center(),
+        };
+        d.at = Some(match step {
+            Step::Drag(_, to) => self.marks.get(to).map_or(rect.center(), |r| r.center()),
+            _ => pos,
+        });
+        if let Step::Drag(_, to) = step {
+            let Some(end) = self.marks.get(to).map(|r| r.center()) else {
+                return;
+            };
+            let button = |at, pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            match d.phase {
+                0 => raw.events.push(egui::Event::PointerMoved(pos)),
+                1 => raw.events.push(button(pos, true)),
+                p if p < DRAG_FRAMES => {
+                    let u = f32::from(p - 1) / f32::from(DRAG_FRAMES - 2);
+                    raw.events
+                        .push(egui::Event::PointerMoved(pos + (end - pos) * u));
+                }
+                _ => raw.events.push(button(end, false)),
+            }
+            d.phase += 1;
+            if d.phase > DRAG_FRAMES {
+                d.phase = 0;
+                d.next += 1;
+            }
+            return;
+        }
+        match step {
+            Step::Hover(_) => {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                d.next += 1;
+            }
+            Step::Drag(..) | Step::Wait(_) | Step::Type(_) | Step::Key(..) => {}
+            Step::Click(..) | Step::ClickLeft(_) | Step::ClickName(_) => {
+                let button = match step {
+                    Step::Click(_, b) => b,
+                    _ => egui::PointerButton::Primary,
+                };
+                let event = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                match d.phase {
+                    0 => raw.events.push(egui::Event::PointerMoved(pos)),
+                    1 => raw.events.push(event(true)),
+                    _ => raw.events.push(event(false)),
+                }
+                d.phase += 1;
+                if d.phase == 3 {
+                    d.phase = 0;
+                    d.next += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Cut, Copy, Paste and Duplicate in a right-click menu.
+fn clip_items(ui: &mut egui::Ui, cmd: &mut Option<Command>, on: bool) {
+    item(ui, cmd, Command::Cut, tw(W::MenuCut), on);
+    item(ui, cmd, Command::Copy, tw(W::MenuCopy), on);
+    item(ui, cmd, Command::Paste, tw(W::MenuPaste), true);
+    item(ui, cmd, Command::Duplicate, tw(W::MenuDuplicate), on);
+    ui.separator();
+}

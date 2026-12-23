@@ -1,0 +1,1265 @@
+//! The station's tools for AI clients (M8, ADR-013): what an MCP client
+//! — and later the built-in assistant and extensions — can do in
+//! OpenStation, with the user in charge.
+//!
+//! - **Tools** are the engine's commands ([`crate::api`]), each with a
+//!   JSON Schema made from its parameters, plus `view` (a picture of the 3D
+//!   view). Commands that decide what AI clients may do (`mcp.*`) are not
+//!   offered.
+//! - **A change is tried on a copy first** ([`crate::state::AppState::scratch`],
+//!   [`changes`]): what moves, appears or goes is known before anything
+//!   changes. Then the user's [`PermissionMode`] decides: Auto applies it,
+//!   Plan only reports it, Ask waits for the user — a change card in the
+//!   window, a question through the client, or (with neither) a preview
+//!   the client applies with `apply` once the user agrees.
+//! - Opening, saving, importing and exporting (files) always ask.
+//! - **Questions**: a missing required value, or a name that names
+//!   nothing ("table" when the part is `Table_1`), becomes a question for
+//!   the user — through the client when it can ask, in the window, or as
+//!   text for the client's model.
+//! - **Resources** describe the station; **prompts** are workflows.
+
+pub mod changes;
+pub mod fuzzy;
+
+pub use changes::{Changes, Preview, Snapshot};
+
+use crate::api::{self, ApiError, Call, Ctx, Kind, Outcome, Param, Spec};
+use crate::hook::AppAutomation;
+use crate::settings::PermissionMode;
+use crate::state::AppState;
+use mcp::{Map, Question, ServerInfo, ToolCall, ToolReply, ToolResult, Value, json};
+use station_model::scene::{ObjectKind, Pose};
+
+/// How to work in a station: the server's instructions for the client's
+/// model.
+pub const PRIMER: &str = include_str!("agent/primer.md");
+
+/// The tool that takes a picture of the 3D view.
+pub const VIEW_TOOL: &str = "view";
+
+/// Most names offered as choices in a question.
+const MAX_CHOICES: usize = 40;
+
+/// Who the server is.
+#[must_use]
+pub fn info() -> ServerInfo {
+    ServerInfo {
+        name: "openstation".to_owned(),
+        title: "OpenStation".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        description: "Robot programming and simulation workbench for ABB robots (RAPID): \
+                      stations, parts, targets, paths, simulation"
+            .to_owned(),
+        instructions: PRIMER.to_owned(),
+    }
+}
+
+/// The tool name of an engine command (`target.spin` → `target_spin`).
+#[must_use]
+pub fn tool_name(command: &str) -> String {
+    command.replace(['.', '-'], "_")
+}
+
+/// Commands no AI client may run: they decide what AI clients may do
+/// (`mcp.*`) or what the assistant costs and where it goes (`ai.*`).
+fn hidden(command: &str) -> bool {
+    command.starts_with("mcp.") || command.starts_with("ai.")
+}
+
+/// Commands that read or write files or replace the station: the user is
+/// asked in every mode, and they are not tried on a copy.
+#[must_use]
+pub fn always_asks(command: &str) -> bool {
+    matches!(
+        command,
+        "open"
+            | "save"
+            | "import"
+            | "station.new"
+            | "export.backup"
+            | "export.program"
+            | "export.geometry"
+            | "measure.export"
+    )
+}
+
+fn destructive(command: &str) -> bool {
+    command.contains("delete")
+        || command.contains("uncall")
+        || matches!(command, "open" | "station.new")
+}
+
+/// The engine command a tool runs.
+#[must_use]
+pub fn spec_of(tool: &str) -> Option<&'static Spec> {
+    api::specs()
+        .iter()
+        .find(|s| !hidden(s.name) && tool_name(s.name) == tool)
+}
+
+fn title(command: &str) -> String {
+    let words = command.replace(['.', '-', '_'], " ");
+    let mut c = words.chars();
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
+}
+
+fn kind_note(k: Kind) -> &'static str {
+    match k {
+        Kind::Targets => {
+            " — targets: names separated by commas (* wildcards), @sel (what is selected), @all, \
+             path:Name (a path's targets), wobj:Name (a work object's targets)"
+        }
+        Kind::Paths => {
+            " — paths (a backup's routines): names separated by commas (* wildcards), @sel, @all, \
+             using:Target"
+        }
+        Kind::Moves => " — moves: Path:1-3,5 (1-based positions), Path:*, @sel",
+        Kind::Objects => {
+            " — parts and work objects: names separated by commas (* wildcards), @sel, @all"
+        }
+        Kind::Frame => {
+            " — a frame: world, wobj, own, a target, work object or part, or Part.top / \
+             Part.bottom / Part.+x / Part.-x / Part.+y / Part.-y / Part.center / Part.largest"
+        }
+        Kind::File => " — a file path",
+        Kind::Vec3 => " — [x, y, z]",
+        _ => "",
+    }
+}
+
+fn param_schema(p: &Param) -> Value {
+    let mut v = match p.kind {
+        Kind::Number => json!({"type": "number"}),
+        Kind::Integer => json!({"type": "integer"}),
+        Kind::Bool => json!({"type": "boolean"}),
+        Kind::Choice(words) => json!({"type": "string", "enum": words}),
+        Kind::Vec3 => {
+            json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3})
+        }
+        _ => json!({"type": "string"}),
+    };
+    v["description"] = json!(format!("{}{}", p.help, kind_note(p.kind)));
+    v
+}
+
+/// What every tool returns as structured content.
+fn output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "command": {"type": "string"},
+            "message": {"type": "string"},
+            "rows": {"type": "array", "items": {"type": "string"}},
+            "changes": {"type": "array", "items": {"type": "string"}},
+            "applied": {"type": "boolean"},
+            "preview": {"type": "string"}
+        },
+        "required": ["ok", "message"]
+    })
+}
+
+fn tool_of(s: &Spec) -> Value {
+    let mut props = Map::new();
+    let mut required = Vec::new();
+    for p in s.params {
+        props.insert(p.key.to_owned(), param_schema(p));
+        if p.required {
+            required.push(p.key);
+        }
+    }
+    let mut schema = json!({"type": "object", "properties": props, "additionalProperties": false});
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    let mut desc = format!("{} (OpenStation command `{}`).", s.summary, s.name);
+    if always_asks(s.name) {
+        desc.push_str(" It works with files: the user is always asked first.");
+    } else if s.edits {
+        desc.push_str(
+            " It changes the station (one undo step): tried on a copy first; in the user's Ask \
+             mode it waits for their approval.",
+        );
+    }
+    let read_only = !s.edits && !always_asks(s.name);
+    json!({
+        "name": tool_name(s.name),
+        "title": title(s.name),
+        "description": desc,
+        "inputSchema": schema,
+        "outputSchema": output_schema(),
+        "annotations": {
+            "title": title(s.name),
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive(s.name),
+            "idempotentHint": read_only,
+            "openWorldHint": false
+        }
+    })
+}
+
+fn view_tool() -> Value {
+    json!({
+        "name": VIEW_TOOL,
+        "title": "View the station",
+        "description": "A picture (PNG) of OpenStation's 3D view — as it is, from a named side, \
+                        or fitted to things — to check your work. Needs the OpenStation window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view": {"type": "string", "enum": ["current", "iso", "top", "front", "back", "left", "right"], "description": "from where (default: as it is)"},
+                "fit": {"type": "string", "description": "names of things to fit in the picture, comma separated (default: as it is)"}
+            },
+            "additionalProperties": false
+        },
+        "annotations": {"title": "View the station", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+    })
+}
+
+/// Every tool, in a fixed order: the engine's commands as `help` lists
+/// them, then `view`.
+#[must_use]
+pub fn tools() -> Vec<Value> {
+    let mut out: Vec<Value> = api::specs()
+        .iter()
+        .filter(|s| !hidden(s.name))
+        .map(tool_of)
+        .collect();
+    out.push(view_tool());
+    out
+}
+
+/// An argument's value as command text (lists joined with commas).
+fn value_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Array(items) => items
+            .iter()
+            .map(value_text)
+            .collect::<Option<Vec<String>>>()
+            .map(|v| v.join(",")),
+        Value::Null => Some(String::new()),
+        Value::Object(_) => None,
+    }
+}
+
+/// The engine call a tool call makes.
+fn to_call(spec: &Spec, args: &Map<String, Value>) -> Result<Call, String> {
+    let mut call = Call::new(spec.name);
+    for (k, v) in args {
+        let Some(p) = spec.params.iter().find(|p| p.key.eq_ignore_ascii_case(k)) else {
+            let keys: Vec<&str> = spec.params.iter().map(|p| p.key).collect();
+            return Err(if keys.is_empty() {
+                format!("{} takes no arguments ({k})", tool_name(spec.name))
+            } else {
+                format!(
+                    "{} has no argument {k} (it takes {})",
+                    tool_name(spec.name),
+                    keys.join(", ")
+                )
+            });
+        };
+        let text = value_text(v)
+            .ok_or_else(|| format!("{k}: give a string, a number, true/false or a list"))?;
+        if !text.trim().is_empty() {
+            call = call.with(p.key, text);
+        }
+    }
+    Ok(call)
+}
+
+/// What the caller needs to know about the user's side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Env {
+    /// What may happen without asking.
+    pub mode: PermissionMode,
+    /// The OpenStation window is open: it can show cards and questions
+    /// and take pictures.
+    pub window: bool,
+}
+
+/// A change the user decides on (the window shows it as a card).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Approval {
+    /// The command.
+    pub call: Call,
+    /// What it does (tried on a copy), or the command itself for a file
+    /// command.
+    pub rows: Vec<String>,
+    /// Where moved or new things end up.
+    pub poses: Vec<Pose>,
+    /// A file command (not tried on a copy).
+    pub files: bool,
+    /// Who asks.
+    pub client: String,
+}
+
+/// What to do with a tool call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Next {
+    /// Answer now.
+    Reply(ToolReply),
+    /// Run the command now (where commands are shown) and answer with
+    /// what it did ([`result_of`]).
+    Run {
+        /// The command.
+        call: Call,
+        /// What it changes (tried on a copy).
+        changes: Vec<String>,
+    },
+    /// The user decides first: a change card in the window.
+    Approve(Approval),
+    /// Questions for the user in the window; the call comes again with
+    /// the answers in [`ToolCall::answers`].
+    AskHere {
+        /// The questions.
+        questions: Vec<Question>,
+        /// The call to make again.
+        tool: ToolCall,
+    },
+    /// A picture of the 3D view, from a side (`current`, `iso`, `top` …)
+    /// and fitted to things.
+    Capture {
+        /// From where.
+        view: String,
+        /// What to fit.
+        fit: Option<String>,
+    },
+}
+
+/// The answer to a tool call: what to do next.
+pub fn call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next {
+    if tc.name == VIEW_TOOL {
+        if !env.window {
+            return reply_error(
+                "The 3D view needs the OpenStation window: open OpenStation and turn on MCP in \
+                 Preferences (AI applications). Use overview and describe meanwhile.",
+            );
+        }
+        return Next::Capture {
+            view: tc
+                .arguments
+                .get("view")
+                .and_then(Value::as_str)
+                .unwrap_or("current")
+                .to_owned(),
+            fit: tc
+                .arguments
+                .get("fit")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned),
+        };
+    }
+    let Some(spec) = spec_of(&tc.name) else {
+        return Next::Reply(ToolReply::Unknown);
+    };
+    let mut call = match to_call(spec, &tc.arguments) {
+        Ok(c) => c,
+        Err(e) => return reply_error(e),
+    };
+    if let Err(why) = take_answers(&mut call, tc) {
+        return Next::Reply(ToolReply::Done(said(
+            &call,
+            false,
+            &format!("{why}; nothing was done."),
+            &[],
+            &[],
+        )));
+    }
+    // A required value missing: ask for it.
+    let missing: Vec<Question> = spec
+        .params
+        .iter()
+        .filter(|p| p.required && call.get(p.key).is_none_or(|v| v.trim().is_empty()))
+        .map(|p| missing_question(&app.state, spec, p))
+        .collect();
+    if !missing.is_empty() {
+        return deliver(env, tc, missing);
+    }
+    if always_asks(spec.name) {
+        return file_command(app, env, tc, call);
+    }
+    if !spec.edits {
+        return Next::Run {
+            call,
+            changes: Vec::new(),
+        };
+    }
+    // `apply` of a preview the client was given: the client's call is the
+    // user's consent (headless, Ask mode without questions).
+    if spec.name == "apply" && !env.window && env.mode != PermissionMode::Plan {
+        return Next::Run {
+            call,
+            changes: Vec::new(),
+        };
+    }
+    // Try it on a copy.
+    let changes = match try_on_copy(app, &call) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(name) = e.unknown.as_deref()
+                && let Some(q) = pick_question(&app.state, spec, &call, name)
+            {
+                return deliver(env, tc, vec![q]);
+            }
+            return Next::Reply(ToolReply::Done(said(
+                &call,
+                false,
+                &format!("{}: {}", call.name, e.message),
+                &[],
+                &[],
+            )));
+        }
+    };
+    if changes.is_empty() {
+        // Nothing changes (a check, a selection): run it.
+        return Next::Run {
+            call,
+            changes: Vec::new(),
+        };
+    }
+    decide(app, env, tc, call, changes.rows, changes.poses, false)
+}
+
+/// Plan, Auto or Ask for a change known by its rows.
+fn decide(
+    app: &mut AppAutomation,
+    env: &Env,
+    tc: &ToolCall,
+    call: Call,
+    rows: Vec<String>,
+    poses: Vec<Pose>,
+    files: bool,
+) -> Next {
+    match env.mode {
+        PermissionMode::Plan => Next::Reply(ToolReply::Done(
+            said(
+                &call,
+                true,
+                "Plan mode: not applied (the user decides). It would:",
+                &[],
+                &rows,
+            )
+            .with_structured(json!({
+                "ok": true,
+                "command": call.to_text(),
+                "message": "Plan mode: not applied",
+                "changes": rows,
+                "applied": false
+            })),
+        )),
+        PermissionMode::Auto if !files => Next::Run {
+            call,
+            changes: rows,
+        },
+        _ => {
+            if let Some(a) = tc.accepted("approve") {
+                let yes = match a.get("approve") {
+                    Some(Value::String(s)) => s.eq_ignore_ascii_case("apply"),
+                    Some(Value::Bool(b)) => *b,
+                    _ => false,
+                };
+                return if yes {
+                    Next::Run {
+                        call,
+                        changes: rows,
+                    }
+                } else {
+                    skipped(&call)
+                };
+            }
+            if tc.refused("approve") {
+                return skipped(&call);
+            }
+            if env.window {
+                return Next::Approve(Approval {
+                    call,
+                    rows,
+                    poses,
+                    files,
+                    client: tc.client.clone(),
+                });
+            }
+            if tc.can_ask {
+                return Next::Reply(ToolReply::Ask(vec![approve_question(tc, &call, &rows)]));
+            }
+            // No way to ask: keep it for `apply`.
+            let id = store_preview(app, call.clone(), rows.clone());
+            Next::Reply(ToolReply::Done(
+                said(
+                    &call,
+                    true,
+                    &format!(
+                        "Not applied yet: the user approves changes (Ask mode). Show the user \
+                         what it would do; when they agree, call apply with id={id}. It would:"
+                    ),
+                    &[],
+                    &rows,
+                )
+                .with_structured(json!({
+                    "ok": true,
+                    "command": call.to_text(),
+                    "message": "waiting for the user's approval",
+                    "changes": rows,
+                    "applied": false,
+                    "preview": id
+                })),
+            ))
+        }
+    }
+}
+
+fn file_command(app: &mut AppAutomation, env: &Env, tc: &ToolCall, call: Call) -> Next {
+    if env.mode == PermissionMode::Plan {
+        return Next::Reply(ToolReply::Done(said(
+            &call,
+            true,
+            "Plan mode: not run (it works with files).",
+            &[],
+            &[call.to_text()],
+        )));
+    }
+    let rows = vec![format!("run {}", call.to_text())];
+    decide(app, env, tc, call, rows, Vec::new(), true)
+}
+
+/// The answer when the user skipped a change.
+#[must_use]
+pub fn skipped_result(call: &Call) -> ToolResult {
+    said(
+        call,
+        true,
+        "The user chose not to apply it; nothing changed.",
+        &[],
+        &[],
+    )
+    .with_structured(json!({
+        "ok": true,
+        "command": call.to_text(),
+        "message": "skipped by the user",
+        "applied": false
+    }))
+}
+
+fn skipped(call: &Call) -> Next {
+    Next::Reply(ToolReply::Done(skipped_result(call)))
+}
+
+fn reply_error(text: impl Into<String>) -> Next {
+    let text = text.into();
+    Next::Reply(ToolReply::Done(
+        ToolResult::error(text.clone()).with_structured(json!({"ok": false, "message": text})),
+    ))
+}
+
+/// Questions: through the client, in the window, or as text.
+fn deliver(env: &Env, tc: &ToolCall, questions: Vec<Question>) -> Next {
+    if tc.can_ask {
+        return Next::Reply(ToolReply::Ask(questions));
+    }
+    if env.window {
+        return Next::AskHere {
+            questions,
+            tool: tc.clone(),
+        };
+    }
+    let mut text = String::from(
+        "The user's input is needed first. Ask the user, then call again with the answer as the \
+         argument:",
+    );
+    for q in &questions {
+        text.push_str("\n- ");
+        text.push_str(&q.message);
+        if let Some(props) = q.schema.get("properties").and_then(Value::as_object) {
+            for v in props.values() {
+                if let Some(e) = v.get("enum").and_then(Value::as_array) {
+                    let words: Vec<&str> = e.iter().filter_map(Value::as_str).collect();
+                    text.push_str(&format!(" (one of: {})", words.join(", ")));
+                }
+            }
+        }
+    }
+    reply_error(text)
+}
+
+/// Keep a change tried on a copy for `apply`: its id (`p1`, `p2` …).
+pub fn store_preview(app: &mut AppAutomation, call: Call, rows: Vec<String>) -> String {
+    let n = app
+        .previews
+        .iter()
+        .filter_map(|p| p.id.strip_prefix('p').and_then(|d| d.parse::<u32>().ok()))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let id = format!("p{n}");
+    app.previews.push(Preview {
+        id: id.clone(),
+        call,
+        fingerprint: Snapshot::take(&app.state).fingerprint(),
+        rows,
+    });
+    // A few are enough: the oldest go.
+    if app.previews.len() > 32 {
+        app.previews.remove(0);
+    }
+    id
+}
+
+/// Run a command on a copy of the station: what it changes.
+///
+/// # Errors
+/// Why the command cannot run (nothing changed anywhere).
+pub fn try_on_copy(app: &AppAutomation, call: &Call) -> Result<Changes, ApiError> {
+    let before = Snapshot::take(&app.state);
+    let mut copy = AppAutomation::new(app.state.scratch());
+    copy.clip.clone_from(&app.clip);
+    copy.templates.clone_from(&app.templates);
+    copy.previews.clone_from(&app.previews);
+    let mut ctx = Ctx {
+        app: &mut copy,
+        settings: None,
+    };
+    api::run(&mut ctx, call)?;
+    Ok(before.diff(&Snapshot::take(&copy.state)))
+}
+
+/// Run a command now and say what it did (headless; the window runs its
+/// own way and calls [`result_of`]).
+pub fn run_live(app: &mut AppAutomation, call: &Call, changes: &[String]) -> ToolResult {
+    let mut ctx = Ctx {
+        app,
+        settings: None,
+    };
+    let r = api::run(&mut ctx, call);
+    result_of(call, &r, changes)
+}
+
+/// A command's outcome as a tool result.
+#[must_use]
+pub fn result_of(call: &Call, r: &Result<Outcome, ApiError>, changes: &[String]) -> ToolResult {
+    match r {
+        Ok(o) => said(call, true, &o.message, &o.rows, changes).with_structured(json!({
+            "ok": true,
+            "command": call.to_text(),
+            "message": o.message,
+            "rows": o.rows,
+            "changes": changes,
+            "applied": !changes.is_empty()
+        })),
+        Err(e) => said(
+            call,
+            false,
+            &format!("{}: {}", call.name, e.message),
+            &[],
+            &[],
+        ),
+    }
+}
+
+/// Text (and structured content) of an answer.
+fn said(call: &Call, ok: bool, message: &str, rows: &[String], changes: &[String]) -> ToolResult {
+    let mut text = message.to_owned();
+    for r in rows {
+        text.push('\n');
+        text.push_str(r);
+    }
+    if !changes.is_empty() {
+        if !rows.is_empty() || !message.ends_with(':') {
+            text.push_str("\nChanges:");
+        }
+        for c in changes {
+            text.push_str("\n- ");
+            text.push_str(c);
+        }
+    }
+    let base = if ok {
+        ToolResult::text(text)
+    } else {
+        ToolResult::error(text)
+    };
+    base.with_structured(json!({
+        "ok": ok,
+        "command": call.to_text(),
+        "message": message,
+        "rows": rows,
+        "changes": changes
+    }))
+}
+
+/// Put the user's answers into the call (`arg:<key>` a missing value,
+/// `pick:<key>:<name>` which thing a name meant).
+fn take_answers(call: &mut Call, tc: &ToolCall) -> Result<(), String> {
+    let keys: Vec<String> = tc.answers.keys().cloned().collect();
+    for key in keys {
+        if let Some(param) = key.strip_prefix("arg:") {
+            if tc.refused(&key) {
+                return Err(format!("the user did not give {param}"));
+            }
+            if let Some(v) = tc
+                .accepted(&key)
+                .and_then(|c| c.get(param))
+                .and_then(value_text)
+                .filter(|v| !v.trim().is_empty())
+            {
+                *call = call.clone().with(param, v);
+            }
+        } else if let Some(rest) = key.strip_prefix("pick:") {
+            if tc.refused(&key) {
+                return Err("the user did not say which thing was meant".to_owned());
+            }
+            let Some((param, unknown)) = rest.split_once(':') else {
+                continue;
+            };
+            if let Some(choice) = tc
+                .accepted(&key)
+                .and_then(|c| c.get("choice"))
+                .and_then(Value::as_str)
+                && let Some(old) = call.get(param).map(str::to_owned)
+            {
+                let fixed: Vec<String> = old
+                    .split(',')
+                    .map(|e| {
+                        let t = e.trim();
+                        if t.eq_ignore_ascii_case(unknown) {
+                            choice.to_owned()
+                        } else if let Some(rest) = t
+                            .get(..unknown.len())
+                            .filter(|head| head.eq_ignore_ascii_case(unknown))
+                            .and_then(|_| t.get(unknown.len()..))
+                            .filter(|r| r.starts_with('.'))
+                        {
+                            format!("{choice}{rest}")
+                        } else {
+                            t.to_owned()
+                        }
+                    })
+                    .collect();
+                *call = call.clone().with(param, fixed.join(","));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Names the user can choose from for a value of `kind`.
+fn names_for(s: &AppState, kind: Kind) -> Vec<String> {
+    let objects = || {
+        s.station
+            .objects()
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.kind,
+                    ObjectKind::Part
+                        | ObjectKind::Fixture
+                        | ObjectKind::Obstacle
+                        | ObjectKind::WorkObject
+                )
+            })
+            .map(|o| o.name.clone())
+            .collect::<Vec<String>>()
+    };
+    match kind {
+        Kind::Targets => match &s.cell {
+            Some(c) => c.build.targets.iter().map(|t| t.name.clone()).collect(),
+            None => s.station.targets().iter().map(|t| t.name.clone()).collect(),
+        },
+        Kind::Paths => match &s.cell {
+            Some(c) => c.build.routines.iter().map(|r| r.name.clone()).collect(),
+            None => s.program.paths.iter().map(|p| p.name.clone()).collect(),
+        },
+        Kind::Objects => objects(),
+        Kind::Frame => {
+            let mut v = vec!["world".to_owned()];
+            if let Some(c) = &s.cell {
+                v.extend(c.build.frames.iter().map(|f| f.name.clone()));
+            }
+            for o in s.station.objects() {
+                match o.kind {
+                    ObjectKind::WorkObject => v.push(o.name.clone()),
+                    ObjectKind::Part | ObjectKind::Fixture | ObjectKind::Obstacle => {
+                        v.push(o.name.clone());
+                        v.push(format!("{}.top", o.name));
+                    }
+                    _ => {}
+                }
+            }
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn missing_question(s: &AppState, spec: &Spec, p: &Param) -> Question {
+    let mut prop = match p.kind {
+        Kind::Choice(words) => json!({"type": "string", "enum": words}),
+        Kind::Number => json!({"type": "number"}),
+        Kind::Integer => json!({"type": "integer"}),
+        Kind::Bool => json!({"type": "boolean"}),
+        k => {
+            let names = names_for(s, k);
+            if !names.is_empty() && names.len() <= MAX_CHOICES {
+                json!({"type": "string", "enum": names})
+            } else {
+                json!({"type": "string"})
+            }
+        }
+    };
+    prop["title"] = json!(p.key);
+    prop["description"] = json!(format!("{}{}", p.help, kind_note(p.kind)));
+    Question {
+        key: format!("arg:{}", p.key),
+        message: format!("{} needs {}: {}?", title(spec.name), p.key, p.help),
+        schema: json!({"type": "object", "properties": {p.key: prop}, "required": [p.key]}),
+    }
+}
+
+/// "There is nothing named X: which did you mean?" — when something is
+/// named like it.
+fn pick_question(s: &AppState, spec: &Spec, call: &Call, unknown: &str) -> Option<Question> {
+    let param = call.args.iter().rev().find(|(_, v)| {
+        v.split(',').any(|e| {
+            let e = e.trim();
+            e.eq_ignore_ascii_case(unknown)
+                || e.get(..unknown.len())
+                    .is_some_and(|h| h.eq_ignore_ascii_case(unknown))
+                    && e.get(unknown.len()..).is_some_and(|r| r.starts_with('.'))
+        })
+    })?;
+    let kind = spec
+        .params
+        .iter()
+        .find(|p| p.key.eq_ignore_ascii_case(&param.0))
+        .map(|p| p.kind);
+    let filter = match kind {
+        Some(Kind::Targets) => Some("targets"),
+        Some(Kind::Paths) => Some("paths"),
+        Some(Kind::Objects) => Some("parts"),
+        _ => None,
+    };
+    let found = fuzzy::rank(s, unknown, filter);
+    if found.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = found.iter().take(6).map(|c| c.name.clone()).collect();
+    Some(Question {
+        key: format!("pick:{}:{unknown}", param.0),
+        message: format!(
+            "There is nothing named \"{unknown}\" in the station. Which did you mean?"
+        ),
+        schema: json!({
+            "type": "object",
+            "properties": {"choice": {"type": "string", "enum": names, "title": "Meant", "default": names[0]}},
+            "required": ["choice"]
+        }),
+    })
+}
+
+fn approve_question(tc: &ToolCall, call: &Call, rows: &[String]) -> Question {
+    let who = if tc.client.is_empty() {
+        "The AI client"
+    } else {
+        tc.client.as_str()
+    };
+    let mut msg = format!("{who} wants to run `{}`. It would:", call.to_text());
+    for r in rows.iter().take(8) {
+        msg.push_str("\n• ");
+        msg.push_str(r);
+    }
+    if rows.len() > 8 {
+        msg.push_str(&format!("\n… and {} more", rows.len() - 8));
+    }
+    Question {
+        key: "approve".to_owned(),
+        message: msg,
+        schema: json!({
+            "type": "object",
+            "properties": {"approve": {"type": "string", "enum": ["Apply", "Skip"], "default": "Apply", "title": "Apply this change?"}},
+            "required": ["approve"]
+        }),
+    }
+}
+
+// ---- Resources and prompts -------------------------------------------------
+
+/// The resources: the station's overview, the selection, the guide and
+/// the commands.
+#[must_use]
+pub fn resources() -> Vec<Value> {
+    vec![
+        json!({"uri": "openstation://station/overview", "name": "overview", "title": "The station", "description": "Robot, parts with sizes and top faces, work objects, paths, targets, the selection", "mimeType": "text/plain"}),
+        json!({"uri": "openstation://guide", "name": "guide", "title": "How to work in a station", "description": "Units, frames, the way to change things, moving programs", "mimeType": "text/markdown"}),
+        json!({"uri": "openstation://commands", "name": "commands", "title": "Every command", "description": "OpenStation's commands, one line each", "mimeType": "text/plain"}),
+    ]
+}
+
+/// The resource templates: one thing described, one RAPID module.
+#[must_use]
+pub fn resource_templates() -> Vec<Value> {
+    vec![
+        json!({"uriTemplate": "openstation://describe/{name}", "name": "describe", "title": "One thing in detail", "description": "A part's faces and holes, a path's moves, a target's users", "mimeType": "text/plain"}),
+        json!({"uriTemplate": "openstation://rapid/{module}", "name": "rapid", "title": "RAPID", "description": "The station program's RAPID (module=program) or a backup module", "mimeType": "text/plain"}),
+    ]
+}
+
+/// A resource's contents.
+pub fn read_resource(app: &mut AppAutomation, uri: &str) -> Option<Vec<Value>> {
+    let text = |t: String, mime: &str| Some(vec![json!({"uri": uri, "mimeType": mime, "text": t})]);
+    let run = |app: &mut AppAutomation, line: Call| -> Option<String> {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        api::run(&mut ctx, &line).ok().map(|o| {
+            let mut s = o.message;
+            for r in o.rows {
+                s.push('\n');
+                s.push_str(&r);
+            }
+            s
+        })
+    };
+    match uri {
+        "openstation://station/overview" => text(run(app, Call::new("overview"))?, "text/plain"),
+        "openstation://guide" => text(PRIMER.to_owned(), "text/markdown"),
+        "openstation://commands" => text(run(app, Call::new("help"))?, "text/plain"),
+        _ => {
+            if let Some(name) = uri.strip_prefix("openstation://describe/") {
+                let name = percent_decode(name);
+                return text(
+                    run(app, Call::new("describe").with("name", name))?,
+                    "text/plain",
+                );
+            }
+            if let Some(m) = uri.strip_prefix("openstation://rapid/") {
+                let m = percent_decode(m);
+                let call = if m.eq_ignore_ascii_case("program") || app.state.cell.is_none() {
+                    Call::new("rapid.read")
+                } else {
+                    Call::new("rapid.read").with("module", m)
+                };
+                let mut ctx = Ctx {
+                    app,
+                    settings: None,
+                };
+                let o = api::run(&mut ctx, &call).ok()?;
+                return text(o.rows.join("\n"), "text/plain");
+            }
+            None
+        }
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The prompts: workflows a client can start.
+#[must_use]
+pub fn prompts() -> Vec<Value> {
+    vec![
+        json!({"name": "align_program_to_fixture", "title": "Put a program on a fixture", "description": "Align a path onto a face of a part (the top by default), with an offset, then check and give the RAPID", "arguments": [
+            {"name": "path", "description": "the path (a backup's routine)", "required": true},
+            {"name": "fixture", "description": "the part or fixture to put it on", "required": true},
+            {"name": "offset_mm", "description": "how far above the face, mm (default 0)", "required": false}
+        ]}),
+        json!({"name": "program_plate", "title": "Program a plate", "description": "Outline and holes of a plate's face, holes first, with the plate process", "arguments": [
+            {"name": "part", "description": "the plate", "required": true}
+        ]}),
+        json!({"name": "check_and_fix_reach", "title": "Check reach and fix configurations", "description": "Simulate, check reach and configurations, and apply the suggestions the user approves", "arguments": []}),
+        json!({"name": "write_program", "title": "Write a program", "description": "Make targets and paths for a task described in words, then give the RAPID", "arguments": [
+            {"name": "task", "description": "what the robot should do", "required": true}
+        ]}),
+    ]
+}
+
+/// A prompt's messages.
+///
+/// # Errors
+/// No such prompt, or a required argument missing.
+pub fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
+    let arg = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let need = |k: &str| arg(k).ok_or_else(|| format!("{name} needs {k}"));
+    let text = match name {
+        "align_program_to_fixture" => {
+            let path = need("path")?;
+            let fixture = need("fixture")?;
+            let offset = arg("offset_mm").unwrap_or("0");
+            format!(
+                "Put the robot program {path} onto the top of {fixture}, {offset} mm above the face.\n\
+                 1. Call overview, then find for \"{path}\" and \"{fixture}\" to be sure which path and part are meant; if two could be meant, ask me.\n\
+                 2. Call describe for both: the path's moves and work object, the part's faces (the top face frame is {fixture}.top).\n\
+                 3. Call align with paths={path} to={fixture}.top offset={offset}, and from= the work object the path's targets are in (or world) so the program stays right side up. It is tried on a copy first and I approve it.\n\
+                 4. Call program_check, simulate and reach_check, and tell me about anything the robot cannot reach.\n\
+                 5. Show me the RAPID (rapid_read) and say what moved, by how much."
+            )
+        }
+        "program_plate" => {
+            let part = need("part")?;
+            format!(
+                "Program the plate {part}.\n\
+                 1. Call describe for {part}: its faces and exact holes.\n\
+                 2. Call plate_program for {part} (outline and holes, holes first). It is tried on a copy first and I approve it.\n\
+                 3. Call simulate and reach_check; report problems.\n\
+                 4. Show me the new path and its RAPID."
+            )
+        }
+        "check_and_fix_reach" => "Check that the robot can run the program.\n\
+             1. Call simulate, then reach_check.\n\
+             2. If configurations are suggested, explain them and call reach_check with apply=true (I approve it). With a backup open, use autoconf for the routine.\n\
+             3. Simulate again and tell me the result."
+            .to_owned(),
+        "write_program" => {
+            let task = need("task")?;
+            format!(
+                "Write a robot program for this task: {task}\n\
+                 1. Call overview to see the robot, parts and work objects.\n\
+                 2. Plan the targets (positions in mm, the tool's Z into the surface) and the paths; ask me what is unclear.\n\
+                 3. Create targets (target_create), a path (path_new) and its moves (path_add), one step at a time; I approve each change.\n\
+                 4. Call program_check, simulate and reach_check.\n\
+                 5. Show me the RAPID (rapid_read)."
+            )
+        }
+        _ => return Err(format!("there is no prompt {name}")),
+    };
+    Ok(json!({
+        "description": name,
+        "messages": [{"role": "user", "content": {"type": "text", "text": text}}]
+    }))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn tc(name: &str, args: Value) -> ToolCall {
+        ToolCall {
+            name: name.to_owned(),
+            arguments: args.as_object().cloned().unwrap_or_default(),
+            answers: Map::new(),
+            can_ask: false,
+            client: "test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn every_command_is_a_tool_with_a_valid_name_and_schema() {
+        let tools = tools();
+        let mut seen = std::collections::HashSet::new();
+        for t in &tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(seen.insert(name.to_owned()), "{name} twice");
+            assert!(
+                name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "{name}"
+            );
+            assert!(name.len() <= 64);
+            assert_eq!(t["inputSchema"]["type"], "object");
+        }
+        assert!(seen.contains("align") && seen.contains("target_spin") && seen.contains("view"));
+        assert!(!seen.iter().any(|n| n.starts_with("mcp_")));
+        assert_eq!(
+            spec_of("path_from_targets").unwrap().name,
+            "path.from-targets"
+        );
+    }
+
+    #[test]
+    fn modes_decide_and_names_become_questions() {
+        let mut app = AppAutomation::new(AppState::demo());
+        let auto = Env {
+            mode: PermissionMode::Auto,
+            window: false,
+        };
+        // A read command runs.
+        assert!(matches!(
+            call(&mut app, &auto, &tc("overview", json!({}))),
+            Next::Run { .. }
+        ));
+        // A change in Auto mode runs, with what it changes.
+        let n = call(
+            &mut app,
+            &auto,
+            &tc("move", json!({"paths": "Path_10", "d": [0, 0, 50]})),
+        );
+        let Next::Run { call: c, changes } = n else {
+            panic!("{n:?}")
+        };
+        assert_eq!(c.get("d"), Some("0,0,50"));
+        assert!(
+            changes[0].contains("move by (0.0, 0.0, 50.0) mm"),
+            "{changes:?}"
+        );
+        // Plan: reported only.
+        let plan = Env {
+            mode: PermissionMode::Plan,
+            window: false,
+        };
+        let n = call(
+            &mut app,
+            &plan,
+            &tc("move", json!({"paths": "Path_10", "d": [0, 0, 50]})),
+        );
+        let Next::Reply(ToolReply::Done(r)) = n else {
+            panic!()
+        };
+        assert_eq!(r.structured.unwrap()["applied"], false);
+        // Ask, no window, no questions: a preview for `apply`.
+        let ask = Env {
+            mode: PermissionMode::Ask,
+            window: false,
+        };
+        let n = call(
+            &mut app,
+            &ask,
+            &tc("move", json!({"paths": "Path_10", "d": [0, 0, 50]})),
+        );
+        let Next::Reply(ToolReply::Done(r)) = n else {
+            panic!()
+        };
+        assert_eq!(r.structured.unwrap()["preview"], "p1");
+        assert_eq!(app.previews.len(), 1);
+        // Ask with a client that can ask: an approval question; the answer
+        // runs it.
+        let mut t = tc("move", json!({"paths": "Path_10", "d": [0, 0, 50]}));
+        t.can_ask = true;
+        let Next::Reply(ToolReply::Ask(q)) = call(&mut app, &ask, &t) else {
+            panic!()
+        };
+        assert_eq!(q[0].key, "approve");
+        t.answers.insert(
+            "approve".into(),
+            json!({"action": "accept", "content": {"approve": "Apply"}}),
+        );
+        assert!(matches!(call(&mut app, &ask, &t), Next::Run { .. }));
+        // In the window: a change card.
+        let win = Env {
+            mode: PermissionMode::Ask,
+            window: true,
+        };
+        assert!(matches!(
+            call(
+                &mut app,
+                &win,
+                &tc("move", json!({"paths": "Path_10", "d": [0, 0, 50]}))
+            ),
+            Next::Approve(_)
+        ));
+        // A name like a thing becomes "which did you mean?"; the answer
+        // fixes the call (and keeps the face).
+        let mut t = tc(
+            "align",
+            json!({"paths": "Path_10", "to": "tabel.top", "offset": 50}),
+        );
+        t.can_ask = true;
+        let Next::Reply(ToolReply::Ask(q)) = call(&mut app, &auto, &t) else {
+            panic!()
+        };
+        assert_eq!(q[0].key, "pick:to:tabel");
+        assert_eq!(q[0].schema["properties"]["choice"]["enum"][0], "Table");
+        t.answers.insert(
+            q[0].key.clone(),
+            json!({"action": "accept", "content": {"choice": "Table"}}),
+        );
+        let Next::Run { call: c, .. } = call(&mut app, &auto, &t) else {
+            panic!()
+        };
+        assert_eq!(c.get("to"), Some("Table.top"));
+        // A missing required value: asked (here as text: no client
+        // questions, no window).
+        let n = call(&mut app, &auto, &tc("align", json!({"paths": "Path_10"})));
+        let Next::Reply(ToolReply::Done(r)) = n else {
+            panic!()
+        };
+        assert!(r.is_error);
+        // Files always ask; view needs the window; unknown tools are unknown.
+        assert!(matches!(
+            call(&mut app, &win, &tc("save", json!({"path": "x.ostation"}))),
+            Next::Approve(Approval { files: true, .. })
+        ));
+        let auto_win = Env {
+            mode: PermissionMode::Auto,
+            window: true,
+        };
+        assert!(matches!(
+            call(
+                &mut app,
+                &auto_win,
+                &tc("save", json!({"path": "x.ostation"}))
+            ),
+            Next::Approve(_)
+        ));
+        assert!(matches!(
+            call(&mut app, &auto, &tc("view", json!({}))),
+            Next::Reply(_)
+        ));
+        assert!(matches!(
+            call(&mut app, &auto_win, &tc("view", json!({"view": "top"}))),
+            Next::Capture { .. }
+        ));
+        assert!(matches!(
+            call(&mut app, &auto, &tc("nope", json!({}))),
+            Next::Reply(ToolReply::Unknown)
+        ));
+        assert!(matches!(
+            call(&mut app, &auto, &tc("mcp_serve", json!({}))),
+            Next::Reply(ToolReply::Unknown)
+        ));
+    }
+
+    #[test]
+    fn resources_and_prompts() {
+        let mut app = AppAutomation::new(AppState::demo());
+        let o = read_resource(&mut app, "openstation://station/overview").unwrap();
+        assert!(o[0]["text"].as_str().unwrap().contains("Table"));
+        let d = read_resource(&mut app, "openstation://describe/Table").unwrap();
+        assert!(d[0]["text"].as_str().unwrap().contains("Table.top"));
+        assert!(read_resource(&mut app, "openstation://rapid/program").is_some());
+        assert!(read_resource(&mut app, "openstation://nothing").is_none());
+        assert_eq!(percent_decode("Path%5F10"), "Path_10");
+        let p = get_prompt(
+            "align_program_to_fixture",
+            json!({"path": "Path_10", "fixture": "Table", "offset_mm": "50"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            p["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Table.top offset=50")
+        );
+        assert!(get_prompt("align_program_to_fixture", &Map::new()).is_err());
+        assert_eq!(prompts().len(), 4);
+    }
+}

@@ -1,0 +1,199 @@
+id	brief	kind	size	layer	status	depends_on	title
+ENG-1	eng-1	app	S	0	open		api::Spec gains CmdKind; is_reading and the ask rules derive from it
+M1-a1	m1-toolchain	lib	M	0	open		Public span stripper, diagnostic hygiene, whole-corpus round-trip
+M1-a2a	m1-toolchain	lib	S	0	open		Generic fuzz engine in dev-only fuzzkit crate
+M1-a2b	m1-toolchain	lib	M	1	open	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
+M1-a3	m1-toolchain	lib	S	2	open	M1-a2b	Nightly CI fuzzing: stable-fuzz job and cargo-fuzz targets
+M1-a4	m1-toolchain	lib	M	0	open		Builtin argument checks from RW6 Syntax blocks: single signature table
+M1-a6	m1-toolchain	app	S	1	open	M1-a4	E2E SC-M1-01: builtin argument checks in station and backup
+M1-a5	m1-toolchain	lib	S	0	open		Parse budget, regression gate, CI bench job, coverage script
+M2-a1	m2-display-snap	app	S	0	open		Snap face outline for Vertex and Edge-midpoint in the app
+M2-a2	m2-display-snap	app	M	1	open	ENG-1,M2-a1	Display modes: render plan, display.* engine commands, undo, UI wiring
+M2-a3	m2-display-snap	app	M	2	open	M2-a1,M2-a2	Hook display/snap/place-on-ray ops, snap commands, trial_copy, SC-M2-13
+M2-a4	m2-display-snap	app	S	3	open	M2-a3	Target RobotWare editable: station.robotware, Controller card, SC-M2-19
+M2-a5	m2-display-snap	app	M	3	open	M2-a2,M2-a3	Headless window harness, hide/show/hover scenario, Open recent through engine
+M2-a6	m2-display-snap	app	S	2	open	M2-a2	Mesh import scenario with hand-written STL, OBJ, glTF samples (SC-M2-14)
+M2-a7	m2-display-snap	app	M	4	open	M2-a5	Paths & targets tree menu mappers and path.teach command (SC-M2-17)
+M2-a8	m2-display-snap	app	S	3	open	M2-a3	Viewport playback commands playback.seek|play|pause|rewind (SC-M2-18)
+M2-b1	m2-perf	app	M	2	open	M2-a2	Perf harness first: generated torus, orbit step, vsync switch, perf commands, launcher
+M2-b2	m2-perf	app	M	3	open	M2-b1,M3-b1a,M3-b1b	Mesh caches, sort-based edges, ray query on shared BVH, Arc meshes
+M2-b3	m2-perf	app	S	4	open	M2-b2	Import path: one transform, exact weld, timing, background prewarm, CSR adjacency
+M2-b4	m2-perf	app	M	6	open	M2-b3,M2-c6	App per-frame work, lazy edge upload, background autosave through fsutil::write_atomic
+M2-b5	m2-perf	app	S	7	open	M2-b4	Acceptance run, SC-M2-20 E2E, docs
+M2-b6	m2-perf	app	M	8	open	M2-b5,M2-d3	Station load: measure sample stations and 1M station, fix what misses
+M2-c1	m2-step	lib	M	0	open		Complex-instance accessors and the NURBS core
+M2-c2	m2-step	lib	S	1	open	M2-c1	B-spline, polyline and surface-curve edges
+M2-c3	m2-step	lib	L	2	open	M2-c1,M2-c2	B-spline faces in the tessellator
+M2-c5	m2-step	lib	L	3	open	M2-c1,M2-c3	Assembly placements read and applied in station-model
+M2-c7	m2-step	lib	S	4	open	M2-c3,M2-c5	Public NIST exporter files as regression evidence
+M2-c4	m2-step	lib	S	5	optional	M2-c3,M2-c7	Optional: surfaces of revolution and linear extrusion
+M2-c6	m2-step	app	M	5	open	M2-c3,M2-c5,M2-b3	Station parts per leaf, import as= and import.check, SC-M2-22/23
+M2-d1	m2-robots	lib	S	0	open		Robot catalog in station-model, RobotModel::from_description, IK beyond +-180 degrees
+M2-d2	m2-robots	lib	S	1	open	M2-d1	Approximate link shells and their convex pieces generated from the description
+M2-d3	m2-robots	app	M	2	open	M2-d1,M2-d2	App: every catalog robot in New station, .ostation, backups, engine, SC-M2-21
+M3-c1	m3-tests-motion	lib	M	0	open		Planner limits: exact sampler, local joint caps, curvature and reorientation caps
+M3-c2	m3-tests-motion	lib	M	1	open	M3-c1	Reorientation zones: pzone_ori/zone_ori decoded, C1 orientation blend windows
+M3-c3	m3-tests-motion	lib	M	2	open	M3-c2,M3-c1	Motion settings in the VC: AccSet, \V \T \Z, recorded VelSet/PathAccLim/SingArea
+M3-c4	m3-tests-motion	lib	S	3	open	M3-c3,M3-c1	Singularity distances, per-move minima and run-log notes in kine and VC
+M3-c6	m3-tests-motion	lib	L	4	open	M3-c4,M3-c3	Fly-by on joint moves: plan_joint_chain and joint queue in the VC
+M3-a1	m3-tests-motion	lib	S	1	open	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
+M3-a3	m3-tests-motion	lib	S	2	open	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
+M3-a2	m3-tests-motion	lib	S	5	open	M3-c1,M3-c2,M3-c6	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
+M3-c7	m3-tests-motion	app	S	3	open	M3-c1,M3-c2,M3-c3	Motion E2E scenarios SC-M3-10, SC-M3-11, SC-M3-12 through the app
+M3-c8	m3-tests-motion	app	M	4	open	M3-c4	Singularity reporting in both Run tabs, motion.singularities, SC-M3-13
+M3-c9	m3-tests-motion	app	S	5	open	M3-c6	Joint fly-by E2E scenario SC-M3-15 through the app
+M3-c5	m3-tests-motion	lib	M	13	optional	M4-c4,M3-c3,M3-c4	SingArea \Wrist interpolation (not scheduled; only if later approved)
+M3-b1a	m3-collision	lib	S	0	open		station-model BVH with AABB and nearest queries, cached on Mesh
+M3-b1b	m3-collision	lib	M	1	open	M3-b1a	kine::collide shapes, signed-volumes GJK, TriMesh over the shared BVH
+M3-b2	m3-collision	lib	M	2	open	M3-b1b	Scene, collision matrix, conservative-advancement contact time, scripted interference scene, bench
+M3-b3	m3-collision	app	M	4	open	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.rs rewrite, tool pieces, undo step, backup mode
+M3-b4a	m3-collision	app	M	5	open	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
+M3-b4b	m3-collision	app	M	6	open	M3-b4a,M2-a5	Window: contact highlight, live check, event log, matrix editor, post-run check
+M4-a1	m4-signals-interrupts	lib	M	5	open	M3-c6	Error model, ERR table, retry limit, TPWrite fix and the D3 ADR
+M4-a2a	m4-signals-interrupts	lib	M	8	open	M4-a1,M4-c2,M4-c3	Signal matrix, scripted inputs, outputs, blocked waits and motion on the machine
+M4-a2b	m4-signals-interrupts	lib	S	9	open	M4-a2a	Wait options (MaxTime, TimeFlag, ErrorNumber, TimeOutSignal) and WaitUntil polling
+M4-b1a	m4-signals-interrupts	lib	M	10	open	M4-a2b	CONNECT, ISignalDI/DO, ITimer, IDelete; TRAP delivery as pushed activations
+M4-b1b	m4-signals-interrupts	lib	S	11	open	M4-b1a	ISleep, IWatch, IDisable, IEnable, queue limits and the not-yet list
+M4-a3a	m4-signals-interrupts	app	M	13	open	M4-a2b,M4-b1a,M4-c4	App I/O model, .ostation io section, io.* commands, facade, goldens, SC-M4-02
+M4-a3b	m4-signals-interrupts	app	M	14	open	M4-a3a,M2-a5	I/O tab for station and backup, through the io.* commands
+M4-b2	m4-signals-interrupts	app	S	15	open	M4-b1b,M4-a3b	Interrupts end to end: trap lines in the I/O tab, trap goldens, SC-M4-03
+M4-c1	m4-services	lib	S	0	open		controller-api crate, trait vocabulary and ADR (or fallback services module)
+M4-c2	m4-services	lib	L	6	open	M3-c6,M4-a1	Golden capture, then resumable explicit-stack machine, behaviour-preserving
+M4-c3	m4-services	lib	M	7	open	M4-c2	Canonical execution log with integer-microsecond times and source map
+M4-c4	m4-services	lib	L	12	open	M4-c3,M4-a2a,M4-a2b,M4-b1a,M4-b1b	Machine services: start/stop, steps, PP moves with rollback, override, watch
+M4-c5	m4-services	app	L	15	open	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trait impl, controller host, controller.* engine commands, simulate speed
+M4-c6	m4-services	app	M	16	open	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
+M4-d1a	northstar	app	M	16	open	M4-c5,M3-b4a,M3-b4b,M4-a3a,M4-a3b	Code-run stations and the one station-run entry point (run_station, station_source)
+M4-d1b	northstar	app	M	17	open	M4-d1a,M4-a3a,M4-a3b,M2-a4	North-star files, builders, expectations checker, sim.expect, CLI script
+M4-d2	northstar	app	S	18	open	M4-d1b,M4-a1,M4-a2a,M4-a2b,M4-a3a,M4-a3b,M4-c3,M3-c6	PlasmaCut-01 headless complete: goldens, variants, SC-M4-01 in CI
+M4-d3	northstar	app	M	19	open	M4-d2,M2-d3,M4-b1a,M4-b1b,M4-b2,M4-c3,M3-c6	PickAndPlace-01 headless on the IRB 1200: TRAP, retry, SC-M4-04
+M4-e1	northstar	app	M	20	open	M4-c5,M4-a3a,M4-a3b,M4-d2,M4-d3,M2-a5	Demos through the window: live host run, speed override, signal panel, SC-M4-05
+M4-e2	northstar	app	S	21	open	M4-e1	Launcher northstar window check in both scripts plus CI e2e-smoke step
+M5-b1	m5-visual	lib	M	1	open	M1-a4	Palette metadata on M1-a4's signature table
+M5-a2a	m5-visual	app	L	18	open	M4-d1a,M4-d1b,M1-a1	Lossless program model, generator with remembered declarations, archive version
+M5-a2b	m5-visual	app	M	19	open	M5-a2a,M2-a7	Names in carried text, clipboard and tree nodes for traps and handlers
+M5-a3	m5-visual	app	M	19	open	M5-a2a	Code to station statement by statement, SC-M5-03
+M5-a5	m5-visual	app	M	19	open	M5-a2a,M3-b3	Per-row tool and work object, station and backup, SC-M5-05
+M5-a4	m5-visual	app	M	20	open	M5-a3,M4-c5,M4-d1a,M4-d1b	Strict live sync with conflict question and engine refusals, SC-M5-04
+M5-b2a	m5-visual	app	M	20	open	M5-b1,M5-a3,M4-a3a,M4-a3b	Rows, recipes and module data through the engine, SC-M5-06
+M5-b2b	m5-visual	app	M	21	open	M5-b2a,M2-a5	Palette window, row forms, menus and harness tests
+M5-b3	m5-visual	app	S	21	open	M5-a2a,M4-c5,M5-a4	Program browser with tasks, modules and routine kinds
+M5-c1	m5-visual	app	M	20	open	M5-a3,M1-a1	Corpus round trip with goldens, SC-M5-07
+M5-c2	m5-visual	app	M	21	open	M5-b2a,M5-a5,M5-c1,M4-d1a,M4-d1b,M4-d2,M4-c3,M2-d3,M4-d3	North-star built visually and compared as AST, SC-M5-08/09
+M6-a1a	m6-rws	lib	M	0	open		Primitives (private codec candidates), form encoding, XHTML reader, RwsError
+M6-a1b	m6-rws	lib	M	1	open	M6-a1a	HTTP/1.1 transport, digest, cookies, net.rs socket choke point
+M6-b1	m6-rws	lib	M	2	open	M6-a1b	Mock RWS server: digest, state machine, fixtures, failure injection
+M6-a2	m6-rws	lib	L	3	open	M6-a1b,M6-b1	Typed RWS 6 client with one test per endpoint and failure messages
+M6-a3	m6-rws	lib	M	4	open	M6-a2,M4-c1	WebSocket streaming, polling fallback, Link worker, stop_now, RwsController trait
+M6-b2	m6-rws	lib	S	5	open	M6-a3,M6-b1,M4-c1	Mock backed by any RobotController, os-vtime span read by client
+M6-a4	m6-rws	lib	M	11	open	M6-a2,M6-a3,M8-3c1,REL-c2	RWS 2.0 dialect, mock routes, ai-core WinHttpSession with pinning (OmniCore, later)
+M6-c1a	m6-rws	app	L	22	open	M6-a3,M4-c5,M4-d1a,M4-d1b,M8-3c1,M8-3c3,M5-c2	App engine: ControllerStore, host Real, controller commands with kinds, agent rules
+M6-c1b	m6-rws	app	M	23	open	M6-c1a,M4-c6,M2-a5	Window: Virtual/Real switch, connect card, confirm modal, indicator, load dialog
+M6-c2	m6-rws	app	M	23	open	M6-c1a,M6-b2,M4-c5,M4-d1a,M4-d1b,M4-d3,M7-a7	E2E SC-M6-01..03 on the mock, VC-backed north-star, package upload
+M6-c3	m6-rws	app	S	24	open	M6-c2	Live checklist with all-UNVERIFIED test, ADR, reference log, docs
+M6-c4	m6-rws	app	S	25	optional	M6-c3	mDNS discovery and controller.discover (optional, last)
+M7-a1	m7-backup	app	M	0	open		Extraction hardening: safe paths, caps, unique staging, fsutil::write_atomic, .ostation load cap
+M7-a2	m7-backup	lib	M	1	open	M7-a1	Station backup format 1: strict tar, canonical headers, frozen manifest
+M7-a3	m7-backup	lib	M	1	open	M7-a1	Atomic restore engine with marker rule, journal recovery, fault injection
+M7-a4	m7-backup	app	M	0	open		Robot base frame read from MOC.cfg; FK sites fixed; SC-M7-22
+M7-a7	m7-backup	app	M	2	open	M7-a1,M7-a3	Transfer package layout, TRANSFER.txt, transfer_list, export.package; before M6-c2
+M7-a5	m7-backup	app	M	8	open	M7-a2,M7-a3,M7-a7,M4-c3	Station backup module, backup.* commands, SC-M7-19 first form, SC-M7-20, SC-M7-21
+M7-a8	m7-backup	app	S	9	open	M7-a5,M2-a5	Station backup File menu entries, dialogs and Replace question
+M7-a6	m7-backup	app	S	20	open	M7-a5,M4-c3,M4-d2,M4-d3	North-star backup, wipe, restore, hash-identical log (SC-M7-19 full)
+M8-2a0	m8-s2	app	S	0	open		Refused turns and server-side fallback turns decoded and handled right
+M8-2a1	m8-s2	app	S	1	open	M8-2a0	Parallel-call fixtures for all four wire formats, Chat Completions decoder hardening
+M8-2a2	m8-s2	app	M	2	open	M8-2a1,M8-3b-1,M8-3a1	Cost per message, per-attempt usage, rate-limit headers, HTTP-date Retry-After
+M8-2a3	m8-s2	app	M	3	open	M8-2a2,M8-3b-2	Budgets per provider with scope combo, bars and footer
+M8-2a4a	m8-s2	app	M	3	open	M8-2a0,M8-2a2,M8-3b-2	Fallback chain in ai-core: FallbackTarget, turn_chain, classification, Event::Fallback
+M8-2a4b	m8-s2	app	M	4	open	M8-2a3,M8-2a4a	Fallback in the assistant: chain, stickiness, ai.fallback, Preferences, SC-M8-03
+M8-2a5a	m8-s2	app	M	5	open	M8-2a4b	Deferred tool specs and tool references on the four wire formats
+M8-2a5b	m8-s2	app	M	6	open	M8-2a5a	Deferred tool mode in the assistant: tool_search, call_tool, search_tools
+M8-2a5c	m8-s2	app	S	30	optional	M8-2a5b,M8-live-1,M8-live-2a,M8-live-2b,M8-live-3	Optional OpenAI native client tool_search, off by default
+M8-2a8	m8-s2	app	S	7	open	M8-2a5b	Per-chat instructions and documented names ai.chat.new, ai.provider.test
+M8-2a9	m8-s2	app	M	8	open	M8-2a8	Pictures in the input, Markdown messages, collapsible tool rows
+M8-2a6	m8-s2	app	M	9	open	M8-2a9,M8-3a6	Capped tool results with read_more, per-provider timeouts, offline detection
+M8-2a7	m8-s2	app	M	10	open	M8-2a6,M8-2a9	Allow rules from Spec kind, Apply all, sent-data log, ai.context, @module attachments
+M8-2a10	m8-s2	app	M	11	open	M8-2a7	Models endpoint, model and effort controls, cheaper summaries
+M8-2a11	m8-s2	app	M	12	open	M8-2a10	Headless view through an offscreen wgpu render matching the window picture
+M8-3a1	m8-s3-oauth	lib	S	1	open	M8-3b-1	OAuth core: random, PKCE, base64url, form/query, token parsing, claim checks
+M8-3a2	m8-s3-oauth	lib	M	2	open	M8-3a1	Loopback listener, browser opener, discovery, auth-code flow, mock authorization server
+M8-3a3	m8-s3-oauth	lib	S	3	open	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
+M8-3a4	m8-s3-oauth	lib	M	5	open	M8-3a2,M8-3b-2,M8-2a4a,M8-2a4b	Chunked token store, token cache with cross-process lock, OAuth arm of auth::apply, sign-out
+M8-3a6	m8-s3-oauth	lib	M	3	open	M8-3a2	RS256 ID-token signature check for ChatGPT, own bignum, JWKS fetch
+M8-3a5	m8-s3-oauth	lib	M	7	open	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a5b,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
+M8-3a7	m8-s3-oauth	app	L	12	open	M8-3a5,M8-3b-2,M8-2a8,M8-2a10	App: signin/signout commands, Preferences cards, demo scene, E2E SC-M8-09
+M8-3b-1	m8-s3-clouds	lib	S	0	open		Primitives: crate-private crypto.rs, public timefmt.rs, http::form_urlencode
+M8-3b-2	m8-s3-clouds	app	M	2	open	M8-3b-1,M8-3a1	SigV4 signer and single sign-in step auth::apply with client reorder
+M8-3b-3	m8-s3-clouds	lib	S	3	open	M8-3b-1,M8-3b-2	AWS binary event stream decoder and client framing choice
+M8-3b-5a	m8-s3-clouds	lib	M	3	open	M8-3b-1,M8-3b-2	AWS profiles, static keys, credential_process, AWS CLI source, stored pair
+M8-3b-5b	m8-s3-clouds	lib	M	4	open	M8-3b-5a	AWS IAM Identity Center: cache file, refresh, write-back, portal credentials
+M8-3b-4	m8-s3-clouds	lib	M	6	open	M8-3b-2,M8-3b-3,M8-3a4	Bedrock Converse format, Claude via InvokeModel, base_model, URL labels
+M8-3b-6	m8-s3-clouds	lib	M	7	open	M8-3b-1,M8-3b-2,M8-3b-4	Google ADC authorized_user refresh and Vertex Claude and Gemini presets
+M8-3b-7	m8-s3-clouds	lib	S	3	open	M8-3b-2	Azure CLI token source and Azure OpenAI and Foundry presets
+M8-3b-8	m8-s3-clouds	app	M	13	open	M8-3b-4,M8-3b-5b,M8-3b-6,M8-3b-7,M8-3a7	App: cloud engine commands, Preferences fields, SC-M8-04 E2E, docs
+M8-3b-9	m8-s3-clouds	app	S	14	optional	M8-3b-8,M8-3c1	Optional: bedrock-mantle and Claude Platform on AWS presets with workspace field
+M8-4a1	m8-s4-ext	app	M	5	open	M8-3c1	Developer switch and the managed runtime (uv, Python, ruff) with netguard purposes
+M8-4a2-1	m8-s4-ext	app	M	13	open	M8-4a1,M8-5b2,M2-a3	Extension process, protocol, run loop, shared procjob.rs, access by command kind
+M8-4a2-2	m8-s4-ext	app	M	14	open	M8-4a2-1,M8-6a1	Run-time x.* commands in engine, tool layer, MCP and assistant (SpecRef, Next::Extension)
+M8-4a3	m8-s4-ext	app	M	15	open	M8-4a2-2	Python SDK with generated typed calls, stubs and its own tests
+M8-4b1-1	m8-s4-ext	app	S	15	open	M8-4a2-2	Journal holds a backup step inside one undo batch
+M8-4b1-2	m8-s4-ext	app	M	16	open	M8-4b1-1	Extension runs on a copy, Plan/Ask/Auto, Keep/Undo card, one undo step
+M8-4b2	m8-s4-ext	app	M	17	open	M8-4b1-2,M8-5b2	Ribbon buttons, menu items, events via events.rs, hot reload, Developer tab
+M8-4b3	m8-s4-ext	app	M	18	open	M8-4b2	Extension panels with fields and picking in 3D
+M8-4a4	m8-s4-ext	app	S	6	open	M8-4a1	Offline Python from the transfer archive; CI network job
+M8-4c2	m8-s4-ext	app	M	18	open	M8-4b2	.osext export/import, logs, Open in editor, debugger attach via debugpy
+M8-4c1	m8-s4-ext	app	M	19	open	M8-4a3,M8-4b1-2,M8-4c2	Assistant drafts, checks, tests and installs an extension after approval
+M8-5a1	m8-s5-extras	app	M	10	open	M8-2a5a,M8-2a5b,M8-2a6,M8-3c3	Skills: parser, catalog, skill tool, built-ins, extras router, commands
+M8-5a2	m8-s5-extras	app	M	11	open	M8-5a1,M8-2a7,M8-2a8	Memory: user and station files, tools, Remember card, commands
+M8-5a4	m8-s5-extras	app	M	11	open	M8-2a8,M8-5a1,M8-3c3	Chat history: index, search, rename, fork, edit-and-resend as fork
+M8-5a3	m8-s5-extras	app	S	12	open	M8-5a1,M8-5a2,M8-5a4,M8-2a7,M8-2a8	Slash commands mapped to owned engine commands, skill invocation
+M8-5b3a	m8-s5-extras	lib	M	0	open		MCP client core and stdio: probe, handshake, tools, MRTR, cancel
+M8-5b3b	m8-s5-extras	lib	M	1	open	M8-5b3a	MCP client Streamable HTTP: headers, sessions, SSE, resumption, x-mcp-header
+M8-5b1	m8-s5-extras	app	M	11	open	M8-5a1,M8-2a5a,M8-2a5b,M8-2a6	Shared ledger, read-only subagents on trial copies, is_reading
+M8-5b2	m8-s5-extras	app	M	12	open	M8-5b1	Event bus events.rs and hooks with engine and window fire sites
+M8-5b4a	m8-s5-extras	app	M	15	open	M8-5b3a,M8-5b3b,M8-5b2,M8-5a1,M8-3c1,M8-3c3,M8-2a5a,M8-2a5b,M8-2a6,M8-4a2-1,M8-4a2-2	MCP client in app: config, hub, spawner, permissions, ai.mcp commands
+M8-5b4b	m8-s5-extras	app	M	16	open	M8-5b4a,M2-a5	MCP client window: External and ServerAsks cards, forms, Preferences
+M8-3c3	m8-s6-everywhere	app	M	6	open	M8-3b-2,M8-3a4	Test-safe key store, Redactor, masked call display, leak fixes (early, W8)
+M8-3c1	m8-s6-everywhere	app	M	4	open	M6-b1,M6-a2,M8-3a2,M8-3b-2	netguard crate, every existing site guarded, assistant switch, api.serve, net.report
+M8-3c2	m8-s6-everywhere	app	S	5	open	M8-3c1	No-network test: headless session, netstat poll, report file, CI smoke step
+M8-3c4	m8-s6-everywhere	app	M	14	open	M8-3c3,M8-3c1,M8-3a7,M8-3b-8	Planted-secret test incl. sign-in and cloud secrets; pack deny-list
+M8-ev1	m8-s6-everywhere	app	M	24	open	M8-4a2-1,M8-4a2-2,M8-4b3,M8-5b4a,M8-5b4b,M8-6a4,M6-c1a,M6-c1b,M7-a5,REL-a5,REL-a7	Engine-coverage audit: classification, ratchets, outside-engine undo counter
+M8-ev2	m8-s6-everywhere	app	M	25	open	M8-ev1,M2-a2,M2-a3,M2-a5,M2-a7,M2-a8,M3-b4a,M3-b4b,M4-a3a,M4-a3b,M4-c5,M5-a4,M5-c2,M7-a5,REL-a5	Rewire UI to existing and owner-built engine commands, no new names
+M8-ev3a	m8-s6-everywhere	app	M	26	open	M8-ev2	New commands for program and file actions nobody owns
+M8-ev3b	m8-s6-everywhere	app	M	27	open	M8-ev3a,M8-2a11	New commands for view, settings and Simulations manager actions
+M8-ev4	m8-s6-everywhere	app	M	28	open	M8-ev3b,M8-3c4,M8-6a4,M8-4c1,M8-5b4a,M8-5b4b,M8-2a11,REL-a4a,REL-a4b	DoD per CLAUDE.md audit for every M8 stage with quoted evidence
+M8-6a1	m8-s6-everywhere	app	M	6	open	M8-4a1,M8-3c1	Source core: discovery, worktrees, file tools, diff, allow-list
+M8-6a2	m8-s6-everywhere	app	M	15	open	M8-6a1,M8-4a2-1,M8-4a2-2	Allow-listed launcher runs in procjob jobs; launcher fmt and lint
+M8-6a3	m8-s6-everywhere	app	M	16	open	M8-6a2,M2-b4	Restart into a branch build and back to the official build
+M8-6a4	m8-s6-everywhere	app	M	18	open	M8-6a3,M8-4b2	Updates merge user branches; Source mode panel; the real run
+REL-b5	release	lib	S	0	done		First publication: privacy scan, one clean commit, first CI run
+REL-b4	release	app	S	5	open	M4-c1,M8-3c1,M1-a2a	Versioning: drop path-dependency versions, version_line, RELEASING.md, release-check
+REL-a1	release	app	M	7	open	M8-3c1,M8-3c3,M8-3b-1	Log file, diagnostics bundle, diagnostics/log commands, redaction on Redactor
+REL-a2	release	app	S	8	open	REL-a1	Crash reports: panic hook, next-start card, crash.list/show
+REL-b1a	release	app	S	6	open	REL-b4	Windows program: GUI subsystem, terminal attach, generated icon
+REL-b1b	release	lib	M	7	open	REL-b1a	Third-party notices, NSIS per-user installer, installer command in both launchers
+REL-a5	release	app	M	18	open	M4-d1a,M4-d1b,REL-a1,M2-a5	Bundled PlasmaCut-01 sample, welcome card, sample.open, SC-M0-02
+REL-a7	release	app	M	19	open	REL-a5,M2-a5	Accessibility: focus ring, default keys for primary actions, no colour-only status
+REL-a3a	release	lib	M	1	open	M1-a2a	Malformed-input harness: fuzzkit generators, station-model and backup tests, examples
+REL-a3b	release	app	M	2	open	REL-a3a	Malformed-input harness: app, mcp and ai-core parsers
+REL-a3c	release	lib	S	3	open	REL-a3a,M1-a3	cargo-fuzz workspaces for station-model and backup plus nightly rows
+REL-a4a	release	app	M	19	open	REL-a3a,REL-a3b,REL-a5	Panic-site census and lock-down of parser modules
+REL-a4b	release	app	M	25	open	REL-a4a,M8-ev1	Actionable error messages: engine errors, task failures, window errors
+REL-a6a	release	lib	S	27	open	M1-a5,REL-b3	Coverage measurement of kine, virtual-controller, backup
+REL-a6b	release	lib	M	28	open	REL-a6a	Coverage to 85 % in kine
+REL-a6c	release	lib	M	28	open	REL-a6a	Coverage to 85 % in virtual-controller
+REL-a6d	release	lib	S	28	open	REL-a6a	Coverage to 85 % in backup
+REL-a8a	release	app	M	28	open	M8-ev3a,M8-ev3b	Scenario audit against the roadmap table and scenario_map enforcement test
+REL-a8b	release	app	M	29	open	REL-a8a	Write the missing E2E scenarios in batches until OWED is empty
+REL-b2	release	lib	M	25	open	REL-b1b,REL-c1,REL-c2,REL-c3,REL-c4	macOS dmg and Linux AppImage plus deb packaging scripts
+REL-b3	release	lib	M	26	open	M1-a3,M1-a5,REL-a3c,REL-b1b,REL-b2	CI: coverage, release-mode nightly, release workflow with draft release
+REL-c1	xplat	app	S	0	open		Cross-target clippy for Linux and macOS from the development PC
+REL-c2	xplat	lib	M	10	open	M8-3c1,M8-2a6,M8-3b-4	HTTPS off Windows through the system curl, tested on both transports
+REL-c3	xplat	app	M	11	open	REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	Key store through security and secret-tool, cache, prime_secrets, SC-M8-30
+REL-c4	xplat	app	S	24	open	M2-b4,M8-6a3,M8-2a9,M8-3c1,M8-3c3,M6-c1a,M6-c1b,M8-4a2-1,M8-4a2-2,REL-c2	Recovery file locks, private api.txt, Windows-only clients hidden, system.info
+REL-c5	xplat	app	M	25	open	REL-c4,M2-b1,M4-e2,M8-3c3,M8-4a4,M8-6a2,REL-b1a,REL-b1b,REL-b4	Launcher parity: sh source guard, xcheck, doctor rows, parity test
+REL-c6	xplat	lib	S	27	open	REL-b3,REL-b5,REL-c2,REL-c3,REL-c4,REL-c5	CI jobs: curl on all systems, sh doctor/smoke, Keychain and Secret Service
+M8-live-1	m8-live	app	M	26	open	M2-a5,M8-3c1,M8-3c3,M8-ev2	Verification mode, verify.* commands hidden from AI clients, mcp --window-only
+M8-live-2a	m8-live	app	S	27	open	M8-live-1	Stage 1 PowerShell harness, scripted MCP client self-test, SC-M8-14, CI step
+M8-live-2b	m8-live	app	S	28	with-user	M8-live-2a	Live Claude Code session in print mode with screenshots and evidence
+M8-live-3	m8-live	app	M	29	with-user	M8-live-2b,M8-2a8,M8-3c1,M8-3c3	Live assistant runs with one cloud provider and one local model

@@ -1,0 +1,1083 @@
+//! Reading and re-emitting RobotWare 6 (IRC5) controller backups.
+//!
+//! # The layout
+//!
+//! As observed in RobotStudio-made RobotWare 6.10 backups (reference log in
+//! `docs/decisions.md`), a backup is a folder — or a `.tar` of it — with:
+//!
+//! - `BACKINFO/backinfo.txt`: the index — system id, RobotWare version and
+//!   options, and one `>>TASKn: (NAME,,)` section per task listing its
+//!   module files (`PROGMOD\Name.mod @ `);
+//! - `RAPID/TASKn/PROGMOD/*.mod` and `RAPID/TASKn/SYSMOD/*.sys`: the RAPID
+//!   modules, as text;
+//! - `SYSPAR/*.cfg`, `HOME/**`, `system.xml` and further `BACKINFO` files.
+//!
+//! # Honesty boundary
+//!
+//! This module never *creates* a controller backup. It re-emits one it has
+//! read, with the contents of chosen files replaced and **every other byte
+//! unchanged**: a folder is copied file for file, a `.tar` is patched in
+//! place ([`crate::tar`]). System identity, licenses, safety configuration
+//! and system parameters pass through untouched and uninterpreted.
+//!
+//! Whether a real controller restores an edited backup is outside what this
+//! crate can verify; the app labels exports accordingly.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::tar::{EntryKind, TarArchive, TarError};
+
+/// Largest archive or folder (sum of file sizes) that is read: 1 GiB.
+const MAX_TOTAL_BYTES: u64 = 1 << 30;
+/// Most files a backup folder may hold.
+const MAX_FILES: usize = 50_000;
+
+/// Why a backup could not be read or written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Irc5Error {
+    /// A file-system operation failed.
+    Io {
+        /// The path involved.
+        path: String,
+        /// The operating system's message.
+        message: String,
+    },
+    /// The `.tar` could not be read or patched.
+    Tar(TarError),
+    /// Neither `BACKINFO/backinfo.txt` nor a `RAPID/TASKn` folder was found.
+    NotABackup {
+        /// Where the search happened.
+        path: String,
+    },
+    /// The input exceeds the size or file-count guard.
+    TooLarge {
+        /// Which guard tripped.
+        what: &'static str,
+    },
+    /// The export destination already exists.
+    DestinationExists {
+        /// The destination.
+        path: String,
+    },
+    /// A replacement names a file the backup does not contain.
+    UnknownFile {
+        /// The path asked for.
+        path: String,
+    },
+    /// A `.tar` export was asked of a backup that was read from a folder.
+    NotFromArchive,
+}
+
+impl fmt::Display for Irc5Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, message } => write!(f, "{path}: {message}"),
+            Self::Tar(e) => write!(f, "{e}"),
+            Self::NotABackup { path } => write!(
+                f,
+                "{path} is not a controller backup: it has neither BACKINFO/backinfo.txt \
+                 nor a RAPID/TASKn folder"
+            ),
+            Self::TooLarge { what } => write!(f, "the backup is too large to read ({what})"),
+            Self::DestinationExists { path } => write!(
+                f,
+                "{path} already exists; choose a new name so that no backup is overwritten"
+            ),
+            Self::UnknownFile { path } => write!(f, "the backup has no file {path}"),
+            Self::NotFromArchive => write!(
+                f,
+                "this backup was read from a folder, so it is exported as a folder"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Irc5Error {}
+
+impl From<TarError> for Irc5Error {
+    fn from(e: TarError) -> Self {
+        Self::Tar(e)
+    }
+}
+
+fn io_error(path: &Path, e: &std::io::Error) -> Irc5Error {
+    Irc5Error::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    }
+}
+
+/// What the backup was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// An extracted backup folder.
+    Directory,
+    /// A `.tar` archive.
+    Tar,
+}
+
+/// Program or system module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleKind {
+    /// A program module (`.mod`).
+    Program,
+    /// A system module (`.sys`).
+    System,
+}
+
+/// One RAPID module file of a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleRef {
+    /// Path inside the backup, forward slashes
+    /// (`RAPID/TASK1/PROGMOD/MainModule.mod`).
+    pub path: String,
+    /// The file name alone.
+    pub file_name: String,
+    /// Program or system module.
+    pub kind: ModuleKind,
+}
+
+/// One task and its modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskInfo {
+    /// The task's folder under `RAPID/` (`TASK1`).
+    pub dir: String,
+    /// The task's name (`T_ROB1`); the folder name when the index gives none.
+    pub name: String,
+    /// The task's modules: in index order when `backinfo.txt` lists them,
+    /// in path order otherwise.
+    pub modules: Vec<ModuleRef>,
+    /// Modules the index lists but the backup does not contain.
+    pub missing: Vec<String>,
+}
+
+/// What `BACKINFO/backinfo.txt` says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackInfo {
+    /// The controller system's id. Private to the cell: never log it.
+    pub system_id: Option<String>,
+    /// `RobotWare Version:` as written (`6.10.01.00`).
+    pub robotware_version: Option<String>,
+    /// The other product lines (options, drive system, robot type).
+    pub products: Vec<String>,
+    /// Task sections: folder, task name, listed module paths (as written,
+    /// relative to the task folder).
+    pub tasks: Vec<(String, String, Vec<String>)>,
+}
+
+impl BackInfo {
+    /// Parse the index text. Unknown sections are skipped; nothing here
+    /// fails — a damaged index simply yields less.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        enum Section {
+            None,
+            SystemId,
+            Products,
+            Task(usize),
+        }
+        let mut info = Self::default();
+        let mut section = Section::None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix(">>") {
+                let (key, tail) = rest.split_once(':').unwrap_or((rest, ""));
+                let key = key.trim().to_ascii_uppercase();
+                section = if key == "SYSTEM_ID" {
+                    Section::SystemId
+                } else if key == "PRODUCTS_ID" {
+                    Section::Products
+                } else if key == "EOF" {
+                    break;
+                } else if key.starts_with("TASK") {
+                    // ">>TASK1: (T_ROB1,,)"
+                    let name = tail
+                        .trim()
+                        .trim_start_matches('(')
+                        .split([',', ')'])
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    let name = if name.is_empty() { key.as_str() } else { name };
+                    info.tasks.push((key.clone(), name.to_owned(), Vec::new()));
+                    Section::Task(info.tasks.len() - 1)
+                } else {
+                    Section::None
+                };
+                continue;
+            }
+            match section {
+                Section::SystemId => {
+                    if info.system_id.is_none() {
+                        info.system_id = Some(line.to_owned());
+                    }
+                }
+                Section::Products => match line.strip_prefix("RobotWare Version:") {
+                    Some(v) => info.robotware_version = Some(v.trim().to_owned()),
+                    None => info.products.push(line.to_owned()),
+                },
+                Section::Task(i) => {
+                    // "PROGMOD\MainModule.mod @ " — the part before '@'.
+                    let listed = line.split('@').next().unwrap_or("").trim();
+                    if !listed.is_empty()
+                        && let Some(task) = info.tasks.get_mut(i)
+                    {
+                        task.2.push(listed.to_owned());
+                    }
+                }
+                Section::None => {}
+            }
+        }
+        info
+    }
+
+    /// The robot type line among the products (`IRB 4600-40/2.55 Type C`),
+    /// when one is listed.
+    #[must_use]
+    pub fn robot_type(&self) -> Option<&str> {
+        self.products
+            .iter()
+            .map(String::as_str)
+            .find(|p| p.starts_with("IRB ") && !p.contains("Drive System"))
+    }
+}
+
+/// What an export wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportSummary {
+    /// Files in the exported backup.
+    pub files: usize,
+    /// Paths whose content differs from the backup that was read.
+    pub changed: Vec<String>,
+}
+
+/// A controller backup held in memory.
+#[derive(Debug, Clone)]
+pub struct Irc5Backup {
+    kind: SourceKind,
+    /// Path prefix of the backup inside its container (`""`, or
+    /// `Name/` when the archive or folder wraps the backup in one folder).
+    prefix: String,
+    /// Logical path → content, for every file under the prefix.
+    files: BTreeMap<String, Vec<u8>>,
+    /// Logical directory paths (so that empty folders survive an export).
+    dirs: Vec<String>,
+    archive: Option<TarArchive>,
+    info: BackInfo,
+    tasks: Vec<TaskInfo>,
+}
+
+impl Irc5Backup {
+    /// Read a backup from an extracted folder or a `.tar` file.
+    ///
+    /// # Errors
+    /// [`Irc5Error`] — unreadable input, a damaged archive, or something
+    /// that is not a controller backup.
+    pub fn open(path: &Path) -> Result<Self, Irc5Error> {
+        let meta = fs::metadata(path).map_err(|e| io_error(path, &e))?;
+        if meta.is_dir() {
+            let (files, dirs) = read_tree(path)?;
+            Self::assemble(SourceKind::Directory, files, dirs, None, path)
+        } else {
+            if meta.len() > MAX_TOTAL_BYTES {
+                return Err(Irc5Error::TooLarge {
+                    what: "archive larger than 1 GiB",
+                });
+            }
+            let bytes = fs::read(path).map_err(|e| io_error(path, &e))?;
+            Self::from_tar_bytes(bytes, path)
+        }
+    }
+
+    /// Read a backup from the bytes of a `.tar` (`origin` only labels
+    /// errors).
+    ///
+    /// # Errors
+    /// As [`Irc5Backup::open`].
+    pub fn from_tar_bytes(bytes: Vec<u8>, origin: &Path) -> Result<Self, Irc5Error> {
+        let archive = TarArchive::parse(bytes)?;
+        let mut files = BTreeMap::new();
+        let mut dirs = Vec::new();
+        for entry in archive.entries() {
+            match entry.kind {
+                EntryKind::File => {
+                    files.insert(entry.path.clone(), archive.data(entry).to_vec());
+                }
+                EntryKind::Directory if !entry.path.is_empty() => dirs.push(entry.path.clone()),
+                _ => {}
+            }
+        }
+        Self::assemble(SourceKind::Tar, files, dirs, Some(archive), origin)
+    }
+
+    fn assemble(
+        kind: SourceKind,
+        stored: BTreeMap<String, Vec<u8>>,
+        stored_dirs: Vec<String>,
+        archive: Option<TarArchive>,
+        origin: &Path,
+    ) -> Result<Self, Irc5Error> {
+        let prefix = find_prefix(&stored).ok_or_else(|| Irc5Error::NotABackup {
+            path: origin.display().to_string(),
+        })?;
+        let strip = |p: &str| -> Option<String> {
+            p.get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(&prefix))
+                .map(|_| p[prefix.len()..].to_owned())
+        };
+        let files: BTreeMap<String, Vec<u8>> = stored
+            .into_iter()
+            .filter_map(|(p, data)| strip(&p).map(|logical| (logical, data)))
+            .collect();
+        let dirs: Vec<String> = stored_dirs
+            .iter()
+            .filter_map(|d| strip(d))
+            .filter(|d| !d.is_empty())
+            .collect();
+        let info = find_ci(&files, "BACKINFO/backinfo.txt")
+            .and_then(|p| files.get(&p))
+            .map(|bytes| BackInfo::parse(&decode_text(bytes).0))
+            .unwrap_or_default();
+        let tasks = resolve_tasks(&info, &files);
+        Ok(Self {
+            kind,
+            prefix,
+            files,
+            dirs,
+            archive,
+            info,
+            tasks,
+        })
+    }
+
+    /// A copy of the backup without some of its files (paths as
+    /// [`Irc5Backup::file_paths`] spells them): each one's line is taken
+    /// out of its task's list in `BACKINFO/backinfo.txt` too (the rest of
+    /// the index is kept byte for byte). An export of the copy writes a new
+    /// archive.
+    ///
+    /// # Errors
+    /// [`Irc5Error::UnknownFile`] for a path the backup does not hold.
+    pub fn without_files(&self, paths: &[String]) -> Result<Self, Irc5Error> {
+        let mut files = self.files.clone();
+        let mut dropped = Vec::new();
+        for p in paths {
+            files
+                .remove(p)
+                .ok_or_else(|| Irc5Error::UnknownFile { path: p.clone() })?;
+            dropped.push(p.replace('\\', "/").to_ascii_lowercase());
+        }
+        if let Some(index) = find_ci(&files, "BACKINFO/backinfo.txt")
+            && let Some(bytes) = files.get(&index)
+        {
+            let (text, encoding) = decode_text(bytes);
+            let mut out = String::with_capacity(text.len());
+            let mut task_dir: Option<String> = None;
+            for line in text.split_inclusive('\n') {
+                let trimmed = line.trim();
+                if trimmed.starts_with(">>") {
+                    // `>>TASK1: (T_ROB1,,)` opens a task's module list.
+                    task_dir = trimmed
+                        .strip_prefix(">>")
+                        .and_then(|s| s.split(':').next())
+                        .filter(|s| s.to_ascii_uppercase().starts_with("TASK"))
+                        .map(str::to_owned);
+                } else if let Some(dir) = &task_dir {
+                    let listed = trimmed.split(" @").next().unwrap_or("").trim();
+                    let full = format!("rapid/{dir}/{listed}")
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    if !listed.is_empty() && dropped.contains(&full) {
+                        continue;
+                    }
+                }
+                out.push_str(line);
+            }
+            if let Some(new) = encode_text(&out, encoding) {
+                files.insert(index, new);
+            }
+        }
+        let info = find_ci(&files, "BACKINFO/backinfo.txt")
+            .and_then(|p| files.get(&p))
+            .map(|bytes| BackInfo::parse(&decode_text(bytes).0))
+            .unwrap_or_default();
+        let tasks = resolve_tasks(&info, &files);
+        Ok(Self {
+            kind: self.kind,
+            prefix: self.prefix.clone(),
+            files,
+            dirs: self.dirs.clone(),
+            archive: None,
+            info,
+            tasks,
+        })
+    }
+
+    /// Folder or `.tar`.
+    #[must_use]
+    pub fn kind(&self) -> SourceKind {
+        self.kind
+    }
+
+    /// The parsed index.
+    #[must_use]
+    pub fn info(&self) -> &BackInfo {
+        &self.info
+    }
+
+    /// The tasks with their modules.
+    #[must_use]
+    pub fn tasks(&self) -> &[TaskInfo] {
+        &self.tasks
+    }
+
+    /// Every file path in the backup, sorted.
+    pub fn file_paths(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    /// A file's content, by its path inside the backup (case-insensitive,
+    /// as the controller's file system is).
+    #[must_use]
+    pub fn file(&self, path: &str) -> Option<&[u8]> {
+        let key = find_ci(&self.files, path)?;
+        self.files.get(&key).map(Vec::as_slice)
+    }
+
+    /// Check the replacement keys and list the ones that really change
+    /// something.
+    fn changed(&self, replacements: &BTreeMap<String, Vec<u8>>) -> Result<Vec<String>, Irc5Error> {
+        let mut changed = Vec::new();
+        for (path, data) in replacements {
+            let original = self
+                .files
+                .get(path)
+                .ok_or_else(|| Irc5Error::UnknownFile { path: path.clone() })?;
+            if original != data {
+                changed.push(path.clone());
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Write the backup as a folder at `dest` (which must not exist), with
+    /// the given files' contents replaced (keys are paths inside the
+    /// backup, spelled as [`Irc5Backup::file_paths`] gives them).
+    ///
+    /// The folder is staged next to `dest` and renamed into place, so a
+    /// failure leaves no half-written backup behind.
+    ///
+    /// # Errors
+    /// [`Irc5Error::DestinationExists`], [`Irc5Error::UnknownFile`], or an
+    /// I/O failure.
+    pub fn export_dir(
+        &self,
+        dest: &Path,
+        replacements: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<ExportSummary, Irc5Error> {
+        let changed = self.changed(replacements)?;
+        refuse_existing(dest)?;
+        let staging = staging_path(dest);
+        let result = self
+            .write_tree(&staging, replacements)
+            .and_then(|()| fs::rename(&staging, dest).map_err(|e| io_error(dest, &e)));
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        result.map(|()| ExportSummary {
+            files: self.files.len(),
+            changed,
+        })
+    }
+
+    /// Write every folder and file under `root`.
+    fn write_tree(
+        &self,
+        root: &Path,
+        replacements: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), Irc5Error> {
+        fs::create_dir_all(root).map_err(|e| io_error(root, &e))?;
+        for dir in &self.dirs {
+            let path = root.join(dir);
+            fs::create_dir_all(&path).map_err(|e| io_error(&path, &e))?;
+        }
+        for (logical, original) in &self.files {
+            let path = root.join(logical);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+            }
+            let data = replacements.get(logical).unwrap_or(original);
+            fs::write(&path, data).map_err(|e| io_error(&path, &e))?;
+        }
+        Ok(())
+    }
+
+    /// Write the backup as a `.tar` at `dest` (which must not exist): the
+    /// archive that was read, patched in place — only the replaced files'
+    /// data and their size/checksum header fields differ. A backup read
+    /// from a folder is written as a new archive of its tree.
+    ///
+    /// # Errors
+    /// As [`Irc5Backup::export_dir`]; a path too long for a tar header.
+    pub fn export_tar(
+        &self,
+        dest: &Path,
+        replacements: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<ExportSummary, Irc5Error> {
+        let changed = self.changed(replacements)?;
+        refuse_existing(dest)?;
+        let Some(archive) = self.archive.as_ref() else {
+            // Read from a folder: a new archive of the same tree.
+            let mut members: Vec<(String, Option<&[u8]>)> = Vec::new();
+            for dir in &self.dirs {
+                members.push((format!("{}{dir}/", self.prefix), None));
+            }
+            for (logical, original) in &self.files {
+                let data = replacements.get(logical).unwrap_or(original);
+                members.push((format!("{}{logical}", self.prefix), Some(data.as_slice())));
+            }
+            let borrowed: Vec<(&str, Option<&[u8]>)> =
+                members.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+            let bytes = crate::tar::build(&borrowed)?;
+            return write_atomically(dest, &bytes).map(|()| ExportSummary {
+                files: self.files.len(),
+                changed,
+            });
+        };
+        // Stored path = prefix (as spelled in the archive) + logical path.
+        let mut stored = BTreeMap::new();
+        for (logical, data) in replacements {
+            let wanted = format!("{}{logical}", self.prefix);
+            let actual = archive
+                .entries()
+                .iter()
+                .find(|e| e.kind == EntryKind::File && e.path.eq_ignore_ascii_case(&wanted))
+                .ok_or_else(|| Irc5Error::UnknownFile {
+                    path: logical.clone(),
+                })?;
+            stored.insert(actual.path.clone(), data.clone());
+        }
+        let bytes = archive.with_replacements(&stored)?;
+        write_atomically(dest, &bytes).map(|()| ExportSummary {
+            files: self.files.len(),
+            changed,
+        })
+    }
+}
+
+/// Write `bytes` beside `dest`, then rename: a failure leaves no file.
+fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<(), Irc5Error> {
+    let staging = staging_path(dest);
+    let result = fs::write(&staging, bytes)
+        .map_err(|e| io_error(&staging, &e))
+        .and_then(|()| fs::rename(&staging, dest).map_err(|e| io_error(dest, &e)));
+    if result.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    result
+}
+
+fn refuse_existing(dest: &Path) -> Result<(), Irc5Error> {
+    if dest.exists() {
+        return Err(Irc5Error::DestinationExists {
+            path: dest.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// `<dest>.partial` beside the destination.
+fn staging_path(dest: &Path) -> PathBuf {
+    let mut name = dest
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".partial");
+    dest.with_file_name(name)
+}
+
+/// The path prefix under which the backup's own layout starts: `""` when
+/// the container *is* the backup, `Folder/` when it wraps it once.
+fn find_prefix(files: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    const INDEX: &str = "backinfo/backinfo.txt";
+    let by_index = files.keys().find_map(|p| {
+        let lower = p.to_ascii_lowercase();
+        let head = lower.strip_suffix(INDEX)?;
+        (head.is_empty() || head.ends_with('/')).then(|| p[..head.len()].to_owned())
+    });
+    by_index.or_else(|| {
+        // No index: accept a RAPID/TASKn/ folder as evidence.
+        files.keys().find_map(|p| {
+            let lower = p.to_ascii_lowercase();
+            let at = lower.find("rapid/task")?;
+            (at == 0 || lower.as_bytes().get(at - 1) == Some(&b'/')).then(|| p[..at].to_owned())
+        })
+    })
+}
+
+/// The stored spelling of `path`, matched case-insensitively.
+fn find_ci(files: &BTreeMap<String, Vec<u8>>, path: &str) -> Option<String> {
+    if files.contains_key(path) {
+        return Some(path.to_owned());
+    }
+    files.keys().find(|k| k.eq_ignore_ascii_case(path)).cloned()
+}
+
+fn module_ref(path: &str) -> ModuleRef {
+    let file_name = path.rsplit('/').next().unwrap_or(path).to_owned();
+    let lower = path.to_ascii_lowercase();
+    let kind = if lower.ends_with(".sys") || lower.contains("/sysmod/") {
+        ModuleKind::System
+    } else {
+        ModuleKind::Program
+    };
+    ModuleRef {
+        path: path.to_owned(),
+        file_name,
+        kind,
+    }
+}
+
+/// Tasks from the index, or — without a usable index — from the folders.
+fn resolve_tasks(info: &BackInfo, files: &BTreeMap<String, Vec<u8>>) -> Vec<TaskInfo> {
+    let mut tasks = Vec::new();
+    for (dir, name, listed) in &info.tasks {
+        let mut modules = Vec::new();
+        let mut missing = Vec::new();
+        for item in listed {
+            let logical = format!("RAPID/{dir}/{}", item.replace('\\', "/"));
+            match find_ci(files, &logical) {
+                Some(found) => modules.push(module_ref(&found)),
+                None => missing.push(item.clone()),
+            }
+        }
+        tasks.push(TaskInfo {
+            dir: dir.clone(),
+            name: name.clone(),
+            modules,
+            missing,
+        });
+    }
+    if tasks.iter().any(|t| !t.modules.is_empty()) {
+        return tasks;
+    }
+    // Fallback: every *.mod / *.sys under RAPID/<TASK>/.
+    let mut by_dir: BTreeMap<String, Vec<ModuleRef>> = BTreeMap::new();
+    for path in files.keys() {
+        let lower = path.to_ascii_lowercase();
+        if !lower.starts_with("rapid/") || !(lower.ends_with(".mod") || lower.ends_with(".sys")) {
+            continue;
+        }
+        if let Some(dir) = path.split('/').nth(1) {
+            by_dir
+                .entry(dir.to_owned())
+                .or_default()
+                .push(module_ref(path));
+        }
+    }
+    by_dir
+        .into_iter()
+        .map(|(dir, modules)| TaskInfo {
+            name: dir.clone(),
+            dir,
+            modules,
+            missing: Vec::new(),
+        })
+        .collect()
+}
+
+/// Every file (relative path with forward slashes → content) and every
+/// directory under `root`. Symbolic links are not followed.
+#[allow(clippy::type_complexity)]
+fn read_tree(root: &Path) -> Result<(BTreeMap<String, Vec<u8>>, Vec<String>), Irc5Error> {
+    let mut files = BTreeMap::new();
+    let mut dirs = Vec::new();
+    let mut total: u64 = 0;
+    let mut pending = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = pending.pop() {
+        let listing = fs::read_dir(&dir).map_err(|e| io_error(&dir, &e))?;
+        for item in listing {
+            let item = item.map_err(|e| io_error(&dir, &e))?;
+            let path = item.path();
+            let name = item.file_name().to_string_lossy().into_owned();
+            let rel_path = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let meta = fs::symlink_metadata(&path).map_err(|e| io_error(&path, &e))?;
+            if meta.is_dir() {
+                dirs.push(rel_path.clone());
+                pending.push((path, rel_path));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > MAX_TOTAL_BYTES {
+                    return Err(Irc5Error::TooLarge {
+                        what: "folder larger than 1 GiB",
+                    });
+                }
+                if files.len() >= MAX_FILES {
+                    return Err(Irc5Error::TooLarge {
+                        what: "more than 50 000 files",
+                    });
+                }
+                let data = fs::read(&path).map_err(|e| io_error(&path, &e))?;
+                files.insert(rel_path, data);
+            }
+        }
+    }
+    dirs.sort();
+    Ok((files, dirs))
+}
+
+/// How a text file's bytes map to characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    /// UTF-8 without a byte-order mark (plain ASCII included).
+    Utf8,
+    /// UTF-8 with a byte-order mark.
+    Utf8Bom,
+    /// One byte per character (ISO 8859-1): used for bytes that are not
+    /// valid UTF-8, so that every file round-trips exactly.
+    Latin1,
+}
+
+/// Decode a text file, remembering how to write it back unchanged.
+#[must_use]
+pub fn decode_text(bytes: &[u8]) -> (String, TextEncoding) {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF])
+        && let Ok(text) = std::str::from_utf8(rest)
+    {
+        return (text.to_owned(), TextEncoding::Utf8Bom);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_owned(), TextEncoding::Utf8),
+        Err(_) => (
+            bytes.iter().map(|&b| char::from(b)).collect(),
+            TextEncoding::Latin1,
+        ),
+    }
+}
+
+/// Encode text the way it was read. `None` when the text now holds a
+/// character the one-byte encoding cannot represent.
+#[must_use]
+pub fn encode_text(text: &str, encoding: TextEncoding) -> Option<Vec<u8>> {
+    match encoding {
+        TextEncoding::Utf8 => Some(text.as_bytes().to_vec()),
+        TextEncoding::Utf8Bom => {
+            let mut out = vec![0xEF, 0xBB, 0xBF];
+            out.extend_from_slice(text.as_bytes());
+            Some(out)
+        }
+        TextEncoding::Latin1 => text
+            .chars()
+            .map(|c| u8::try_from(u32::from(c)).ok())
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::tar::testkit::{Dialect, archive};
+
+    // A synthetic backup: invented names and values, the real layout.
+    const INDEX: &str = "#\r\n# Generated backup file, do not edit.\r\n#\r\n\
+        >>SYSTEM_ID:\r\n9999-000001\r\n\r\n\
+        >>PRODUCTS_ID:\r\nRobotWare Version: 6.10.01.00\r\n\r\n  English\r\n  \
+        Drive System IRB 460/640/660/760/4600/66xx/6700\r\n  IRB 4600-40/2.55 Type C\r\n\r\n\
+        >>HOME:\r\nAll public files and directories\r\n\r\n\
+        >>SYSPAR:\r\nSYS.cfg\r\nEIO.cfg\r\n\r\n\r\n\
+        >>TASK1: (T_ROB1,,)\r\nPROGMOD\\Cuts.mod @ \r\nSYSMOD\\user.sys @ \r\n\
+        PROGMOD\\MainModule.mod @ \r\nPROGMOD\\Gone.mod @ \r\n\r\n\
+        >>TASK2: (T_AUX,,)\r\nSYSMOD\\user.sys @ \r\n\r\n\r\n>>EOF:\r\n";
+    const MAIN: &[u8] =
+        b"MODULE MainModule\r\n    PROC main()\r\n        Cut1;\r\n    ENDPROC\r\nENDMODULE\r\n";
+    const CUTS: &[u8] = b"MODULE Cuts\r\n    PROC Cut1()\r\n    ENDPROC\r\nENDMODULE\r\n";
+    const USER: &[u8] = b"\r\nMODULE user (SYSMODULE)\r\nENDMODULE\r\n";
+
+    fn members(prefix: &str) -> Vec<(String, Option<&'static [u8]>)> {
+        let p = |s: &str| format!("{prefix}{s}");
+        vec![
+            (p("BACKINFO/"), None),
+            (p("BACKINFO/backinfo.txt"), Some(INDEX.as_bytes())),
+            (p("HOME/"), None),
+            (p("HOME/New folder/"), None),
+            (p("RAPID/TASK1/PROGMOD/Cuts.mod"), Some(CUTS)),
+            (p("RAPID/TASK1/PROGMOD/MainModule.mod"), Some(MAIN)),
+            (p("RAPID/TASK1/SYSMOD/user.sys"), Some(USER)),
+            (p("RAPID/TASK2/SYSMOD/user.sys"), Some(USER)),
+            (p("SYSPAR/EIO.cfg"), Some(b"EIO:CFG_1.0::\r\n")),
+            (p("system.xml"), Some(b"<SystemProperties/>")),
+        ]
+    }
+
+    fn tar_bytes(prefix: &str) -> Vec<u8> {
+        let owned = members(prefix);
+        let borrowed: Vec<(&str, Option<&[u8]>)> =
+            owned.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        archive(&borrowed, Dialect::V7Spaces)
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-irc5-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_folder(root: &Path) {
+        for (path, data) in members("") {
+            let full = root.join(&path);
+            match data {
+                None => fs::create_dir_all(&full).unwrap(),
+                Some(bytes) => {
+                    fs::create_dir_all(full.parent().unwrap()).unwrap();
+                    fs::write(&full, bytes).unwrap();
+                }
+            }
+        }
+    }
+
+    fn check_structure(backup: &Irc5Backup) {
+        let info = backup.info();
+        assert_eq!(info.system_id.as_deref(), Some("9999-000001"));
+        assert_eq!(info.robotware_version.as_deref(), Some("6.10.01.00"));
+        assert_eq!(info.robot_type(), Some("IRB 4600-40/2.55 Type C"));
+        let tasks = backup.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(
+            (tasks[0].dir.as_str(), tasks[0].name.as_str()),
+            ("TASK1", "T_ROB1")
+        );
+        let listed: Vec<(&str, ModuleKind)> = tasks[0]
+            .modules
+            .iter()
+            .map(|m| (m.path.as_str(), m.kind))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("RAPID/TASK1/PROGMOD/Cuts.mod", ModuleKind::Program),
+                ("RAPID/TASK1/SYSMOD/user.sys", ModuleKind::System),
+                ("RAPID/TASK1/PROGMOD/MainModule.mod", ModuleKind::Program),
+            ]
+        );
+        assert_eq!(tasks[0].missing, vec!["PROGMOD\\Gone.mod".to_owned()]);
+        assert_eq!(tasks[1].name, "T_AUX");
+        assert_eq!(
+            backup.file("rapid/task1/progmod/mainmodule.MOD"),
+            Some(MAIN)
+        );
+        assert_eq!(backup.file("RAPID/TASK1/PROGMOD/Nope.mod"), None);
+    }
+
+    #[test]
+    fn a_tar_backup_is_read() {
+        let backup = Irc5Backup::from_tar_bytes(tar_bytes(""), Path::new("mem.tar")).unwrap();
+        assert_eq!(backup.kind(), SourceKind::Tar);
+        check_structure(&backup);
+    }
+
+    #[test]
+    fn a_wrapping_folder_inside_the_archive_is_seen_through() {
+        let backup =
+            Irc5Backup::from_tar_bytes(tar_bytes("./MyCell_Backup/"), Path::new("mem.tar"))
+                .unwrap();
+        check_structure(&backup);
+    }
+
+    #[test]
+    fn a_folder_backup_is_read() {
+        let root = scratch("read-dir");
+        write_folder(&root);
+        let backup = Irc5Backup::open(&root).unwrap();
+        assert_eq!(backup.kind(), SourceKind::Directory);
+        check_structure(&backup);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn without_an_index_the_task_folders_are_scanned() {
+        let owned: Vec<(String, Option<&[u8]>)> = members("")
+            .into_iter()
+            .filter(|(p, _)| !p.starts_with("BACKINFO"))
+            .collect();
+        let borrowed: Vec<(&str, Option<&[u8]>)> =
+            owned.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        let backup =
+            Irc5Backup::from_tar_bytes(archive(&borrowed, Dialect::Ustar), Path::new("m.tar"))
+                .unwrap();
+        assert_eq!(backup.info(), &BackInfo::default());
+        let tasks = backup.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].name, "TASK1");
+        assert_eq!(tasks[0].modules.len(), 3);
+    }
+
+    #[test]
+    fn something_else_is_not_a_backup() {
+        let bytes = archive(&[("notes/readme.txt", Some(b"hi"))], Dialect::Ustar);
+        assert!(matches!(
+            Irc5Backup::from_tar_bytes(bytes, Path::new("x.tar")),
+            Err(Irc5Error::NotABackup { .. })
+        ));
+        assert!(matches!(
+            Irc5Backup::from_tar_bytes(vec![1, 2, 3], Path::new("x.tar")),
+            Err(Irc5Error::Tar(_))
+        ));
+    }
+
+    #[test]
+    fn tar_export_changes_only_the_edited_module() {
+        let root = scratch("tar-export");
+        let original = tar_bytes("");
+        let backup = Irc5Backup::from_tar_bytes(original.clone(), Path::new("mem.tar")).unwrap();
+        let edited =
+            b"MODULE Cuts\r\n    PROC Cut1()\r\n        Stop;\r\n    ENDPROC\r\nENDMODULE\r\n";
+        let mut repl = BTreeMap::new();
+        repl.insert("RAPID/TASK1/PROGMOD/Cuts.mod".to_owned(), edited.to_vec());
+        // An identical "replacement" is not reported as a change.
+        repl.insert(
+            "RAPID/TASK1/PROGMOD/MainModule.mod".to_owned(),
+            MAIN.to_vec(),
+        );
+        let dest = root.join("out.tar");
+        let summary = backup.export_tar(&dest, &repl).unwrap();
+        assert_eq!(
+            summary.changed,
+            vec!["RAPID/TASK1/PROGMOD/Cuts.mod".to_owned()]
+        );
+        assert_eq!(summary.files, 7);
+
+        let again = Irc5Backup::open(&dest).unwrap();
+        check_structure(&again);
+        assert_eq!(
+            again.file("RAPID/TASK1/PROGMOD/Cuts.mod"),
+            Some(&edited[..])
+        );
+        for path in backup.file_paths().filter(|p| !p.ends_with("Cuts.mod")) {
+            assert_eq!(again.file(path), backup.file(path), "{path} changed");
+        }
+        // No leftovers, and a second export refuses to overwrite.
+        assert!(!root.join("out.tar.partial").exists());
+        assert!(matches!(
+            backup.export_tar(&dest, &repl),
+            Err(Irc5Error::DestinationExists { .. })
+        ));
+        // With nothing replaced the archive is reproduced bit for bit.
+        let same = root.join("same.tar");
+        backup.export_tar(&same, &BTreeMap::new()).unwrap();
+        assert_eq!(fs::read(&same).unwrap(), original);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn folder_export_copies_everything_and_keeps_empty_folders() {
+        let root = scratch("dir-export");
+        let src = root.join("src");
+        write_folder(&src);
+        let backup = Irc5Backup::open(&src).unwrap();
+        let mut repl = BTreeMap::new();
+        repl.insert(
+            "RAPID/TASK1/PROGMOD/Cuts.mod".to_owned(),
+            b"MODULE Cuts\r\nENDMODULE\r\n".to_vec(),
+        );
+        let dest = root.join("exported");
+        let summary = backup.export_dir(&dest, &repl).unwrap();
+        assert_eq!(summary.changed.len(), 1);
+        assert!(dest.join("HOME/New folder").is_dir());
+        assert_eq!(
+            fs::read(dest.join("RAPID/TASK1/PROGMOD/Cuts.mod")).unwrap(),
+            b"MODULE Cuts\r\nENDMODULE\r\n"
+        );
+        assert_eq!(
+            fs::read(dest.join("BACKINFO/backinfo.txt")).unwrap(),
+            INDEX.as_bytes()
+        );
+        let again = Irc5Backup::open(&dest).unwrap();
+        check_structure(&again);
+        assert!(!root.join("exported.partial").exists());
+        assert!(matches!(
+            backup.export_dir(&dest, &repl),
+            Err(Irc5Error::DestinationExists { .. })
+        ));
+        // A folder-sourced backup is written as a new archive of its tree,
+        // which opens again with the same files and empty folders.
+        let tar = root.join("x.tar");
+        let summary = backup.export_tar(&tar, &repl).unwrap();
+        assert_eq!(summary.changed.len(), 1);
+        let from_tar = Irc5Backup::open(&tar).unwrap();
+        check_structure(&from_tar);
+        assert_eq!(
+            from_tar.file("RAPID/TASK1/PROGMOD/Cuts.mod"),
+            Some(&b"MODULE Cuts\r\nENDMODULE\r\n"[..])
+        );
+        assert_eq!(
+            from_tar.file("BACKINFO/backinfo.txt"),
+            Some(INDEX.as_bytes())
+        );
+        assert!(from_tar.dirs.iter().any(|d| d == "HOME/New folder"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_tar_backup_can_also_be_exported_as_a_folder() {
+        let root = scratch("tar-to-dir");
+        let backup =
+            Irc5Backup::from_tar_bytes(tar_bytes("Wrapped/"), Path::new("mem.tar")).unwrap();
+        let dest = root.join("as-folder");
+        backup.export_dir(&dest, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            fs::read(dest.join("RAPID/TASK1/PROGMOD/MainModule.mod")).unwrap(),
+            MAIN
+        );
+        assert!(dest.join("HOME/New folder").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unknown_replacements_are_refused_before_anything_is_written() {
+        let root = scratch("unknown");
+        let backup = Irc5Backup::from_tar_bytes(tar_bytes(""), Path::new("mem.tar")).unwrap();
+        let mut repl = BTreeMap::new();
+        repl.insert("RAPID/TASK1/PROGMOD/Typo.mod".to_owned(), Vec::new());
+        let dest = root.join("never");
+        assert!(matches!(
+            backup.export_dir(&dest, &repl),
+            Err(Irc5Error::UnknownFile { .. })
+        ));
+        assert!(!dest.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn text_round_trips_in_every_encoding() {
+        for (bytes, encoding) in [
+            (&b"MODULE a\r\nENDMODULE\r\n"[..], TextEncoding::Utf8),
+            (
+                &[0xEF, 0xBB, 0xBF, b'a', 0xC3, 0xA9][..],
+                TextEncoding::Utf8Bom,
+            ),
+            (&[b'a', 0xE9, b'\r', b'\n'][..], TextEncoding::Latin1),
+        ] {
+            let (text, found) = decode_text(bytes);
+            assert_eq!(found, encoding);
+            assert_eq!(encode_text(&text, found).as_deref(), Some(bytes));
+        }
+        assert_eq!(encode_text("\u{4e2d}", TextEncoding::Latin1), None);
+    }
+}

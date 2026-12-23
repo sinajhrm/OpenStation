@@ -1,0 +1,20 @@
+[package]
+name = "kine"
+description = "Kinematics, motion generation, collision"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# 3D math (ADR-007); same major as station-model.
+glam = "0.34.3"
+# Reuses the station's Pose type so robot poses compose with scene poses
+# without conversion (docs/decisions.md, M3 dependency note).
+station-model = { path = "../station-model" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

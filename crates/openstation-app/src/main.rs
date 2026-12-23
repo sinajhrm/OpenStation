@@ -1,0 +1,505 @@
+//! OpenStation entry point.
+//!
+//! Flags:
+//! - `--version` prints the version and exits;
+//! - `--script <file.oscmd>` runs the file's commands of the OpenStation
+//!   API (`openstation_app::api`) without a window, printing what each
+//!   did, and exits (1 at the first that fails); `--exec "<commands>"`
+//!   runs commands given on the line (`;` between them; `help` lists
+//!   them);
+//! - `--smoke` opens the window, renders two frames, prints the marker and
+//!   exits (E2E scenario SC-M0-01);
+//! - `--smoke-shot <file.png>` is `--smoke` plus a screenshot of the last
+//!   frame, for headless visual verification;
+//! - `--demo-sim [fraction]` (dev) simulates the station program at
+//!   startup and parks playback at the fraction (default 0.6), so smoke
+//!   screenshots show the TCP trace and a mid-path robot;
+//! - `--open <path>` opens a controller backup (folder or `.tar`) or a
+//!   `.ostation` at startup (with `--demo-sim`, the backup's entry routine
+//!   is simulated), or imports a part (`.step`/`.stp`, `.stl`, `.obj`);
+//!   it repeats, in order: a backup, then parts into its cell;
+//! - `--sample-cell` opens the synthetic sample backup first (the
+//!   toolbar's "Sample cell");
+//! - `--place x,y,z` (dev) puts the just-imported part at that world
+//!   position (mm);
+//! - `--select <name>` (dev) selects a target of the opened backup, so
+//!   a screenshot shows its editor, or else a station object, framed;
+//! - `--speed-colors` (dev) starts with the TCP trace colored by speed;
+//! - `--warm-start` makes runs of the opened backup start where a cycle
+//!   ends (the Run tab's "Start from");
+//! - `--tab <properties|run|rapid|io|export|robot>` (dev) opens that tab of
+//!   the backup panel, for verification shots (`edit` = `properties`);
+//! - `--tool <select|move|rotate|scale|place>` (dev) starts with that
+//!   viewport tool (the toolbar's Q/W/E/R/T);
+//! - `--shortcuts` (dev) opens the keyboard-shortcuts window (F1);
+//! - `--preferences` (dev) opens the Preferences window (Ctrl+,);
+//! - `--theme <dark|light|contrast>` (dev) starts with that theme, kept in
+//!   memory only;
+//! - `--demo-drag` (dev) drags the selection's gizmo (X arrow, X box or Z
+//!   ring, per `--tool`) with scripted mouse events before a
+//!   `--smoke-shot`, to verify the mouse path end to end;
+//! - `--auto-conf` (dev) opens Auto-configure for the selected routine
+//!   (Tools ▸ Auto-configure routine, Ctrl+K), its preview computed;
+//! - `--demo-menu <context|recent|hover|hide>` (dev) drives scripted
+//!   pointer events before a `--smoke-shot`: the right-click menu on the
+//!   selection, File ▸ Open recent, the hover highlight on another part,
+//!   or right-click ▸ Hide;
+//! - --demo-work <new|geometry|edges|path|calls|reach|…> (dev) sets up a
+//!   scene of the station-building features for a --smoke-shot: the New
+//!   station window, the Geometry tab on a new station with shapes, edges
+//!   picked with the path previewed, that path made and simulated, a
+//!   second path to drop it on (calls), or main run with its reach check
+//!   (reach); --demo-menu dragcall drags the next-to-last path onto the
+//!   last with real pointer events, unsaved / recover show those
+//!   questions, clip copies and pastes the demo plate;
+//! - `--serve [port]` serves the OpenStation API to programs on this
+//!   computer without a window (`openstation_app::server`), until stopped;
+//!   MCP too (`POST /mcp`), with the headless rules;
+//! - `--mcp` is the MCP server an AI application starts (stdio): it works
+//!   in the open window when that takes MCP (Preferences, AI
+//!   applications), else in a headless OpenStation (`--open` a station or
+//!   backup); `--headless` never uses the window; `--api-file` names the
+//!   window's connection file (default: `api.txt` beside the settings);
+//! - `--mcp-window` (dev) takes MCP in this window for this run, the
+//!   preference unchanged;
+//! - `--api <port>` (`--api-file <path>`) serves the local API for this
+//!   run (the preference unchanged); with `--smoke-shot` the shot waits for
+//!   a client's commands (at most 30 s);
+//! - `--perf-log <file>` times every frame's parts and writes the slow
+//!   frames (and long edits) to the file; with `--smoke-shot` the window
+//!   runs 60 frames first.
+
+use eframe::egui;
+use openstation_app::ui::{OpenStationApp, SmokeMode, Startup, TAB_FLAGS, TOOL_FLAGS};
+use station_model::scene::DisplayMode;
+
+/// Marker returned by `--smoke` runs for log scraping in CI.
+const SMOKE_OK: &str = "smoke: window opened and closed cleanly";
+
+#[allow(clippy::print_stdout, clippy::print_stderr)] // CLI output is this binary's user interface
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("openstation {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    // The OpenStation API without a window: a script file, or commands.
+    let script = args
+        .iter()
+        .position(|a| a == "--script")
+        .map(|i| args.get(i + 1).cloned());
+    let exec = args
+        .iter()
+        .position(|a| a == "--exec")
+        .map(|i| args.get(i + 1).cloned());
+    if script.is_some() || exec.is_some() {
+        let text = match (script, exec) {
+            (Some(Some(path)), _) => match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{path}: {e}");
+                    std::process::exit(2);
+                }
+            },
+            (_, Some(Some(commands))) => commands,
+            _ => {
+                eprintln!(
+                    "--script needs a file of commands, --exec the commands (\"help\" lists \
+                     them)"
+                );
+                std::process::exit(2);
+            }
+        };
+        std::process::exit(run_headless(&text));
+    }
+    // MCP for AI applications (they start this): the open window's
+    // station when it takes MCP, else a headless one (`--open` a file).
+    if args.iter().any(|a| a == "--mcp") {
+        let open = args
+            .iter()
+            .position(|a| a == "--open")
+            .and_then(|i| args.get(i + 1))
+            .map(std::path::PathBuf::from);
+        let api_file = args
+            .iter()
+            .position(|a| a == "--api-file")
+            .and_then(|i| args.get(i + 1))
+            .map(std::path::PathBuf::from);
+        let log = |line: &str| eprintln!("{line}");
+        match openstation_app::mcpserve::run_stdio(
+            open.as_deref(),
+            args.iter().any(|a| a == "--headless"),
+            api_file.as_deref(),
+            &log,
+        ) {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("OpenStation MCP: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    // The OpenStation API for other programs, without a window.
+    if let Some(i) = args.iter().position(|a| a == "--serve") {
+        let port = match args.get(i + 1).filter(|s| !s.starts_with("--")) {
+            Some(p) => match p.parse::<u16>() {
+                Ok(p) => p,
+                Err(_) => {
+                    eprintln!(
+                        "--serve takes a port number (default {})",
+                        openstation_app::server::DEFAULT_PORT
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => openstation_app::server::DEFAULT_PORT,
+        };
+        let file = args
+            .iter()
+            .position(|a| a == "--api-file")
+            .and_then(|k| args.get(k + 1))
+            .map(std::path::PathBuf::from)
+            .or_else(openstation_app::server::default_file);
+        std::process::exit(run_server(port, file));
+    }
+    // Timing of every frame's parts, slow frames written to the file.
+    if let Some(i) = args.iter().position(|a| a == "--perf-log") {
+        let started = args
+            .get(i + 1)
+            .map(|p| openstation_app::perf::start(std::path::Path::new(p)));
+        if !matches!(started, Some(Ok(()))) {
+            eprintln!("--perf-log needs a file it can write, e.g. --perf-log frames.txt");
+            std::process::exit(2);
+        }
+    }
+    // Dev/verification: serve the local API for this run (`--api PORT`,
+    // its connection file at `--api-file PATH`).
+    let api = args.iter().position(|a| a == "--api").map(|i| {
+        let port = args
+            .get(i + 1)
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(openstation_app::server::DEFAULT_PORT);
+        let file = args
+            .iter()
+            .position(|a| a == "--api-file")
+            .and_then(|k| args.get(k + 1))
+            .map(std::path::PathBuf::from);
+        (port, file)
+    });
+    let mut smoke = if args.iter().any(|a| a == "--smoke") {
+        SmokeMode::Smoke
+    } else {
+        SmokeMode::Off
+    };
+    if let Some(i) = args.iter().position(|a| a == "--smoke-shot") {
+        match args.get(i + 1) {
+            Some(path) => smoke = SmokeMode::Shot(path.into()),
+            None => {
+                eprintln!("--smoke-shot needs a file path, e.g. --smoke-shot shot.png");
+                std::process::exit(2);
+            }
+        }
+    }
+    let is_smoke = smoke != SmokeMode::Off;
+    // Dev/verification flag: preset the global display override so smoke
+    // screenshots can exercise each draw path.
+    let mut demo_mode = None;
+    if let Some(i) = args.iter().position(|a| a == "--demo-mode") {
+        demo_mode = match args.get(i + 1).map(String::as_str) {
+            Some("shaded") => Some(DisplayMode::Shaded),
+            Some("shaded-edges") => Some(DisplayMode::ShadedEdges),
+            Some("wireframe") => Some(DisplayMode::Wireframe),
+            Some("points") => Some(DisplayMode::Points),
+            Some("bbox") => Some(DisplayMode::BoundingBox),
+            other => {
+                eprintln!(
+                    "--demo-mode needs one of: shaded, shaded-edges, wireframe, points, bbox \
+                     (got {other:?})"
+                );
+                std::process::exit(2);
+            }
+        };
+    }
+    // Dev/verification flag: simulate at startup so screenshots show the
+    // TCP trace without any clicking.
+    let mut demo_sim = None;
+    if let Some(i) = args.iter().position(|a| a == "--demo-sim") {
+        demo_sim = Some(match args.get(i + 1) {
+            Some(s) if !s.starts_with("--") => match s.parse::<f64>() {
+                Ok(f) if (0.0..=1.0).contains(&f) => f,
+                _ => {
+                    eprintln!(
+                        "--demo-sim takes an optional playback fraction in 0..=1 (got {s:?})"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            _ => 0.6,
+        });
+    }
+
+    // `--open` repeats: a backup or station first, then parts into it.
+    let mut open = Vec::new();
+    for (i, _) in args.iter().enumerate().filter(|(_, a)| *a == "--open") {
+        match args.get(i + 1) {
+            Some(path) if !path.starts_with("--") => open.push(std::path::PathBuf::from(path)),
+            _ => {
+                eprintln!(
+                    "--open needs a backup folder, .tar, .ostation, or a part file \
+                     (.step, .stp, .sat, .stl, .obj, .gltf, .glb)"
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+    // Dev/verification flag: where to put the just-imported part.
+    let mut place = None;
+    if let Some(i) = args.iter().position(|a| a == "--place") {
+        let parsed: Option<Vec<f64>> = args.get(i + 1).map(|s| {
+            s.split(',')
+                .map(|v| v.trim().parse::<f64>().unwrap_or(f64::NAN))
+                .collect()
+        });
+        match parsed.as_deref() {
+            Some(&[x, y, z]) if x.is_finite() && y.is_finite() && z.is_finite() => {
+                place = Some(glam::DVec3::new(x, y, z));
+            }
+            _ => {
+                eprintln!("--place needs x,y,z in millimetres, e.g. --place 1340.8,-205.3,490");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Dev/verification flag: select a target of the opened backup, so a
+    // screenshot shows its editor (or a station object, framed).
+    let select = args
+        .iter()
+        .position(|a| a == "--select")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("OpenStation")
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([640.0, 400.0]),
+        renderer: eframe::Renderer::Wgpu,
+        // The scene renderer depth-tests inside egui's render pass; 32 must
+        // match `render::DEPTH_FORMAT` (Depth32Float).
+        depth_buffer: 32,
+        // Sample count 1; `SceneRenderer::new` in ui.rs matches it.
+        multisampling: 0,
+        ..Default::default()
+    };
+    // Dev/verification flag: the cell panel tab to show.
+    let mut tab = None;
+    if let Some(i) = args.iter().position(|a| a == "--tab") {
+        match args.get(i + 1) {
+            Some(t) if TAB_FLAGS.contains(&t.as_str()) => tab = Some(t.clone()),
+            other => {
+                eprintln!(
+                    "--tab needs one of: {} (got {other:?})",
+                    TAB_FLAGS.join(", ")
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Dev/verification flag: the viewport tool to start with.
+    let mut tool = None;
+    if let Some(i) = args.iter().position(|a| a == "--tool") {
+        match args.get(i + 1) {
+            Some(t) if TOOL_FLAGS.contains(&t.as_str()) => tool = Some(t.clone()),
+            other => {
+                eprintln!(
+                    "--tool needs one of: {} (got {other:?})",
+                    TOOL_FLAGS.join(", ")
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Dev/verification flag: a scene of the station-building features.
+    // Dev/verification flag: the theme to start with (in memory only).
+    let mut theme = None;
+    if let Some(i) = args.iter().position(|a| a == "--theme") {
+        match args.get(i + 1) {
+            Some(t) if ["dark", "light", "contrast"].contains(&t.as_str()) => {
+                theme = Some(t.clone());
+            }
+            other => {
+                eprintln!("--theme needs one of: dark, light, contrast (got {other:?})");
+                std::process::exit(2);
+            }
+        }
+    }
+    let mut demo_work = None;
+    if let Some(i) = args.iter().position(|a| a == "--demo-work") {
+        match args.get(i + 1) {
+            Some(m) if openstation_app::ui::DEMO_WORK.contains(&m.as_str()) => {
+                demo_work = Some(m.clone());
+            }
+            other => {
+                eprintln!(
+                    "--demo-work needs one of: {} (got {other:?})",
+                    openstation_app::ui::DEMO_WORK.join(", ")
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Dev/verification flag: open a menu with scripted pointer events.
+    let mut demo_menu = None;
+    if let Some(i) = args.iter().position(|a| a == "--demo-menu") {
+        match args.get(i + 1) {
+            Some(m) if openstation_app::ui::DEMO_MENUS.contains(&m.as_str()) => {
+                demo_menu = Some(m.clone());
+            }
+            other => {
+                eprintln!(
+                    "--demo-menu needs one of: {} (got {other:?})",
+                    openstation_app::ui::DEMO_MENUS.join(", ")
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let startup = Startup {
+        smoke,
+        demo_mode,
+        demo_sim,
+        open,
+        place,
+        select,
+        tool,
+        // Dev/verification flag: open the keyboard-shortcuts window.
+        shortcuts: args.iter().any(|a| a == "--shortcuts"),
+        // Dev/verification flag: open the Preferences window.
+        preferences: args
+            .iter()
+            .any(|a| a == "--preferences" || a == "--preferences-ai"),
+        // Dev/verification flag: Preferences scrolled to AI applications.
+        preferences_ai: args.iter().any(|a| a == "--preferences-ai"),
+        // Dev/verification flag: the ribbon tab to start on.
+        ribbon: args
+            .iter()
+            .position(|a| a == "--ribbon")
+            .and_then(|i| args.get(i + 1))
+            .cloned(),
+        theme,
+        // Dev/verification flag: drag the selection's gizmo with scripted
+        // mouse events.
+        demo_drag: args.iter().any(|a| a == "--demo-drag"),
+        // Dev/verification flag: open Auto-configure for the selection's
+        // routine.
+        auto_conf: args.iter().any(|a| a == "--auto-conf"),
+        // Dev/verification flag: start with the speed-colored TCP trace.
+        speed_colors: args.iter().any(|a| a == "--speed-colors"),
+        // Runs of the opened backup start where a cycle ends.
+        warm_start: args.iter().any(|a| a == "--warm-start"),
+        tab,
+        sample_cell: args.iter().any(|a| a == "--sample-cell"),
+        demo_menu,
+        demo_work,
+        api,
+        // MCP on for this run (verification), the preference unchanged.
+        mcp: args.iter().any(|a| a == "--mcp-window"),
+    };
+    eframe::run_native(
+        "OpenStation",
+        options,
+        Box::new(move |cc| Ok(Box::new(OpenStationApp::new(cc, startup)))),
+    )?;
+    if is_smoke {
+        println!("{SMOKE_OK}");
+    }
+    Ok(())
+}
+
+/// Serve the OpenStation API to programs on this computer without a
+/// window, on an empty station, until the process is stopped (Ctrl+C).
+#[allow(clippy::print_stdout, clippy::print_stderr)] // the CLI's output
+fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
+    use openstation_app::server::{self, Server};
+    let srv = match Server::start(port, file, std::sync::Arc::new(|| {})) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cannot serve on 127.0.0.1:{port}: {e}");
+            return 1;
+        }
+    };
+    println!(
+        "OpenStation API on 127.0.0.1:{} (send `token <key>` first; the key is in {}). Ctrl+C stops.",
+        srv.port(),
+        srv.file()
+            .map_or_else(|| "memory only".to_owned(), |p| p.display().to_string())
+    );
+    // MCP too (`POST /mcp`, or `mcp` after the key), headless rules: in
+    // Ask mode a change comes back as a preview the client applies.
+    srv.set_mcp(true);
+    let mode = openstation_app::settings::default_store()
+        .map(openstation_app::settings::Settings::load)
+        .map_or(openstation_app::settings::PermissionMode::Ask, |s| {
+            s.ai_mode()
+        });
+    let mut headless = openstation_app::mcpserve::Headless {
+        app: openstation_app::hook::AppAutomation::default(),
+        mode,
+    };
+    loop {
+        if let Some(request) = srv.next_timeout(std::time::Duration::from_millis(50)) {
+            println!("> {}", request.text);
+            let mut ctx = openstation_app::api::Ctx {
+                app: &mut headless.app,
+                settings: None,
+            };
+            server::answer_with(&mut ctx, request);
+        }
+        while let Some(job) = srv.try_next_job() {
+            openstation_app::mcpserve::answer_job(&mut headless, job);
+        }
+    }
+}
+
+/// Run commands of the OpenStation API on an empty station without a
+/// window, printing what each did; 0 when all ran, 1 at the first that
+/// failed (the ones before it stay done), 2 when the text cannot be read.
+#[allow(clippy::print_stdout, clippy::print_stderr)] // the CLI's output
+fn run_headless(text: &str) -> i32 {
+    use openstation_app::api::{self, Ctx};
+    let calls = match api::parse_script(text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let mut app = openstation_app::hook::AppAutomation::default();
+    let mut ctx = Ctx {
+        app: &mut app,
+        settings: None,
+    };
+    for (line, call) in calls {
+        println!("> {call}");
+        match api::run(&mut ctx, &call) {
+            Ok(outcome) => {
+                if !outcome.message.is_empty() {
+                    println!("  {}", outcome.message);
+                }
+                for row in outcome.rows {
+                    println!("    {row}");
+                }
+            }
+            Err(e) => {
+                eprintln!("line {line}: {}: {e}", call.name);
+                return 1;
+            }
+        }
+    }
+    0
+}

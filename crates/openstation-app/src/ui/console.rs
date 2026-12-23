@@ -1,0 +1,458 @@
+//! The Command line: the OpenStation API ([`crate::api`]) typed, with
+//! completion, history and `help` — and the place where every command the
+//! windows run is shown, so what a click did can be typed again or put in
+//! a script (`run path=file.oscmd`).
+//!
+//! Besides the engine's commands it runs the window's own commands by
+//! their shortcut ids (`view.top`, `edit.move_window`; `ui.` in front
+//! when an engine command has the same name), `clear` and `run`.
+
+use super::OpenStationApp;
+use super::shell::{Command, fill};
+use crate::api::{self, ApiError, Call, Ctx, Outcome};
+use crate::i18n::{WorkText as W, tw};
+use eframe::egui;
+
+/// Lines kept in the log.
+const MAX_LOG: usize = 400;
+
+/// One line of the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Line {
+    /// A command as run (its text form).
+    Command(String),
+    /// What it did.
+    Said(String),
+    /// A row of a listing.
+    Row(String),
+    /// Why it did not run.
+    Failed(String),
+}
+
+/// The Command line's state.
+#[derive(Debug, Default)]
+pub(super) struct ConsoleUi {
+    /// Shown at the bottom of the window.
+    pub open: bool,
+    /// What is typed.
+    pub(super) input: String,
+    log: Vec<Line>,
+    history: Vec<String>,
+    /// Where Up/Down is in the history.
+    back: Option<usize>,
+    /// Put the keyboard in the input next frame.
+    focus: bool,
+    /// Commands waiting for a background task to finish.
+    queue: std::collections::VecDeque<Call>,
+}
+
+impl ConsoleUi {
+    fn push(&mut self, line: Line) {
+        self.log.push(line);
+        if self.log.len() > MAX_LOG {
+            let extra = self.log.len() - MAX_LOG;
+            self.log.drain(..extra);
+        }
+    }
+
+    fn record(&mut self, call: &Call, result: &Result<Outcome, ApiError>) {
+        self.push(Line::Command(call.masked()));
+        match result {
+            Ok(o) => {
+                if !o.message.is_empty() {
+                    self.push(Line::Said(o.message.clone()));
+                }
+                for r in &o.rows {
+                    self.push(Line::Row(r.clone()));
+                }
+            }
+            Err(e) => self.push(Line::Failed(e.message.clone())),
+        }
+    }
+
+    /// Open it with the keyboard in the input.
+    pub(super) fn show(&mut self) {
+        self.open = true;
+        self.focus = true;
+    }
+}
+
+/// A window command by its shortcut id (`ui.` in front allowed).
+fn window_command(name: &str) -> Option<Command> {
+    let id = name.strip_prefix("ui.").unwrap_or(name);
+    super::keys::ALL
+        .iter()
+        .copied()
+        .find(|c| c.id().eq_ignore_ascii_case(id))
+}
+
+impl OpenStationApp {
+    /// Run a command as the windows do: through the engine, shown in the
+    /// Command line, its sentence in the status bar. Opening, a new
+    /// station and simulating go through the window's own paths (they
+    /// reset views, run in the background and play back).
+    pub(super) fn run_call(&mut self, call: &Call) -> Result<Outcome, ApiError> {
+        let result = match call.name.to_ascii_lowercase().as_str() {
+            "open" => match call.get("path") {
+                Some(p) => {
+                    self.open_any(std::path::Path::new(p));
+                    Ok(Outcome::say(self.status.clone()))
+                }
+                None => Err(ApiError::new("open needs path=…")),
+            },
+            n if super::assistant::WINDOW_COMMANDS.contains(&n) => self.assistant_call(call),
+            "simulate"
+                if call
+                    .get("entry")
+                    .is_none_or(|e| e.eq_ignore_ascii_case("main")) =>
+            {
+                let ctx = self.egui.clone();
+                self.run_command(&ctx, Command::Simulate);
+                Ok(Outcome::say(self.status.clone()))
+            }
+            _ => {
+                let mut ctx = Ctx {
+                    app: &mut self.automation,
+                    settings: Some(&mut self.settings),
+                };
+                api::run(&mut ctx, call)
+            }
+        };
+        self.after_call(call, &result);
+        result
+    }
+
+    /// After a command ran (here or in the background): shown in the
+    /// Command line, its sentence in the status bar, the views follow.
+    pub(super) fn after_call(&mut self, call: &Call, result: &Result<Outcome, ApiError>) {
+        self.console.record(call, result);
+        match result {
+            Ok(o) => {
+                if o.reloaded {
+                    self.reset_after_load();
+                    self.cell_ui = super::cell::CellUi::default();
+                }
+                if !o.message.is_empty() {
+                    self.status.clone_from(&o.message);
+                }
+                if let Some(cell) = self.automation.state.cell.as_ref() {
+                    self.cell_ui.after_edit(&cell.build);
+                }
+                if call.name.starts_with("select") {
+                    self.focus_from_selection();
+                }
+                // MCP switched on or off: the local API follows.
+                if call.name.starts_with("mcp.") {
+                    self.sync_api();
+                }
+                // What a paste made is selected; a copy also goes to the
+                // system clipboard (not in verification runs).
+                if call.name.eq_ignore_ascii_case("paste") {
+                    let rows = o.rows.clone();
+                    self.select_named(&rows);
+                }
+                if call.name.eq_ignore_ascii_case("copy")
+                    && self.smoke == super::SmokeMode::Off
+                    && let Some(clip) = self.automation.clip.as_ref()
+                {
+                    self.egui.copy_text(clip.text.clone());
+                }
+            }
+            Err(e) => self.status.clone_from(&e.message),
+        }
+    }
+
+    /// Run what was typed: one or more commands (`;` between them).
+    fn run_console_text(&mut self, text: &str) {
+        let calls = match api::parse_script(text) {
+            Ok(c) => c,
+            Err(e) => {
+                self.console
+                    .push(Line::Command(api::masked_line(text.trim())));
+                self.console.push(Line::Failed(e.message));
+                return;
+            }
+        };
+        self.console.queue.extend(calls.into_iter().map(|(_, c)| c));
+        self.drain_console_queue();
+    }
+
+    /// Run commands one after another, as typed ones run (a backup's long
+    /// ones in the background, the rest waiting for them).
+    pub(super) fn run_calls(&mut self, calls: Vec<Call>) {
+        self.console.queue.extend(calls);
+        self.drain_console_queue();
+    }
+
+    /// Run queued commands in order until one goes to the background
+    /// (the rest wait for it: [`OpenStationApp::poll_tasks`] comes back
+    /// here) or one fails (the rest are dropped).
+    pub(super) fn drain_console_queue(&mut self) {
+        while self.tasks.backup_busy().is_none()
+            && let Some(call) = self.console.queue.pop_front()
+        {
+            let name = call.name.to_ascii_lowercase();
+            if name == "clear" {
+                self.console.log.clear();
+            } else if name == "run" {
+                self.run_script_file(&call);
+            } else if name == "help" && call.get("name").is_none() {
+                let _ = self.run_call(&call);
+                let ids: Vec<&str> = super::keys::ALL.iter().map(|c| c.id()).collect();
+                self.console
+                    .push(Line::Said(fill_ids(tw(W::ConsoleWindowCommands), &ids)));
+            } else if api::find(&name).is_none()
+                && let Some(cmd) = window_command(&name)
+            {
+                self.console.push(Line::Command(call.masked()));
+                let ctx = self.egui.clone();
+                self.run_command(&ctx, cmd);
+                let said = self.status.clone();
+                self.console.push(Line::Said(said));
+            } else if let Some(Err(_)) = self.run_call_maybe_background(&call) {
+                self.console.queue.clear();
+            }
+        }
+    }
+
+    /// Start the local API (Preferences ▸ Automation); the status bar says
+    /// where it listens or why it could not.
+    pub(super) fn start_api(&mut self) {
+        let ctx = self.egui.clone();
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || ctx.request_repaint());
+        self.api = None;
+        match crate::server::Server::start(
+            self.settings.api_port(),
+            crate::server::default_file(),
+            wake,
+        ) {
+            Ok(s) => {
+                self.status = fill(tw(W::ApiStarted), &[&s.port()]);
+                s.set_mcp(self.settings.mcp_server() || self.mcp_forced);
+                self.api = Some(s);
+                self.api_error = None;
+            }
+            Err(e) => {
+                let why = e.to_string();
+                let port = self.settings.api_port();
+                self.status = fill(tw(W::ApiFailed), &[&port, &why]);
+                self.api_error = Some(why);
+            }
+        }
+    }
+
+    /// Commands other programs sent (the local API): each runs as a typed
+    /// one does — shown in the Command line, one undo step — and the
+    /// client gets the outcome of the last, or the first failure.
+    pub(super) fn serve_api(&mut self) {
+        let mut waiting = Vec::new();
+        if let Some(server) = self.api.as_ref() {
+            while let Some(r) = server.try_next() {
+                waiting.push(r);
+            }
+        }
+        for request in waiting {
+            let json = match api::parse_script(&request.text) {
+                Err(e) => crate::server::reply_json(false, &e.message, &[]),
+                Ok(calls) => {
+                    let mut last = crate::server::reply_json(true, "", &[]);
+                    for (_, call) in calls {
+                        match self.run_call(&call) {
+                            Ok(o) => last = crate::server::reply_json(true, &o.message, &o.rows),
+                            Err(e) => {
+                                last = crate::server::reply_json(
+                                    false,
+                                    &format!("{}: {}", call.name, e.message),
+                                    &[],
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    self.after_change();
+                    last
+                }
+            };
+            request.answer(json);
+            self.api_served += 1;
+            self.api_last_t = self.egui.input(|i| i.time);
+        }
+    }
+
+    /// A command that went to the background failed: the queued ones
+    /// after it are dropped.
+    pub(super) fn console_failed(&mut self) {
+        self.console.queue.clear();
+    }
+
+    /// `run path=file.oscmd`: every command of a script, stopping at the
+    /// first that fails.
+    fn run_script_file(&mut self, call: &Call) {
+        self.console.push(Line::Command(call.to_text()));
+        let Some(path) = call.get("path") else {
+            self.console
+                .push(Line::Failed("run needs path=…".to_owned()));
+            return;
+        };
+        match std::fs::read_to_string(path) {
+            Ok(text) => self.run_console_text(&text),
+            Err(e) => self.console.push(Line::Failed(format!("{path}: {e}"))),
+        }
+    }
+
+    /// Focus what a `select` command selected.
+    fn focus_from_selection(&mut self) {
+        // Exactly what a box selection does: several things selected are
+        // the multi-selection (Properties edits them all), one is focused.
+        self.apply_selection_sync();
+    }
+
+    /// The Command line panel (bottom of the window).
+    pub(super) fn console_panel(&mut self, ui: &mut egui::Ui) {
+        let weak = ui.visuals().weak_text_color();
+        let error = ui.visuals().error_fg_color;
+        let accent = ui.visuals().selection.bg_fill;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tw(W::ConsoleTitle)).strong());
+            ui.label(egui::RichText::new(tw(W::ConsoleHint)).small().color(weak));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text(tw(W::ConsoleClose))
+                    .clicked()
+                {
+                    self.console.open = false;
+                }
+                if ui.small_button(tw(W::ConsoleClear)).clicked() {
+                    self.console.log.clear();
+                }
+            });
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("console_log")
+            .max_height(150.0)
+            .min_scrolled_height(90.0)
+            .stick_to_bottom(true)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for line in &self.console.log {
+                    match line {
+                        Line::Command(t) => {
+                            ui.label(
+                                egui::RichText::new(format!("> {t}"))
+                                    .monospace()
+                                    .color(accent.gamma_multiply(1.6)),
+                            );
+                        }
+                        Line::Said(t) => {
+                            ui.label(egui::RichText::new(format!("  {t}")).monospace());
+                        }
+                        Line::Row(t) => {
+                            ui.label(
+                                egui::RichText::new(format!("    {t}"))
+                                    .monospace()
+                                    .color(weak),
+                            );
+                        }
+                        Line::Failed(t) => {
+                            ui.label(
+                                egui::RichText::new(format!("  {t}"))
+                                    .monospace()
+                                    .color(error),
+                            );
+                        }
+                    }
+                }
+            });
+        let completions = api::complete(&self.console.input);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.console.input)
+                .id_salt("console_input")
+                .font(egui::TextStyle::Monospace)
+                .hint_text(tw(W::ConsoleInputHint))
+                .desired_width(f32::INFINITY),
+        );
+        if std::mem::take(&mut self.console.focus) {
+            resp.request_focus();
+        }
+        if !completions.is_empty() && resp.has_focus() {
+            ui.label(
+                egui::RichText::new(completions.join("   "))
+                    .small()
+                    .monospace()
+                    .color(weak),
+            );
+        }
+        if resp.has_focus() {
+            let (tab, up, down) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                )
+            });
+            if tab && let Some(first) = completions.first() {
+                let input = &mut self.console.input;
+                let cut = input.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                input.truncate(cut);
+                input.push_str(first);
+                if !first.ends_with('=') {
+                    input.push(' ');
+                }
+            }
+            let h = &self.console.history;
+            if up && !h.is_empty() {
+                let k = self
+                    .console
+                    .back
+                    .map_or(h.len() - 1, |k| k.saturating_sub(1));
+                self.console.back = Some(k);
+                self.console.input.clone_from(&h[k.min(h.len() - 1)]);
+            }
+            if down && let Some(k) = self.console.back {
+                if k + 1 < h.len() {
+                    self.console.back = Some(k + 1);
+                    self.console.input.clone_from(&h[k + 1]);
+                } else {
+                    self.console.back = None;
+                    self.console.input.clear();
+                }
+            }
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let text = std::mem::take(&mut self.console.input);
+            if !text.trim().is_empty() {
+                if self.console.history.last() != Some(&text) {
+                    self.console.history.push(api::masked_line(&text));
+                }
+                self.console.back = None;
+                self.run_console_text(&text);
+            }
+            self.console.focus = true;
+        }
+    }
+}
+
+/// The window's command ids after a sentence.
+fn fill_ids(sentence: &str, ids: &[&str]) -> String {
+    format!("{sentence} {}", ids.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_commands_are_found_by_their_ids() {
+        assert_eq!(
+            window_command("view.top").map(Command::id),
+            Some("view.top")
+        );
+        assert_eq!(
+            window_command("ui.path.new").map(Command::id),
+            Some("path.new")
+        );
+        assert!(window_command("nothing.here").is_none());
+    }
+}

@@ -1,0 +1,743 @@
+//! The OpenStation API: one command engine for everything the program
+//! does to a station or an opened backup.
+//!
+//! A command is a [`Call`] — a name and `key=value` arguments, with a text
+//! form a person can type (`moves.set moves=Seam_1:2-5 speed=v500`). The
+//! same call is run by:
+//!
+//! - the application's own menus, panels and windows (they build calls
+//!   and run them here; the Command line panel shows each one, so what a
+//!   click did can be typed or put in a script),
+//! - the Command line panel (typed, with completion and `help`),
+//! - scripts and the command line without a window
+//!   (`openstation-app --script file.oscmd`, `--exec "…"`),
+//! - Rust programs and tests ([`run`] on an [`AppAutomation`]).
+//!
+//! Commands work the same on a station and on an opened backup: names are
+//! the station's targets, paths and parts, or the backup's targets,
+//! routines and work objects. Every command that changes something is one
+//! undo step. Numbers take arithmetic (`dx=100/3`, [`crate::calc`]).
+//!
+//! The commands themselves are listed in [`commands`]; `help` lists them
+//! with their arguments.
+
+mod aicmds;
+mod assistcmds;
+pub mod commands;
+mod inspect;
+mod measuring;
+mod refs;
+mod renaming;
+
+pub(crate) use refs::glob;
+pub(crate) use renaming::{items as rename_items, plan as rename_preview};
+
+use crate::hook::AppAutomation;
+use glam::DVec3;
+
+/// One command: its name and its arguments in the order given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    /// The command (`path.repeat`).
+    pub name: String,
+    /// `key=value` arguments.
+    pub args: Vec<(String, String)>,
+}
+
+impl Call {
+    /// A call of `name` with no arguments yet.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            args: Vec::new(),
+        }
+    }
+
+    /// The call with one more argument.
+    #[must_use]
+    pub fn with(mut self, key: &str, value: impl std::fmt::Display) -> Self {
+        self.args.push((key.to_owned(), value.to_string()));
+        self
+    }
+
+    /// The call with an argument when there is a value.
+    #[must_use]
+    pub fn with_opt(self, key: &str, value: Option<impl std::fmt::Display>) -> Self {
+        match value {
+            Some(v) => self.with(key, v),
+            None => self,
+        }
+    }
+
+    /// An argument's value as given (the last one wins).
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.args
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Read one command from its text form: a name, then `key=value`
+    /// pairs separated by spaces (a value with spaces in double quotes,
+    /// `""` for a quote inside); a bare `key` is `key=true`.
+    ///
+    /// # Errors
+    /// [`ApiError`] for an empty line, a missing name or an unclosed quote.
+    pub fn parse(line: &str) -> Result<Self, ApiError> {
+        let words = split_words(line)?;
+        let mut words = words.into_iter();
+        let name = words
+            .next()
+            .filter(|w| !w.contains('='))
+            .ok_or_else(|| ApiError::new("a command starts with its name (try help)"))?;
+        let mut call = Self::new(&name);
+        for w in words {
+            match w.split_once('=') {
+                Some((k, v)) if !k.is_empty() => call.args.push((k.to_owned(), v.to_owned())),
+                Some(_) => return Err(ApiError::new(format!("'{w}' has no name before '='"))),
+                None => call.args.push((w, "true".to_owned())),
+            }
+        }
+        Ok(call)
+    }
+
+    /// The text form ([`Call::parse`] reads it back).
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let mut out = self.name.clone();
+        for (k, v) in &self.args {
+            out.push(' ');
+            out.push_str(k);
+            out.push('=');
+            if v.is_empty()
+                || v.chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == ';' || c == '#')
+            {
+                out.push('"');
+                out.push_str(&v.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(v);
+            }
+        }
+        out
+    }
+}
+
+/// Argument names whose values are secret (keys, tokens): hidden in the
+/// Command line, its history and logs.
+const SECRET_KEYS: [&str; 5] = ["key", "token", "secret", "password", "api_key"];
+
+impl Call {
+    /// The text form with secret values hidden (`key=••••`).
+    #[must_use]
+    pub fn masked(&self) -> String {
+        let mut c = self.clone();
+        for (k, v) in &mut c.args {
+            if SECRET_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)) && !v.is_empty() {
+                "••••".clone_into(v);
+            }
+        }
+        c.to_text()
+    }
+}
+
+/// A typed line with secret values hidden (each command of it).
+#[must_use]
+pub fn masked_line(line: &str) -> String {
+    match parse_script(line) {
+        Ok(calls)
+            if calls.iter().any(|(_, c)| {
+                c.args
+                    .iter()
+                    .any(|(k, _)| SECRET_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)))
+            }) =>
+        {
+            calls
+                .iter()
+                .map(|(_, c)| c.masked())
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+        _ => line.to_owned(),
+    }
+}
+
+impl std::fmt::Display for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_text())
+    }
+}
+
+/// The words of a command line: spaces separate, double quotes keep
+/// spaces (`key="a b"`), `""` inside quotes is a quote.
+fn split_words(line: &str) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            in_word = true;
+            loop {
+                match chars.next() {
+                    Some('"') if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        word.push('"');
+                    }
+                    Some('"') => break,
+                    Some(ch) => word.push(ch),
+                    None => return Err(ApiError::new("a quote is not closed")),
+                }
+            }
+        } else if c.is_whitespace() {
+            if in_word {
+                out.push(std::mem::take(&mut word));
+                in_word = false;
+            }
+        } else {
+            in_word = true;
+            word.push(c);
+        }
+    }
+    if in_word {
+        out.push(word);
+    }
+    if out.is_empty() {
+        return Err(ApiError::new("an empty command"));
+    }
+    Ok(out)
+}
+
+/// The commands of a script: one per line or separated by `;` (outside
+/// quotes); `#` starts a comment. Each with its 1-based line.
+///
+/// # Errors
+/// [`ApiError`] naming the line of the first command that cannot be read.
+pub fn parse_script(text: &str) -> Result<Vec<(usize, Call)>, ApiError> {
+    // A file saved with a byte-order mark (Notepad, PowerShell) starts
+    // with it: not part of the first command.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        for part in split_statements(line) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let call = Call::parse(part)
+                .map_err(|e| ApiError::new(format!("line {}: {}", i + 1, e.message)))?;
+            out.push((i + 1, call));
+        }
+    }
+    Ok(out)
+}
+
+/// A line cut at `;` and before `#`, outside quotes.
+fn split_statements(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            ';' if !quoted => out.push(std::mem::take(&mut cur)),
+            '#' if !quoted => break,
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Why a command did not run (nothing changed then, unless it says so).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiError {
+    /// A sentence for the person who typed it.
+    pub message: String,
+    /// A name the command was given that names nothing here: an AI client
+    /// asks the user which thing was meant ([`crate::agent`]).
+    pub unknown: Option<String>,
+}
+
+impl ApiError {
+    /// An error with this sentence.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unknown: None,
+        }
+    }
+
+    /// `name` names nothing here.
+    #[must_use]
+    pub fn unknown_name(name: &str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unknown: Some(name.to_owned()),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl From<String> for ApiError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+/// What a command did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// One sentence.
+    pub message: String,
+    /// Lines of a listing (`list`, `help`, `get`).
+    pub rows: Vec<String>,
+    /// The station or backup was replaced (open, new station): a window
+    /// starts over with it.
+    pub reloaded: bool,
+}
+
+impl Outcome {
+    /// An outcome with this sentence.
+    #[must_use]
+    pub fn say(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// What a command runs on: the program's state (with the last simulation)
+/// and, when the program has a window, the user's settings.
+pub struct Ctx<'a> {
+    /// The station or backup and its history.
+    pub app: &'a mut AppAutomation,
+    /// The user's settings (Preferences), when there are some to change.
+    pub settings: Option<&'a mut crate::settings::Settings>,
+}
+
+/// What kind of value an argument takes (for `help` and completion; the
+/// value is checked when the command reads it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A number; arithmetic allowed.
+    Number,
+    /// A whole number; arithmetic allowed.
+    Integer,
+    /// `true` / `false` (also yes/no, on/off, 1/0).
+    Bool,
+    /// Free text (a name, a RAPID data name).
+    Text,
+    /// `x,y,z`.
+    Vec3,
+    /// One of a few words.
+    Choice(&'static [&'static str]),
+    /// Targets: names (`*` wildcards), `@sel`, `@all`, `path:Name`.
+    Targets,
+    /// Paths (a backup's routines): names, `@sel`, `@all`.
+    Paths,
+    /// Moves: `Path:1-3,5`, `Path:*`, `@sel`.
+    Moves,
+    /// Parts and work objects: names, `@sel`, `@all`.
+    Objects,
+    /// A frame: `world`, `own`, `wobj`, or a target, work object or part.
+    Frame,
+    /// A file or folder.
+    File,
+}
+
+impl Kind {
+    fn hint(self) -> String {
+        match self {
+            Self::Number => "number".to_owned(),
+            Self::Integer => "whole number".to_owned(),
+            Self::Bool => "true|false".to_owned(),
+            Self::Text => "text".to_owned(),
+            Self::Vec3 => "x,y,z".to_owned(),
+            Self::Choice(words) => words.join("|"),
+            Self::Targets => "targets".to_owned(),
+            Self::Paths => "paths".to_owned(),
+            Self::Moves => "moves".to_owned(),
+            Self::Objects => "parts".to_owned(),
+            Self::Frame => "frame".to_owned(),
+            Self::File => "file".to_owned(),
+        }
+    }
+}
+
+/// One argument a command takes.
+#[derive(Debug, Clone, Copy)]
+pub struct Param {
+    /// Its key.
+    pub key: &'static str,
+    /// What it takes.
+    pub kind: Kind,
+    /// The command refuses to run without it.
+    pub required: bool,
+    /// One line of help.
+    pub help: &'static str,
+}
+
+/// A required argument.
+const fn req(key: &'static str, kind: Kind, help: &'static str) -> Param {
+    Param {
+        key,
+        kind,
+        required: true,
+        help,
+    }
+}
+
+/// An optional argument.
+const fn opt(key: &'static str, kind: Kind, help: &'static str) -> Param {
+    Param {
+        key,
+        kind,
+        required: false,
+        help,
+    }
+}
+
+/// The handler of a command.
+pub type Handler = fn(&mut Ctx<'_>, &Args<'_>) -> Result<Outcome, ApiError>;
+
+/// One command of the engine.
+pub struct Spec {
+    /// Its name (`target.flip`).
+    pub name: &'static str,
+    /// One line: what it does.
+    pub summary: &'static str,
+    /// Its arguments.
+    pub params: &'static [Param],
+    /// It changes the station or backup (one undo step).
+    pub edits: bool,
+    pub(crate) run: Handler,
+}
+
+/// A call's arguments, read as the command's [`Param`]s say.
+pub struct Args<'a> {
+    call: &'a Call,
+}
+
+impl Args<'_> {
+    /// The call itself.
+    pub(crate) fn call(&self) -> &Call {
+        self.call
+    }
+
+    /// The value as given, when given and not empty.
+    #[must_use]
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.call.get(key).map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    /// The value as given.
+    ///
+    /// # Errors
+    /// When it is not given.
+    pub fn need(&self, key: &str) -> Result<&str, ApiError> {
+        self.text(key)
+            .ok_or_else(|| ApiError::new(format!("{} needs {key}=…", self.call.name)))
+    }
+
+    /// A number (arithmetic allowed), when given.
+    ///
+    /// # Errors
+    /// When the value is not a number.
+    pub fn num(&self, key: &str) -> Result<Option<f64>, ApiError> {
+        self.text(key)
+            .map(|v| {
+                crate::calc::eval(v)
+                    .ok_or_else(|| ApiError::new(format!("{key}={v} is not a number")))
+            })
+            .transpose()
+    }
+
+    /// A number, or `default` when not given.
+    ///
+    /// # Errors
+    /// When the value is not a number.
+    pub fn num_or(&self, key: &str, default: f64) -> Result<f64, ApiError> {
+        Ok(self.num(key)?.unwrap_or(default))
+    }
+
+    /// A whole number ≥ 0, or `default` when not given.
+    ///
+    /// # Errors
+    /// When the value is not a whole number ≥ 0.
+    pub fn count_or(&self, key: &str, default: usize) -> Result<usize, ApiError> {
+        match self.text(key) {
+            None => Ok(default),
+            Some(v) => crate::calc::eval_int(v)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| ApiError::new(format!("{key}={v} is not a whole number ≥ 0"))),
+        }
+    }
+
+    /// Yes or no, or `default` when not given.
+    ///
+    /// # Errors
+    /// When the value is not one of true/false, yes/no, on/off, 1/0.
+    pub fn flag_or(&self, key: &str, default: bool) -> Result<bool, ApiError> {
+        match self.text(key).map(str::to_ascii_lowercase).as_deref() {
+            None => Ok(default),
+            Some("true" | "yes" | "on" | "1") => Ok(true),
+            Some("false" | "no" | "off" | "0") => Ok(false),
+            Some(v) => Err(ApiError::new(format!("{key}={v} is not true or false"))),
+        }
+    }
+
+    /// `x,y,z` (each a number, arithmetic allowed), when given.
+    ///
+    /// # Errors
+    /// When it is not three numbers.
+    pub fn vec3(&self, key: &str) -> Result<Option<DVec3>, ApiError> {
+        let Some(v) = self.text(key) else {
+            return Ok(None);
+        };
+        let parts: Vec<Option<f64>> = v.split(',').map(crate::calc::eval).collect();
+        match parts.as_slice() {
+            [Some(x), Some(y), Some(z)] => Ok(Some(DVec3::new(*x, *y, *z))),
+            _ => Err(ApiError::new(format!("{key}={v} is not x,y,z"))),
+        }
+    }
+
+    /// One of the words of a [`Kind::Choice`], lower case, when given.
+    ///
+    /// # Errors
+    /// When the value is not one of them.
+    pub fn choice(&self, key: &str, words: &[&str]) -> Result<Option<String>, ApiError> {
+        match self.text(key) {
+            None => Ok(None),
+            Some(v) => {
+                let lower = v.to_ascii_lowercase();
+                if words.iter().any(|w| w.eq_ignore_ascii_case(&lower)) {
+                    Ok(Some(lower))
+                } else {
+                    Err(ApiError::new(format!(
+                        "{key}={v} is not one of {}",
+                        words.join(", ")
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// Every command of the engine, in the order `help` lists them.
+#[must_use]
+pub fn specs() -> &'static [Spec] {
+    commands::SPECS
+}
+
+/// The command of this name (names ignore case).
+#[must_use]
+pub fn find(name: &str) -> Option<&'static Spec> {
+    specs().iter().find(|s| s.name.eq_ignore_ascii_case(name))
+}
+
+/// Run one command.
+///
+/// # Errors
+/// [`ApiError`] for an unknown command or argument, a missing or bad
+/// value, or when what it asks cannot be done (nothing changed then).
+pub fn run(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
+    let spec = find(&call.name).ok_or_else(|| {
+        let near: Vec<&str> = specs()
+            .iter()
+            .map(|s| s.name)
+            .filter(|n| {
+                let tail = call.name.rsplit('.').next().unwrap_or(&call.name);
+                n.contains(tail) || call.name.contains(n.rsplit('.').next().unwrap_or(n))
+            })
+            .take(4)
+            .collect();
+        ApiError::new(if near.is_empty() {
+            format!("there is no command '{}' (help lists them)", call.name)
+        } else {
+            format!(
+                "there is no command '{}' — did you mean {}?",
+                call.name,
+                near.join(", ")
+            )
+        })
+    })?;
+    for (k, _) in &call.args {
+        if !spec.params.iter().any(|p| p.key.eq_ignore_ascii_case(k)) {
+            let keys: Vec<&str> = spec.params.iter().map(|p| p.key).collect();
+            return Err(ApiError::new(if keys.is_empty() {
+                format!("{} takes no arguments ({k}=…)", spec.name)
+            } else {
+                format!(
+                    "{} has no argument {k}= (it takes {})",
+                    spec.name,
+                    keys.join(", ")
+                )
+            }));
+        }
+    }
+    for p in spec.params.iter().filter(|p| p.required) {
+        if call.get(p.key).is_none_or(|v| v.trim().is_empty()) {
+            return Err(ApiError::new(format!(
+                "{} needs {}=… ({})",
+                spec.name, p.key, p.help
+            )));
+        }
+    }
+    (spec.run)(ctx, &Args { call })
+}
+
+/// Run a script's commands in order, stopping at the first that fails.
+/// Returns each command with what it did.
+///
+/// # Errors
+/// [`ApiError`] naming the line of the first command that failed (the
+/// ones before it stay done).
+pub fn run_script(ctx: &mut Ctx<'_>, text: &str) -> Result<Vec<(Call, Outcome)>, ApiError> {
+    let mut done = Vec::new();
+    for (line, call) in parse_script(text)? {
+        let outcome = run(ctx, &call)
+            .map_err(|e| ApiError::new(format!("line {line}: {}: {}", call.name, e.message)))?;
+        done.push((call, outcome));
+    }
+    Ok(done)
+}
+
+/// `help`: every command in one line each, or one command in full.
+#[must_use]
+pub fn help(name: Option<&str>) -> Outcome {
+    match name.and_then(find) {
+        Some(s) => {
+            let mut rows = vec![format!("{} — {}", s.name, s.summary)];
+            for p in s.params {
+                rows.push(format!(
+                    "  {}={}{} — {}",
+                    p.key,
+                    p.kind.hint(),
+                    if p.required { " (required)" } else { "" },
+                    p.help
+                ));
+            }
+            Outcome {
+                message: s.summary.to_owned(),
+                rows,
+                reloaded: false,
+            }
+        }
+        None => Outcome {
+            message: format!(
+                "{} commands; help name=<command> for one; numbers take arithmetic",
+                specs().len()
+            ),
+            rows: specs()
+                .iter()
+                .map(|s| format!("{:<20} {}", s.name, s.summary))
+                .collect(),
+            reloaded: false,
+        },
+    }
+}
+
+/// Completions of the word being typed at the end of `line`: command
+/// names first, then the command's argument keys.
+#[must_use]
+pub fn complete(line: &str) -> Vec<String> {
+    let trimmed = line.trim_start();
+    let mut words = trimmed.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let typing_name = !trimmed.contains(char::is_whitespace);
+    if typing_name {
+        let lower = first.to_ascii_lowercase();
+        return specs()
+            .iter()
+            .map(|s| s.name)
+            .filter(|n| n.starts_with(&lower))
+            .map(str::to_owned)
+            .collect();
+    }
+    let Some(spec) = find(first) else {
+        return Vec::new();
+    };
+    let last = if line.ends_with(char::is_whitespace) {
+        ""
+    } else {
+        line.split_whitespace().last().unwrap_or("")
+    };
+    if last.contains('=') {
+        return Vec::new();
+    }
+    let given: Vec<&str> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|w| w.split_once('=').map(|(k, _)| k))
+        .collect();
+    spec.params
+        .iter()
+        .filter(|p| p.key.starts_with(last) && !given.contains(&p.key))
+        .map(|p| format!("{}=", p.key))
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_reads_and_writes_its_text_form() {
+        let c = Call::parse(
+            r#"path.repeat path=Seam_1 count_a=3 step_a=100,0,0 note="a ""b"" c" flip"#,
+        )
+        .unwrap();
+        assert_eq!(c.name, "path.repeat");
+        assert_eq!(c.get("path"), Some("Seam_1"));
+        assert_eq!(c.get("note"), Some(r#"a "b" c"#));
+        assert_eq!(c.get("flip"), Some("true"));
+        assert_eq!(Call::parse(&c.to_text()).unwrap(), c);
+        assert!(Call::parse("").is_err());
+        assert!(Call::parse("x=1").is_err());
+        assert!(Call::parse("help note=\"open").is_err());
+        let s =
+            parse_script("\u{feff}# a comment\nundo ; redo # done\n\n  list what=paths\n").unwrap();
+        let names: Vec<(usize, &str)> = s.iter().map(|(l, c)| (*l, c.name.as_str())).collect();
+        assert_eq!(names, [(2, "undo"), (2, "redo"), (4, "list")]);
+    }
+
+    #[test]
+    fn every_command_is_documented_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for s in specs() {
+            assert!(seen.insert(s.name), "{} twice", s.name);
+            assert!(!s.summary.is_empty(), "{} has no summary", s.name);
+            assert!(
+                s.name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '.' || c == '-')
+            );
+            for p in s.params {
+                assert!(!p.help.is_empty(), "{}.{} has no help", s.name, p.key);
+            }
+        }
+        assert!(help(None).rows.len() == specs().len());
+        assert!(help(Some("path.repeat")).rows.len() > 3);
+        assert_eq!(complete("path.rep"), ["path.repeat"]);
+        assert!(complete("path.repeat count_a=3 ").contains(&"step_a=".to_owned()));
+        assert!(!complete("path.repeat count_a=3 ").contains(&"count_a=".to_owned()));
+    }
+}

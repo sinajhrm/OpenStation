@@ -1,0 +1,3064 @@
+//! E2E scenario suite (`docs/testing.md`): drives the real application
+//! through the `automation-api` trait object — the same facade a CI
+//! harness would hold — and asserts over domain state only. One test per
+//! scenario file in `e2e/scenarios/`; test names carry the scenario id.
+//!
+//! GIVEN-state files are produced with the same public functions the UI
+//! toolbar buttons call (`archive::save_file`, `archive::export_package`),
+//! then everything observable goes through [`AutomationHook`].
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use automation_api::{
+    AutomationHook, EntityId, JointValues, Probe, ProbeValue, SimulationRequest, StationOp,
+};
+use openstation_app::archive;
+use openstation_app::hook::AppAutomation;
+use openstation_app::state::AppState;
+use std::path::PathBuf;
+
+/// A fresh, empty scratch directory unique to this test.
+fn scratch(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("openstation-e2e-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The application behind the facade, as the harness holds it.
+fn app() -> Box<dyn AutomationHook> {
+    Box::new(AppAutomation::new(AppState::demo()))
+}
+
+fn entity_names(app: &dyn AutomationHook) -> Vec<String> {
+    let ProbeValue::Entities(list) = app.probe(&Probe::EntityList).unwrap() else {
+        panic!("EntityList answered with the wrong variant");
+    };
+    list.into_iter().map(|e| e.0).collect()
+}
+
+fn world_translation(app: &dyn AutomationHook, name: &str) -> [f64; 3] {
+    let ProbeValue::Pose(pose) = app
+        .probe(&Probe::EntityPose(EntityId(name.to_owned())))
+        .unwrap()
+    else {
+        panic!("EntityPose answered with the wrong variant");
+    };
+    pose.translation_mm
+}
+
+fn joints_deg(app: &dyn AutomationHook, name: &str) -> Vec<f64> {
+    let ProbeValue::Joints(j) = app
+        .probe(&Probe::JointState(EntityId(name.to_owned())))
+        .unwrap()
+    else {
+        panic!("JointState answered with the wrong variant");
+    };
+    j.0
+}
+
+fn simulate_main(app: &mut dyn AutomationHook) -> automation_api::SimulationReport {
+    app.simulate(&SimulationRequest {
+        entry: "main".to_owned(),
+        timeout_s: 30.0,
+    })
+    .unwrap()
+}
+
+/// The committed synthetic STEP plate (`e2e/samples/plasma-plate.step`).
+fn sample_step_plate() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/samples/plasma-plate.step")
+}
+
+#[test]
+fn sc_m2_03_targets_snap_exactly_to_step_hole_centres() {
+    use glam::{DQuat, DVec2, DVec3};
+    use openstation_app::state::ClickTool;
+    use station_model::scene::Pose;
+    use viewport::camera::ViewPreset;
+    use viewport::snap::SnapMode;
+
+    let plate = station_model::step::sample::plasma_plate();
+    let mut app = AppAutomation::new(AppState::demo());
+
+    // GIVEN the plate imported from its STEP file and placed on the table,
+    // the robot jogged out of the view (the UI's import, placement and
+    // jog controls call these functions).
+    let part = app.state.import_path(&sample_step_plate()).unwrap();
+    assert_eq!(part.circles, 8);
+    assert!(part.notes.is_empty(), "{:?}", part.notes);
+    let at = DVec3::new(1450.0, 100.0, 720.0);
+    assert!(
+        app.state
+            .set_object_pose(part.id, Pose::from_translation(at))
+    );
+    app.state.set_robot_joint(0, -std::f64::consts::FRAC_PI_2);
+
+    // WHEN a target is placed beside each hole with the circle-centre snap,
+    // clicking through the top view as a user would.
+    app.state.snap_mode = SnapMode::CircleCentre;
+    app.state.tool = ClickTool::PlaceTarget;
+    let size = DVec2::new(1280.0, 800.0);
+    app.state.camera.set_preset(ViewPreset::Top);
+    let bounds = app.state.station.world_bounds(part.id).unwrap();
+    app.state.camera.fit(bounds, size.x / size.y);
+    let mut placed = Vec::new();
+    for &(cx, cy, dia) in &plate.holes {
+        let beside = at + DVec3::new(cx + dia / 2.0 + 4.0, cy, plate.thickness);
+        let pixel = app.state.camera.project(beside, size).unwrap();
+        let t = app.state.click_place_target(pixel, size).unwrap();
+        placed.push((t.name, at + DVec3::new(cx, cy, plate.thickness)));
+    }
+
+    // THEN each target equals its CAD hole centre to the last bit and
+    // approaches down the hole's axis (tool Z into the plate).
+    let hook: &dyn AutomationHook = &app;
+    for (name, centre) in &placed {
+        let ProbeValue::Pose(p) = hook
+            .probe(&Probe::EntityPose(EntityId(name.clone())))
+            .unwrap()
+        else {
+            panic!("EntityPose answered with the wrong variant");
+        };
+        assert_eq!(p.translation_mm, centre.to_array(), "{name}");
+        // A station target is the tool frame, as a robtarget is: the
+        // tool's Z goes down the hole's axis into the plate.
+        let [w, x, y, z] = p.rotation_wxyz;
+        let tool = DQuat::from_xyzw(x, y, z, w);
+        let tool_z = tool * DVec3::Z;
+        assert!((tool_z - DVec3::NEG_Z).length() < 1e-12, "{name}: {tool_z}");
+    }
+    assert_eq!(placed.len(), 4);
+}
+
+fn sample_sat_plate() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/samples/plasma-plate.sat")
+}
+
+#[test]
+fn sc_m2_06_a_sat_part_imports_with_exact_holes_like_step() {
+    use glam::{DVec2, DVec3};
+    use openstation_app::state::ClickTool;
+    use station_model::scene::Pose;
+    use viewport::camera::ViewPreset;
+    use viewport::snap::SnapMode;
+
+    let plate = station_model::step::sample::plasma_plate();
+    let mut app = AppAutomation::new(AppState::demo());
+
+    // GIVEN the same plate exported as SAT 7.0 (AutoCAD's layout), opened
+    // through the import the File menu and drag-drop use, and placed.
+    let part = app.state.import_path(&sample_sat_plate()).unwrap();
+    assert_eq!(part.circles, 8);
+    assert!(part.notes.is_empty(), "{:?}", part.notes);
+    let at = DVec3::new(1450.0, 100.0, 720.0);
+    assert!(
+        app.state
+            .set_object_pose(part.id, Pose::from_translation(at))
+    );
+    app.state.set_robot_joint(0, -std::f64::consts::FRAC_PI_2);
+
+    // WHEN a target is placed beside each hole with the circle-centre snap.
+    app.state.snap_mode = SnapMode::CircleCentre;
+    app.state.tool = ClickTool::PlaceTarget;
+    let size = DVec2::new(1280.0, 800.0);
+    app.state.camera.set_preset(ViewPreset::Top);
+    let bounds = app.state.station.world_bounds(part.id).unwrap();
+    app.state.camera.fit(bounds, size.x / size.y);
+    let mut placed = Vec::new();
+    for &(cx, cy, dia) in &plate.holes {
+        let beside = at + DVec3::new(cx + dia / 2.0 + 4.0, cy, plate.thickness);
+        let pixel = app.state.camera.project(beside, size).unwrap();
+        let t = app.state.click_place_target(pixel, size).unwrap();
+        placed.push((t.name, at + DVec3::new(cx, cy, plate.thickness)));
+    }
+
+    // THEN each target is on its CAD hole centre to the last bit, as with
+    // STEP.
+    let hook: &dyn AutomationHook = &app;
+    for (name, centre) in &placed {
+        let ProbeValue::Pose(p) = hook
+            .probe(&Probe::EntityPose(EntityId(name.clone())))
+            .unwrap()
+        else {
+            panic!("EntityPose answered with the wrong variant");
+        };
+        assert_eq!(p.translation_mm, centre.to_array(), "{name}");
+    }
+    assert_eq!(placed.len(), 4);
+}
+
+#[test]
+fn sc_m2_02_station_archive_round_trips_through_the_hook() {
+    let dir = scratch("sc-m2-02");
+    let path = dir.join("demo.ostation");
+
+    // GIVEN a station saved to disk (what the "Save station" button does).
+    let saved = AppState::demo();
+    archive::save_file(&saved, &path).unwrap();
+
+    // Reference answers from a live demo app.
+    let reference = app();
+    let want_entities = entity_names(reference.as_ref());
+    let want_wobj = world_translation(reference.as_ref(), "wobj_plate");
+    let want_target = world_translation(reference.as_ref(), "Target_20");
+
+    // WHEN a fresh application loads it through the facade.
+    let mut loaded = app();
+    loaded.load_station(&path).unwrap();
+
+    // THEN every entity is back under its name, at its world pose.
+    assert_eq!(entity_names(loaded.as_ref()), want_entities);
+    let got_wobj = world_translation(loaded.as_ref(), "wobj_plate");
+    let got_target = world_translation(loaded.as_ref(), "Target_20");
+    for i in 0..3 {
+        assert!((got_wobj[i] - want_wobj[i]).abs() < 1e-9);
+        assert!((got_target[i] - want_target[i]).abs() < 1e-9);
+    }
+
+    // And a missing file stays an actionable error, not a panic.
+    let err = loaded
+        .load_station(&dir.join("absent.ostation"))
+        .unwrap_err();
+    assert!(err.to_string().contains("absent.ostation"));
+}
+
+#[test]
+fn sc_m3_01_jogging_through_the_hook_moves_the_links() {
+    // GIVEN the demo station at home.
+    let mut app = app();
+    let home_flange = world_translation(app.as_ref(), "IRB4600_link6");
+
+    // WHEN the robot is jogged through the facade.
+    app.perform(StationOp::SetJointValues {
+        id: EntityId("IRB4600".to_owned()),
+        joints: JointValues(vec![10.0, -20.0, 30.0, 0.0, 15.0, 0.0]),
+    })
+    .unwrap();
+
+    // THEN the joint state echoes the request and the flange link moved.
+    let got = joints_deg(app.as_ref(), "IRB4600");
+    let want = [10.0, -20.0, 30.0, 0.0, 15.0, 0.0];
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() < 1e-9, "joints {got:?}");
+    }
+    let flange = world_translation(app.as_ref(), "IRB4600_link6");
+    let moved: f64 = (0..3).map(|i| (flange[i] - home_flange[i]).powi(2)).sum();
+    assert!(moved.sqrt() > 100.0, "flange stayed at {flange:?}");
+
+    // An out-of-range jog names the axis and leaves state unchanged.
+    let err = app
+        .perform(StationOp::SetJointValues {
+            id: EntityId("IRB4600".to_owned()),
+            joints: JointValues(vec![10.0, -20.0, 30.0, 0.0, 400.0, 0.0]),
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("axis 5"), "{err}");
+    assert_eq!(joints_deg(app.as_ref(), "IRB4600"), got);
+}
+
+#[test]
+fn sc_m5_01_build_and_simulate_are_deterministic() {
+    // GIVEN the demo station and its three-row program (MoveJ, MoveL, MoveC).
+    let mut first = app();
+
+    // WHEN the program is built and simulated through the facade.
+    let build = first.build_program().unwrap();
+    assert!(build.success, "diagnostics: {:?}", build.diagnostics);
+    let report_a = simulate_main(first.as_mut());
+
+    // THEN the run ends on the programmed pose with a non-trivial cycle
+    // time, and a second fresh application reproduces the log exactly.
+    assert!(report_a.cycle_time_s > 0.0);
+    assert!(!report_a.log.is_empty());
+    let (robot, joints) = &report_a.final_joints[0];
+    assert_eq!(robot.0, "IRB4600");
+    assert_eq!(joints.0.len(), 6);
+    // The hook also drove the station robot to the end state.
+    let shown = joints_deg(first.as_ref(), "IRB4600");
+    for (a, b) in shown.iter().zip(&joints.0) {
+        assert!((a - b).abs() < 1e-9);
+    }
+
+    let mut second = app();
+    let report_b = simulate_main(second.as_mut());
+    assert_eq!(report_a.log, report_b.log);
+    assert_eq!(report_a.cycle_time_s, report_b.cycle_time_s);
+
+    // The execution-log probe serves the same log afterwards.
+    let ProbeValue::Log(log) = second.probe(&Probe::ExecutionLog).unwrap() else {
+        panic!("ExecutionLog answered with the wrong variant");
+    };
+    assert_eq!(log, report_b.log);
+}
+
+/// SC-M5-02 (M5 acceptance 1): four targets on a fixture, a path to them,
+/// synchronized to RAPID; one speed changed in the RAPID text reaches the
+/// path's moves (what the path editor's grid shows) and its run, the 3D
+/// path keeping its targets.
+#[test]
+fn sc_m5_02_a_speed_changed_in_the_rapid_text_reaches_the_path() {
+    use glam::{DQuat, DVec3};
+    use openstation_app::program::{MoveKind, generate_source, simulate_path};
+    use openstation_app::workflow::RapidStatus;
+    use station_model::scene::{ObjectKind, Pose};
+
+    // GIVEN the demo station's fixture (the table) with a work object on
+    // its top.
+    let mut app = AppAutomation::new(AppState::demo());
+    let table = app.state.object_by_name("Table").unwrap();
+    assert_eq!(
+        app.state.station.object(table).unwrap().kind,
+        ObjectKind::Fixture
+    );
+    let (lo, hi) = app.state.exact_world_bounds(table).unwrap();
+    let (wobj, wobj_name) = app
+        .state
+        .add_work_object(Pose::from_translation(DVec3::new(
+            lo.x + 100.0,
+            -250.0,
+            hi.z,
+        )))
+        .unwrap();
+    // WHEN four targets are created on it (the tool pointing down) …
+    let down = DQuat::from_rotation_x(std::f64::consts::PI);
+    let mut ids = Vec::new();
+    for (x, y) in [(0.0, 0.0), (150.0, 0.0), (150.0, 100.0), (0.0, 100.0)] {
+        let pose = Pose {
+            translation: DVec3::new(x, y, 0.0),
+            rotation: down,
+        };
+        ids.push(app.state.create_target("", pose, Some(wobj)).unwrap().0);
+    }
+    // … a path is built to them (MoveJ, then MoveL) and synchronized.
+    let p = app.state.add_path();
+    assert!(app.state.add_move(p, ids[0], MoveKind::Joint));
+    for id in &ids[1..] {
+        assert!(app.state.add_move(p, *id, MoveKind::Linear));
+    }
+    let name = app.state.program.paths[p].name.clone();
+    app.state.sync_to_rapid().unwrap();
+    let robot = app.state.robot.as_ref().unwrap();
+    let before = simulate_path(&app.state.station, robot, &app.state.program, &name).unwrap();
+    assert!(before.report.error.is_none(), "{:?}", before.report.error);
+    let poses: Vec<Pose> = ids
+        .iter()
+        .map(|t| app.state.station.target_world_pose(*t).unwrap())
+        .collect();
+    // AND one speed is changed in the RAPID text: the move to the third
+    // target, v200 to v50.
+    let third = app
+        .state
+        .station
+        .targets()
+        .iter()
+        .find(|t| t.id == ids[2])
+        .unwrap()
+        .name
+        .clone();
+    let text = app.state.rapid.as_ref().unwrap().text.clone();
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with(&format!("MoveL {third},")))
+        .unwrap()
+        .to_owned();
+    assert!(line.contains(&format!("\\WObj:={wobj_name}")), "{line}");
+    let slower = line.replacen(", v200,", ", v50,", 1);
+    assert_ne!(line, slower, "{line}");
+    app.state.rapid.as_mut().unwrap().text = text.replacen(&line, &slower, 1);
+    assert_eq!(app.state.rapid_status(), RapidStatus::CodeEdited);
+    let report = app.state.sync_from_rapid().unwrap();
+    // THEN that move has the new speed and the others theirs, …
+    assert!(report.changed, "{report:#?}");
+    let speeds: Vec<&str> = app.state.program.paths[p]
+        .rows
+        .iter()
+        .map(|r| r.speed.as_str())
+        .collect();
+    assert_eq!(speeds, ["v1000", "v200", "v50", "v200"]);
+    // … the 3D path keeps its targets where they were, …
+    assert_eq!((report.targets_changed, report.targets_added), (0, 0));
+    for (t, was) in ids.iter().zip(&poses) {
+        assert_eq!(app.state.station.target_world_pose(*t).unwrap(), *was);
+    }
+    // … the run takes longer for the slower move, …
+    let robot = app.state.robot.as_ref().unwrap();
+    let after = simulate_path(&app.state.station, robot, &app.state.program, &name).unwrap();
+    assert!(after.report.error.is_none(), "{:?}", after.report.error);
+    assert!(
+        after.report.cycle_time_s > before.report.cycle_time_s,
+        "{} vs {}",
+        after.report.cycle_time_s,
+        before.report.cycle_time_s
+    );
+    // … and code and station agree: the station writes the same move.
+    assert_eq!(app.state.rapid_status(), RapidStatus::InSync);
+    let again = generate_source(
+        &app.state.station,
+        app.state.robot.as_ref(),
+        &app.state.program,
+    )
+    .unwrap();
+    assert!(again.contains(slower.trim()), "{again}");
+}
+
+#[test]
+fn sc_m2_04_a_placed_station_target_moves_and_the_program_follows() {
+    use openstation_app::program::generate_source;
+    // GIVEN the demo station: Target_20 in the plate's work object, used by
+    // the MoveL row.
+    let mut app = AppAutomation::new(AppState::demo());
+    let source = |app: &AppAutomation| {
+        generate_source(
+            &app.state.station,
+            app.state.robot.as_ref(),
+            &app.state.program,
+        )
+        .unwrap()
+    };
+    let line_of = |text: &str, name: &str| {
+        text.lines()
+            .find(|l| l.contains(&format!("robtarget {name} ")))
+            .unwrap()
+            .to_owned()
+    };
+    let before = source(&app);
+    let log_before = simulate_main(&mut app).log;
+    let mut pose = {
+        let ProbeValue::Pose(p) = app
+            .probe(&Probe::EntityPose(EntityId("Target_20".to_owned())))
+            .unwrap()
+        else {
+            panic!("EntityPose answered with the wrong variant");
+        };
+        p
+    };
+
+    // WHEN it is moved 20 mm along world X (the jog panel's target editor:
+    // Apply, or Nudge +X with a 20 mm step).
+    pose.translation_mm[0] += 20.0;
+    app.perform(StationOp::SetEntityPose {
+        id: EntityId("Target_20".to_owned()),
+        pose,
+    })
+    .unwrap();
+
+    // THEN it reads back there, the generated RAPID changes in that
+    // target's declaration only, and the program builds and runs anew.
+    let back = world_translation(&app, "Target_20");
+    assert!((back[0] - pose.translation_mm[0]).abs() < 1e-9, "{back:?}");
+    let after = source(&app);
+    assert_ne!(line_of(&before, "Target_20"), line_of(&after, "Target_20"));
+    for other in ["Target_10", "Target_30", "Target_40"] {
+        assert_eq!(line_of(&before, other), line_of(&after, other), "{other}");
+    }
+    assert!(app.build_program().unwrap().success);
+    app.perform(StationOp::SetJointValues {
+        id: EntityId("IRB4600".to_owned()),
+        joints: JointValues(vec![0.0; 6]),
+    })
+    .unwrap();
+    let log_after = simulate_main(&mut app).log;
+    assert_ne!(log_before, log_after);
+}
+
+#[test]
+fn sc_m7_01_package_survives_restore_and_tampering_is_named() {
+    let dir = scratch("sc-m7-01");
+    let pkg = dir.join("MainModule_package");
+
+    // GIVEN a transfer package exported from the demo station (what the
+    // "Export package" button does), before anything ran.
+    let state = AppState::demo();
+    let files = archive::export_package(&state, &pkg).unwrap();
+    assert!(files >= 2, "package holds {files} files");
+    let reference_log = {
+        let mut a = app();
+        simulate_main(a.as_mut()).log
+    };
+
+    // WHEN the package is verified, restored elsewhere, and the restored
+    // station is loaded through the facade and simulated.
+    assert_eq!(backup::package::verify(&pkg).unwrap(), files);
+    let restored = dir.join("restored");
+    backup::package::restore(&pkg, &restored).unwrap();
+    let mut after = app();
+    after
+        .load_station(&restored.join("station.ostation"))
+        .unwrap();
+    let log = simulate_main(after.as_mut()).log;
+
+    // THEN the restored station runs the identical program.
+    assert_eq!(log, reference_log);
+
+    // And a single flipped byte in the shipped module is caught by name.
+    let module = pkg
+        .join("RAPID")
+        .join("TASK1")
+        .join("PROGMOD")
+        .join("MainModule.mod");
+    let mut bytes = std::fs::read(&module).unwrap();
+    bytes[0] ^= 0x01;
+    std::fs::write(&module, bytes).unwrap();
+    let err = backup::package::verify(&pkg).unwrap_err();
+    assert!(
+        err.to_string().contains("MainModule.mod"),
+        "tamper message does not name the file: {err}"
+    );
+    let err = backup::package::restore(&pkg, &dir.join("restored2")).unwrap_err();
+    assert!(err.to_string().contains("MainModule.mod"));
+    assert!(!dir.join("restored2").exists(), "a bad restore left files");
+}
+
+/// Every file under `root`, as forward-slash relative paths with bytes.
+fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+                out.insert(rel.replace('\\', "/"), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn sc_m7_03_backup_targets_snap_onto_cad_hole_centres() {
+    use glam::DVec3;
+    use openstation_app::holes::HoleFit;
+    use openstation_app::imported::write_sample_backup;
+    use station_model::scene::Pose;
+    let dir = scratch("sc-m7-03");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+
+    // GIVEN the STEP plate imported from its file (the drag-drop path) and
+    // placed so its first hole's centre — (60, 55) on the 10 mm top face —
+    // lies 0.8 mm / −0.3 mm beside the pierce point pStart.
+    let part = app.state.import_path(&sample_step_plate()).unwrap();
+    let start = DVec3::from_array(world_translation(&app, "pStart"));
+    let hole = start + DVec3::new(0.8, -0.3, 0.0);
+    let at = hole - DVec3::new(60.0, 55.0, 10.0);
+    assert!(
+        app.state
+            .set_object_pose(part.id, Pose::from_translation(at))
+    );
+
+    // WHEN the targets are checked against the CAD holes (Edit tab).
+    let found = app.state.hole_matches();
+    // THEN pStart is near that centre and no other target relates to a hole.
+    let ps = app
+        .state
+        .cell
+        .as_ref()
+        .unwrap()
+        .build
+        .target_by_name("pStart");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (Some(found[0].target), found[0].fit),
+        (ps, HoleFit::NearCentre)
+    );
+    assert!((found[0].distance - 0.73f64.sqrt()).abs() < 1e-9);
+
+    // WHEN "Snap 1 near target onto its hole centre" is pressed.
+    assert_eq!(app.state.snap_targets_to_holes(None).unwrap(), 1);
+
+    // THEN pStart reads back through the hook on the centre, the program
+    // still builds, and the check now says "on the centre".
+    let now = DVec3::from_array(world_translation(&app, "pStart"));
+    assert!((now - hole).length() < 1e-4, "{now} vs {hole}");
+    assert!(app.build_program().unwrap().success);
+    assert_eq!(app.state.hole_matches()[0].fit, HoleFit::OnCentre);
+
+    // AND the written backup carries exactly that: one line of Seams.mod,
+    // pStart's position in its work object, orientation untouched.
+    let exported = dir.join("cell-snapped");
+    let outcome = app.state.cell.as_ref().unwrap().export(&exported).unwrap();
+    assert_eq!(outcome.changed, ["RAPID/TASK1/PROGMOD/Seams.mod"]);
+    let module = "RAPID/TASK1/PROGMOD/Seams.mod";
+    let old = std::fs::read_to_string(original.join(module)).unwrap();
+    let new = std::fs::read_to_string(exported.join(module)).unwrap();
+    let diff: Vec<(&str, &str)> = old
+        .split("\r\n")
+        .zip(new.split("\r\n"))
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(diff.len(), 1, "{diff:?}");
+    assert!(
+        diff[0].1.contains("pStart:=[[100.8,99.7,0],[0,0,1,0],"),
+        "{diff:?}"
+    );
+    let mut again = AppAutomation::default();
+    again.load_station(&exported).unwrap();
+    let reloaded = DVec3::from_array(world_translation(&again, "pStart"));
+    assert!((reloaded - hole).length() < 1e-4, "{reloaded}");
+}
+
+#[test]
+fn sc_m7_04_a_targets_configuration_is_chosen_and_written_back() {
+    use openstation_app::imported::{Reach, write_sample_backup};
+    let dir = scratch("sc-m7-04");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+
+    // GIVEN pEdge, reached by MoveL from pStart and programmed [0,0,0,0],
+    // which the robot cannot take there: the reach check says "other arm".
+    let cell = app.state.cell.as_ref().unwrap();
+    let pe = cell.build.target_by_name("pEdge").unwrap();
+    assert_eq!(cell.preflight().unwrap()[pe], Reach::OtherArm);
+
+    // WHEN the Edit tab lists its configurations (seeded from the robot).
+    let seed = app.state.robot.as_ref().unwrap().joints;
+    let found = cell.conf_options(pe, &seed).unwrap();
+    // THEN none is the programmed one, and the MoveL from pStart arrives in
+    // a definite one.
+    assert!(found.options.iter().all(|o| !o.programmed));
+    assert_eq!(found.previous.as_deref(), Some("pStart"));
+    let arrived = found.options[found.arrives.unwrap()];
+
+    // WHEN "Show" is pressed on it: the robot stands there (JointState).
+    {
+        let state = &mut app.state;
+        state
+            .robot
+            .as_mut()
+            .unwrap()
+            .set_joints(&mut state.station, arrived.joints);
+    }
+    let shown = joints_deg(&app, "IRB4600");
+    for (a, b) in shown.iter().zip(arrived.joints) {
+        assert!((a - b.to_degrees()).abs() < 1e-9, "{shown:?}");
+    }
+
+    // WHEN "Use" is pressed on it.
+    let cell = app.state.cell.as_mut().unwrap();
+    cell.set_target_conf(pe, arrived.conf).unwrap();
+    // THEN the target is reached in its programmed configuration, the
+    // MoveL arrives in it, and the program builds and runs.
+    assert_eq!(cell.preflight().unwrap()[pe], Reach::Exact);
+    let again = cell.conf_options(pe, &seed).unwrap();
+    assert!(again.options[again.arrives.unwrap()].programmed);
+    assert!(app.build_program().unwrap().success);
+    app.perform(StationOp::SetJointValues {
+        id: EntityId("IRB4600".to_owned()),
+        joints: JointValues(vec![0.0; 6]),
+    })
+    .unwrap();
+    // (A run that fails comes back as an error, and simulate_main unwraps.)
+    assert!(simulate_main(&mut app).cycle_time_s > 0.0);
+
+    // AND the written backup differs by one line: pEdge's robconf, its
+    // position and orientation literals untouched.
+    let exported = dir.join("cell-conf");
+    let outcome = app.state.cell.as_ref().unwrap().export(&exported).unwrap();
+    assert_eq!(outcome.changed, ["RAPID/TASK1/PROGMOD/Seams.mod"]);
+    assert!(outcome.report.contains("configuration [0, 0, 0, 0] to ["));
+    let module = "RAPID/TASK1/PROGMOD/Seams.mod";
+    let old = std::fs::read_to_string(original.join(module)).unwrap();
+    let new = std::fs::read_to_string(exported.join(module)).unwrap();
+    let diff: Vec<(&str, &str)> = old
+        .split("\r\n")
+        .zip(new.split("\r\n"))
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(diff.len(), 1, "{diff:?}");
+    let c = arrived.conf;
+    let want = format!(
+        "pEdge:=[[400,100,0],[0,0,1,0],[{},{},{},{}],[9E+09",
+        c.cf1, c.cf4, c.cf6, c.cfx
+    );
+    assert!(diff[0].1.contains(&want), "{diff:?}");
+}
+
+#[test]
+fn sc_m7_05_a_routine_is_auto_configured_in_one_step() {
+    use openstation_app::imported::{ConfChange, write_sample_backup};
+    let dir = scratch("sc-m7-05");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+    let seed = app.state.robot.as_ref().unwrap().joints;
+
+    // GIVEN the routine that moves to pEdge (Seam_1: an approach computed
+    // by Offs, then MoveL/MoveC along the seam).
+    let cell = app.state.cell.as_mut().unwrap();
+    let pe = cell.build.target_by_name("pEdge").unwrap();
+    let routine = cell
+        .build
+        .moves
+        .iter()
+        .find(|m| m.target == Some(pe))
+        .unwrap()
+        .routine;
+
+    // WHEN Auto-configure previews it.
+    let plan = cell.auto_configure(routine, &seed).unwrap();
+    // THEN it follows every MoveL/MoveC, four of them to declared targets,
+    // two arriving as written; pStart and pEdge arrive in another axis-1
+    // quadrant. The model has no [0,0,0,0] at either, so neither is
+    // pre-selected, and nothing blocks writing them.
+    assert_eq!(
+        (plan.followed, plan.to_targets, plan.as_programmed),
+        (5, 4, 2),
+        "{plan:#?}"
+    );
+    assert!(plan.skipped.is_empty(), "{plan:#?}");
+    let names: Vec<&str> = plan
+        .rows
+        .iter()
+        .map(|r| cell.build.targets[r.target].name.as_str())
+        .collect();
+    assert_eq!(names, ["pStart", "pEdge"]);
+    for r in &plan.rows {
+        assert_eq!(r.change, ConfChange::Axis1, "{r:#?}");
+        assert!(!r.programmed_possible && !r.suggested, "{r:#?}");
+        assert_eq!(r.blocked, None, "{r:#?}");
+    }
+    // The proposal for pEdge is what the configuration chooser says the
+    // MoveL from pStart arrives in.
+    let found = cell.conf_options(pe, &seed).unwrap();
+    assert_eq!(
+        plan.rows[1].arrives,
+        found.options[found.arrives.unwrap()].conf
+    );
+
+    // WHEN "Select all" and "Write 2 configuration(s)" are pressed.
+    let chosen: Vec<_> = plan.rows.iter().map(|r| (r.target, r.arrives)).collect();
+    assert_eq!(cell.set_target_confs(&chosen).unwrap(), 2);
+    // THEN the change list names both targets (one undo step, below), a
+    // new preview has nothing left to propose, and the program builds and
+    // main runs.
+    assert_eq!(cell.edits().len(), 2, "{:?}", cell.edits());
+    assert!(
+        cell.edits()
+            .iter()
+            .all(|e| e.contains("configuration [0, 0, 0, 0] to [")),
+        "{:?}",
+        cell.edits()
+    );
+    let after = cell.auto_configure(routine, &seed).unwrap();
+    assert!(after.rows.is_empty(), "{after:#?}");
+    assert_eq!(after.as_programmed, 4);
+    assert!(app.build_program().unwrap().success);
+    assert!(simulate_main(&mut app).cycle_time_s > 0.0);
+
+    // AND the written backup differs in two lines of Seams.mod, each only
+    // in its robconf.
+    let exported = dir.join("cell-auto");
+    let outcome = app.state.cell.as_ref().unwrap().export(&exported).unwrap();
+    assert_eq!(outcome.changed, ["RAPID/TASK1/PROGMOD/Seams.mod"]);
+    let module = "RAPID/TASK1/PROGMOD/Seams.mod";
+    let old = std::fs::read_to_string(original.join(module)).unwrap();
+    let new = std::fs::read_to_string(exported.join(module)).unwrap();
+    let diff: Vec<(&str, &str)> = old
+        .split("\r\n")
+        .zip(new.split("\r\n"))
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(diff.len(), 2, "{diff:?}");
+    for (a, b) in &diff {
+        // [[x,y,z],[q],[conf],[extax]]: only the third group changes.
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.split("],[").collect(), b.split("],[").collect());
+        assert_eq!(a.len(), b.len(), "{a:?} {b:?}");
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x == y, i != 2, "group {i}: {x} / {y}");
+        }
+    }
+
+    // AND one undo takes both back.
+    let cell = app.state.cell.as_mut().unwrap();
+    cell.undo().unwrap();
+    assert!(cell.edits().is_empty());
+    assert_eq!(cell.auto_configure(routine, &seed).unwrap().rows.len(), 2);
+}
+
+#[test]
+fn sc_m2_05_gizmo_drags_parts_and_backup_targets_in_one_undo_history() {
+    use glam::{DVec2, DVec3};
+    use openstation_app::imported::write_sample_backup;
+    use openstation_app::transform::{Space, Subject};
+    use viewport::camera::ViewPreset;
+    use viewport::gizmo::{AXIS_PX, Handle, Mode, Steps};
+    const SIZE: DVec2 = DVec2::new(1280.0, 760.0);
+    let dir = scratch("sc-m2-05");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+    let state = &mut app.state;
+    state.add_demo_step_plate().unwrap();
+    let plate = state.object_by_name("PlasmaPlate").unwrap();
+    let pe = state
+        .cell
+        .as_ref()
+        .unwrap()
+        .build
+        .target_by_name("pEdge")
+        .unwrap();
+    let texts = |s: &AppState| -> Vec<String> {
+        s.cell
+            .as_ref()
+            .unwrap()
+            .modules
+            .iter()
+            .map(|m| m.text.clone())
+            .collect()
+    };
+    let imported_text = texts(state);
+    let plate_start = state.station.world_pose(plate).unwrap();
+    let pe_start = state.cell.as_ref().unwrap().build.targets[pe]
+        .world
+        .unwrap();
+    let circles = |s: &AppState| {
+        let m = s.station.object(plate).unwrap().mesh.unwrap();
+        s.station.circles(m).len()
+    };
+    let holes = circles(state);
+    assert!(holes > 0);
+    // A top view centred on what is dragged; returns the gizmo's centre
+    // and its axis length in mm.
+    let look = |s: &mut AppState, subject: Subject, mode: Mode| {
+        let at = s.subject_world(subject).unwrap().translation;
+        s.camera.target = at;
+        s.camera.set_preset(ViewPreset::Top);
+        let g = s.gizmo_for(subject, mode, Space::World).unwrap();
+        let l = g.layout(&s.camera, SIZE).unwrap();
+        (l.centre, l.length)
+    };
+
+    // WHEN the STEP plate is dragged by its Y arrow, one axis length.
+    let (c, len) = look(state, Subject::Object(plate), Mode::Move);
+    assert!(state.begin_transform(
+        Subject::Object(plate),
+        Mode::Move,
+        Space::World,
+        Handle::Axis(1),
+        c + DVec2::new(30.0, 0.0),
+        SIZE
+    ));
+    state.drag_transform(c + DVec2::new(30.0 + AXIS_PX, 0.0), SIZE, None);
+    state.finish_transform().unwrap();
+    // THEN it moved that far along world Y, nothing else.
+    let moved = state.station.world_pose(plate).unwrap();
+    assert!((moved.translation - plate_start.translation - DVec3::Y * len).length() < 1e-6);
+
+    // WHEN the backup's pEdge is dragged along world Y holding Ctrl
+    // (10 mm steps).
+    let (c, len) = look(state, Subject::CellTarget(pe), Mode::Move);
+    assert!(state.begin_transform(
+        Subject::CellTarget(pe),
+        Mode::Move,
+        Space::World,
+        Handle::Axis(1),
+        c + DVec2::new(30.0, 0.0),
+        SIZE
+    ));
+    state.drag_transform(
+        c + DVec2::new(30.0 + AXIS_PX, 3.0),
+        SIZE,
+        Some(Steps::default()),
+    );
+    // (Previewed, not yet patched.)
+    assert_eq!(texts(state), imported_text);
+    let status = state.finish_transform().unwrap().unwrap();
+    assert!(status.contains("pEdge"), "{status}");
+    // THEN its declaration moved it by a whole number of 10 mm steps,
+    // the program still builds, and one line of one module changed.
+    let step = (len / 10.0).round() * 10.0;
+    let cell = state.cell.as_ref().unwrap();
+    assert!(cell.build.is_clean());
+    let now = cell.build.targets[pe].world.unwrap();
+    assert!((now.translation - pe_start.translation - DVec3::Y * step).length() < 1e-6);
+    let after_drag = texts(state);
+    let changed: usize = imported_text
+        .iter()
+        .zip(&after_drag)
+        .map(|(a, b)| a.lines().zip(b.lines()).filter(|(x, y)| x != y).count())
+        .sum();
+    assert_eq!(changed, 1);
+
+    // WHEN the plate is scaled ×2 by its centre handle.
+    let (c, _) = look(state, Subject::Object(plate), Mode::Scale);
+    assert!(state.begin_transform(
+        Subject::Object(plate),
+        Mode::Scale,
+        Space::World,
+        Handle::Uniform,
+        c + DVec2::new(10.0, 0.0),
+        SIZE
+    ));
+    state.drag_transform(c + DVec2::new(20.0, 0.0), SIZE, None);
+    state.finish_transform().unwrap();
+    // THEN its holes stay exact circles.
+    assert_eq!(circles(state), holes);
+
+    // THEN Ctrl+Z walks back the scale, the program edit, the move, in
+    // that order, and Ctrl+Y redoes the program edit to the same text.
+    let mesh = |s: &AppState| s.station.object(plate).unwrap().mesh;
+    let scaled_mesh = mesh(state);
+    state.undo().unwrap();
+    assert_ne!(mesh(state), scaled_mesh);
+    assert_eq!(texts(state), after_drag);
+    state.undo().unwrap();
+    assert_eq!(texts(state), imported_text);
+    assert!(state.cell.as_ref().unwrap().edits().is_empty());
+    assert_eq!(state.station.world_pose(plate).unwrap(), moved);
+    state.undo().unwrap();
+    assert_eq!(state.station.world_pose(plate).unwrap(), plate_start);
+    state.redo().unwrap();
+    state.redo().unwrap();
+    assert_eq!(texts(state), after_drag);
+}
+
+#[test]
+fn sc_m7_02_backup_import_edit_simulate_export() {
+    use openstation_app::imported::write_sample_backup;
+    let dir = scratch("sc-m7-02");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+
+    // WHEN the backup folder is loaded through the facade.
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+
+    // THEN the robot, the work object and the targets are entities, and a
+    // target sits at work object + local position in world coordinates.
+    let names = entity_names(&app);
+    for want in ["IRB4600", "wTable", "pStart", "pEdge", "pArcEnd", "pHome"] {
+        assert!(names.iter().any(|n| n == want), "{want} missing: {names:?}");
+    }
+    assert_eq!(world_translation(&app, "wTable"), [1300.0, -250.0, 500.0]);
+    let edge = world_translation(&app, "pEdge");
+    assert_eq!(edge, [1700.0, -150.0, 500.0]);
+
+    // The program builds and main runs: the torch goes on and off.
+    let built = app.build_program().unwrap();
+    assert!(built.success, "diagnostics: {:?}", built.diagnostics);
+    let first = simulate_main(&mut app);
+    assert!(first.cycle_time_s > 0.0);
+    let torch: Vec<bool> = first
+        .io_trace
+        .iter()
+        .filter(|(_, name, _)| name == "doTorch")
+        .map(|(_, _, v)| *v == automation_api::SignalValue::Digital(true))
+        .collect();
+    assert_eq!(torch, [true, false], "torch trace {:?}", first.io_trace);
+
+    // WHEN a target is moved 5 mm up in world Z.
+    let ProbeValue::Pose(mut pose) = app
+        .probe(&Probe::EntityPose(EntityId("pEdge".to_owned())))
+        .unwrap()
+    else {
+        panic!("EntityPose answered with the wrong variant");
+    };
+    pose.translation_mm[2] += 5.0;
+    app.perform(StationOp::SetEntityPose {
+        id: EntityId("pEdge".to_owned()),
+        pose,
+    })
+    .unwrap();
+
+    // THEN it reads back at the new pose, still builds and still runs.
+    let moved = world_translation(&app, "pEdge");
+    assert!((moved[2] - 505.0).abs() < 1e-6, "pEdge at {moved:?}");
+    assert!(app.build_program().unwrap().success);
+    // A run starts from the robot's current joints: start this one from
+    // the zero pose a freshly loaded cell starts from, to compare below.
+    app.perform(StationOp::SetJointValues {
+        id: EntityId("IRB4600".to_owned()),
+        joints: JointValues(vec![0.0; 6]),
+    })
+    .unwrap();
+    let second = simulate_main(&mut app);
+    assert!(second.cycle_time_s > 0.0);
+
+    // Refusals are actionable and change nothing.
+    let err = app
+        .perform(StationOp::SetEntityPose {
+            id: EntityId("pEdge".to_owned()),
+            pose: automation_api::Pose {
+                translation_mm: [0.0; 3],
+                rotation_wxyz: [0.0; 4],
+            },
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("quaternion"), "{err}");
+    let err = app
+        .perform(StationOp::SetEntityPose {
+            id: EntityId("pNowhere".to_owned()),
+            pose,
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("pNowhere"), "{err}");
+    assert!((world_translation(&app, "pEdge")[2] - 505.0).abs() < 1e-6);
+
+    // WHEN the cell is exported (what the "Export backup" button calls).
+    let cell = app.state.cell.as_ref().unwrap();
+    let exported = dir.join("cell-edited");
+    let outcome = cell.export(&exported).unwrap();
+    assert_eq!(outcome.changed, ["RAPID/TASK1/PROGMOD/Seams.mod"]);
+    assert!(outcome.report_path.is_file());
+    assert!(outcome.report.contains("pEdge"), "{}", outcome.report);
+
+    // THEN only the edited module differs, by exactly the edited line.
+    let before = tree(&original);
+    let after = tree(&exported);
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>()
+    );
+    for (path, bytes) in &before {
+        if path == "RAPID/TASK1/PROGMOD/Seams.mod" {
+            continue;
+        }
+        assert_eq!(&after[path], bytes, "{path} changed");
+    }
+    let old = String::from_utf8(before["RAPID/TASK1/PROGMOD/Seams.mod"].clone()).unwrap();
+    let new = String::from_utf8(after["RAPID/TASK1/PROGMOD/Seams.mod"].clone()).unwrap();
+    let diff: Vec<(&str, &str)> = old
+        .split("\r\n")
+        .zip(new.split("\r\n"))
+        .filter(|(a, b)| a != b)
+        .collect();
+    assert_eq!(diff.len(), 1, "{diff:?}");
+    assert!(diff[0].0.contains("pEdge:=[[400,100,0]"), "{diff:?}");
+    assert!(diff[0].1.contains("pEdge:=[[400,100,5]"), "{diff:?}");
+    assert_eq!(old.split("\r\n").count(), new.split("\r\n").count());
+
+    // Exports never overwrite; a folder-read backup also exports as a
+    // .tar, which reads back with the same edited module.
+    let err = cell.export(&exported).unwrap_err();
+    assert!(err.to_string().contains("exist"), "{err}");
+    let tar = cell.export(&dir.join("cell-edited.tar")).unwrap();
+    assert_eq!(tar.changed, ["RAPID/TASK1/PROGMOD/Seams.mod"]);
+    let from_tar = openstation_app::imported::ImportedCell::open(&tar.dest).unwrap();
+    let seams = from_tar
+        .modules
+        .iter()
+        .find(|m| m.file_name == "Seams.mod")
+        .unwrap();
+    assert_eq!(seams.text, new);
+
+    // And the export loads again with the edit in place and runs.
+    let mut again = AppAutomation::default();
+    again.load_station(&exported).unwrap();
+    let reloaded = world_translation(&again, "pEdge");
+    assert!((reloaded[2] - 505.0).abs() < 1e-6, "pEdge at {reloaded:?}");
+    let third = simulate_main(&mut again);
+    assert_eq!(third.log, second.log);
+    assert_eq!(third.cycle_time_s, second.cycle_time_s);
+}
+
+#[test]
+fn sc_m2_07_a_new_station_is_programmed_from_part_edges() {
+    use glam::DVec3;
+    use openstation_app::edgepath::{Direction, EdgePathSettings};
+    use openstation_app::modeling::{AxisAlign, NewStation};
+    use openstation_app::program::MoveKind;
+    use station_model::scene::{ObjectKind, Pose};
+    use station_model::shapes::ShapeSpec;
+    use station_model::toolpath::{Lead, LeadKind, Seg, Side, ToolpathOptions};
+
+    let dir = scratch("sc-m2-07");
+    // GIVEN File ▸ New station with the dialog's robot and a table.
+    let spec = NewStation {
+        name: "EdgeCell".to_owned(),
+        table: true,
+        ..NewStation::default()
+    };
+    let mut app = AppAutomation::new(AppState::new_station(&spec).unwrap());
+    assert!(entity_names(&app).iter().any(|n| n == "Table"));
+
+    // WHEN a 400 × 300 × 20 plate is created on the table, and a Ø80 boss
+    // created elsewhere is aligned centred on top of the plate.
+    let (plate, plate_name) = app
+        .state
+        .add_shape(
+            &ShapeSpec::Box {
+                size: DVec3::new(400.0, 300.0, 20.0),
+            },
+            ObjectKind::Part,
+            Pose::from_translation(DVec3::new(1400.0, -150.0, 720.0)),
+        )
+        .unwrap();
+    let (boss, boss_name) = app
+        .state
+        .add_shape(
+            &ShapeSpec::Cylinder {
+                radius: 40.0,
+                height: 30.0,
+            },
+            ObjectKind::Part,
+            Pose::from_translation(DVec3::new(900.0, 700.0, 0.0)),
+        )
+        .unwrap();
+    app.state
+        .align_object(
+            boss,
+            plate,
+            [AxisAlign::Centre, AxisAlign::Centre, AxisAlign::After],
+        )
+        .unwrap();
+    // THEN, read through the hook, the boss stands centred on the plate.
+    let at = DVec3::from_array(world_translation(&app, &boss_name));
+    assert!(
+        (at - DVec3::new(1600.0, 0.0, 740.0)).length() < 1e-9,
+        "{at}"
+    );
+    assert_eq!(
+        world_translation(&app, &plate_name),
+        [1400.0, -150.0, 720.0]
+    );
+
+    // WHEN the Path from edges tool takes the plate's top loop from one
+    // click on its front edge, and the boss's top rim from a click at 45°;
+    // clockwise from the clicks, an outside arc lead-in, a line lead-out
+    // and 5 mm overlap.
+    app.state.ensure_edge_curves();
+    let front = DVec3::new(1500.0, -150.0, 740.0);
+    let pick = app.state.edge_near(plate, front, DVec3::Z).unwrap();
+    let mut picks = app.state.edge_loop(&pick);
+    assert_eq!(picks.len(), 4, "the plate's four top edges");
+    let h = 40.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let rim_at = DVec3::new(1600.0 + h, h, 770.0);
+    picks.push(app.state.edge_near(boss, rim_at, DVec3::Z).unwrap());
+    let s = EdgePathSettings {
+        name: "Outline".to_owned(),
+        direction: Direction::Cw,
+        toolpath: ToolpathOptions {
+            lead_in: Lead {
+                kind: LeadKind::Arc,
+                size: 15.0,
+                side: Side::Outside,
+            },
+            lead_out: Lead {
+                kind: LeadKind::Line,
+                size: 10.0,
+                side: Side::Outside,
+            },
+            overlap_mm: 5.0,
+            ..ToolpathOptions::default()
+        },
+        ..EdgePathSettings::default()
+    };
+    let plan = app.state.plan_edge_path(&picks, &s).unwrap();
+    assert_eq!(plan.contours.len(), 2);
+    assert!(
+        plan.contours.iter().all(|c| c.area_about(DVec3::Z) < 0.0),
+        "both clockwise seen from above"
+    );
+    assert_eq!(plan.unreachable(), 0, "{:?}", plan.reach);
+    let made = app.state.create_edge_path(&picks, &s).unwrap();
+
+    // THEN one new path with its targets, every one reached; it approaches
+    // with a joint move, cuts the rim with MoveC and ends on a stop point;
+    // each contour starts where it was clicked.
+    assert_eq!((made.name.as_str(), made.unreachable), ("Outline", 0));
+    let path = app.state.program.paths.last().unwrap();
+    assert_eq!(path.name, "Outline");
+    assert_eq!(path.rows.len(), made.moves);
+    assert_eq!(path.rows[0].kind, MoveKind::Joint);
+    let arcs = path
+        .rows
+        .iter()
+        .filter(|r| matches!(r.kind, MoveKind::Circular { .. }))
+        .count();
+    assert!(arcs >= 3, "lead-in arcs and the rim: {arcs}");
+    assert_eq!(path.rows.last().unwrap().zone, "fine");
+    let names = entity_names(&app);
+    let targets: Vec<&String> = names.iter().filter(|n| n.starts_with("Target_")).collect();
+    assert_eq!(targets.len(), made.targets);
+    let has_target_at = |p: DVec3| {
+        targets
+            .iter()
+            .any(|n| (DVec3::from_array(world_translation(&app, n)) - p).length() < 1e-6)
+    };
+    assert!(
+        has_target_at(front),
+        "the plate contour starts at the click"
+    );
+    assert!(has_target_at(rim_at), "the rim starts at the click");
+
+    // AND the program builds and main runs it on the virtual controller.
+    let build = app.build_program().unwrap();
+    assert!(build.success, "{:?}", build.diagnostics);
+    let run = simulate_main(&mut app);
+    assert!(run.cycle_time_s > 0.0);
+    let moves = |log: &[String]| log.iter().filter(|l| l.starts_with("Move")).count();
+    assert_eq!(moves(&run.log), made.moves, "{:?}", run.log);
+    assert!(
+        run.log.iter().any(|l| l.starts_with("MoveC")),
+        "{:?}",
+        run.log
+    );
+
+    // AND saved and reopened, the station keeps its name, its paths in
+    // order and the boss's exact rim; the program still builds and runs.
+    let file = dir.join("edge-cell.ostation");
+    archive::save_file(&app.state, &file).unwrap();
+    let mut again = AppAutomation::default();
+    again.load_station(&file).unwrap();
+    assert_eq!(again.state.station_name.as_deref(), Some("EdgeCell"));
+    let paths: Vec<(&str, usize)> = again
+        .state
+        .program
+        .paths
+        .iter()
+        .map(|p| (p.name.as_str(), p.rows.len()))
+        .collect();
+    assert_eq!(paths, [("Path_10", 0), ("Outline", made.moves)]);
+    assert!(again.build_program().unwrap().success);
+    assert_eq!(moves(&simulate_main(&mut again).log), made.moves);
+    let boss_again = again
+        .state
+        .station
+        .objects()
+        .iter()
+        .find(|o| o.name == boss_name)
+        .unwrap()
+        .id;
+    again.state.ensure_edge_curves();
+    let rim = again.state.edge_near(boss_again, rim_at, DVec3::Z).unwrap();
+    let replanned = again.state.plan_edge_path(&[rim], &s).unwrap();
+    assert!(
+        replanned.contours[0]
+            .segs
+            .iter()
+            .all(|g| matches!(g, Seg::Arc { .. })),
+        "the rim is still exact arcs"
+    );
+
+    // AND one undo takes the path and all its targets away.
+    app.state.undo().unwrap();
+    assert!(app.state.program.paths.iter().all(|p| p.name != "Outline"));
+    assert!(entity_names(&app).iter().all(|n| !n.starts_with("Target_")));
+}
+
+#[test]
+fn sc_m7_06_a_path_from_part_edges_goes_into_a_backup() {
+    use glam::DVec3;
+    use openstation_app::edgepath::{BackupTarget, EdgePathSettings};
+    use openstation_app::imported::write_sample_backup;
+    use station_model::scene::{ObjectKind, Pose};
+    use station_model::shapes::ShapeSpec;
+    use station_model::toolpath::{Lead, LeadKind, Side, ToolpathOptions};
+
+    let dir = scratch("sc-m7-06");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+
+    // GIVEN the synthetic sample backup open, and a 300 × 200 × 10 plate
+    // created on its work object wTable, 50 mm in from the frame's origin.
+    let wobj = DVec3::from_array(world_translation(&app, "wTable"));
+    let corner = wobj + DVec3::new(50.0, 50.0, 0.0);
+    let (plate, _) = app
+        .state
+        .add_shape(
+            &ShapeSpec::Box {
+                size: DVec3::new(300.0, 200.0, 10.0),
+            },
+            ObjectKind::Part,
+            Pose::from_translation(corner),
+        )
+        .unwrap();
+
+    // WHEN the plate's top loop is picked with one click and made into a
+    // new procedure Outline in Seams.mod, with the backup's torch in
+    // wTable and a 10 mm outside line lead-in.
+    app.state.ensure_edge_curves();
+    let click = corner + DVec3::new(150.0, 0.0, 10.0);
+    let pick = app.state.edge_near(plate, click, DVec3::Z).unwrap();
+    let picks = app.state.edge_loop(&pick);
+    assert_eq!(picks.len(), 4);
+    let cell = app.state.cell.as_ref().unwrap();
+    let module = cell
+        .modules
+        .iter()
+        .position(|m| m.file_name == "Seams.mod")
+        .unwrap();
+    let frame = cell.build.frames.iter().position(|f| f.name == "wTable");
+    assert!(frame.is_some());
+    let into = BackupTarget {
+        module,
+        tool: "tTorch".to_owned(),
+        frame,
+    };
+    // The panel offers exactly these first: what the backup's moves use most.
+    assert_eq!(app.state.backup_defaults(), Some(into.clone()));
+    let s = EdgePathSettings {
+        name: "Outline".to_owned(),
+        toolpath: ToolpathOptions {
+            lead_in: Lead {
+                kind: LeadKind::Line,
+                size: 10.0,
+                side: Side::Outside,
+            },
+            ..ToolpathOptions::default()
+        },
+        ..EdgePathSettings::default()
+    };
+    let made = app
+        .state
+        .create_edge_path_in_backup(&picks, &s, &into)
+        .unwrap();
+
+    // THEN the robot reaches every target with the torch, the backup
+    // builds, and the new procedure runs on its own on the virtual
+    // controller, as main still does.
+    assert_eq!((made.name.as_str(), made.unreachable), ("Outline", 0));
+    assert!(made.targets >= made.moves);
+    let build = app.build_program().unwrap();
+    assert!(build.success, "{:?}", build.diagnostics);
+    let run = app
+        .simulate(&SimulationRequest {
+            entry: "Outline".to_owned(),
+            timeout_s: 30.0,
+        })
+        .unwrap();
+    let moves = run.log.iter().filter(|l| l.starts_with("Move")).count();
+    assert_eq!(moves, made.moves, "{:?}", run.log);
+    simulate_main(&mut app);
+
+    // AND every target sits in the plate's top face or above it, the four
+    // corners among them, read back through the hook in world.
+    let top = corner.z + 10.0;
+    let names: Vec<String> = (1..=made.targets)
+        .map(|k| format!("Outline_{}", k * 10))
+        .collect();
+    let world: Vec<DVec3> = names
+        .iter()
+        .map(|n| DVec3::from_array(world_translation(&app, n)))
+        .collect();
+    assert!(
+        world
+            .iter()
+            .all(|p| p.z > top - 1e-6 && p.z < top + 50.0 + 1e-6)
+    );
+    for c in [
+        DVec3::new(0.0, 0.0, 10.0),
+        DVec3::new(300.0, 0.0, 10.0),
+        DVec3::new(300.0, 200.0, 10.0),
+        DVec3::new(0.0, 200.0, 10.0),
+    ] {
+        let want = corner + c;
+        assert!(
+            world.iter().any(|p| (*p - want).length() < 1e-6),
+            "corner {want}"
+        );
+    }
+
+    // AND the written backup differs only in Seams.mod, only by added
+    // lines: the declarations before the first routine, the procedure
+    // before ENDMODULE, every line ending CRLF like the controller's.
+    let exported = dir.join("cell-outline");
+    let outcome = app.state.cell.as_ref().unwrap().export(&exported).unwrap();
+    assert_eq!(outcome.changed, ["RAPID/TASK1/PROGMOD/Seams.mod"]);
+    let rel = "RAPID/TASK1/PROGMOD/Seams.mod";
+    let old = std::fs::read_to_string(original.join(rel)).unwrap();
+    let new = std::fs::read_to_string(exported.join(rel)).unwrap();
+    assert!(!new.replace("\r\n", "").contains('\n'), "mixed line ends");
+    let mut rest = new.split("\r\n");
+    for line in old.split("\r\n") {
+        assert!(rest.any(|l| l == line), "{line:?} lost or moved");
+    }
+    let decl = new.find("CONST robtarget Outline_10").unwrap();
+    let seam = new.find("PROC Seam_1()").unwrap();
+    let proc_at = new.find("PROC Outline()").unwrap();
+    let end = new.find("ENDMODULE").unwrap();
+    assert!(decl < seam && seam < proc_at && proc_at < end, "{new}");
+    assert_eq!(
+        new.matches("CONST robtarget Outline_").count(),
+        made.targets
+    );
+    assert!(new.contains("tTorch \\WObj:=wTable;"), "{new}");
+
+    // AND the export opens again, builds, and its targets are where they
+    // were made.
+    let mut again = AppAutomation::default();
+    again.load_station(&exported).unwrap();
+    assert!(again.build_program().unwrap().success);
+    for (n, p) in names.iter().zip(&world) {
+        let q = DVec3::from_array(world_translation(&again, n));
+        assert!((q - *p).length() < 1e-3, "{n}: {q} vs {p}");
+    }
+
+    // AND one undo takes the procedure and its targets out again.
+    app.state.undo().unwrap();
+    let cell = app.state.cell.as_ref().unwrap();
+    assert!(cell.name_free("Outline") && cell.name_free("Outline_10"));
+    assert_eq!(cell.modules[module].text, cell.modules[module].original);
+}
+
+#[test]
+fn sc_m7_07_an_imported_backups_path_is_edited_like_a_stations() {
+    use glam::{DQuat, DVec3};
+    use openstation_app::imported::{InsertAt, write_sample_backup};
+    use program_ir::ir::MotionKind;
+    use station_model::scene::Pose;
+
+    let dir = scratch("sc-m7-07");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+    let seam = |app: &AppAutomation| {
+        let c = app.state.cell.as_ref().unwrap();
+        let r = c.build.routine_by_name("Seam_1").unwrap();
+        (r, c.build.routines[r].moves.clone())
+    };
+    let (r, moves) = seam(&app);
+    let before = moves.len();
+
+    // WHEN the robot is put on pEdge and a MoveL is taught at the end of
+    // Seam_1, a MoveJ to pStart is added after the first move, that move
+    // is moved one place later, the routine is reversed, and the whole
+    // path is turned 5° about its centre and moved 20 mm along Y.
+    let cell = app.state.cell.as_ref().unwrap();
+    let edge = cell.build.target_by_name("pEdge").unwrap();
+    let start = cell.build.target_by_name("pStart").unwrap();
+    let (joints, _) = cell.joints_for_target(edge, &[0.0; 6]).unwrap().unwrap();
+    let edge_world = cell.build.targets[edge].world.unwrap();
+    let robot = app.state.robot.as_mut().unwrap();
+    robot.set_joints(&mut app.state.station, joints);
+    let style = app.state.backup_move_style(r, None).unwrap();
+    let taught = app.state.backup_teach(InsertAt::End(r), &style).unwrap();
+    let mut j = style.clone();
+    j.kind = MotionKind::Joint;
+    let added = app
+        .state
+        .backup_add_move(InsertAt::After(moves.start), &j, start)
+        .unwrap();
+    assert_eq!(added.index, moves.start + 1);
+    let cell = app.state.cell.as_mut().unwrap();
+    assert_eq!(
+        cell.shift_move(added.index, false).unwrap(),
+        added.index + 1
+    );
+    cell.reverse_routine(r).unwrap();
+    let centre = cell.routine_centre(r).unwrap();
+    let turn = DQuat::from_rotation_z(5f64.to_radians());
+    let delta = Pose {
+        rotation: turn,
+        translation: centre - turn * centre + DVec3::new(0.0, 20.0, 0.0),
+    };
+    let targets = cell.routine_targets(r).len();
+    assert_eq!(
+        app.state.backup_transform_routine(r, delta).unwrap(),
+        targets
+    );
+
+    // THEN the backup builds with two more moves; the taught target is
+    // the TCP's whole pose (position and orientation) moved with the path;
+    // Seam_1 and main still run on the virtual controller.
+    let build = app.build_program().unwrap();
+    assert!(build.success, "{:?}", build.diagnostics);
+    let (_, moves) = seam(&app);
+    assert_eq!(moves.len(), before + 2);
+    let cell = app.state.cell.as_ref().unwrap();
+    let t10 = cell.build.target_by_name(&taught.target).unwrap();
+    let got = cell.build.targets[t10].world.unwrap();
+    let want = delta.compose(edge_world);
+    assert!((got.translation - want.translation).length() < 1e-3);
+    assert!(got.rotation.angle_between(want.rotation) < 1e-5);
+    let run = app
+        .simulate(&SimulationRequest {
+            entry: "Seam_1".to_owned(),
+            timeout_s: 30.0,
+        })
+        .unwrap();
+    assert_eq!(
+        run.log.iter().filter(|l| l.starts_with("Move")).count(),
+        before + 2,
+        "{:?}",
+        run.log
+    );
+    simulate_main(&mut app);
+
+    // AND every edit was one undo step of the one history, and the
+    // written backup reopens, builds, and has the new target.
+    assert_eq!(app.state.journal.undo_len(), 5);
+    let exported = dir.join("cell-edited");
+    let outcome = app.state.cell.as_ref().unwrap().export(&exported).unwrap();
+    assert_eq!(outcome.changed, ["RAPID/TASK1/PROGMOD/Seams.mod"]);
+    let mut again = AppAutomation::default();
+    again.load_station(&exported).unwrap();
+    assert!(again.build_program().unwrap().success);
+    let reopened = again.state.cell.as_ref().unwrap();
+    let t = reopened.build.target_by_name(&taught.target).unwrap();
+    let w = reopened.build.targets[t].world.unwrap();
+    assert!((w.translation - got.translation).length() < 1e-3);
+    for _ in 0..5 {
+        app.state.undo().unwrap();
+    }
+    assert!(!app.state.cell.as_ref().unwrap().is_changed());
+}
+
+#[test]
+fn sc_m2_08_a_program_from_scratch_goes_to_a_controller_backup_tar() {
+    use glam::{DQuat, DVec3};
+    use openstation_app::imported::{ImportedCell, write_sample_backup};
+    use openstation_app::modeling::NewStation;
+    use openstation_app::program::MoveKind;
+    use openstation_app::robot::ToolDef;
+    use openstation_app::workflow::{Pattern, RapidStatus};
+    use station_model::scene::Pose;
+
+    let dir = scratch("sc-m2-08");
+    // GIVEN an empty new station whose robot carries a 250 mm torch.
+    let tool = ToolDef {
+        name: "tTorch".to_owned(),
+        tframe: Pose::from_translation(DVec3::new(0.0, 0.0, 250.0)),
+        mass_kg: 2.5,
+        cog: DVec3::new(0.0, 0.0, 100.0),
+    };
+    let spec = NewStation {
+        name: "Scratch".to_owned(),
+        tool: Some(tool),
+        ..NewStation::default()
+    };
+    let mut app = AppAutomation::new(AppState::new_station(&spec).unwrap());
+    assert!(!entity_names(&app).iter().any(|n| n == "Table"));
+
+    // WHEN two targets are created (tool pointing down) with MoveL moves,
+    // the path is repeated 3 × 2 at 60 / 80 mm, synchronized to RAPID, and
+    // written into the sample controller backup as a .tar.
+    let down = DQuat::from_rotation_x(std::f64::consts::PI);
+    for p in [
+        DVec3::new(1300.0, -100.0, 600.0),
+        DVec3::new(1300.0, 50.0, 600.0),
+    ] {
+        let (id, _) = app
+            .state
+            .create_target(
+                "",
+                Pose {
+                    translation: p,
+                    rotation: down,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(app.state.add_move(0, id, MoveKind::Linear));
+    }
+    let made = app
+        .state
+        .pattern_path(
+            0,
+            &Pattern {
+                count_a: 3,
+                step_a: DVec3::new(60.0, 0.0, 0.0),
+                count_b: 2,
+                step_b: DVec3::new(0.0, 0.0, 80.0),
+                in_work_object: false,
+                ..Pattern::default()
+            },
+        )
+        .unwrap();
+    assert_eq!((made.paths.len(), made.targets, made.moves), (5, 10, 10));
+    app.state.sync_to_rapid().unwrap();
+    assert_eq!(app.state.rapid_status(), RapidStatus::InSync);
+    let base = dir.join("controller");
+    write_sample_backup(&base).unwrap();
+    let dest = dir.join("scratch.tar");
+    let (out, removed) = app.state.write_into_backup(&base, &dest).unwrap();
+
+    // THEN the program builds and runs with the torch: all six paths, each
+    // move ending with the TCP on its target's whole pose.
+    let build = app.build_program().unwrap();
+    assert!(build.success, "{:?}", build.diagnostics);
+    let run = simulate_main(&mut app);
+    assert_eq!(run.log.iter().filter(|l| l.starts_with("Move")).count(), 12);
+    // AND the .tar holds the code as the task's program: the module with
+    // main replaced, the other program module gone, the system module
+    // kept; it opens again, builds, and declares the torch.
+    assert_eq!(out.changed, ["RAPID/TASK1/PROGMOD/MainModule.mod"]);
+    assert_eq!(removed, ["Seams.mod"]);
+    let cell = ImportedCell::open(&dest).unwrap();
+    assert!(cell.build.is_clean(), "{:#?}", cell.build.diagnostics);
+    let main = cell
+        .modules
+        .iter()
+        .find(|m| m.file_name == "MainModule.mod")
+        .unwrap();
+    assert!(
+        main.text
+            .contains("PERS tooldata tTorch := [TRUE, [[0, 0, 250]")
+    );
+    assert!(main.text.contains("MoveL Target_10, v200, z1, tTorch;"));
+    assert_eq!(
+        cell.build
+            .routines
+            .iter()
+            .filter(|r| r.name.starts_with("Path_"))
+            .count(),
+        6
+    );
+    // AND without any backup, the program goes into a package .tar of its
+    // own that opens again, builds, and runs main.
+    let pkg = app
+        .state
+        .write_program_tar(&dir.join("Package.tar"))
+        .unwrap();
+    assert!(pkg.files.iter().any(|f| f.ends_with("MainModule.pgf")));
+    let mut own = ImportedCell::open(&pkg.dest).unwrap();
+    assert!(own.build.is_clean(), "{:#?}", own.build.diagnostics);
+    let report = own
+        .simulate(&openstation_app::imported::RunSettings::default())
+        .unwrap();
+    assert!(report.error.is_none(), "{:?}", report.error);
+    // AND a later change in the visual program is flagged until synced.
+    app.state.program.paths[0].rows[0].speed = "v50".to_owned();
+    assert_eq!(app.state.rapid_status(), RapidStatus::VisualChanged);
+}
+
+#[test]
+fn sc_m7_08_tool_orientation_is_optimized_and_a_work_object_is_measured() {
+    use glam::DVec3;
+    use openstation_app::imported::{ImportedCell, RunSettings, write_sample_backup};
+    use openstation_app::optimize::{SpinOptions, best_profile, verdict};
+
+    let dir = scratch("sc-m7-08");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+    let cell = app.state.cell.as_ref().unwrap();
+    let seam = cell.build.routine_by_name("Seam_1").unwrap();
+
+    // WHEN Seam_1's turn map is made and a profile chosen (with one point
+    // pinned 60° off), and the turns are applied.
+    let o = SpinOptions::default();
+    let plan = app.state.spin_plan_backup(seam, &o).unwrap();
+    assert_eq!(plan.map.spins_deg.len(), 72);
+    let mut pins = vec![None; plan.points.len()];
+    pins[2] = Some(plan.map.spin_index(60.0));
+    let profile = best_profile(&plan.map, &o, &pins).unwrap();
+    let v = verdict(&plan.map, &profile, &o);
+    assert_eq!((v.unreachable, v.flips), (0, 0));
+    assert_eq!(profile[2], plan.map.spin_index(60.0));
+    let turned = app.state.apply_spins(&plan, &profile).unwrap();
+    assert!(turned >= 1);
+
+    // AND a work object is measured from three points.
+    let o3 = DVec3::new(1200.0, -300.0, 500.0);
+    let name = app
+        .state
+        .work_object_from_points(
+            "wJig",
+            [o3, o3 + DVec3::X * 250.0, o3 + DVec3::Y * 150.0],
+            Some(0),
+        )
+        .unwrap();
+
+    // THEN the backup builds and main runs; every point keeps its place
+    // and tool axis; the written configuration is the planned one; the
+    // work object sits on the measured origin; the export reopens.
+    assert!(app.build_program().unwrap().success);
+    simulate_main(&mut app);
+    let cell = app.state.cell.as_ref().unwrap();
+    for (i, p) in plan.points.iter().enumerate() {
+        let openstation_app::optimize::SpinPoint::Cell(t) = p else {
+            panic!("a backup plan has backup targets")
+        };
+        let now = cell.build.targets[*t].world.unwrap();
+        let joints = plan.map.cells[i][profile[i]].joints.unwrap();
+        let c = kine::ik::conf_data(cell.robot(), &joints).unwrap();
+        assert_eq!(
+            cell.build.targets[*t].robconf,
+            [c.cf1, c.cf4, c.cf6, c.cfx].map(f64::from)
+        );
+        let spun = openstation_app::optimize::spun(
+            ImportedCell::open(&original).unwrap().build.targets[*t]
+                .world
+                .unwrap(),
+            plan.map.spins_deg[profile[i]],
+        );
+        assert!((now.translation - spun.translation).length() < 1e-3);
+        assert!(now.rotation.angle_between(spun.rotation) < 1e-6);
+    }
+    let f = cell.build.frames.iter().find(|f| f.name == name).unwrap();
+    assert!((f.world.translation - o3).length() < 1e-6);
+    let out = cell.export(&dir.join("optimized")).unwrap();
+    assert_eq!(out.changed.len(), 2);
+    let mut again = ImportedCell::open(&out.dest).unwrap();
+    assert!(again.build.is_clean());
+    assert!(
+        again
+            .simulate(&RunSettings::default())
+            .unwrap()
+            .error
+            .is_none()
+    );
+    // AND both edits undo, one step each.
+    assert!(app.state.undo().is_ok());
+    assert!(app.state.undo().is_ok());
+    assert!(!app.state.cell.as_ref().unwrap().is_changed());
+}
+
+/// SC-M7-09: the Code tab's index offers routines declared in other
+/// modules, goes to their definitions, and an edit made with them builds,
+/// runs and exports.
+#[test]
+fn sc_m7_09_code_completion_offers_routines_from_other_modules() {
+    use openstation_app::codeassist::{CodeIndex, SymbolKind, insertion};
+    use openstation_app::imported::{ImportedCell, RunSettings, write_sample_backup};
+    use openstation_app::program::{SPEEDS, ZONES};
+
+    let dir = scratch("sc-m7-09");
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+    let owned: Vec<(String, String)> = app
+        .state
+        .cell
+        .as_ref()
+        .unwrap()
+        .modules
+        .iter()
+        .map(|m| (m.file_name.clone(), m.text.clone()))
+        .collect();
+    let list: Vec<(String, &str)> = owned.iter().map(|(n, t)| (n.clone(), t.as_str())).collect();
+    let index = CodeIndex::build(&list, &SPEEDS, &ZONES);
+
+    // WHEN "To" is typed in MainModule.
+    let offered = index.complete("To", 12);
+    let names: Vec<&str> = offered.iter().map(|s| s.name.as_str()).collect();
+    // THEN Service.sys's two routines come first, as procedures there.
+    assert_eq!(names[..2], ["TorchOn", "TorchOff"]);
+    for s in &offered[..2] {
+        assert_eq!(s.kind, SymbolKind::Procedure);
+        assert_eq!(s.module.as_deref(), Some("Service.sys"));
+    }
+    // AND the manual's names follow (tooldata, a data type).
+    assert!(
+        offered
+            .iter()
+            .any(|s| s.name == "tooldata" && s.kind == SymbolKind::DataType)
+    );
+    // AND go to definition finds Seam_1 in Seams.mod, on its PROC line.
+    let def = index.definition("seam_1").unwrap();
+    assert_eq!(def.module.as_deref(), Some("Seams.mod"));
+    assert_eq!(def.line, Some(7));
+    let seams = def.module_index.unwrap();
+    assert!(list[seams].1[def.offset.unwrap()..].starts_with("Seam_1"));
+
+    // WHEN both suggestions are inserted into main and applied.
+    let main_i = list
+        .iter()
+        .position(|(_, t)| t.contains("PROC main("))
+        .unwrap();
+    let mut text = owned[main_i].1.clone();
+    let at = text.find("PROC main()").unwrap() + "PROC main()\n".len();
+    let calls = format!(
+        "        {}\n        {}\n",
+        insertion(offered[0]),
+        insertion(offered[1])
+    );
+    assert_eq!(calls.trim(), "TorchOn;\n        TorchOff;");
+    text.insert_str(at, &calls);
+    app.state
+        .edit_backup(|c| c.set_module_text(main_i, text))
+        .unwrap();
+
+    // THEN it builds clean and main runs.
+    assert!(app.build_program().unwrap().success);
+    simulate_main(&mut app);
+    // AND the export changes MainModule only; one undo returns.
+    let out = app
+        .state
+        .cell
+        .as_ref()
+        .unwrap()
+        .export(&dir.join("coded"))
+        .unwrap();
+    assert_eq!(out.changed.len(), 1);
+    let mut again = ImportedCell::open(&out.dest).unwrap();
+    assert!(again.build.is_clean());
+    assert!(
+        again
+            .simulate(&RunSettings::default())
+            .unwrap()
+            .error
+            .is_none()
+    );
+    assert!(app.state.undo().is_ok());
+    assert!(!app.state.cell.as_ref().unwrap().is_changed());
+}
+
+/// SC-M7-10: copy, paste and drag in the program, calls between paths,
+/// the reach and configuration check with a run, a backup's routines
+/// copied, pasted and moved, parts exported as STL, unsaved work kept.
+#[test]
+fn sc_m7_10_clipboard_calls_reach_check_and_exports() {
+    use glam::{DQuat, DVec3};
+    use openstation_app::clipboard::PasteAt;
+    use openstation_app::imported::{ImportedCell, InsertAt, RunSettings, write_sample_backup};
+    use openstation_app::program::{MoveKind, PathStep, ProgramPath, ProgramRow};
+    use openstation_app::reach::{Verdict, check_station};
+    use openstation_app::recovery::Recovery;
+    use station_model::scene::Pose;
+
+    let dir = scratch("sc-m7-10");
+    let mut app = AppAutomation::new(AppState::demo());
+
+    // GIVEN the demo station. WHEN Path_10 is copied and pasted after it.
+    let clip = app.state.copy_paths(&[0]).unwrap();
+    assert!(clip.text.starts_with("PROC Path_10()"), "{}", clip.text);
+    let pasted = app
+        .state
+        .paste(
+            &clip,
+            PasteAt {
+                path: Some(0),
+                pos: None,
+            },
+        )
+        .unwrap();
+    // THEN Path_10_2 follows it, with the same moves (same targets).
+    assert_eq!(app.state.program.paths[pasted.paths[0]].name, "Path_10_2");
+    // WHEN the copy is dropped on a new path (a call), and a target is
+    // dropped on that path before the call.
+    let caller = app.state.add_path();
+    app.state.add_call(caller, 1, None).unwrap();
+    let t20 = app.state.target_by_name("Target_20").unwrap();
+    app.state
+        .insert_steps(
+            caller,
+            Some(0),
+            vec![PathStep::Move(ProgramRow {
+                target: t20,
+                kind: MoveKind::Joint,
+                speed: "v1000".to_owned(),
+                zone: "z50".to_owned(),
+            })],
+            "drop",
+        )
+        .unwrap();
+    // THEN the RAPID calls Path_10_2 after the move, and main runs.
+    let src = openstation_app::program::generate_source(
+        &app.state.station,
+        app.state.robot.as_ref(),
+        &app.state.program,
+    )
+    .unwrap();
+    let body = &src[src.find("PROC Path_20()").unwrap()..];
+    assert!(body.find("MoveJ Target_20").unwrap() < body.find("Path_10_2;").unwrap());
+    let report = simulate_main(&mut app);
+    assert!(report.cycle_time_s > 0.0);
+    // AND the copy cannot call its caller back (a loop).
+    assert!(app.state.add_call(1, caller, None).is_err());
+    // AND the reach check made with the run is clean.
+    let check = check_station(&app.state, None).unwrap();
+    assert!(check.is_clean(), "{check:#?}");
+
+    // WHEN a line behind the robot needs the other arm configuration.
+    let tool_down = DQuat::from_rotation_x(std::f64::consts::PI);
+    let at = |deg: f64| {
+        let r = deg.to_radians();
+        Pose {
+            translation: DVec3::new(1000.0 * r.cos(), 1000.0 * r.sin(), 1600.0),
+            rotation: tool_down,
+        }
+    };
+    let s = app.state.station.add_target("Behind_left", at(170.0), None);
+    let e = app
+        .state
+        .station
+        .add_target("Behind_right", at(-170.0), None);
+    let mut behind = ProgramPath::new("Behind");
+    behind.rows = vec![
+        ProgramRow {
+            target: s,
+            kind: MoveKind::Joint,
+            speed: "v1000".to_owned(),
+            zone: "fine".to_owned(),
+        },
+        ProgramRow {
+            target: e,
+            kind: MoveKind::Linear,
+            speed: "v200".to_owned(),
+            zone: "fine".to_owned(),
+        },
+    ];
+    app.state.program.paths.push(behind);
+    let i = app.state.program.paths.len() - 1;
+    let robot = app.state.robot.as_ref().unwrap();
+    let facing = kine::ik::solve_flange(&robot.model, &robot.flange_for_target(at(170.0)))
+        .unwrap()
+        .solutions
+        .into_iter()
+        .find(|x| x.joints[0] > 2.5)
+        .unwrap();
+    app.state.program.confs.insert(s, facing.conf);
+    // THEN the check suggests another configuration where it starts …
+    let check = check_station(&app.state, Some(i)).unwrap();
+    assert_eq!(check.rows[1].verdict, Verdict::Suggest, "{check:#?}");
+    let suggestions = check.suggestions();
+    assert_eq!(suggestions[0].target, s);
+    // … and with it applied the path runs.
+    assert_eq!(app.state.apply_conf_suggestions(&suggestions), 1);
+    assert!(check_station(&app.state, Some(i)).unwrap().is_clean());
+    let robot = app.state.robot.as_ref().unwrap();
+    let run = openstation_app::program::simulate_path(
+        &app.state.station,
+        robot,
+        &app.state.program,
+        "Behind",
+    )
+    .unwrap();
+    assert!(run.report.error.is_none(), "{:?}", run.report.error);
+
+    // WHEN the station is saved and opened again: calls and the given
+    // configuration come back (format 4), and the RAPID is the same.
+    let file = dir.join("calls.ostation");
+    archive::save_file(&app.state, &file).unwrap();
+    let back = archive::load_file(&file).unwrap();
+    assert_eq!(back.program.paths[caller].calls.len(), 1);
+    assert_eq!(back.program.confs.len(), 1);
+    let again = openstation_app::program::generate_source(
+        &back.station,
+        back.robot.as_ref(),
+        &back.program,
+    )
+    .unwrap();
+    let now = openstation_app::program::generate_source(
+        &app.state.station,
+        app.state.robot.as_ref(),
+        &app.state.program,
+    )
+    .unwrap();
+    assert_eq!(again, now);
+
+    // WHEN the parts are exported as STL.
+    let stl = dir.join("parts.stl");
+    let x = app.state.export_geometry(&[], &stl).unwrap();
+    // THEN they read back with the same triangles.
+    let read = station_model::import::import_file(&stl, None).unwrap();
+    assert_eq!(read.mesh.triangle_count(), x.triangles);
+
+    // WHEN unsaved work is copied by the autosave and the run ends badly.
+    let saves = dir.join("autosave");
+    let crashed = Recovery::start(saves.clone(), "77");
+    crashed
+        .save(&archive::save_text(&app.state).unwrap())
+        .unwrap();
+    drop(crashed);
+    let next = Recovery::start(saves, "78");
+    // THEN the next run finds it (Windows: by its free lock) and it opens.
+    if cfg!(windows) {
+        let left = next.left_behind();
+        assert_eq!(left.len(), 1);
+        let recovered = archive::load_file(&left[0]).unwrap();
+        assert_eq!(recovered.program.paths.len(), app.state.program.paths.len());
+    }
+
+    // GIVEN the sample backup. WHEN Seam_1's first two moves are copied
+    // and pasted into a new routine, and its last move is dragged there.
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    app.load_station(&original).unwrap();
+    let cell = app.state.cell.as_ref().unwrap();
+    let seam = cell.build.routine_by_name("Seam_1").unwrap();
+    let first = cell.build.routines[seam].moves.start;
+    let module = cell.routine_module(seam).unwrap();
+    let lines = cell.moves_text(&[first, first + 1]).unwrap();
+    let name = app.state.edit_backup(|c| c.add_path(module, "")).unwrap();
+    let path = app
+        .state
+        .cell
+        .as_ref()
+        .unwrap()
+        .build
+        .routine_by_name(&name)
+        .unwrap();
+    app.state
+        .edit_backup(|c| c.insert_lines(InsertAt::End(path), &lines))
+        .unwrap();
+    let cell = app.state.cell.as_ref().unwrap();
+    let last = cell.build.routines[seam].moves.end - 1;
+    app.state
+        .edit_backup(|c| c.move_moves(&[last], InsertAt::End(path)))
+        .unwrap();
+    // AND main calls it (a routine dropped on main), and Seam_1 is copied
+    // and pasted under a new name.
+    let main = app
+        .state
+        .cell
+        .as_ref()
+        .unwrap()
+        .build
+        .routine_by_name("main")
+        .unwrap();
+    app.state
+        .edit_backup(|c| c.insert_call(InsertAt::End(main), &name))
+        .unwrap();
+    let (_, seam_text) = app.state.cell.as_ref().unwrap().routine_text(seam).unwrap();
+    let copy = app
+        .state
+        .edit_backup(|c| c.paste_routine(module, Some(seam), &seam_text))
+        .unwrap();
+    assert_eq!(copy, "Seam_1_2");
+    // THEN it builds, main runs, and the export reopens and runs.
+    assert!(app.build_program().unwrap().success);
+    simulate_main(&mut app);
+    let out = app
+        .state
+        .cell
+        .as_ref()
+        .unwrap()
+        .export(&dir.join("edited"))
+        .unwrap();
+    let mut reopened = ImportedCell::open(&out.dest).unwrap();
+    assert!(reopened.build.is_clean());
+    assert!(
+        reopened
+            .simulate(&RunSettings::default())
+            .unwrap()
+            .error
+            .is_none()
+    );
+    // AND every edit undoes, back to the backup as it was.
+    while app.state.undo().is_ok() {}
+    assert!(!app.state.cell.as_ref().unwrap().is_changed());
+}
+
+/// SC-M7-11: the station taken from its virtual controller's code (Code to
+/// station), a part's corner and a path put onto frames in position and
+/// orientation, a backup routine moved onto a frame, and where a click
+/// snaps (the face outline, the hole rim).
+#[test]
+fn sc_m7_11_code_to_station_align_to_frames_and_snap_preview() {
+    use glam::{DQuat, DVec3};
+    use openstation_app::align::{self, AlignOptions, FrameChoice};
+    use openstation_app::imported::write_sample_backup;
+    use openstation_app::workflow::RapidStatus;
+    use station_model::scene::Pose;
+    use viewport::camera::Ray;
+    use viewport::snap::SnapMode;
+
+    let dir = scratch("sc-m7-11");
+    let mut app = AppAutomation::new(AppState::demo());
+
+    // GIVEN the demo station's code on its virtual controller.
+    app.state.sync_to_rapid().unwrap();
+    let text = app.state.rapid.as_ref().unwrap().text.clone();
+    // WHEN the code is edited — Target_20 15 mm further along Y in its work
+    // object, a new procedure Approach that main calls first — and Code to
+    // station runs.
+    let line = text
+        .lines()
+        .find(|l| l.contains("robtarget Target_20 :="))
+        .unwrap()
+        .to_owned();
+    let moved = line.replacen("[[250, 150, 0]", "[[250, 165, 0]", 1);
+    assert_ne!(line, moved, "{line}");
+    let tool = app
+        .state
+        .robot
+        .as_ref()
+        .and_then(|r| r.tool.as_ref())
+        .map_or("tool0".to_owned(), |t| t.name.clone());
+    let edited = text
+        .replacen(&line, &moved, 1)
+        .replacen("    PROC main()\n", "    PROC main()\n        Approach;\n", 1)
+        .replacen(
+            "ENDMODULE",
+            &format!(
+                "\n    PROC Approach()\n        MoveJ Target_30, v500, z20, {tool} \\WObj:=wobj_plate;\n    ENDPROC\nENDMODULE"
+            ),
+            1,
+        );
+    app.state.rapid.as_mut().unwrap().text = edited;
+    let report = app.state.sync_from_rapid().unwrap();
+    // THEN the station has the change, main calls Approach first, and the
+    // code and the station are in sync.
+    assert!(report.changed, "{report:#?}");
+    assert_eq!(
+        (report.targets_changed, report.targets_added),
+        (1, 0),
+        "{report:#?}"
+    );
+    let t20 = app.state.target_by_name("Target_20").unwrap();
+    let local = app
+        .state
+        .station
+        .targets()
+        .iter()
+        .find(|t| t.id == t20)
+        .unwrap()
+        .pose
+        .translation;
+    assert!((local - DVec3::new(250.0, 165.0, 0.0)).length() < 1e-9);
+    assert_eq!(app.state.program.paths[0].name, "Approach");
+    assert!(app.state.program.paths.iter().all(|p| p.in_main));
+    assert_eq!(app.state.rapid_status(), RapidStatus::InSync);
+    // AND the station's program runs, and writes the change back.
+    assert!(simulate_main(&mut app).cycle_time_s > 0.0);
+    let src = openstation_app::program::generate_source(
+        &app.state.station,
+        app.state.robot.as_ref(),
+        &app.state.program,
+    )
+    .unwrap();
+    assert!(
+        src.contains("PROC Approach()") && src.contains("[[250, 165, 0]"),
+        "{src}"
+    );
+    // AND one undo takes the code's change out of the station.
+    app.state.undo().unwrap();
+    assert!(app.state.program.path_index("Approach").is_none());
+    let back = app
+        .state
+        .station
+        .targets()
+        .iter()
+        .find(|t| t.id == t20)
+        .unwrap()
+        .pose
+        .translation;
+    assert!((back - DVec3::new(250.0, 150.0, 0.0)).length() < 1e-9);
+
+    // WHEN the plate's far top corner is put onto Target_40, upright (Z
+    // flipped against the target's, which points into the plate) and
+    // turned 30° about it.
+    let plate = app.state.object_by_name("Plate").unwrap();
+    let world = app.state.station.world_pose(plate).unwrap();
+    let corner = DVec3::new(300.0, 200.0, 10.0);
+    let from = Pose {
+        translation: world.transform_point(corner),
+        rotation: world.rotation,
+    };
+    let t40 = app.state.target_by_name("Target_40").unwrap();
+    let to = app.state.frame_pose(FrameChoice::Target(t40)).unwrap();
+    let o = AlignOptions {
+        flip: true,
+        turn_deg: 30.0,
+        ..AlignOptions::default()
+    };
+    app.state.align_object_to(plate, from, to, &o).unwrap();
+    // THEN the corner is on the target, the plate upright, turned 30°.
+    let after = app.state.station.world_pose(plate).unwrap();
+    assert!((after.transform_point(corner) - to.translation).length() < 1e-9);
+    assert!((after.rotation * DVec3::Z - DVec3::Z).length() < 1e-9);
+    let turned = (after.rotation * DVec3::X)
+        .angle_between(DVec3::X)
+        .to_degrees();
+    assert!((turned - 30.0).abs() < 1e-9, "{turned}");
+    // AND one undo puts it back.
+    app.state.undo().unwrap();
+    assert_eq!(app.state.station.world_pose(plate).unwrap(), world);
+
+    // WHEN Path_10's first target is put onto a frame picked on the table,
+    // turned 90° about its Z.
+    let first = app.state.program.paths[0].rows[0].target;
+    let from = app.state.frame_pose(FrameChoice::Target(first)).unwrap();
+    let to = Pose {
+        translation: DVec3::new(1330.0, 170.0, 730.0),
+        rotation: DQuat::from_rotation_x(std::f64::consts::PI),
+    };
+    let o = AlignOptions {
+        turn_deg: 90.0,
+        ..AlignOptions::default()
+    };
+    let d = align::alignment(from, to, &o);
+    let others: Vec<_> = app
+        .state
+        .path_targets(0)
+        .into_iter()
+        .map(|t| (t, app.state.frame_pose(FrameChoice::Target(t)).unwrap()))
+        .collect();
+    let moved = app.state.transform_path(0, d).unwrap();
+    // THEN every target of the path moved as one body: the first is on
+    // the frame, the others kept their places relative to it.
+    assert_eq!(moved.targets, others.len());
+    let now = app.state.frame_pose(FrameChoice::Target(first)).unwrap();
+    assert!((now.translation - to.translation).length() < 1e-9);
+    for (t, was) in &others {
+        let p = app.state.frame_pose(FrameChoice::Target(*t)).unwrap();
+        let want = d.compose(*was);
+        assert!((p.translation - want.translation).length() < 1e-9);
+    }
+    app.state.undo().unwrap();
+    let again = app.state.frame_pose(FrameChoice::Target(first)).unwrap();
+    assert!((again.translation - from.translation).length() < 1e-9);
+
+    // WHEN an opened backup's routine is moved so its first target lands
+    // 20 mm along X, −10 along Y and 5 up from where it is.
+    let backup = dir.join("SampleCell");
+    write_sample_backup(&backup).unwrap();
+    let mut cell_state = AppState::default();
+    cell_state.import_backup(&backup).unwrap();
+    let cell = cell_state.cell.as_ref().unwrap();
+    let r = cell
+        .build
+        .routines
+        .iter()
+        .position(|x| x.runnable && !x.moves.is_empty() && !x.name.eq_ignore_ascii_case("main"))
+        .unwrap();
+    let first = cell.routine_targets(r)[0];
+    let from = cell_state
+        .frame_pose(FrameChoice::CellTarget(first))
+        .unwrap();
+    let to = Pose {
+        translation: from.translation + DVec3::new(20.0, -10.0, 5.0),
+        rotation: from.rotation,
+    };
+    let d = align::alignment(from, to, &AlignOptions::default());
+    assert!(cell_state.backup_transform_routine(r, d).unwrap() >= 1);
+    // THEN the backup's first target is there (as written in its module).
+    let now = cell_state
+        .frame_pose(FrameChoice::CellTarget(first))
+        .unwrap();
+    assert!(
+        (now.translation - to.translation).length() < 1e-3,
+        "{now:?}"
+    );
+    assert!(cell_state.cell.as_ref().unwrap().build.is_clean());
+
+    // WHEN the pointer is over the STEP plate's top face beside a hole,
+    // with Circle centre snapping.
+    let mut s = AppState::demo();
+    let part = s.add_demo_step_plate().unwrap();
+    let (_, rim) = s
+        .station
+        .world_circles()
+        .into_iter()
+        .filter(|(o, c)| *o == part.id && c.axis.z.abs() > 0.99)
+        .max_by(|a, b| a.1.centre.z.total_cmp(&b.1.centre.z))
+        .unwrap();
+    let ray = |p: DVec3| Ray {
+        origin: p + DVec3::Z * 500.0,
+        dir: DVec3::NEG_Z,
+    };
+    let beside = rim.centre + DVec3::X * (rim.radius + 3.0);
+    let hit = viewport::pick::pick(&s.station, ray(beside)).unwrap();
+    s.snap_mode = SnapMode::CircleCentre;
+    // THEN the click would snap to the rim's exact centre, and the rim the
+    // preview draws is that hole's.
+    let snap = s.snap_hit(&hit).unwrap();
+    assert_eq!(snap.point, rim.centre);
+    let shown = viewport::snap::snapped_circle(&s.station, &hit).unwrap();
+    assert_eq!(shown.centre, rim.centre);
+    assert!((shown.radius - rim.radius).abs() < 1e-12);
+    // AND with Vertex snapping the preview's face outline holds the corner
+    // the click would take.
+    s.snap_mode = SnapMode::Vertex;
+    let snap = s.snap_hit(&hit).unwrap();
+    let outline = s.snap_face_outline(&hit);
+    assert!(!outline.is_empty());
+    assert!(
+        outline
+            .iter()
+            .any(|[a, b]| (*a - snap.point).length() < 1e-9 || (*b - snap.point).length() < 1e-9),
+        "{outline:?}"
+    );
+}
+
+#[test]
+fn sc_m2_09_box_selection_filters_and_station_separate_from_program() {
+    use glam::{DVec2, DVec3};
+    use openstation_app::archive;
+    use openstation_app::imported::write_sample_backup;
+    use openstation_app::selection::{self, CellPickOpts, SelectionFilter};
+    use viewport::camera::ViewPreset;
+
+    let dir = scratch("sc-m2-09");
+    let vp = DVec2::new(1200.0, 800.0);
+
+    // GIVEN the demo station viewed from above.
+    let mut app = AppAutomation::new(AppState::demo());
+    app.state.camera.set_preset(ViewPreset::Top);
+    app.state.fit_camera(vp.x / vp.y);
+
+    // WHEN the user drags a box over the scene under each selection mode:
+    // Targets, Paths, and 3D shapes.
+    let sel_targets = selection::box_select(
+        &app.state,
+        DVec2::ZERO,
+        vp,
+        vp,
+        SelectionFilter::Targets,
+        CellPickOpts::default(),
+    );
+    assert_eq!(sel_targets.targets.len(), 4);
+    assert!(sel_targets.objects.is_empty());
+    assert!(sel_targets.path_moves.is_empty());
+
+    let sel_paths = selection::box_select(
+        &app.state,
+        vp,
+        DVec2::ZERO,
+        vp,
+        SelectionFilter::Paths,
+        CellPickOpts::default(),
+    );
+    assert_eq!(sel_paths.path_moves.len(), 3);
+    assert!(sel_paths.targets.is_empty());
+    assert!(sel_paths.objects.is_empty());
+
+    let sel_shapes = selection::box_select(
+        &app.state,
+        vp,
+        DVec2::ZERO,
+        vp,
+        SelectionFilter::Shapes,
+        CellPickOpts::default(),
+    );
+    assert!(sel_shapes.objects.len() >= 2);
+    assert!(sel_shapes.targets.is_empty());
+    assert!(sel_shapes.path_moves.is_empty());
+
+    // AND bulk-moves all selected targets as one undo step.
+    let before: Vec<DVec3> = sel_targets
+        .targets
+        .iter()
+        .map(|id| {
+            app.state
+                .station
+                .target_world_pose(*id)
+                .unwrap()
+                .translation
+        })
+        .collect();
+    let delta = DVec3::new(15.0, -10.0, 5.0);
+    assert_eq!(app.state.translate_targets(&sel_targets.targets, delta), 4);
+    for (id, b) in sel_targets.targets.iter().zip(&before) {
+        let now = app
+            .state
+            .station
+            .target_world_pose(*id)
+            .unwrap()
+            .translation;
+        assert!((now - (*b + delta)).length() < 1e-9);
+    }
+    app.state.undo().unwrap();
+    for (id, b) in sel_targets.targets.iter().zip(&before) {
+        let now = app
+            .state
+            .station
+            .target_world_pose(*id)
+            .unwrap()
+            .translation;
+        assert!((now - *b).length() < 1e-9);
+    }
+
+    // GIVEN a controller backup opened in OpenStation, with an imported 3D
+    // part added to the station and a program edit in the backup.
+    let backup_dir = dir.join("RobotBackup");
+    write_sample_backup(&backup_dir).unwrap();
+    let mut cell_state = AppState::default();
+    cell_state.import_backup(&backup_dir).unwrap();
+    let part = cell_state.add_demo_step_plate().unwrap();
+    let orig_mod = cell_state.cell.as_ref().unwrap().modules[0].text.clone();
+    let edited_mod = format!("! edited while in station\n{orig_mod}");
+    cell_state
+        .cell
+        .as_mut()
+        .unwrap()
+        .set_module_text(0, edited_mod.clone())
+        .unwrap();
+
+    // WHEN the user saves the station as a `.ostation` file (separate from
+    // exporting the robot's `.tar` backup).
+    let station_file = dir.join("MyCell.ostation");
+    archive::save_file(&cell_state, &station_file).unwrap();
+
+    // THEN the original backup on disk is untouched, and reopening the
+    // `.ostation` file restores BOTH the 3D part and the backup with its edits.
+    let reloaded = archive::load_file(&station_file).unwrap();
+    assert!(reloaded.load_notes.is_empty(), "{:?}", reloaded.load_notes);
+    assert!(reloaded.object_by_name(&part.name).is_ok());
+    let cell2 = reloaded.cell.as_ref().unwrap();
+    assert_eq!(cell2.modules[0].text, edited_mod);
+    assert!(cell2.modules[0].is_changed());
+
+    // AND exporting the robot program writes a separate `.tar` controller
+    // backup without touching the `.ostation` file.
+    let tar_file = dir.join("RobotProgram.tar");
+    let out = cell2.export(&tar_file).unwrap();
+    assert!(tar_file.exists());
+    assert!(!out.changed.is_empty());
+}
+
+#[test]
+fn sc_m2_10_hierarchical_call_tree_and_bulk_olp_target_move_tools() {
+    use glam::{DQuat, DVec3};
+    use openstation_app::imported::write_sample_backup;
+    use openstation_app::program::MoveKind;
+    use openstation_app::program_ops;
+    use station_model::scene::Pose;
+
+    let dir = scratch("sc-m2-10");
+
+    // 1. Hierarchical call tree for an opened controller backup: `main` sits
+    //    at the root and its callees (`Seam_1`, `GoHome`) nest inside it.
+    let backup_dir = dir.join("CallTreeCell");
+    write_sample_backup(&backup_dir).unwrap();
+    let mut cell_state = AppState::default();
+    cell_state.import_backup(&backup_dir).unwrap();
+    let cell = cell_state.cell.as_ref().unwrap();
+    let roots = program_ops::cell_call_roots(&cell.build);
+    let main_idx = cell.build.routine_by_name("main").unwrap();
+    let seam_idx = cell.build.routine_by_name("Seam_1").unwrap();
+    assert_eq!(roots.roots.first().copied(), Some(main_idx));
+    assert!(!roots.roots.contains(&seam_idx));
+    assert!(program_ops::cell_routine_callees(&cell.build, main_idx).contains(&seam_idx));
+    assert!(program_ops::cell_routine_length_mm(&cell.build, seam_idx) > 0.0);
+
+    // 2. Bulk local tool-Z standoff + bulk move motion edit on the backup
+    //    targets & moves (one undo step each, clean build afterward).
+    let seam_targets = cell.routine_targets(seam_idx);
+    assert!(!seam_targets.is_empty());
+    let first_t = seam_targets[0];
+    let before_w = cell.build.targets[first_t].world.unwrap();
+    let delta = Pose {
+        translation: DVec3::new(0.0, 0.0, -5.0),
+        rotation: DQuat::IDENTITY,
+    };
+    let moved = cell_state
+        .cell
+        .as_mut()
+        .unwrap()
+        .transform_targets_local(&seam_targets, delta, "Standoff -5 mm")
+        .unwrap();
+    assert_eq!(moved, seam_targets.len());
+    let after_w = cell_state.cell.as_ref().unwrap().build.targets[first_t]
+        .world
+        .unwrap();
+    let expected = before_w.compose(delta);
+    assert!((after_w.translation - expected.translation).length() < 1e-2);
+    assert!(cell_state.cell.as_ref().unwrap().build.is_clean());
+
+    let seam_moves: Vec<usize> = cell_state.cell.as_ref().unwrap().build.routines[seam_idx]
+        .moves
+        .clone()
+        .collect();
+    let patched = cell_state
+        .cell
+        .as_mut()
+        .unwrap()
+        .set_moves_motion(&seam_moves, Some("v50"), Some("z5"))
+        .unwrap();
+    assert!(patched > 0);
+    assert!(cell_state.cell.as_ref().unwrap().build.is_clean());
+
+    // 3. Station mode: create a path from selected targets (nearest-neighbor),
+    //    orient along path tangent, flip Z, and bulk-edit move speed/zone/kind.
+    let mut state = AppState::demo();
+    let down = DQuat::from_rotation_x(std::f64::consts::PI);
+    let t1 = state.station.add_target(
+        "Hole_1",
+        Pose {
+            translation: DVec3::new(1400.0, -100.0, 740.0),
+            rotation: down,
+        },
+        None,
+    );
+    let t3 = state.station.add_target(
+        "Hole_3",
+        Pose {
+            translation: DVec3::new(1600.0, -100.0, 740.0),
+            rotation: down,
+        },
+        None,
+    );
+    let t2 = state.station.add_target(
+        "Hole_2",
+        Pose {
+            translation: DVec3::new(1500.0, -100.0, 740.0),
+            rotation: down,
+        },
+        None,
+    );
+    let (pi, _) = state.create_path_from_targets(&[t1, t3, t2], true).unwrap();
+    assert_eq!(state.program.paths[pi].rows[1].target, t2);
+    assert_eq!(state.program.paths[pi].rows[2].target, t3);
+    assert_eq!(state.orient_path_along_tangent(pi), 3);
+    let p1 = state.station.target_world_pose(t1).unwrap();
+    assert!(((p1.rotation * DVec3::X) - DVec3::X).length() < 1e-9);
+    let changed = state.set_station_moves_props(
+        &[(pi, 1), (pi, 2)],
+        Some("v100"),
+        Some("fine"),
+        Some(MoveKind::Linear),
+    );
+    assert_eq!(changed, 2);
+    assert_eq!(state.program.paths[pi].rows[1].speed, "v100");
+    assert_eq!(state.program.paths[pi].rows[2].zone, "fine");
+}
+
+#[test]
+fn sc_m2_11_multi_edge_per_edge_leads_instructions_and_docking() {
+    use glam::DVec3;
+    use openstation_app::archive;
+    use openstation_app::edgepath::{
+        EdgeInstruction, EdgePathSettings, EdgeSegmentSpec, HookPoint,
+    };
+    use openstation_app::imported::{ImportedCell, write_sample_backup};
+    use openstation_app::modeling::NewStation;
+    use openstation_app::program;
+    use openstation_app::state::AppState;
+    use station_model::scene::{ObjectKind, Pose};
+    use station_model::shapes::ShapeSpec;
+    use station_model::toolpath::{Lead, LeadKind, Side};
+
+    // 1. Station mode: pick a straight box edge + a circular cylinder rim with
+    //    distinct per-edge leads, speeds, and hook-point instructions into ONE path.
+    let mut state = AppState::new_station(&NewStation::default()).unwrap();
+    let (bx, _) = state
+        .add_shape(
+            &ShapeSpec::Box {
+                size: DVec3::new(300.0, 200.0, 20.0),
+            },
+            ObjectKind::Part,
+            Pose::from_translation(DVec3::new(1400.0, -100.0, 720.0)),
+        )
+        .unwrap();
+    let (cyl, _) = state
+        .add_shape(
+            &ShapeSpec::Cylinder {
+                radius: 30.0,
+                height: 40.0,
+            },
+            ObjectKind::Part,
+            Pose::from_translation(DVec3::new(1550.0, 0.0, 740.0)),
+        )
+        .unwrap();
+    state.ensure_edge_curves();
+    let straight = state
+        .edge_near(bx, DVec3::new(1550.0, -100.0, 740.0), DVec3::Z)
+        .unwrap();
+    let circle = state
+        .edge_near(cyl, DVec3::new(1580.0, 0.0, 780.0), DVec3::Z)
+        .unwrap();
+
+    let mut s1 = EdgePathSettings::default();
+    s1.toolpath.lead_in = Lead {
+        kind: LeadKind::Line,
+        size: 10.0,
+        side: Side::Outside,
+    };
+    s1.process_speed = "v100".to_owned();
+    let mut s2 = EdgePathSettings::default();
+    s2.toolpath.lead_in = Lead {
+        kind: LeadKind::Arc,
+        size: 6.0,
+        side: Side::Outside,
+    };
+    s2.process_speed = "v250".to_owned();
+
+    let segs = vec![
+        EdgeSegmentSpec {
+            picks: vec![straight],
+            settings: s1,
+            instructions: vec![
+                EdgeInstruction {
+                    hook: HookPoint::BeforeLeadIn,
+                    statement: "WaitTime 0.1;".to_owned(),
+                },
+                EdgeInstruction {
+                    hook: HookPoint::AfterLeadOut,
+                    statement: "WaitTime 0.2;".to_owned(),
+                },
+            ],
+        },
+        EdgeSegmentSpec {
+            picks: vec![circle],
+            settings: s2,
+            instructions: vec![
+                EdgeInstruction {
+                    hook: HookPoint::AfterApproach,
+                    statement: "WaitTime 0.3;".to_owned(),
+                },
+                EdgeInstruction {
+                    hook: HookPoint::AfterDepart,
+                    statement: "WaitTime 0.4;".to_owned(),
+                },
+            ],
+        },
+    ];
+
+    let made = state
+        .create_multi_edge_path(&segs, "CombinedEdgePath", None)
+        .unwrap();
+    let idx = made.index.unwrap();
+    assert_eq!(state.program.paths[idx].instructions.len(), 4);
+    let built = program::build(&state.station, state.robot.as_ref(), &state.program).unwrap();
+    assert!(built.module.is_some(), "{:?}", built.diagnostics);
+    let p0 = built.source.find("WaitTime 0.1;").unwrap();
+    let p1 = built.source.find("WaitTime 0.2;").unwrap();
+    let p2 = built.source.find("WaitTime 0.3;").unwrap();
+    let p3 = built.source.find("WaitTime 0.4;").unwrap();
+    assert!(p0 < p1 && p1 < p2 && p2 < p3);
+
+    // Round-trips cleanly through `.ostation`.
+    let text = archive::save_text(&state).unwrap();
+    let reloaded = archive::load_text(&text).unwrap();
+    assert_eq!(
+        reloaded.program.paths[idx].instructions,
+        state.program.paths[idx].instructions
+    );
+
+    // 2. Backup mode: multi-edge single procedure with cross-module proc calls.
+    let dir = std::env::temp_dir().join(format!("openstation_sc_m2_11_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_sample_backup(&dir).unwrap();
+    let mut bstate = AppState::demo();
+    bstate.cell = Some(ImportedCell::open(&dir).unwrap());
+    let (part, _) = bstate
+        .add_shape(
+            &ShapeSpec::Box {
+                size: DVec3::new(200.0, 150.0, 20.0),
+            },
+            ObjectKind::Part,
+            Pose::from_translation(DVec3::new(1350.0, -50.0, 500.0)),
+        )
+        .unwrap();
+    bstate.ensure_edge_curves();
+    let e1 = bstate
+        .edge_near(part, DVec3::new(1450.0, -50.0, 520.0), DVec3::Z)
+        .unwrap();
+    let e2 = bstate
+        .edge_near(part, DVec3::new(1350.0, 25.0, 520.0), DVec3::Z)
+        .unwrap();
+    let bsegs = vec![
+        EdgeSegmentSpec {
+            picks: vec![e1],
+            settings: EdgePathSettings::default(),
+            instructions: vec![EdgeInstruction {
+                hook: HookPoint::BeforeApproach,
+                statement: "GoHome;".to_owned(),
+            }],
+        },
+        EdgeSegmentSpec {
+            picks: vec![e2],
+            settings: EdgePathSettings::default(),
+            instructions: vec![EdgeInstruction {
+                hook: HookPoint::AfterDepart,
+                statement: "GoHome;".to_owned(),
+            }],
+        },
+    ];
+    let into = bstate.backup_defaults().unwrap();
+    let bmade = bstate
+        .create_multi_edge_path_in_backup(&bsegs, "MultiFromEdges", &into)
+        .unwrap();
+    assert_eq!(bmade.name, "MultiFromEdges");
+    let cell = bstate.cell.as_ref().unwrap();
+    assert!(cell.build.is_clean());
+    let rt = cell.build.routine_by_name("MultiFromEdges").unwrap();
+    assert_eq!(cell.build.routines[rt].calls.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sc_m2_12_offset_in_a_frame_ortho_pick_and_one_click_plate_programs() {
+    use glam::{DQuat, DVec2, DVec3};
+    use openstation_app::align::OffsetFrame;
+    use openstation_app::process::{ProcessTemplate, speed_name_for};
+    use openstation_app::program;
+    use station_model::scene::{ObjectKind, Pose};
+    use station_model::shapes::ShapeSpec;
+    use station_model::toolpath::Role;
+
+    let mut state = AppState::demo();
+
+    // 1. Offset a target by typed values in its work object's axes, then
+    //    in its own (tool) axes; each is one undo step.
+    let t10 = state.target_by_name("Target_10").unwrap();
+    let before = state.station.target_world_pose(t10).unwrap();
+    state
+        .offset_targets(
+            &[t10],
+            OffsetFrame::WorkObject,
+            DVec3::new(0.0, 0.0, 15.0),
+            DQuat::IDENTITY,
+        )
+        .unwrap();
+    let wobj_z = state.station.target_world_pose(t10).unwrap();
+    // The demo's work object is not turned: its +Z is the world's +Z.
+    assert!((wobj_z.translation - before.translation - DVec3::new(0.0, 0.0, 15.0)).length() < 1e-6);
+    state
+        .offset_targets(
+            &[t10],
+            OffsetFrame::Own,
+            DVec3::new(0.0, 0.0, 15.0),
+            DQuat::IDENTITY,
+        )
+        .unwrap();
+    // The target's own Z points down onto the plate: back where it was.
+    let own_z = state.station.target_world_pose(t10).unwrap();
+    assert!(
+        (own_z.translation - before.translation).length() < 1e-6,
+        "{own_z:?}"
+    );
+    state.undo().unwrap();
+    state.undo().unwrap();
+    let undone = state.station.target_world_pose(t10).unwrap();
+    assert!((undone.translation - before.translation).length() < 1e-9);
+
+    // 2. The plate under the cursor is picked in an orthographic view too.
+    let plasma = state.add_demo_step_plate().unwrap();
+    let plate = station_model::step::sample::plasma_plate();
+    let top = openstation_app::state::DEMO_STEP_PLATE_AT + DVec3::new(20.0, 20.0, plate.thickness);
+    state.camera.orthographic = true;
+    state.camera.target = top;
+    let vp = DVec2::new(1200.0, 800.0);
+    let px = state.camera.project(top, vp).unwrap();
+    let hit = state.hit_at(px, vp).unwrap();
+    assert_eq!(hit.object, plasma.id);
+    assert!((hit.point - top).length() < 1e-3, "{:?}", hit.point);
+
+    // 3. One click on that face: the whole program from the template.
+    let template = ProcessTemplate::plasma_example();
+    let f = state
+        .plate_features(hit.object, hit.point, hit.normal)
+        .unwrap();
+    assert_eq!(f.holes(), plate.holes.len());
+    let first = state.program_plate(&f, &template, "", None).unwrap();
+    let (want, _) = speed_name_for(template.cut_speed_for(plate.thickness).unwrap());
+    assert_eq!(first.process_speed, want);
+    let i = first.created.index.unwrap();
+    let path = &state.program.paths[i];
+    let tag = path.process.as_ref().unwrap();
+    assert_eq!(tag.template, template.name);
+    for (row, role) in path.rows.iter().zip(&tag.roles) {
+        if *role == Role::Approach || *role == Role::Depart {
+            assert_eq!(row.speed, template.roles.approach.speed);
+        } else if *role == Role::Process {
+            assert_eq!(row.speed, want);
+        }
+    }
+
+    // 4. Another plate (another shape and thickness): the same single
+    //    click, the same procedure, the table's speed for 6 mm.
+    let (other, _) = state
+        .add_shape(
+            &ShapeSpec::Box {
+                size: DVec3::new(240.0, 160.0, 6.0),
+            },
+            ObjectKind::Part,
+            Pose::from_translation(DVec3::new(1300.0, -350.0, 720.0)),
+        )
+        .unwrap();
+    state.ensure_edge_curves();
+    let g = state
+        .plate_features(other, DVec3::new(1310.0, -340.0, 726.0), DVec3::Z)
+        .unwrap();
+    assert_eq!(g.holes(), 0);
+    assert!((g.thickness_mm - 6.0).abs() < 1e-6, "{}", g.thickness_mm);
+    let second = state.program_plate(&g, &template, "", None).unwrap();
+    let (want6, _) = speed_name_for(template.cut_speed_for(6.0).unwrap());
+    assert_eq!(second.process_speed, want6);
+    assert_ne!(second.created.name, first.created.name);
+    let built = program::build(&state.station, state.robot.as_ref(), &state.program).unwrap();
+    assert!(built.module.is_some(), "{:?}", built.diagnostics);
+    assert!(built.source.contains("Set doTorch;"));
+
+    // 5. Speed for one section: the moves between two instructions.
+    let j = second.created.index.unwrap();
+    let path = &state.program.paths[j];
+    let k = path
+        .process
+        .as_ref()
+        .unwrap()
+        .roles
+        .iter()
+        .position(|r| *r == Role::Process)
+        .unwrap();
+    let section = path.section_of(k);
+    assert!(section.contains(&k) && section.len() > 1 && section.len() < path.rows.len());
+    let moves: Vec<(usize, usize)> = section.clone().map(|m| (j, m)).collect();
+    let n = state.set_station_moves_props(&moves, Some("v30"), None, None);
+    assert!(n > 0);
+    let path = &state.program.paths[j];
+    assert!(section.clone().all(|m| path.rows[m].speed == "v30"));
+    assert!(
+        (0..path.rows.len())
+            .filter(|m| !section.contains(m))
+            .all(|m| path.rows[m].speed != "v30")
+    );
+
+    // 6. A changed template goes back into every path made with it.
+    let mut faster = template.clone();
+    faster.roles.approach.speed = "v1500".to_owned();
+    faster.roles.depart.speed = "v1500".to_owned();
+    assert!(state.reapply_template(&faster) > 0);
+    for idx in [i, j] {
+        let p = &state.program.paths[idx];
+        let roles = &p.process.as_ref().unwrap().roles;
+        assert!(
+            p.rows
+                .iter()
+                .zip(roles)
+                .filter(|(_, r)| **r == Role::Approach)
+                .all(|(row, _)| row.speed == "v1500")
+        );
+    }
+
+    // 7. The templates' tags and the program's own speeds survive a save.
+    let text = archive::save_text(&state).unwrap();
+    let back = archive::load_text(&text).unwrap();
+    assert_eq!(
+        back.program.paths[i].process,
+        state.program.paths[i].process
+    );
+    assert_eq!(back.program.speeds, state.program.speeds);
+}
+
+/// SC-M7-12: Shift/Ctrl selection in the trees, properties of everything
+/// selected at once, the Move window's preview equal to what it applies
+/// (station and backup, one undo step), configuration previews, several
+/// backup runs computed at once, and the trace setting.
+#[test]
+fn sc_m7_12_tree_ranges_bulk_properties_move_preview_conf_ghosts_and_runs() {
+    use glam::{DQuat, DVec3};
+    use openstation_app::align::{MoveChange, MoveItem, OffsetFrame};
+    use openstation_app::imported::{RunSettings, write_sample_backup};
+    use openstation_app::program::MoveKind;
+    use openstation_app::selection::{SelKey, SelectionSet, tree_click};
+    use openstation_app::settings::{Settings, TraceMode};
+    use program_ir::ir::MotionKind;
+
+    let mut state = AppState::demo();
+
+    // 1. The tree: click the first move, Shift+click the third: the three
+    //    moves; Ctrl+click the second: out; Ctrl+Shift+click a target row:
+    //    added, the moves stay. The keys follow the rows as drawn.
+    let rows = state.program.paths[0].rows.len();
+    assert!(rows >= 3, "the demo path has {rows} moves");
+    let t_last = state.program.paths[0].rows[rows - 1].target;
+    let order: Vec<SelKey> = std::iter::once(SelKey::Path(0))
+        .chain((0..rows).map(|k| SelKey::Move(0, k)))
+        .chain(std::iter::once(SelKey::Target(t_last)))
+        .collect();
+    let (sel, anchor) = tree_click(
+        &SelectionSet::default(),
+        &order,
+        None,
+        SelKey::Move(0, 0),
+        false,
+        false,
+    );
+    let (sel, anchor) = tree_click(&sel, &order, Some(anchor), SelKey::Move(0, 2), false, true);
+    assert_eq!(sel.path_moves, vec![(0, 0), (0, 1), (0, 2)]);
+    assert_eq!(anchor, SelKey::Move(0, 0), "a Shift range keeps its anchor");
+    let (sel, anchor) = tree_click(&sel, &order, Some(anchor), SelKey::Move(0, 1), true, false);
+    assert_eq!(sel.path_moves, vec![(0, 0), (0, 2)]);
+    let (sel, _) = tree_click(
+        &sel,
+        &order,
+        Some(anchor),
+        SelKey::Target(t_last),
+        true,
+        true,
+    );
+    assert_eq!(
+        sel.path_moves,
+        vec![(0, 0), (0, 2)],
+        "a range keeps to its kind"
+    );
+    assert!(sel.targets.contains(&t_last));
+
+    // 2. A path selected covers its moves and targets; a MoveC's circle
+    //    point goes with its move.
+    let via = state.program.paths[0].rows[0].target;
+    state.program.paths[0].rows[1].kind = MoveKind::Circular { via };
+    let whole = SelectionSet::only(SelKey::Path(0));
+    assert_eq!(whole.station_moves(&state).len(), rows);
+    let one = SelectionSet::only(SelKey::Move(0, 1));
+    let targets = one.station_targets(&state);
+    assert!(targets.contains(&state.program.paths[0].rows[1].target));
+    assert!(targets.contains(&via), "the MoveC's circle point moves too");
+    state.program.paths[0].rows[1].kind = MoveKind::Linear;
+
+    // 3. Speed, zone and type of several moves at once.
+    let changed = state.set_station_moves_props(
+        &whole.station_moves(&state),
+        Some("v300"),
+        Some("z20"),
+        Some(MoveKind::Linear),
+    );
+    assert_eq!(changed, rows);
+    assert!(
+        state.program.paths[0]
+            .rows
+            .iter()
+            .all(|r| r.speed == "v300" && r.zone == "z20")
+    );
+
+    // 4. The Move window: what the preview shows is what Apply does — a
+    //    part and two targets offset in each one's work object, one undo
+    //    step for all of them.
+    let plate = state.object_by_name("Plate").unwrap();
+    let t0 = state.program.paths[0].rows[0].target;
+    let items = [
+        MoveItem::Object(plate),
+        MoveItem::Target(t0),
+        MoveItem::Target(t_last),
+    ];
+    let change = MoveChange::Offset {
+        frame: OffsetFrame::WorkObject,
+        d: DVec3::new(12.0, -4.0, 6.0),
+        turn: DQuat::from_rotation_z(0.2),
+    };
+    let preview = state.plan_move(&items, change);
+    assert_eq!(preview.len(), 3);
+    let before: Vec<_> = preview.iter().map(|(_, b, _)| *b).collect();
+    assert_eq!(state.apply_move(&items, change, "Offset").unwrap(), 3);
+    let after = [
+        state.station.world_pose(plate).unwrap(),
+        state.station.target_world_pose(t0).unwrap(),
+        state.station.target_world_pose(t_last).unwrap(),
+    ];
+    for ((_, _, shown), now) in preview.iter().zip(after) {
+        assert!((shown.translation - now.translation).length() < 1e-6);
+        assert!(shown.rotation.angle_between(now.rotation) < 1e-9);
+    }
+    state.undo().unwrap();
+    assert!(
+        (state.station.world_pose(plate).unwrap().translation - before[0].translation).length()
+            < 1e-9
+    );
+    assert!(
+        (state.station.target_world_pose(t_last).unwrap().translation - before[2].translation)
+            .length()
+            < 1e-9
+    );
+
+    // 5. A configuration under the pointer: the preview robot's axes put
+    //    the TCP on the target, in that configuration.
+    let sol = state.move_robot_to_target(t0).unwrap();
+    let ghost = state.station_conf_joints(t0, sol.conf).unwrap();
+    let robot = state.robot.as_ref().unwrap();
+    let base = state.station.world_pose(robot.base).unwrap();
+    let tcp = base
+        .compose(kine::fk::flange_pose(&robot.model, &ghost))
+        .compose(robot.tframe());
+    let goal = state.station.target_world_pose(t0).unwrap();
+    assert!(
+        (tcp.translation - goal.translation).length() < 1e-3,
+        "{tcp:?}"
+    );
+    assert_eq!(kine::ik::conf_data(&robot.model, &ghost), Some(sol.conf));
+
+    // 6. A backup: a routine's targets moved along their own tool Z with
+    //    the preview equal to the result; its moves' type changed at once;
+    //    both undo; auto-configure's rows carry the axes they show.
+    let dir = scratch("sc-m7-12");
+    let backup = dir.join("Cell");
+    write_sample_backup(&backup).unwrap();
+    let mut app = AppState::default();
+    app.import_backup(&backup).unwrap();
+    let seam = app
+        .cell
+        .as_ref()
+        .unwrap()
+        .build
+        .routine_by_name("Seam_1")
+        .unwrap();
+    let cell_targets = app.cell.as_ref().unwrap().routine_targets(seam);
+    let items: Vec<MoveItem> = cell_targets
+        .iter()
+        .map(|t| MoveItem::CellTarget(*t))
+        .collect();
+    let standoff = MoveChange::Offset {
+        frame: OffsetFrame::Own,
+        d: DVec3::new(0.0, 0.0, -5.0),
+        turn: DQuat::IDENTITY,
+    };
+    let shown = app.plan_move(&items, standoff);
+    assert_eq!(shown.len(), cell_targets.len());
+    app.apply_move(&items, standoff, "Standoff").unwrap();
+    for (item, _, want) in &shown {
+        let MoveItem::CellTarget(t) = item else {
+            unreachable!()
+        };
+        let now = app.cell.as_ref().unwrap().build.targets[*t].world.unwrap();
+        assert!(
+            (now.translation - want.translation).length() < 1e-2,
+            "{now:?} vs {want:?}"
+        );
+    }
+    let moves: Vec<usize> = app.cell.as_ref().unwrap().build.routines[seam]
+        .moves
+        .clone()
+        .collect();
+    let linear: Vec<usize> = moves
+        .iter()
+        .copied()
+        .filter(|m| app.cell.as_ref().unwrap().build.moves[*m].kind == MotionKind::Linear)
+        .collect();
+    assert!(!linear.is_empty());
+    let n = app
+        .edit_backup(|cell| cell.set_moves_kind(&linear, MotionKind::Joint))
+        .unwrap();
+    assert_eq!(n, linear.len());
+    let cell = app.cell.as_ref().unwrap();
+    assert!(cell.build.is_clean());
+    assert!(
+        linear
+            .iter()
+            .all(|m| cell.build.moves[*m].kind == MotionKind::Joint)
+    );
+    // The data a bulk combo offers: what the program declares.
+    let first = &cell.build.targets[cell_targets[0]].name;
+    assert!(
+        cell.declared_data_names("robtarget")
+            .iter()
+            .any(|n| n == first)
+    );
+    app.undo().unwrap();
+    app.undo().unwrap();
+    assert!(!app.cell.as_ref().unwrap().is_changed());
+
+    // 7. Two runs computed at once on threads, both complete.
+    let cell = app.cell.as_ref().unwrap();
+    let jobs = [
+        cell.job(&RunSettings::default()).unwrap(),
+        cell.job(&RunSettings {
+            entry: "Seam_1".to_owned(),
+            ..RunSettings::default()
+        })
+        .unwrap(),
+    ];
+    let handles: Vec<_> = jobs
+        .into_iter()
+        .map(|j| std::thread::spawn(move || j.run()))
+        .collect();
+    for h in handles {
+        let (report, insights) = h.join().unwrap();
+        assert!(report.error.is_none(), "{:?}", report.error);
+        assert!(insights.stats.cycle_s > 0.0);
+    }
+
+    // 8. The trace setting: stays, fades (seconds) or waits for Clear.
+    let s = Settings::parse("trace = fade\ntrace_fade_s = 5\n");
+    assert_eq!(s.trace(), TraceMode::Fade);
+    assert!((s.trace_fade_s() - 5.0).abs() < 1e-12);
+    assert_eq!(Settings::parse(&s.to_text()), s);
+    assert_eq!(
+        Settings::parse("trace = until_cleared\n").trace(),
+        TraceMode::UntilCleared
+    );
+}

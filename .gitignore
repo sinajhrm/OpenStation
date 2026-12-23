@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+
+# The transfer archive (openstation.cmd pack; rewritten after every build)
+/dist/
+**/*.rs.bk
+
+# Tool caches that must never live in the repo
+.xwin-cache/
+
+# User-supplied controller backups, stations and CAD files are private.
+# Never commit them; docs/decisions.md records only anonymous facts
+# taken from them.
+RobotStudioExampleFiles/
+
+# Local scratch archives and per-user tool settings
+/*.zip
+.claude/settings.local.json
+.claude/worktrees/
+
+# Editor/OS noise
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

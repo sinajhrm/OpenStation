@@ -1,0 +1,12 @@
+[package]
+name = "controller-comms"
+description = "Real-controller protocols: ABB Robot Web Services (RWS) client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

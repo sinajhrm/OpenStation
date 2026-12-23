@@ -1,0 +1,2024 @@
+# OpenStation User Guide
+
+> Honest status: OpenStation runs its first full loop. The application
+> opens a live 3D station with an IRB 4600 you can jog, a Program panel
+> whose move rows generate real RAPID, a built-in virtual controller
+> that simulates the program and animates the robot, station save/load
+> (`.ostation`), a verifiable transfer-package export — and it opens a
+> **real IRC5 controller backup** (RobotWare 6), shows its targets and
+> paths in 3D, lets you edit and simulate them, and writes the backup
+> again with your edits. Real controller communication (M6) is not
+> built yet, and that a controller restores an edited backup has not
+> been verified on a controller (see "Controller backups" below). This
+> guide grows with every user-facing feature (`docs/conventions.md`,
+> documentation duties).
+
+## What OpenStation will be
+
+A cross-platform (Windows / macOS / Linux) robot programming and simulation
+workbench: lay out a station in 3D, program an ABB robot visually and in
+RAPID, run the program on a built-in virtual controller, transfer it to a real
+controller, and keep restorable backups. See `docs/charter.md` for scope.
+
+## The window
+
+- **Menu row**: **File** (New station…, Open…, Open backup folder…, Open
+  path…, Open recent, Sample cell, Import part…, **Export geometry…**,
+  + STEP plate, Save station / Save station as… (`.ostation`, separate from
+  the robot program), Export robot backup… / Close backup for an opened
+  backup, Export program (.tar)… / Export transfer package… for a station,
+  Preferences, Keyboard shortcuts, About, Quit), **Edit** (Undo, Redo, Cut,
+  Copy, Paste, Duplicate, Delete, Select all moves, Box select, Selection
+  mode, Preferences), quick-access **Save station**,
+  **Undo** and **Redo**, then the six ribbon tabs. At the right end: what
+  is open, the **theme** button (next theme) and **Preferences**. Every
+  file you open, import, save or export is chosen in your system's own
+  file dialog.
+- **Title bar**: the name of what is open; a `*` in front means unsaved
+  changes.
+- **Ribbon** (under the menu row): large and small icon buttons in
+  captioned groups. Hover a button for what it does and its shortcut. The
+  Home tab fits a 1280-pixel-wide window; a narrower one scrolls the
+  ribbon sideways.
+  - **Home**: Clipboard · Build station · Path programming · Freehand
+    (icons: Select, Box select, Move, Rotate, Place target, World/Local,
+    Snap) · Program (Synchronize to RAPID, **Reach check**, Run, Export .tar).
+  - **Geometry**: Create (with **Export STL/OBJ**) · Modify · Snap ·
+    **Measure** (the Measure tool, D).
+  - **Simulation**: Run · Check (**Reach check**, Tool collisions,
+    Optimize) · Trace and record.
+  - **Controller**: Virtual controller · Execution · Transfer · Tools.
+  - **Code**: Program · Edit · Transfer (Export, **Open module…**, **Save
+    module as…**).
+  - **View**: **Theme** (Dark, Light, High contrast, each shown as a small
+    picture) · **Accent colour** · **Size** (Larger, Smaller, back to
+    100 %) · **Panels** (Browser, Properties, **Reset layout**) · **3D view**
+    (**Gradient** background on or off, **Fit**, **Orthographic**, display
+    modes, views) · **Lines** (Thin / Normal / Bold / Heavy, the colour
+    set, Outline, Behind solids, More…) · **Overlays**
+    (Targets, Paths, Work objects, Grid, **Reach envelope**, **Follow robot**) ·
+    Settings (Preferences, Shortcuts).
+  Choosing a tab brings up the panels that go with it: Home the Program
+  panel, Geometry the Geometry panel and the Station browser, Simulation
+  the Simulation panel, Controller the controller panel, Code the editor
+  in place of the 3D view.
+- **Dockable panels & independent windows**: every workbench section
+  (**Paths & targets**, **Station**, **Properties**, **Geometry**,
+  **Program**, **Simulation**, **Robot**, **Controller**) has an **Undock**
+  button and a **`...`** dock menu in its header bar. Dock any section to
+  **Left**, **Right**, or **Bottom**, or pop it out into **its own
+  independent OS window** (drag onto another monitor, resize freely, and
+  click **Dock left / right / bottom** or close the window to dock it back).
+  Side panes keep your exact dragged width and never move on their own when
+  resizing the main window; **View ▸ Panels ▸ Reset layout** restores the
+  default layout.
+- **Multi-edge paths & per-edge module instructions** (**Program ▸ From
+  edges** / `P`): switch between **Single edge** (straight or circular arc)
+  and **Face loop**, leave **Keep adding edges** on to pick multiple edges
+  into **one single path** (numbered `#1`, `#2`, … in 3D and in the **Picked
+  edges** list). Click any picked edge to edit **its own** Lead-in, Lead-out,
+  Overlap, Approach, Depart, Direction, Approximation, Offsets, Speeds/Zones,
+  and **Module instructions & calls** — pick a procedure from any module in
+  the backup (or station paths) or type any RAPID instruction and attach it
+  to **Before approach**, **After approach**, **Before lead-in**, **After
+  lead-in**, **Before lead-out**, **After lead-out**, or **After depart**.
+  Use **Apply to all** to copy one edge's settings to every picked edge.
+- **Browser** (left): two tabs — **Paths & targets** and **Station** —
+  each with a live **search filter** and **Expand all (`+`) / Collapse all
+  (`−`)** buttons. Empty paths, empty routines, empty work objects and empty
+  sections omit the disclosure triangle so you see at a glance what has
+  children.
+  - **Paths & targets** (station): `main (Program)` contains the paths called
+    from `main` with nested `PathCall` sub-paths indented inside their parent
+    path (with move count and path length badges in `mm` / `m`), `Other
+    paths` for uncalled paths, and collapsible work objects under `Targets`.
+    Right-click a path for Simulate, Rename, Reverse, **Orient along path**,
+    Align, Repeat, Duplicate, Delete.
+  - **Paths & targets** (backup): switch between **Call tree** (entry
+    routines like `main` with called procedures nested recursively inside
+    their parent, plus path length badges) and **By module**, with
+    collapsible work objects under `Targets`.
+  - **Station**: collapsible sections for the robot, parts, work objects, and
+    targets. Tick boxes hide and show things; right-click an entry for Fit /
+    Delete; double-click fits it.
+- **Properties** (right): what is selected. For a part: **Placement**
+  (X/Y/Z and rotations Rz, Ry, Rx; dragging a number moves it live),
+  **Size** (its extent, **Scale by** with **Apply**, and unit presets
+  ×25.4 (in), ×1000 (m), ×10 (cm), ×0.001 for a file read in the wrong
+  unit), **Display** (mode, colour, opacity), Fit selected, Delete. For a
+  station target: its frame, how many program rows use it, its pose
+  editor, **Tool orientation & standoff** (**Flip Z (180°)**, **Spin Z**
+  `-90°`/`-15°`/`+15°`/`+90°`, and **Shift tool Z** in mm along the target's
+  own local Z axis), **Move robot here**. When multiple items are selected
+  (via **Box select** or **Ctrl+click**), Properties offers bulk **Move by
+  offset**, bulk **Flip Z / Spin Z / Local tool-Z shift**, **Create path
+  from targets** (with optional **Sort by nearest neighbor**), bulk **Move
+  speed / zone / MoveJ / MoveL**, and bulk **3D shape display mode** — all
+  in one undo step. Without a backup the panel has
+  **Properties**, **Geometry** (make and place parts), **Program** (Paths, From edges, Optimize, RAPID), **Simulation** (run, tool collisions, last run) and **Robot** (jog); with one it has Properties, Geometry, Program (Paths, From edges, Optimize, RAPID, Backup), Simulation (Run, I/O), and Robot.
+- **Status bar**: the last message, what is selected, the tool and axes,
+  and the snap steps.
+- **Selection bar & box selection**: the floating bar at the top of the
+  3D view sets the **Selection mode** (**All**, **3D shapes**, **Targets**,
+  **Paths**; shortcut `M` cycles modes) so clicking, hovering and
+  box-selecting only pick that kind of entity. Use **Box select (`B`)** and
+  left-drag — or hold **Ctrl+left-drag** in the Select tool — to select a
+  set of targets, paths or 3D shapes at once (left-to-right selects items
+  enclosed in the box; right-to-left selects items crossing the box;
+  **Shift** adds, **Alt** removes). **Ctrl+click** toggles individual
+  items. In Box select mode, right-drag orbits and middle-drag pans.
+- **Station file vs robot program**: **Save station (`Ctrl+S`)** and **Save
+  station as… (`Ctrl+Shift+S`)** always save the `.ostation` station file
+  (3D parts, robot setup, targets, paths, and — when a controller backup is
+  open — a reference to that backup plus any unsaved RAPID edits).
+  Exporting the robot's program or controller backup (`.tar`, backup
+  folder, or `.mod` modules) is always a separate action (**File ▸ Export
+  robot backup…** / **Export program (.tar)…** or **Home ▸ Program ▸
+  Export**).
+- **Camera**: left-drag orbits, right-drag, middle-drag or Shift+drag
+  pans, the wheel zooms toward the pointer. The view turns about the point
+  of the part you start the drag on (a small ring marks it), so what you
+  look at stays put. The axis triad in the corner shows the world axes;
+  click X, Y or Z to look along it.
+- **Other mouse modes** (**Edit ▸ Preferences ▸ Mouse**, or the command
+  `settings.navigation`), for hands used to another program:
+
+  | Mode | Turn | Pan | Zoom (besides the wheel) | Box select |
+  |---|---|---|---|---|
+  | **Standard** (default) | left-drag | right- or middle-drag, Shift+left | — | Ctrl+left-drag |
+  | **Middle button turns (SolidWorks style)** | middle-drag | Ctrl+middle | Shift+middle | left-drag |
+  | **Ctrl and Ctrl+Shift with the left button** | Ctrl+Shift+left | Ctrl+left (or middle) | Ctrl+right | left-drag |
+  | **Middle button turns, Shift+middle pans** | middle-drag | Shift+middle | Ctrl+middle | left-drag |
+  | **Alt with the mouse buttons** | Alt+left | Alt+middle (or middle) | Alt+right | left-drag |
+
+  Also there: **Turn about the point under the pointer** (off: about the
+  view's centre), **Zoom toward the pointer** (off: toward the centre) and
+  **Wheel zooms the other way**. The bar at the bottom of the 3D view
+  says what each button does in the chosen mode. A click still selects
+  and a right-click still opens the menu in every mode.
+- **Hover**: the part or station target under the pointer lights up blue
+  and its name follows the pointer, so you see what a click will select.
+- **Right-click in the 3D view** selects what is under the pointer (a
+  right-drag still pans) and opens its menu:
+  - a part: Move / Rotate / Scale, Fit selected, **Display** (its own
+    mode), **Hide**, **Show only this** (keeps the robot and work
+    objects), Delete;
+  - a station target: Move / Rotate, **Move the robot here**, Fit
+    selected, Delete;
+  - a backup's target or work object: Move / Rotate, Fit selected;
+  - empty space: Fit all, **Views**, Import part…, Place target.
+  When anything is hidden, every menu also offers **Show everything**.
+  The entries show their shortcuts and do what the shortcut does.
+- **Open recent** (File menu) lists the last ten backups, stations and
+  parts you opened, saved or imported, newest first; hover an entry for
+  its full path. A file that has gone is taken off the list when you
+  pick it. The list is kept in your settings folder (Windows
+  `%APPDATA%\OpenStation\recent.txt`, macOS `~/Library/Application
+  Support/OpenStation/recent.txt`, Linux `~/.config/openstation/recent.txt`);
+  **Clear the list** empties it.
+
+### Moving, rotating and scaling things (the gizmo)
+
+1. Select something: click it in the 3D view or in the Browser — a part,
+   a station target, or (with a backup open) a target or work object of
+   the backup.
+2. Pick a tool: **Move (W)**, **Rotate (E)** or **Scale (R)**. Handles
+   appear on the selection:
+   - Move: drag an **arrow** along its axis, a **square** to move in its
+     plane, the **centre circle** to move in the screen plane.
+   - Rotate: drag a coloured **ring** to turn about its axis, the outer
+     grey ring to turn about your line of sight.
+   - Scale (parts only): drag a **box** to stretch along that axis, the
+     **centre square** to scale evenly.
+   The handle under the pointer turns yellow; while you drag, the amount
+   ("by [96.2, 0.0, 0.0] mm", "by 15° about Z", "× 1.5") follows the
+   pointer.
+3. **Snap** (S, or the toolbar button) makes drags go in steps — 10 mm and
+   15° unless you change them in the toolbar. Holding **Ctrl** while
+   dragging does the opposite of the current setting.
+4. **World / Local** (X) switches the handles between the world's axes
+   and the object's own. Scale always uses the object's own axes.
+5. **Esc** during a drag puts it back; releasing applies it.
+
+A backup's target or work object shows a ghost while you drag and is
+written into the program text when you release — the same minimal patch
+as typing the numbers in Properties, so the program is rebuilt and
+checked, a change that would break the build is refused, and the change
+report lists it. Robot parts cannot be dragged (the robot's setup places
+them), nor can a target whose value is computed rather than written as
+numbers, nor a work object the robot holds; the status line says why.
+
+Scaling builds a new mesh for the part. Exact hole circles from a STEP
+file survive uniform scaling and scaling that keeps their plane round; the
+status line says how many became ellipses otherwise (those no longer
+snap with **Circle centre**).
+
+### Undo and redo
+
+**Ctrl+Z** undoes the last change, whatever made it: a drag, a typed
+value, an import, a placed or deleted target or part, or any edit of an
+opened backup — one history, in the order things happened. **Ctrl+Y** (or
+Ctrl+Shift+Z) redoes. The Edit menu names what Undo and Redo will do.
+Dragging a number field counts as one step. **Delete** removes the
+selected part or station target; a target that program rows still use is
+kept (remove the rows first), and robot parts are never deleted.
+
+### Copy, cut, paste and duplicate
+
+**Ctrl+C**, **Ctrl+X**, **Ctrl+V** and **Ctrl+D** (also in the Edit
+menu, the ribbon's **Home ▸ Clipboard** group and every right-click menu)
+work on what you picked last:
+
+- a **part** (or fixture, obstacle, work object): pasted at the same place
+  as `Plate_2`, `Plate_3`, … and selected, ready to move with W; from
+  another station it brings its geometry along;
+- a **target**: pasted in its work object as `Target_10_2`;
+- a **path** (click its name in Paths & targets): pasted after it as
+  `Path_10_2`, sharing its targets; pasted into another station it brings
+  its targets along (same world poses, in a work object of the same name
+  when there is one). **Duplicate** (Ctrl+D, or **Duplicate…** in the
+  path's right-click menu) asks first: **To new targets (copies)** — every
+  target copied at the same place with its own name, so the copy can be
+  moved or retaught on its own — or **To the same targets (shared)** —
+  the copy goes to the original's targets, and changing one changes both.
+  The same with a backup open (new targets are new robtargets in the
+  routine's module; the copy is not called anywhere until you call it);
+- **moves and calls** (click a move in the tree or the path editor;
+  Ctrl+click and Shift+click pick several, **Ctrl+A** picks every move of
+  the path): pasted after what you picked, or at the end of a picked path;
+- with a backup open, its **moves**, a **routine** or a **target** are
+  copied as their RAPID text and pasted as text: moves after the picked
+  move, a routine after the picked routine (renamed `Seam_1_2` when its
+  name is taken), a target declaration into the same module.
+
+Every paste is one undo step. A paste into a backup is checked like every
+other edit: when the program would no longer build, nothing changes and
+the status line says why.
+
+What you copy also goes to the **system clipboard** as text — RAPID for
+targets (`CONST robtarget …`), paths (`PROC … ENDPROC`) and moves — so it
+pastes into Notepad, an e-mail or RobotStudio. RAPID copied in another
+program pastes into an opened backup's path (Ctrl+V with a move or routine
+picked). Text fields (the Code tab's editor, names, numbers) copy and
+paste with other programs too. On Windows this uses the Windows clipboard
+directly; on macOS and Linux copy and paste work inside OpenStation only
+**[UNVERIFIED]** (no such machine here).
+
+### Unsaved work, autosave and recovery
+
+- The title bar shows `*` while there are unsaved changes.
+- **Quit**, **New station**, opening another station or backup, **Sample
+  cell** and **Close backup** ask first: **Save** (a station is saved; a
+  backup is written as a `.tar` you choose), **Don't save**, or **Cancel**.
+- While a station has unsaved changes, a copy of it is written every two
+  minutes to `autosave` in your settings folder. Saving, or leaving with
+  Don't save, removes the copy.
+- If OpenStation did not end normally (a crash, a power cut), the next
+  start offers **Open the copy**, **Throw it away** or **Not now**. The
+  recovered station opens as "Recovered station", unsaved: press Ctrl+S to
+  keep it.
+- A backup's edits are not autosaved: write the backup (Export tab) to
+  keep them.
+
+### Keyboard shortcuts
+
+**F1** shows them all. The main ones:
+
+| Keys | Does |
+|---|---|
+| Q / W / E / R / T / P | Select / Move / Rotate / Scale / Place target / Edges (path from edges) tool |
+| Ctrl+N | New station (choose the robot) |
+| X | World or Local axes for the gizmo |
+| S | Snap to steps on or off |
+| Ctrl+Z, Ctrl+Y (Ctrl+Shift+Z) | Undo, Redo |
+| Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+D | Copy, cut, paste, duplicate what you picked |
+| Ctrl+A | Pick every move of the selected path or routine |
+| Delete, Esc | Delete the selection; cancel a drag or clear the selection |
+| F2 | Rename what is selected: one thing in place in the tree (Enter, Tab to the next, Esc), several in the Rename window; every use follows |
+| Home, F | Fit everything, fit the selection |
+| D | The Measure tool (Esc clears the measurement, a second Esc closes it); its own keys below |
+| 1 / 3 / 7 / 0 | Front / Right / Top / Isometric view (Ctrl+1/3/7: Back / Left / Bottom) |
+| 5 | Orthographic view on or off (parallel projection, no perspective) |
+| Ctrl+Shift+K | Program a plate: the next click on a plate's face makes its program |
+| F5, Space, Shift+F5 | Run the simulation, play/pause, rewind |
+| Ctrl+K | Auto-configure the selected routine (opened backup) |
+| Ctrl+M | The Move window: typed offsets, pose in any frame, nudges, tool axis, align (with a preview) |
+| Ctrl+Shift+G | Align the selection (a part, path, routine or everything selected) to a frame |
+| Shift+click, Ctrl+click | In a tree: select a range of rows; add or remove one row |
+| Ctrl+` | The Command line (the OpenStation API typed) |
+| Ctrl+Shift+P | Repeat path (nest / multiply), station path or backup routine |
+| Ctrl+Shift+Y, Ctrl+Shift+U | Synchronize to RAPID (station to code), to station (code to station) |
+| Ctrl+O, Ctrl+Shift+O, Ctrl+I | Open, open a backup folder, import a part |
+| Ctrl+S, Ctrl+Shift+S, Ctrl+Q | Save, save as, quit |
+
+Shortcuts do nothing while you are typing in a text field.
+
+### Right-click: everything a thing can do, where it is
+
+Every kind of thing has **one** right-click menu, the same wherever you
+click it — the station's Paths & targets tree, a backup's tree, the
+Browser, the 3D view:
+
+- **a path** (a backup's routine): Simulate this path; Speed / Zone /
+  Type of every move; Move / rotate…; Align to a frame…; Reverse; **Repeat
+  path (nest)…**; Orient along path (station); Reach check (station) or
+  Auto-configure routine (backup); Optimize tool orientation…; Called from
+  main (station); **Select its targets**; Cut, Copy, Paste,
+  **Duplicate…**; **Rename…** (several: **Rename 3…**), **Rename
+  targets…**; Earlier / Later in main (station); **Delete…** (asks about
+  its calls and targets, see below);
+- **a move**: its Speed, Zone and Type (MoveJ / MoveL); Move the robot to
+  its target; Cut, Copy, Paste, Duplicate; **Rename its target…**
+  (several: **Rename the targets of 4 moves…**); then the tree's own
+  Move up / down, a section's speed, join / split arcs, Remove;
+- **a target**: Move / rotate…; Align to a frame…; Flip Z; Spin Z ▸
+  ±45 / ±90 / 180°; Along tool Z ▸ ±1 / 10 / 50 mm; Move the robot here;
+  Configurations… (backup) or Add to the path ▸ MoveJ / MoveL and Reach
+  check (station); Create path from targets (several); **Select paths
+  using it**, **Select moves using it**; Copy, Duplicate; **Rename…**;
+  **Delete…** (asks about the moves that use it);
+- **a work object**: Move / rotate…, Align… (station); Create target…;
+  Select its targets; Work object from 3 points…; **Rename…**, **Rename
+  its targets…**; Delete (station);
+- **a part**: Move / rotate…; Align…; Fit in view; Program a plate…;
+  Path from edges…; Export STL/OBJ; Copy, Duplicate; **Rename…**; Delete
+  (the 3D view adds Display ▸, Hide and Show only, and there Program a
+  plate… programs the face you right-clicked);
+- **a backup's module**: Open in the RAPID editor; New path in this
+  module.
+
+**Several selected:** right-click one of them and the menu acts on all
+the selected things of its kind (the first line says how many) — for
+example Speed ▸ v500 on twelve selected moves sets all twelve, Spin Z ▸
++90° turns every selected target. With a mixed selection the 3D view's
+menu offers what they share (Move / rotate…, Align…, Fit, Copy, Delete).
+
+**Properties of several:** with several things selected the Properties
+tab shows what they share, "(mixed)" where they differ, and changes all
+of them at once (one undo step) — **Rename 3…** renames them all (see
+Renaming below); the **moves'** speed, zone and type
+(also every move of the selected paths); the **targets'** Flip Z, Spin,
+Along tool Z and — in a backup — one **configuration** (cf1, cf4, cf6,
+cfx) for all; the **paths'** Called from main, Reverse each,
+Duplicate…, Repeat… (one path), Delete; the **parts'** display. **Select
+its targets** (a path's menu) and **Select its targets** (a work
+object's) make exactly this selection, as a box selection does.
+
+**One thing selected:** Properties is a card — its kind and name with
+**Rename…** at the top, then a short table of what it is (a backup
+target: declared in, used by, work object · tool, configuration, reach,
+a CAD hole it sits on), then its actions. Less used parts (the
+configuration list, holes, display) start closed; their header says what
+is inside.
+
+**Dragging several:** select several paths (or targets, or moves) in a
+tree and drag one of them: all of them go. Onto a path they are called
+(paths, in the order of the tree; a path never calls itself) or added as
+moves (targets); onto a move they go before it; Ctrl while dropping
+copies moves instead of moving them. One undo step; a backup's in one
+edit.
+
+### Deleting: what goes with it
+
+**A path that is called** (by main or by another path) asks before it
+goes: three ticks — **Remove its calls** (main, Path_20 …), **Delete the
+path**, **Delete its own targets** (those no other path, and nothing else
+in the program, uses; targets shared with other paths always stay). Untick
+"Delete the path" to only take it out of main and the other paths. A path
+cannot go while its calls stay (the window says so). **Targets that
+moves use** ask: delete them **with those moves**, or **only the unused
+ones**. Each answer is one undo step; in a backup one edit and one build,
+however many targets, moves or routines (50 targets with their moves: a
+twentieth of a second in the optimized build).
+
+### Renaming: in place, many at once, with their targets
+
+**In place, in any tree** (as in a file list): click a row to select it,
+then click its **name** once more after a moment, or press **F2**. The
+name turns into a field with all of it selected:
+
+- **Enter** renames; a click elsewhere renames too (when the name is
+  good); **Esc** leaves it as it was (and nothing else: the selection and
+  the tool stay).
+- **Tab** renames and goes on to the next row of the same kind — the next
+  path, the next move, the next target in that work object — already
+  open for typing; **Shift+Tab** the one before. A path's moves (or a work
+  object's targets) are renamed one after another without the mouse.
+- What is wrong with the name shows under the field in red while you
+  type (not a RAPID name, a word RAPID reserves such as `ENDPROC`, the
+  name of a RAPID instruction, function or data type such as `MoveL` —
+  OpenStation keeps those for them —, already used, `main`); Enter waits
+  for a good one.
+- A double-click still opens or fits as before: the second click must
+  come later than a double-click would (the system's double-click time),
+  and any other click in between cancels it.
+
+This works on a station's paths (also where they are called), moves,
+targets and work objects, the Browser's parts, work objects and targets,
+and a backup's routines (also as calls under main), moves, targets and
+work objects. **A move is renamed by its target's name** — a RAPID move
+instruction has no name of its own, it is `MoveL <target>, …` — so
+renaming the move renames that target in every move that goes to it.
+`main` keeps its name (the program starts there).
+
+**Many at once: the Rename window.** With several things selected, **F2**,
+**Rename 3…** in the menu or in Properties opens it (one thing: Rename…
+in its menu or card, or F2 when its row is not on screen). It numbers in
+the order the tree shows them:
+
+- **Name**: the new names, from a template with tokens (the **{…}** menu
+  inserts them): `{name}` the name now, `{num}` the digits it ends with
+  (`Target_120` gives `120`), `{n}` a counter (**Number from** … **by** …,
+  **digits** pads it: `{n:3}` gives `010`), `{path}` the path it belongs
+  to, `{wobj}` a target's work object. **Presets**: `{path}_{n}`,
+  `Target_{n}` (10, 20, …), `p{num}`, `Path_{n:2}`, …
+- **Before** / **After**: text put in front of / after every name;
+  **Find** / **Replace with** (capitals ignored unless **Same capitals**).
+- **Their targets** (when paths or routines are among them): also rename
+  every target their moves go to, in the order the moves use them, with
+  their own template (`{path}_{n}` from 10 by 10 by default — `{path}` is
+  the path's new name), **Count again in each path**. Untick **Rename the
+  paths themselves** to rename only their targets (**Rename targets…** in
+  a path's menu opens the window this way). A target two of the paths use
+  is renamed once, with the first.
+- **Preview**: every old and new name before anything changes; a row
+  says what is wrong with its name (in red; Rename waits until none is)
+  or which other paths use that target too (their moves follow).
+- **Rename 12**: one undo step for all of them; a backup's in one edit
+  and one build (1 200 targets in about a second in the debug build).
+  Names can swap (A to B and B to A at once).
+
+Every use follows: main's and other paths' calls, the moves to a target;
+in a backup every module's mention (whole words only, comments and
+strings left alone).
+
+The command does all of it: `rename name=Seam_1 to=SeamFront`;
+`rename name=Cut_1,Cut_2 to=Cut_2,Cut_1` (a swap);
+`rename name=@sel template=Cut_{n:2} targets={path}_{n} tstart=10
+tstep=10`; `rename name=path:Seam_1 template=p{n} start=10 step=10` (a
+path's targets); `rename name=Seam_1:1-4 template={path}_{n}` (moves: their
+targets); `rename name=wobj:wTable prefix=t_`; `rename name=Target_*
+find=Target replace=p`; add `dry=true` to see every old and new name
+(and what is wrong) without renaming.
+
+### Copy and paste anywhere
+
+Copy (Ctrl+C) takes what is selected: parts, targets, paths (several),
+moves of a path, or in a backup its targets (several), a routine or
+moves. **Paste (Ctrl+V)** opens the Paste window (Enter pastes, Esc
+closes; it remembers your last answer):
+
+- **Targets** (paths and moves): **to new targets** (copies) or **to the
+  same targets** (shared — then it stays where it was).
+- **Where it goes**: **where it was**; **from one frame onto another** —
+  it sits on the second frame as it sat on the first (copy a path from
+  one plate's work object, paste it onto the next; in a station the new
+  targets go into that work object; in a backup the targets' values move
+  and the moves keep the work object they name); or **moved by an
+  offset** (X, Y, Z mm and Rx, Ry, Rz °) along the axes of a frame you
+  choose.
+
+A backup's instruction lines paste straight after the picked move; RAPID
+copied in another program pastes into a backup as before.
+
+### Numbers: type arithmetic
+
+Every number field takes arithmetic as well as a number: `100+25`,
+`(400-12)/2`, `3*45`, `-2^2`, `90°`, `25mm+5mm`, `sqrt(2)*50`,
+`cos(60)` (angles in degrees), `max(3, 9, 4)`, `pi`. Press Enter (or
+leave the field) and it becomes the value. Something that is not a
+number (`1/0`, `abc`) leaves the field as it was. Commands take the same
+arithmetic (`dx=100/3`).
+
+### Work in the background, with a progress bar
+
+Long work runs on its own while the window stays usable (the 3D view
+turns, the trees scroll): opening a backup, importing a part, and edits
+of a backup's many targets or moves (turning, moving, aligning, a
+configuration for all, speed/zone of many moves, Repeat, Duplicate,
+Reverse, deleting — every command that edits a backup). The status bar
+shows each with what it is doing, a
+progress bar (a percentage when it can count, else moving) and
+**Cancel** (it stops at its next step; nothing changes then). A backup
+edit runs on a copy of the backup and takes its place when done; other
+edits of the backup wait for it ("Wait for … to finish"). Turning 1200
+targets of a backup is one edit and one rebuild of its program (well
+under a second here), where it used to be one rebuild per target.
+
+### The Command line and the OpenStation API
+
+Everything the windows change is a **command** of the OpenStation API,
+with a text form: `moves.set moves=Seam_1:2-5 speed=v500`,
+`target.spin targets=@sel deg=90`, `path.repeat path=Seam_1 count_a=3
+step_a=0,150,0`, `align objects=Plate to=wTable flip=true`. The
+**Command line** (View ▸ Panels ▸ Commands, or **Ctrl+`**) shows every
+command your clicks ran, so you can repeat or adapt it, and runs what
+you type:
+
+- **help** lists the commands; `help name=path.repeat` shows one with
+  its arguments. **Tab** completes command names and argument keys;
+  **Up/Down** recall earlier lines; several commands on a line are
+  separated by `;`.
+- Names are the station's (targets, paths, parts, work objects) or, with
+  a backup open, the backup's (its targets, routines, work objects). A
+  list is comma separated; `*` matches anything (`p*`), `@sel` is what is
+  selected, `@all` everything, `path:Seam_1` the targets a path goes to,
+  `wobj:wTable` the targets in a work object. Moves are `Path:3`,
+  `Path:2-5,8`, `Path:*`. Paths and moves also take `using:pEdge` (those
+  with a move to or through it; `using:@sel`, `using:p*`).
+- Lists everywhere a list makes sense: `path.call from=main
+  to=Cut_1,Cut_2,Cut_3` (all, in order), `path.add path=Seam_1
+  target=p1,p2,p3` (one move each; `before=Seam_1:2` / `after=…`, or
+  `step=` in a station), `steps.move path=… steps=1-3 to=… copy=yes`
+  (a station path's steps), `moves.move moves=Seam_1:2-4 to=Other
+  before=Other:1 copy=yes`, `copy paths=A,B` then `paste` (several
+  routines of a backup).
+- Recently added: `rename` for many at once (`template=` `{name}`
+  `{num}` `{n}` `{n:3}` `{path}` `{wobj}`, `prefix=` `suffix=` `find=`
+  `replace=` `case=`, `start=` `step=` `digits=`, `targets=` `tstart=`
+  `tstep=` `tdigits=` `each=`, `to=A,B,C`, `dry=true`), `path.repeat …
+  skip=a:b,…`,
+  `settings.navigation mode=standard|cad|ctrl|middle|alt
+  pivot=pointer|centre zoom=pointer|centre invert=yes|no`; before that
+  `copy`, `paste` (`targets=new|same`, `from=` `to=`, `d=` `r=`
+  `frame=`), `path.delete … calls=yes targets=yes`, `path.uncall`,
+  `target.delete … moves=yes`, `plate.program` (`part=`, `point=`
+  `normal=`, `template=`, `x=path|+x|-x|+y|-y|robot|away`, `lead=`,
+  `side=`, `spin=`).
+- A command that needs one thing (`robot.to target=…`) refuses a list
+  that names several, rather than taking the first.
+- **list** (`what=targets|paths|moves|parts|workobjects|modules`) and
+  **get** (`name=…`: position, angles and quaternion) answer questions.
+- `run path=file.oscmd` runs a file of commands (one per line, `#`
+  comments), stopping at the first that fails.
+- The window's own commands run by their shortcut ids (`view.top`,
+  `edit.move_window`; `ui.` in front when a command has the same name).
+- Every command that changes something is one undo step.
+
+Without a window: `openstation-app --script file.oscmd` runs a file,
+`openstation-app --exec "station.new; target.create name=a at=1500,0,800;
+list what=targets"` runs commands given on the line. Each prints what it
+did; the exit code is 0 when all ran, 1 at the first that failed (the
+line is named). Rust programs use `openstation_app::api::run` the same
+way.
+
+### Other programs: the OpenStation API on this computer
+
+**Edit ▸ Preferences ▸ Automation ▸ Let programs on this computer control
+OpenStation** lets a Python script (or any program) send the same
+commands to the open window and read the answers — build a cell from a
+spreadsheet, program twenty plates in a loop, check a program every night.
+It is **off** until you tick it. It listens only on this computer
+(127.0.0.1, port 47815 unless you change it) and only to a program that
+first sends the key OpenStation writes to `api.txt` beside its settings
+(`%APPDATA%\OpenStation` on Windows) — another user, or a web page in a
+browser, cannot use it. **Copy a Python example** puts a ready program on
+the clipboard; `scripts/openstation_client.py` is a complete client:
+
+    python scripts/openstation_client.py "list what=paths" "plate.program part=Plate x=robot"
+
+or, in your own Python:
+
+    from openstation_client import OpenStation
+    with OpenStation() as os_:
+        os_.run("target.create name=p1 at=1500,0,800")
+        print(os_.run("list what=targets")["rows"])
+
+Each command runs in the window as if typed in the Command line (it
+shows there, one undo step) and answers one JSON line: `ok`, `message`,
+`rows`. Without a window, `openstation-app --serve` serves the API on an
+empty station (Ctrl+C stops it).
+
+### The assistant
+
+OpenStation has its own AI assistant. Ask it, for example, "put Path_10
+on the table, 50 mm above its top, then check it". It looks at the
+station, makes the change the way your mode allows, and says what it did.
+It works with the AI provider you choose: Anthropic (Claude), OpenAI,
+Google Gemini, a model on this computer (Ollama, LM Studio), OpenRouter,
+or any OpenAI-compatible server.
+
+**1. Set up a provider.** Edit ▸ Preferences ▸ **AI providers**:
+1. Under *Add a provider*, pick one and click **Add**.
+2. If it needs a key, paste it and click **Keep the key**.
+   - The key goes into Windows Credential Manager.
+   - It is never written into the settings, stations, chats or logs.
+3. Click **Test**. It sends one tiny request and tells you whether the
+   provider answered.
+
+Notes on the providers:
+- The models on this computer (Ollama, LM Studio) need no key, and
+  nothing leaves the computer.
+- *Anthropic (Claude), Console sign-in with ant* uses Anthropic's `ant`
+  program instead of a key. Sign in once with `ant auth login`.
+- The dot in front of a provider marks the one new chats use.
+
+**2. Open the Assistant.** Press **Ctrl+L**, or go to the **AI** ribbon
+tab and click **Assistant**. It opens beside the other panels.
+
+**3. Ask.** Type, then press **Enter** (**Shift+Enter** starts a new line).
+- `@` followed by a name describes that thing to the assistant, for
+  example `@Path_10` or `@Table`. The panel offers the names as you type.
+  `@sel` means what is selected.
+- The answer appears as it is written. **Thinking** opens the
+  assistant's reasoning summary.
+- Each command it runs is shown with its result. It also appears in the
+  Command line.
+- **Stop** ends the answer at once. Commands it had not run yet are not
+  run.
+
+**What it may change** (Plan / Ask / Auto, above the chat):
+
+| Mode | What happens |
+|---|---|
+| **Plan** | It reads and proposes. Nothing changes. |
+| **Ask** (the default) | Every change waits for you on an **AI request** card in the 3D view, with Apply and Skip. Where things end up is drawn first. |
+| **Auto** | Changes go straight in, one undo step each. |
+
+In every mode, opening, saving, importing, a new station and the exports
+ask first. Undo takes back any change the assistant made.
+
+**Context and cost.** The line under the mode shows how full the
+assistant's memory of this chat is (its *context*), the tokens used and,
+when the model's price is known, what the chat has cost. Point at the bar
+to see what takes the space.
+- **Compact** summarizes the chat now to free the context. When the
+  context passes 80 % (Preferences), it summarizes by itself.
+- A summary keeps your last two requests and the answers since, word for
+  word, and every pinned note.
+- Right-click a message for:
+  - **Copy**;
+  - **Pin (kept through summaries)**;
+  - **Leave out of the next summary**.
+
+**Budgets.** In Preferences ▸ AI providers ▸ *Budget*, set dollars per
+chat, per day and per month (0 means no limit).
+- Near the budget (80 %), the panel warns.
+- At the budget, a **Budget reached** card asks before anything more is
+  sent: **Go on** for this chat, or **Stop**.
+- **Show what was spent** (or `ai.usage path=usage.csv`) gives today's
+  and this month's tokens and dollars.
+- Prices are a dated table, in US dollars per million tokens. See it with
+  `ai.prices`. To change it, run `ai.prices path=prices.json`, edit the
+  file, and keep it beside the settings.
+
+**Chats** lists your earlier chats. Open one to go on with it.
+**AI ▸ Export chat…** saves the open one as Markdown or JSON.
+
+**From the Command line.** Everything above is a command:
+
+| Command | What it does |
+|---|---|
+| `ai.provider.add preset=ollama` | Sets up a provider. `ai.provider.list` lists them and the presets. |
+| `ai.key provider=anthropic key=…` | Keeps a key. It shows as `key=••••`. |
+| `ai.mode mode=plan` | Chooses what the assistant may change. |
+| `ai.ask text="…"` | Asks the assistant. |
+| `ai.compact focus="the offsets"` | Summarizes the chat now. |
+| `ai.pin text="…"` | Pins a note to the chat. |
+| `ai.stop` | Stops the assistant. |
+| `ai.budget day_usd=5` | Sets a budget. |
+
+Without a window, `ai.ask` runs the whole exchange and prints it. There,
+Ask works as Plan, because nobody is there to approve.
+### AI applications: Claude Code, Claude Desktop, VS Code, Codex, Cursor (MCP)
+
+AI applications that speak MCP (the Model Context Protocol) can work in
+the station you have open. Ask them, for example, "put Path_10 on the
+table, 50 mm above it, and show me the RAPID". They read the station,
+ask you when something is unclear, and show each change before it is
+made.
+
+**1. Switch it on.** Edit ▸ Preferences ▸ **AI applications (MCP)** ▸
+*Let AI applications on this computer work in OpenStation*.
+- It is **off** until you tick it.
+- It uses the local API's port and key. Only programs of your user on
+  this computer can connect.
+- The status bar shows **MCP on**, then the name of the last application
+  that called.
+
+**2. Choose what they may do** (*Their changes*):
+
+| Mode | What happens |
+|---|---|
+| **Plan** | They read and propose. Nothing changes. |
+| **Ask** (the default) | Every change waits for you on an **AI request** card in the 3D view, with Apply and Skip. |
+| **Auto** | Changes go straight in, one undo step each. |
+
+The card says what changes (for example "4 targets move by (150.0,
+100.0, 40.0) mm"). Where things end up is drawn in the 3D view. A box on
+the card lets one application's changes through without asking until
+OpenStation closes. In every mode, opening, saving, importing, a new
+station and the exports ask first.
+
+**3. Add OpenStation to the application.** In Preferences, click it under
+*Add OpenStation to*:
+
+| Application | What to do |
+|---|---|
+| Claude Code | Run the command shown in a terminal: `claude mcp add --transport stdio --scope user openstation -- "…\openstation-app.exe" --mcp` |
+| Claude Desktop | **Write its settings** (click twice to confirm), or copy the entry into `claude_desktop_config.json` |
+| OpenAI Codex | **Write its settings**, or copy into `~/.codex/config.toml` |
+| Cursor | Copy the entry into Cursor's MCP settings yourself |
+
+**Microsoft Copilot** has its own row. Microsoft 365 Copilot and Copilot Studio are not in it: they connect only to MCP servers on the internet, and OpenStation's stays on this computer.
+
+| Microsoft Copilot | What to do |
+|---|---|
+| GitHub Copilot (VS Code, CLI) | **Write its settings**, or copy into `~/.copilot/mcp-config.json` |
+| Visual Studio (GitHub Copilot) | Visual Studio 2026, or 2022 version 17.14 or later. **Write its settings**, or copy into `%USERPROFILE%\.mcp.json` |
+| Windows agents (on-device registry) | Windows' own registry of MCP servers, used by GitHub Copilot in Visual Studio and VS Code and by Windows' own connectors. It needs Windows build 26220.7262 or later, in preview. **Write its settings** writes OpenStation's manifest and runs `odr.exe mcp add`. OpenStation is not an MSIX package, so Windows runs it only with Settings > System > Advanced > AI components > *Reduce protections for agent connectors* on. |
+
+Restart the application afterwards. The command line does the same:
+`mcp.setup client=claude-desktop` shows the entry, and
+`mcp.setup client=claude-desktop write=true` writes it.
+
+**What the applications get**
+- **Every OpenStation command as a tool**: `overview`, `find`,
+  `describe`, `align`, `move`, `target_create`, `path_add`, `simulate`,
+  `reach_check`, `rapid_read` and the rest.
+- **`view`**: a picture of the 3D view, so they can check their work.
+- **A guide** to units, frames and moving programs.
+- **Workflows**: put a program on a fixture, program a plate, check
+  reach, write a program.
+
+**Faces of parts as frames.** `Table.top` is a frame at the centre of the
+table's top face, with Z pointing up out of the face. The others are
+`Table.bottom`, `Table.+x`, `Table.-x`, `Table.+y`, `Table.-y`,
+`Table.center` and `Table.largest`. They work in `align to=`,
+`place frame=` and `move frame=`. Example:
+`align paths=Path_10 to=Table.top from=wobj_plate offset=50`.
+
+**Questions.** When an application names something that does not exist
+("tabel"), or leaves out a value a command needs, you are asked: in the
+application if it can ask, otherwise in a card in OpenStation.
+
+**Trying a change yourself.** At the Command line,
+`preview command="move paths=Path_10 d=0,0,50"` says what would change,
+without changing anything. `apply id=p1` then makes it, if the station
+is still as it was.
+
+**Without the window.** When no OpenStation window has MCP on,
+`openstation-app --mcp` works in a headless OpenStation, on an empty
+station or the file `--open` names. There, a change in Ask mode is asked
+through the application, or comes back as a preview to `apply`.
+`--headless` never uses the window. `view` needs the window.
+
+## Building and programming a station from scratch
+
+Everything below works the same in a new station, in the demo station and
+in a station you saved. Most of it also works with a controller backup
+open (see the end of this section).
+
+### A new station
+
+**File ▸ New station…** (Ctrl+N) asks for:
+- a **Name**;
+- the **Robot**. Only robots whose kinematics and axis limits this build
+  carries from ABB's data are listed. Today that is the ABB IRB
+  4600-40/2.55;
+- the **RobotWare** release the program is checked against (6.10.01 unless
+  you change it);
+- where the **robot base** stands;
+- whether to **add a table** in front of the robot.
+
+**Create** replaces what is open. The new station has the robot, the table
+and one empty path, Path_10. The undo history starts empty, and the
+station's name shows in the title bar. Save it with Ctrl+S like any
+station; it reopens with its name and all of its paths.
+
+### Making and placing parts: the Geometry tab
+
+Properties ▸ **Geometry**:
+- **Create** a **Box**, **Cylinder**, **Cone** or **Sphere** with its
+  sizes, as a part, fixture or obstacle.
+  - It goes **At (X, Y, Z)**, or, with **On top of the selected part,
+    centred** ticked, centred on top of what is selected.
+  - Its edges and round rims are exact, like a STEP part's: the
+    Circle-centre snap and paths from edges use the true circle, not its
+    facets.
+  - **Create work object** makes a frame at the position given, to program
+    targets in.
+- **Move by**: X, Y and Z in mm, along the world axes or the part's own.
+  **Move back** undoes the same amounts.
+- **Rotate by**: an angle about X, Y or Z, through the part's centre or its
+  origin, about world or its own axes.
+- **Align with another part**: for each axis, keep it, put the low sides,
+  centres or high sides together, or put it beside the other part on
+  either side (for Z, **on top of it** or **under it**).
+  - The presets **On top, centred**, **Centre on it** and **Beside it**
+    fill all three axes.
+  - The part offered first is the one the selection stands on.
+  - Round parts line up by their true round, so a cylinder's axis lands
+    exactly on the centre.
+- **Place point to point**: press **Pick the points…**, click a point on
+  the selected part, then where that point should go. Points follow the
+  snap mode: corner, edge middle, face centre or hole centre.
+  - With **Turn it so the two faces meet** ticked, the clicked face turns
+    to lie flat against the other clicked face first: put a bracket
+    against a plate, a part onto a fixture.
+
+Every action is one undo step, and the gizmo (W/E/R) still works for
+dragging by hand.
+
+### Aligning a part or a path to a frame
+
+Ribbon ▸ Geometry ▸ **Align** (**Ctrl+Shift+G**), or right-click a part, a
+path in the Paths & targets tree, or a backup routine ▸ **Align to a
+frame…**. The window asks three things:
+
+- **Moves**: the part (or work object), the station path, or the backup
+  routine that moves. It starts with what is selected.
+- **Its frame**: the frame on it that is carried — a part's **origin** or
+  the **centre of its box**; a path's **first target**, **its work
+  object** or any of its targets. **Pick in 3D** takes a point instead: a
+  corner, the middle of an edge, a face centre or a hole centre, as the
+  snap bar at the top of the view says. A picked point gets the axes you
+  choose: **its own** (the part's, or the path's work object's), **the
+  surface's** (Z into the face, as a target placed there) or **the
+  world's**.
+- **Onto**: the frame it goes to — the world, any work object, part or
+  target (type in **Find…** to shorten the list), a backup's target or
+  work object, or a point picked in 3D (the surface's axes or the
+  world's). **Pick in 3D** also takes a **target or work object** under
+  the pointer, the station's or a backup's: a ring and its name show
+  before the click, and the click takes its own frame (position and
+  axes), not the surface behind it.
+
+Then choose **Position**, **Orientation** or both. **Flip Z** turns it half a
+turn about the frame's X first, so its Z points against the frame's Z — a
+part set onto a target (whose Z points into the surface) stands on it.
+**Turn about Z** (0°, 90°, 180°, −90° or any angle) and **Offset along Z**
+work in the destination frame. The window says how far it moves and turns;
+the 3D view shows the two frames (**From**, **Onto**) and where it lands —
+the part's box, or the path's line — before anything moves. **Apply** is
+one undo step.
+
+Example: to put a corner of a plate onto a target in the target's
+orientation, choose the plate, **Pick in 3D** with Vertex snapping and
+click the corner, choose the target under Onto, tick Flip Z, Apply.
+
+A path moves as one body: each of its targets moves with it and stays in
+its work object. Targets another path uses as well move with it; the
+status line says how many. A backup routine's targets are written back
+into their modules the same way (Paths tab ▸ move or turn, one undo step).
+
+### Where a click will snap
+
+Whenever a click picks a point in the 3D view — the **Place** tool (T),
+**Measure**, **Place point to point**, **Pick in 3D** for Align — the view
+shows where the click will snap before you click:
+
+- the **face** the snap works on, outlined;
+- what it takes: the **corner** (Vertex, boxed), the **edge** (Edge
+  midpoint, thick), or the **hole rim** (Circle centre, drawn round);
+- the **snapped point** with a crosshair and the **frame** a target placed
+  there gets (X red, Y green, Z blue — Z points into the surface);
+- a label with the mode, the part and the point's coordinates.
+
+A bar at the top of the view says what you are picking and shows the snap
+mode; click **Vertex**, **Edge midpoint**, **Face origin**, **Circle
+centre** or **Free point** there to change it. Where nothing can be taken —
+Circle centre on a part without exact hole rims (only STEP and SAT parts
+have them) — a crossed ring says so.
+
+### Measuring (D)
+
+**D** (or Geometry ▸ **Measure**, or right-click in the 3D view ▸
+**Measure**) opens the Measure window. Pick what to measure at its top —
+or press its letter while the window is open:
+
+| Kind | Key | Click | Reads |
+|---|---|---|---|
+| **Distance** | D | two points or frames | the length; ΔX, ΔY, ΔZ; the length in the XY, YZ and ZX planes; the rise from XY |
+| **Chain** | L | as many points as you like (Enter or Keep ends it) | the length along them; with **Closed**, the perimeter and the area inside |
+| **Angle** | A | a point, the corner, a point | the angle and the other side (180° minus it) |
+| **Circle** | C | one click on an exact hole's rim (STEP/SAT parts), or three points | Ø, radius, circumference, the centre's X/Y/Z |
+| **Point** | P | a point or a frame | its X, Y, Z |
+| **Frame to frame** | T | two frames (targets, work objects, parts, the robot base, the TCP) | where the second is from the first: X, Y, Z and the turn about X, Y, Z (Z-Y-X order) and in all |
+| **Clearance** | N | a point or frame (the TCP, a target), then a part | the shortest gap to the part's surface, the nearest point drawn |
+
+Points snap as Geometry ▸ Snap says (the snap preview shows where);
+a target, work object, part, the robot base or the TCP clicked near its
+frame is taken whole, so frame-to-frame measures orientation too. A point
+picked on a part stays on it: when the part moves, the measurement
+follows. **Measure from here** in the right-click menu starts a distance
+at the point clicked.
+
+The window shows the value large, with **Copy** (Ctrl+C) and **Keep**
+(Enter), and every part of it in the axis colours. In 3D the measurement
+is drawn as it is built — the next point follows the pointer — with its
+X, Y, Z legs labelled, and the reference frame's axes drawn with its name.
+
+- **In** — the frame everything is read in. It starts as the station's
+  **work frame** (the one new targets are taught in: Paths & targets ▸
+  In frame, or **Make work frame** here; command `frame.work`), so
+  measuring and teaching agree. Choose World, Robot base, Robot TCP, a
+  work object, target or part instead, or **Pick** one in 3D. R / Shift+R
+  go through the work frame, World, the robot base, the TCP and the work
+  objects; W goes back to the work frame.
+- **Along** — **Straight**, or only along the frame's **X**, **Y** or **Z**
+  (keys X, Y, Z; the same key again goes back to straight).
+- **Units** — mm, cm, m, in, ft, µm; degrees or radians (U / Shift+U, V).
+  Kept between sessions; the decimals are in Edit ▸ Preferences ▸
+  Measuring. Typed numbers elsewhere stay millimetres and degrees.
+- **Kept** — every kept measurement (M1, M2 …) stays in the 3D view and
+  is read again whenever what it measures moves. Show or hide each,
+  **Copy**, **Scale…**, remove; **Show all**, **Hide all**, **Export
+  CSV…** (in the units shown), **Remove all**. Kept measurements, the
+  work frame and the frame chosen here are saved with the station.
+- **Scale by measuring** — scale the selected parts, work objects,
+  targets or paths **to a length** (so this measurement, or a kept one,
+  reads what you type) or **by a factor**, along the frame's axes, about
+  a **fixed point** (the frame's origin, the selection's centre, or the
+  measurement's first point). A part's shape is scaled; work objects and
+  targets move. A part turned against the frame can only be scaled the
+  same along all three axes (measure in a frame lined up with it). Exact
+  holes stay exact while they stay round. One undo step; a backup's
+  targets in one edit. Command `scale`.
+
+Backspace takes the last point back; Esc clears the measurement, a
+second Esc closes the window. Everything here is also a command
+(`measure`, `measure.list`, `measure.delete`, `measure.show`,
+`measure.frame`, `measure.units`, `measure.export`, `frame.work`,
+`scale`), for example:
+
+    measure a=target:Target_10 b=tcp frame=wobj_plate units=in keep=true
+    measure circle=Flange:0    # the first exact hole of a part named Flange
+    measure kind=clearance a=tcp part=Table
+    scale objects=Plate to=300 measure=M1 about=centre
+
+(`#` starts a comment in a command, so a colour is typed `ff8800` or
+`"#ff8800"`.)
+
+### How lines look: View ▸ Lines
+
+Paths, targets, frames, the trace, measurements and every other line in
+the 3D view are drawn as wide, smooth lines with a thin outline, so they
+stand out on parts and on either background. The **selected** path,
+target or frame is drawn **bold** in the Selected colour, over the rest;
+what is under the pointer is drawn a little bolder too.
+
+- **View ▸ Lines**: **Thin**, **Normal**, **Bold**, **Heavy** (every line
+  0.7×, 1×, 1.5×, 2.2×); the **colour set** — Auto (Print on the light
+  theme), Standard, Vivid, Colour-blind safe, Print (light); **Outline**;
+  **Behind solids** (paths, targets and frames behind parts dimmed, or
+  hidden); **More…** opens Preferences.
+- **Edit ▸ Preferences ▸ 3D lines**: the same, plus each pen's **width**
+  (Grid, World axes, Frames, Targets, Paths, Selected, Under the pointer,
+  Previews, Tool trace, Measurements, Reach and boxes, Check marks, Tool
+  and running move, Part edges) and what shows of it **behind solids**
+  (hidden, dimmed, shown), and the **colour** of MoveJ, MoveL, MoveC, the
+  trace, the X/Y/Z axes, the grid and the rest, each with **Default**;
+  **All lines as they were** resets everything. Kept between sessions.
+- Command `view.lines`, for example `view.lines weight=bold scheme=vivid`,
+  `view.lines pen=path,target width=4 hidden=dim`, `view.lines role=movel
+  color=ff8800`, `view.lines reset=all`.
+
+### Selecting several things
+
+In every tree (Paths & targets, Station, an opened backup's tree) the rows
+select like a file list:
+
+- **Click** a row: just that one.
+- **Shift+click** another row of the same kind: everything between the two
+  (moves with moves, targets with targets, paths with paths); the first
+  click stays the anchor, so Shift+click again changes the range.
+- **Ctrl+click**: adds a row, or takes it out if it was selected.
+- **Ctrl+Shift+click**: adds a range to what is selected.
+
+In the 3D view: **Ctrl+click** adds or removes, **Ctrl+drag** draws a box
+(left to right: what is inside; right to left: what it touches),
+**Shift** adds, **Alt** removes. **Esc** clears.
+
+With several things selected, Properties changes them all at once (one
+undo step):
+
+- **Moves** (also every move of the selected paths or routines): Speed,
+  Zone and MoveJ/MoveL. A box shows the value they share, or *(mixed)*;
+  choosing a value gives it to all of them. MoveC moves keep their type.
+- **Paths / routines**: Called from main, Reverse each, Simulate (one),
+  Delete paths.
+- **Parts, targets, paths**: Move / rotate… and Align to a frame… (the
+  Move window, below), Fit, Copy, Hide, Delete; Create path from targets.
+- **Several parts**: their display mode.
+
+### The Move window: offsets, positions, nudges, tool axis, align
+
+Everything that moves things by typed values is one window: **Move**
+(**Ctrl+M**; Home ▸ Freehand ▸ Move icon; Geometry ▸ **Move…**; Edit ▸
+**Move / rotate…**; right-click ▸ **Move / rotate…**; the **Move /
+rotate…** button in Properties). It works on what is selected — a part or
+work object, targets, the targets of the selected moves (with a MoveC's
+circle point), whole paths, a backup's targets or routines — and follows
+the selection: select something else and it moves that.
+
+**Nothing moves before you apply**: the 3D view shows see-through copies
+(light blue) of where things go, tied by a line to where they are:
+
+- while you type offsets (the copy follows the numbers);
+- while you type a position in the pose fields;
+- while the pointer is over a nudge or tool-axis button (that button's
+  move), so you see a step before you take it.
+
+**Offset & position** tab:
+
+- **Relative to**: the frame the numbers are in — each thing's **work
+  object** (the default; a part's: what it hangs on), the **world**, each
+  thing's **own axes** (a target's tool frame), or any frame in the
+  station: another target, a work object, a part.
+- With one thing selected: its **pose in that frame**; type new values and
+  Apply to put it there.
+- **Offset by** X, Y, Z (mm) and Rx, Ry, Rz (°), **Apply offset**;
+  **Opposite** applies the same values with the opposite sign; **Clear**.
+  Several things each move through their own origin, along the chosen axes.
+- **Step** ±X ±Y ±Z and **Turn** ±Rx ±Ry ±Rz buttons, with their step
+  sizes.
+- **Tool orientation & standoff** (targets): Flip Z (180°), turn about the
+  tool's Z (±15°, ±45°, ±90°), Shift tool Z by a distance (standoff,
+  approach, retract).
+
+**Align to a frame…** tab: the section below — with *The selection* as
+one more thing it can move (everything selected, as one body).
+
+Every change is one undo step (station and backup alike). A part's
+Properties still has its own live position fields; the Move window adds
+the frame of your choice and the preview. For one thing, Properties also
+shows its pose in its work object (read only) above the Move button.
+### Paths and targets
+
+- **Paths**: a program is a set of **paths**. Each path is a RAPID
+  procedure that `main` calls in order.
+  - The **Browser ▸ Paths & targets** tree lists each path with its moves,
+    and each target under its work object.
+  - Right-click a path to **Simulate this path**, **Rename**,
+    **Reverse**, untick **Called from main**, set the **Speed of every
+    move** or the **Zone of every move**, move it earlier or later in
+    `main`, or **Delete path** (with or without its unused targets).
+  - Right-click a target to **Add** it to a path, move the robot to it,
+    or delete it.
+  - Click the **triangle** at the left of a row (or double-click the row)
+    to open or close it; click the row to pick it; drag it to move it.
+  - Right-click a **move** to change it right there: **Move type** (MoveJ /
+    MoveL), **Speed**, **Zone**, or **Speed for this section**: every move
+    between the instructions or calls around it (an I/O switch, a wait, a
+    call) takes that speed, and the rest of the path keeps its own — slow
+    where the tool works, fast where it travels.
+  - **+ Path** adds an empty path; **From edges…** opens the path-from-edges
+    tool.
+- **Calls between paths**: a path can call other paths, as RAPID
+  procedures call each other (`Path_20;`). The tree lists a path's moves
+  and calls in the order they run (a call shows as `→ Path_20`);
+  right-click a call to go to that path or remove the call. A call that
+  would make a path run itself again (Path_10 → Path_20 → Path_10) is
+  refused with the loop named. Renaming a path renames its calls;
+  deleting it removes them.
+- **Drag and drop in the tree** (the label at the pointer says what
+  letting go will do):
+  - drag a **path** onto another path's name: that path calls it, at its
+    end; onto one of its moves: right after that move;
+  - drag **moves or calls** (the picked ones, or the one under the
+    pointer) onto a path or a move: they move there; hold **Ctrl** to copy
+    them instead;
+  - drag a **target** onto a path or a move: a move to it is added there
+    (a MoveJ when the path was empty, else a MoveL);
+  - in the path editor (Properties ▸ Program ▸ Paths) drag a move onto
+    another to reorder.
+  Every drop is one undo step. **Esc** while dragging cancels.
+- **Properties ▸ Program ▸ Paths** edits one path:
+  - Pick the path, then edit each move in place: MoveJ / MoveL / MoveC, its
+    target (two targets for MoveC), speed and zone.
+  - **↑ ↓** reorder a move, **✕** removes it, and **Show** selects its
+    target.
+  - **Simulate this path** runs only that procedure from where the robot
+    is; **Simulate main** (F5) runs them all.
+- **Add a move to a target**: pick any target, then **+ MoveJ** or
+  **+ MoveL**.
+- **Teach**: jog the robot (Robot tab, or right-click a surface ▸ Move
+  the robot here), choose the **Work object**, then **Teach MoveJ** or
+  **Teach MoveL**. This makes a new target where the flange is and adds it
+  as a move. It is one undo step, which takes the target away too.
+
+### A path along part edges (tool P)
+
+1. Press **P** (or **Edges** in the toolbar, or **From edges…**). Edges
+   under the pointer light up.
+2. **Click an edge**: the whole loop around its face is picked, so a plate
+   outline or a hole rim takes one click. **Shift+click** adds or removes
+   a loop, and **Ctrl+click** takes one edge. Untick **A click takes the
+   whole loop** to pick edge by edge. Edges picked one by one are chained
+   end to end.
+3. The panel (Program ▸ **From edges**) shows the result at once: how many
+   contours and moves, how long, and whether **the robot reaches every
+   move**. The 3D view shows it too:
+   - the path, coloured by role, with arrows for the direction;
+   - stop points as dots;
+   - a red ring on every move out of reach.
+4. Set it up:
+   - **Direction and start**: **Counter-clockwise** or **Clockwise** (seen
+     from the face side), **As picked** or **Reversed**. **Start where I
+     clicked** starts a loop at the click, or an open chain at its end
+     nearer the click.
+   - **Tool keeps its turn**: no wrist winding on a flat part. **Tool
+     turns with the path**: the tool's X follows the travel direction.
+     Either way the tool's Z points into the face beside the edge.
+   - **Lead-in** and **Lead-out**: none, a **line** (its length) or an
+     **arc** (its radius), on the **outside** or **inside** of the loop.
+     **Overlap** runs a closed loop past its start.
+   - **Approach from above** and **Depart upwards**: the distances the
+     robot comes down to the start from and goes up after.
+   - **Speeds and zones**: one pair **Along the edges** (the leads and the
+     contour) and one for **Approach and depart**. The tool stops (`fine`)
+     before it comes down onto the edge, at the end of each lead-out and
+     at the very end.
+   - **Where the path goes**: its name (automatic: the next Path_N) and
+     the work object its targets are written in.
+5. **Create path**. The targets are made for you: a straight edge becomes
+   MoveL, and an exact arc or rim becomes MoveC with its circle point. The
+   path, every target and the moves are one undo step. Simulate it from
+   the tree or the Paths tab.
+
+How the leads, overlap and stop points are laid out is OpenStation's
+convention, not an ABB rule (`docs/decisions.md`, "Paths from part
+edges"). Check the result in the simulation before running it on a
+robot.
+
+### Program a plate with one click (process templates)
+
+When the same procedure is used on plate after plate — only the shape
+changes — let a **template** make the program:
+
+1. **Home ▸ Plate** (or Ctrl+Shift+K) opens **Program a plate**. Choose a
+   **Template** (a plasma example is there to start from).
+2. Point at the plate's **top face** in the 3D view: before you click, its
+   outline (accent colour) and holes (light blue, numbered in the order
+   they will be cut) are drawn, with how many holes and how thick it is.
+   Click it. OpenStation finds the outline and every hole on that face,
+   measures the plate's thickness and makes the whole path at once:
+   - **holes first** (so the part does not move while its holes are cut),
+     each started nearest where the last one ended, then the outline;
+   - lead-in and lead-out on the scrap side (inside a hole, outside the
+     outline), the template's directions, overlap, approach and depart;
+   - the **speed and zone of every section** from the template: fast for
+     approach and depart, slow for the leads, the **cut speed for this
+     thickness** from the template's table;
+   - the template's **I/O and instructions** where they belong (for
+     example the torch on before each lead-in, off after each lead-out);
+   - the **configurations** the reach check suggests, already applied.
+   The status line says what was made: holes, thickness, cut speed, moves.
+3. The click stays armed: **click the next plate** for its program. Esc
+   stops. Or right-click a plate ▸ **Program this plate**.
+
+**Edit the template** in the same window: speed and zone for **Approach,
+Lead-in, Process, Lead-out, Depart**; leads; overlap, approach and depart
+distances; outline and hole directions; **Holes first**; **I/O and
+instructions** (pick where each one goes); **Cut speed by thickness** (the
+first row at or above the plate's thickness gives the cut speed). **New**,
+**Duplicate**, **Delete**, **Save templates** (kept for next time).
+**Apply to its paths** gives every path made with the template its changed
+speeds (one undo step).
+
+The plasma example's numbers are placeholders — put your cutter's chart
+and your signal names in before using a program on a machine
+(`docs/decisions.md`, A40). A cut speed that is not one of RAPID's
+predefined speeds is written as its own `speeddata` (for example
+`vCut25`), its other values copied from `v100`. With a controller backup
+open the plate becomes a routine of the backup (its most used module, tool
+and work object).
+
+**Align the targets** (optional, in the same window): tick it and choose
+where the **tool's X** points on every target — as the template says,
+**along the path** (it turns with the cut), a **world direction** (+X, −X,
++Y, −Y: no turning on a flat plate), **toward** or **away from the
+robot** (from the plate's middle) — and turns about the tool's own **Y**,
+**X** and **Z** (degrees; with X along the path a + turn about Y tips the
+tool's Z toward the travel direction). They are applied before the reach
+check pins the configurations, and the whole program is one undo step.
+The command is `plate.program part=Plate x=robot lead=5`.
+
+### With a controller backup open
+
+A backup opens in the same window as a station: the same ribbon, the same
+Browser (**Paths & targets** — every routine of the task as a path with
+its numbered moves, its targets under their work objects, and its
+**Modules** below; **Station**) and the same panel tabs in the same order
+(**Properties**, **Geometry**, **Program**, **Simulation**, **Robot**). It
+opens on Properties, as a station does. Click a target or a move to edit it
+in Properties; Program ▸ **Paths** edits a routine's moves like a station
+path's; Program ▸ **RAPID** shows its modules' text and Program ▸
+**Backup** writes it back; Simulation ▸ **Run** and **I/O** run it. Every
+edit is written into the backup's RAPID as you make it, so **Sync to
+RAPID** only confirms that. The ribbon is the same as without a backup:
+**Repeat path** nests a routine (below), **Configure** under Program is
+Auto-configure (Ctrl+K).
+
+**Repeat path (nest / multiply)** works on a backup's routine too
+(ribbon, Ctrl+Shift+P, or right-click the routine): A × B copies, each a
+new routine (`Seam_1_2`, …) with its own robtargets (`pStart_2`, …)
+shifted by the steps (in the targets' work object axes or the world's)
+and turned per step if you ask, written after the original and called
+after it wherever `main` calls it — or all of them in the original
+routine. The copies show see-through in 3D before **Create copies**;
+everything is one undo step and two builds of the program, however many
+copies.
+
+The **Geometry** and **From edges** tabs are in the backup's panel too:
+- Create or import a part where the real one sits, for example on a work
+  object (Align, or Place point to point onto it).
+- Pick its edges as above.
+- Under **Where the path goes**, choose the **module**, the **tool** and
+  the **work object**. They start as what the backup's own moves use
+  most.
+- **Add to the backup** writes a new procedure into that module:
+  - its own `CONST robtarget` declarations, placed after the module's data
+    and before its first routine;
+  - the procedure itself, placed before `ENDMODULE`;
+  - lines ending as the module's lines do.
+
+The program is rebuilt and checked first; an addition that would break the
+build is refused. The new procedure opens in Properties: run it from
+Simulation ▸ Run, auto-configure it (Ctrl+K), and write the backup as
+usual. The
+change report lists it. The configurations written come from the modeled
+robot, as for every configuration OpenStation writes.
+
+## What works today
+
+- **The 3D station window** (egui + wgpu, ADR-001). It opens on a small
+  demo station — a table, a plate, a work object, an IRB 4600-40/2.55
+  and two targets — so there is always something to look at.
+  - **Camera and views:** see "The window" above.
+  - **Display modes:** a global override (View menu) plus, per part,
+    Shaded, Shaded + edges, Wireframe, Vertices or Bounding box,
+    visibility, opacity and colour (Properties → Display).
+  - **Selection:** click an object in the 3D view or in the Browser.
+  - **Targets:** pick the **Place target** tool (T), choose a snap mode
+    in the toolbar (Vertex, Edge midpoint, Face origin, **Circle
+    centre**, Free point) and click a surface. The new target appears
+    with a coordinate triad, selected, and in the Browser.
+  - **Import:** File → **Import part…** (Ctrl+I), or drop `.step`/`.stp`,
+    `.sat`, `.gltf`, `.glb`, `.stl` or `.obj` files into the window (or
+    start with `--open part.step`); they load as parts in station
+    millimetres, at the station origin, selected — drag them into place
+    with the Move tool or type their **Placement** in Properties.
+  - **Exact CAD from STEP or SAT:** a STEP or SAT part keeps its real geometry. Its
+    edges are the CAD edges (no triangle diagonals in Shaded + edges or
+    Wireframe), and every circular edge (hole rims, bosses, fillets'
+    ends) is kept exactly. With the **Circle centre** snap, a click near
+    a hole puts the target **exactly** on the hole's centre in the
+    clicked face, with the tool's Z axis pointing into the hole — the
+    way you program pierce, drill and weld-nut points. The part's
+    Properties → Size says how many exact circles it has.
+    - Read today: planes, cylinders, cones, spheres and tori bounded by
+      lines, circles and ellipses — what plates, brackets and machined
+      parts are made of. Faces of other kinds (B-spline free-form
+      surfaces) are **skipped and listed** in the status line, never
+      approximated; units come from the file (mm, m, inch, …).
+    - Assemblies are read as one part, without the placement of their
+      sub-parts (the status line says so when the file has them).
+    - **SAT (ACIS text, as AutoCAD exports it):** SAT version 7 files
+      (header `700`; the AutoCAD export tried so far writes this) are
+      read: planes, cylinders and cones bounded by lines, circles and
+      ellipses, in the file's own unit. Spheres, tori and free-form faces
+      are skipped and listed, as with STEP. Other SAT versions are refused
+      with a message: export the part as SAT 7.0 or as STEP. A binary
+      `.sab` file is not read. OpenStation never writes SAT; the part is
+      moved and scaled in the station like any other.
+    - Try it without a file: File → **+ STEP plate** adds a 300 × 200
+      × 10 mm plate with four Ø30 holes, read through the same STEP
+      reader, on the demo table. The same file is
+      `e2e/samples/plasma-plate.step`, and as SAT
+      `e2e/samples/plasma-plate.sat`.
+- **The robot** (Properties panel, "Robot" tab): jog each axis with its
+  real working range, **Home**, or pick a target and **Move to** it — the
+  pose is solved by inverse kinematics, and the flange position and
+  confdata are shown live.
+- **Moving a target after placing it**: select it (click its triad in
+  3D or its name in the Browser) and drag it with the Move or Rotate
+  tool, or use its editor in Properties — world **Position** X/Y/Z and
+  **Rotation** (about Z, then Y, then X) with **Apply**/**Reset**, and
+  **Nudge** ±X/Y/Z by a step you choose. The selected target is
+  highlighted (yellow cross, bigger triad) and stays in its work object.
+  The path in 3D follows at once; the program uses the new pose at the
+  next Simulate (the old run's trace is cleared).
+- **Programming and simulation** (Properties panel, "Program", **Paths**
+  tab; see "Building and programming a station from scratch" above for
+  several paths, teaching and paths from edges): build a path from move rows — MoveJ, MoveL or MoveC, a
+  target, a speed (v100 … v2000) and a zone (fine … z100). A MoveC row
+  shows two target pickers: first the circle point the arc passes
+  through, then the destination (the same order as the RAPID
+  instruction); both must sit in the same work object. **Simulate**
+  generates a RAPID module, checks it against RobotWare 6.10.01 with
+  the same toolchain that validates standalone files, and runs it on
+  the built-in virtual controller. The panel shows the cycle time, the
+  generated source, any diagnostics and the execution log; **Play**
+  animates the robot along the simulated trajectory while the
+  viewport draws the **TCP path** — the part already traversed in
+  orange, the rest dimmed.
+- **The programmed path is drawn before you simulate**: from the robot's
+  flange through each row's target — MoveJ grey, MoveL cyan, MoveC
+  violet along the real arc. A MoveJ is drawn as a straight line that
+  says where it goes; the robot's real curve for it shows in the TCP
+  path after Simulate.
+- **Motion is modeled for real**: every move accelerates and brakes on
+  a trapezoidal speed profile; fly-by zones (z10, z50, …) blend linear
+  and circular moves through a corner inside the zone radius without
+  touching the programmed point, exactly as the RAPID reference
+  describes; `fine` brings the TCP to a full stop. On joint moves,
+  zones still run as stop points and the log says so.
+- **The RAPID tab** (Properties panel, "Program", **RAPID** tab): the
+  module text itself, prefilled from your rows. Edit it freely —
+  including instructions the rows cannot express yet, like `Set` or
+  `WaitTime` — then **Check** it (full parse + semantic check against
+  the station's RobotWare, diagnostics appear under the editor) or
+  **Simulate text** to run it as written. **Generate from rows**
+  refreshes the text from the paths.
+- **Saving your station** (File menu): **Save station** (Ctrl+S) writes
+  a `.ostation` file (plain JSON; saved where it was loaded from, or
+  `station.ostation` in the working directory the first time); **Save
+  station as…** (Ctrl+Shift+S) asks where. Open a `.ostation` with File →
+  Open… or drop it into the window — the whole station,
+  robot pose and program come back exactly, and a simulation after
+  loading matches the one before saving.
+- **Export transfer package…** (File menu): asks for a folder and writes
+  `<module>_package/` in it, containing
+  `RAPID/TASK1/PROGMOD/<module>.mod` and `station.ostation` under a
+  SHA-256 manifest, so any later change to the files is detected and
+  named. Note: this is **not** a RobotWare `.backup` and cannot be
+  restored from a FlexPendant; loading the `.mod` onto a controller by
+  hand works, and direct transfer arrives with M6.
+- **Controller backups** (IRC5, RobotWare 6) — see the next section.
+- **The RAPID toolchain** (M1): lexer, parser, semantic checker, formatter
+  and IR lowering, with checks against a chosen target RobotWare
+  (`rapid_check --robotware 6.10.01`, see the CHANGELOG).
+- The workspace builds and its tests pass on Windows (macOS and Linux
+  await CI).
+
+## Controller backups: open, edit, simulate, write back
+
+OpenStation opens the backup a controller (or RobotStudio) writes — the
+extracted backup folder, or the `.tar` file — and works on the program
+of its motion task (`T_ROB1`).
+
+1. **Open it.** File → **Open backup folder…** (Ctrl+Shift+O) for an
+   extracted backup, File → **Open…** (Ctrl+O) for a `.tar`, File →
+   **Open path…** to paste a path, or drag the folder or `.tar` into the
+   window. File → **Sample cell** opens a small made-up backup to try
+   things on. The status line says how many
+   modules, targets and moves were found and whether the program builds
+   for the backup's RobotWare version (the same checker as
+   `rapid_check`).
+2. **Look at it.** The 3D view shows the robot, every work object (a
+   coordinate triad), every target (a small cross with a short line
+   along the tool's approach axis) and every move's programmed path:
+   MoveJ grey, MoveL cyan, MoveC violet (arcs drawn as they will be
+   run). Targets are colored by a reach check: green = reachable in the
+   programmed configuration, yellow = only with other wrist turns,
+   orange = only in another arm configuration, red = out of reach, grey
+   = cannot be decided. The Browser's **Program** tab lists the backup,
+   its modules → routines → moves, work objects, targets (with a filter)
+   and any build diagnostics (click one to open its module's text).
+3. **Select.** Click a target or a path in the 3D view, or pick it in
+   the tree. The **Properties** tab shows the move (speed, zone) and its target
+   (where it is declared, its work object and tool, its programmed
+   configuration and reach), with the line of RAPID it comes from.
+4. **Edit.**
+   - A target's position and rotation: **drag it** with the Move (W) or
+     Rotate (E) tool (see "Moving, rotating and scaling things"), or type
+     values in its work object or in world coordinates and **Apply**, or
+     **Nudge** it by a step along X/Y/Z. A work object can be dragged
+     the same way when it is a plain fixed frame.
+   - A move's **Speed** and **Zone** (a predefined name or one the
+     program declares).
+   - A work object's user frame (when it is a plain fixed frame).
+   - **Shift every target of a routine** by an offset — the panel warns
+     when some of those targets are also used by other routines.
+   - The **RAPID** tab edits a module's text directly; **Apply text**
+     rebuilds the program. Text that does not build is kept, its
+     diagnostics are listed, and export waits until it builds.
+   Every field edit changes only the numbers or names that changed in the
+   original text — comments, layout and every other number stay exactly
+   as they were — and one that would stop the program from building is
+   refused with the reason.
+   **Undo** (Ctrl+Z) steps back, **Redo** (Ctrl+Y) forward; **Revert
+   all** returns to the imported program.
+   **Move robot here** puts the robot on the selected target with its
+   tool, choosing the configuration the way a MoveJ would.
+   - **Choose the robot's configuration at a target.** Under the selected
+     target, **Configurations** lists every way the robot can stand
+     there: `[cf1, cf4, cf6, cfx]` as RAPID writes it, the six axis
+     values, and how far the largest axis has to turn from the previous
+     point. Tags say which one is **programmed**, which one **MoveJ uses**,
+     and which one the robot **arrives in** on the MoveL/MoveC into the
+     target (OpenStation follows that move from the previous point in
+     small steps — a robot keeps its configuration on a linear move).
+     When a linear move arrives in a configuration other than the
+     programmed one, the panel says so. If only the axis quadrants differ
+     by one (same `cfx`), it is a grey note: programs that run on real
+     robots show such differences against OpenStation's model. If the arm
+     configuration differs, it is an orange warning: with configuration
+     monitoring on (the controller default) a real controller stops when
+     the programmed configuration will not be attained. The tolerance a
+     controller applies is not modeled here.
+     Warnings flag axis 5 within 10° of 0° (wrist singularity) and an axis
+     within 10° of its limit. Point at a configuration and the robot is
+     drawn see-through (green) standing that way, before anything changes.
+     **Show** puts the robot in that configuration; **Use** writes it into the target (only the robconf
+     numbers change; one **Undo** step; listed in the change report).
+     Axes 4 and 6 turn more than once around: tick **Also list whole
+     turns of axes 4 and 6** to see those variants too. The values come
+     from OpenStation's robot model with the robot base at the world
+     origin (assumption A32): on a cell whose base is moved or turned,
+     check a written configuration on the controller.
+   - **Auto-configure a whole routine.** Select a routine (in the Program
+     browser, or any target or move of it), then Tools → **Auto-configure
+     routine** (Ctrl+K), or open **Auto-configure** under the routine's
+     Shift block in Properties and press **Preview**. OpenStation runs
+     through the routine the way the robot does: MoveJ goes to the
+     written configuration, MoveL and MoveC keep the robot's posture along
+     the path, MoveAbsJ starts from its written axes. It lists every
+     target the robot reaches in another configuration than the one
+     written in it. Each row shows the written and the arriving
+     `[cf1, cf4, cf6, cfx]`, the move it is reached from, and what differs
+     (arm, axis 1, or wrist only). Point at a row to see the robot,
+     see-through, as it arrives there. Click a row's name to select that move.
+     Some rows cannot be written: the routine reaches the target in
+     different ways, a MoveJ also goes there, or the configuration is not
+     written as numbers. Only safe proposals are pre-selected. Rows where
+     OpenStation's robot model cannot stand in the written configuration
+     at all are flagged and not pre-selected, because there the model may
+     be what is wrong (assumption A32). **Select suggested / all / none**,
+     then **Write N configuration(s)**: only the robconf numbers change,
+     in one **Undo** step, listed in the change report. Moves whose start
+     or destination is only known while the program runs, or a routine's
+     first MoveL (where the robot is depends on the caller), are listed as
+     not followed (hover for why).
+   - **Check the targets against the CAD part (CAD holes).** Drop the
+     part's `.step` file into the window (or File → Import part…); it is
+     selected, and its Properties offer **Put on work object…** (its
+     origin and axes on that work object); then drag it or adjust its
+     **Placement** if the part sits elsewhere in it. Select a backup
+     target and the Properties tab's **CAD holes** section sorts every target against
+     the part's exact hole circles:
+     - **on a hole centre** (within 0.01 mm);
+     - **near a centre**: in the hole's plane (± 0.5 mm) and inside half
+       its radius, with its distance. That is a pierce point meant for
+       the centre that is off by a little: one press of **Snap** (or
+       **Snap N near targets onto their hole centres**) moves it onto
+       the exact centre;
+     - **on a hole rim**: within 0.5 mm of the radius, with how far off
+       the radius it is.
+     In the 3D view, a near target's hole gets a magenta halo, a line
+     from the target to the centre, and a flag through the hole, so even
+     a 0.1 mm offset is easy to find. A target on a centre gets a green
+     halo. The selected target's line says the same ("0.854 mm from the
+     centre of a Ø30 mm CAD hole").
+     Snapping changes the **position only**; the orientation literal stays
+     as written. Like every edit, it is a minimal text patch and one
+     **Undo** step. The tolerances are OpenStation's choices, not ABB
+     values. Hide a part to leave it out of the check. To try it: File →
+     **Sample cell**, then File → **+ STEP plate**, and drag the plate
+     where you like.
+5. **Simulate.** In the **Run** tab pick the entry routine (`main` or any
+   procedure without parameters), the speed override, and press
+   **Simulate** (or **Run** in the toolbar, F5). The run happens in the background; long production
+   programs (tens of minutes of robot time) take a fraction of a second
+   to a few seconds. Then you get the cycle time, the TCP path length,
+   how long each output (e.g. a torch) was on and how far the tool
+   travelled while it was on, time per routine, and the execution log.
+   **Play** animates the robot (the playback speed is chosen so a run
+   plays in about a minute; change it with **Playback ×**); the viewport
+   shows the running line of RAPID and the traversed TCP path in orange.
+   Waits on inputs that nothing in the program sets (an "arc OK" from a
+   power source, say) are answered after the time you set, as a
+   responding cell would — this is a simulation convention and is
+   labeled so; switch it off to make such a wait stop the run instead.
+   **Closest approaches** lists where the run came nearest to trouble,
+   each with a **Go** button that puts the robot at that moment and shows
+   the running line: the peak TCP speed overall and in MoveL/MoveC (hold
+   the latter against your programmed speeds; in joint moves the TCP
+   speed is whatever the axes make it), how close axis 5 came to 0° in
+   MoveL/MoveC (the wrist singularity), and each axis's smallest distance
+   to its limits. Lines under 5° are highlighted — a display threshold
+   chosen by OpenStation, not an ABB limit. **Slower than their speed
+   data** lists the MoveL/MoveC that took more than twice the time their
+   speed data allows (path length over the TCP speed, or reorientation
+   over the reorientation speed) and at least 0.5 s longer — where the
+   cycle time goes; in the simulation that is the axes' speed limits,
+   typically near a singularity. **Color the TCP path by speed** turns
+   the trace into a heat map (blue slow → red fast; grey where the traced
+   point jumps because the tool changed).
+   **Start from** chooses the run's start pose: **Robot's pose now**, or
+   **Where a cycle ends** — the routine runs once first and the measured
+   run starts where that one ended, the pose a program running in a loop
+   leaves the robot in.
+   The **I/O** tab reads the backup's I/O configuration (`EIO.cfg`) and
+   checks the program against it: a `Set`, `Reset`, `InvertDO`,
+   `WaitDI` or `WaitDO` on a signal the configuration does not have, or
+   on a signal of another type (a `WaitDI` on an output), is listed with
+   its line — **Show** opens it in the RAPID tab. The table lists every
+   signal with its type, device and the instructions that use it
+   (outputs nothing uses say "not used"), and **Now** shows each one's
+   value at the playback time while you play a run.
+6. **Write the backup.** The **Export** tab (File → Write backup… opens
+   it) shows where it suggests writing (`<name>-edited`, or
+   `<name>-edited.tar` for a `.tar`, next to the original). **Write backup
+   as .tar…** opens a Save dialog there, **Write into a folder…** a folder
+   dialog; nothing is ever overwritten. Only the edited
+   module files differ from the original; every other file — system
+   parameters, configuration, everything — is copied byte for byte.
+   Export refuses when the program does not build or an edited module
+   gained an error. A plain-text **change report** is written beside the
+   backup (what changed, where, whether it was simulated after the last
+   edit). **Write changed modules only** writes just the edited `.mod` /
+   `.sys` files, for loading them one by one on the controller.
+
+What is not verified yet, and what to do about it:
+
+- That a controller **restores** a backup whose module text was changed
+  has not been tried on a controller (assumption A29). Restore the
+  written backup on a **virtual controller in RobotStudio first**, run
+  it there, and only then on the real controller.
+- The robot base is placed at the world origin (assumption A32): the
+  backup's base-frame setting is not read yet. If your robot's base is
+  moved in the controller's configuration, world coordinates shown here
+  are offset by it (work-object coordinates are unaffected).
+- Simulated cycle times use modeled accelerations, not the controller's
+  own motion planner, so they are close but not identical to a real run.
+- With **Start from: Robot's pose now**, a run starts from the robot as
+  it stands in OpenStation — all axes at 0° when nothing was jogged. In
+  that pose axis 5 is at 0° (the wrist singularity), so a program whose
+  first move is a MoveL can crawl out of it in the simulation and
+  inflate the cycle time. **Slower than their speed data** then flags
+  that move; use **Start from: Where a cycle ends** (or the **Run again
+  from where a cycle ends** button) for the cycle time of a program that
+  runs in a loop, or jog the robot to where the real one starts.
+- Only the IRB 4600-40/2.55 is modeled; a backup for another robot opens
+  and can be edited and written, but does not simulate or check reach.
+
+## A program from scratch to the controller
+
+1. **New station** (File, Ctrl+N): choose the robot and RobotWare, and
+   define the tool on the flange (name, TCP X/Y/Z and turn, mass, centre of
+   gravity). The station starts empty; the Geometry tab opens to make
+   shapes or import parts (Ctrl+I). The tool can be changed any time in
+   the Robot tab.
+2. **Targets.** Path ▸ **Create target…** (Ctrl+Shift+A) with a position
+   and orientation in the world or a work object ("Use the robot's TCP"
+   fills in where the robot is), **Teach** (Ctrl+T), the **Place** tool
+   (T) on a part, or **From edges** (P, AutoPath): pick edges, choose
+   Circular / Linear / Constant approximation, offsets, leads, approach and
+   depart. A target is the frame the TCP takes: position and orientation.
+3. **Visual programming.** Program ▸ Paths: moves, order, speeds, zones.
+   Right-click a path ▸ **Repeat path (nest)…** (Ctrl+Shift+P, or the
+   ribbon's Home ▸ Repeat path): A × B copies with offsets between them
+   and an optional turn, as separate paths or in one path; the copies show
+   see-through in 3D before you create them. **Copies (click one to leave
+   it out)** draws the pattern from above: each dot is a copy, the ringed
+   one the original; click a dot to leave that copy out (crossed) or bring
+   it back, **Keep all** / **Invert**. Only the kept copies are previewed
+   and made (`path.repeat … skip=3:1,2:4`, places counted from 1 along A
+   and B).
+4. **Synchronize to RAPID** (Ctrl+Shift+Y): Program ▸ RAPID shows the code;
+   it can be checked, simulated and edited. When the visual program changes
+   afterwards, the tab says so: synchronize again.
+5. **Export** (File ▸ Export to controller backup (.tar)…, Ctrl+E): pick
+   your controller's backup (folder or .tar) and where to write the new
+   .tar. The code becomes the task's program (the module with `main` is
+   replaced; the other program modules leave; system modules and
+   configuration stay). The task is built first; nothing is written if it
+   does not build. A change report is written next to the file. Restore it
+   on a virtual controller before the real one.
+**Without a backup:** File ▸ **Export program (.tar)…** writes a program
+package on its own (the first choice in the window): unpack it to a USB
+stick and load `RAPID/TASK1/PROGMOD/<Module>.pgf` on the FlexPendant
+(Program Editor ▸ Tasks and Programs ▸ File ▸ Load Program), or load the
+`.mod` alone. It is not a system backup: do not Restore it. README.txt
+inside says the same.
+## Optimizing the tool's orientation (like RobotMaster)
+
+A torch or a cutter works the same at any turn about its own axis, but the
+robot does not. **Program ▸ Optimize** (Ctrl+Shift+M): pick the path (or,
+with a backup open, select a routine), then **Analyze path**. The **turn
+map** shows every target (across) at every turn (down): green clear,
+amber near a joint limit, orange near the wrist singularity (axis 5 near
+0), dark red not reached. The white line is the targets as written, the
+blue line the optimized turns — smooth, safe and without configuration
+flips. Click a cell to pin that point's turn (click again to unpin); the
+profile is re-optimized around it. The Result card compares both, and the
+chart shows the six axes along the path between their limits. **Apply
+turns** writes the new orientations (for a backup, with the configuration
+each robtarget will be reached in) as one undo step.
+
+## A work object from 3 points
+
+Path ▸ **Work object from 3 points…** (Ctrl+Shift+W): measure the origin, a
+point on the X axis and a point in the XY plane of the fixture — type
+them, or jog the robot's TCP onto each and press **Use TCP**. With a backup
+open, the work object is declared in the selected routine's module.
+## Editing the paths of an opened backup
+
+Everything you can do to a station's paths you can do to a backup's.
+Each change is written into the backup's RAPID as a small edit (comments
+and untouched lines stay exactly as they were), is one Ctrl+Z, and is
+refused, with nothing changed, if the program would stop building.
+
+1. **Pick a path.** Click a routine in the Browser (Program tab), or pick
+   it in **Program ▸ Paths**. Its moves are listed as they are written.
+   Right-click a routine for Simulate this path, Reverse, Speed or Zone of
+   every move, Delete path; right-click a module for New path in this
+   module.
+2. **Change a move.** Click it (in the list, the Browser or the 3D view).
+   Move up / Move down / Remove (Alt+Up, Alt+Down, Delete); MoveJ or MoveL;
+   **To** another target (and **Through** for a MoveC's circle point);
+   speed and zone; Move robot here. A MoveC switched to MoveL becomes two
+   moves through the same targets; **Join with next into MoveC** does the
+   reverse.
+3. **Add moves.** They go after the selected move, or at the end of the
+   path. Choose MoveJ/MoveL, speed, zone, tool and work object (they start
+   like the neighbouring move), then **Add move** to any target, or
+   **Teach where the robot is** (Ctrl+T / Ctrl+Shift+T): a new robtarget
+   with the TCP's position *and* orientation and the robot's
+   configuration. With the **Place tool (T)**, click a part: a new target
+   square to its surface is added to the selected path. **Add call** calls
+   another procedure; **+ Path** adds an empty one.
+4. **The whole path.** **Reverse** (Ctrl+Shift+R) runs it the other way:
+   each stretch keeps its instruction and speed, each target keeps its
+   zone. **Move or turn** all its targets about their centre, in world or
+   work-object axes, or select the path alone (click its name) and drag
+   it with **Move (W)** or **Rotate (E)**. Targets other paths use too
+   move with it; the panel says how many.
+
+5. **Drag and drop in the Program tree.** Drag a **routine** onto another
+   routine's name (it calls it at its end) or onto one of its moves (the
+   call goes right after it); drag **moves** (the picked ones — Ctrl+click
+   picks several, Ctrl+A all of the routine's — or the one under the
+   pointer) onto a routine or a move to move them there, holding **Ctrl**
+   to copy; drag a **target** onto a routine or a move to add a move to it
+   (written like the neighbouring move). A routine lists what it calls
+   under its moves. Every drop is one Ctrl+Z.
+6. **Copy and paste** moves, routines and targets as RAPID text (Ctrl+C /
+   Ctrl+V, or right-click), between routines and modules, from one backup
+   to another, or from another program — see *Copy, cut, paste and
+   duplicate* above.
+
+Instructions that share a line with other code (a compact `IF`, say) are
+listed but not moved or removed here; edit those in the RAPID tab.
+
+**Targets and the robot.** A target is the frame the tool's TCP takes,
+exactly as a RAPID robtarget: when the robot moves to a target, its TCP
+matches the target's position and its orientation (X on X, Y on Y, Z on
+Z). Targets placed on a part have Z pointing into the surface.
+
+## The Code tab: RAPID with IntelliSense
+
+Ribbon ▸ **Code** puts the program's code where the 3D view was. With a
+backup open every module of the task has a tab (system modules too); in a
+station it is the module **Synchronize to RAPID** wrote (Sync to RAPID is
+on this tab as well). The Browser shows each module's outline — routines
+and data with their types; click one to go there.
+
+- **Suggestions (IntelliSense)**: type the start of a name, or press
+  **Ctrl+Space** (ribbon: **Complete**). First come the names the program
+  declares — PROC, FUNC, TRAP and data in *any* module of the task, each
+  with its module and line — so a routine written in another module or a
+  system module is offered where you call it. Then RAPID's own
+  instructions, functions, data types and predefined data (v100, fine,
+  tool0, …) with their page in the RobotWare 6 manual. Up/Down chooses,
+  **Enter** or **Tab** inserts, **Esc** closes, a click inserts. A routine
+  call goes in with its semicolon; MoveL, MoveJ, MoveC, MoveAbsJ,
+  WaitTime, Set, Reset and WaitDI come as templates with the first
+  argument selected for you to type over.
+- **Go to definition** (**F12**): the name at the cursor, in whichever
+  module declares it; for a RAPID name the status bar gives its kind and
+  manual page.
+- **Find** (**Ctrl+F**): not case-sensitive; Enter or **Find next** goes
+  on, wrapping at the end.
+- **Format**: re-indents the module with OpenStation's RAPID formatter.
+- **Check**: builds the edited text for the program's RobotWare without
+  applying it; problems are listed under the editor — click one to go to
+  its line.
+- **Apply** (backups): writes each changed module into the opened backup,
+  one undo step per module; the 3D targets and paths follow. A station's
+  code is edited in place, so there is nothing to apply.
+- **Run code**: with a backup, applies and runs; in a station, runs the
+  code as written.
+- **Open module…** / **Save module as…** (Code ▸ Transfer): open a RAPID
+  file (`.mod`, `.modx`, `.sys`, `.sysx`, `.prg`; UTF-8, or ISO-8859-1 as
+  controllers write it) with a file dialog — in a station it becomes the
+  program's code, with a backup it replaces the module shown until you
+  Apply it — or save the module shown to a file you choose.
+- Copy and paste in the editor work with other programs (Ctrl+C / Ctrl+V).
+
+### From the code to the station (To station)
+
+The station and its code go both ways. **Sync to RAPID** writes the
+station's program as code; **To station** (Code ▸ Program, Controller ▸
+Synchronize, Program ▸ RAPID ▸ **Synchronize to station**, **Ctrl+Shift+U**)
+makes the station match the code — the code on OpenStation's virtual
+controller, as you edited it here or opened it from a file. One undo step
+takes it all back.
+
+- **Work objects** (`wobjdata` with a fixed user frame, not held by the
+  robot) are moved to where the code puts them, or added.
+- **Targets** (`robtarget` with values the code writes) are moved, put in
+  the work object their moves use, or added. A target the code declares
+  but no move uses keeps its work object.
+- **The tool** most moves use becomes the robot's tool, with the mass and
+  centre of gravity its `tload` writes (`tool0`: no tool).
+- **Paths**: every procedure without parameters except `main` becomes a
+  path of its MoveJ, MoveL and MoveC to declared targets and its calls of
+  the other paths, in written order. `main`'s calls say which paths it
+  calls and in what order; if `main` moves the robot itself (or calls a
+  path twice), its moves and calls become a path of their own (`MainPath`)
+  that `main` calls. Paths the code no longer has are removed.
+- **Configurations** the code writes are kept: where the station would
+  write another one, the target's configuration is pinned (as the reach
+  check's Apply does), so Sync to RAPID writes it back the same.
+
+What a station path cannot hold stays in the code, and the report under
+the editor lists it: I/O, waits and other instructions, moves to computed
+targets (`Offs(…)`), MoveAbsJ, calls of routines that are not paths, IF and
+loops (their moves are taken in written order), work objects held by the
+robot. Speed and zone data the code declares itself are taken as the
+nearest predefined data (by TCP speed and zone radius, from the
+controller's own table) and named there. After To station the code and the
+station show as in sync; Sync to RAPID would write the code again from the
+station, without what only the code has — the report says so when that is
+the case. Code that does not build is refused with its first error and
+line; nothing changes then.
+
+With a backup open, the 3D targets and paths come from its modules, so
+**To station** applies the edited modules (as **Apply**).
+
+## The Controller tab
+
+Ribbon ▸ **Controller** shows OpenStation's own virtual controller — the
+states are OpenStation's, not a real controller's (connecting to one is
+not built yet).
+
+- **Motors on/off** — Start needs them on. **Auto/Manual** — Manual caps
+  the speed override at 25 % (OpenStation's stand-in for reduced speed).
+  **Restart** stops playback, drops the last run, sets the program
+  pointer to main and the motors on.
+- **Speed override** and **Program pointer** (main or any routine; **PP
+  to Main** resets it), then **Start** / **Stop**. With a backup open the
+  routine runs as in the Run tab; in a station, main runs the program and
+  a path's name runs that path. **Stop** halts playback.
+- **Event log**: every status message with the time since the app opened;
+  warnings stand out. **Clear log** empties it; **I/O** opens the I/O tab
+  of an opened backup (Simulation ribbon).
+
+## Checking and recording a run (Simulation tab)
+
+- **Simulations** (Simulation tab, station and backup alike): every run.
+  - The run **playing**: Play/Pause, **Stop** (back to its start), where
+    it is (seconds and a bar).
+  - **Earlier runs** (up to six): **Play** one again from where it
+    stopped (the one playing waits in the list), **×** removes it,
+    **Clear the list**.
+  - A backup's runs are **computed** on their own threads, up to three at
+    once: each shows its time so far and how many seconds of robot time it
+    has simulated, and a **Stop** (the computation ends at its next
+    instruction; its result is not kept). A run that finishes while another
+    plays waits in the list (the status line says so). The station's
+    Simulate runs in the background too (status bar: the robot time so far,
+    **Cancel**).
+  - **Pause all**, **Resume**, **Stop all** (stops every computation and
+    puts the run playing back at its start).
+- **Trace** — what stays of the tool's path in the 3D view (here, or Edit
+  ▸ Preferences, kept between sessions): **Stays** (the whole run: where
+  the tool went bright, the rest dimmed), **Fades** (only the last
+  seconds behind the tool, fading out; *Fades after* sets how many), or
+  **Until cleared** (where the tool went stays, run after run, until you
+  click **Clear trace**). **Clear trace** removes what is drawn; the trace
+  starts again from where the tool is.
+- **Tool collisions**: after a run, checks the tool's body — the line from
+  the flange to 5 mm short of the TCP (with tool0, a 50 mm stub) — against
+  every visible part, fixture and obstacle along the run, up to 2000
+  positions. Each hit lists its time, the object and the point; **Show**
+  moves playback there. The robot's arm is not checked.
+- **Measure** (D, Geometry ▸ Measure, right-click ▸ Measure): distances,
+  chains, angles, holes, points, frames and clearances in any frame and
+  unit — see [Measuring](#measuring-d).
+- **Save view image**: the 3D view as a PNG, where a Save dialog says
+  (your Pictures folder to start with).
+- **Export geometry** (File menu, Geometry ▸ Create ▸ Export STL/OBJ):
+  the selected part — or, with nothing selected, every visible part,
+  fixture and obstacle — as a binary **STL** or an **OBJ** file, in world
+  coordinates and millimetres, for other programs. The meshes are written
+  (exact CAD edges are not).
+
+## The reach and configuration check
+
+Every simulation also checks, move by move, whether the robot can reach
+the program and follow it in the configurations it is written with — the
+station's `main` (or the path you simulate), or with a backup open every
+routine the run goes through. **Reach check** (Home ▸ Program, Simulation
+▸ Check) runs it on its own. The result is a card in the Simulation panel
+(station) or the Run tab (backup):
+
+- **Reached as planned**: a joint move goes to the configuration nearest
+  where the robot is — the previous target's arm configuration when the
+  target can be reached in it; a linear or circular move is followed in
+  small steps (5 mm, 2°).
+- **Earlier configuration**: the previous target's arm configuration does
+  not reach it, so the configuration of an earlier target is used.
+- **Arm turns over** (shown for information): a joint move reaches it in
+  another arm configuration (cfx) than the previous target.
+- **Needs a configuration**: a linear move cannot be followed as
+  programmed — it leaves the reach, needs the arm or wrist to turn over,
+  or would change cfx, which the controller refuses on linear moves
+  (ConfL\On, the default: on a 6-axis robot axes 1, 4 and 6 must not turn
+  more than 180° and cfx must not change). Every configuration where the
+  linear stretch starts (its MoveJ target) is tried for the whole
+  stretch, and the one nearest to where the robot was is suggested, with
+  the others. Point at a target's **Give …** button to see the robot,
+  see-through, standing at it that way. **Apply** (one target) or **Apply N suggested
+  configurations** gives the targets those configurations: the RAPID is
+  written with them and the simulation goes to them (one undo step).
+- **Out of reach**: no configuration reaches the target. When turning the
+  tool about its axis reaches it, the card says by how much (**Optimize**
+  opens the optimizer); otherwise move the target or the robot.
+
+Click a row's name to select its target. The RAPID OpenStation writes uses
+the configuration each target is reached in when the program is walked
+from the home position (or the one you applied), so the written program
+and the check agree. With a backup open the card lists, per routine,
+targets reached in another configuration than written and moves that
+leave the reach; **Write N suggested configurations** writes the
+pre-selected ones into the robtargets (as Auto-configure does).
+
+## Themes and keyboard shortcuts
+
+The **View** tab shows the three themes — **Dark**, **Light** and **High
+contrast** — as small pictures; click one. Next to them: the **accent
+colour**, the interface **size** (Larger, Smaller, back to 100 %), the
+**Browser** and **Properties** panels, and the 3D view's background
+(**Gradient** or **Plain**). The theme button at the right end of the menu
+row (or Ctrl+Shift+L) switches to the next theme; **Preferences…**
+(Ctrl+,) has the same settings. **Help ▸ Keyboard shortcuts** (F1) lists every
+command; **Change** a command's keys by pressing new ones (Esc cancels,
+Backspace leaves it without keys); a key another command had moves to
+the new one and the status line says so; **Reset** / **Reset all** bring
+the defaults back. Your choices are kept for your user account.
+## Setting up and running (one command)
+
+From the checkout, run the launcher for your system. The first run checks the
+build prerequisites, offers to install whatever is missing (it asks before
+each install and never accepts a license for you), builds OpenStation, and
+starts it. Later runs just rebuild what changed and start the app. The app
+is started from an **optimized** build: it runs 7–10 times faster than the
+debug build at everything (the first optimized build takes a few minutes,
+later ones under a minute). `--perf-log file` (after `--`) writes the
+frames slower than 12 ms with their slowest parts, to find what is slow.
+
+**Moving OpenStation to another computer:** every successful build also
+writes `dist/OpenStation-transfer.zip` — the sources, the launchers, the
+docs and scripts, and (when the optimized program has been built) the
+ready Windows program `bin/windows-x64/openstation-app.exe`, with
+`TRANSFER.md` inside saying how to run it. Copy that one file. On a 64-bit
+Windows 10/11 PC run the program directly (nothing to install: its C
+runtime is built in) or double-click `openstation.cmd` to build there; on
+Linux or macOS unzip it and run `sh openstation.sh` (the first build
+downloads the Rust libraries unless the archive was made with
+`pack --offline-sources`). Your private files and build output are never
+put in it. `OPENSTATION_NO_PACK=1` turns the automatic packing off.
+
+| System | Command |
+|---|---|
+| Windows | double-click `openstation.cmd`, or run `openstation.cmd` in a terminal |
+| Linux, macOS | `./openstation.sh` |
+
+Both launchers take the same commands:
+
+| Command | What it does |
+|---|---|
+| *(none)* | set up whatever is missing, build the **optimized** app, start it (`--debug`: the quick-to-compile, slow-to-run build) |
+| `setup` | install and verify the prerequisites only (`--dry-run` shows the plan and changes nothing) |
+| `run` | build (optimized) and start; arguments after `--` go to the app, e.g. `run -- --demo-sim 0.75` |
+| `build` | build the app (`--release` for an optimized build) |
+| `test` | run the tests (`test -p kine` for one crate) |
+| `check` | the full gate: formatting, clippy with warnings as errors, all tests |
+| `smoke` | start the app, save one screenshot, exit |
+| `doctor` | report what is installed; changes nothing |
+| `pack` | put everything into `dist/OpenStation-transfer.zip` (`.tar.gz` from `openstation.sh`) for another computer — also done after every successful build of the app; `--offline-sources` adds every Rust library (~470 MB) so it builds without internet |
+
+What `setup` needs and how it gets it:
+
+- **Rust** — installed per user through [rustup](https://rustup.rs) when
+  missing; the toolchain pinned in `rust-toolchain.toml` (with clippy and
+  rustfmt) is added explicitly.
+- **Windows linker** — OpenStation builds for the MSVC target. `setup`
+  offers two routes and asks which one you want (`--linker vs` or
+  `--linker xwin` answers in advance):
+  1. *Visual Studio 2022 Build Tools* with the C++ workload, installed by
+     winget — the standard route; needs administrator approval.
+  2. *No-admin kit* — the linker that ships with Rust plus Microsoft's C
+     runtime and Windows SDK libraries fetched by the open-source tool
+     [xwin](https://github.com/Jake-Shadle/xwin) into your user profile
+     (about 620 MB). The libraries are Microsoft software: `setup` shows
+     the license link and continues only after you type `accept` (or pass
+     `--accept-microsoft-license`).
+- **Linux** — a C toolchain and the X11/Wayland, xkbcommon and Vulkan
+  run-time libraries, installed through apt, dnf or pacman after showing
+  the exact `sudo` command.
+- **macOS** — Apple's Command Line Tools (`xcode-select --install`).
+
+`setup` proves the result by compiling and linking a tiny test program, so a
+broken toolchain is reported in seconds rather than at the end of the first
+long build. `doctor` runs the same checks read-only.
+
+The app starts in `Documents/OpenStation` (override with the
+`OPENSTATION_WORKDIR` environment variable): stations you save and packages
+you export land there, not in the source checkout. On Windows, a checkout
+inside OneDrive builds into `%LOCALAPPDATA%\openstation-target` so the sync
+client does not churn through build output (`CARGO_TARGET_DIR` overrides).
+
+**Files put back with older dates.** Cargo decides what to compile again by
+file dates. Source files that come back with dates older than the last
+build (unzipped from an archive, restored from OneDrive or a backup, copied
+with their dates) look unchanged to it, and the build keeps the old
+compiled code: it then fails on names the old code lacks, for example
+``could not find `curves` in `station_model` ``, or runs the old code. The
+Windows launcher guards against this. After every build it records a
+fingerprint (SHA-256) of each file under `crates\` in the build folder, and
+before the next build it compiles again every package with a file whose
+content changed while its date did not, saying so:
+
+    [openstation] warning: 1 source file(s) changed since the last build but carry an older date (crates\station-model\src\lib.rs), ... so it is compiled again for: station-model.
+
+That costs a minute or so of compiling; nothing else needs doing.
+`openstation.cmd doctor` lists such files without changing anything (row
+`sources`). The Linux/macOS script has no such guard yet: there, after
+restoring files with old dates, run `cargo clean -p <package>` (or
+`cargo clean`) once.
+
+Verification status: the Windows launcher is exercised end to end (doctor,
+dry-run setup, build, smoke, tests, the full gate), and so is its guard for
+files put back with older dates. The download-and-install
+branches (rustup, winget, a fresh xwin fetch) and the Linux/macOS script on
+real machines are not yet verified — see `docs/progress.md`.
+
+## Building by hand
+
+Prerequisites: [Rust](https://rustup.rs) (stable; the toolchain is pinned in
+`rust-toolchain.toml`), Git, and on Windows a working MSVC linker (see
+above).
+
+```sh
+git clone <repository-url>
+cd openstation
+cargo build --workspace     # Windows: add --target x86_64-pc-windows-msvc
+cargo test --workspace      # Windows: add --target x86_64-pc-windows-msvc
+```
+
+Expected: a clean build and all tests passing. If either fails on a supported
+platform, that is a bug — please report it with the full output.
+
+## Running the application
+
+```sh
+cargo run -p openstation-app     # Windows: add --target x86_64-pc-windows-msvc
+```
+
+Opens the OpenStation window on the demo station. Close it from the
+window's close button. Useful flags:
+
+- `--version` — print the version and exit.
+- `--smoke` — open the window, render two frames, close automatically, and
+  print `smoke: window opened and closed cleanly` (used by CI).
+- `--smoke-shot <file.png>` — like `--smoke`, but save a screenshot of the
+  last frame first (headless visual verification).
+- `--demo-mode <shaded|shaded-edges|wireframe|points|bbox>` — start with
+  that global display override (used with `--smoke-shot` to verify each
+  draw path).
+- `--open <backup folder | file.tar | file.ostation>` — open it at
+  startup.
+- `--sample-cell` — open the made-up sample backup at startup (what
+  File → **Sample cell** opens).
+- `--demo-sim [fraction]` — simulate at startup (the opened backup's
+  entry routine, or the demo program) and park playback at that fraction
+  of the cycle (default 0.6).
+- `--select <name>` — select a target of the opened backup (its
+  editor opens), or else a station target or part by name; for
+  screenshots.
+- `--speed-colors` — start with the TCP trace colored by speed; for
+  screenshots.
+- `--warm-start` — runs of the opened backup start where a cycle ends
+  (the Run tab's **Start from**).
+- `--tab <properties|run|rapid|io|export|robot>` — open that tab of the
+  backup panel; for screenshots.
+- `--tool <select|move|rotate|scale|place>` — start with that tool.
+- `--shortcuts` — open the keyboard-shortcuts window; for screenshots.
+- `--demo-drag` — with `--select`, `--tool` and `--smoke-shot`: drag the
+  selection's handle with scripted mouse events before the screenshot,
+  to check the mouse path without a person at the mouse.
+
+Requirements: a GPU (or software renderer) reachable by Vulkan, DirectX 12, or
+Metal. On Linux without a display, run under `xvfb-run` with
+`mesa-vulkan-drivers` installed.
+
+Known issue: built for the Windows **GNU** target
+(`x86_64-pc-windows-gnu`), wgpu-linked binaries currently crash at startup —
+always build for `x86_64-pc-windows-msvc` on Windows (the launcher does; a
+GNU-hosted Rust toolchain is fine as long as the target is MSVC).

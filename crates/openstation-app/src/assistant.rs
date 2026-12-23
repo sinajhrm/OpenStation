@@ -1,0 +1,999 @@
+//! The built-in assistant (M8 stage 2, ADR-013): chats with any provider
+//! ([`ai_core`]), working in the station through the same tool layer as
+//! MCP clients ([`crate::agent`]) — every change tried on a copy, then
+//! Plan / Ask / Auto, files always asking.
+//!
+//! - A **chat** fixes its system prompt and tools when it starts (the
+//!   providers' caches and Anthropic's preserved thinking need an
+//!   unchanged prefix); the station is described in its first message, and
+//!   the user's `@` mentions add descriptions as they go.
+//! - Its **history** (what the model gets) is append-only until a
+//!   compaction replaces it with a summary; its **transcript** (what the
+//!   user sees) keeps everything, with a marker where it was compacted.
+//! - **Tools**: every engine command as a typed tool, or — for models with
+//!   little context — a compact set: `command` (any OpenStation command by
+//!   its text) with `overview`, `find`, `describe`, `help` and `view`.
+//! - **Settings** (`ai.json` beside the user's settings): the providers
+//!   (no secrets: keys are in the OS credential store), the default one,
+//!   the budget. Spending is kept in `ai-usage.jsonl`, chats in
+//!   `ai-chats/`.
+
+use ai_core::chat::{Message, Part, Role, ToolSpec, Turn};
+use ai_core::providers::{Kind, Provider};
+use ai_core::usage::{Budget, Ledger, PriceTable};
+use mcp::{Value, json};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+mod session;
+pub use session::{CLIENT, Live, MAX_TURNS, Phase, Session, Step, Wake, run_tool_headless};
+
+/// The assistant's system prompt: the same for every chat (so providers
+/// cache it across chats), the station's own facts come in messages.
+#[must_use]
+pub fn system_prompt() -> String {
+    format!(
+        "You are the assistant built into OpenStation, working with the user in the station they \
+         have open. Use the tools to look before you change anything, change one step at a time, \
+         and say what you did and how to check it. Changes may need the user's approval (their \
+         mode: Plan proposes only, Ask waits for their Apply, Auto applies); a tool result says \
+         when a change was not applied. Keep answers short and concrete; lengths in mm, angles in \
+         degrees.\n\n{}",
+        crate::agent::PRIMER
+    )
+}
+
+/// The compact tool set's general tool.
+pub const COMMAND_TOOL: &str = "command";
+
+/// Tools of the compact set besides `command`.
+const COMPACT_TOOLS: [&str; 5] = ["overview", "find", "describe", "help", "view"];
+
+/// The tools of a chat.
+#[must_use]
+pub fn tools(compact: bool) -> Vec<ToolSpec> {
+    let all = crate::agent::tools();
+    let spec = |t: &Value| ToolSpec {
+        name: t["name"].as_str().unwrap_or_default().to_owned(),
+        description: t["description"].as_str().unwrap_or_default().to_owned(),
+        schema: t["inputSchema"].clone(),
+    };
+    if !compact {
+        return all.iter().map(spec).collect();
+    }
+    let mut v = vec![ToolSpec {
+        name: COMMAND_TOOL.to_owned(),
+        description: "Run any OpenStation command by its text, as typed in OpenStation's Command \
+                      line: `align paths=Path_10 to=Table.top from=wobj_plate offset=50`, \
+                      `target.create name=p1 at=1500,0,800`, `simulate`. `help` lists the \
+                      commands, `help name=align` shows one. Changes are tried on a copy first \
+                      and follow the user's mode."
+            .to_owned(),
+        schema: json!({
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "the command and its arguments"}},
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    }];
+    v.extend(
+        all.iter()
+            .filter(|t| COMPACT_TOOLS.contains(&t["name"].as_str().unwrap_or_default()))
+            .map(spec),
+    );
+    v
+}
+
+/// A tool call as the tool layer takes it (the compact `command` tool is
+/// read into the engine command it names).
+///
+/// # Errors
+/// The command text cannot be read.
+pub fn tool_call(name: &str, input: &Value) -> Result<mcp::ToolCall, String> {
+    let (name, arguments) = if name == COMMAND_TOOL {
+        let text = input
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or("command needs text")?;
+        let call = crate::api::Call::parse(text).map_err(|e| e.message)?;
+        let mut args = mcp::Map::new();
+        for (k, v) in call.args {
+            args.insert(k, json!(v));
+        }
+        (crate::agent::tool_name(&call.name), args)
+    } else {
+        (
+            name.to_owned(),
+            input.as_object().cloned().unwrap_or_default(),
+        )
+    };
+    Ok(mcp::ToolCall {
+        name,
+        arguments,
+        answers: mcp::Map::new(),
+        can_ask: false,
+        client: CLIENT.to_owned(),
+    })
+}
+
+/// A tool result as message parts.
+#[must_use]
+pub fn result_parts(r: &mcp::ToolResult) -> Vec<Part> {
+    r.content
+        .iter()
+        .filter_map(|c| match c.get("type").and_then(Value::as_str) {
+            Some("text") => c
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|t| Part::Text(t.to_owned())),
+            Some("image") => Some(Part::Image {
+                media_type: c
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png")
+                    .to_owned(),
+                data: c
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the user sees of a chat.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shown {
+    /// The user's message.
+    User(String),
+    /// The assistant's text (and its thinking summary).
+    Assistant {
+        /// What it said.
+        text: String,
+        /// Its thinking summary.
+        thinking: String,
+    },
+    /// A tool call and its answer.
+    Tool {
+        /// The tool.
+        name: String,
+        /// Its arguments, short.
+        args: String,
+        /// Its answer, short (empty while running).
+        result: String,
+        /// It failed.
+        failed: bool,
+    },
+    /// A notice (retrying, a budget, a stop).
+    Notice(String),
+    /// The history was compacted here.
+    Compacted {
+        /// Tokens before.
+        before: u64,
+        /// Tokens after.
+        after: u64,
+    },
+}
+
+impl Shown {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::User(t) => json!({"user": t}),
+            Self::Assistant { text, thinking } => json!({"assistant": text, "thinking": thinking}),
+            Self::Tool {
+                name,
+                args,
+                result,
+                failed,
+            } => json!({"tool": name, "args": args, "result": result, "failed": failed}),
+            Self::Notice(t) => json!({"notice": t}),
+            Self::Compacted { before, after } => json!({"compacted": [before, after]}),
+        }
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        if let Some(t) = s("user") {
+            return Some(Self::User(t));
+        }
+        if let Some(t) = s("assistant") {
+            return Some(Self::Assistant {
+                text: t,
+                thinking: s("thinking").unwrap_or_default(),
+            });
+        }
+        if let Some(n) = s("tool") {
+            return Some(Self::Tool {
+                name: n,
+                args: s("args").unwrap_or_default(),
+                result: s("result").unwrap_or_default(),
+                failed: v.get("failed").and_then(Value::as_bool).unwrap_or(false),
+            });
+        }
+        if let Some(t) = s("notice") {
+            return Some(Self::Notice(t));
+        }
+        let c = v.get("compacted")?.as_array()?;
+        Some(Self::Compacted {
+            before: c.first()?.as_u64()?,
+            after: c.get(1)?.as_u64()?,
+        })
+    }
+}
+
+/// A chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chat {
+    /// Its id (`chat-…`).
+    pub id: String,
+    /// Its title (the first request, short).
+    pub title: String,
+    /// When it began (s since 1970).
+    pub created: u64,
+    /// The provider it talks to.
+    pub provider: String,
+    /// The system prompt, fixed when it began.
+    pub system: String,
+    /// The tools, fixed when it began.
+    pub tools: Vec<ToolSpec>,
+    /// The small tool set.
+    pub compact_tools: bool,
+    /// What the model gets.
+    pub history: Vec<Message>,
+    /// What the user sees.
+    pub transcript: Vec<Shown>,
+    /// Notes kept word for word through compaction.
+    pub pins: Vec<String>,
+    /// Transcript entries the user left out of the next summary.
+    pub excluded: BTreeSet<usize>,
+    /// Tokens used so far.
+    pub usage: ai_core::Usage,
+    /// What it cost so far (priced turns).
+    pub cost: f64,
+}
+
+impl Chat {
+    /// A new chat with a provider.
+    #[must_use]
+    pub fn new(provider: &Provider) -> Self {
+        let created = ai_core::usage::now();
+        Self {
+            id: format!("chat-{created}-{}", &mcp::random_hex()[..6]),
+            title: String::new(),
+            created,
+            provider: provider.id.clone(),
+            system: system_prompt(),
+            tools: tools(provider.compact_tools),
+            compact_tools: provider.compact_tools,
+            history: Vec::new(),
+            transcript: Vec::new(),
+            pins: Vec::new(),
+            excluded: BTreeSet::new(),
+            usage: ai_core::Usage::default(),
+            cost: 0.0,
+        }
+    }
+
+    /// The history ends in tool calls still waiting for their results.
+    #[must_use]
+    pub fn waiting_for_tools(&self) -> bool {
+        self.history
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant && m.tool_calls().next().is_some())
+    }
+
+    /// As JSON (chats are saved so; no secrets in them).
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id, "title": self.title, "created": self.created, "provider": self.provider,
+            "system": self.system, "compact_tools": self.compact_tools,
+            "tools": self.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "schema": t.schema})).collect::<Vec<_>>(),
+            "history": self.history.iter().map(Message::to_json).collect::<Vec<_>>(),
+            "transcript": self.transcript.iter().map(Shown::to_json).collect::<Vec<_>>(),
+            "pins": self.pins, "excluded": self.excluded.iter().collect::<Vec<_>>(),
+            "usage": [self.usage.input, self.usage.cache_read, self.usage.cache_write, self.usage.output],
+            "cost": self.cost,
+        })
+    }
+
+    /// A chat saved with [`Chat::to_json`].
+    #[must_use]
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        let arr = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let u = arr("usage");
+        let n = |i: usize| u.get(i).and_then(Value::as_u64).unwrap_or(0);
+        Some(Self {
+            id: s("id")?,
+            title: s("title").unwrap_or_default(),
+            created: v.get("created").and_then(Value::as_u64).unwrap_or(0),
+            provider: s("provider")?,
+            system: s("system").unwrap_or_else(system_prompt),
+            tools: arr("tools")
+                .iter()
+                .filter_map(|t| {
+                    Some(ToolSpec {
+                        name: t.get("name")?.as_str()?.to_owned(),
+                        description: t.get("description")?.as_str()?.to_owned(),
+                        schema: t.get("schema")?.clone(),
+                    })
+                })
+                .collect(),
+            compact_tools: v
+                .get("compact_tools")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            history: arr("history")
+                .iter()
+                .filter_map(Message::from_json)
+                .collect(),
+            transcript: arr("transcript")
+                .iter()
+                .filter_map(Shown::from_json)
+                .collect(),
+            pins: arr("pins")
+                .iter()
+                .filter_map(|p| p.as_str().map(str::to_owned))
+                .collect(),
+            excluded: arr("excluded")
+                .iter()
+                .filter_map(|x| x.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .collect(),
+            usage: ai_core::Usage {
+                input: n(0),
+                cache_read: n(1),
+                cache_write: n(2),
+                output: n(3),
+            },
+            cost: v.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+        })
+    }
+
+    /// Take a finished turn: into the history and the transcript.
+    pub fn take_turn(&mut self, turn: &Turn, cost: Option<f64>) {
+        let thinking: String = turn
+            .message
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Thinking(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = turn.message.text();
+        if !text.is_empty() || !thinking.is_empty() {
+            self.transcript.push(Shown::Assistant { text, thinking });
+        }
+        for (_, name, input) in turn.message.tool_calls() {
+            self.transcript.push(Shown::Tool {
+                name: name.to_owned(),
+                args: short(&args_text(input), 160),
+                result: String::new(),
+                failed: false,
+            });
+        }
+        self.history.push(turn.message.clone());
+        self.usage = self.usage.plus(turn.usage);
+        self.cost += cost.unwrap_or(0.0);
+    }
+
+    /// The results of the last turn's tool calls, in its order: into the
+    /// history (one message) and the transcript.
+    pub fn take_results(&mut self, results: Vec<(String, String, mcp::ToolResult)>) {
+        let mut parts = Vec::new();
+        for (id, name, r) in results {
+            let text: String = r
+                .content
+                .iter()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(Shown::Tool { result, failed, .. }) = self
+                .transcript
+                .iter_mut()
+                .rev()
+                .find(|s| matches!(s, Shown::Tool { name: n, result, .. } if n == &name && result.is_empty()))
+            {
+                *result = short(&text, 400);
+                *failed = r.is_error;
+            }
+            parts.push(Part::ToolResult {
+                id,
+                name,
+                parts: result_parts(&r),
+                is_error: r.is_error,
+            });
+        }
+        self.history.push(Message {
+            role: Role::User,
+            parts,
+            native: None,
+        });
+    }
+}
+
+/// A tool call's arguments as the Command line writes them:
+/// `paths=Path_10 to=Table.top offset=50` (text with spaces quoted).
+#[must_use]
+pub fn args_text(input: &Value) -> String {
+    let Some(map) = input.as_object() else {
+        return input.to_string();
+    };
+    map.iter()
+        .map(|(k, v)| match v {
+            Value::String(s) if s.is_empty() || s.contains(char::is_whitespace) => {
+                format!("{k}=\"{s}\"")
+            }
+            Value::String(s) => format!("{k}={s}"),
+            other => format!("{k}={other}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The first `n` characters, with `…` when cut.
+#[must_use]
+pub fn short(s: &str, n: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= n {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+/// The assistant's settings (`ai.json`; no secrets).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AiSettings {
+    /// The providers set up.
+    pub providers: Vec<Provider>,
+    /// The one used for new chats.
+    pub default: Option<String>,
+    /// Spending limits.
+    pub budget: Budget,
+    /// Compact when the context is this full (0–1; default 0.8).
+    pub compact_at: Option<f64>,
+    /// What the assistant may change without asking (default Ask).
+    pub mode: crate::settings::PermissionMode,
+    where_: Option<PathBuf>,
+}
+
+impl AiSettings {
+    /// The folder beside the user's settings.
+    #[must_use]
+    pub fn folder() -> Option<PathBuf> {
+        crate::settings::default_store().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    }
+
+    /// Kept in memory only (verification runs, tests).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    /// The settings in `folder` (defaults when missing).
+    #[must_use]
+    pub fn load(folder: Option<PathBuf>) -> Self {
+        let path = folder.map(|f| f.join("ai.json"));
+        let v: Value = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| json!({}));
+        Self {
+            providers: v
+                .get("providers")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Provider::from_json).collect())
+                .unwrap_or_default(),
+            default: v.get("default").and_then(Value::as_str).map(str::to_owned),
+            budget: v.get("budget").map(Budget::from_json).unwrap_or_default(),
+            compact_at: v.get("compact_at").and_then(Value::as_f64),
+            mode: v
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(crate::settings::PermissionMode::from_id)
+                .unwrap_or_default(),
+            where_: path,
+        }
+    }
+
+    /// Save (a no-op in memory).
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn save(&self) -> Result<(), String> {
+        let Some(p) = &self.where_ else {
+            return Ok(());
+        };
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let v = json!({
+            "providers": self.providers.iter().map(Provider::to_json).collect::<Vec<_>>(),
+            "default": self.default, "budget": self.budget.to_json(), "compact_at": self.compact_at,
+            "mode": self.mode.id(),
+        });
+        std::fs::write(p, serde_json::to_string_pretty(&v).unwrap_or_default())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The provider of an id, or the default (or the first).
+    #[must_use]
+    pub fn provider(&self, id: Option<&str>) -> Option<&Provider> {
+        let want = id.or(self.default.as_deref());
+        match want {
+            Some(w) => self.providers.iter().find(|p| p.id.eq_ignore_ascii_case(w)),
+            None => self.providers.first(),
+        }
+    }
+
+    /// Where chats are kept.
+    #[must_use]
+    pub fn chats_dir(&self) -> Option<PathBuf> {
+        self.where_
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("ai-chats")))
+    }
+
+    /// The spending ledger.
+    #[must_use]
+    pub fn ledger(&self) -> Ledger {
+        Ledger::load(
+            self.where_
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.join("ai-usage.jsonl"))),
+        )
+    }
+
+    /// The price table: the catalog with the user's `prices.json`.
+    #[must_use]
+    pub fn prices(&self) -> PriceTable {
+        self.where_
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("prices.json")))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map_or_else(PriceTable::default, |t| PriceTable::with_overrides(&t))
+    }
+
+    /// Kept in memory only (verification runs): keys too.
+    #[must_use]
+    pub fn in_memory_only(&self) -> bool {
+        self.where_.is_none()
+    }
+
+    /// Where keys are kept: the system's credential store, or memory for
+    /// runs that keep everything in memory.
+    #[must_use]
+    pub fn secrets(&self) -> &'static dyn ai_core::secrets::SecretStore {
+        Self::secrets_for(self.in_memory_only())
+    }
+
+    /// The key store for in-memory runs (`true`) or the system's.
+    #[must_use]
+    pub fn secrets_for(memory: bool) -> &'static dyn ai_core::secrets::SecretStore {
+        static MEMORY: std::sync::OnceLock<ai_core::secrets::MemoryStore> =
+            std::sync::OnceLock::new();
+        static SYSTEM: std::sync::OnceLock<Box<dyn ai_core::secrets::SecretStore>> =
+            std::sync::OnceLock::new();
+        if memory {
+            MEMORY.get_or_init(ai_core::secrets::MemoryStore::default)
+        } else {
+            SYSTEM.get_or_init(ai_core::secrets::system).as_ref()
+        }
+    }
+
+    /// Compact when the context is this full.
+    #[must_use]
+    pub fn compact_share(&self) -> f64 {
+        self.compact_at.unwrap_or(0.8)
+    }
+}
+
+/// The context window of a provider's model (tokens).
+#[must_use]
+pub fn window(p: &Provider, prices: &PriceTable) -> u64 {
+    p.context_window
+        .or_else(|| prices.lookup(&p.model).map(|m| m.context))
+        .unwrap_or(128_000)
+}
+
+/// What a request of this chat is estimated at (tokens).
+#[must_use]
+pub fn estimate(chat: &Chat) -> u64 {
+    ai_core::context::breakdown(&chat.system, &chat.tools, &chat.history).total()
+}
+
+/// Time to compact: the context is fuller than `share` of `window`, no
+/// tool round is open, and the messages hold enough to be worth a summary
+/// (instructions and tool definitions stay whatever happens, so a chat
+/// whose tools alone fill the share is not summarized after every round).
+#[must_use]
+pub fn should_compact(chat: &Chat, window: u64, share: f64) -> bool {
+    let b = ai_core::context::breakdown(&chat.system, &chat.tools, &chat.history);
+    let threshold = window as f64 * share;
+    b.total() as f64 > threshold
+        && ai_core::context::can_compact(&chat.history)
+        && (b.messages + b.pictures) as f64 > (threshold / 4.0).min(4_000.0)
+}
+
+/// The text the summarizer gets: the transcript, without what the user
+/// left out.
+#[must_use]
+pub fn summary_request(chat: &Chat, focus: Option<&str>) -> Vec<Message> {
+    let mut s =
+        String::from("Summarize this session so the work can continue from the summary alone.\n");
+    if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
+        s.push_str(&format!("Keep in particular: {f}\n"));
+    }
+    s.push_str("\n<session>\n");
+    for (i, t) in chat.transcript.iter().enumerate() {
+        if chat.excluded.contains(&i) {
+            continue;
+        }
+        match t {
+            Shown::User(x) => s.push_str(&format!("User: {x}\n")),
+            Shown::Assistant { text, .. } if !text.is_empty() => {
+                s.push_str(&format!("Assistant: {text}\n"))
+            }
+            Shown::Tool {
+                name,
+                args,
+                result,
+                failed,
+            } => s.push_str(&format!(
+                "Assistant ran {name} {args}{}: {result}\n",
+                if *failed { " (failed)" } else { "" }
+            )),
+            Shown::Compacted { .. } => s.push_str("(earlier summarized)\n"),
+            _ => {}
+        }
+    }
+    s.push_str("</session>");
+    vec![Message::user(s)]
+}
+
+/// Make the chat's history its summary (`summary` from the summarizer)
+/// with the last turns word for word: tokens before and after.
+pub fn apply_summary(chat: &mut Chat, summary: &str) -> (u64, u64) {
+    let before = estimate(chat);
+    let mut text = summary.trim().to_owned();
+    let tail = last_turns(chat, 2, 6_000);
+    if !tail.is_empty() {
+        text.push_str("\n\nThe last messages, word for word:\n");
+        text.push_str(&tail);
+    }
+    chat.history = ai_core::context::compacted(&text, &chat.pins);
+    let after = estimate(chat);
+    chat.transcript.push(Shown::Compacted { before, after });
+    (before, after)
+}
+
+/// The user's last `users` requests and the assistant's answers since,
+/// as they were written (what was left out is not; nothing from before
+/// the last summary), at most `max_chars` (the oldest cut first).
+#[must_use]
+pub fn last_turns(chat: &Chat, users: usize, max_chars: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = 0;
+    for (i, t) in chat.transcript.iter().enumerate().rev() {
+        if chat.excluded.contains(&i) {
+            continue;
+        }
+        match t {
+            Shown::User(x) => {
+                out.push(format!("User: {}", x.trim()));
+                seen += 1;
+                if seen >= users {
+                    break;
+                }
+            }
+            Shown::Assistant { text, .. } if !text.trim().is_empty() => {
+                out.push(format!("Assistant: {}", text.trim()));
+            }
+            Shown::Compacted { .. } => break,
+            _ => {}
+        }
+    }
+    out.reverse();
+    let s = out.join("\n");
+    let n = s.chars().count();
+    if n <= max_chars {
+        s
+    } else {
+        format!("…{}", s.chars().skip(n - max_chars).collect::<String>())
+    }
+}
+
+/// Record a turn's spending: its cost, when the model is priced.
+pub fn record(
+    ledger: &mut Ledger,
+    prices: &PriceTable,
+    p: &Provider,
+    chat: &str,
+    model: &str,
+    usage: ai_core::Usage,
+) -> Option<f64> {
+    let cost = prices
+        .lookup(model)
+        .and_then(|m| m.price)
+        .map(|pr| pr.cost(&usage));
+    let _ = ledger.record(ai_core::usage::Entry {
+        at: ai_core::usage::now(),
+        provider: p.id.clone(),
+        model: model.to_owned(),
+        chat: chat.to_owned(),
+        usage,
+        cost,
+    });
+    cost
+}
+
+/// The overview of the station (the first message's facts).
+#[must_use]
+pub fn overview(app: &mut crate::hook::AppAutomation) -> String {
+    let mut ctx = crate::api::Ctx {
+        app,
+        settings: None,
+    };
+    crate::api::run(&mut ctx, &crate::api::Call::new("overview"))
+        .map(|o| {
+            let mut s = o.message;
+            for r in o.rows {
+                s.push('\n');
+                s.push_str(&r);
+            }
+            s
+        })
+        .unwrap_or_default()
+}
+
+/// A request with the `@` mentions described after it.
+#[must_use]
+pub fn with_mentions(app: &mut crate::hook::AppAutomation, text: &str) -> String {
+    let mut s = text.to_owned();
+    for name in mentions(text) {
+        let call = if name.eq_ignore_ascii_case("sel") {
+            crate::api::Call::new("overview")
+        } else {
+            crate::api::Call::new("describe").with("name", &name)
+        };
+        let mut ctx = crate::api::Ctx {
+            app,
+            settings: None,
+        };
+        if let Ok(o) = crate::api::run(&mut ctx, &call) {
+            let detail = if name.eq_ignore_ascii_case("sel") {
+                o.rows
+                    .iter()
+                    .find(|r| r.starts_with("selected:"))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                o.rows.join("\n")
+            };
+            s.push_str(&format!(
+                "\n\n<about name=\"{name}\">\n{}\n</about>",
+                short(&detail, 4000)
+            ));
+        }
+    }
+    s
+}
+
+/// A whole exchange without a window (`ai.ask`, scripts, tests): the
+/// model's turns and its tool calls until it answers, at most `max_turns`
+/// turns. With nobody to approve, Ask works as Plan here: changes are
+/// proposed, not made (Auto makes them).
+///
+/// # Errors
+/// Sign-in, the network, the provider, or a budget reached.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_headless(
+    app: &mut crate::hook::AppAutomation,
+    ai: &AiSettings,
+    transport: std::sync::Arc<dyn ai_core::http::Transport>,
+    p: &Provider,
+    text: &str,
+    mode: crate::settings::PermissionMode,
+    max_turns: usize,
+    on_event: &mut dyn FnMut(&ai_core::Event),
+) -> Result<Chat, String> {
+    let mut s = Session::new(ai, p.clone(), transport, std::sync::Arc::new(|| {}));
+    s.max_turns = u32::try_from(max_turns.max(1)).unwrap_or(u32::MAX);
+    s.send(app, text)?;
+    loop {
+        match s.poll(true, on_event) {
+            Step::Tools(calls) => {
+                for (i, tc) in calls {
+                    let r = run_tool_headless(app, mode, &tc);
+                    s.give(i, r);
+                }
+            }
+            Step::Failed(e) => return Err(e),
+            Step::Budget(why) => {
+                return Err(format!(
+                    "the budget is reached ({why}); raise it with ai.budget"
+                ));
+            }
+            Step::Finished | Step::Nothing => {
+                if !s.busy() {
+                    break;
+                }
+            }
+            Step::Progress => {}
+        }
+    }
+    Ok(s.chat)
+}
+/// Save a chat in `dir`.
+///
+/// # Errors
+/// The file cannot be written.
+pub fn save_chat(dir: &std::path::Path, chat: &Chat) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        dir.join(format!("{}.json", chat.id)),
+        serde_json::to_string(&chat.to_json()).unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The chats kept in `dir`, newest first.
+#[must_use]
+pub fn load_chats(dir: &std::path::Path) -> Vec<Chat> {
+    let mut v: Vec<Chat> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter_map(|v| Chat::from_json(&v))
+        .collect();
+    v.sort_by_key(|c| std::cmp::Reverse(c.created));
+    v
+}
+
+/// A chat as Markdown (export).
+#[must_use]
+pub fn markdown(chat: &Chat) -> String {
+    let mut s = format!(
+        "# {}\n\n",
+        if chat.title.is_empty() {
+            "OpenStation chat"
+        } else {
+            &chat.title
+        }
+    );
+    for t in &chat.transcript {
+        match t {
+            Shown::User(x) => s.push_str(&format!("**You:** {x}\n\n")),
+            Shown::Assistant { text, .. } => s.push_str(&format!("**Assistant:** {text}\n\n")),
+            Shown::Tool {
+                name,
+                args,
+                result,
+                failed,
+            } => s.push_str(&format!(
+                "> `{name}` {args}{}\n> {}\n\n",
+                if *failed { " (failed)" } else { "" },
+                result.replace('\n', "\n> ")
+            )),
+            Shown::Notice(x) => s.push_str(&format!("_{x}_\n\n")),
+            Shown::Compacted { before, after } => s.push_str(&format!(
+                "---\n_compacted: about {before} tokens became {after}_\n\n"
+            )),
+        }
+    }
+    s
+}
+
+/// The first message of a chat: the request, and the station as it is.
+#[must_use]
+pub fn first_message(text: &str, overview: &str) -> Message {
+    Message::user(format!(
+        "<station>\n{}\n</station>\n\n{text}",
+        short(overview, 12_000)
+    ))
+}
+
+/// What `@name` mentions in a request add: each thing described.
+#[must_use]
+pub fn mentions(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter_map(|w| w.strip_prefix('@'))
+        .map(|w| {
+            w.trim_end_matches(|c: char| ",.;:!?)".contains(c))
+                .to_owned()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Is the provider's wire format one that keeps tool results' pictures
+/// inside the result (else they go in a following user message).
+#[must_use]
+pub fn pictures_in_results(kind: Kind) -> bool {
+    matches!(kind, Kind::Anthropic | Kind::Gemini | Kind::OpenAiResponses)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chats_tools_and_settings() {
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut c = Chat::new(&p);
+        assert!(c.tools.len() > 60, "the full set");
+        let small = tools(true);
+        assert_eq!(small[0].name, COMMAND_TOOL);
+        assert!(small.iter().any(|t| t.name == "find") && small.len() == 6);
+        let tc = tool_call(
+            COMMAND_TOOL,
+            &json!({"text": "align paths=Path_10 to=Table.top offset=50"}),
+        )
+        .unwrap();
+        assert_eq!(tc.name, "align");
+        assert_eq!(tc.arguments["offset"], "50");
+        assert!(tool_call(COMMAND_TOOL, &json!({"text": "x=1"})).is_err());
+        c.history
+            .push(first_message("Put Path_10 on the table", "Table — fixture"));
+        c.transcript
+            .push(Shown::User("Put Path_10 on the table".into()));
+        let turn = Turn {
+            message: Message {
+                role: Role::Assistant,
+                parts: vec![
+                    Part::Thinking("look".into()),
+                    Part::Text("Let me look.".into()),
+                    Part::ToolCall {
+                        id: "t1".into(),
+                        name: "find".into(),
+                        input: json!({"text": "table"}),
+                    },
+                ],
+                native: None,
+            },
+            usage: ai_core::Usage {
+                input: 100,
+                output: 20,
+                ..Default::default()
+            },
+            stop: ai_core::Stop::ToolUse,
+        };
+        c.take_turn(&turn, Some(0.01));
+        assert!(c.waiting_for_tools());
+        c.take_results(vec![(
+            "t1".into(),
+            "find".into(),
+            mcp::ToolResult::text("fixture Table"),
+        )]);
+        assert!(!c.waiting_for_tools());
+        assert!(
+            matches!(&c.transcript[2], Shown::Tool { result, .. } if result == "fixture Table")
+        );
+        let back = Chat::from_json(&c.to_json()).unwrap();
+        assert_eq!(back, c);
+        assert!(markdown(&c).contains("**You:** Put Path_10"));
+        assert_eq!(
+            mentions("put @Path_10 on @Table, please"),
+            ["Path_10", "Table"]
+        );
+        let mut s = AiSettings::in_memory();
+        s.providers.push(p.clone());
+        assert_eq!(s.provider(None).unwrap().id, p.id);
+        assert!(s.save().is_ok());
+    }
+}

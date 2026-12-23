@@ -1,0 +1,3170 @@
+//! The commands of the engine. Each is a [`Spec`]: its name, one line of
+//! help, its arguments and the handler that runs it through the same
+//! [`AppState`] calls the windows make. With a backup open the same
+//! commands work on its targets, routines and work objects.
+
+use super::refs::{self, Frame, Moves, Targets};
+use super::{ApiError, Args, Ctx, Kind, Outcome, Param, Spec, opt, req};
+use crate::align::{AlignOptions, MoveChange, OffsetFrame};
+use crate::program::MoveKind;
+use crate::state::AppState;
+use automation_api::AutomationHook;
+use glam::{DQuat, DVec3};
+use program_ir::ir::MotionKind;
+use station_model::scene::{ObjectKind, Pose};
+use std::path::Path;
+
+const TARGETS: Param = opt("targets", Kind::Targets, "targets to act on");
+const OBJECTS: Param = opt("objects", Kind::Objects, "parts or work objects to act on");
+const PATHS: Param = opt("paths", Kind::Paths, "paths whose targets to act on");
+const STEP: Param = opt(
+    "step",
+    Kind::Integer,
+    "a station path: insert before this step (1-based, moves and calls counted)",
+);
+const BEFORE: Param = opt("before", Kind::Moves, "insert before this move (Path:N)");
+const AFTER: Param = opt("after", Kind::Moves, "insert after this move (Path:N)");
+const FRAME: Param = opt(
+    "frame",
+    Kind::Frame,
+    "axes: world (default), own, wobj, or a target, work object or part",
+);
+
+/// Every command, in the order `help` lists them.
+pub(super) static SPECS: &[Spec] = &[
+    // ---- Help and queries
+    Spec {
+        name: "help",
+        summary: "List the commands, or show one with its arguments",
+        params: &[opt("name", Kind::Text, "a command")],
+        edits: false,
+        run: help,
+    },
+    Spec {
+        name: "list",
+        summary: "List targets, paths, moves, parts, work objects or modules",
+        params: &[
+            req(
+                "what",
+                Kind::Choice(&[
+                    "targets",
+                    "paths",
+                    "moves",
+                    "parts",
+                    "workobjects",
+                    "modules",
+                ]),
+                "what to list",
+            ),
+            opt("path", Kind::Paths, "moves of this path only"),
+        ],
+        edits: false,
+        run: list,
+    },
+    Spec {
+        name: "get",
+        summary: "A target's or part's pose in world coordinates",
+        params: &[req("name", Kind::Text, "a target, work object or part")],
+        edits: false,
+        run: get,
+    },
+    // ---- Selection and history
+    Spec {
+        name: "select",
+        summary: "Select targets, paths, moves or parts (add=true keeps the selection)",
+        params: &[
+            TARGETS,
+            OBJECTS,
+            opt("paths", Kind::Paths, "paths to select"),
+            opt("moves", Kind::Moves, "moves to select"),
+            opt("add", Kind::Bool, "add to what is selected"),
+        ],
+        edits: false,
+        run: select,
+    },
+    Spec {
+        name: "select.clear",
+        summary: "Select nothing",
+        params: &[],
+        edits: false,
+        run: select_clear,
+    },
+    Spec {
+        name: "undo",
+        summary: "Undo the last change",
+        params: &[],
+        edits: true,
+        run: undo,
+    },
+    Spec {
+        name: "redo",
+        summary: "Redo the last undone change",
+        params: &[],
+        edits: true,
+        run: redo,
+    },
+    // ---- Files
+    Spec {
+        name: "station.new",
+        summary: "A new empty station with the verified robot",
+        params: &[
+            opt("name", Kind::Text, "its name"),
+            opt("table", Kind::Bool, "a table in front of the robot"),
+        ],
+        edits: true,
+        run: station_new,
+    },
+    Spec {
+        name: "open",
+        summary: "Open a station (.ostation) or a controller backup (folder or .tar)",
+        params: &[req("path", Kind::File, "the file or folder")],
+        edits: true,
+        run: open,
+    },
+    Spec {
+        name: "save",
+        summary: "Save the station (.ostation); path= saves as",
+        params: &[opt(
+            "path",
+            Kind::File,
+            "where (default: where it was opened)",
+        )],
+        edits: false,
+        run: save,
+    },
+    Spec {
+        name: "import",
+        summary: "Import a part (STEP, SAT, STL, OBJ)",
+        params: &[req("path", Kind::File, "the file")],
+        edits: true,
+        run: import,
+    },
+    Spec {
+        name: "export.backup",
+        summary: "Write the opened backup with its edited modules (folder or .tar)",
+        params: &[req("path", Kind::File, "where")],
+        edits: false,
+        run: export_backup,
+    },
+    Spec {
+        name: "export.program",
+        summary: "Write the station's program as a program package (.tar)",
+        params: &[req("path", Kind::File, "the .tar file")],
+        edits: false,
+        run: export_program,
+    },
+    Spec {
+        name: "export.geometry",
+        summary: "Write parts as STL (or OBJ for a .obj path)",
+        params: &[req("path", Kind::File, "the .stl or .obj file"), OBJECTS],
+        edits: false,
+        run: export_geometry,
+    },
+    // ---- Moving things
+    Spec {
+        name: "move",
+        summary: "Move and turn targets, parts or paths' targets by amounts in a frame's axes",
+        params: &[
+            TARGETS,
+            OBJECTS,
+            PATHS,
+            FRAME,
+            opt("d", Kind::Vec3, "mm along X,Y,Z"),
+            opt("r", Kind::Vec3, "degrees about X,Y,Z (applied Z, Y, X)"),
+        ],
+        edits: true,
+        run: move_by,
+    },
+    Spec {
+        name: "place",
+        summary: "Put the first target or part at a pose in a frame",
+        params: &[
+            TARGETS,
+            OBJECTS,
+            FRAME,
+            req("at", Kind::Vec3, "position, mm"),
+            opt("r", Kind::Vec3, "orientation, degrees about X,Y,Z"),
+        ],
+        edits: true,
+        run: place,
+    },
+    Spec {
+        name: "align",
+        summary: "Carry targets, parts or paths as one body onto a frame",
+        params: &[
+            TARGETS,
+            OBJECTS,
+            PATHS,
+            req("to", Kind::Frame, "the frame to align onto"),
+            opt(
+                "from",
+                Kind::Frame,
+                "the frame carried (default: the first item's)",
+            ),
+            opt("position", Kind::Bool, "carry the position (default true)"),
+            opt(
+                "orientation",
+                Kind::Bool,
+                "turn onto its axes (default true)",
+            ),
+            opt("flip", Kind::Bool, "half a turn about X first"),
+            opt("turn", Kind::Number, "degrees about the frame's Z"),
+            opt("offset", Kind::Number, "mm along the frame's Z"),
+        ],
+        edits: true,
+        run: align,
+    },
+    // ---- Targets
+    Spec {
+        name: "target.create",
+        summary: "Create a target at a pose in a work object",
+        params: &[
+            opt("name", Kind::Text, "its name (default Target_N)"),
+            req("at", Kind::Vec3, "position in the work object, mm"),
+            opt(
+                "r",
+                Kind::Vec3,
+                "orientation, degrees about X,Y,Z (default: tool down)",
+            ),
+            opt("wobj", Kind::Text, "the work object (default: world)"),
+        ],
+        edits: true,
+        run: target_create,
+    },
+    Spec {
+        name: "target.flip",
+        summary: "Turn targets half a turn about their own X (tool Z reversed)",
+        params: &[req("targets", Kind::Targets, "the targets")],
+        edits: true,
+        run: target_flip,
+    },
+    Spec {
+        name: "target.spin",
+        summary: "Turn targets about their own tool Z",
+        params: &[
+            req("targets", Kind::Targets, "the targets"),
+            req("deg", Kind::Number, "degrees"),
+        ],
+        edits: true,
+        run: target_spin,
+    },
+    Spec {
+        name: "target.standoff",
+        summary: "Move targets along their own tool Z",
+        params: &[
+            req("targets", Kind::Targets, "the targets"),
+            req("mm", Kind::Number, "mm (negative: back out)"),
+        ],
+        edits: true,
+        run: target_standoff,
+    },
+    Spec {
+        name: "target.delete",
+        summary: "Delete targets (moves=yes: with the moves that use them), one undo step",
+        params: &[
+            req("targets", Kind::Targets, "the targets"),
+            opt(
+                "moves",
+                Kind::Bool,
+                "also delete the moves that use them (else a used target refuses)",
+            ),
+        ],
+        edits: true,
+        run: target_delete,
+    },
+    Spec {
+        name: "target.conf",
+        summary: "Give a backup's targets a configuration (cf1,cf4,cf6,cfx)",
+        params: &[
+            req("targets", Kind::Targets, "the targets"),
+            req("conf", Kind::Text, "cf1,cf4,cf6,cfx"),
+        ],
+        edits: true,
+        run: target_conf,
+    },
+    Spec {
+        name: "robot.to",
+        summary: "Move the robot to a station target",
+        params: &[req("target", Kind::Targets, "one target")],
+        edits: false,
+        run: robot_to,
+    },
+    // ---- Paths
+    Spec {
+        name: "path.new",
+        summary: "A new empty path (a backup: a new routine in a module)",
+        params: &[
+            opt("name", Kind::Text, "its name"),
+            opt(
+                "module",
+                Kind::Text,
+                "a backup's module (default: the first)",
+            ),
+        ],
+        edits: true,
+        run: path_new,
+    },
+    Spec {
+        name: "path.add",
+        summary: "Add MoveJ or MoveL moves to targets (one per target, in order) at the end of a path or at a place in it",
+        params: &[
+            req("path", Kind::Paths, "the path"),
+            req(
+                "target",
+                Kind::Targets,
+                "the targets (a list: one move each)",
+            ),
+            opt(
+                "kind",
+                Kind::Choice(&["j", "l"]),
+                "j (MoveJ) or l (MoveL, default)",
+            ),
+            opt("speed", Kind::Text, "speed data"),
+            opt("zone", Kind::Text, "zone data"),
+            STEP,
+            BEFORE,
+            AFTER,
+        ],
+        edits: true,
+        run: path_add,
+    },
+    Spec {
+        name: "path.repeat",
+        summary: "Repeat a path (nest): copies with their own targets, shifted and turned",
+        params: &[
+            req("path", Kind::Paths, "the path"),
+            opt(
+                "count_a",
+                Kind::Integer,
+                "instances along A, the original counts (3)",
+            ),
+            opt("step_a", Kind::Vec3, "offset between them, mm (100,0,0)"),
+            opt("count_b", Kind::Integer, "instances along B (1)"),
+            opt("step_b", Kind::Vec3, "offset between them, mm (0,100,0)"),
+            opt("turn", Kind::Number, "degrees about Z per step along A"),
+            opt(
+                "in_wobj",
+                Kind::Bool,
+                "offsets in the work object's axes (true)",
+            ),
+            opt("separate", Kind::Bool, "each copy its own path (true)"),
+            opt(
+                "skip",
+                Kind::Text,
+                "copies left out, a:b from 1 (2:1,3:2); 1:1 is the original",
+            ),
+        ],
+        edits: true,
+        run: path_repeat,
+    },
+    Spec {
+        name: "path.duplicate",
+        summary: "Duplicate a path: its copy goes to new targets (copies) or the same targets",
+        params: &[
+            req("path", Kind::Paths, "the path"),
+            req(
+                "targets",
+                Kind::Choice(&["new", "same"]),
+                "new: copies of its targets at the same places; same: shared with it",
+            ),
+        ],
+        edits: true,
+        run: path_duplicate,
+    },
+    Spec {
+        name: "path.reverse",
+        summary: "Reverse the order of a path's moves",
+        params: &[req("paths", Kind::Paths, "the paths")],
+        edits: true,
+        run: path_reverse,
+    },
+    Spec {
+        name: "path.delete",
+        summary: "Delete paths, with their calls and their own targets if asked (one undo step)",
+        params: &[
+            req("paths", Kind::Paths, "the paths"),
+            opt(
+                "calls",
+                Kind::Bool,
+                "also remove every call of them (else a called path refuses)",
+            ),
+            opt(
+                "targets",
+                Kind::Bool,
+                "also delete the targets no other path uses",
+            ),
+        ],
+        edits: true,
+        run: path_delete,
+    },
+    Spec {
+        name: "path.uncall",
+        summary: "Remove every call of paths (and take them out of main); the paths stay",
+        params: &[req("paths", Kind::Paths, "the paths")],
+        edits: true,
+        run: path_uncall,
+    },
+    Spec {
+        name: "plate.program",
+        summary: "Program a plate's face with a process template (outline + holes), its targets aligned if asked",
+        params: &[
+            req("part", Kind::Objects, "the plate (a part)"),
+            opt(
+                "point",
+                Kind::Vec3,
+                "a point on the face (default: the top face)",
+            ),
+            opt("normal", Kind::Vec3, "out of the face (default 0,0,1)"),
+            opt(
+                "template",
+                Kind::Text,
+                "a process template's name (default: the first)",
+            ),
+            opt(
+                "name",
+                Kind::Text,
+                "the path's name (default: the next free)",
+            ),
+            opt(
+                "x",
+                Kind::Choice(&["template", "path", "+x", "-x", "+y", "-y", "robot", "away"]),
+                "the tool's X: as the template, along the path, a world direction, toward or away from the robot",
+            ),
+            opt("lead", Kind::Number, "turn about the tool's Y (deg)"),
+            opt("side", Kind::Number, "turn about the tool's X (deg)"),
+            opt("spin", Kind::Number, "turn about the tool's Z (deg)"),
+        ],
+        edits: true,
+        run: plate_program,
+    },
+    Spec {
+        name: "steps.move",
+        summary: "Move (or copy) steps of a station path — moves and calls — to another path or place",
+        params: &[
+            req("path", Kind::Paths, "the path they are in"),
+            req("steps", Kind::Text, "1-based step positions: 2, 3-5, *"),
+            req("to", Kind::Paths, "the path they go to"),
+            STEP,
+            opt("copy", Kind::Bool, "copy them (the originals stay)"),
+        ],
+        edits: true,
+        run: steps_move,
+    },
+    Spec {
+        name: "moves.move",
+        summary: "Move (or copy) moves to another path or place, in order (station or backup)",
+        params: &[
+            req("moves", Kind::Moves, "the moves"),
+            req("to", Kind::Paths, "the path they go to"),
+            STEP,
+            BEFORE,
+            AFTER,
+            opt("copy", Kind::Bool, "copy them (the originals stay)"),
+        ],
+        edits: true,
+        run: moves_move,
+    },
+    Spec {
+        name: "rename",
+        summary: "Rename paths, targets, work objects and parts (a backup's routines and data too), one or many, with their paths' targets; every use follows, one undo step",
+        params: &[
+            req(
+                "name",
+                Kind::Text,
+                "what to rename: names (* any run), @sel, moves Path:1-3 (their targets), path:P or wobj:W (their targets)",
+            ),
+            opt(
+                "to",
+                Kind::Text,
+                "the new name, or new names A,B,C (one per thing named)",
+            ),
+            opt(
+                "template",
+                Kind::Text,
+                "the new names: {name} {num} (its digits) {n} (the counter, {n:3} three digits) {path} {wobj}",
+            ),
+            opt("prefix", Kind::Text, "put in front of each name"),
+            opt("suffix", Kind::Text, "put after each name"),
+            opt("find", Kind::Text, "text to replace in each name"),
+            opt(
+                "replace",
+                Kind::Text,
+                "what find= becomes (empty: taken out)",
+            ),
+            opt("case", Kind::Bool, "find= only with the same capitals"),
+            opt("start", Kind::Number, "the counter's first value (1)"),
+            opt("step", Kind::Number, "what the counter goes up by (1)"),
+            opt("digits", Kind::Number, "the counter's digits at least (0)"),
+            opt(
+                "targets",
+                Kind::Text,
+                "also rename the targets of the paths named, with this template (e.g. {path}_{n})",
+            ),
+            opt(
+                "tstart",
+                Kind::Number,
+                "the targets' counter's first value (10)",
+            ),
+            opt(
+                "tstep",
+                Kind::Number,
+                "what the targets' counter goes up by (10)",
+            ),
+            opt(
+                "tdigits",
+                Kind::Number,
+                "the targets' counter's digits at least (0)",
+            ),
+            opt(
+                "each",
+                Kind::Bool,
+                "the targets' counter starts again in each path (true)",
+            ),
+            opt("dry", Kind::Bool, "only say what each name would become"),
+        ],
+        edits: true,
+        run: super::renaming::rename,
+    },
+    // ---- Clipboard
+    Spec {
+        name: "copy",
+        summary: "Copy targets, paths (with their targets), moves or parts",
+        params: &[
+            TARGETS,
+            OBJECTS,
+            opt("paths", Kind::Paths, "paths to copy"),
+            opt("moves", Kind::Moves, "moves of one path to copy"),
+        ],
+        edits: false,
+        run: copy,
+    },
+    Spec {
+        name: "paste",
+        summary: "Paste what was copied: new or shared targets, moved from one frame onto another or by an offset",
+        params: &[
+            opt(
+                "targets",
+                Kind::Choice(&["new", "same"]),
+                "paths and moves: copies of their targets (new, default) or the same targets",
+            ),
+            opt("from", Kind::Frame, "the frame it sat on (default: world)"),
+            opt(
+                "to",
+                Kind::Frame,
+                "put it on this frame as it sat on from= (a work object also takes the new targets)",
+            ),
+            opt("d", Kind::Vec3, "then an offset x,y,z (mm) along frame="),
+            opt(
+                "r",
+                Kind::Vec3,
+                "then a turn rx,ry,rz (deg) about frame='s axes",
+            ),
+            opt(
+                "frame",
+                Kind::Frame,
+                "the axes of d= and r= (default: world)",
+            ),
+            opt(
+                "path",
+                Kind::Paths,
+                "station: paths go after it, moves at its end; backup: lines at its end",
+            ),
+            opt(
+                "module",
+                Kind::Text,
+                "a backup's module (default: the path's, else the first)",
+            ),
+        ],
+        edits: true,
+        run: paste,
+    },
+    Spec {
+        name: "path.rename",
+        summary: "Rename a station path",
+        params: &[
+            req("path", Kind::Paths, "the path"),
+            req("name", Kind::Text, "the new name"),
+        ],
+        edits: true,
+        run: path_rename,
+    },
+    Spec {
+        name: "path.main",
+        summary: "Call station paths from main, or not",
+        params: &[
+            req("paths", Kind::Paths, "the paths"),
+            opt("on", Kind::Bool, "called from main (true)"),
+        ],
+        edits: true,
+        run: path_main,
+    },
+    Spec {
+        name: "path.call",
+        summary: "Add calls of paths (one per path, in order) at the end of another or at a place in it",
+        params: &[
+            req("from", Kind::Paths, "the caller"),
+            req(
+                "to",
+                Kind::Paths,
+                "the paths called (a list: one call each)",
+            ),
+            STEP,
+            BEFORE,
+            AFTER,
+        ],
+        edits: true,
+        run: path_call,
+    },
+    Spec {
+        name: "path.orient",
+        summary: "Turn a station path's targets so their X follows the path",
+        params: &[req("paths", Kind::Paths, "the paths")],
+        edits: true,
+        run: path_orient,
+    },
+    Spec {
+        name: "path.from-targets",
+        summary: "A new station path through targets",
+        params: &[
+            req("targets", Kind::Targets, "the targets"),
+            opt(
+                "nearest",
+                Kind::Bool,
+                "order them nearest-first (else as given)",
+            ),
+        ],
+        edits: true,
+        run: path_from_targets,
+    },
+    // ---- Moves
+    Spec {
+        name: "moves.set",
+        summary: "Set speed, zone or type (MoveJ/MoveL) of moves",
+        params: &[
+            req("moves", Kind::Moves, "the moves"),
+            opt("speed", Kind::Text, "speed data (v500)"),
+            opt("zone", Kind::Text, "zone data (z10, fine)"),
+            opt("kind", Kind::Choice(&["j", "l"]), "j (MoveJ) or l (MoveL)"),
+        ],
+        edits: true,
+        run: moves_set,
+    },
+    Spec {
+        name: "moves.delete",
+        summary: "Delete moves",
+        params: &[req("moves", Kind::Moves, "the moves")],
+        edits: true,
+        run: moves_delete,
+    },
+    // ---- Parts
+    Spec {
+        name: "shape",
+        summary: "Create a box, cylinder, cone or sphere",
+        params: &[
+            req(
+                "kind",
+                Kind::Choice(&["box", "cylinder", "cone", "sphere"]),
+                "the shape",
+            ),
+            opt("size", Kind::Vec3, "box: X,Y,Z mm"),
+            opt("radius", Kind::Number, "cylinder, sphere, cone bottom: mm"),
+            opt("top", Kind::Number, "cone top radius, mm"),
+            opt("height", Kind::Number, "cylinder, cone: mm"),
+            opt("at", Kind::Vec3, "where, world mm"),
+        ],
+        edits: true,
+        run: shape,
+    },
+    Spec {
+        name: "workobject.create",
+        summary: "Create a work object at a pose (a backup: declared in a module)",
+        params: &[
+            opt("name", Kind::Text, "its name"),
+            req("at", Kind::Vec3, "origin, world mm"),
+            opt("r", Kind::Vec3, "orientation, degrees about X,Y,Z"),
+        ],
+        edits: true,
+        run: workobject_create,
+    },
+    Spec {
+        name: "object.hide",
+        summary: "Hide parts",
+        params: &[req("objects", Kind::Objects, "the parts")],
+        edits: false,
+        run: object_hide,
+    },
+    Spec {
+        name: "object.show",
+        summary: "Show everything again",
+        params: &[],
+        edits: false,
+        run: object_show,
+    },
+    Spec {
+        name: "object.delete",
+        summary: "Delete parts or work objects",
+        params: &[req("objects", Kind::Objects, "the parts")],
+        edits: true,
+        run: object_delete,
+    },
+    // ---- Program
+    Spec {
+        name: "program.sync",
+        summary: "Write the station's program as RAPID",
+        params: &[],
+        edits: true,
+        run: program_sync,
+    },
+    Spec {
+        name: "program.check",
+        summary: "Build the program and list its diagnostics",
+        params: &[],
+        edits: false,
+        run: program_check,
+    },
+    Spec {
+        name: "simulate",
+        summary: "Run the program on the virtual controller (a window plays it back)",
+        params: &[opt("entry", Kind::Text, "the routine to run (main)")],
+        edits: false,
+        run: simulate,
+    },
+    Spec {
+        name: "reach.check",
+        summary: "Check reach and configurations of the station's program",
+        params: &[opt(
+            "apply",
+            Kind::Bool,
+            "apply the suggested configurations",
+        )],
+        edits: true,
+        run: reach_check,
+    },
+    Spec {
+        name: "autoconf",
+        summary: "Auto-configure a backup routine: write the suggested configurations",
+        params: &[
+            req("path", Kind::Paths, "the routine"),
+            opt("apply", Kind::Bool, "write them (default: only list)"),
+        ],
+        edits: true,
+        run: autoconf,
+    },
+    // ---- Robot and settings
+    Spec {
+        name: "robot.joints",
+        summary: "Set the robot's axes, degrees",
+        params: &[req("deg", Kind::Text, "six values a1,…,a6")],
+        edits: false,
+        run: robot_joints,
+    },
+    Spec {
+        name: "robot.home",
+        summary: "Robot to its all-zero pose",
+        params: &[],
+        edits: false,
+        run: robot_home,
+    },
+    Spec {
+        name: "settings.trace",
+        summary: "The tool trace: stays, fades after some seconds, or until cleared",
+        params: &[
+            req(
+                "mode",
+                Kind::Choice(&["stay", "fade", "until_cleared"]),
+                "how it behaves",
+            ),
+            opt("fade", Kind::Number, "seconds before it fades"),
+        ],
+        edits: false,
+        run: settings_trace,
+    },
+    Spec {
+        name: "settings.navigation",
+        summary: "How the mouse turns, pans and zooms the 3D view",
+        params: &[
+            opt(
+                "mode",
+                Kind::Choice(&["standard", "cad", "ctrl", "middle", "alt"]),
+                "standard (left turns), cad (middle turns, Ctrl pans, Shift zooms), ctrl (Ctrl+Shift+left turns, Ctrl+left pans), middle (Shift+middle pans), alt (Alt with the buttons)",
+            ),
+            opt(
+                "pivot",
+                Kind::Choice(&["pointer", "centre"]),
+                "turn about the point under the pointer or the view's centre",
+            ),
+            opt(
+                "zoom",
+                Kind::Choice(&["pointer", "centre"]),
+                "zoom toward the pointer or the centre",
+            ),
+            opt("invert", Kind::Bool, "the wheel zooms the other way"),
+        ],
+        edits: false,
+        run: settings_navigation,
+    },
+    Spec {
+        name: "view.lines",
+        summary: "How lines look in 3D: weight, colours, outline, and per pen width and what shows behind solids",
+        params: &[
+            opt(
+                "weight",
+                Kind::Choice(&["thin", "normal", "bold", "heavy"]),
+                "every line thinner or bolder",
+            ),
+            opt(
+                "scheme",
+                Kind::Choice(&["auto", "standard", "vivid", "colourblind", "print"]),
+                "the colour set (auto: print on the light theme)",
+            ),
+            opt("halo", Kind::Bool, "a thin outline around lines"),
+            opt(
+                "pen",
+                Kind::Text,
+                "pens for width=/hidden=: path, target, selected, hover, frame, edge, preview, trace, measure, tool, marks, axis, grid, envelope, or all",
+            ),
+            opt(
+                "width",
+                Kind::Number,
+                "the pens' width in screen points (0.5-12), or default",
+            ),
+            opt(
+                "hidden",
+                Kind::Choice(&["hide", "dim", "show", "default"]),
+                "what shows of the pens behind solids",
+            ),
+            opt(
+                "role",
+                Kind::Text,
+                "colour roles for color=: movej, movel, movec, target, selected, hover, preview, trace, trace_ahead, measure, tool, edge, axis_x, axis_y, axis_z, grid_minor, grid_major, envelope, or all",
+            ),
+            opt("color", Kind::Text, "rrggbb (or \"#rrggbb\"), or default"),
+            opt(
+                "reset",
+                Kind::Choice(&["all", "widths", "hidden", "colors"]),
+                "back to the defaults",
+            ),
+        ],
+        edits: false,
+        run: super::measuring::view_lines,
+    },
+    // ---- Measuring and scaling
+    Spec {
+        name: "measure",
+        summary: "Measure a distance, chain, angle, circle, point, frame to frame or clearance; keep=true keeps it in 3D",
+        params: &[
+            opt(
+                "kind",
+                Kind::Choice(&[
+                    "distance",
+                    "chain",
+                    "angle",
+                    "circle",
+                    "point",
+                    "frames",
+                    "clearance",
+                ]),
+                "what to measure (else from the arguments given)",
+            ),
+            opt(
+                "a",
+                Kind::Text,
+                "a point: x,y,z (world), on:Part:x,y,z (on a part, its frame), or a frame: world, base, tcp, work, target:T, wobj:W, part:P, or a name",
+            ),
+            opt("b", Kind::Text, "the second point (as a=)"),
+            opt("vertex", Kind::Text, "an angle's corner (as a=)"),
+            opt(
+                "points",
+                Kind::Text,
+                "points separated by | (a chain; a circle through three)",
+            ),
+            opt(
+                "closed",
+                Kind::Bool,
+                "a chain back to its first point (perimeter and area)",
+            ),
+            opt(
+                "circle",
+                Kind::Text,
+                "Part:N (its Nth exact circle, from 0) or a point (the exact circle nearest to it)",
+            ),
+            opt(
+                "part",
+                Kind::Text,
+                "clearance from a= to this part's surface",
+            ),
+            opt(
+                "axis",
+                Kind::Choice(&["x", "y", "z", "none"]),
+                "a distance along this axis of the frame only",
+            ),
+            opt(
+                "frame",
+                Kind::Text,
+                "read in this frame (default: the measuring frame, else the work frame)",
+            ),
+            opt(
+                "units",
+                Kind::Choice(&["mm", "cm", "m", "in", "ft", "um"]),
+                "show lengths in this unit",
+            ),
+            opt("keep", Kind::Bool, "keep it in the 3D view (M1, M2 …)"),
+        ],
+        edits: false,
+        run: super::measuring::measure_cmd,
+    },
+    Spec {
+        name: "measure.list",
+        summary: "The kept measurements and what they read now",
+        params: &[opt(
+            "units",
+            Kind::Choice(&["mm", "cm", "m", "in", "ft", "um"]),
+            "show lengths in this unit",
+        )],
+        edits: false,
+        run: super::measuring::measure_list,
+    },
+    Spec {
+        name: "measure.delete",
+        summary: "Remove kept measurements",
+        params: &[req("ids", Kind::Text, "M1,M3 … or all")],
+        edits: false,
+        run: super::measuring::measure_delete,
+    },
+    Spec {
+        name: "measure.show",
+        summary: "Show or hide kept measurements in 3D",
+        params: &[
+            req("ids", Kind::Text, "M1,M3 … or all"),
+            opt("visible", Kind::Bool, "shown (default) or hidden"),
+        ],
+        edits: false,
+        run: super::measuring::measure_show,
+    },
+    Spec {
+        name: "measure.frame",
+        summary: "The frame measurements are read in (work: follow the station's work frame)",
+        params: &[req(
+            "frame",
+            Kind::Text,
+            "world, base, tcp, work, target:T, wobj:W, part:P or a name",
+        )],
+        edits: false,
+        run: super::measuring::measure_frame,
+    },
+    Spec {
+        name: "measure.units",
+        summary: "The units measurements are shown in",
+        params: &[
+            opt(
+                "length",
+                Kind::Choice(&["mm", "cm", "m", "in", "ft", "um"]),
+                "lengths",
+            ),
+            opt("angle", Kind::Choice(&["deg", "rad"]), "angles"),
+            opt("decimals", Kind::Text, "0-9, or auto"),
+        ],
+        edits: false,
+        run: super::measuring::measure_units,
+    },
+    Spec {
+        name: "measure.export",
+        summary: "Write the kept measurements to a CSV file",
+        params: &[
+            req("file", Kind::File, "the .csv file"),
+            opt(
+                "units",
+                Kind::Choice(&["mm", "cm", "m", "in", "ft", "um"]),
+                "lengths in this unit",
+            ),
+        ],
+        edits: false,
+        run: super::measuring::measure_export,
+    },
+    Spec {
+        name: "frame.work",
+        summary: "The station's work frame: new targets are taught in it, measurements read in it",
+        params: &[req(
+            "frame",
+            Kind::Text,
+            "world, base, wobj:W, part:P, target:T or a name",
+        )],
+        edits: false,
+        run: super::measuring::frame_work,
+    },
+    Spec {
+        name: "scale",
+        summary: "Scale parts (their shape), work objects and targets about a point along a frame's axes",
+        params: &[
+            TARGETS,
+            OBJECTS,
+            PATHS,
+            opt(
+                "factor",
+                Kind::Number,
+                "the same on all axes (or on along=)",
+            ),
+            opt("by", Kind::Vec3, "factors along the frame's X, Y, Z"),
+            opt(
+                "along",
+                Kind::Choice(&["x", "y", "z", "all"]),
+                "factor= along this axis only",
+            ),
+            opt("to", Kind::Number, "make measure= read this length (mm)"),
+            opt(
+                "measure",
+                Kind::Text,
+                "the kept measurement to= matches (M1 …)",
+            ),
+            opt(
+                "frame",
+                Kind::Text,
+                "the axes (default: the measuring frame, else the work frame)",
+            ),
+            opt(
+                "about",
+                Kind::Text,
+                "the fixed point: centre, a point or a frame (default: the frame's origin)",
+            ),
+        ],
+        edits: true,
+        run: super::measuring::scale,
+    },
+    // ---- Describing the station (M8: what an AI client reads first)
+    Spec {
+        name: "overview",
+        summary: "The station at a glance: robot, parts with sizes and top faces, work objects, paths, targets, the selection",
+        params: &[],
+        edits: false,
+        run: super::inspect::overview,
+    },
+    Spec {
+        name: "find",
+        summary: "Things named like a word, best first (\"table\" finds Table_1)",
+        params: &[
+            req("text", Kind::Text, "the word"),
+            opt(
+                "kind",
+                Kind::Choice(&[
+                    "all",
+                    "parts",
+                    "fixtures",
+                    "workobjects",
+                    "targets",
+                    "paths",
+                    "modules",
+                ]),
+                "only things of this kind",
+            ),
+        ],
+        edits: false,
+        run: super::inspect::find,
+    },
+    Spec {
+        name: "describe",
+        summary: "One thing in detail: a part's faces, face frames and holes, a path's moves, a target's users",
+        params: &[req(
+            "name",
+            Kind::Text,
+            "a part, work object, path, routine or target",
+        )],
+        edits: false,
+        run: super::inspect::describe,
+    },
+    Spec {
+        name: "rapid.read",
+        summary: "The RAPID of the station program, or of a backup module (no module: the list)",
+        params: &[opt(
+            "module",
+            Kind::Text,
+            "a backup module (file or MODULE name)",
+        )],
+        edits: false,
+        run: super::inspect::rapid_read,
+    },
+    Spec {
+        name: "rapid.write",
+        summary: "Replace a backup module's RAPID (built at once), or make RAPID the station's program",
+        params: &[
+            req("text", Kind::Text, "the whole module text"),
+            opt("module", Kind::Text, "the backup module it replaces"),
+        ],
+        edits: true,
+        run: super::inspect::rapid_write,
+    },
+    // ---- Changes tried first (M8)
+    Spec {
+        name: "preview",
+        summary: "Try a command on a copy of the station and say what it would change (apply makes it)",
+        params: &[req("command", Kind::Text, "the command, as typed")],
+        edits: false,
+        run: super::aicmds::preview,
+    },
+    Spec {
+        name: "apply",
+        summary: "Make a change tried with preview, if the station is as it was",
+        params: &[req("id", Kind::Text, "the preview's id (p1, p2 …)")],
+        edits: true,
+        run: super::aicmds::apply,
+    },
+    // ---- AI applications (M8; never offered to an AI client)
+    Spec {
+        name: "mcp.serve",
+        summary: "Let AI applications on this computer connect over MCP (or not)",
+        params: &[opt(
+            "on",
+            Kind::Bool,
+            "true lets them connect (default), false stops it",
+        )],
+        edits: false,
+        run: super::aicmds::mcp_serve,
+    },
+    Spec {
+        name: "mcp.mode",
+        summary: "What AI clients may do without asking: plan, ask or auto",
+        params: &[req(
+            "mode",
+            Kind::Choice(&["plan", "ask", "auto"]),
+            "plan proposes, ask waits for you, auto applies",
+        )],
+        edits: false,
+        run: super::aicmds::mcp_mode,
+    },
+    Spec {
+        name: "mcp.setup",
+        summary: "How to add OpenStation to an AI application (write=true writes its settings file)",
+        params: &[
+            req(
+                "client",
+                Kind::Choice(&[
+                    "claude-code",
+                    "claude-desktop",
+                    "codex",
+                    "cursor",
+                    "github-copilot",
+                    "vscode",
+                    "visual-studio",
+                    "windows",
+                ]),
+                "the AI application",
+            ),
+            opt(
+                "write",
+                Kind::Bool,
+                "write its settings file (default: only show)",
+            ),
+        ],
+        edits: false,
+        run: super::aicmds::mcp_setup,
+    },
+    // ---- The assistant (M8 stage 2; never offered to AI clients)
+    Spec {
+        name: "ai.provider.add",
+        summary: "Set up an AI provider: a preset (ai.provider.list shows them) or kind/url/model",
+        params: &[
+            opt("preset", Kind::Text, "a preset's number, id or name"),
+            opt("id", Kind::Text, "its name here"),
+            opt(
+                "kind",
+                Kind::Choice(&["anthropic", "openai-responses", "openai-chat", "gemini"]),
+                "the wire format",
+            ),
+            opt("url", Kind::Text, "its address"),
+            opt("model", Kind::Text, "the model"),
+            opt(
+                "auth",
+                Kind::Text,
+                "key (kept in the credential store), none, env:VAR or helper:<command>",
+            ),
+            opt(
+                "place",
+                Kind::Text,
+                "where the key goes: x-api-key, bearer, x-goog-api-key, header:NAME",
+            ),
+            opt(
+                "effort",
+                Kind::Choice(&["low", "medium", "high", "xhigh", "max"]),
+                "how hard it thinks",
+            ),
+            opt("max_output", Kind::Integer, "most output tokens per turn"),
+            opt("context", Kind::Integer, "its context window, tokens"),
+            opt(
+                "compact",
+                Kind::Bool,
+                "the small tool set (models with little context)",
+            ),
+            opt("default", Kind::Bool, "use it for new chats"),
+        ],
+        edits: false,
+        run: super::assistcmds::provider_add,
+    },
+    Spec {
+        name: "ai.provider.list",
+        summary: "The AI providers set up, and the presets",
+        params: &[],
+        edits: false,
+        run: super::assistcmds::provider_list,
+    },
+    Spec {
+        name: "ai.provider.remove",
+        summary: "Remove an AI provider and its kept key",
+        params: &[req("id", Kind::Text, "the provider")],
+        edits: false,
+        run: super::assistcmds::provider_remove,
+    },
+    Spec {
+        name: "ai.provider.use",
+        summary: "Use this AI provider for new chats",
+        params: &[req("id", Kind::Text, "the provider")],
+        edits: false,
+        run: super::assistcmds::provider_use,
+    },
+    Spec {
+        name: "ai.key",
+        summary: "Keep a provider's API key in the system's credential store (no key: forget it)",
+        params: &[
+            req("provider", Kind::Text, "the provider"),
+            opt("key", Kind::Text, "the key (hidden in the Command line)"),
+        ],
+        edits: false,
+        run: super::assistcmds::key,
+    },
+    Spec {
+        name: "ai.model",
+        summary: "Choose a provider's model and effort",
+        params: &[
+            opt(
+                "provider",
+                Kind::Text,
+                "the provider (default: the default one)",
+            ),
+            opt("model", Kind::Text, "the model"),
+            opt(
+                "effort",
+                Kind::Choice(&["low", "medium", "high", "xhigh", "max"]),
+                "how hard it thinks",
+            ),
+        ],
+        edits: false,
+        run: super::assistcmds::model,
+    },
+    Spec {
+        name: "ai.test",
+        summary: "Ask a provider for one word: is it set up right? (a few tokens)",
+        params: &[opt(
+            "provider",
+            Kind::Text,
+            "the provider (default: the default one)",
+        )],
+        edits: false,
+        run: super::assistcmds::test,
+    },
+    Spec {
+        name: "ai.ask",
+        summary: "Ask the assistant (in the window: its panel; without one: Plan or Auto, the answer here)",
+        params: &[
+            req(
+                "text",
+                Kind::Text,
+                "what to ask; @name adds a description of a thing",
+            ),
+            opt(
+                "provider",
+                Kind::Text,
+                "the provider (default: the default one)",
+            ),
+            opt("max_turns", Kind::Integer, "most model turns (default 12)"),
+        ],
+        edits: false,
+        run: super::assistcmds::ask,
+    },
+    Spec {
+        name: "ai.compact",
+        summary: "Summarize the open chat to free its context (focus: what to keep)",
+        params: &[opt("focus", Kind::Text, "what to keep in particular")],
+        edits: false,
+        run: super::assistcmds::window_only,
+    },
+    Spec {
+        name: "ai.mode",
+        summary: "What the assistant may change without asking: plan (proposes only), ask (waits for Apply), auto",
+        params: &[req("mode", Kind::Text, "plan, ask or auto")],
+        edits: false,
+        run: super::assistcmds::mode,
+    },
+    Spec {
+        name: "ai.new",
+        summary: "Start a new chat in the Assistant panel",
+        params: &[opt(
+            "provider",
+            Kind::Text,
+            "the provider (default: the default one)",
+        )],
+        edits: false,
+        run: super::assistcmds::window_only,
+    },
+    Spec {
+        name: "ai.stop",
+        summary: "Stop the assistant (what it has not run yet is not run)",
+        params: &[],
+        edits: false,
+        run: super::assistcmds::window_only,
+    },
+    Spec {
+        name: "ai.continue",
+        summary: "Let the open chat go on past the budget",
+        params: &[],
+        edits: false,
+        run: super::assistcmds::window_only,
+    },
+    Spec {
+        name: "ai.pin",
+        summary: "Pin a note to the open chat: kept word for word through compaction",
+        params: &[req("text", Kind::Text, "the note")],
+        edits: false,
+        run: super::assistcmds::window_only,
+    },
+    Spec {
+        name: "ai.chat.open",
+        summary: "Open a kept chat in the Assistant panel and go on with it",
+        params: &[req("id", Kind::Text, "the chat (ai.chat.list)")],
+        edits: false,
+        run: super::assistcmds::window_only,
+    },
+    Spec {
+        name: "ai.chat.list",
+        summary: "The assistant's chats, newest first",
+        params: &[],
+        edits: false,
+        run: super::assistcmds::chat_list,
+    },
+    Spec {
+        name: "ai.chat.export",
+        summary: "Write a chat as Markdown (or JSON for a .json path)",
+        params: &[
+            req("id", Kind::Text, "the chat"),
+            req("path", Kind::File, "where"),
+        ],
+        edits: false,
+        run: super::assistcmds::chat_export,
+    },
+    Spec {
+        name: "ai.chat.delete",
+        summary: "Delete a kept chat",
+        params: &[req("id", Kind::Text, "the chat")],
+        edits: false,
+        run: super::assistcmds::chat_delete,
+    },
+    Spec {
+        name: "ai.usage",
+        summary: "Tokens and money spent today and this month (path= writes every turn as CSV)",
+        params: &[opt("path", Kind::File, "a .csv file")],
+        edits: false,
+        run: super::assistcmds::usage,
+    },
+    Spec {
+        name: "ai.budget",
+        summary: "Spending limits per chat, day and month (0 removes one); compact_at: when to compact",
+        params: &[
+            opt("chat_usd", Kind::Number, "dollars per chat"),
+            opt("day_usd", Kind::Number, "dollars per day"),
+            opt("month_usd", Kind::Number, "dollars per month"),
+            opt("chat_tokens", Kind::Integer, "tokens per chat"),
+            opt("day_tokens", Kind::Integer, "tokens per day"),
+            opt("month_tokens", Kind::Integer, "tokens per month"),
+            opt(
+                "compact_at",
+                Kind::Number,
+                "compact when the context is this full (% or 0–1)",
+            ),
+        ],
+        edits: false,
+        run: super::assistcmds::budget,
+    },
+    Spec {
+        name: "ai.prices",
+        summary: "The price table (US$ per million tokens, dated); path= writes it to edit",
+        params: &[opt("path", Kind::File, "a .json file")],
+        edits: false,
+        run: super::assistcmds::prices,
+    },
+];
+
+// ---------------------------------------------------------------------------
+
+fn state<'a>(ctx: &'a mut Ctx<'_>) -> &'a mut AppState {
+    &mut ctx.app.state
+}
+
+fn station_only(ctx: &Ctx<'_>, what: &str) -> Result<(), ApiError> {
+    if ctx.app.state.cell.is_some() {
+        Err(ApiError::new(format!(
+            "{what} works on station paths; a backup's are changed in its RAPID"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn backup_only(ctx: &Ctx<'_>, what: &str) -> Result<(), ApiError> {
+    if ctx.app.state.cell.is_none() {
+        Err(ApiError::new(format!("{what} works on an opened backup")))
+    } else {
+        Ok(())
+    }
+}
+
+fn turn(r: Option<DVec3>) -> DQuat {
+    r.map_or(DQuat::IDENTITY, |r| crate::align::turn_xyz([r.x, r.y, r.z]))
+}
+
+fn cell_err(e: crate::imported::CellError) -> ApiError {
+    ApiError::new(e.to_string())
+}
+
+fn names(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+// ---- Help and queries -----------------------------------------------------
+
+fn help(_: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    if let Some(n) = a.text("name")
+        && super::find(n).is_none()
+    {
+        return Err(ApiError::new(format!("there is no command {n}")));
+    }
+    Ok(super::help(a.text("name")))
+}
+
+fn list(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = &ctx.app.state;
+    let what = a.choice(
+        "what",
+        &[
+            "targets",
+            "paths",
+            "moves",
+            "parts",
+            "workobjects",
+            "modules",
+        ],
+    )?;
+    let mut rows = Vec::new();
+    match (what.as_deref(), &s.cell) {
+        (Some("targets"), Some(cell)) => {
+            for t in &cell.build.targets {
+                let at = t
+                    .world
+                    .map_or_else(|| "?".to_owned(), |w| show(w.translation));
+                rows.push(format!("{}  {at}", t.name));
+            }
+        }
+        (Some("targets"), None) => {
+            for t in s.station.targets() {
+                let at = s
+                    .station
+                    .target_world_pose(t.id)
+                    .map_or_else(|| "?".to_owned(), |w| show(w.translation));
+                rows.push(format!("{}  {at}", t.name));
+            }
+        }
+        (Some("paths"), Some(cell)) => {
+            for r in &cell.build.routines {
+                rows.push(format!("{}  {} moves", r.name, r.moves.len()));
+            }
+        }
+        (Some("paths"), None) => {
+            for p in &s.program.paths {
+                rows.push(format!(
+                    "{}  {} moves{}",
+                    p.name,
+                    p.rows.len(),
+                    if p.in_main { ", called from main" } else { "" }
+                ));
+            }
+        }
+        (Some("moves"), Some(cell)) => {
+            let only = a.text("path").map(|p| refs::paths(s, p)).transpose()?;
+            for (ri, r) in cell.build.routines.iter().enumerate() {
+                if only.as_ref().is_some_and(|o| !o.contains(&ri)) {
+                    continue;
+                }
+                for (k, mv) in r.moves.clone().enumerate() {
+                    let Some(m) = cell.build.moves.get(mv) else {
+                        continue;
+                    };
+                    rows.push(format!(
+                        "{}:{}  {} {} {} {}",
+                        r.name,
+                        k + 1,
+                        word(m.kind),
+                        cell.move_target_text(mv),
+                        m.speed,
+                        m.zone
+                    ));
+                }
+            }
+        }
+        (Some("moves"), None) => {
+            let only = a.text("path").map(|p| refs::paths(s, p)).transpose()?;
+            for (pi, p) in s.program.paths.iter().enumerate() {
+                if only.as_ref().is_some_and(|o| !o.contains(&pi)) {
+                    continue;
+                }
+                for (k, r) in p.rows.iter().enumerate() {
+                    let t = s
+                        .station
+                        .targets()
+                        .iter()
+                        .find(|t| t.id == r.target)
+                        .map_or("?", |t| t.name.as_str());
+                    let kind = match r.kind {
+                        MoveKind::Joint => "MoveJ",
+                        MoveKind::Linear => "MoveL",
+                        MoveKind::Circular { .. } => "MoveC",
+                    };
+                    rows.push(format!(
+                        "{}:{}  {kind} {t} {} {}",
+                        p.name,
+                        k + 1,
+                        r.speed,
+                        r.zone
+                    ));
+                }
+            }
+        }
+        (Some("parts"), _) => {
+            for o in s.station.objects() {
+                if matches!(
+                    o.kind,
+                    ObjectKind::Part | ObjectKind::Fixture | ObjectKind::Obstacle
+                ) {
+                    rows.push(o.name.clone());
+                }
+            }
+        }
+        (Some("workobjects"), Some(cell)) => {
+            for f in &cell.build.frames {
+                rows.push(format!("{}  {}", f.name, show(f.world.translation)));
+            }
+        }
+        (Some("workobjects"), None) => {
+            for (_, n) in s.work_objects() {
+                rows.push(n);
+            }
+        }
+        (Some("modules"), Some(cell)) => {
+            for m in &cell.modules {
+                rows.push(m.file_name.clone());
+            }
+        }
+        (Some("modules"), None) => rows.push(s.program.module_name.clone()),
+        _ => {}
+    }
+    Ok(Outcome {
+        message: names(
+            rows.len(),
+            what.as_deref().unwrap_or("row").trim_end_matches('s'),
+        ),
+        rows,
+        reloaded: false,
+    })
+}
+
+fn word(k: MotionKind) -> &'static str {
+    match k {
+        MotionKind::Joint => "MoveJ",
+        MotionKind::Linear => "MoveL",
+        MotionKind::Circular => "MoveC",
+        MotionKind::JointAbsolute => "MoveAbsJ",
+    }
+}
+
+fn show(v: DVec3) -> String {
+    format!("[{}, {}, {}]", fixed(v.x, 2), fixed(v.y, 2), fixed(v.z, 2))
+}
+
+/// A number with `places` decimals, never `-0.00` (a value that rounds
+/// to zero is zero).
+fn fixed(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
+    if s.trim_start_matches('-')
+        .chars()
+        .all(|c| c == '0' || c == '.')
+    {
+        s.trim_start_matches('-').to_owned()
+    } else {
+        s
+    }
+}
+
+fn get(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = &ctx.app.state;
+    let name = a.need("name")?;
+    let Frame::Of(f) = refs::frame(s, name)? else {
+        return Err(ApiError::new(format!(
+            "{name} is not a target, work object or part"
+        )));
+    };
+    let p = s
+        .frame_pose(f)
+        .ok_or_else(|| ApiError::new(format!("{name} cannot be placed")))?;
+    let (z, y, x) = p.rotation.to_euler(glam::EulerRot::ZYX);
+    let rows = vec![
+        format!("at {}", show(p.translation)),
+        format!(
+            "r [{}, {}, {}] deg (about X, Y, Z)",
+            fixed(x.to_degrees(), 3),
+            fixed(y.to_degrees(), 3),
+            fixed(z.to_degrees(), 3)
+        ),
+        format!(
+            "q [{}, {}, {}, {}] (w, x, y, z)",
+            fixed(p.rotation.w, 6),
+            fixed(p.rotation.x, 6),
+            fixed(p.rotation.y, 6),
+            fixed(p.rotation.z, 6)
+        ),
+    ];
+    Ok(Outcome {
+        message: format!("{name} at {}", show(p.translation)),
+        rows,
+        reloaded: false,
+    })
+}
+
+// ---- Selection and history ------------------------------------------------
+
+fn select(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let mut next = if a.flag_or("add", false)? {
+        s.selection.clone()
+    } else {
+        crate::selection::SelectionSet::default()
+    };
+    if let Some(l) = a.text("targets") {
+        match refs::targets(s, l)? {
+            Targets::Station(v) => next.targets.extend(v),
+            Targets::Cell(v) => next.cell_targets.extend(v),
+        }
+    }
+    if let Some(l) = a.text("objects") {
+        next.objects.extend(refs::objects(s, l)?);
+    }
+    if let Some(l) = a.text("paths") {
+        let p = refs::paths(s, l)?;
+        if s.cell.is_some() {
+            next.cell_routines.extend(p);
+        } else {
+            next.paths.extend(p);
+        }
+    }
+    if let Some(l) = a.text("moves") {
+        match refs::moves(s, l)? {
+            Moves::Station(v) => next.path_moves.extend(v),
+            Moves::Cell(v) => next.cell_moves.extend(v),
+        }
+    }
+    next.sort();
+    s.selected = next.objects.first().copied();
+    let n = next.len();
+    s.selection = next;
+    Ok(Outcome::say(format!("{} selected", names(n, "item"))))
+}
+
+fn select_clear(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    s.selection.clear();
+    s.selected = None;
+    Ok(Outcome::say("nothing selected"))
+}
+
+fn undo(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    Ok(Outcome::say(state(ctx).undo()?))
+}
+
+fn redo(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    Ok(Outcome::say(state(ctx).redo()?))
+}
+
+// ---- Files ------------------------------------------------------------------
+
+fn station_new(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let spec = crate::modeling::NewStation {
+        name: a.text("name").unwrap_or("Station_1").to_owned(),
+        table: a.flag_or("table", false)?,
+        ..crate::modeling::NewStation::default()
+    };
+    let fresh = AppState::new_station(&spec)?;
+    ctx.app.state = fresh;
+    ctx.app.last_sim = None;
+    Ok(Outcome {
+        message: format!("new station {}", spec.name),
+        rows: Vec::new(),
+        reloaded: true,
+    })
+}
+
+fn open(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let path = Path::new(a.need("path")?);
+    ctx.app
+        .load_station(path)
+        .map_err(|e| ApiError::new(e.to_string()))?;
+    Ok(Outcome {
+        message: format!("opened {}", path.display()),
+        rows: Vec::new(),
+        reloaded: true,
+    })
+}
+
+fn save(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let path = match a.text("path") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => s
+            .station_path
+            .clone()
+            .ok_or_else(|| ApiError::new("the station has not been saved yet: give path=…"))?,
+    };
+    crate::archive::save_file(s, &path).map_err(|e| ApiError::new(e.to_string()))?;
+    s.station_path = Some(path.clone());
+    s.mark_saved();
+    Ok(Outcome::say(format!("saved {}", path.display())))
+}
+
+fn import(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let path = Path::new(a.need("path")?);
+    let part = state(ctx)
+        .import_path(path)
+        .map_err(|e| ApiError::new(e.to_string()))?;
+    Ok(Outcome::say(format!(
+        "imported {} ({} triangles, {} exact circles)",
+        part.name, part.triangles, part.circles
+    )))
+}
+
+fn export_backup(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    backup_only(ctx, "export.backup")?;
+    let dest = Path::new(a.need("path")?);
+    let cell = ctx
+        .app
+        .state
+        .cell
+        .as_ref()
+        .ok_or_else(|| ApiError::new("no backup is open"))?;
+    cell.export(dest).map_err(cell_err)?;
+    Ok(Outcome::say(format!("wrote {}", dest.display())))
+}
+
+fn export_program(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    station_only(ctx, "export.program")?;
+    let dest = Path::new(a.need("path")?);
+    state(ctx).write_program_tar(dest)?;
+    Ok(Outcome::say(format!("wrote {}", dest.display())))
+}
+
+fn export_geometry(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let ids = match a.text("objects") {
+        Some(l) => refs::objects(s, l)?,
+        None => Vec::new(),
+    };
+    let dest = Path::new(a.need("path")?);
+    let out = s.export_geometry(&ids, dest)?;
+    Ok(Outcome::say(format!(
+        "wrote {} parts, {} triangles to {}",
+        out.parts,
+        out.triangles,
+        dest.display()
+    )))
+}
+
+// ---- Moving things ----------------------------------------------------------
+
+fn offset_frame(s: &AppState, frame: Option<&str>) -> Result<OffsetFrame, ApiError> {
+    Ok(match frame.map(|f| refs::frame(s, f)).transpose()? {
+        None | Some(Frame::World) => OffsetFrame::Fixed(Pose::IDENTITY),
+        Some(Frame::Own) => OffsetFrame::Own,
+        Some(Frame::WorkObject) => OffsetFrame::WorkObject,
+        Some(Frame::Of(f)) => OffsetFrame::Fixed(
+            s.frame_pose(f)
+                .ok_or_else(|| ApiError::new("that frame cannot be placed"))?,
+        ),
+    })
+}
+
+fn moved(n: usize) -> Outcome {
+    Outcome::say(format!("{} moved", names(n, "item")))
+}
+
+fn move_by(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let items = refs::move_items(s, a.text("targets"), a.text("objects"), a.text("paths"))?;
+    let frame = offset_frame(s, a.text("frame"))?;
+    let d = a.vec3("d")?.unwrap_or(DVec3::ZERO);
+    let turn = turn(a.vec3("r")?);
+    let n = s.apply_move(&items, MoveChange::Offset { frame, d, turn }, "Move")?;
+    Ok(moved(n))
+}
+
+fn place(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let items = refs::move_items(s, a.text("targets"), a.text("objects"), None)?;
+    let frame = match a.text("frame").map(|f| refs::frame(s, f)).transpose()? {
+        None | Some(Frame::World) => Pose::IDENTITY,
+        Some(Frame::Of(f)) => s
+            .frame_pose(f)
+            .ok_or_else(|| ApiError::new("that frame cannot be placed"))?,
+        Some(_) => return Err(ApiError::new("place: frame= is world or a named frame")),
+    };
+    let at = a.vec3("at")?.unwrap_or(DVec3::ZERO);
+    let pose = frame.compose(Pose {
+        translation: at,
+        rotation: turn(a.vec3("r")?),
+    });
+    let n = s.apply_move(&items[..1], MoveChange::Place(pose), "Place")?;
+    Ok(moved(n))
+}
+
+fn align(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let items = refs::move_items(s, a.text("targets"), a.text("objects"), a.text("paths"))?;
+    let to = match refs::frame(s, a.need("to")?)? {
+        Frame::World => Pose::IDENTITY,
+        Frame::Of(f) => s
+            .frame_pose(f)
+            .ok_or_else(|| ApiError::new("that frame cannot be placed"))?,
+        _ => {
+            return Err(ApiError::new(
+                "to= is world or a target, work object or part",
+            ));
+        }
+    };
+    let from = match a.text("from").map(|f| refs::frame(s, f)).transpose()? {
+        Some(Frame::Of(f)) => s
+            .frame_pose(f)
+            .ok_or_else(|| ApiError::new("that frame cannot be placed"))?,
+        Some(Frame::World) => Pose::IDENTITY,
+        Some(_) => return Err(ApiError::new("from= is world or a named frame")),
+        None => s
+            .move_item_poses(items[0])
+            .map(|(w, _)| w)
+            .ok_or_else(|| ApiError::new("the first item cannot be placed"))?,
+    };
+    let o = AlignOptions {
+        position: a.flag_or("position", true)?,
+        orientation: a.flag_or("orientation", true)?,
+        flip: a.flag_or("flip", false)?,
+        turn_deg: a.num_or("turn", 0.0)?,
+        offset_mm: a.num_or("offset", 0.0)?,
+    };
+    let d = crate::align::alignment(from, to, &o);
+    let n = s.apply_move(&items, MoveChange::Motion(d), "Align")?;
+    Ok(moved(n))
+}
+
+// ---- Targets ------------------------------------------------------------------
+
+fn target_create(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let at = a.vec3("at")?.unwrap_or(DVec3::ZERO);
+    // Tool down by default: the robtarget orientation [0, 1, 0, 0].
+    let rot = match a.vec3("r")? {
+        Some(r) => turn(Some(r)),
+        None => DQuat::from_rotation_x(std::f64::consts::PI),
+    };
+    let local = Pose {
+        translation: at,
+        rotation: rot,
+    };
+    let name = a.text("name").unwrap_or("");
+    let s = state(ctx);
+    if s.cell.is_some() {
+        return Err(ApiError::new(
+            "with a backup open, add a target with path.add or teach it in a routine",
+        ));
+    }
+    let frame = match a.text("wobj") {
+        None => None,
+        Some(w) => match refs::frame(s, w)? {
+            Frame::Of(crate::align::FrameChoice::Object(id)) => Some(id),
+            Frame::World => None,
+            _ => return Err(ApiError::new(format!("{w} is not a work object"))),
+        },
+    };
+    let (_, name) = s.create_target(name, local, frame)?;
+    Ok(Outcome::say(format!("created target {name}")))
+}
+
+fn own_change(
+    ctx: &mut Ctx<'_>,
+    list: &str,
+    d: DVec3,
+    r: DQuat,
+    what: &str,
+) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let items = refs::targets(s, list)?.items();
+    let n = s.apply_move(
+        &items,
+        MoveChange::Offset {
+            frame: OffsetFrame::Own,
+            d,
+            turn: r,
+        },
+        what,
+    )?;
+    Ok(Outcome::say(format!("{what}: {}", names(n, "target"))))
+}
+
+fn target_flip(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let r = DQuat::from_rotation_x(std::f64::consts::PI);
+    own_change(ctx, a.need("targets")?, DVec3::ZERO, r, "Flip Z")
+}
+
+fn target_spin(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let deg = a.num_or("deg", 0.0)?;
+    let r = DQuat::from_rotation_z(deg.to_radians());
+    own_change(ctx, a.need("targets")?, DVec3::ZERO, r, "Spin Z")
+}
+
+fn target_standoff(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let mm = a.num_or("mm", 0.0)?;
+    own_change(
+        ctx,
+        a.need("targets")?,
+        DVec3::Z * mm,
+        DQuat::IDENTITY,
+        "Along tool Z",
+    )
+}
+
+fn target_delete(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let with_moves = a.flag_or("moves", false)?;
+    let s = state(ctx);
+    let (t, m) = match refs::targets(s, a.need("targets")?)? {
+        Targets::Station(v) => s.delete_targets(&v, with_moves)?,
+        Targets::Cell(v) => s.edit_backup(|c| c.delete_targets(&v, with_moves))?,
+    };
+    let mut msg = format!("deleted {}", names(t, "target"));
+    if m > 0 {
+        msg.push_str(&format!(" and {}", names(m, "move")));
+    }
+    Ok(Outcome::say(msg))
+}
+fn target_conf(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    backup_only(ctx, "target.conf")?;
+    let parts: Vec<Option<i64>> = a
+        .need("conf")?
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(crate::calc::eval_int)
+        .collect();
+    let [Some(c1), Some(c4), Some(c6), Some(cx)] = parts.as_slice() else {
+        return Err(ApiError::new("conf= is four whole numbers cf1,cf4,cf6,cfx"));
+    };
+    let small = |v: i64| i32::try_from(v).map_err(|_| ApiError::new("conf value out of range"));
+    let conf = kine::ik::ConfData {
+        cf1: small(*c1)?,
+        cf4: small(*c4)?,
+        cf6: small(*c6)?,
+        cfx: small(*cx)?,
+    };
+    let s = state(ctx);
+    let Targets::Cell(v) = refs::targets(s, a.need("targets")?)? else {
+        return Err(ApiError::new("target.conf works on an opened backup"));
+    };
+    let list: Vec<(usize, kine::ik::ConfData)> = v.into_iter().map(|t| (t, conf)).collect();
+    let n = s.edit_backup(|c| c.set_target_confs(&list))?;
+    Ok(Outcome::say(format!(
+        "{} given [{c1}, {c4}, {c6}, {cx}]",
+        names(n, "target")
+    )))
+}
+
+fn robot_to(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let Targets::Station(v) = refs::targets(s, a.need("target")?)? else {
+        return Err(ApiError::new("robot.to works on station targets"));
+    };
+    let [t] = v.as_slice() else {
+        return Err(ApiError::new(format!(
+            "name one target (that names {})",
+            v.len()
+        )));
+    };
+    let t = *t;
+    s.move_robot_to_target(t)
+        .map_err(|e| ApiError::new(e.to_string()))?;
+    Ok(Outcome::say("the robot is at the target"))
+}
+
+// ---- Paths ----------------------------------------------------------------------
+
+fn path_new(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let name = a.text("name").unwrap_or("");
+    if let Some(cell) = &s.cell {
+        let module = match a.text("module") {
+            Some(m) => cell
+                .modules
+                .iter()
+                .position(|x| {
+                    x.file_name.eq_ignore_ascii_case(m)
+                        || x.file_name
+                            .rsplit_once('.')
+                            .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case(m))
+                })
+                .ok_or_else(|| ApiError::new(format!("the backup has no module {m}")))?,
+            None => cell.routine_module(0).unwrap_or(0),
+        };
+        let made = s.edit_backup(|c| c.add_path(module, name))?;
+        return Ok(Outcome::say(format!("new routine {made}")));
+    }
+    let i = if name.is_empty() {
+        s.add_path()
+    } else {
+        s.add_named_path(name)?
+    };
+    let made = s
+        .program
+        .paths
+        .get(i)
+        .map(|p| p.name.clone())
+        .unwrap_or_default();
+    Ok(Outcome::say(format!("new path {made}")))
+}
+
+fn motion_kind(a: &Args<'_>) -> Result<Option<bool>, ApiError> {
+    Ok(a.choice("kind", &["j", "l"])?.map(|k| k == "j"))
+}
+
+/// Where new steps go in a path: a station step position (`None`: the
+/// end), or a backup's insertion place.
+enum Place {
+    Station(Option<usize>),
+    Cell(crate::imported::InsertAt),
+}
+
+/// `step=`, `before=` or `after=` for path `p` (default: its end).
+fn insert_place(s: &AppState, p: usize, a: &Args<'_>) -> Result<Place, ApiError> {
+    let given = ["step", "before", "after"]
+        .iter()
+        .filter(|k| a.text(k).is_some())
+        .count();
+    if given > 1 {
+        return Err(ApiError::new("give one of step=, before= or after="));
+    }
+    let around = match (a.text("before"), a.text("after")) {
+        (Some(m), _) => Some((m, true)),
+        (_, Some(m)) => Some((m, false)),
+        _ => None,
+    };
+    if let Some(cell) = &s.cell {
+        if a.text("step").is_some() {
+            return Err(ApiError::new(
+                "step= is for station paths; name a move with before= or after=",
+            ));
+        }
+        let Some((m, before)) = around else {
+            return Ok(Place::Cell(crate::imported::InsertAt::End(p)));
+        };
+        let Moves::Cell(v) = refs::moves(s, m)? else {
+            return Err(ApiError::new("name one of the backup's moves"));
+        };
+        let [mv] = v.as_slice() else {
+            return Err(ApiError::new(format!("{m}: name one move")));
+        };
+        if cell.build.moves.get(*mv).map(|x| x.routine) != Some(p) {
+            return Err(ApiError::new(format!("{m} is not a move of that path")));
+        }
+        return Ok(Place::Cell(if before {
+            crate::imported::InsertAt::Before(*mv)
+        } else {
+            crate::imported::InsertAt::After(*mv)
+        }));
+    }
+    let order = s
+        .program
+        .paths
+        .get(p)
+        .map(crate::program::ProgramPath::order)
+        .unwrap_or_default();
+    if a.text("step").is_some() {
+        let k = a.count_or("step", 1)?;
+        if k == 0 || k > order.len() + 1 {
+            return Err(ApiError::new(format!(
+                "step= is 1 to {} for that path",
+                order.len() + 1
+            )));
+        }
+        return Ok(Place::Station(Some(k - 1)));
+    }
+    let Some((m, before)) = around else {
+        return Ok(Place::Station(None));
+    };
+    let Moves::Station(v) = refs::moves(s, m)? else {
+        return Err(ApiError::new("name one of the station's moves"));
+    };
+    let [(mp, row)] = v.as_slice() else {
+        return Err(ApiError::new(format!("{m}: name one move")));
+    };
+    if *mp != p {
+        return Err(ApiError::new(format!("{m} is not a move of that path")));
+    }
+    let at = order
+        .iter()
+        .position(|r| *r == crate::program::StepRef::Move(*row))
+        .ok_or_else(|| ApiError::new(format!("{m} is not a move of that path")))?;
+    Ok(Place::Station(Some(if before { at } else { at + 1 })))
+}
+
+fn path_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let joint = motion_kind(a)?.unwrap_or(false);
+    let s = state(ctx);
+    let p = refs::path(s, a.need("path")?)?;
+    let place = insert_place(s, p, a)?;
+    match (refs::targets(s, a.need("target")?)?, place) {
+        (Targets::Station(v), Place::Station(pos)) => {
+            if v.is_empty() {
+                return Err(ApiError::new("no target"));
+            }
+            let kind = if joint {
+                MoveKind::Joint
+            } else {
+                MoveKind::Linear
+            };
+            let (speed, zone) = crate::paths::default_motion(kind);
+            let steps: Vec<crate::program::PathStep> = v
+                .iter()
+                .map(|t| {
+                    crate::program::PathStep::Move(crate::program::ProgramRow {
+                        target: *t,
+                        kind,
+                        speed: a.text("speed").unwrap_or(speed).to_owned(),
+                        zone: a.text("zone").unwrap_or(zone).to_owned(),
+                    })
+                })
+                .collect();
+            let name = s
+                .program
+                .paths
+                .get(p)
+                .map(|x| x.name.clone())
+                .unwrap_or_default();
+            let label = crate::paths::fill(
+                crate::i18n::tw(crate::i18n::WorkText::JournalAddMove),
+                &[&name],
+            );
+            let n = s.insert_steps(p, pos, steps, &label)?;
+            Ok(Outcome::say(format!("added {}", names(n, "move"))))
+        }
+        (Targets::Cell(v), Place::Cell(at)) => {
+            let near = match at {
+                crate::imported::InsertAt::Before(m) | crate::imported::InsertAt::After(m) => {
+                    Some(m)
+                }
+                crate::imported::InsertAt::End(_) => None,
+            };
+            let mut style = s.backup_move_style(p, near).ok_or_else(|| {
+                ApiError::new("the routine has no move to take tool and work object from")
+            })?;
+            style.kind = if joint {
+                MotionKind::Joint
+            } else {
+                MotionKind::Linear
+            };
+            if let Some(v) = a.text("speed") {
+                v.clone_into(&mut style.speed);
+            }
+            if let Some(z) = a.text("zone") {
+                z.clone_into(&mut style.zone);
+            }
+            let frame = style.frame_ref();
+            s.edit_backup(|c| {
+                c.insert_target_moves(
+                    at,
+                    &v,
+                    style.kind,
+                    &style.speed,
+                    &style.zone,
+                    &style.tool,
+                    &frame,
+                )
+            })?;
+            Ok(Outcome::say(format!("added {}", names(v.len(), "move"))))
+        }
+        _ => Err(ApiError::new(
+            "the targets and the path are not of one station or backup",
+        )),
+    }
+}
+/// `skip=2:1,3:2`: instances left out of a pattern, 1-based `a:b` (the
+/// original is 1:1 and always stays).
+fn skip_list(text: Option<&str>) -> Result<Vec<(usize, usize)>, ApiError> {
+    let mut out = Vec::new();
+    for e in text
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        let bad = || ApiError::new(format!("{e}: skip= takes a:b pairs from 1 (2:1,3:2)"));
+        let (x, y) = e.split_once(':').ok_or_else(bad)?;
+        let one = |s: &str| {
+            crate::calc::eval_int(s.trim())
+                .and_then(|k| usize::try_from(k).ok())
+                .filter(|k| *k >= 1)
+                .ok_or_else(bad)
+        };
+        let (x, y) = (one(x)? - 1, one(y)? - 1);
+        if (x, y) != (0, 0) && !out.contains(&(x, y)) {
+            out.push((x, y));
+        }
+    }
+    Ok(out)
+}
+
+fn path_repeat(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let d = crate::workflow::Pattern::default();
+    let p = crate::workflow::Pattern {
+        count_a: a.count_or("count_a", d.count_a)?,
+        step_a: a.vec3("step_a")?.unwrap_or(d.step_a),
+        count_b: a.count_or("count_b", d.count_b)?,
+        step_b: a.vec3("step_b")?.unwrap_or(d.step_b),
+        turn_deg: a.num_or("turn", d.turn_deg)?,
+        in_work_object: a.flag_or("in_wobj", d.in_work_object)?,
+        separate: a.flag_or("separate", d.separate)?,
+        skip: skip_list(a.text("skip"))?,
+    };
+    let s = state(ctx);
+    let i = refs::path(s, a.need("path")?)?;
+    let made = s.repeat_path(i, &p)?;
+    Ok(Outcome {
+        message: format!(
+            "{} copies: {} new targets, {} new moves",
+            p.count_a * p.count_b - 1,
+            made.targets,
+            made.moves
+        ),
+        rows: made.paths,
+        reloaded: false,
+    })
+}
+
+fn path_duplicate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let new_targets = a.choice("targets", &["new", "same"])?.as_deref() == Some("new");
+    let s = state(ctx);
+    let i = refs::path(s, a.need("path")?)?;
+    let name = s.duplicate_path(i, new_targets)?;
+    Ok(Outcome {
+        message: format!(
+            "duplicated as {name} ({})",
+            if new_targets {
+                "with new targets"
+            } else {
+                "to the same targets"
+            }
+        ),
+        rows: vec![name],
+        reloaded: false,
+    })
+}
+
+fn path_reverse(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let list = refs::paths(s, a.need("paths")?)?;
+    if s.cell.is_some() {
+        s.edit_backup(|c| c.reverse_routines(&list))?;
+    } else {
+        for &i in &list {
+            let _ = s.reverse_path(i);
+        }
+    }
+    Ok(Outcome::say(format!(
+        "reversed {}",
+        names(list.len(), "path")
+    )))
+}
+
+fn path_delete(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let calls = a.flag_or("calls", false)?;
+    let with_targets = a.flag_or("targets", false)?;
+    let s = state(ctx);
+    let list = refs::paths(s, a.need("paths")?)?;
+    let (n, c, t) = if s.cell.is_some() {
+        let made = s.edit_backup(|cell| cell.delete_routines(&list, calls, with_targets))?;
+        (made.routines.len(), made.calls, made.targets)
+    } else {
+        let made = s.delete_paths(&list, calls, with_targets)?;
+        (made.paths.len(), made.calls, made.targets)
+    };
+    let mut msg = format!("deleted {}", names(n, "path"));
+    if c > 0 {
+        msg.push_str(&format!(", {}", names(c, "call")));
+    }
+    if t > 0 {
+        msg.push_str(&format!(", {}", names(t, "target")));
+    }
+    Ok(Outcome::say(msg))
+}
+
+fn steps_move(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    station_only(ctx, "steps.move")?;
+    let copy = a.flag_or("copy", false)?;
+    let s = state(ctx);
+    let from = refs::path(s, a.need("path")?)?;
+    let to = refs::path(s, a.need("to")?)?;
+    let n = s.program.paths.get(from).map_or(0, |p| p.order().len());
+    let mut positions = Vec::new();
+    for e in a
+        .need("steps")?
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        for k in refs::positions(e, n)? {
+            if !positions.contains(&k) {
+                positions.push(k);
+            }
+        }
+    }
+    let Place::Station(pos) = insert_place(s, to, a)? else {
+        return Err(ApiError::new("steps.move works on station paths"));
+    };
+    let moved = s.move_steps(from, &positions, to, pos, copy)?;
+    Ok(Outcome::say(format!(
+        "{} {}",
+        if copy { "copied" } else { "moved" },
+        names(moved, "step")
+    )))
+}
+
+fn moves_move(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let copy = a.flag_or("copy", false)?;
+    let s = state(ctx);
+    let to = refs::path(s, a.need("to")?)?;
+    let place = insert_place(s, to, a)?;
+    match (refs::moves(s, a.need("moves")?)?, place) {
+        (Moves::Station(v), Place::Station(pos)) => {
+            let Some(&(from, _)) = v.first() else {
+                return Err(ApiError::new("no move named"));
+            };
+            if v.iter().any(|(p, _)| *p != from) {
+                return Err(ApiError::new(
+                    "move the moves of one path at a time (several paths: one command each)",
+                ));
+            }
+            let order = s
+                .program
+                .paths
+                .get(from)
+                .map(crate::program::ProgramPath::order)
+                .unwrap_or_default();
+            let positions: Vec<usize> = v
+                .iter()
+                .filter_map(|(_, k)| {
+                    order
+                        .iter()
+                        .position(|r| *r == crate::program::StepRef::Move(*k))
+                })
+                .collect();
+            let moved = s.move_steps(from, &positions, to, pos, copy)?;
+            Ok(Outcome::say(format!(
+                "{} {}",
+                if copy { "copied" } else { "moved" },
+                names(moved, "move")
+            )))
+        }
+        (Moves::Cell(v), Place::Cell(at)) => {
+            if v.is_empty() {
+                return Err(ApiError::new("no move named"));
+            }
+            let n = if copy {
+                let text = s
+                    .cell
+                    .as_ref()
+                    .ok_or_else(|| ApiError::new("no backup is open"))?
+                    .moves_text(&v)
+                    .map_err(cell_err)?;
+                s.edit_backup(|c| c.insert_lines(at, &text))?
+            } else {
+                s.edit_backup(|c| c.move_moves(&v, at))?
+            };
+            Ok(Outcome::say(format!(
+                "{} {}",
+                if copy { "copied" } else { "moved" },
+                names(n, "move")
+            )))
+        }
+        _ => Err(ApiError::new(
+            "the moves and the path are not of one station or backup",
+        )),
+    }
+}
+
+// ---- Plates -------------------------------------------------------------------
+
+fn plate_program(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use crate::process::{AlignX, ProcessTemplate, TargetAlign};
+    let parts = refs::objects(&ctx.app.state, a.need("part")?)?;
+    let [part] = parts.as_slice() else {
+        return Err(ApiError::new("name one part"));
+    };
+    let part = *part;
+    let template: ProcessTemplate = {
+        let mut all = ctx.app.templates.clone();
+        all.push(ProcessTemplate::plasma_example());
+        all.push(ProcessTemplate::trace_example());
+        match a.text("template") {
+            Some(n) => all
+                .into_iter()
+                .find(|t| t.name.eq_ignore_ascii_case(n))
+                .ok_or_else(|| ApiError::new(format!("there is no process template {n}")))?,
+            None => all
+                .into_iter()
+                .next()
+                .ok_or_else(|| ApiError::new("there is no process template"))?,
+        }
+    };
+    let normal = a.vec3("normal")?.unwrap_or(DVec3::Z);
+    let n = normal
+        .try_normalize()
+        .ok_or_else(|| ApiError::new("normal= is not a direction"))?;
+    let s = state(ctx);
+    // The face: through the point given, else the part's farthest along
+    // the normal.
+    let point = match a.vec3("point")? {
+        Some(p) => p,
+        None => {
+            let world = s
+                .station
+                .world_pose(part)
+                .ok_or_else(|| ApiError::new("the part cannot be placed"))?;
+            let mesh = s
+                .station
+                .object(part)
+                .and_then(|o| o.mesh)
+                .and_then(|m| s.station.mesh(m))
+                .ok_or_else(|| ApiError::new("the part has no geometry"))?;
+            mesh.positions()
+                .iter()
+                .map(|p| world.transform_point(p.as_dvec3()))
+                .max_by(|x, y| x.dot(n).total_cmp(&y.dot(n)))
+                .ok_or_else(|| ApiError::new("the part has no geometry"))?
+        }
+    };
+    let asked = ["x", "lead", "side", "spin"]
+        .iter()
+        .any(|k| a.text(k).is_some());
+    let align = if asked {
+        Some(TargetAlign {
+            x: match a
+                .choice(
+                    "x",
+                    &["template", "path", "+x", "-x", "+y", "-y", "robot", "away"],
+                )?
+                .as_deref()
+            {
+                Some("path") => AlignX::AlongPath,
+                Some("+x") => AlignX::Direction(DVec3::X),
+                Some("-x") => AlignX::Direction(-DVec3::X),
+                Some("+y") => AlignX::Direction(DVec3::Y),
+                Some("-y") => AlignX::Direction(-DVec3::Y),
+                Some("robot") => AlignX::TowardRobot,
+                Some("away") => AlignX::AwayFromRobot,
+                _ => AlignX::Template,
+            },
+            lead_deg: a.num_or("lead", 0.0)?,
+            side_deg: a.num_or("side", 0.0)?,
+            spin_deg: a.num_or("spin", 0.0)?,
+        })
+    } else {
+        None
+    };
+    let f = s.plate_features(part, point, n)?;
+    let made = s.program_plate_aligned(
+        &f,
+        &template,
+        a.text("name").unwrap_or(""),
+        None,
+        align.as_ref(),
+    )?;
+    let mut msg = format!(
+        "programmed {}: {} hole(s), {:.1} mm, {} at {}, {} move(s)",
+        made.created.name,
+        made.holes,
+        made.thickness_mm,
+        template.name,
+        made.process_speed,
+        made.created.moves
+    );
+    if made.pinned > 0 {
+        msg.push_str(&format!(", {} configuration(s) pinned", made.pinned));
+    }
+    if made.created.unreachable > 0 {
+        msg.push_str(&format!(
+            ", {} move(s) out of reach",
+            made.created.unreachable
+        ));
+    }
+    Ok(Outcome {
+        message: msg,
+        rows: vec![made.created.name],
+        reloaded: false,
+    })
+}
+// ---- Clipboard ----------------------------------------------------------------
+
+fn copy(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use crate::clipboard::{CellClip, Clip};
+    let s = &ctx.app.state;
+    let clip: Clip = if let Some(cell) = &s.cell {
+        if let Some(l) = a.text("targets") {
+            let Targets::Cell(v) = refs::targets(s, l)? else {
+                return Err(ApiError::new("name the backup's targets"));
+            };
+            crate::clipboard::cell_targets_clip(cell, &v)?
+        } else if let Some(l) = a.text("paths") {
+            let list = refs::paths(s, l)?;
+            let mut all = Vec::with_capacity(list.len());
+            for r in list {
+                all.push(cell.routine_text(r).map_err(cell_err)?);
+            }
+            match all.len() {
+                0 => return Err(ApiError::new("no path named")),
+                1 => {
+                    let (name, text) = all.remove(0);
+                    Clip::cell(
+                        CellClip::Routine {
+                            name,
+                            text: text.clone(),
+                        },
+                        text,
+                    )
+                }
+                _ => {
+                    let text = all
+                        .iter()
+                        .map(|(_, t)| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(
+                            "
+",
+                        );
+                    Clip::cell(CellClip::Routines(all), text)
+                }
+            }
+        } else if let Some(l) = a.text("moves") {
+            let Moves::Cell(v) = refs::moves(s, l)? else {
+                return Err(ApiError::new("name the backup's moves"));
+            };
+            let text = cell.moves_text(&v).map_err(cell_err)?;
+            Clip::cell(CellClip::Lines(text.clone()), text)
+        } else {
+            return Err(ApiError::new(
+                "name what to copy: targets=, paths= or moves=",
+            ));
+        }
+    } else if let Some(l) = a.text("targets") {
+        let Targets::Station(v) = refs::targets(s, l)? else {
+            return Err(ApiError::new("name the station's targets"));
+        };
+        s.copy_targets(&v)?
+    } else if let Some(l) = a.text("paths") {
+        s.copy_paths(&refs::paths(s, l)?)?
+    } else if let Some(l) = a.text("objects") {
+        s.copy_objects(&refs::objects(s, l)?)?
+    } else if let Some(l) = a.text("moves") {
+        let Moves::Station(v) = refs::moves(s, l)? else {
+            return Err(ApiError::new("name the station's moves"));
+        };
+        let Some(&(p, _)) = v.first() else {
+            return Err(ApiError::new("no move named"));
+        };
+        if v.iter().any(|(q, _)| *q != p) {
+            return Err(ApiError::new("copy moves of one path at a time"));
+        }
+        let order = s
+            .program
+            .paths
+            .get(p)
+            .map(crate::program::ProgramPath::order)
+            .unwrap_or_default();
+        let positions: Vec<usize> = v
+            .iter()
+            .filter_map(|(_, k)| {
+                order
+                    .iter()
+                    .position(|r| *r == crate::program::StepRef::Move(*k))
+            })
+            .collect();
+        s.copy_steps(p, &positions)?
+    } else {
+        return Err(ApiError::new(
+            "name what to copy: targets=, paths=, moves= or objects=",
+        ));
+    };
+    let what = clip.describe();
+    ctx.app.clip = Some(clip);
+    Ok(Outcome::say(format!("copied {what}")))
+}
+
+/// A frame's world pose by name (`world`, a work object, part or target).
+fn frame_world(s: &AppState, name: &str) -> Result<Pose, ApiError> {
+    match refs::frame(s, name)? {
+        Frame::World => Ok(Pose::IDENTITY),
+        Frame::Of(f) => s
+            .frame_pose(f)
+            .ok_or_else(|| ApiError::new(format!("{name} cannot be placed"))),
+        Frame::Own | Frame::WorkObject => Err(ApiError::new(format!(
+            "{name}: name a frame (world, a work object, part or target)"
+        ))),
+    }
+}
+
+/// Where a paste goes: the world motion of `from=`/`to=` then `d=`/`r=`
+/// in `frame=`, and the work object new targets go into.
+fn paste_motion(
+    s: &AppState,
+    a: &Args<'_>,
+) -> Result<(Pose, Option<Option<station_model::scene::ObjectId>>), ApiError> {
+    let mut motion = Pose::IDENTITY;
+    let mut into = None;
+    if let Some(to) = a.text("to") {
+        let from = frame_world(s, a.text("from").unwrap_or("world"))?;
+        let onto = frame_world(s, to)?;
+        motion = onto.compose(from.inverse());
+        if let Frame::Of(crate::align::FrameChoice::Object(id)) = refs::frame(s, to)?
+            && s.station
+                .object(id)
+                .is_some_and(|o| o.kind == ObjectKind::WorkObject)
+        {
+            into = Some(Some(id));
+        }
+    }
+    let d = a.vec3("d")?;
+    let r = a.vec3("r")?;
+    if d.is_some() || r.is_some() {
+        let f = frame_world(s, a.text("frame").unwrap_or("world"))?;
+        let off = Pose {
+            translation: d.unwrap_or(DVec3::ZERO),
+            rotation: turn(r),
+        };
+        motion = f.compose(off).compose(f.inverse()).compose(motion);
+    }
+    Ok((motion, into))
+}
+
+/// A backup's module by name or file name.
+fn cell_module(cell: &crate::imported::ImportedCell, m: &str) -> Result<usize, ApiError> {
+    cell.modules
+        .iter()
+        .position(|x| {
+            x.file_name.eq_ignore_ascii_case(m)
+                || x.file_name
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case(m))
+        })
+        .ok_or_else(|| ApiError::new(format!("the backup has no module {m}")))
+}
+
+fn paste(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use crate::clipboard::{CellClip, ClipBody, PasteAt, PasteOptions};
+    let clip = ctx
+        .app
+        .clip
+        .clone()
+        .ok_or_else(|| ApiError::new("nothing is copied (copy first)"))?;
+    let new_targets = a.choice("targets", &["new", "same"])?.as_deref() != Some("same");
+    let s = state(ctx);
+    let (motion, into) = paste_motion(s, a)?;
+    let path = a.text("path").map(|p| refs::path(s, p)).transpose()?;
+    if let Some(cell) = &s.cell {
+        // Station things go into a backup as their RAPID.
+        let body = match &clip.body {
+            ClipBody::Cell(c) => c.clone(),
+            _ => CellClip::Lines(clip.text.clone()),
+        };
+        let module = match a.text("module") {
+            Some(m) => cell_module(cell, m)?,
+            None => path
+                .and_then(|r| cell.routine_module(r))
+                .or_else(|| cell.routine_module(0))
+                .unwrap_or(0),
+        };
+        let message = match body {
+            CellClip::Lines(text) => {
+                let r =
+                    path.ok_or_else(|| ApiError::new("name the path the lines go into: path="))?;
+                let n =
+                    s.edit_backup(|c| c.insert_lines(crate::imported::InsertAt::End(r), &text))?;
+                format!("pasted {}", names(n, "line"))
+            }
+            CellClip::Routine { name, text } => {
+                let made = s.edit_backup(|c| {
+                    c.paste_routine_placed(module, path, &name, &text, new_targets, motion)
+                })?;
+                format!("pasted routine {made}")
+            }
+            CellClip::Routines(list) => {
+                // Every routine, one undo step.
+                let made = s.edit_backup(|c| {
+                    let from = c.history_len();
+                    let mut made = Vec::with_capacity(list.len());
+                    for (name, text) in &list {
+                        match c.paste_routine_placed(module, path, name, text, new_targets, motion)
+                        {
+                            Ok(m) => made.push(m),
+                            Err(e) => {
+                                c.discard_edits_since(from);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    c.join_edits_since(from);
+                    Ok(made)
+                })?;
+                format!("pasted routines {}", made.join(", "))
+            }
+            CellClip::Targets(list) => {
+                let list: Vec<(String, Pose)> =
+                    list.into_iter().map(|t| (t.text, t.frame)).collect();
+                let made = s.edit_backup(|c| c.paste_targets(module, &list, motion))?;
+                format!("pasted {}", names(made.len(), "target"))
+            }
+            CellClip::Target { text, .. } => {
+                let made =
+                    s.edit_backup(|c| c.paste_targets(module, &[(text, Pose::IDENTITY)], motion))?;
+                format!("pasted {}", names(made.len(), "target"))
+            }
+        };
+        return Ok(Outcome::say(message));
+    }
+    let at = PasteAt { path, pos: None };
+    let opts = PasteOptions {
+        new_targets,
+        motion,
+        into,
+    };
+    let made = s.paste_with(&clip, at, &opts)?;
+    let mut rows: Vec<String> = made
+        .paths
+        .iter()
+        .filter_map(|i| s.program.paths.get(*i).map(|p| p.name.clone()))
+        .collect();
+    rows.extend(made.targets.iter().filter_map(|t| {
+        s.station
+            .targets()
+            .iter()
+            .find(|x| x.id == *t)
+            .map(|x| x.name.clone())
+    }));
+    rows.extend(
+        made.objects
+            .iter()
+            .filter_map(|o| s.station.object(*o).map(|x| x.name.clone())),
+    );
+    Ok(Outcome {
+        message: made.message,
+        rows,
+        reloaded: false,
+    })
+}
+fn path_uncall(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let list = refs::paths(s, a.need("paths")?)?;
+    let n = if s.cell.is_some() {
+        s.edit_backup(|cell| cell.remove_calls_to(&list))?
+    } else {
+        s.remove_calls_to(&list)
+    };
+    Ok(Outcome::say(format!("removed {}", names(n, "call"))))
+}
+fn path_rename(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    station_only(ctx, "path.rename")?;
+    let s = state(ctx);
+    let i = refs::path(s, a.need("path")?)?;
+    s.rename_path(i, a.need("name")?)?;
+    Ok(Outcome::say("renamed"))
+}
+
+fn path_main(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    station_only(ctx, "path.main")?;
+    let on = a.flag_or("on", true)?;
+    let s = state(ctx);
+    let list = refs::paths(s, a.need("paths")?)?;
+    for &i in &list {
+        s.set_path_in_main(i, on);
+    }
+    Ok(Outcome::say(format!(
+        "{} {} from main",
+        names(list.len(), "path"),
+        if on { "called" } else { "not called" }
+    )))
+}
+
+fn path_call(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let from = refs::path(s, a.need("from")?)?;
+    let callees = refs::paths(s, a.need("to")?)?;
+    if callees.is_empty() {
+        return Err(ApiError::new("name the paths to call"));
+    }
+    match insert_place(s, from, a)? {
+        Place::Cell(at) => {
+            let list: Vec<String> = s
+                .cell
+                .as_ref()
+                .map(|cell| {
+                    callees
+                        .iter()
+                        .filter_map(|i| cell.build.routines.get(*i).map(|r| r.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let n = s.edit_backup(|c| c.insert_calls(at, &list))?;
+            Ok(Outcome::say(format!("added {}", names(n, "call"))))
+        }
+        Place::Station(pos) => {
+            let steps: Vec<crate::program::PathStep> = callees
+                .iter()
+                .filter_map(|i| s.program.paths.get(*i))
+                .map(|x| crate::program::PathStep::Call(x.name.clone()))
+                .collect();
+            let into = s
+                .program
+                .paths
+                .get(from)
+                .map(|x| x.name.clone())
+                .unwrap_or_default();
+            let label = crate::paths::fill(
+                crate::i18n::tw(crate::i18n::WorkText::JournalAddCall),
+                &[&into, &format!("{} path(s)", steps.len())],
+            );
+            let wanted = steps.len();
+            let n = s.insert_steps(from, pos, steps, &label)?;
+            let mut msg = format!("added {}", names(n, "call"));
+            if n < wanted {
+                msg.push_str(&format!(
+                    " ({} left out: a path cannot call itself or loop)",
+                    wanted - n
+                ));
+            }
+            Ok(Outcome::say(msg))
+        }
+    }
+}
+fn path_orient(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    station_only(ctx, "path.orient")?;
+    let s = state(ctx);
+    let mut n = 0;
+    for i in refs::paths(s, a.need("paths")?)? {
+        n += s.orient_path_along_tangent(i);
+    }
+    Ok(Outcome::say(format!("turned {}", names(n, "target"))))
+}
+
+fn path_from_targets(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    station_only(ctx, "path.from-targets")?;
+    let nearest = a.flag_or("nearest", false)?;
+    let s = state(ctx);
+    let Targets::Station(v) = refs::targets(s, a.need("targets")?)? else {
+        return Err(ApiError::new("path.from-targets works on station targets"));
+    };
+    let (_, name) = s
+        .create_path_from_targets(&v, nearest)
+        .ok_or_else(|| ApiError::new("no path: name at least one target that can be placed"))?;
+    Ok(Outcome::say(format!("new path {name}")))
+}
+
+// ---- Moves ------------------------------------------------------------------------
+
+fn moves_set(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let joint = motion_kind(a)?;
+    let (speed, zone) = (a.text("speed"), a.text("zone"));
+    if joint.is_none() && speed.is_none() && zone.is_none() {
+        return Err(ApiError::new("moves.set needs speed=, zone= or kind="));
+    }
+    let s = state(ctx);
+    match refs::moves(s, a.need("moves")?)? {
+        Moves::Station(v) => {
+            let kind = joint.map(|j| if j { MoveKind::Joint } else { MoveKind::Linear });
+            let n = s.set_station_moves_props(&v, speed, zone, kind);
+            Ok(Outcome::say(format!("{} changed", names(n, "move"))))
+        }
+        Moves::Cell(v) => {
+            let mut n = 0;
+            if speed.is_some() || zone.is_some() {
+                n = s.edit_backup(|c| c.set_moves_motion(&v, speed, zone))?;
+            }
+            if let Some(j) = joint {
+                let kind = if j {
+                    MotionKind::Joint
+                } else {
+                    MotionKind::Linear
+                };
+                n = n.max(s.edit_backup(|c| c.set_moves_kind(&v, kind))?);
+            }
+            Ok(Outcome::say(format!("{} changed", names(n, "move"))))
+        }
+    }
+}
+
+fn moves_delete(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    match refs::moves(s, a.need("moves")?)? {
+        Moves::Station(v) => {
+            let n = s.delete_path_moves(&v);
+            Ok(Outcome::say(format!("deleted {}", names(n, "move"))))
+        }
+        Moves::Cell(v) => {
+            let n = s.edit_backup(|c| c.delete_moves(&v))?;
+            Ok(Outcome::say(format!("deleted {}", names(n, "move"))))
+        }
+    }
+}
+
+// ---- Parts --------------------------------------------------------------------------
+
+fn shape(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use station_model::shapes::ShapeSpec;
+    let r = a.num_or("radius", 50.0)?;
+    let h = a.num_or("height", 100.0)?;
+    let spec = match a
+        .choice("kind", &["box", "cylinder", "cone", "sphere"])?
+        .as_deref()
+    {
+        Some("cylinder") => ShapeSpec::Cylinder {
+            radius: r,
+            height: h,
+        },
+        Some("cone") => ShapeSpec::Cone {
+            bottom_radius: r,
+            top_radius: a.num_or("top", 0.0)?,
+            height: h,
+        },
+        Some("sphere") => ShapeSpec::Sphere { radius: r },
+        _ => ShapeSpec::Box {
+            size: a.vec3("size")?.unwrap_or(DVec3::splat(100.0)),
+        },
+    };
+    let at = a.vec3("at")?.unwrap_or(DVec3::ZERO);
+    let (_, name) = state(ctx).add_shape(&spec, ObjectKind::Part, Pose::from_translation(at))?;
+    Ok(Outcome::say(format!("created {name}")))
+}
+
+fn workobject_create(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let pose = Pose {
+        translation: a.vec3("at")?.unwrap_or(DVec3::ZERO),
+        rotation: turn(a.vec3("r")?),
+    };
+    let name = a.text("name").unwrap_or("").to_owned();
+    let s = state(ctx);
+    if s.cell.is_some() {
+        let made = s.edit_backup(|c| c.add_work_object(0, &name, pose))?;
+        return Ok(Outcome::say(format!("declared work object {made}")));
+    }
+    let (id, made) = s.add_work_object(pose)?;
+    if !name.is_empty()
+        && let Some(o) = s.station.object_mut(id)
+    {
+        o.name.clone_from(&name);
+        return Ok(Outcome::say(format!("created work object {name}")));
+    }
+    Ok(Outcome::say(format!("created work object {made}")))
+}
+
+fn object_hide(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let list = refs::objects(s, a.need("objects")?)?;
+    for &o in &list {
+        let _ = s.hide_object(o);
+    }
+    Ok(Outcome::say(format!("hid {}", names(list.len(), "part"))))
+}
+
+fn object_show(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    let n = state(ctx).show_all();
+    Ok(Outcome::say(format!("showed {}", names(n, "part"))))
+}
+
+fn object_delete(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let list = refs::objects(s, a.need("objects")?)?;
+    let gone = s.delete_objects(&list)?;
+    Ok(Outcome::say(format!(
+        "deleted {}",
+        names(gone.len(), "part")
+    )))
+}
+
+// ---- Program --------------------------------------------------------------------------
+
+fn program_sync(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    station_only(ctx, "program.sync")?;
+    state(ctx).sync_to_rapid()?;
+    Ok(Outcome::say("the program is written as RAPID"))
+}
+
+fn program_check(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    let report = ctx
+        .app
+        .build_program()
+        .map_err(|e| ApiError::new(e.to_string()))?;
+    Ok(Outcome {
+        message: if report.success {
+            format!("builds ({} notes)", report.diagnostics.len())
+        } else {
+            format!("does not build ({} diagnostics)", report.diagnostics.len())
+        },
+        rows: report.diagnostics,
+        reloaded: false,
+    })
+}
+
+fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let request = automation_api::SimulationRequest {
+        entry: a.text("entry").unwrap_or("main").to_owned(),
+        timeout_s: 3600.0,
+    };
+    let report = ctx
+        .app
+        .simulate(&request)
+        .map_err(|e| ApiError::new(e.to_string()))?;
+    Ok(Outcome::say(format!(
+        "ran {}: {:.1} s of robot time",
+        request.entry, report.cycle_time_s
+    )))
+}
+
+fn reach_check(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    station_only(ctx, "reach.check")?;
+    let apply = a.flag_or("apply", false)?;
+    let s = state(ctx);
+    let report = crate::reach::check_station(s, None)?;
+    let mut message = report.summary();
+    if apply {
+        let n = s.apply_conf_suggestions(&report.suggestions());
+        message = format!("{message} — applied {}", names(n, "configuration"));
+    }
+    Ok(Outcome::say(message))
+}
+
+fn autoconf(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    backup_only(ctx, "autoconf")?;
+    let apply = a.flag_or("apply", false)?;
+    let s = state(ctx);
+    let r = refs::path(s, a.need("path")?)?;
+    let seed = s.robot.as_ref().map_or([0.0; 6], |rb| rb.joints);
+    let cell = s
+        .cell
+        .as_ref()
+        .ok_or_else(|| ApiError::new("no backup is open"))?;
+    let report = cell.auto_configure(r, &seed).map_err(cell_err)?;
+    let suggested: Vec<(usize, kine::ik::ConfData)> = report
+        .rows
+        .iter()
+        .filter(|row| row.suggested)
+        .map(|row| (row.target, row.arrives))
+        .collect();
+    let rows: Vec<String> = report
+        .rows
+        .iter()
+        .map(|row| {
+            let name = cell
+                .build
+                .targets
+                .get(row.target)
+                .map_or("?", |t| t.name.as_str());
+            format!(
+                "{name}: arrives in {}{}",
+                crate::reach::conf_text(row.arrives),
+                if row.suggested { " (suggested)" } else { "" }
+            )
+        })
+        .collect();
+    let mut message = format!(
+        "{} in another configuration, {} suggested",
+        names(report.rows.len(), "target"),
+        suggested.len()
+    );
+    if apply && !suggested.is_empty() {
+        let n = s.edit_backup(|c| c.set_target_confs(&suggested))?;
+        message = format!("{message} — wrote {}", names(n, "configuration"));
+    }
+    Ok(Outcome {
+        message,
+        rows,
+        reloaded: false,
+    })
+}
+
+// ---- Robot and settings --------------------------------------------------------------
+
+fn robot_joints(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let values: Vec<Option<f64>> = a.need("deg")?.split(',').map(crate::calc::eval).collect();
+    if values.len() != 6 || values.iter().any(Option::is_none) {
+        return Err(ApiError::new("deg= is six numbers a1,…,a6"));
+    }
+    let s = state(ctx);
+    if s.robot.is_none() {
+        return Err(ApiError::new("the station has no robot"));
+    }
+    for (i, v) in values.into_iter().flatten().enumerate() {
+        s.set_robot_joint(i, v.to_radians());
+    }
+    Ok(Outcome::say(
+        "the robot's axes are set (clamped to their limits)",
+    ))
+}
+
+fn robot_home(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    state(ctx).robot_home();
+    Ok(Outcome::say("the robot is at its all-zero pose"))
+}
+
+fn settings_trace(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use crate::settings::TraceMode;
+    let mode = match a
+        .choice("mode", &["stay", "fade", "until_cleared"])?
+        .as_deref()
+    {
+        Some("fade") => TraceMode::Fade,
+        Some("until_cleared") => TraceMode::UntilCleared,
+        _ => TraceMode::Stay,
+    };
+    let fade = a.num("fade")?;
+    let settings = ctx
+        .settings
+        .as_deref_mut()
+        .ok_or_else(|| ApiError::new("settings are kept by the window; there is none here"))?;
+    settings.set_trace(mode)?;
+    if let Some(f) = fade {
+        settings.set_trace_fade_s(f)?;
+    }
+    Ok(Outcome::say("trace setting changed"))
+}
+
+fn settings_navigation(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use crate::settings::NavMode;
+    let settings = ctx
+        .settings
+        .as_deref_mut()
+        .ok_or_else(|| ApiError::new("settings are kept by the window; there is none here"))?;
+    let mode = match a.choice("mode", &["standard", "cad", "ctrl", "middle", "alt"])? {
+        Some(m) => NavMode::from_id(&m).unwrap_or_default(),
+        None => settings.nav(),
+    };
+    let pivot = match a.choice("pivot", &["pointer", "centre"])?.as_deref() {
+        Some(p) => p == "pointer",
+        None => settings.orbit_at_pointer(),
+    };
+    let zoom = match a.choice("zoom", &["pointer", "centre"])?.as_deref() {
+        Some(z) => z == "pointer",
+        None => settings.zoom_at_pointer(),
+    };
+    let invert = a.flag_or("invert", settings.invert_zoom())?;
+    settings.set_navigation(mode, pivot, zoom, invert)?;
+    Ok(Outcome::say(format!("mouse mode {}", mode.id())))
+}

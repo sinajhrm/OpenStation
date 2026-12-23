@@ -1,0 +1,9 @@
+# Normalize text files to LF in the repository; checkout as-is.
+* text=auto eol=lf
+# cmd.exe parses batch files reliably only with CRLF line endings.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.stl binary
+*.glb binary

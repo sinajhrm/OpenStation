@@ -1,0 +1,61 @@
+//! Kinematics, motion generation, and collision checking.
+//!
+//! # Contract
+//!
+//! Mathematically correct motion for serial manipulators: forward and inverse
+//! kinematics, configuration handling, path interpolation (joint and
+//! Cartesian), zone blending, and collision queries against station geometry.
+//!
+//! Correctness bar: FK/IK consistency is property-tested (`docs/testing.md`);
+//! robot kinematic data (link lengths, joint limits) is verified per
+//! `docs/references.md` — never invented.
+//!
+//! This crate is pure math over model data; it holds no station state of its
+//! own and performs no I/O on hot paths.
+//!
+//! UI-agnostic: no rendering or windowing dependency may ever appear here.
+//!
+//! # Conventions
+//!
+//! - Lengths in **millimetres**, angles in **radians**, time in **seconds**
+//!   (degrees only at boundaries: manuals, RAPID values, UIs).
+//! - Poses are [`station_model::scene::Pose`] (translation mm + unit
+//!   quaternion), expressed in the **robot base frame**: Z up along axis 1,
+//!   X toward the robot's front, origin at the base mounting surface on the
+//!   axis-1 axis.
+//! - A joint vector `[f64; 6]` lists axes 1–6 in order; the all-zero vector
+//!   is the calibration (sync) pose.
+//!
+//! # M3 status
+//!
+//! [`model`]: joint axes, limits, speeds, verified TCP acceleration;
+//! IRB 4600-40/2.55 data.
+//! [`fk`]: product-of-exponentials forward kinematics and per-link poses.
+//! [`ik`]: closed-form inverse kinematics (8 branches), RAPID `confdata`,
+//! singularity reporting, seed-nearest selection with axis-4/6 turns.
+//! [`motion`]: synchronized joint moves and single-line TCP moves with
+//! trapezoidal speed profiles.
+//! [`path`]: multi-segment TCP paths — lines, MoveC arcs, fly-by corner
+//! zones — time-parameterized with trapezoidal profiles (assumptions
+//! A24–A27 in `docs/decisions.md`). Collision checks are still open
+//! (`docs/milestones/m3-kinematics.md`).
+
+pub mod fk;
+pub mod ik;
+pub mod model;
+pub mod motion;
+pub mod path;
+
+/// This crate's version as compiled into the binary.
+#[must_use]
+pub fn crate_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_is_nonempty() {
+        assert!(!super::crate_version().is_empty());
+    }
+}

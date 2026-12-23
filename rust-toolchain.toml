@@ -1,0 +1,5 @@
+# Pin the toolchain channel; clippy + rustfmt are part of Definition of Done
+# (docs/conventions.md), so every checkout gets them.
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]

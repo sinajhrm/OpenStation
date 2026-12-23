@@ -1,0 +1,381 @@
+//! The Controller tab: OpenStation's virtual controller — what is loaded
+//! (RobotWare, robot, task, program), its state (operating mode, motors,
+//! execution, speed override, program pointer), starting and stopping it,
+//! and the event log of everything the application reported.
+//!
+//! These are the states of OpenStation's own virtual controller, not of a
+//! real one (the connection to a real controller is milestone M6).
+
+use super::OpenStationApp;
+use super::kit;
+use super::shell::fill;
+use crate::i18n::{WorkText as W, tw};
+use crate::workflow::RapidStatus;
+use eframe::egui;
+
+/// A controller action from the ribbon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VcAct {
+    Restart,
+    Motors,
+    Mode,
+    Start,
+    Stop,
+    PpToMain,
+    ClearLog,
+    Io,
+}
+
+/// One line of the event log.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct VcEvent {
+    /// Seconds since the application started.
+    pub at_s: f64,
+    pub text: String,
+    pub warn: bool,
+}
+
+/// The virtual controller's state.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct VcState {
+    pub motors_on: bool,
+    pub auto: bool,
+    pub speed_pct: f64,
+    /// The routine a Start runs from.
+    pub pp: String,
+    pub events: Vec<VcEvent>,
+    /// The status line last logged.
+    pub last_status: String,
+}
+
+impl Default for VcState {
+    fn default() -> Self {
+        Self {
+            motors_on: true,
+            auto: true,
+            speed_pct: 100.0,
+            pp: "main".to_owned(),
+            events: Vec::new(),
+            last_status: String::new(),
+        }
+    }
+}
+
+/// Words in a status line that make its log entry a warning.
+fn is_warning(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "fail",
+        "refused",
+        "error",
+        "cannot",
+        "not reached",
+        "out of reach",
+        "stopped",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+}
+
+fn clock(at_s: f64) -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let s = at_s.max(0.0) as u64;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+}
+
+impl OpenStationApp {
+    /// Once per frame: a new status line goes into the event log.
+    pub(super) fn log_status(&mut self, ctx: &egui::Context) {
+        if self.status != self.vc.last_status {
+            self.vc.last_status.clone_from(&self.status);
+            if !self.status.trim().is_empty() {
+                let at_s = ctx.input(|i| i.time);
+                self.vc.events.push(VcEvent {
+                    at_s,
+                    warn: is_warning(&self.status),
+                    text: self.status.clone(),
+                });
+                if self.vc.events.len() > 500 {
+                    self.vc.events.remove(0);
+                }
+            }
+        }
+    }
+
+    /// The routines a Start can run from.
+    fn pp_choices(&self) -> Vec<String> {
+        let state = &self.automation.state;
+        match state.cell.as_ref() {
+            Some(cell) => cell
+                .build
+                .routines
+                .iter()
+                .filter(|r| r.runnable)
+                .map(|r| r.name.clone())
+                .collect(),
+            None => std::iter::once("main".to_owned())
+                .chain(state.program.paths.iter().map(|p| p.name.clone()))
+                .collect(),
+        }
+    }
+
+    /// Do what a Controller button asks.
+    pub(super) fn controller_act(&mut self, _ctx: &egui::Context, act: VcAct) {
+        match act {
+            VcAct::Restart => {
+                self.drop_active_run();
+                self.play_t = 0.0;
+                self.vc.pp = "main".to_owned();
+                self.vc.motors_on = true;
+                self.status = tw(W::VcRestarted).to_owned();
+            }
+            VcAct::Motors => {
+                self.vc.motors_on = !self.vc.motors_on;
+                if !self.vc.motors_on {
+                    self.playing = false;
+                }
+                self.status = if self.vc.motors_on {
+                    tw(W::VcMotorsOn).to_owned()
+                } else {
+                    tw(W::VcMotorsOff).to_owned()
+                };
+            }
+            VcAct::Mode => {
+                self.vc.auto = !self.vc.auto;
+                // Manual mode limits the speed to reduced speed's share.
+                self.status = if self.vc.auto {
+                    tw(W::VcAuto).to_owned()
+                } else {
+                    tw(W::VcManual).to_owned()
+                };
+            }
+            VcAct::Start => self.vc_start(),
+            VcAct::Stop => {
+                self.playing = false;
+                self.status = tw(W::VcStopped).to_owned();
+            }
+            VcAct::PpToMain => {
+                let choices = self.pp_choices();
+                self.vc.pp = choices
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case("main"))
+                    .or_else(|| choices.first())
+                    .cloned()
+                    .unwrap_or_else(|| "main".to_owned());
+                self.status = fill(tw(W::VcPpSet), &[&self.vc.pp]);
+            }
+            VcAct::ClearLog => {
+                self.vc.events.clear();
+                self.vc.last_status.clone_from(&self.status);
+            }
+            VcAct::Io => {
+                if self.automation.state.cell.is_some() {
+                    self.ribbon = super::ribbon::RibbonTab::Simulation;
+                    self.cell_ui.tab = super::cell::CellTab::Io;
+                }
+            }
+        }
+    }
+
+    /// Start: run the program from the program pointer.
+    fn vc_start(&mut self) {
+        if !self.vc.motors_on {
+            self.status = tw(W::VcNeedsMotors).to_owned();
+            return;
+        }
+        let pp = self.vc.pp.clone();
+        if self.automation.state.cell.is_some() {
+            // Manual mode runs at reduced speed: at most 25 % here
+            // (OpenStation's stand-in, not a controller parameter).
+            let pct = if self.vc.auto {
+                self.vc.speed_pct
+            } else {
+                self.vc.speed_pct.min(25.0)
+            };
+            self.cell_ui.set_run(&pp, pct);
+            self.start_cell_run();
+            return;
+        }
+        if pp.eq_ignore_ascii_case("main") {
+            self.run_simulation();
+        } else if let Some(i) = self.automation.state.program.path_index(&pp) {
+            self.run_path_simulation(i);
+        } else {
+            self.status = fill(tw(W::VcNoRoutine), &[&pp]);
+        }
+    }
+
+    /// The Controller tab's panel.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn controller_panel(&mut self, ui: &mut egui::Ui) {
+        let state = &self.automation.state;
+        let (robotware, program, built) = match state.cell.as_ref() {
+            Some(cell) => (
+                cell.robotware.clone().unwrap_or_else(|| "?".to_owned()),
+                fill(
+                    tw(W::VcProgramBackup),
+                    &[
+                        &cell
+                            .origin
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                        &cell.modules.len(),
+                    ],
+                ),
+                cell.build.is_clean(),
+            ),
+            None => {
+                let status = match state.rapid_status() {
+                    RapidStatus::NotSynced => tw(W::RapidNotSynced),
+                    RapidStatus::InSync => tw(W::RapidInSync),
+                    RapidStatus::VisualChanged => tw(W::RapidVisualChanged),
+                    RapidStatus::CodeEdited => tw(W::RapidCodeEdited),
+                };
+                (
+                    state.program.robotware.clone(),
+                    fill(
+                        tw(W::VcProgramStation),
+                        &[
+                            &state.program.module_name,
+                            &state.program.paths.len(),
+                            &status,
+                        ],
+                    ),
+                    true,
+                )
+            }
+        };
+        let tool = state
+            .robot
+            .as_ref()
+            .map_or("tool0", |r| r.tool_name())
+            .to_owned();
+        let running = self.playing || self.cell_ui.is_running();
+        kit::card(ui, tw(W::VcTitle), |ui| {
+            egui::Grid::new("vc_info")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(tw(W::VcRobotWare));
+                    ui.strong(&robotware);
+                    ui.end_row();
+                    ui.label(tw(W::VcRobot));
+                    ui.strong(crate::imported::MODELED_ROBOT);
+                    ui.end_row();
+                    ui.label(tw(W::VcTask));
+                    ui.strong("T_ROB1");
+                    ui.end_row();
+                    ui.label(tw(W::VcTool));
+                    ui.label(&tool);
+                    ui.end_row();
+                });
+            // The program line can be long: it wraps under its caption.
+            ui.label(tw(W::VcProgram));
+            ui.add(egui::Label::new(&program).wrap());
+            ui.label(egui::RichText::new(tw(W::VcHonest)).small().weak());
+        });
+        kit::card(ui, tw(W::VcStateTitle), |ui| {
+            let chip = |ui: &mut egui::Ui, on: bool, text: &str| {
+                let color = if on {
+                    egui::Color32::from_rgb(56, 158, 92)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                ui.horizontal(|ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, color);
+                    ui.label(text);
+                });
+            };
+            chip(
+                ui,
+                self.vc.auto,
+                if self.vc.auto {
+                    tw(W::VcAutoMode)
+                } else {
+                    tw(W::VcManualMode)
+                },
+            );
+            chip(
+                ui,
+                self.vc.motors_on,
+                if self.vc.motors_on {
+                    tw(W::VcMotorsOnState)
+                } else {
+                    tw(W::VcMotorsOffState)
+                },
+            );
+            chip(
+                ui,
+                running,
+                if running {
+                    tw(W::VcRunning)
+                } else {
+                    tw(W::VcIdle)
+                },
+            );
+            chip(
+                ui,
+                built,
+                if built {
+                    tw(W::VcBuilds)
+                } else {
+                    tw(W::VcDoesNotBuild)
+                },
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(tw(W::VcSpeed));
+                ui.add(
+                    crate::ui::kit::slider(&mut self.vc.speed_pct, 1.0..=100.0)
+                        .suffix(" %")
+                        .max_decimals(0),
+                );
+            });
+            let choices = self.pp_choices();
+            ui.horizontal(|ui| {
+                ui.label(tw(W::VcPp));
+                egui::ComboBox::from_id_salt("vc_pp")
+                    .selected_text(self.vc.pp.clone())
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for c in &choices {
+                            ui.selectable_value(&mut self.vc.pp, c.clone(), c);
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if kit::primary(ui, tw(W::BtnStart), self.vc.motors_on).clicked() {
+                    self.vc_start();
+                }
+                if ui.button(tw(W::BtnStop)).clicked() {
+                    self.playing = false;
+                    self.status = tw(W::VcStopped).to_owned();
+                }
+            });
+        });
+        kit::card(ui, tw(W::VcLogTitle), |ui| {
+            if self.vc.events.is_empty() {
+                ui.label(egui::RichText::new(tw(W::VcLogEmpty)).weak());
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("vc_log")
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for e in self.vc.events.iter().rev() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(clock(e.at_s)).monospace().weak());
+                            if e.warn {
+                                ui.colored_label(ui.visuals().warn_fg_color, &e.text);
+                            } else {
+                                ui.label(&e.text);
+                            }
+                        });
+                    }
+                });
+        });
+    }
+}

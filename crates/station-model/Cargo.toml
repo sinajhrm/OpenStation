@@ -1,0 +1,21 @@
+[package]
+name = "station-model"
+description = "Station data model, persistence, versioning, migration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# 3D math (ADR-007).
+glam = "0.34.3"
+# Mesh import: glTF 2.0 (primary), STL, OBJ (ADR-007, M2 scope).
+gltf = "1.4.1"
+stl_io = "0.11.1"
+tobj = "4.0.5"
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

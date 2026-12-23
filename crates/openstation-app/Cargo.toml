@@ -1,0 +1,46 @@
+[package]
+name = "openstation-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+automation-api = { version = "0.0.1", path = "../automation-api" }
+# M7 slice: manifest-hashed transfer packages (own SHA-256, no external dep).
+backup = { version = "0.0.1", path = "../backup" }
+kine = { version = "0.0.1", path = "../kine" }
+# M8 (ADR-013): the assistant's providers (wire formats, sign-in, usage).
+ai-core = { version = "0.0.1", path = "../ai-core" }
+# M8 (ADR-013): the MCP server other AI applications connect to.
+mcp = { version = "0.0.1", path = "../mcp" }
+# M5 slice: the Program panel generates RAPID, checks it with the real
+# toolchain (rapid-core -> program-ir) and runs it on the virtual
+# controller; all workspace crates, no new external dependency.
+program-ir = { version = "0.0.1", path = "../program-ir" }
+rapid-core = { version = "0.0.1", path = "../rapid-core" }
+virtual-controller = { version = "0.0.1", path = "../virtual-controller" }
+station-model = { version = "0.0.1", path = "../station-model" }
+viewport = { version = "0.0.1", path = "../viewport" }
+# ADR-007: glam is the workspace 3D math library; bytemuck is already in the
+# build via eframe/wgpu and is used here only to view vertex/uniform structs
+# as GPU bytes.
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+# ADR-011: native Open/Save dialogs (Win32 IFileDialog, NSOpenPanel, XDG
+# portal) for File > Open / Import / Save As / Export; egui has none.
+rfd = "0.18"
+# ADR-013: JSON for MCP tool schemas and AI applications' settings files;
+# already in the build (gltf, and the mcp crate), MIT OR Apache-2.0.
+serde_json = "1"
+
+# ADR-012: the Windows clipboard for copy and paste with other programs
+# (`osclip`). Already in the build through winit and wgpu; eframe's own
+# clipboard feature brings BSL-1.0 crates, which conventions.md does not
+# allow.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,57 @@
+module ControlFlow
+data d0: var num n := 0
+data d1: var num total := 0
+data d2: var string state := "start"
+routine r0: proc main
+  slot s0: var num i (loop-counter)
+  slot s1: var num $start1 (temp)
+  slot s2: var num $end1 (temp)
+  slot s3: var num $step1 (temp)
+  slot s4: var num k (loop-counter)
+  slot s5: var num $start2 (temp)
+  slot s6: var num $end2 (temp)
+  slot s7: var num $step2 (temp)
+  slot s8: var unknown $test3 (temp)
+  body:
+    0: jump-if-not (d0 < 0) -> 3
+    1: d2 := "negative"
+    2: jump -> 7
+    3: jump-if-not (d0 = 0) -> 6
+    4: d2 := "zero"
+    5: jump -> 7
+    6: d2 := "positive"
+    7: jump-if-not (d0 < 10) -> 12
+    8: d0 := (d0 + 1)
+    9: jump-if-not (d0 = 7) -> 11
+    10: jump -> 12
+    11: jump -> 7
+    12: s0 := 1
+    13: s1 := s0
+    14: s2 := 10
+    15: s3 := 1
+    16: jump-if-not (s1 > s2) -> 18
+    17: s3 := -1
+    18: jump-if-not (((s1 <= s0) and (s0 <= s2)) or ((s2 <= s0) and (s0 <= s1))) -> 22
+    19: d1 := (d1 + s0)
+    20: s0 := (s0 + s3)
+    21: jump -> 18
+    22: s4 := 10
+    23: s5 := s4
+    24: s6 := 0
+    25: s7 := (-2)
+    26: jump-if-not (((s5 <= s4) and (s4 <= s6)) or ((s6 <= s4) and (s4 <= s5))) -> 30
+    27: d1 := (d1 - 1)
+    28: s4 := (s4 + s7)
+    29: jump -> 26
+    30: s8 := d0
+    31: jump-if-not (((s8 = 1) or (s8 = 2)) or (s8 = 3)) -> 34
+    32: d2 := "small"
+    33: jump -> 38
+    34: jump-if-not (s8 = 7) -> 37
+    35: d2 := "lucky"
+    36: jump -> 38
+    37: d2 := "other"
+    38: wait-time 0.5
+    39: jump-if-not (d2 = "lucky") -> 41
+    40: return
+    41: exit-program

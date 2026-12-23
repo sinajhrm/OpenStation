@@ -1,0 +1,1586 @@
+//! The `.ostation` station archive (format 1): one JSON document holding
+//! the station (meshes, objects, targets), the robot setup, the program
+//! and the target RobotWare — everything needed to reopen a station and
+//! get the identical simulation back.
+//!
+//! Save → load → save is byte-identical (ordered members, exact `f64`
+//! round-trip via [`crate::jsonio`]), which is what makes the archive
+//! verifiable inside a hashed package (`backup` crate).
+//!
+//! The robot is stored as its base pose + joints and respawned on load
+//! (its link geometry is generated, not data). v1 boundary: objects
+//! attached to the robot (tools) are not archivable yet and refuse the
+//! save with a clear message.
+
+use crate::jsonio::{self, Json};
+use crate::program::{MoveKind, ProgramPath, ProgramRow};
+use crate::robot;
+use crate::state::AppState;
+use glam::{DQuat, DVec3, Vec3};
+use station_model::mesh::{CircleFeature, Mesh};
+use station_model::scene::{DisplayMode, ObjectId, ObjectKind, Pose, Rgba, TargetId};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Format marker inside the file.
+pub const FORMAT: &str = "ostation";
+/// Current format version: 2 since the program holds paths
+/// (`program.paths[]`: `name`, `main`, `rows`). Version 1 files (one
+/// `program.rows` list, run by `main`) still load: their rows become one
+/// path, `Path_10`, called from `main`. Within a version, program rows
+/// gained a `kind` field (`"movej"` / `"movel"` / `"movec"` + `via`) and the
+/// loader keeps accepting the older `linear` bool.
+///
+/// Version 3: a target's pose is the tool frame, as a robtarget is (Z
+/// into the surface; `robot::flange_pose_for_target`). Versions 1 and 2
+/// kept Z out of the surface with the tool frame at target ∘ Rx(π); their
+/// targets are turned by Rx(π) on loading, so they generate the same
+/// RAPID as before.
+///
+/// Version 4: a path may call other paths (`program.paths[].calls[]`:
+/// `at`, the number of the path's moves before the call, and `path`, the
+/// callee's name). Written only by stations that have calls; the others
+/// are still written as version 3, byte for byte as before.
+pub const VERSION: f64 = 4.0;
+/// The oldest version this build still reads.
+const OLDEST_VERSION: f64 = 1.0;
+
+/// Why a save or load failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveError {
+    /// An OS-level file operation failed.
+    Io {
+        /// The file involved.
+        path: String,
+        /// The underlying error text.
+        error: String,
+    },
+    /// The file is not valid JSON.
+    Json(String),
+    /// The JSON does not describe a loadable station.
+    Schema(String),
+}
+
+impl std::fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io { path, error } => write!(f, "{path}: {error}"),
+            Self::Json(e) => write!(f, "not valid JSON ({e})"),
+            Self::Schema(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveError {}
+
+fn schema(msg: impl Into<String>) -> ArchiveError {
+    ArchiveError::Schema(msg.into())
+}
+
+// ---- Saving --------------------------------------------------------------
+
+/// Serialize the state to `.ostation` JSON text.
+///
+/// # Errors
+/// [`ArchiveError`] — notably when an object is attached to the robot
+/// (not archivable yet).
+pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
+    let station = &state.station;
+    // Objects belonging to the robot are respawned on load, not stored.
+    let robot_ids: Vec<ObjectId> = state.robot.as_ref().map_or_else(Vec::new, |r| {
+        let mut ids = vec![r.base];
+        ids.extend(r.links);
+        ids.extend(r.tool_object);
+        ids
+    });
+    let mut mesh_ids: Vec<usize> = Vec::new();
+    let mut objects = Vec::new();
+    for o in station.objects() {
+        if robot_ids.contains(&o.id) {
+            continue;
+        }
+        if let Some(p) = o.parent
+            && robot_ids.contains(&p)
+        {
+            return Err(schema(format!(
+                "'{}' is attached to the robot; attaching parts to the robot is not \
+                 archivable yet",
+                o.name
+            )));
+        }
+        let mesh_index = match o.mesh {
+            Some(m) => {
+                let idx = mesh_ids.iter().position(|x| *x == m.0).unwrap_or_else(|| {
+                    mesh_ids.push(m.0);
+                    mesh_ids.len() - 1
+                });
+                #[allow(clippy::cast_precision_loss)]
+                Json::Num(idx as f64)
+            }
+            None => Json::Null,
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let parent = match o.parent {
+            Some(p) => Json::Num(p.0 as f64),
+            None => Json::Null,
+        };
+        #[allow(clippy::cast_precision_loss)]
+        objects.push(Json::Obj(vec![
+            ("id".to_owned(), Json::Num(o.id.0 as f64)),
+            ("name".to_owned(), Json::Str(o.name.clone())),
+            ("kind".to_owned(), Json::Str(kind_name(o.kind)?.to_owned())),
+            ("pose".to_owned(), pose_json(o.local_pose)),
+            ("parent".to_owned(), parent),
+            ("mesh".to_owned(), mesh_index),
+            (
+                "display".to_owned(),
+                Json::Obj(vec![
+                    (
+                        "mode".to_owned(),
+                        Json::Str(mode_name(o.display.mode).to_owned()),
+                    ),
+                    ("visible".to_owned(), Json::Bool(o.display.visible)),
+                    (
+                        "opacity".to_owned(),
+                        Json::Num(f64::from(o.display.opacity())),
+                    ),
+                    ("color".to_owned(), rgba_json(o.display.color)),
+                ]),
+            ),
+        ]));
+    }
+    let meshes: Vec<Json> = mesh_ids
+        .iter()
+        .map(|idx| {
+            let Some(mesh) = station.mesh(station_model::scene::MeshId(*idx)) else {
+                return Err(schema("an object references a missing mesh"));
+            };
+            let mut positions = Vec::with_capacity(mesh.positions().len() * 3);
+            for p in mesh.positions() {
+                positions.push(Json::Num(f64::from(p.x)));
+                positions.push(Json::Num(f64::from(p.y)));
+                positions.push(Json::Num(f64::from(p.z)));
+            }
+            let mut triangles = Vec::with_capacity(mesh.triangles().len() * 3);
+            for t in mesh.triangles() {
+                for i in t {
+                    triangles.push(Json::Num(f64::from(*i)));
+                }
+            }
+            let mut fields = vec![
+                ("positions".to_owned(), Json::Arr(positions)),
+                ("triangles".to_owned(), Json::Arr(triangles)),
+            ];
+            // A CAD part's real edges and exact circles: written only when
+            // present, so mesh-only stations keep their exact bytes.
+            if let Some(outline) = mesh.outline() {
+                let flat = outline
+                    .iter()
+                    .flatten()
+                    .map(|i| Json::Num(f64::from(*i)))
+                    .collect();
+                fields.push(("outline".to_owned(), Json::Arr(flat)));
+            }
+            let circles = station.circles(station_model::scene::MeshId(*idx));
+            if !circles.is_empty() {
+                fields.push(("circles".to_owned(), circles_json(circles)));
+            }
+            Ok(Json::Obj(fields))
+        })
+        .collect::<Result<_, _>>()?;
+    #[allow(clippy::cast_precision_loss)]
+    let targets: Vec<Json> = station
+        .targets()
+        .iter()
+        .map(|t| {
+            let frame = match t.frame {
+                Some(f) => Json::Num(f.0 as f64),
+                None => Json::Null,
+            };
+            Json::Obj(vec![
+                ("id".to_owned(), Json::Num(t.id.0 as f64)),
+                ("name".to_owned(), Json::Str(t.name.clone())),
+                ("pose".to_owned(), pose_json(t.pose)),
+                ("frame".to_owned(), frame),
+            ])
+        })
+        .collect();
+    let rapid_json = match &state.rapid {
+        Some(code) => {
+            let mut fields = vec![
+                ("text".to_owned(), Json::Str(code.text.clone())),
+                (
+                    "synced_from".to_owned(),
+                    Json::Str(code.synced_from.clone()),
+                ),
+            ];
+            // Written only when the station was taken from the code (an
+            // optional key: readers that do not know it ignore it).
+            if let Some(from) = &code.station_from {
+                fields.push(("station_from".to_owned(), Json::Str(from.clone())));
+            }
+            Json::Obj(fields)
+        }
+        None => Json::Null,
+    };
+    let robot_json = match &state.robot {
+        Some(r) => {
+            let base_pose = station
+                .object(r.base)
+                .map(|o| o.local_pose)
+                .unwrap_or(Pose::IDENTITY);
+            Json::Obj(vec![
+                ("model".to_owned(), Json::Str("IRB4600-40/2.55".to_owned())),
+                ("base".to_owned(), pose_json(base_pose)),
+                (
+                    "joints".to_owned(),
+                    Json::Arr(r.joints.iter().map(|j| Json::Num(*j)).collect()),
+                ),
+                (
+                    "tool".to_owned(),
+                    r.tool.as_ref().map_or(Json::Null, |t| {
+                        Json::Obj(vec![
+                            ("name".to_owned(), Json::Str(t.name.clone())),
+                            ("tframe".to_owned(), pose_json(t.tframe)),
+                            ("mass".to_owned(), Json::Num(t.mass_kg)),
+                            (
+                                "cog".to_owned(),
+                                Json::Arr(t.cog.to_array().map(Json::Num).to_vec()),
+                            ),
+                        ])
+                    }),
+                ),
+            ])
+        }
+        None => Json::Null,
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let row_json = |row: &ProgramRow| {
+        let kind = match row.kind {
+            MoveKind::Joint => "movej",
+            MoveKind::Linear => "movel",
+            MoveKind::Circular { .. } => "movec",
+        };
+        let mut fields = vec![
+            ("target".to_owned(), Json::Num(row.target.0 as f64)),
+            ("kind".to_owned(), Json::Str(kind.to_owned())),
+        ];
+        if let MoveKind::Circular { via } = row.kind {
+            fields.push(("via".to_owned(), Json::Num(via.0 as f64)));
+        }
+        fields.push(("speed".to_owned(), Json::Str(row.speed.clone())));
+        fields.push(("zone".to_owned(), Json::Str(row.zone.clone())));
+        Json::Obj(fields)
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let paths: Vec<Json> = state
+        .program
+        .paths
+        .iter()
+        .map(|p| {
+            let mut fields = vec![
+                ("name".to_owned(), Json::Str(p.name.clone())),
+                ("main".to_owned(), Json::Bool(p.in_main)),
+                (
+                    "rows".to_owned(),
+                    Json::Arr(p.rows.iter().map(row_json).collect()),
+                ),
+            ];
+            // Written only when there are calls, so other stations keep
+            // their exact bytes (and their version).
+            if !p.calls.is_empty() {
+                fields.push((
+                    "calls".to_owned(),
+                    Json::Arr(
+                        p.calls
+                            .iter()
+                            .map(|c| {
+                                Json::Obj(vec![
+                                    ("at".to_owned(), Json::Num(c.at.min(p.rows.len()) as f64)),
+                                    ("path".to_owned(), Json::Str(c.path.clone())),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ));
+            }
+            if !p.instructions.is_empty() {
+                fields.push((
+                    "instructions".to_owned(),
+                    Json::Arr(
+                        p.instructions
+                            .iter()
+                            .map(|ins| {
+                                Json::Obj(vec![
+                                    ("at".to_owned(), Json::Num(ins.at.min(p.rows.len()) as f64)),
+                                    ("text".to_owned(), Json::Str(ins.text.clone())),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ));
+            }
+            // The process template that made it, and each move's section.
+            if let Some(tag) = &p.process {
+                fields.push((
+                    "process".to_owned(),
+                    Json::Obj(vec![
+                        ("template".to_owned(), Json::Str(tag.template.clone())),
+                        (
+                            "thickness_mm".to_owned(),
+                            tag.thickness_tenths
+                                .map_or(Json::Null, |t| Json::Num(f64::from(t) / 10.0)),
+                        ),
+                        (
+                            "roles".to_owned(),
+                            Json::Arr(
+                                tag.roles
+                                    .iter()
+                                    .map(|r| Json::Str(crate::program::role_id(*r).to_owned()))
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                ));
+            }
+            Json::Obj(fields)
+        })
+        .collect();
+    // Calls, instructions and given configurations need version 4: an older build
+    // refuses the file instead of dropping them without a word.
+    let version = if state
+        .program
+        .paths
+        .iter()
+        .any(|p| !p.calls.is_empty() || !p.instructions.is_empty() || p.process.is_some())
+        || !state.program.confs.is_empty()
+        || !state.program.speeds.is_empty()
+    {
+        VERSION
+    } else {
+        3.0
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let confs: Vec<Json> = state
+        .program
+        .confs
+        .iter()
+        .map(|(t, c)| {
+            Json::Obj(vec![
+                ("target".to_owned(), Json::Num(t.0 as f64)),
+                (
+                    "conf".to_owned(),
+                    Json::Arr(
+                        [c.cf1, c.cf4, c.cf6, c.cfx]
+                            .iter()
+                            .map(|v| Json::Num(f64::from(*v)))
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    let mut program_fields = vec![
+        (
+            "module".to_owned(),
+            Json::Str(state.program.module_name.clone()),
+        ),
+        ("paths".to_owned(), Json::Arr(paths)),
+    ];
+    if !confs.is_empty() {
+        program_fields.push(("confs".to_owned(), Json::Arr(confs)));
+    }
+    // The program's own speeds: name and TCP speed (mm/s).
+    if !state.program.speeds.is_empty() {
+        program_fields.push((
+            "speeds".to_owned(),
+            Json::Obj(
+                state
+                    .program
+                    .speeds
+                    .iter()
+                    .map(|(n, t)| (n.clone(), Json::Num(f64::from(*t) / 10.0)))
+                    .collect(),
+            ),
+        ));
+    }
+    let global_mode = match station.global_mode {
+        Some(m) => Json::Str(mode_name(m).to_owned()),
+        None => Json::Null,
+    };
+    let mut fields = vec![
+        ("format".to_owned(), Json::Str(FORMAT.to_owned())),
+        ("version".to_owned(), Json::Num(version)),
+        (
+            "robotware".to_owned(),
+            Json::Str(state.program.robotware.clone()),
+        ),
+        ("global_mode".to_owned(), global_mode),
+        ("meshes".to_owned(), Json::Arr(meshes)),
+        ("objects".to_owned(), Json::Arr(objects)),
+        ("targets".to_owned(), Json::Arr(targets)),
+        ("rapid".to_owned(), rapid_json),
+        ("robot".to_owned(), robot_json),
+        ("program".to_owned(), Json::Obj(program_fields)),
+    ];
+    // Written only when set (File ▸ New station), so other stations keep
+    // their exact bytes.
+    if let Some(name) = &state.station_name {
+        fields.insert(2, ("name".to_owned(), Json::Str(name.clone())));
+    }
+    // Linked controller backup (optional, additive): stored separately from
+    // the backup's own `.tar`/folder so saving a station preserves 3D parts,
+    // robot setup, and unsaved RAPID edits without overwriting the backup.
+    if let Some(cell) = &state.cell {
+        let mut backup_fields = vec![(
+            "origin".to_owned(),
+            Json::Str(cell.origin.to_string_lossy().into_owned()),
+        )];
+        let edits: Vec<Json> = cell
+            .modules
+            .iter()
+            .filter(|m| m.is_changed())
+            .map(|m| {
+                Json::Obj(vec![
+                    ("path".to_owned(), Json::Str(m.path.clone())),
+                    ("text".to_owned(), Json::Str(m.text.clone())),
+                ])
+            })
+            .collect();
+        if !edits.is_empty() {
+            backup_fields.push(("edits".to_owned(), Json::Arr(edits)));
+        }
+        fields.push(("backup".to_owned(), Json::Obj(backup_fields)));
+    }
+    // The work frame and the kept measurements (optional, additive; an
+    // older build passes over them). Measurements are kept as the
+    // `measure` commands that make them again.
+    if state.work_frame != crate::align::FrameChoice::World
+        && let Some(r) = crate::measure::frame_ref(state, state.work_frame)
+    {
+        fields.push(("work_frame".to_owned(), Json::Str(r)));
+    }
+    if !state.measures.kept.is_empty() {
+        let kept: Vec<Json> = state
+            .measures
+            .kept
+            .iter()
+            .map(|k| Json::Str(k.measure.to_call(state).to_text()))
+            .collect();
+        fields.push(("measures".to_owned(), Json::Arr(kept)));
+    }
+    if let Some(r) = state
+        .measures
+        .frame
+        .and_then(|f| crate::measure::frame_ref(state, f))
+    {
+        fields.push(("measure_frame".to_owned(), Json::Str(r)));
+    }
+    let doc = Json::Obj(fields);
+    jsonio::write(&doc).map_err(|e| ArchiveError::Json(e.to_string()))
+}
+
+/// Save to a file.
+///
+/// # Errors
+/// [`ArchiveError`] with the path on I/O failure.
+pub fn save_file(state: &AppState, path: &Path) -> Result<(), ArchiveError> {
+    let text = save_text(state)?;
+    std::fs::write(path, text).map_err(|e| ArchiveError::Io {
+        path: path.display().to_string(),
+        error: e.to_string(),
+    })
+}
+
+// ---- Loading ---------------------------------------------------------------
+
+/// Rebuild a full application state from `.ostation` text. The camera
+/// starts fresh (view state is not part of the station).
+///
+/// # Errors
+/// [`ArchiveError`] naming the first schema problem.
+pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
+    let doc = jsonio::parse(text).map_err(|e| ArchiveError::Json(e.to_string()))?;
+    let format = doc.get("format").and_then(Json::str).unwrap_or_default();
+    if format != FORMAT {
+        return Err(schema(format!(
+            "not an OpenStation station file (format {format:?})"
+        )));
+    }
+    let version = doc.get("version").and_then(Json::num).unwrap_or(0.0);
+    if ![1.0, 2.0, 3.0, VERSION].contains(&version) {
+        return Err(schema(format!(
+            "station format version {version} is not supported by this build \
+             (expected {OLDEST_VERSION} to {VERSION})"
+        )));
+    }
+
+    let mut state = AppState::default();
+    let station = &mut state.station;
+
+    // Meshes, in file order; their index is the reference the objects use.
+    let mut mesh_ids = Vec::new();
+    for (i, m) in doc
+        .get("meshes")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let positions = read_vec3s(m.get("positions"), &format!("meshes[{i}].positions"))?;
+        let triangles =
+            read_u32_tuples::<3>(m.get("triangles"), &format!("meshes[{i}].triangles"))?;
+        let mut mesh =
+            Mesh::new(positions, triangles).map_err(|e| schema(format!("meshes[{i}]: {e}")))?;
+        // A CAD part's real edges and exact circles (optional, additive).
+        if m.get("outline").is_some() {
+            let outline = read_u32_tuples::<2>(m.get("outline"), &format!("meshes[{i}].outline"))?;
+            mesh = mesh
+                .with_outline(outline)
+                .map_err(|e| schema(format!("meshes[{i}]: {e}")))?;
+        }
+        let circles = read_circles(m.get("circles"), &format!("meshes[{i}].circles"))?;
+        mesh_ids.push(station.add_mesh_with_circles(mesh, circles));
+    }
+
+    // Objects: add in order, then wire parents and display properties.
+    let mut object_map: HashMap<u64, ObjectId> = HashMap::new();
+    let objects = doc.get("objects").and_then(Json::arr).unwrap_or(&[]);
+    for (i, o) in objects.iter().enumerate() {
+        let ctx = format!("objects[{i}]");
+        let old_id = read_u64(o.get("id"), &format!("{ctx}.id"))?;
+        let name = o
+            .get("name")
+            .and_then(Json::str)
+            .ok_or_else(|| schema(format!("{ctx}.name is missing")))?;
+        let kind = kind_from_name(
+            o.get("kind")
+                .and_then(Json::str)
+                .ok_or_else(|| schema(format!("{ctx}.kind is missing")))?,
+        )
+        .ok_or_else(|| schema(format!("{ctx}.kind is unknown")))?;
+        let pose = read_pose(o.get("pose"), &format!("{ctx}.pose"))?;
+        let mesh = match o.get("mesh") {
+            Some(Json::Null) | None => None,
+            Some(v) => {
+                let idx = read_u64(Some(v), &format!("{ctx}.mesh"))? as usize;
+                Some(*mesh_ids.get(idx).ok_or_else(|| {
+                    schema(format!("{ctx}.mesh points past the mesh list ({idx})"))
+                })?)
+            }
+        };
+        let id = station
+            .add_object(name, kind, pose, mesh)
+            .map_err(|e| schema(format!("{ctx}: {e:?}")))?;
+        object_map.insert(old_id, id);
+    }
+    // Parents and display, second pass (parents may point forward).
+    for (i, o) in objects.iter().enumerate() {
+        let ctx = format!("objects[{i}]");
+        let old_id = read_u64(o.get("id"), &format!("{ctx}.id"))?;
+        let Some(&new_id) = object_map.get(&old_id) else {
+            continue;
+        };
+        let parent = match o.get("parent") {
+            Some(Json::Null) | None => None,
+            Some(v) => {
+                let pid = read_u64(Some(v), &format!("{ctx}.parent"))?;
+                Some(*object_map.get(&pid).ok_or_else(|| {
+                    schema(format!("{ctx}.parent references a missing object ({pid})"))
+                })?)
+            }
+        };
+        let Some(obj) = station.object_mut(new_id) else {
+            continue;
+        };
+        obj.parent = parent;
+        if let Some(d) = o.get("display") {
+            if let Some(mode) = d.get("mode").and_then(Json::str) {
+                obj.display.mode = mode_from_name(mode)
+                    .ok_or_else(|| schema(format!("{ctx}.display.mode is unknown")))?;
+            }
+            if let Some(v) = d.get("visible").and_then(Json::boolean) {
+                obj.display.visible = v;
+            }
+            if let Some(opacity) = d.get("opacity").and_then(Json::num) {
+                #[allow(clippy::cast_possible_truncation)]
+                obj.display.set_opacity(opacity as f32);
+            }
+            if let Some(c) = d.get("color") {
+                obj.display.color = read_rgba(Some(c), &format!("{ctx}.display.color"))?;
+            }
+        }
+    }
+
+    // Targets.
+    let mut target_map: HashMap<u64, TargetId> = HashMap::new();
+    for (i, t) in doc
+        .get("targets")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let ctx = format!("targets[{i}]");
+        let old_id = read_u64(t.get("id"), &format!("{ctx}.id"))?;
+        let name = t
+            .get("name")
+            .and_then(Json::str)
+            .ok_or_else(|| schema(format!("{ctx}.name is missing")))?;
+        let mut pose = read_pose(t.get("pose"), &format!("{ctx}.pose"))?;
+        if version < 3.0 {
+            pose = pose.compose(Pose {
+                translation: glam::DVec3::ZERO,
+                rotation: glam::DQuat::from_rotation_x(std::f64::consts::PI),
+            });
+        }
+        let frame = match t.get("frame") {
+            Some(Json::Null) | None => None,
+            Some(v) => {
+                let fid = read_u64(Some(v), &format!("{ctx}.frame"))?;
+                Some(*object_map.get(&fid).ok_or_else(|| {
+                    schema(format!(
+                        "{ctx}.frame references a missing work object ({fid})"
+                    ))
+                })?)
+            }
+        };
+        let id = station.add_target(name, pose, frame);
+        target_map.insert(old_id, id);
+    }
+
+    // Global display mode.
+    station.global_mode = match doc.get("global_mode") {
+        Some(Json::Str(s)) => {
+            Some(mode_from_name(s).ok_or_else(|| schema("global_mode is unknown".to_owned()))?)
+        }
+        _ => None,
+    };
+
+    // Robot: respawn and restore joints.
+    if let Some(r) = doc.get("robot").filter(|r| !r.is_null()) {
+        let base = read_pose(r.get("base"), "robot.base")?;
+        let joints_json = r
+            .get("joints")
+            .and_then(Json::arr)
+            .ok_or_else(|| schema("robot.joints is missing"))?;
+        if joints_json.len() != 6 {
+            return Err(schema(format!(
+                "robot.joints has {} values (expected 6)",
+                joints_json.len()
+            )));
+        }
+        let mut joints = [0.0_f64; 6];
+        for (i, j) in joints_json.iter().enumerate() {
+            joints[i] = j
+                .num()
+                .ok_or_else(|| schema(format!("robot.joints[{i}] is not a number")))?;
+        }
+        let mut instance = robot::spawn_irb4600(station, base)
+            .map_err(|e| schema(format!("robot could not be respawned: {e:?}")))?;
+        instance.set_joints(station, joints);
+        if let Some(t) = r.get("tool").filter(|t| !t.is_null()) {
+            let name = t
+                .get("name")
+                .and_then(Json::str)
+                .ok_or_else(|| schema("robot.tool.name is missing".to_owned()))?;
+            let tframe = read_pose(t.get("tframe"), "robot.tool.tframe")?;
+            let mass_kg = t
+                .get("mass")
+                .and_then(Json::num)
+                .ok_or_else(|| schema("robot.tool.mass is missing".to_owned()))?;
+            let cog = t
+                .get("cog")
+                .and_then(Json::arr)
+                .filter(|c| c.len() == 3)
+                .and_then(|c| Some(glam::DVec3::new(c[0].num()?, c[1].num()?, c[2].num()?)))
+                .ok_or_else(|| schema("robot.tool.cog needs three numbers".to_owned()))?;
+            let tool = robot::ToolDef {
+                name: name.to_owned(),
+                tframe,
+                mass_kg,
+                cog,
+            };
+            instance
+                .set_tool(station, Some(tool))
+                .map_err(|e| schema(format!("robot.tool: {e}")))?;
+        }
+        state.robot = Some(instance);
+    }
+
+    // The synchronized RAPID code.
+    if let Some(r) = doc.get("rapid").filter(|r| !r.is_null()) {
+        let text = r
+            .get("text")
+            .and_then(Json::str)
+            .ok_or_else(|| schema("rapid.text is missing".to_owned()))?;
+        let synced_from = r
+            .get("synced_from")
+            .and_then(Json::str)
+            .ok_or_else(|| schema("rapid.synced_from is missing".to_owned()))?;
+        state.rapid = Some(crate::workflow::RapidCode {
+            text: text.to_owned(),
+            synced_from: synced_from.to_owned(),
+            station_from: r.get("station_from").and_then(Json::str).map(str::to_owned),
+        });
+    }
+
+    // Program.
+    if let Some(p) = doc.get("program") {
+        if let Some(name) = p.get("module").and_then(Json::str) {
+            state.program.module_name = name.to_owned();
+        }
+        if let Some(paths) = p.get("paths").and_then(Json::arr) {
+            for (i, path) in paths.iter().enumerate() {
+                let ctx = format!("program.paths[{i}]");
+                let name = path
+                    .get("name")
+                    .and_then(Json::str)
+                    .ok_or_else(|| schema(format!("{ctx}.name is missing")))?;
+                let mut out = ProgramPath::new(name);
+                out.in_main = path.get("main").and_then(Json::boolean).unwrap_or(true);
+                out.rows = read_rows(
+                    path.get("rows").and_then(Json::arr).unwrap_or(&[]),
+                    &format!("{ctx}.rows"),
+                    &target_map,
+                )?;
+                for (k, call) in path
+                    .get("calls")
+                    .and_then(Json::arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .enumerate()
+                {
+                    let cctx = format!("{ctx}.calls[{k}]");
+                    let at = read_u64(call.get("at"), &format!("{cctx}.at"))?;
+                    let callee = call
+                        .get("path")
+                        .and_then(Json::str)
+                        .ok_or_else(|| schema(format!("{cctx}.path is missing")))?;
+                    out.calls.push(crate::program::PathCall {
+                        at: usize::try_from(at)
+                            .unwrap_or(usize::MAX)
+                            .min(out.rows.len()),
+                        path: callee.to_owned(),
+                    });
+                }
+                for (k, ins) in path
+                    .get("instructions")
+                    .and_then(Json::arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .enumerate()
+                {
+                    let ictx = format!("{ctx}.instructions[{k}]");
+                    let at = read_u64(ins.get("at"), &format!("{ictx}.at"))?;
+                    let text = ins
+                        .get("text")
+                        .and_then(Json::str)
+                        .ok_or_else(|| schema(format!("{ictx}.text is missing")))?;
+                    out.instructions.push(crate::program::PathInstruction {
+                        at: usize::try_from(at)
+                            .unwrap_or(usize::MAX)
+                            .min(out.rows.len()),
+                        text: text.to_owned(),
+                    });
+                }
+                if let Some(tag) = path.get("process") {
+                    let roles: Option<Vec<_>> = tag
+                        .get("roles")
+                        .and_then(Json::arr)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|r| r.str().and_then(crate::program::role_from_id))
+                        .collect();
+                    if let (Some(template), Some(roles)) =
+                        (tag.get("template").and_then(Json::str), roles)
+                    {
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "checked positive and in range"
+                        )]
+                        let thickness_tenths = tag
+                            .get("thickness_mm")
+                            .and_then(Json::num)
+                            .filter(|v| v.is_finite() && *v > 0.0 && *v < 1e8)
+                            .map(|v| (v * 10.0).round() as u32);
+                        out.process = Some(crate::program::ProcessTag {
+                            template: template.to_owned(),
+                            roles,
+                            thickness_tenths,
+                        });
+                    }
+                }
+                state.program.paths.push(out);
+            }
+        } else if let Some(rows) = p.get("rows").and_then(Json::arr) {
+            // Version 1: one row list run by `main`.
+            let mut out = ProgramPath::new("Path_10");
+            out.rows = read_rows(rows, "program.rows", &target_map)?;
+            if !out.rows.is_empty() {
+                state.program.paths.push(out);
+            }
+        }
+        if let Some(Json::Obj(speeds)) = p.get("speeds") {
+            for (name, v) in speeds {
+                let mm_s = v
+                    .num()
+                    .filter(|x| x.is_finite() && *x > 0.0 && *x < 1e6)
+                    .ok_or_else(|| schema(format!("program.speeds.{name} is not a speed")))?;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "checked positive and below 1e6"
+                )]
+                let tenths = (mm_s * 10.0).round() as u32;
+                state.program.speeds.insert(name.clone(), tenths.max(1));
+            }
+        }
+        for (i, c) in p
+            .get("confs")
+            .and_then(Json::arr)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let ctx = format!("program.confs[{i}]");
+            let tid = read_u64(c.get("target"), &format!("{ctx}.target"))?;
+            let target = *target_map.get(&tid).ok_or_else(|| {
+                schema(format!("{ctx}.target references a missing target ({tid})"))
+            })?;
+            let v: Vec<i32> = c
+                .get("conf")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Json::num)
+                .filter(|n| n.fract() == 0.0 && n.abs() < 1e6)
+                .map(|n| n as i32)
+                .collect();
+            let [cf1, cf4, cf6, cfx] = v[..] else {
+                return Err(schema(format!("{ctx}.conf needs four whole numbers")));
+            };
+            state
+                .program
+                .confs
+                .insert(target, kine::ik::ConfData { cf1, cf4, cf6, cfx });
+        }
+    }
+    if let Some(rw) = doc.get("robotware").and_then(Json::str) {
+        state.program.robotware = rw.to_owned();
+    }
+    state.station_name = doc.get("name").and_then(Json::str).map(str::to_owned);
+    // Linked controller backup (optional): reopen it and re-apply saved edits
+    // while keeping all 3D station objects; if the backup moved/disappeared,
+    // keep the 3D station and record a note.
+    if let Some(b) = doc.get("backup").filter(|b| !b.is_null())
+        && let Some(origin) = b.get("origin").and_then(Json::str)
+    {
+        match crate::imported::ImportedCell::open(Path::new(origin)) {
+            Ok(mut cell) => {
+                let edits: Vec<(String, String)> = b
+                    .get("edits")
+                    .and_then(Json::arr)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|e| {
+                        Some((
+                            e.get("path")?.str()?.to_owned(),
+                            e.get("text")?.str()?.to_owned(),
+                        ))
+                    })
+                    .collect();
+                if !edits.is_empty() {
+                    cell.restore_module_texts(&edits);
+                }
+                state.cell = Some(cell);
+            }
+            Err(e) => {
+                state.load_notes.push(format!(
+                    "Linked robot backup at '{origin}' could not be opened ({e}); \
+                     the 3D station loaded without it."
+                ));
+            }
+        }
+    }
+    // The work frame and kept measurements: names that no longer resolve
+    // are noted and left out.
+    if let Some(r) = doc.get("work_frame").and_then(Json::str) {
+        match crate::measure::parse_frame(&state, r) {
+            Ok(f) => state.work_frame = f,
+            Err(e) => state.load_notes.push(e),
+        }
+    }
+    for m in doc.get("measures").and_then(Json::arr).unwrap_or(&[]) {
+        let Some(text) = m.str() else { continue };
+        let made = crate::api::Call::parse(text)
+            .map_err(|e| e.to_string())
+            .and_then(|call| crate::measure::from_call(&state, &call));
+        match made {
+            Ok(m) => {
+                state.measures.add(m);
+            }
+            Err(e) => state.load_notes.push(format!("{text}: {e}")),
+        }
+    }
+    if let Some(r) = doc.get("measure_frame").and_then(Json::str) {
+        match crate::measure::parse_frame(&state, r) {
+            Ok(f) => state.measures.frame = Some(f),
+            Err(e) => state.load_notes.push(e),
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    state.restore_counters(state.station.targets().len() as u32);
+    Ok(state)
+}
+
+/// Export a controller transfer package: the generated RAPID module in
+/// the `RAPID/TASK1/PROGMOD` layout (as in real IRC5 backups) plus the
+/// full `.ostation` archive, manifest-hashed by the `backup` crate.
+/// Honesty boundary (M7): this is an OpenStation package, **not** a
+/// RobotWare `.backup`, and its label says so. Returns the file count.
+///
+/// # Errors
+/// [`ArchiveError`] when generation fails or the destination exists.
+pub fn export_package(state: &AppState, dest: &Path) -> Result<usize, ArchiveError> {
+    let source =
+        crate::program::generate_source(&state.station, state.robot.as_ref(), &state.program)
+            .map_err(|e| schema(e.to_string()))?;
+    let station_text = save_text(state)?;
+    let module = &state.program.module_name;
+    let files = vec![
+        (
+            format!("RAPID/TASK1/PROGMOD/{module}.mod"),
+            source.into_bytes(),
+        ),
+        ("station.ostation".to_owned(), station_text.into_bytes()),
+    ];
+    let label = format!(
+        "OpenStation transfer package (format 1): RAPID module for RobotWare {} plus \
+         the .ostation station archive. This is NOT a RobotWare .backup; verify with \
+         the MANIFEST.sha256 file.",
+        state.program.robotware
+    );
+    backup::package::create(dest, &files, &label).map_err(|e| ArchiveError::Io {
+        path: dest.display().to_string(),
+        error: e.to_string(),
+    })?;
+    Ok(files.len())
+}
+
+/// Load from a file.
+///
+/// # Errors
+/// [`ArchiveError`] with the path on I/O failure.
+pub fn load_file(path: &Path) -> Result<AppState, ArchiveError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ArchiveError::Io {
+        path: path.display().to_string(),
+        error: e.to_string(),
+    })?;
+    load_text(&text)
+}
+
+// ---- Shared pieces ---------------------------------------------------------
+
+fn pose_json(p: Pose) -> Json {
+    Json::Obj(vec![
+        (
+            "t".to_owned(),
+            Json::Arr(vec![
+                Json::Num(p.translation.x),
+                Json::Num(p.translation.y),
+                Json::Num(p.translation.z),
+            ]),
+        ),
+        (
+            "q".to_owned(),
+            Json::Arr(vec![
+                Json::Num(p.rotation.w),
+                Json::Num(p.rotation.x),
+                Json::Num(p.rotation.y),
+                Json::Num(p.rotation.z),
+            ]),
+        ),
+    ])
+}
+
+fn rgba_json(c: Rgba) -> Json {
+    Json::Arr(c.0.iter().map(|v| Json::Num(f64::from(*v))).collect())
+}
+
+fn read_pose(v: Option<&Json>, ctx: &str) -> Result<Pose, ArchiveError> {
+    let v = v.ok_or_else(|| schema(format!("{ctx} is missing")))?;
+    let t = v
+        .get("t")
+        .and_then(Json::arr)
+        .ok_or_else(|| schema(format!("{ctx}.t is missing")))?;
+    let q = v
+        .get("q")
+        .and_then(Json::arr)
+        .ok_or_else(|| schema(format!("{ctx}.q is missing")))?;
+    if t.len() != 3 || q.len() != 4 {
+        return Err(schema(format!("{ctx} has wrong arity")));
+    }
+    let num = |j: &Json, what: &str| {
+        j.num()
+            .ok_or_else(|| schema(format!("{ctx}.{what} is not a number")))
+    };
+    let rotation = DQuat::from_xyzw(
+        num(&q[1], "q")?,
+        num(&q[2], "q")?,
+        num(&q[3], "q")?,
+        num(&q[0], "q")?,
+    );
+    if !rotation.is_finite() || rotation.length_squared() < 1e-12 {
+        return Err(schema(format!("{ctx}.q is not a usable quaternion")));
+    }
+    Ok(Pose {
+        translation: DVec3::new(num(&t[0], "t")?, num(&t[1], "t")?, num(&t[2], "t")?),
+        rotation,
+    })
+}
+
+fn read_rgba(v: Option<&Json>, ctx: &str) -> Result<Rgba, ArchiveError> {
+    let arr = v
+        .and_then(Json::arr)
+        .ok_or_else(|| schema(format!("{ctx} is missing")))?;
+    if arr.len() != 4 {
+        return Err(schema(format!("{ctx} needs 4 channels")));
+    }
+    let mut out = [0.0_f32; 4];
+    for (i, c) in arr.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            out[i] = c
+                .num()
+                .ok_or_else(|| schema(format!("{ctx}[{i}] is not a number")))?
+                as f32;
+        }
+    }
+    Ok(Rgba(out))
+}
+
+/// Read one list of program rows, remapping target ids.
+fn read_rows(
+    list: &[Json],
+    ctx: &str,
+    target_map: &HashMap<u64, TargetId>,
+) -> Result<Vec<ProgramRow>, ArchiveError> {
+    let mut rows = Vec::with_capacity(list.len());
+    for (i, row) in list.iter().enumerate() {
+        let ctx = format!("{ctx}[{i}]");
+        let tid = read_u64(row.get("target"), &format!("{ctx}.target"))?;
+        let target = *target_map
+            .get(&tid)
+            .ok_or_else(|| schema(format!("{ctx}.target references a missing target ({tid})")))?;
+        let kind = match row.get("kind").and_then(Json::str) {
+            Some("movej") => MoveKind::Joint,
+            Some("movel") => MoveKind::Linear,
+            Some("movec") => {
+                let vid = read_u64(row.get("via"), &format!("{ctx}.via"))?;
+                let via = *target_map.get(&vid).ok_or_else(|| {
+                    schema(format!("{ctx}.via references a missing target ({vid})"))
+                })?;
+                MoveKind::Circular { via }
+            }
+            Some(other) => {
+                return Err(schema(format!("{ctx}.kind is unknown ({other:?})")));
+            }
+            // Files written before MoveC support carry a `linear` bool.
+            None => match row.get("linear").and_then(Json::boolean) {
+                Some(true) => MoveKind::Linear,
+                Some(false) => MoveKind::Joint,
+                None => return Err(schema(format!("{ctx}.kind is missing"))),
+            },
+        };
+        rows.push(ProgramRow {
+            target,
+            kind,
+            speed: row
+                .get("speed")
+                .and_then(Json::str)
+                .ok_or_else(|| schema(format!("{ctx}.speed is missing")))?
+                .to_owned(),
+            zone: row
+                .get("zone")
+                .and_then(Json::str)
+                .ok_or_else(|| schema(format!("{ctx}.zone is missing")))?
+                .to_owned(),
+        });
+    }
+    Ok(rows)
+}
+
+fn read_u64(v: Option<&Json>, ctx: &str) -> Result<u64, ArchiveError> {
+    let n = v
+        .and_then(Json::num)
+        .ok_or_else(|| schema(format!("{ctx} is not a number")))?;
+    if n.fract() != 0.0 || n < 0.0 || n > 9e15 {
+        return Err(schema(format!("{ctx} is not a valid id ({n})")));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(n as u64)
+}
+
+fn read_vec3s(v: Option<&Json>, ctx: &str) -> Result<Vec<Vec3>, ArchiveError> {
+    let arr = v
+        .and_then(Json::arr)
+        .ok_or_else(|| schema(format!("{ctx} is missing")))?;
+    if arr.len() % 3 != 0 {
+        return Err(schema(format!("{ctx} length is not a multiple of 3")));
+    }
+    let mut out = Vec::with_capacity(arr.len() / 3);
+    for chunk in arr.as_chunks::<3>().0 {
+        let mut c = [0.0_f32; 3];
+        for (i, j) in chunk.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                c[i] = j
+                    .num()
+                    .ok_or_else(|| schema(format!("{ctx} holds a non-number")))?
+                    as f32;
+            }
+        }
+        out.push(Vec3::from_array(c));
+    }
+    Ok(out)
+}
+
+fn read_u32_tuples<const N: usize>(
+    v: Option<&Json>,
+    ctx: &str,
+) -> Result<Vec<[u32; N]>, ArchiveError> {
+    let arr = v
+        .and_then(Json::arr)
+        .ok_or_else(|| schema(format!("{ctx} is missing")))?;
+    if arr.len() % N != 0 {
+        return Err(schema(format!("{ctx} length is not a multiple of {N}")));
+    }
+    let mut out = Vec::with_capacity(arr.len() / N);
+    for chunk in arr.as_chunks::<N>().0 {
+        let mut tuple = [0_u32; N];
+        for (i, j) in chunk.iter().enumerate() {
+            let n = j
+                .num()
+                .ok_or_else(|| schema(format!("{ctx} holds a non-number")))?;
+            if n.fract() != 0.0 || n < 0.0 || n > f64::from(u32::MAX) {
+                return Err(schema(format!("{ctx} holds an invalid index ({n})")));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                tuple[i] = n as u32;
+            }
+        }
+        out.push(tuple);
+    }
+    Ok(out)
+}
+
+fn dvec3_json(v: DVec3) -> Json {
+    Json::Arr(vec![Json::Num(v.x), Json::Num(v.y), Json::Num(v.z)])
+}
+
+fn read_dvec3(v: Option<&Json>, ctx: &str) -> Result<DVec3, ArchiveError> {
+    let arr = v
+        .and_then(Json::arr)
+        .ok_or_else(|| schema(format!("{ctx} is missing")))?;
+    let n: Vec<f64> = arr.iter().filter_map(Json::num).collect();
+    match n.as_slice() {
+        [x, y, z] if n.iter().all(|c| c.is_finite()) => Ok(DVec3::new(*x, *y, *z)),
+        _ => Err(schema(format!("{ctx} is not three numbers"))),
+    }
+}
+
+/// A mesh's exact CAD circles (centre, axis, radius, covered angle).
+fn circles_json(circles: &[CircleFeature]) -> Json {
+    Json::Arr(
+        circles
+            .iter()
+            .map(|c| {
+                Json::Obj(vec![
+                    ("c".to_owned(), dvec3_json(c.centre)),
+                    ("a".to_owned(), dvec3_json(c.axis)),
+                    ("r".to_owned(), Json::Num(c.radius)),
+                    ("sweep".to_owned(), Json::Num(c.sweep)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn read_circles(v: Option<&Json>, ctx: &str) -> Result<Vec<CircleFeature>, ArchiveError> {
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    let arr = v
+        .arr()
+        .ok_or_else(|| schema(format!("{ctx} is not a list")))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let ctx = format!("{ctx}[{i}]");
+            let num = |k: &str| {
+                c.get(k)
+                    .and_then(Json::num)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| schema(format!("{ctx}.{k} is not a positive number")))
+            };
+            let axis = read_dvec3(c.get("a"), &format!("{ctx}.a"))?;
+            if (axis.length() - 1.0).abs() > 1e-9 {
+                return Err(schema(format!("{ctx}.a is not a unit vector")));
+            }
+            Ok(CircleFeature {
+                centre: read_dvec3(c.get("c"), &format!("{ctx}.c"))?,
+                axis,
+                radius: num("r")?,
+                sweep: num("sweep")?,
+            })
+        })
+        .collect()
+}
+
+fn kind_name(kind: ObjectKind) -> Result<&'static str, ArchiveError> {
+    Ok(match kind {
+        ObjectKind::Tool => "tool",
+        ObjectKind::WorkObject => "work_object",
+        ObjectKind::Fixture => "fixture",
+        ObjectKind::Obstacle => "obstacle",
+        ObjectKind::Part => "part",
+        ObjectKind::Robot | ObjectKind::RobotLink => {
+            return Err(schema(
+                "internal: robot objects are stored as the robot entry, not as objects",
+            ));
+        }
+    })
+}
+
+fn kind_from_name(name: &str) -> Option<ObjectKind> {
+    Some(match name {
+        "tool" => ObjectKind::Tool,
+        "work_object" => ObjectKind::WorkObject,
+        "fixture" => ObjectKind::Fixture,
+        "obstacle" => ObjectKind::Obstacle,
+        "part" => ObjectKind::Part,
+        _ => return None,
+    })
+}
+
+fn mode_name(mode: DisplayMode) -> &'static str {
+    match mode {
+        DisplayMode::Shaded => "shaded",
+        DisplayMode::ShadedEdges => "shaded_edges",
+        DisplayMode::Wireframe => "wireframe",
+        DisplayMode::Points => "points",
+        DisplayMode::BoundingBox => "bounding_box",
+    }
+}
+
+fn mode_from_name(name: &str) -> Option<DisplayMode> {
+    Some(match name {
+        "shaded" => DisplayMode::Shaded,
+        "shaded_edges" => DisplayMode::ShadedEdges,
+        "wireframe" => DisplayMode::Wireframe,
+        "points" => DisplayMode::Points,
+        "bounding_box" => DisplayMode::BoundingBox,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::program;
+    use glam::DVec3;
+
+    #[test]
+    fn save_load_save_is_byte_identical() {
+        let state = AppState::demo();
+        let first = save_text(&state).unwrap();
+        let loaded = load_text(&first).unwrap();
+        let second = save_text(&loaded).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn a_step_part_keeps_its_edges_and_exact_circles() {
+        let mut state = AppState::demo();
+        let part = state.add_demo_step_plate().unwrap();
+        let first = save_text(&state).unwrap();
+        let loaded = load_text(&first).unwrap();
+        // Loading renumbers object ids densely (the plate was added after the
+        // robot's links, which are not saved), so the bytes are a fixed point
+        // from the first reload on; the part's data is compared below.
+        let second = save_text(&loaded).unwrap();
+        assert_eq!(save_text(&load_text(&second).unwrap()).unwrap(), second);
+        let mesh_of = |s: &AppState| {
+            let id = s.object_by_name("PlasmaPlate").unwrap();
+            s.station.object(id).unwrap().mesh.unwrap()
+        };
+        let (a, b) = (mesh_of(&state), mesh_of(&loaded));
+        // Circles round-trip bit-exactly (f64 through the JSON writer).
+        assert_eq!(state.station.circles(a), loaded.station.circles(b));
+        assert_eq!(loaded.station.circles(b).len(), part.circles);
+        assert_eq!(
+            state.station.mesh(a).unwrap().outline(),
+            loaded.station.mesh(b).unwrap().outline()
+        );
+        // A broken circle is refused with its place named.
+        let bad = first.replacen("\"r\":15", "\"r\":-15", 1);
+        assert_ne!(bad, first, "the fixture must contain a radius to corrupt");
+        let Err(err) = load_text(&bad) else {
+            panic!("a negative radius must be refused");
+        };
+        let err = err.to_string();
+        assert!(err.contains("circles[0].r"), "{err}");
+    }
+
+    #[test]
+    fn loaded_station_matches_the_original() {
+        let state = AppState::demo();
+        let loaded = load_text(&save_text(&state).unwrap()).unwrap();
+        // Non-robot objects and all targets carry over by name and pose.
+        let names = |s: &AppState| -> Vec<String> {
+            s.station.objects().iter().map(|o| o.name.clone()).collect()
+        };
+        assert_eq!(names(&state), names(&loaded));
+        for t in state.station.targets() {
+            let got = loaded.target_by_name(&t.name).unwrap();
+            let a = state.station.target_world_pose(t.id).unwrap();
+            let b = loaded.station.target_world_pose(got).unwrap();
+            assert_eq!(a.translation, b.translation, "{}", t.name);
+        }
+        // Program rows point at the right targets after id remapping — the
+        // MoveC circle point included.
+        let rows = &loaded.program.paths[0].rows;
+        assert_eq!(rows.len(), 3);
+        let t10 = loaded.target_by_name("Target_10").unwrap();
+        assert_eq!(rows[0].target, t10);
+        let t30 = loaded.target_by_name("Target_30").unwrap();
+        let t40 = loaded.target_by_name("Target_40").unwrap();
+        assert_eq!(rows[2].target, t40);
+        assert_eq!(rows[2].kind, MoveKind::Circular { via: t30 });
+        assert_eq!(loaded.program.robotware, "6.10.01");
+        assert!(loaded.robot.is_some());
+    }
+
+    #[test]
+    fn several_paths_keep_their_order_names_and_main_flag() {
+        let mut state = AppState::demo();
+        let mut second = state.program.paths[0].clone();
+        second.name = "Path_20".to_owned();
+        second.in_main = false;
+        second.reverse();
+        state.program.paths.push(second.clone());
+        let loaded = load_text(&save_text(&state).unwrap()).unwrap();
+        assert_eq!(loaded.program.paths.len(), 2);
+        assert_eq!(loaded.program.paths[0].name, "Path_10");
+        assert!(loaded.program.paths[0].in_main);
+        let got = &loaded.program.paths[1];
+        assert_eq!(got.name, "Path_20");
+        assert!(!got.in_main);
+        assert_eq!(got.rows.len(), second.rows.len());
+        // Same generated RAPID (targets are remapped by name).
+        let a = program::generate_source(&state.station, state.robot.as_ref(), &state.program);
+        let b = program::generate_source(&loaded.station, loaded.robot.as_ref(), &loaded.program);
+        assert_eq!(a.unwrap(), b.unwrap());
+    }
+
+    #[test]
+    fn targets_of_older_files_are_turned_into_tool_frames() {
+        // Versions 1 and 2 kept a target's Z out of the surface; the tool
+        // frame was target ∘ Rx(π). Loaded now, the target is that tool
+        // frame, so the robot and the RAPID see the same pose as before.
+        for version in [1, 2] {
+            let text = format!(
+                "{{\"format\":\"ostation\",\"version\":{version},\
+                 \"targets\":[{{\"id\":7,\"name\":\"T\",\"pose\":{{\"t\":[1,2,3],\
+                 \"q\":[1,0,0,0]}},\"frame\":null}}]}}"
+            );
+            let loaded = load_text(&text).unwrap();
+            let t = loaded.station.targets()[0].pose;
+            assert_eq!(t.translation, glam::DVec3::new(1.0, 2.0, 3.0));
+            let z = t.rotation * glam::DVec3::Z;
+            assert!(
+                (z - glam::DVec3::NEG_Z).length() < 1e-12,
+                "v{version}: {z:?}"
+            );
+        }
+        // A file written now keeps its targets as they are.
+        let state = AppState::demo();
+        let again = load_text(&save_text(&state).unwrap()).unwrap();
+        for (a, b) in state.station.targets().iter().zip(again.station.targets()) {
+            assert!(a.pose.rotation.angle_between(b.pose.rotation) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn calls_between_paths_round_trip_as_version_4() {
+        let mut state = AppState::demo();
+        // Without calls the file stays version 3, as before.
+        assert!(save_text(&state).unwrap().contains("\"version\":3"));
+        let i = state.add_path();
+        state.add_call(i, 0, None).unwrap();
+        let text = save_text(&state).unwrap();
+        assert!(text.contains("\"version\":4"), "{text}");
+        assert!(
+            text.contains("\"calls\":[{\"at\":0,\"path\":\"Path_10\"}]"),
+            "{text}"
+        );
+        let loaded = load_text(&text).unwrap();
+        assert_eq!(loaded.program, state.program);
+        // Byte-identical when saved again.
+        assert_eq!(save_text(&loaded).unwrap(), text);
+        // The RAPID is the same: the new path calls Path_10.
+        let a = program::generate_source(&state.station, state.robot.as_ref(), &state.program);
+        let b = program::generate_source(&loaded.station, loaded.robot.as_ref(), &loaded.program);
+        let a = a.unwrap();
+        assert!(
+            a.contains("PROC Path_20()\n        Path_10;\n    ENDPROC"),
+            "{a}"
+        );
+        assert_eq!(a, b.unwrap());
+    }
+
+    #[test]
+    fn legacy_linear_rows_still_load() {
+        // Files written before MoveC support spell the kind as a bool.
+        let text = "{\"format\":\"ostation\",\"version\":1,\
+                     \"targets\":[{\"id\":7,\"name\":\"T\",\"pose\":{\"t\":[0,0,0],\
+                     \"q\":[1,0,0,0]},\"frame\":null}],\
+                     \"program\":{\"rows\":[\
+                     {\"target\":7,\"linear\":true,\"speed\":\"v100\",\"zone\":\"fine\"},\
+                     {\"target\":7,\"linear\":false,\"speed\":\"v100\",\"zone\":\"fine\"}]}}";
+        let loaded = load_text(text).unwrap();
+        let rows = &loaded.program.paths[0].rows;
+        assert_eq!(loaded.program.paths[0].name, "Path_10");
+        assert_eq!(rows[0].kind, MoveKind::Linear);
+        assert_eq!(rows[1].kind, MoveKind::Joint);
+        // A row with neither spelling is named precisely.
+        let bad = "{\"format\":\"ostation\",\"version\":1,\
+                    \"targets\":[{\"id\":7,\"name\":\"T\",\"pose\":{\"t\":[0,0,0],\
+                    \"q\":[1,0,0,0]},\"frame\":null}],\
+                    \"program\":{\"rows\":[\
+                    {\"target\":7,\"speed\":\"v100\",\"zone\":\"fine\"}]}}";
+        let Err(err) = load_text(bad) else {
+            panic!("a row with no kind must be refused");
+        };
+        assert!(err.to_string().contains("kind is missing"), "{err}");
+    }
+
+    #[test]
+    fn simulation_is_identical_across_the_archive() {
+        let state = AppState::demo();
+        let robot = state.robot.as_ref().unwrap();
+        let before = program::simulate(&state.station, robot, &state.program).unwrap();
+        let loaded = load_text(&save_text(&state).unwrap()).unwrap();
+        let robot2 = loaded.robot.as_ref().unwrap();
+        let after = program::simulate(&loaded.station, robot2, &loaded.program).unwrap();
+        assert_eq!(before.source, after.source);
+        assert_eq!(before.report.log, after.report.log);
+        assert_eq!(before.report.final_joints, after.report.final_joints);
+        assert!(before.report.error.is_none());
+    }
+
+    #[test]
+    fn joints_and_display_state_survive() {
+        let mut state = AppState::demo();
+        state.set_robot_joint(0, 0.5);
+        state.set_robot_joint(4, -0.25);
+        state.station.global_mode = Some(DisplayMode::Wireframe);
+        let plate = state.object_by_name("Plate").unwrap();
+        if let Some(o) = state.station.object_mut(plate) {
+            o.display.visible = false;
+            o.display.set_opacity(0.5);
+        }
+        let loaded = load_text(&save_text(&state).unwrap()).unwrap();
+        let r = loaded.robot.as_ref().unwrap();
+        assert!((r.joints[0] - 0.5).abs() < 1e-12);
+        assert!((r.joints[4] + 0.25).abs() < 1e-12);
+        assert_eq!(loaded.station.global_mode, Some(DisplayMode::Wireframe));
+        let plate2 = loaded.object_by_name("Plate").unwrap();
+        let o = loaded.station.objects().iter().find(|o| o.id == plate2);
+        let d = &o.unwrap().display;
+        assert!(!d.visible);
+        assert!((d.opacity() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wrong_files_are_refused_with_precise_messages() {
+        let Err(err) = load_text("{}") else {
+            panic!("an empty object must be refused");
+        };
+        assert!(err.to_string().contains("not an OpenStation"), "{err}");
+        let Err(err) = load_text("{\"format\":\"ostation\",\"version\":99}") else {
+            panic!("version 99 must be refused");
+        };
+        assert!(err.to_string().contains("version 99"), "{err}");
+        let Err(err) = load_text("not json at all") else {
+            panic!("non-JSON must be refused");
+        };
+        assert!(matches!(err, ArchiveError::Json(_)));
+        // A program row pointing at a missing target is named.
+        let text = "{\"format\":\"ostation\",\"version\":1,\"program\":{\"rows\":[\
+                     {\"target\":5,\"linear\":false,\"speed\":\"v100\",\"zone\":\"fine\"}]}}";
+        let Err(err) = load_text(text) else {
+            panic!("a dangling program row must be refused");
+        };
+        assert!(err.to_string().contains("missing target"), "{err}");
+    }
+
+    #[test]
+    fn a_station_with_an_untracked_world_target_round_trips() {
+        let mut state = AppState::demo();
+        state.station.add_target(
+            "Free_1",
+            Pose::from_translation(DVec3::new(1.0, 2.0, 3.0)),
+            None,
+        );
+        let loaded = load_text(&save_text(&state).unwrap()).unwrap();
+        let id = loaded.target_by_name("Free_1").unwrap();
+        let p = loaded.station.target_world_pose(id).unwrap();
+        assert_eq!(p.translation, DVec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn station_with_linked_backup_and_3d_parts_round_trips() {
+        let dir = std::env::temp_dir().join("openstation_test_station_backup_rt");
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::imported::write_sample_backup(&dir).unwrap();
+
+        let mut state = AppState::default();
+        state.import_backup(&dir).unwrap();
+        // Add a 3D part into the station alongside the opened backup.
+        let part = state.add_demo_step_plate().unwrap();
+        // Make a program edit in the backup too.
+        let orig = state.cell.as_ref().unwrap().modules[0].text.clone();
+        let edited = format!("! saved in station\n{orig}");
+        state
+            .cell
+            .as_mut()
+            .unwrap()
+            .set_module_text(0, edited.clone())
+            .unwrap();
+
+        let text = save_text(&state).unwrap();
+        let loaded = load_text(&text).unwrap();
+        assert!(loaded.load_notes.is_empty(), "{:?}", loaded.load_notes);
+        // Both the 3D part and the linked backup (with its edit) survive.
+        assert!(loaded.object_by_name(&part.name).is_ok());
+        let cell2 = loaded.cell.as_ref().unwrap();
+        assert_eq!(cell2.modules[0].text, edited);
+        assert!(cell2.modules[0].is_changed());
+        // Byte-identical round-trip once loaded (object IDs normalize on first load).
+        let text2 = save_text(&loaded).unwrap();
+        let loaded2 = load_text(&text2).unwrap();
+        assert_eq!(save_text(&loaded2).unwrap(), text2);
+
+        // If the backup folder disappears, the 3D station still loads with a note.
+        let _ = std::fs::remove_dir_all(&dir);
+        let fallback = load_text(&text).unwrap();
+        assert!(fallback.cell.is_none());
+        assert!(fallback.object_by_name(&part.name).is_ok());
+        assert!(!fallback.load_notes.is_empty());
+    }
+}

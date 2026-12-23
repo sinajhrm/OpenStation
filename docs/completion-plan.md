@@ -1,0 +1,144 @@
+# Completion plan — what is left and how it gets done
+
+**Read when:** deciding what to work on next across milestones; starting any work package named here.
+**Related:** [roadmap.md](roadmap.md) · [progress.md](progress.md) · [charter.md](charter.md) · [plan/README.md](plan/README.md) (decisions and working rules) · [plan/packages.tsv](plan/packages.tsv) (every package)
+
+Written 2026-12-23, when the user asked for a plan to finish every milestone, then research into the best way to do it, then the work itself.
+
+## How the plan is organised
+
+- **This file** is the index: what is open, what needs a person, the package groups and the order.
+- **[plan/README.md](plan/README.md)** holds the decisions every brief must follow and the working rules for a package. Read it before a brief.
+- **One brief per area** in `docs/plan/`: what exists (file and line), what is missing, the facts with their sources, the chosen approach, and each package's files, tests and scenario ids. Each brief was written by a researcher, re-checked by a second agent against its sources (about 480 facts confirmed, about 160 corrected), compared with the others by a critic, and then brought in line with the decisions.
+- **[plan/packages.tsv](plan/packages.tsv)** lists all 198 packages with their brief, whether they build the app, their size, what they depend on and their status (`open`, `running`, `done`, `optional`, `with-user`). A package is ready when everything it depends on is `done`.
+
+## Where we stand (2026-12-23)
+
+- 806 tests pass locally on Windows. The core loop works end to end for an IRC5 cell with RobotWare 6.10 and an IRB 4600.
+- 45 acceptance boxes are open: M0 2, M1 4, M2 3, M3 4, M4 3, M5 2, M6 3, M7 2, M8 18, release 4.
+- The milestones were built as vertical slices, so most open boxes are the acceptance tests and the parts of scope a slice skipped. M6 is the only milestone with no code.
+- A GitHub remote exists since today, so the checks that needed CI on Windows, Linux and macOS can now run. The macOS and Linux code has never been compiled; the first CI runs are expected to fail there.
+
+## What needs a person
+
+| Item | Boxes it holds | What it needs |
+|---|---|---|
+| A live provider | M8 stage 2 live check | A key typed into Preferences by the user, and a local model server |
+| A live Claude Code session | M8 stage 1 live check | The user's consent: it uses their Claude account for a few minutes |
+| A real controller | M6's live checklist stays [UNVERIFIED] by its own text; assumption A29 | The user's cell, or a RobotStudio virtual controller restoring an edited backup |
+| Sign-ins with real accounts | M8 stage 3, per flow | A ChatGPT plan, a company Entra tenant, AWS SSO, Vertex. Tests against a mock are not live tests |
+
+## Decisions waiting for the user
+
+The briefs are written for the recommended answer and keep the alternative as a short fallback, so work that does not depend on an answer goes ahead.
+
+| Decision | Recommended | Needed from |
+|---|---|---|
+| New internal crates without third-party code: `controller-api` (D1), `netguard` (D6), `codec` (D11), `fuzzkit` (D12) | Yes to all four | M4-c1, M8-3c1, a later tidy-up, M1-a2a |
+| macOS and Linux: the system's `curl`, `security` and `secret-tool` in place of the crates ADR-013 planned (D8) | Yes | REL-c2 |
+| Licence exceptions: the fonts and Unicode data that the UI library already ships (OFL-1.1, Ubuntu Font Licence 1.0, Unicode-3.0), and `libfuzzer-sys` (NCSA) for fuzz crates that run only in CI | Yes, recorded as an ADR with the texts in the third-party notices | REL-b1b, M1-a3 |
+| Logging through the `log` facade with OpenStation's own logger, in place of `tracing` named in conventions.md (D17) | Yes | REL-a1 |
+| Readings of acceptance text: the north-star "hand-written original" is written in the shape the visual tools produce; a corpus file that does not parse keeps its diagnostics after formatting (it has no AST to compare); 60 fps is judged on the optimized build with vsync off (95 % of frames within 16.7 ms) | Yes | M5-c2, M1-a1, M2-b5 |
+| Installer choices and names (a per-user Windows installer, unsigned 0.1.0, macOS arm64 first; publisher and maintainer names) | The GitHub account and its no-reply address | REL-b1b, REL-b2 |
+
+## The packages
+
+Sizes: S under a day of one agent, M one to two, L several. "App" packages build `openstation-app`; the others build small crates only.
+
+### M1 — RAPID toolchain ([plan/m1-toolchain.md](plan/m1-toolchain.md))
+
+| Packages | What | Closes |
+|---|---|---|
+| M1-a1 | A public span stripper, a test of every corpus diagnostic (span in bounds, caret in the right column), the round trip over the whole corpus | corpus box, round-trip box |
+| M1-a2a, M1-a2b, M1-a3 | A fuzzer on stable Rust that runs 60 s here; the nightly CI fuzz jobs | fuzz box |
+| M1-a5 | Parse budget check, regression gate, the CI bench job, a coverage script | benchmark box (on a CI run) |
+| M1-a4, M1-a6 | Builtin arguments checked against a table generated from the RobotWare 6 manual; scenario SC-M1-01 | the roadmap's known gap |
+
+### M2 — 3D station
+
+| Packages | Brief | What | Closes |
+|---|---|---|---|
+| M2-a1 … M2-a8 | [m2-display-snap](plan/m2-display-snap.md) | Display modes per object and globally as engine commands; the hook's display, snap and place operations; a headless window harness; scenarios for mesh import, snaps, playback, the shell's conveniences and the tree's actions; the target RobotWare editable | display-modes box, hook E2E box |
+| M2-b1 … M2-b6 | [m2-perf](plan/m2-perf.md) | A measuring harness first, then mesh caches, the import path, per-frame work, the acceptance run, and station load time | 1M-triangle box |
+| M2-c1 … M2-c7 | [m2-step](plan/m2-step.md) | STEP B-spline curves and faces, assembly placements, one station part per leaf (M2-c4, surfaces of revolution and extrusion, is optional) | scope |
+| M2-d1 … M2-d3 | [m2-robots](plan/m2-robots.md) | A catalogue of verified robots (the IRB 1200 and IRB 4600 families) as data, generated link shells, every catalogue robot in New station | scope; north-star demo 1 |
+
+### M3 — Kinematics and motion
+
+| Packages | Brief | What | Closes |
+|---|---|---|---|
+| M3-c1 … M3-c4, M3-c6 … M3-c9 | [m3-tests-motion](plan/m3-tests-motion.md) | Planner limits, reorientation zones, AccSet and the motion arguments, singularity reporting, fly-by on joint moves, and their scenarios (M3-c5, SingArea \Wrist, is optional) | scope |
+| M3-a1, M3-a2, M3-a3 | same | The IK → FK proptest honouring the configuration; golden trajectories; the speed and acceleration limits property | 3 boxes |
+| M3-b1a … M3-b4b | [m3-collision](plan/m3-collision.md) | A shared BVH, convex shapes and GJK, the collision matrix, contact time, the scripted interference scene, the window's highlight, event log and matrix editor | 1 box |
+
+### M4 — Virtual controller
+
+| Packages | Brief | What | Closes |
+|---|---|---|---|
+| M4-a1 … M4-a3b, M4-b1a … M4-b2 | [m4-signals-interrupts](plan/m4-signals-interrupts.md) | The error table, the signal matrix, scripted inputs, outputs, waits with their options, interrupts and TRAPs, the I/O tab for station and backup | scope |
+| M4-c1 … M4-c6 | [m4-services](plan/m4-services.md) | The controller trait, a resumable interpreter, the execution log, start / stop / step / program pointer / speed override / watch, the controller host and the Controller tab | scope |
+| M4-d1a … M4-d3, M4-e1, M4-e2 | [northstar](plan/northstar.md) | The two north-star demos as files, their headless runs, the same runs through the window, the logs compared byte for byte | 3 boxes |
+
+### M5 — Visual programming ([plan/m5-visual.md](plan/m5-visual.md))
+
+| Packages | What | Closes |
+|---|---|---|
+| M5-a2a … M5-a5 | A program model that loses nothing, code to station statement by statement, tool and work object per row, strict live sync | scope |
+| M5-b1 … M5-b3 | The instruction palette with forms from the signature table, recipes, the program browser | scope |
+| M5-c1, M5-c2 | The corpus round trip; the north-star programs built with the visual tools and compared as an AST | 2 boxes |
+
+### M6 — Real controller ([plan/m6-rws.md](plan/m6-rws.md))
+
+| Packages | What | Closes |
+|---|---|---|
+| M6-a1a … M6-a3 | The protocol foundations, the typed client for RobotWare 6, streaming | scope |
+| M6-b1, M6-b2 | The mock controller with failure injection; the mock backed by the virtual controller | failure-injection box |
+| M6-c1a … M6-c3 | Virtual / Real in the window with the interlock, credentials in the OS store, the engine commands, the scenarios on the mock, the live checklist | E2E box, checklist box |
+| M6-a4 | OmniCore (RobotWare 7), from the documented shapes, [UNVERIFIED] until a controller answers (M6-c4, discovery, is optional) | scope |
+
+### M7 — Backups ([plan/m7-backup.md](plan/m7-backup.md))
+
+| Packages | What | Closes |
+|---|---|---|
+| M7-a1 … M7-a3 | Extraction hardening, the station backup format, restore that is all or nothing | tamper box |
+| M7-a4 | The robot's base frame read from MOC.cfg (assumption A32) | scope |
+| M7-a5 … M7-a8 | The backup commands and menus, the transfer package, the north-star backup / wipe / restore / run with equal log hashes | north-star box |
+
+### M8 — Assistant, MCP, extensions
+
+| Packages | Brief | What | Closes |
+|---|---|---|---|
+| M8-2a0 … M8-2a11 | [m8-s2](plan/m8-s2.md) | Fallback models, deferred tool loading, budgets per provider, cost per message, parallel-call tests, capped tool results, allow rules, the sent-data log, pictures and Markdown in the chat, model controls, a headless `view` (M8-2a5c is optional) | stage 2: wire formats, chat, context, usage |
+| M8-3a1 … M8-3a7 | [m8-s3-oauth](plan/m8-s3-oauth.md) | Authorization code with PKCE on a loopback port, device code, discovery, refresh, provider profiles, a mock authorization server | stage 3: flows (part) |
+| M8-3b-1 … M8-3b-8 | [m8-s3-clouds](plan/m8-s3-clouds.md) | AWS signing and credentials, Bedrock, Google ADC and Vertex, Azure and Foundry (M8-3b-9 is optional) | stage 3: flows (rest) |
+| M8-3c1 … M8-3c4 | [m8-s6-everywhere](plan/m8-s6-everywhere.md) | The network guard and the assistant's on/off switch, the no-network test, the test-safe key store and redaction, the planted-secret test | "no network when off", "no secret leaks" |
+| M8-4a1 … M8-4c2 | [m8-s4-ext](plan/m8-s4-ext.md) | The managed Python, the extension process and SDK, what an extension adds to the window, runs on a copy with Keep / Undo, authoring by the assistant, one-file export and import | stage 4 (5 boxes) |
+| M8-5a1 … M8-5b4b | [m8-s5-extras](plan/m8-s5-extras.md) | Skills, memory, chat history, slash commands, subagents, hooks, the MCP client | stage 5 |
+| M8-6a1 … M8-6a4 | [m8-s6-everywhere](plan/m8-s6-everywhere.md) | Source mode: a branch, allow-listed builds, restart into the build, one click back | stage 6 |
+| M8-ev1 … M8-ev4 | same | The engine-coverage audit, the missing commands, the Definition of Done audit per stage | "every feature has its engine command", "DoD for every stage" |
+| M8-live-1 … M8-live-3 | [m8-live](plan/m8-live.md) | A verification mode for live checks, the Claude Code session, the provider and local-model runs | the two live boxes (with the user) |
+
+### Release
+
+| Packages | Brief | What | Closes |
+|---|---|---|---|
+| REL-a1 … REL-a8b | [release](plan/release.md) | Log file and diagnostics bundle, crash reports, a malformed-input harness for every importer, a panic-site census, actionable error messages, the bundled sample and first run, coverage to 85 % in the core crates, accessibility basics, the scenario audit | "no crash-level bugs", "every feature has a green scenario" |
+| REL-b1a … REL-b4 | same | The Windows program and installer, macOS and Linux packaging, the CI jobs, versioning | installers, version |
+| REL-c1 … REL-c6 | [xplat](plan/xplat.md) | Cross-target lint from the development PC, HTTPS and the key store on macOS and Linux, platform fixes, launcher parity, CI jobs for them | macOS and Linux |
+
+### One package defined here
+
+**ENG-1 — the kind of a command** (app, S, first in the app lane; brief: [plan/eng-1.md](plan/eng-1.md)). Add `pub enum CmdKind { Read, Edit, Setting, File, Controller }` and the field `kind` to `api::Spec` in `crates/openstation-app/src/api/`; set it deliberately on every existing command; derive `agent::is_reading`, the try-on-a-copy rule, extension access and the always-ask rules from it instead of the present name lists; a test fails when a command is added without a kind or when a command that edits is marked `Read`. No behaviour changes for users. Every later package sets the kind of the commands it adds.
+
+## Order
+
+The order comes from the dependencies in `packages.tsv`: 31 layers, and the longest chain is the spine.
+
+1. **The interpreter chain is serial.** Everything that edits the virtual controller's `exec.rs` runs in this order: M3-c1, M3-c2, M3-c3, M3-c4, M3-c6, M4-a1, M4-c2, M4-c3, M4-a2a, M4-a2b, M4-b1a, M4-b1b, M4-c4. The north-star demos, M5, the window side of M6 and M7's north-star test follow it.
+2. **Beside it, in small crates:** M1, the robot catalogue, the collision core, STEP, the RWS client and mock, the backup format, the sign-in and cloud code, the MCP client.
+3. **In the app, two at a time at most:** the M2 packages, then the app sides of M3 and M4 as their cores land, with the M8 packages in the second lane.
+4. **Late:** the engine-coverage audit, the release packages, the live checks.
+
+Shared files (`api/commands.rs`, `i18n.rs`, `ui.rs`, `hook.rs`, `archive.rs`, `agent.rs`, `settings.rs`, the launchers) are changed by one package at a time; the briefs' reconciliation notes say which packages must not overlap. A `.ostation` format version is allocated when a package is integrated.
+
+How a package is done, reviewed and integrated: [plan/README.md](plan/README.md), "Working rules for a package".

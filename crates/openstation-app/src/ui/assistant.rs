@@ -1,0 +1,1582 @@
+//! The Assistant panel (M8 stage 2): a chat with the user's AI provider,
+//! working in the open station.
+//!
+//! - The chat runs in [`crate::assistant::Session`]: each model turn on a
+//!   worker thread (the panel shows the text as it arrives), the tool
+//!   calls through the same tool layer and cards as AI applications
+//!   ([`super::aiwin`]): reads at once, changes tried on a copy and — in
+//!   Ask — waiting as a change card with Apply / Skip, questions as a
+//!   question card, `view` a picture of the 3D view.
+//! - Above the chat: the provider, Plan / Ask / Auto, how full the context
+//!   is and what the chat cost; a full context is summarized by itself
+//!   (Compact does it now), a reached budget asks before going on.
+//! - Below: the input; `@name` describes a thing to the model, Enter
+//!   sends, Shift+Enter starts a new line.
+//! - Everything here is an engine command too (`ai.ask`, `ai.new`,
+//!   `ai.stop`, `ai.compact`, `ai.pin`, `ai.mode`, `ai.chat.open`, …),
+//!   shown in the Command line as the panel runs it.
+
+use super::OpenStationApp;
+use super::shell::fill;
+use crate::agent::{self, Env};
+use crate::api::{ApiError, Call, Outcome};
+use crate::assistant::{self, Phase, Session, Shown, Step};
+use crate::i18n::{WorkText as W, tw};
+use crate::settings::PermissionMode;
+use ai_core::http::Transport;
+use eframe::egui;
+use mcp::{ToolReply, ToolResult};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+/// Commands the window runs itself (an open chat is here).
+pub(super) const WINDOW_COMMANDS: [&str; 9] = [
+    "ai.ask",
+    "ai.new",
+    "ai.stop",
+    "ai.continue",
+    "ai.pin",
+    "ai.compact",
+    "ai.chat.open",
+    "ai.chat.export",
+    "ai.test",
+];
+
+/// What the ribbon's AI tab asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AiAct {
+    New,
+    Compact,
+    Stop,
+    Chats,
+    Export,
+    Mode(PermissionMode),
+    Providers,
+    Usage,
+    Mcp(bool),
+    Apps,
+}
+
+/// The id of the input box.
+const INPUT_ID: &str = "openstation_assistant_input";
+
+/// The panel's state.
+#[derive(Default)]
+pub(super) struct AssistUi {
+    session: Option<Session>,
+    /// What is typed.
+    pub(super) input: String,
+    /// Put the keyboard in the input next frame.
+    focus: bool,
+    /// The open round's tool calls waiting for the window (cards, the 3D
+    /// view): their index and where the answer comes.
+    waiting: Vec<(usize, Receiver<ToolReply>)>,
+    /// The kept chats listed (id, title, provider, tokens).
+    chats: Option<Vec<(String, String, String, u64)>>,
+
+    /// A provider test running.
+    test: Option<(String, Receiver<Result<String, String>>)>,
+    /// The last test's answer per provider (`true` when it worked).
+    tested: Vec<(String, String, bool)>,
+    /// Preferences: the preset picked, the key being typed and for whom.
+    preset: usize,
+    key_for: String,
+    key: String,
+    /// Token commands' cache, shared by the chats.
+    helpers: Arc<ai_core::secrets::Helpers>,
+    /// The transport (made once; a verification scene brings its own).
+    transport: Option<Arc<dyn Transport>>,
+    /// Preferences scrolled to AI providers once.
+    pub(super) scroll_prefs: bool,
+}
+
+impl OpenStationApp {
+    fn assist_transport(&mut self) -> Arc<dyn Transport> {
+        Arc::clone(
+            self.assist
+                .transport
+                .get_or_insert_with(|| Arc::from(ai_core::http::system())),
+        )
+    }
+
+    fn assist_wake(&self) -> assistant::Wake {
+        let ctx = self.egui.clone();
+        Arc::new(move || ctx.request_repaint())
+    }
+
+    /// A new chat with `provider` (or the default).
+    fn assist_new(&mut self, provider: Option<&str>) -> Result<String, ApiError> {
+        let p = self
+            .settings
+            .ai
+            .provider(provider)
+            .cloned()
+            .ok_or_else(|| ApiError::new(tw(W::AssistNoProviderCmd)))?;
+        self.assist_stop_quiet();
+        let transport = self.assist_transport();
+        let wake = self.assist_wake();
+        let s = Session::new(&self.settings.ai, p.clone(), transport, wake)
+            .with_helpers(Arc::clone(&self.assist.helpers));
+        self.assist.session = Some(s);
+        self.assist.focus = true;
+        Ok(p.id)
+    }
+
+    /// Stop without a word in the Command line (a new chat, closing).
+    fn assist_stop_quiet(&mut self) {
+        if let Some(s) = self.assist.session.as_mut()
+            && s.busy()
+        {
+            s.stop();
+        }
+        self.assist.waiting.clear();
+        self.drop_cards_of(assistant::CLIENT);
+    }
+
+    /// The window's `ai.*` commands that need the open chat.
+    pub(super) fn assistant_call(&mut self, call: &Call) -> Result<Outcome, ApiError> {
+        let name = call.name.to_ascii_lowercase();
+        match name.as_str() {
+            "ai.ask" => {
+                let text = call
+                    .get("text")
+                    .ok_or_else(|| ApiError::new("ai.ask needs text=…"))?
+                    .to_owned();
+                let want = call.get("provider").map(str::to_owned);
+                let fresh = self.assist.session.as_ref().is_none_or(|s| {
+                    want.as_deref()
+                        .is_some_and(|w| !s.provider.id.eq_ignore_ascii_case(w))
+                });
+                if fresh {
+                    self.assist_new(want.as_deref())?;
+                }
+                self.focus_dock_panel(super::dock::DockPanel::Assistant);
+                let Some(s) = self.assist.session.as_mut() else {
+                    return Err(ApiError::new(tw(W::AssistNoProviderCmd)));
+                };
+                s.send(&mut self.automation, &text).map_err(ApiError::new)?;
+                Ok(Outcome::say(fill(tw(W::AssistAsked), &[&s.provider.id])))
+            }
+            "ai.new" => {
+                let id = self.assist_new(call.get("provider"))?;
+                self.focus_dock_panel(super::dock::DockPanel::Assistant);
+                Ok(Outcome::say(fill(tw(W::AssistNewChat), &[&id])))
+            }
+            "ai.stop" => {
+                self.assist_stop_quiet();
+                Ok(Outcome::say(tw(W::AssistStopped)))
+            }
+            "ai.continue" => {
+                let s = self.open_session()?;
+                s.go_on();
+                Ok(Outcome::say(tw(W::AssistGoingOn)))
+            }
+            "ai.pin" => {
+                let text = call
+                    .get("text")
+                    .ok_or_else(|| ApiError::new("ai.pin needs text=…"))?
+                    .trim()
+                    .to_owned();
+                let s = self.open_session()?;
+                s.chat.pins.push(text);
+                s.save();
+                Ok(Outcome::say(tw(W::AssistPinned)))
+            }
+            "ai.compact" => {
+                let focus = call.get("focus").map(str::to_owned);
+                let s = self.open_session()?;
+                s.compact(focus.as_deref()).map_err(ApiError::new)?;
+                Ok(Outcome::say(tw(W::AssistCompacting)))
+            }
+            "ai.chat.open" => {
+                let id = call
+                    .get("id")
+                    .ok_or_else(|| ApiError::new("ai.chat.open needs id=…"))?
+                    .to_owned();
+                let chat = self
+                    .settings
+                    .ai
+                    .chats_dir()
+                    .map(|d| assistant::load_chats(&d))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .ok_or_else(|| ApiError::new(format!("there is no chat {id}")))?;
+                let p = self
+                    .settings
+                    .ai
+                    .provider(Some(&chat.provider))
+                    .or_else(|| self.settings.ai.provider(None))
+                    .cloned()
+                    .ok_or_else(|| ApiError::new(tw(W::AssistNoProviderCmd)))?;
+                self.assist_stop_quiet();
+                let transport = self.assist_transport();
+                let wake = self.assist_wake();
+                let title = chat.title.clone();
+                self.assist.session = Some(
+                    Session::resume(&self.settings.ai, chat, p, transport, wake)
+                        .with_helpers(Arc::clone(&self.assist.helpers)),
+                );
+                self.assist.chats = None;
+                self.focus_dock_panel(super::dock::DockPanel::Assistant);
+                Ok(Outcome::say(fill(tw(W::AssistOpened), &[&title])))
+            }
+            "ai.chat.export" => {
+                let id = call
+                    .get("id")
+                    .ok_or_else(|| ApiError::new("ai.chat.export needs id=…"))?;
+                let path = call
+                    .get("path")
+                    .ok_or_else(|| ApiError::new("ai.chat.export needs path=…"))?;
+                match self.assist.session.as_ref().filter(|s| s.chat.id == id) {
+                    Some(s) => {
+                        let text = if path.to_ascii_lowercase().ends_with(".json") {
+                            serde_json::to_string_pretty(&s.chat.to_json()).unwrap_or_default()
+                        } else {
+                            assistant::markdown(&s.chat)
+                        };
+                        std::fs::write(path, text)
+                            .map_err(|e| ApiError::new(format!("{path}: {e}")))?;
+                        Ok(Outcome::say(format!("chat written to {path}")))
+                    }
+                    None => {
+                        let mut ctx = crate::api::Ctx {
+                            app: &mut self.automation,
+                            settings: Some(&mut self.settings),
+                        };
+                        crate::api::run(&mut ctx, call)
+                    }
+                }
+            }
+            "ai.test" => {
+                let p = self
+                    .settings
+                    .ai
+                    .provider(call.get("provider"))
+                    .cloned()
+                    .ok_or_else(|| ApiError::new(tw(W::AssistNoProviderCmd)))?;
+                let (tx, rx) = mpsc::channel();
+                let memory = self.settings.ai.in_memory_only();
+                let transport = self.assist_transport();
+                let helpers = Arc::clone(&self.assist.helpers);
+                let wake = self.assist_wake();
+                let id = p.id.clone();
+                std::thread::Builder::new()
+                    .name("openstation-ai-test".to_owned())
+                    .spawn(move || {
+                        let _ = tx.send(test_provider(&p, transport.as_ref(), memory, &helpers));
+                        wake();
+                    })
+                    .map_err(|e| ApiError::new(e.to_string()))?;
+                self.assist.test = Some((id.clone(), rx));
+                Ok(Outcome::say(fill(tw(W::AiPrefTesting), &[&id])))
+            }
+            _ => Err(ApiError::new(format!("there is no command {name}"))),
+        }
+    }
+
+    /// The assistant is still at work and not waiting for the user (a
+    /// verification picture waits for it).
+    pub(super) fn assistant_settling(&self) -> bool {
+        self.assist.session.as_ref().is_some_and(|s| match s.phase {
+            Phase::Answering | Phase::Compacting => true,
+            Phase::Tools => self.ai_cards_waiting() == 0,
+            Phase::Idle | Phase::Budget(_) => false,
+        })
+    }
+
+    /// The Assistant panel is on the screen, in front in its dock.
+    pub(super) fn assistant_shown(&self) -> bool {
+        use super::dock::{DockPanel, DockSlot};
+        match self.dock.slot(DockPanel::Assistant) {
+            DockSlot::Hidden => false,
+            DockSlot::Window => true,
+            s => self.dock.active_in(s) == Some(DockPanel::Assistant),
+        }
+    }
+
+    /// Ctrl+L: the Assistant shown with the keyboard in its input, or
+    /// hidden when it is already in front.
+    pub(super) fn toggle_assistant(&mut self) {
+        use super::dock::{DockPanel, DockSlot};
+        if self.assistant_shown() && self.dock.slot(DockPanel::Assistant) != DockSlot::Window {
+            self.dock.set_slot(DockPanel::Assistant, DockSlot::Hidden);
+            self.dock.assistant_front = false;
+        } else {
+            self.focus_dock_panel(DockPanel::Assistant);
+            self.assist.focus = true;
+        }
+    }
+
+    /// For the ribbon: a chat is open, it can be compacted, it is busy,
+    /// it has messages.
+    pub(super) fn assistant_state(&self) -> (bool, bool, bool, bool) {
+        let has = !self.settings.ai.providers.is_empty();
+        self.assist
+            .session
+            .as_ref()
+            .map_or((has, false, false, false), |s| {
+                let msgs = !s.chat.transcript.is_empty();
+                (has, !s.busy() && s.chat.history.len() >= 2, s.busy(), msgs)
+            })
+    }
+
+    /// The ribbon's AI tab.
+    pub(super) fn ai_act(&mut self, a: AiAct) {
+        match a {
+            AiAct::New => self.assist_run(Call::new("ai.new")),
+            AiAct::Compact => self.assist_run(Call::new("ai.compact")),
+            AiAct::Stop => self.assist_run(Call::new("ai.stop")),
+            AiAct::Chats => {
+                self.focus_dock_panel(super::dock::DockPanel::Assistant);
+                self.assist.chats = Some(self.assist_list());
+            }
+            AiAct::Export => self.assist_export(),
+            AiAct::Mode(m) => self.assist_run(Call::new("ai.mode").with("mode", m.id())),
+            AiAct::Providers => {
+                self.show_preferences = true;
+                self.assist.scroll_prefs = true;
+            }
+            AiAct::Usage => self.assist_run(Call::new("ai.usage")),
+            AiAct::Mcp(on) => self.assist_run(Call::new("mcp.serve").with("on", on)),
+            AiAct::Apps => {
+                self.show_preferences = true;
+                self.ai.scroll_here = true;
+            }
+        }
+    }
+
+    /// Export the open chat as Markdown (or JSON), asking where.
+    fn assist_export(&mut self) {
+        let Some(s) = self.assist.session.as_ref() else {
+            return;
+        };
+        if self.smoke != super::SmokeMode::Off {
+            return;
+        }
+        let id = s.chat.id.clone();
+        let name = format!("{}.md", safe_file_name(&s.chat.title, &id));
+        let picked = rfd::FileDialog::new()
+            .set_title(tw(W::BtnExportChat))
+            .add_filter("Markdown", &["md"])
+            .add_filter("JSON", &["json"])
+            .set_file_name(&name)
+            .save_file();
+        if let Some(p) = picked {
+            self.assist_run(
+                Call::new("ai.chat.export")
+                    .with("id", &id)
+                    .with("path", p.to_string_lossy().as_ref()),
+            );
+        }
+    }
+
+    fn open_session(&mut self) -> Result<&mut Session, ApiError> {
+        self.assist
+            .session
+            .as_mut()
+            .ok_or_else(|| ApiError::new(tw(W::AssistNoChat)))
+    }
+
+    /// Each frame: news from the model, tool calls to run, answers from
+    /// the cards, a provider test's answer.
+    pub(super) fn assistant_tick(&mut self) {
+        if let Some((id, rx)) = &self.assist.test
+            && let Ok(r) = rx.try_recv()
+        {
+            let id = id.clone();
+            let (said, ok) = match r {
+                Ok(s) => (s, true),
+                Err(e) => (e, false),
+            };
+            self.status = said.clone();
+            self.assist.tested.retain(|(p, ..)| p != &id);
+            self.assist.tested.push((id, said, ok));
+            self.assist.test = None;
+        }
+        let step = match self.assist.session.as_mut() {
+            Some(s) => s.poll(false, &mut |_| {}),
+            None => return,
+        };
+        match step {
+            Step::Tools(calls) => {
+                let mut mode = self.settings.ai.mode;
+                if mode == PermissionMode::Ask && self.ai_trusts(assistant::CLIENT) {
+                    mode = PermissionMode::Auto;
+                }
+                let env = Env { mode, window: true };
+                for (i, tc) in calls {
+                    let (tx, rx) = mpsc::channel();
+                    let next = agent::call(&mut self.automation, &env, &tc);
+                    self.mcp_next(next, tx);
+                    self.assist.waiting.push((i, rx));
+                }
+            }
+            Step::Failed(e) => self.status = e,
+            Step::Nothing | Step::Progress | Step::Finished | Step::Budget(_) => {}
+        }
+        let mut got = Vec::new();
+        self.assist.waiting.retain(|(i, rx)| match rx.try_recv() {
+            Ok(r) => {
+                got.push((*i, r));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                got.push((
+                    *i,
+                    ToolReply::Done(ToolResult::error("the window gave no answer")),
+                ));
+                false
+            }
+        });
+        if got.is_empty() {
+            return;
+        }
+        if let Some(s) = self.assist.session.as_mut() {
+            for (i, r) in got {
+                let result = match r {
+                    ToolReply::Done(r) => r,
+                    ToolReply::Ask(q) => ToolResult::error(
+                        q.iter()
+                            .map(|x| x.message.clone())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    ToolReply::Unknown => ToolResult::error("there is no such tool"),
+                };
+                s.give(i, result);
+            }
+        }
+    }
+
+    /// Run an assistant command from the panel, shown in the Command line.
+    fn assist_run(&mut self, call: Call) {
+        self.run_calls(vec![call]);
+    }
+
+    /// The panel.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn assistant_panel(&mut self, ui: &mut egui::Ui) {
+        if self.settings.ai.providers.is_empty() {
+            ui.add_space(6.0);
+            ui.strong(tw(W::AssistNoProvider));
+            ui.add(
+                egui::Label::new(egui::RichText::new(tw(W::AssistNoProviderHint)).small()).wrap(),
+            );
+            ui.add_space(6.0);
+            if super::kit::primary(ui, tw(W::AssistSetUp), true).clicked() {
+                self.show_preferences = true;
+                self.assist.scroll_prefs = true;
+            }
+            return;
+        }
+        if self.assist.session.is_none()
+            && let Err(e) = self.assist_new(None)
+        {
+            ui.label(e.message);
+            return;
+        }
+        self.assist_header(ui);
+        ui.separator();
+        if self.assist.chats.is_some() {
+            self.assist_chat_list(ui);
+            return;
+        }
+        // The chat, then the input at the bottom.
+        let input_h = 112.0
+            + if self.assist_pins().is_empty() {
+                0.0
+            } else {
+                24.0
+            }
+            + if mention_word(&self.assist.input).is_some() {
+                26.0
+            } else {
+                0.0
+            };
+        let chat_h = (ui.available_height() - input_h).max(80.0);
+        let mut picked: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("assistant_chat")
+            .max_height(chat_h)
+            .min_scrolled_height(chat_h)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 4,
+                        right: 8,
+                        top: 2,
+                        bottom: 2,
+                    })
+                    .show(ui, |ui| {
+                        picked = self.assist_transcript(ui);
+                    });
+            });
+        if let Some(p) = picked {
+            self.assist.input = p;
+            self.assist.focus = true;
+        }
+        ui.separator();
+        self.assist_input(ui);
+    }
+
+    fn assist_pins(&self) -> Vec<String> {
+        self.assist
+            .session
+            .as_ref()
+            .map(|s| s.chat.pins.clone())
+            .unwrap_or_default()
+    }
+
+    /// Provider, mode, new chat, chats; the context and the cost.
+    fn assist_header(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.assist.session.as_ref() else {
+            return;
+        };
+        let current = s.provider.id.clone();
+        let model = s.provider.model.clone();
+        let empty = s.chat.history.is_empty();
+        let busy = s.busy();
+        let mut calls: Vec<Call> = Vec::new();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("assistant_provider")
+                .selected_text(&current)
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for p in &self.settings.ai.providers {
+                        let label = format!("{} — {}", p.id, p.model);
+                        if ui.selectable_label(p.id == current, label).clicked() && p.id != current
+                        {
+                            calls.push(Call::new("ai.provider.use").with("id", &p.id));
+                            calls.push(Call::new("ai.new").with("provider", &p.id));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(fill(tw(W::AssistProviderTip), &[&model]));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!empty || busy, egui::Button::new("+"))
+                    .on_hover_text(tw(W::AssistNewChatTip))
+                    .clicked()
+                {
+                    calls.push(Call::new("ai.new"));
+                }
+                if ui
+                    .button(tw(W::AssistChats))
+                    .on_hover_text(tw(W::AssistChatsTip))
+                    .clicked()
+                {
+                    self.assist.chats = Some(self.assist_list());
+                }
+            });
+        });
+        let mut mode = self.settings.ai.mode;
+        let before = mode;
+        super::kit::segmented(
+            ui,
+            &mut mode,
+            &[
+                (PermissionMode::Plan, tw(W::McpModePlan)),
+                (PermissionMode::Ask, tw(W::McpModeAsk)),
+                (PermissionMode::Auto, tw(W::McpModeAuto)),
+            ],
+        );
+        if mode != before {
+            calls.push(Call::new("ai.mode").with("mode", mode.id()));
+        }
+        ui.label(
+            egui::RichText::new(match self.settings.ai.mode {
+                PermissionMode::Plan => tw(W::AssistModePlanTip),
+                PermissionMode::Ask => tw(W::AssistModeAskTip),
+                PermissionMode::Auto => tw(W::AssistModeAutoTip),
+            })
+            .small()
+            .weak(),
+        );
+        self.assist_meter(ui);
+        for c in calls {
+            self.assist_run(c);
+        }
+    }
+
+    /// How full the context is, what the chat used and cost, the budget.
+    fn assist_meter(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.assist.session.as_ref() else {
+            return;
+        };
+        let (used, window, b) = s.context();
+        let share = if window > 0 {
+            (used as f32 / window as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let compact_at = self.settings.ai.compact_share() as f32;
+        let tokens = s.chat.usage.total();
+        let cost = s.chat.cost;
+        let state = s.budget_state();
+        let can_compact = !s.busy() && s.chat.history.len() >= 2;
+        let mut compact = false;
+        ui.horizontal(|ui| {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(90.0, 8.0), egui::Sense::hover());
+            let v = ui.visuals();
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, 3.0, v.extreme_bg_color);
+            let color = if share >= compact_at {
+                v.warn_fg_color
+            } else {
+                v.selection.bg_fill
+            };
+            let mut full = rect;
+            full.set_width(rect.width() * share);
+            p.rect_filled(full, 3.0, color);
+            let x = rect.left() + rect.width() * compact_at;
+            p.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                egui::Stroke::new(1.0, v.weak_text_color()),
+            );
+            resp.on_hover_text(fill(
+                tw(W::AssistContextTip),
+                &[
+                    &b.instructions,
+                    &b.tools,
+                    &b.messages,
+                    &b.pictures,
+                    &format!("{:.0}", compact_at * 100.0),
+                ],
+            ));
+            ui.label(
+                egui::RichText::new(fill(
+                    tw(W::AssistContext),
+                    &[&format!("{:.0}", share * 100.0), &short_tokens(window)],
+                ))
+                .small(),
+            );
+            ui.label(
+                egui::RichText::new(if cost > 0.0 {
+                    fill(
+                        tw(W::AssistCost),
+                        &[&short_tokens(tokens), &format!("{cost:.4}")],
+                    )
+                } else {
+                    fill(tw(W::AssistTokens), &[&short_tokens(tokens)])
+                })
+                .small()
+                .weak(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(can_compact, egui::Button::new(tw(W::AssistCompact)).small())
+                    .on_hover_text(tw(W::AssistCompactTip))
+                    .clicked()
+                {
+                    compact = true;
+                }
+            });
+        });
+        if let ai_core::usage::BudgetState::Warn(why) = &state {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                egui::RichText::new(fill(tw(W::AssistNearBudget), &[why])).small(),
+            );
+        }
+        if compact {
+            self.assist_run(Call::new("ai.compact"));
+        }
+    }
+
+    /// The kept chats (`ai.chat.open` on a click).
+    fn assist_list(&self) -> Vec<(String, String, String, u64)> {
+        self.settings
+            .ai
+            .chats_dir()
+            .map(|d| assistant::load_chats(&d))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.id, c.title, c.provider, c.usage.total()))
+            .collect()
+    }
+
+    fn assist_chat_list(&mut self, ui: &mut egui::Ui) {
+        let mut open: Option<String> = None;
+        let mut delete: Option<String> = None;
+        let mut back = false;
+        ui.horizontal(|ui| {
+            ui.strong(tw(W::AssistChats));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(tw(W::AssistBack)).clicked() {
+                    back = true;
+                }
+            });
+        });
+        let list = self.assist.chats.clone().unwrap_or_default();
+        if list.is_empty() {
+            ui.label(egui::RichText::new(tw(W::AssistNoChats)).weak());
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("assistant_chats")
+            .show(ui, |ui| {
+                for (id, title, provider, tokens) in &list {
+                    ui.horizontal(|ui| {
+                        let t = if title.is_empty() {
+                            id.as_str()
+                        } else {
+                            title.as_str()
+                        };
+                        if ui
+                            .selectable_label(false, t)
+                            .on_hover_text(format!(
+                                "{id} · {provider} · {} tokens",
+                                short_tokens(*tokens)
+                            ))
+                            .clicked()
+                        {
+                            open = Some(id.clone());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text(tw(W::AssistDeleteChat))
+                                .clicked()
+                            {
+                                delete = Some(id.clone());
+                            }
+                        });
+                    });
+                }
+            });
+        if back {
+            self.assist.chats = None;
+        }
+        if let Some(id) = open {
+            self.assist_run(Call::new("ai.chat.open").with("id", &id));
+        }
+        if let Some(id) = delete {
+            self.assist_run(Call::new("ai.chat.delete").with("id", &id));
+            self.assist.chats = Some(self.assist_list());
+        }
+    }
+
+    /// The chat as the user sees it, and what is arriving. A suggestion
+    /// clicked in an empty chat comes back.
+    #[allow(clippy::too_many_lines)]
+    fn assist_transcript(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let s = self.assist.session.as_ref()?;
+        let mut picked = None;
+        let mut pin: Option<String> = None;
+        let mut toggle: Option<usize> = None;
+        let mut go_on = false;
+        let mut stop = false;
+        if s.chat.transcript.is_empty() && !s.busy() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(tw(W::AssistEmpty)).weak());
+            ui.add_space(4.0);
+            for t in [W::AssistTry1, W::AssistTry2, W::AssistTry3, W::AssistTry4] {
+                if ui.small_button(tw(t)).clicked() {
+                    picked = Some(tw(t).to_owned());
+                }
+            }
+        }
+        let v = ui.visuals().clone();
+        for (i, item) in s.chat.transcript.iter().enumerate() {
+            let left_out = s.chat.excluded.contains(&i);
+            let resp = match item {
+                Shown::User(t) => {
+                    egui::Frame::new()
+                        .fill(v.selection.bg_fill.gamma_multiply(0.35))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(t.as_str()).wrap());
+                        })
+                        .response
+                }
+                Shown::Assistant { text, thinking } => {
+                    ui.vertical(|ui| {
+                        if !thinking.trim().is_empty() {
+                            egui::CollapsingHeader::new(
+                                egui::RichText::new(tw(W::AssistThinkingShown))
+                                    .small()
+                                    .weak(),
+                            )
+                            .id_salt(("assistant_thinking", i))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(thinking.as_str()).small().weak(),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                        if !text.trim().is_empty() {
+                            ui.add(egui::Label::new(text.as_str()).wrap().selectable(true));
+                        }
+                    })
+                    .response
+                }
+                Shown::Tool {
+                    name,
+                    args,
+                    result,
+                    failed,
+                } => {
+                    let color = if *failed {
+                        v.error_fg_color
+                    } else {
+                        v.weak_text_color()
+                    };
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(egui::RichText::new("•").color(v.hyperlink_color));
+                            ui.label(egui::RichText::new(name.as_str()).monospace().strong());
+                            ui.label(
+                                egui::RichText::new(args.as_str())
+                                    .monospace()
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+                        if result.is_empty() {
+                            ui.label(
+                                egui::RichText::new(tw(W::AssistRunning))
+                                    .small()
+                                    .italics()
+                                    .color(color),
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(result.as_str()).small().color(color),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    })
+                    .response
+                }
+                Shown::Notice(t) => {
+                    ui.label(egui::RichText::new(t.as_str()).small().italics().weak())
+                }
+                Shown::Compacted { before, after } => {
+                    ui.vertical(|ui| {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(fill(
+                                tw(W::AssistCompacted),
+                                &[&short_tokens(*before), &short_tokens(*after)],
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    })
+                    .response
+                }
+            };
+            if left_out {
+                ui.label(egui::RichText::new(tw(W::AssistLeftOut)).small().weak());
+            }
+            let text = shown_text(item);
+            resp.context_menu(|ui| {
+                if ui.button(tw(W::AssistCopy)).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    ui.close();
+                }
+                if ui.button(tw(W::AssistPin)).clicked() {
+                    pin = Some(assistant::short(&text, 600));
+                    ui.close();
+                }
+                let label = if left_out {
+                    tw(W::AssistInclude)
+                } else {
+                    tw(W::AssistExclude)
+                };
+                if ui.button(label).clicked() {
+                    toggle = Some(i);
+                    ui.close();
+                }
+            });
+            ui.add_space(4.0);
+        }
+        // What is arriving.
+        match &s.phase {
+            Phase::Answering | Phase::Compacting => {
+                let live = &s.live;
+                if !live.thinking.trim().is_empty() {
+                    let tail: String = live
+                        .thinking
+                        .chars()
+                        .rev()
+                        .take(280)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(tail).small().weak().italics()).wrap(),
+                    );
+                }
+                if !live.text.is_empty() {
+                    ui.add(egui::Label::new(live.text.as_str()).wrap());
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0));
+                    let what = if s.phase == Phase::Compacting {
+                        tw(W::AssistCompacting).to_owned()
+                    } else if let Some(t) = live.tools.last() {
+                        fill(tw(W::AssistCalling), &[t])
+                    } else if live.text.is_empty() {
+                        tw(W::AssistThinking).to_owned()
+                    } else {
+                        tw(W::AssistWriting).to_owned()
+                    };
+                    ui.label(egui::RichText::new(what).small().weak());
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            Phase::Tools => {
+                let n = s.waiting();
+                if n > 0 {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(
+                            egui::RichText::new(fill(tw(W::AssistWaitingYou), &[&n]))
+                                .small()
+                                .color(v.warn_fg_color),
+                        );
+                    });
+                }
+            }
+            Phase::Budget(why) => {
+                super::kit::card(ui, tw(W::AssistBudgetTitle), |ui| {
+                    ui.add(egui::Label::new(fill(tw(W::AssistBudgetReached), &[why])).wrap());
+                    ui.horizontal(|ui| {
+                        if super::kit::primary(ui, tw(W::AssistGoOn), true).clicked() {
+                            go_on = true;
+                        }
+                        if ui.button(tw(W::AssistStop)).clicked() {
+                            stop = true;
+                        }
+                    });
+                });
+            }
+            Phase::Idle => {}
+        }
+        if let Some(n) = s.live.notice.as_ref().filter(|_| s.busy()) {
+            ui.label(
+                egui::RichText::new(n.as_str())
+                    .small()
+                    .color(v.warn_fg_color),
+            );
+        }
+        if let Some(p) = pin {
+            self.assist_run(Call::new("ai.pin").with("text", &p));
+        }
+        if let Some(i) = toggle
+            && let Some(s) = self.assist.session.as_mut()
+        {
+            if !s.chat.excluded.remove(&i) {
+                s.chat.excluded.insert(i);
+            }
+            s.save();
+        }
+        if go_on {
+            self.assist_run(Call::new("ai.continue"));
+        }
+        if stop {
+            self.assist_run(Call::new("ai.stop"));
+        }
+        picked
+    }
+
+    /// Pins, the input with `@` completion, Send / Stop.
+    fn assist_input(&mut self, ui: &mut egui::Ui) {
+        let pins = self.assist_pins();
+        if !pins.is_empty() {
+            let mut unpin: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(tw(W::AssistPins)).small().weak());
+                for (i, p) in pins.iter().enumerate() {
+                    if ui
+                        .small_button(format!("{} ×", assistant::short(p, 24)))
+                        .on_hover_text(p.as_str())
+                        .clicked()
+                    {
+                        unpin = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = unpin
+                && let Some(s) = self.assist.session.as_mut()
+                && i < s.chat.pins.len()
+            {
+                s.chat.pins.remove(i);
+                s.save();
+            }
+        }
+        let busy = self.assist.session.as_ref().is_some_and(Session::busy);
+        // `@` completion: the word being typed.
+        let names = mention_matches(&self.assist.input, &self.automation.state);
+        if !names.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (kind, name) in names.iter().take(8) {
+                    if ui
+                        .small_button(format!("@{name}"))
+                        .on_hover_text(*kind)
+                        .clicked()
+                    {
+                        complete_mention(&mut self.assist.input, name);
+                        self.assist.focus = true;
+                    }
+                }
+            });
+        }
+        let id = egui::Id::unique(INPUT_ID);
+        let focused = ui.memory(|m| m.has_focus(id));
+        let mut send = false;
+        if focused {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                send = true;
+            }
+            if let Some((_, name)) = names.first()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+            {
+                complete_mention(&mut self.assist.input, name);
+            }
+        }
+        let edit = ui.add(
+            egui::TextEdit::multiline(&mut self.assist.input)
+                .id(id)
+                .hint_text(tw(W::AssistPlaceholder))
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
+        if std::mem::take(&mut self.assist.focus) {
+            edit.request_focus();
+        }
+        ui.horizontal(|ui| {
+            if busy {
+                if ui.button(tw(W::AssistStop)).clicked() {
+                    self.assist_run(Call::new("ai.stop"));
+                }
+            } else if super::kit::primary(
+                ui,
+                tw(W::AssistSend),
+                !self.assist.input.trim().is_empty(),
+            )
+            .clicked()
+            {
+                send = true;
+            }
+            ui.label(egui::RichText::new(tw(W::AssistInputHint)).small().weak());
+        });
+        if send && !busy && !self.assist.input.trim().is_empty() {
+            let text = std::mem::take(&mut self.assist.input);
+            self.assist_run(Call::new("ai.ask").with("text", text.trim()));
+            self.assist.focus = true;
+        }
+    }
+
+    /// Preferences, AI providers (the assistant's): presets, keys, models,
+    /// a test, the budget. Every change through the engine (`ai.*`).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn assistant_prefs(&mut self, ui: &mut egui::Ui) {
+        let head = ui.strong(tw(W::AiPrefLabel));
+        if std::mem::take(&mut self.assist.scroll_prefs) {
+            // A little above the heading, so the window's title does not
+            // cover it.
+            ui.scroll_to_rect(
+                head.rect.expand2(egui::vec2(0.0, 12.0)),
+                Some(egui::Align::TOP),
+            );
+        }
+        let mut calls: Vec<Call> = Vec::new();
+        let presets = ai_core::providers::presets();
+        let store = self.settings.ai.secrets();
+        let default = self.settings.ai.default.clone();
+        if self.settings.ai.providers.is_empty() {
+            ui.label(egui::RichText::new(tw(W::AiPrefNone)).small().weak());
+        }
+        for p in self.settings.ai.providers.clone() {
+            let is_default = default.as_deref() == Some(p.id.as_str());
+            ui.horizontal(|ui| {
+                if ui
+                    .radio(is_default, "")
+                    .on_hover_text(tw(W::AiPrefDefault))
+                    .clicked()
+                    && !is_default
+                {
+                    calls.push(Call::new("ai.provider.use").with("id", &p.id));
+                }
+                ui.strong(&p.id);
+                ui.label(egui::RichText::new(format!("{} · {}", p.kind.id(), p.model)).small());
+                if p.is_local() {
+                    ui.label(egui::RichText::new(tw(W::AiPrefLocal)).small().weak());
+                }
+            });
+            ui.indent(("ai_provider", p.id.as_str()), |ui| {
+                let sign_in = match &p.auth {
+                    ai_core::providers::Auth::None => tw(W::AiPrefNoSignIn).to_owned(),
+                    ai_core::providers::Auth::StoredKey(_) => {
+                        if store
+                            .get(&ai_core::secrets::key_name(&p.id))
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            tw(W::AiPrefKeyKept).to_owned()
+                        } else {
+                            tw(W::AiPrefNoKey).to_owned()
+                        }
+                    }
+                    ai_core::providers::Auth::EnvKey(_, v) => fill(tw(W::AiPrefKeyEnv), &[v]),
+                    ai_core::providers::Auth::Helper { command, .. } => {
+                        fill(tw(W::AiPrefKeyHelper), &[command])
+                    }
+                };
+                ui.label(egui::RichText::new(sign_in).small());
+                if matches!(p.auth, ai_core::providers::Auth::StoredKey(_)) {
+                    ui.horizontal(|ui| {
+                        if self.assist.key_for != p.id {
+                            self.assist.key_for.clone_from(&p.id);
+                            self.assist.key.clear();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.assist.key)
+                                .password(true)
+                                .hint_text(tw(W::AiPrefKey))
+                                .desired_width(180.0),
+                        )
+                        .on_hover_text(tw(W::AiPrefKeyTip));
+                        if ui
+                            .add_enabled(
+                                !self.assist.key.trim().is_empty(),
+                                egui::Button::new(tw(W::AiPrefKeySave)),
+                            )
+                            .clicked()
+                        {
+                            calls.push(
+                                Call::new("ai.key")
+                                    .with("provider", &p.id)
+                                    .with("key", self.assist.key.trim()),
+                            );
+                            self.assist.key.clear();
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let testing = self.assist.test.as_ref().is_some_and(|(id, _)| id == &p.id);
+                    if ui
+                        .add_enabled(!testing, egui::Button::new(tw(W::AiPrefTest)))
+                        .on_hover_text(tw(W::AiPrefTestTip))
+                        .clicked()
+                    {
+                        calls.push(Call::new("ai.test").with("provider", &p.id));
+                    }
+                    if testing {
+                        ui.add(egui::Spinner::new().size(12.0));
+                    }
+                    if ui.button(tw(W::AiPrefRemove)).clicked() {
+                        calls.push(Call::new("ai.provider.remove").with("id", &p.id));
+                    }
+                });
+                if let Some((_, said, ok)) = self.assist.tested.iter().find(|(id, ..)| id == &p.id)
+                {
+                    let c = if *ok {
+                        ui.visuals().selection.stroke.color
+                    } else {
+                        ui.visuals().error_fg_color
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(said.as_str()).small().color(c))
+                            .wrap(),
+                    );
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label(tw(W::AiPrefPreset));
+            let at = self.assist.preset.min(presets.len().saturating_sub(1));
+            egui::ComboBox::from_id_salt("ai_preset")
+                .selected_text(presets.get(at).map_or("", |p| p.title))
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for (i, p) in presets.iter().enumerate() {
+                        ui.selectable_value(&mut self.assist.preset, i, p.title)
+                            .on_hover_text(p.note);
+                    }
+                });
+            if ui.button(tw(W::AiPrefAdd)).clicked() {
+                calls.push(Call::new("ai.provider.add").with("preset", (at + 1).to_string()));
+            }
+        });
+        if let Some(p) = presets.get(self.assist.preset.min(presets.len().saturating_sub(1))) {
+            ui.label(egui::RichText::new(p.note).small().weak());
+        }
+        // The budget.
+        let b = self.settings.ai.budget;
+        ui.horizontal(|ui| {
+            ui.label(tw(W::AiPrefBudget));
+            for (key, label, value) in [
+                ("chat_usd", tw(W::AiPrefPerChat), b.chat_usd),
+                ("day_usd", tw(W::AiPrefPerDay), b.day_usd),
+                ("month_usd", tw(W::AiPrefPerMonth), b.month_usd),
+            ] {
+                let mut x = value.unwrap_or(0.0);
+                let r = ui
+                    .add(
+                        super::kit::num(&mut x)
+                            .prefix("$")
+                            .range(0.0..=100_000.0)
+                            .speed(0.5),
+                    )
+                    .on_hover_text(tw(W::AiPrefBudgetTip));
+                ui.label(egui::RichText::new(label).small());
+                if r.changed() {
+                    calls.push(Call::new("ai.budget").with(key, format!("{x}")));
+                }
+            }
+        });
+        let mut at = self.settings.ai.compact_share() * 100.0;
+        ui.horizontal(|ui| {
+            ui.label(tw(W::AiPrefCompactAt));
+            if ui
+                .add(super::kit::num(&mut at).suffix(" %").range(30.0..=98.0))
+                .on_hover_text(tw(W::AiPrefCompactTip))
+                .changed()
+            {
+                calls.push(Call::new("ai.budget").with("compact_at", format!("{at}")));
+            }
+        });
+        if ui.small_button(tw(W::AiPrefUsage)).clicked() {
+            calls.push(Call::new("ai.usage"));
+        }
+        // The budget fields change on every drag step: one command each
+        // would fill the Command line, so they apply quietly.
+        let (quiet, shown): (Vec<Call>, Vec<Call>) =
+            calls.into_iter().partition(|c| c.name == "ai.budget");
+        for c in quiet {
+            let mut ctx = crate::api::Ctx {
+                app: &mut self.automation,
+                settings: Some(&mut self.settings),
+            };
+            let _ = crate::api::run(&mut ctx, &c);
+        }
+        if !shown.is_empty() {
+            self.run_calls(shown);
+        }
+        if let Some(s) = self.assist.session.as_mut() {
+            s.retune(&self.settings.ai);
+        }
+    }
+
+    /// Verification scenes: the assistant working in the demo station with
+    /// a scripted provider (no network): `assistant` (Ask: a change card
+    /// waiting), `assistantauto` (Auto: done).
+    pub(super) fn assistant_demo(&mut self, which: &str) {
+        // Only in verification runs: the user's providers are never touched.
+        if !self.settings.ai.in_memory_only() {
+            return;
+        }
+        let mut p = ai_core::providers::presets().remove(0).provider;
+        p.id = "demo".to_owned();
+        p.auth = ai_core::providers::Auth::None;
+        self.settings.ai.providers = vec![p.clone()];
+        self.settings.ai.default = Some(p.id.clone());
+        self.settings.ai.mode = if which == "assistantauto" {
+            PermissionMode::Auto
+        } else {
+            PermissionMode::Ask
+        };
+        self.assist.transport = Some(Arc::new(Canned(Mutex::new(demo_script()))));
+        self.focus_dock_panel(super::dock::DockPanel::Assistant);
+        let _ = self.run_call(&Call::new("ai.ask").with(
+            "text",
+            "Put @Path_10 on the table, 50 mm above its top, then check it.",
+        ));
+    }
+}
+
+impl OpenStationApp {
+    /// Verification scene: Preferences at AI providers with two set up
+    /// (a key kept for one, the other local), in memory only.
+    pub(super) fn assistant_prefs_demo(&mut self) {
+        if !self.settings.ai.in_memory_only() {
+            return;
+        }
+        let presets = ai_core::providers::presets();
+        let calls: Vec<Call> = ["anthropic", "ollama"]
+            .iter()
+            .filter_map(|id| presets.iter().position(|p| p.provider.id == *id))
+            .map(|i| Call::new("ai.provider.add").with("preset", (i + 1).to_string()))
+            .collect();
+        self.run_calls(calls);
+        if let Some(p) = self.settings.ai.providers.first().map(|p| p.id.clone()) {
+            self.run_calls(vec![
+                Call::new("ai.key")
+                    .with("provider", &p)
+                    .with("key", "sk-demo-not-a-key"),
+            ]);
+            self.assist.tested.push((
+                p,
+                fill(tw(W::AiPrefTested), &[&"anthropic", &412, &"OK"]),
+                true,
+            ));
+        }
+        self.assist.scroll_prefs = true;
+    }
+}
+
+/// One tiny request to a provider: does it answer?
+fn test_provider(
+    p: &ai_core::Provider,
+    transport: &dyn Transport,
+    memory: bool,
+    helpers: &ai_core::secrets::Helpers,
+) -> Result<String, String> {
+    let client = ai_core::Client {
+        transport,
+        secrets: crate::assistant::AiSettings::secrets_for(memory),
+        helpers,
+    };
+    let msgs = [ai_core::Message::user("Reply with the single word OK.")];
+    let started = std::time::Instant::now();
+    let turn = client
+        .turn(
+            p,
+            &ai_core::ChatRequest {
+                model: &p.model,
+                system: "",
+                messages: &msgs,
+                tools: &[],
+                max_output: 512,
+                effort: Some(ai_core::Effort::Low),
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .map_err(|e| format!("{}: {e}", p.id))?;
+    Ok(fill(
+        tw(W::AiPrefTested),
+        &[
+            &p.id,
+            &started.elapsed().as_millis(),
+            &assistant::short(&turn.message.text(), 40),
+        ],
+    ))
+}
+
+/// A file name from a chat's title (else its id).
+fn safe_file_name(title: &str, id: &str) -> String {
+    let s: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let s = s.trim().replace(' ', "_");
+    if s.is_empty() { id.to_owned() } else { s }
+}
+
+/// A token count, short: 950, 12.3k, 1.05M.
+fn short_tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1_000.0),
+        _ => format!("{:.2}M", n as f64 / 1_000_000.0),
+    }
+}
+
+/// What a transcript entry says (Copy, Pin).
+fn shown_text(s: &Shown) -> String {
+    match s {
+        Shown::User(t) | Shown::Notice(t) => t.clone(),
+        Shown::Assistant { text, .. } => text.clone(),
+        Shown::Tool {
+            name, args, result, ..
+        } => format!("{name} {args}: {result}"),
+        Shown::Compacted { before, after } => format!("compacted {before} -> {after}"),
+    }
+}
+
+/// The `@` word at the end of the input, if one is being typed.
+fn mention_word(input: &str) -> Option<&str> {
+    let last = input.rsplit(char::is_whitespace).next()?;
+    last.strip_prefix('@')
+}
+
+/// Station names for the `@` word being typed.
+fn mention_matches(input: &str, state: &crate::state::AppState) -> Vec<(&'static str, String)> {
+    let Some(word) = mention_word(input) else {
+        return Vec::new();
+    };
+    let w = word.to_ascii_lowercase();
+    let mut v: Vec<(&'static str, String)> = agent::fuzzy::names(state)
+        .into_iter()
+        .filter(|(_, n)| n.to_ascii_lowercase().contains(&w) && !n.eq_ignore_ascii_case(word))
+        .collect();
+    v.sort_by_key(|(_, n)| (!n.to_ascii_lowercase().starts_with(&w), n.len()));
+    v.dedup_by(|a, b| a.1 == b.1);
+    if "sel".starts_with(&w) {
+        v.insert(0, ("the selection", "sel".to_owned()));
+    }
+    v
+}
+
+/// Put `name` in place of the `@` word being typed.
+fn complete_mention(input: &mut String, name: &str) {
+    if let Some(word) = mention_word(input) {
+        let keep = input.len() - word.len();
+        input.truncate(keep);
+        input.push_str(name);
+        input.push(' ');
+    }
+}
+
+/// A provider that answers from a script (verification scenes; nothing
+/// is sent anywhere).
+struct Canned(Mutex<Vec<String>>);
+
+impl Transport for Canned {
+    fn send(
+        &self,
+        _: &ai_core::http::HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ai_core::http::HttpHead, ai_core::http::HttpError> {
+        let body = {
+            let Ok(mut s) = self.0.lock() else {
+                return Err(ai_core::http::HttpError::Io(
+                    "the script is not readable".to_owned(),
+                ));
+            };
+            if s.is_empty() {
+                return Err(ai_core::http::HttpError::Io(
+                    "the script has ended".to_owned(),
+                ));
+            }
+            s.remove(0)
+        };
+        // As a provider streams: a few characters at a time.
+        for c in body.as_bytes().chunks(24) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) || !sink(c) {
+                return Err(ai_core::http::HttpError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        Ok(ai_core::http::HttpHead {
+            status: 200,
+            headers: Vec::new(),
+        })
+    }
+}
+
+/// An Anthropic stream: thinking, text, an optional tool call, the stop.
+fn canned_turn(thinking: &str, text: &str, tool: Option<(&str, &str, mcp::Value)>) -> String {
+    use mcp::json;
+    let mut s = String::from(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":21400,\"cache_read_input_tokens\":18200,\"output_tokens\":1}}}\n\n",
+    );
+    let mut i = 0;
+    let mut block = |s: &mut String, start: mcp::Value, delta: mcp::Value| {
+        s.push_str(&format!(
+            "event: content_block_start\ndata: {}\n\n",
+            json!({"type": "content_block_start", "index": i, "content_block": start})
+        ));
+        s.push_str(&format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            json!({"type": "content_block_delta", "index": i, "delta": delta})
+        ));
+        s.push_str(&format!(
+            "event: content_block_stop\ndata: {}\n\n",
+            json!({"type": "content_block_stop", "index": i})
+        ));
+        i += 1;
+    };
+    if !thinking.is_empty() {
+        block(
+            &mut s,
+            json!({"type": "thinking", "thinking": ""}),
+            json!({"type": "thinking_delta", "thinking": thinking}),
+        );
+    }
+    if !text.is_empty() {
+        block(
+            &mut s,
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text_delta", "text": text}),
+        );
+    }
+    let stop = if let Some((id, name, input)) = tool {
+        block(
+            &mut s,
+            json!({"type": "tool_use", "id": id, "name": name, "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": input.to_string()}),
+        );
+        "tool_use"
+    } else {
+        "end_turn"
+    };
+    s.push_str(&format!(
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\"}},\"usage\":{{\"output_tokens\":180}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    ));
+    s
+}
+
+/// The verification scenes' script: find the table, align the path on its
+/// top with a 50 mm offset, check reach, report.
+fn demo_script() -> Vec<String> {
+    use mcp::json;
+    vec![
+        canned_turn(
+            "The user wants Path_10 on the table's top face, 50 mm above. Find the table first.",
+            "I'll find the table first.",
+            Some(("toolu_1", "find", json!({"text": "the table"}))),
+        ),
+        canned_turn(
+            "Table found. Align Path_10's work object onto Table.top with a 50 mm offset.",
+            "",
+            Some((
+                "toolu_2",
+                "align",
+                json!({"paths": "Path_10", "to": "Table.top", "from": "wobj_plate", "offset": 50}),
+            )),
+        ),
+        canned_turn("", "", Some(("toolu_3", "reach_check", json!({})))),
+        canned_turn(
+            "",
+            "Path_10 now sits on the table's top face, 50 mm above it (moved by 150, 100, 40 mm), and every target is in reach. Simulate to watch it, or Undo to take it back.",
+            None,
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_complete_and_tokens_read_short() {
+        let state = crate::state::AppState::demo();
+        let m = mention_matches("put @pat", &state);
+        assert!(m.iter().any(|(_, n)| n == "Path_10"), "{m:?}");
+        assert!(mention_matches("put path", &state).is_empty());
+        let mut s = "put @pat".to_owned();
+        complete_mention(&mut s, "Path_10");
+        assert_eq!(s, "put @Path_10 ");
+        assert_eq!(short_tokens(950), "950");
+        assert_eq!(short_tokens(12_345), "12.3k");
+        assert_eq!(short_tokens(1_050_000), "1.05M");
+    }
+}

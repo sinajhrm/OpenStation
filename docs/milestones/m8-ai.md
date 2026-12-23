@@ -1,0 +1,324 @@
+# M8 — AI assistant, MCP server and extensions
+
+**Status:** approved 2026-12-21; **stage 1 built** (station tool layer + MCP server, SC-M8-01) except a Claude Code session using the tools; **stage 2 built** (the assistant: `ai-core`, the Assistant panel, SC-M8-02) except the items noted below and the live provider check · **Depends on:** the command engine (`openstation_app::api`) and the M2–M5 vertical slices · **Blocks:** nothing
+**Read with:** [../testing.md](../testing.md) · [../quality.md](../quality.md) (security) · [../references.md](../references.md) (the verification policy covers every provider endpoint, auth flow and the MCP spec) · [../decisions.md](../decisions.md) ADR-013
+
+Goal, three parts sharing one foundation:
+
+1. **An assistant inside OpenStation** that works with any LLM provider and the usual and modern ways of signing in. It has what a harness needs: streaming, tools, context control, compaction, usage budgets and permission modes.
+2. **An MCP server for the station.** Other AI apps (Claude Desktop, Claude Code, Cursor, VS Code, Codex …) can build robot programs in it: they understand the station, preview and apply changes, and ask the user when they need input.
+3. **Users build their own features inside OpenStation.** Python extensions come first, then a source mode that changes OpenStation itself. Both live in a Developer section switched on in Preferences.
+
+## Decisions taken with the user (2026-12-21)
+
+| Question | Decision |
+|---|---|
+| How users build features | Extensions first (stage 4), then Source mode (stage 6) |
+| Extension language | Python (the user asked for the easiest option for extension authors). Extensions run in their own process and talk to OpenStation through an SDK, so a crash cannot take OpenStation down. |
+| Python runtime | Managed by OpenStation: `uv` fetches a private CPython and each extension's libraries. **The user approved the PSF licence** of the runtime (outside the MIT/Apache/BSD/ISC/Zlib list); Preferences can point to another Python. |
+| What an MCP client works on | The open window, live; with none open, a headless OpenStation on a file it names |
+| Where MCP clients connect from | This computer only: stdio, plus HTTP on 127.0.0.1 with the local-API key |
+| MCP behaviour | Fully practical (user, 2026-12-21). A request like "align the program on the table, offset it by N and write the program" must be understood end to end, and the client asks the user when input is needed. |
+| Providers | All kinds: direct APIs, company clouds, local models, gateways and any compatible endpoint |
+| Secrets | OS credential store (Windows Credential Manager, macOS Keychain, Linux Secret Service); environment variables and a token helper command also work |
+| Permissions | Modes Plan / Ask / Auto, **default Ask**. In every mode it always asks before: files outside the work folder, running code it just wrote, anything on a real controller, and going over a budget. The same rules apply to MCP clients and extensions. |
+| Data to cloud providers | Sent freely; the user's choice of provider is the decision. A per-chat log of what was sent is kept for transparency. |
+| Usage control | Token and money budgets; a dated, editable price table |
+| IT policy file | Not needed |
+| Placement | New milestone M8, worked now. The offline-first rule gains one exception: network for AI providers only when switched on. |
+
+## How it fits
+
+```
+                    ┌──────────────── openstation-app ────────────────┐
+ Assistant panel ──►│                                                 │
+ MCP clients ──────►│  station tool layer (agent)                     │
+   (stdio / HTTP)   │   tools = engine commands + station tools       │
+ Extensions ───────►│   permissions (Plan/Ask/Auto) · previews ·      │──► command engine
+   (Python process) │   questions · one undo step per change          │    (api, journal)
+                    └───────┬───────────────────────┬─────────────────┘
+                            │                       │
+                    ai-core (new crate)       mcp (new crate)
+                    providers, auth, HTTP,    JSON-RPC, MCP server
+                    streaming, context,       + client, stdio and
+                    compaction, usage         loopback HTTP
+```
+
+- **One tool layer for everyone.** The assistant, MCP clients and extensions all reach the station through the same layer, so they all get the same tools, previews, questions, permissions and undo. Every tool is an engine command, or is built from engine commands (the engine rule).
+- **New UI-agnostic crates** (ADR-013), with no rendering dependency:
+  - `ai-core`: message model, provider wire formats, authentication, the HTTP client, streaming, context accounting, compaction, usage and prices, secrets.
+  - `mcp`: JSON-RPC 2.0, both MCP spec generations, server and client, stdio and loopback HTTP transports.
+- Dependency direction is unchanged: openstation-app → ai-core, mcp.
+
+## Scope
+
+### 1. The station tool layer: understanding the station
+
+- **Overview** (a tool and a resource):
+  - robot (model, tool, base);
+  - parts and fixtures: kind, size, position in world and in the work frame, top-face height, CAD holes;
+  - work objects and frames;
+  - paths: targets, length, work object, speeds;
+  - measurements, the selection, and the units (mm, °).
+- **Find**: fuzzy search by name, kind, tag and description ("the table" ↔ a part named *Table_1*). When more than one thing fits, it asks instead of guessing.
+- **Descriptions and tags** on parts, frames and paths. This is a new optional field, saved in the `.ostation` and edited in Properties, so the AI knows what a part *is*.
+- **Describe**: one thing in detail. Planar faces with normals and areas (so "top face" is addressable), edges and loops, holes, frames.
+- **Geometric references in arguments**: `part:Table.face:top`, `frame:wobj1`, `point:x,y,z@frame`. These extend the engine's names, so one call can say "align onto the top of the table".
+- **Preview, then apply.**
+  - Every changing tool has a preview (`dry=true`) that returns what would change. The preview gets an id; `apply id=` applies exactly that preview.
+  - In Ask mode the change card appears in the window, with the same see-through 3D previews as the Move window.
+- **View**: a PNG of the 3D view (named or computed camera, highlights) returned as an image. A client can check its own work. Headless needs an offscreen render.
+- **Questions**: a missing or ambiguous value becomes a question with a small form (choice, number with arithmetic, text, pick in 3D). How it is delivered is in section 2.
+- **Workflows**: align a program to a fixture, program a plate, path from edges, check reach and fix configurations, write RAPID. They are MCP *prompts* for clients and *skills* for the assistant.
+- **A domain primer**, sent as MCP server instructions and the assistant's system prompt:
+  - units and frames (world → work object user/object frame → target);
+  - the RAPID basics, verified per references.md;
+  - the engine's conventions: preview then apply, ask when ambiguous.
+
+### 2. MCP server (this computer only)
+
+- **Transports.**
+  - `openstation-app --mcp` over stdio: the client starts it, as Claude Desktop, Claude Code, Cursor, VS Code and Codex do.
+  - `POST /mcp` on 127.0.0.1 next to the local API. It needs the key from `api.txt`, and checks the `Origin` header to stop DNS rebinding.
+  - The server is off until switched on in Preferences ▸ AI ▸ MCP.
+- **Spec generations** (verify against the spec text at implementation, per references.md):
+  - **2026-07-28**, the current one: stateless, the protocol version and client capabilities in each request's `_meta`, `server/discover`, `Mcp-Method`/`Mcp-Name` headers on HTTP, `input_required` results for questions, error codes −32020…−32022.
+  - **2025-06-18 / 2025-11-25**, for clients that still use them: `initialize` handshake, sessions over HTTP, `elicitation/create`.
+- **Open window, else headless.**
+  - With a window running and MCP on, the stdio process forwards to it, so changes appear live, one undo step each.
+  - With none, it runs headless on the station or backup file the client names, and saves on request.
+- **Questions**, in this order:
+  1. the client's own input request, if it supports one;
+  2. a question card in the open window;
+  3. the question returned as text for the model to ask.
+- **Permissions**: the modes apply per client (default Ask).
+  - In Ask mode the client's call waits while the change card is shown in the window.
+  - Headless, the approval goes through the client's input request. Failing that, the preview id is returned and the client's own tool approval is the consent to `apply`.
+- **Tools, resources, prompts.**
+  - Tools: every engine command as a typed tool (JSON Schema from its parameters, deterministic order), plus the station tools.
+  - Resources: station, paths, modules, selection, primer.
+  - Prompts: the workflows.
+- **Client setup**: Preferences ▸ AI ▸ MCP ▸ *Add to …* (Claude Code, Claude Desktop, Codex, Cursor, and Microsoft Copilot: GitHub Copilot in VS Code/CLI and Visual Studio, Windows agents) writes that client's config after asking, or shows it to paste.
+
+### 3. The assistant harness
+
+**3.1 Providers and wire formats.** Each endpoint and field is verified against the provider's documentation when it is built.
+
+| Wire format | Providers |
+|---|---|
+| Anthropic Messages | Anthropic API; Claude on AWS Bedrock, Google Vertex AI, Microsoft Foundry |
+| OpenAI Responses | OpenAI; Azure OpenAI / Foundry; Sign in with ChatGPT plan usage |
+| OpenAI Chat Completions (compatible) | Ollama, LM Studio, llama.cpp, vLLM, OpenRouter, LiteLLM, Portkey, Mistral, xAI, DeepSeek, Groq, company gateways, any compatible URL |
+| Google Gemini | Gemini API; Vertex AI |
+| AWS Bedrock Converse / ConverseStream | Every Bedrock model (binary event-stream framing) |
+
+**3.2 Authentication.**
+- **Keys and tokens**: API key (any header or query parameter), bearer token, custom headers, and a **token helper command** (its output is the token, cached for a set time; this covers company single sign-on).
+- **OAuth 2.0 authorization code + PKCE with a loopback redirect** (RFC 7636 / RFC 8252):
+  - **Sign in with ChatGPT** for plan usage. OpenAI documents it for open-source apps; OpenStation is MIT/Apache. Client registration via `dynamic_agent_client`; Responses API only. Eligibility is [UNVERIFIED] until the user signs in.
+  - **OpenRouter**.
+  - Any OIDC gateway.
+  - **Microsoft Entra ID**, with the company's own app registration (tenant and client id).
+- **OAuth device code** (RFC 8628): Entra ID and generic.
+- **AWS**: Bedrock API key; SigV4 with `~/.aws` profiles; IAM Identity Center (SSO) token cache; `credential_process`.
+- **Google**: API key (Gemini); Application Default Credentials (`gcloud auth application-default login`, refresh token) for Vertex AI. Service accounts go through the token helper, so no RSA dependency is needed.
+- **Azure**: key, Entra ID, or the Azure CLI token through the helper.
+- **Local servers**: no auth.
+- Tokens refresh before they expire. A failed sign-in says what to do.
+- **Not offered**: signing in with a Claude Free/Pro/Max subscription. Anthropic's rules reserve that for Anthropic's own apps (reported February 2026; verify the official page at implementation). Claude is reached with an API key or through Bedrock, Vertex or Foundry.
+
+**3.3 Conversation, streaming, tools.**
+- Many chats, saved per user and linked to the station file. Search, rename, fork from a message, edit and resend, export to Markdown or JSON.
+- Streaming with Stop.
+- Retries with backoff on 429, 5xx and "overloaded", honouring `Retry-After`; a fallback model; timeouts; offline detection.
+- Parallel tool calls. Tool results are capped in size; a longer result returns a handle so the rest can be fetched.
+- Images: 3D view captures and pasted pictures. Thinking and effort controls where the model has them.
+
+**3.4 Context control.**
+- A live meter split into instructions, tools, station, messages and attachments.
+- Attach things with `@name`, `@sel` or `@module:Name`; pin messages or attachments; leave a message out.
+- Deferred tool loading: a tool-search tool keeps the ~70 engine tools out of the context until needed.
+- Prompt caching where the provider has it (explicit cache breakpoints, or automatic).
+- Per-chat instructions. Context window sizes come from a dated, editable model catalogue, or from the provider's models endpoint where it reports them.
+
+**3.5 Compaction.**
+- Automatic at a set fill (default 80 %), or manual with a focus ("/compact keep the plate details").
+- The summary can use a cheaper model. The last turns and pinned items stay verbatim, and tool call/result pairs are never split.
+- A marker shows where compaction happened. The full transcript stays on disk.
+
+**3.6 Usage control.**
+- Token and money budgets per chat, day and month, per provider and in total. Warn at 80 %; stop at 100 % and ask before going on.
+- Money comes from a **price table shipped with its date and a source link per row**. Prices are verified from the providers' pricing pages when written, and the table is editable. An unknown model shows tokens, with cost "unknown".
+- Cost per message (cache reads and writes counted), daily and monthly reports, CSV export, and rate-limit headers shown.
+
+**3.7 Permissions.**
+- **Plan** reads and proposes. **Ask** (the default) reads freely and shows every change as a card: Apply, Apply all in this chat, or Skip. **Auto** applies directly, one undo step each.
+- The always-ask list holds in every mode.
+- Per-tool allow rules can be saved ("always allow `simulate`").
+
+**3.8 Harness extras** (stage 5).
+- **Skills**: Markdown files with a description, loaded when relevant. Built in: OpenStation workflows, writing extensions, source mode. The user can add their own, such as "how we program plates".
+- **Memory**: user memory and station memory, which the assistant reads and writes, visible and editable.
+- **Subagents**: read-only helpers with their own context, returning a summary. They can run in parallel, for example one checks reach while another drafts RAPID.
+- **Hooks**: station events (opened, saved, before export, simulation finished, before a tool call) run a command or an extension.
+- **MCP client**: the assistant uses other MCP servers' tools (company documents, PDM, Git), namespaced and under the same permissions.
+- **Slash commands**: `/compact`, `/clear`, `/model`, `/mode`, `/usage`, `/context`, `/skills`, `/memory`, `/export`.
+
+### 4. Extensions (Developer section, stage 4)
+
+- **What an extension is.** A Python file, or a folder with a `pyproject.toml`, in the profile's `extensions/` folder.
+  - Its libraries are declared in the standard inline block (`# /// script` … `dependencies = ["numpy"]`), and `uv` installs them into a cached environment.
+  - What it contributes is declared in code with SDK decorators (`@command`, `@panel`, `@on(...)`) and reported when the process starts.
+- **SDK** (`sdk/python/openstation`, standard library only).
+  - Reading: `station.paths()`, `station.targets(path=…)`, `station.parts()`, `station.get(name)`.
+  - Running: `station.run("…")`. Typed calls for **every engine command**, generated from the engine's specs, with editor stubs (`.pyi`).
+  - Questions: `ui.ask(...)`. Also progress, cancel and logging.
+- **Contributions.**
+  - Commands become engine commands (`x.<extension>.<name>`), so the command line, scripts, MCP clients and the assistant can call them.
+  - Ribbon buttons, right-click menu items per kind of thing, and panels. Panel fields: number with arithmetic, text, choice, check, pick in 3D (target, part, face, point), table, button.
+  - Event handlers.
+- **Process.** JSON-RPC over the extension's stdin/stdout.
+  - Started on first use and kept warm; restarted after a crash with its traceback shown.
+  - Cancel stops a hang. On Windows a Job object ends it with OpenStation.
+  - Hot reload when the file is saved.
+- **Undo and trying.** A run is **one undo step**. In Ask mode it runs on a copy of the station first; *Keep* puts the copy's result in as one undo step and *Undo* drops it. The card lists what changed and highlights it in 3D.
+- **Trust.**
+  - Station access is limited by what the extension declares (read, or read and edit), enforced at the API.
+  - Python itself can reach files and the network like any program the user runs. This is said plainly in the UI: install only extensions you trust.
+  - Code the assistant just wrote never runs without asking.
+- **Written by the assistant.** It writes the extension from a request and checks it: compiles it, lints it with `ruff` through uv, and runs its tests on a copy. Then it shows the code and the access it asks for, and installs it after the user's approval.
+- **Sharing**: export and import as one `.osext` file. Logs per extension; *Open in editor*; a debugger can attach.
+- **Offline PCs**: the managed Python and the libraries in use go into the transfer archive.
+
+### 5. Source mode (Developer section, stage 6)
+
+- Needs the OpenStation sources (repository or transfer archive), the Rust toolchain the launcher installs, and git.
+- The assistant reads, searches and edits files in the source tree, following the project's own `CLAUDE.md` and `docs/`.
+- It runs allow-listed commands: launcher build/test/clippy/fmt, and git status/diff/branch/commit. Anything else asks.
+- Work happens on a branch (`my/<feature>`) and shows as a diff. OpenStation restarts into the new build, saving and reopening the station; *Back to the official build* is one click.
+- Updating OpenStation merges the user's branches, with the assistant helping resolve conflicts.
+
+### 6. UI
+
+- **Preferences ▸ AI**:
+  - turn the assistant on;
+  - providers and accounts (add, sign in, test, remove);
+  - models and the model catalogue;
+  - budgets and prices;
+  - the default permission mode and saved allow rules;
+  - MCP (on/off, port shared with the local API, connected clients, *Add to …*);
+  - the sent-data log.
+- **Preferences ▸ Developer**: turn the Developer section on, the Python runtime (install, update, choose another), extensions, source mode.
+- **Assistant**: a dockable section (left, right, bottom or its own window).
+  - Header: provider and model, mode, context ring, cost.
+  - Messages: Markdown with code blocks (copy; RAPID opens in the Code tab), collapsible tool rows, change cards with 3D preview, question cards, compaction markers.
+  - Input: `@` mentions, `/` commands, pasted images, Stop.
+  - Footer: usage against budget.
+- **Ribbon**: an **AI** tab (Assistant, New chat, Mode, Model, Usage, MCP). A **Developer** tab when it is on (Extensions, New extension, Source mode, Logs). Extension buttons go into the tab and group they name.
+- Station, backup and `.ostation` share one window, as everywhere else.
+
+### 7. Engine commands (the engine rule)
+
+- **Assistant**: `ai.ask`, `ai.chat.new|list|open|export|delete`, `ai.model`, `ai.mode`, `ai.compact`, `ai.context`, `ai.usage`, `ai.budget`, `ai.provider.add|list|test|signin|signout|remove`, `ai.prices`.
+- **MCP**: `mcp.serve`, `mcp.mode`, `mcp.setup`. The clients that called are listed in Preferences and the status bar.
+- **Extensions**: `ext.list|new|install|uninstall|enable|disable|run|reload|export|import`.
+- **Developer**: `dev.enable`, `dev.source …`.
+- Every extension command is an engine command too.
+
+### 8. Security and privacy
+
+- **Secrets** live only in the OS credential store. They never reach settings, logs (authorization headers are redacted), station files, chats, the transfer archive, MCP clients or extensions.
+- **No network when off**: with the assistant and MCP off, OpenStation opens no network connection.
+- **The MCP HTTP endpoint** binds to the loopback address only, needs the key and checks `Origin`.
+- **Prompt injection**: tool results from backups, files, RAPID comments and other MCP servers are data. The always-ask list and the modes keep high-impact actions behind the user.
+- **Real controllers** (M6, later): always ask, never Auto.
+- **Data sent**: freely, by the user's decision. The per-chat sent-data log shows what went where. Each provider is labelled *local* or *cloud*.
+
+### 9. Dependencies (planned; each justified in decisions.md when added)
+
+- `serde` + `serde_json` (MIT/Apache), direct in the new crates: provider and MCP JSON is deep and varied.
+- **HTTPS on Windows**: WinHTTP through the existing `windows-sys`, with no new crate. The system proxy (PAC/WPAD), authenticated company proxies and the company's root certificates work as they do in the browser.
+- **HTTPS on macOS/Linux**: `ureq` + `rustls` + `rustls-platform-verifier` (MIT/Apache/ISC; `ring` is Apache-2.0 AND ISC and needs the C compiler those systems have).
+- **Secrets**: Windows Credential Manager through `windows-sys`; `keyring` (MIT/Apache) for macOS and Linux.
+- **Not linked**: `uv` (MIT/Apache), downloaded by the launcher like the other build tools; the Python runtime (PSF, approved).
+- **Avoided**:
+  - `tokio` and the `rmcp` SDK: OpenStation runs on std threads (`jobs.rs`), and an own MCP layer keeps both spec generations.
+  - Markdown crates: a small renderer is enough.
+  - Tokenizer data: counts come from the providers' usage numbers and count endpoints, estimated until the first reply.
+
+## Stages (order: what can be verified without anyone's keys comes first)
+
+1. **Station tool layer + MCP server.** Verifiable on this PC with a scripted client and with Claude Code as a real client.
+2. **`ai-core` + the assistant**: Anthropic, OpenAI (Responses and compatible), Gemini; key, helper and OS store; streaming, tools, modes, cards, context meter, compaction, usage.
+3. **Authentication breadth and the company clouds**: PKCE loopback (ChatGPT, OpenRouter, OIDC, Entra ID), device code, AWS (SigV4, SSO, Bedrock Converse), Google ADC (Vertex), Azure.
+4. **Extensions**: managed Python, SDK, contributions, copy-then-keep, assistant authoring, sharing.
+5. **Harness extras**: skills, memory, subagents, hooks, MCP client, chat history.
+6. **Source mode.**
+
+Each stage ends shippable, with its own E2E scenarios (SC-M8-xx), DoD, docs and a commit.
+
+## Acceptance (approved by the user 2026-12-21)
+
+**Stage 1: MCP server**
+- [x] **Transports and versions.** *(done 2026-12-21, SC-M8-01)* `--mcp` (stdio) and `POST /mcp` (127.0.0.1, key, `Origin` checked) answer both spec generations: 2026-07-28 (`server/discover`, version per request) and 2025-06-18 / 2025-11-25 (`initialize`). An unsupported version gets the spec's error. Conformance tests with a scripted client for each generation, over stdio and HTTP.
+- [x] **Tools, resources, prompts.** *(done 2026-12-21; `view` needs the window: headless has no renderer yet)* Every engine command is a typed tool, in deterministic order. The station tools (overview, find, describe, view, preview/apply, simulate, reach check, RAPID read/check/write), resources and prompts exist.
+- [x] **The worked example, through MCP calls only** *(done 2026-12-21: demo station and the sample backup)*, on the sample station and on a backup: "align ‹path› onto the top of ‹part›, offset it +50 mm in Z of that part's frame, and give me the RAPID".
+  - Find resolves the part; an ambiguous name becomes a question.
+  - The preview shows what moves; apply is one undo step.
+  - The RAPID checks clean, the simulation runs and reach is reported.
+  - Covered by an E2E test with the scripted client.
+- [x] **Questions.** *(done 2026-12-21; earlier answers travel in a signed `requestState`)* A missing or ambiguous value comes back as an input request (`input_required` in 2026-07-28, `elicitation/create` in 2025). A client with neither gets the question in the open window, or as text when there is no window. All three are tested.
+- [x] **Window and headless.** *(done 2026-12-21: cards screenshot-verified; live bridge to a window checked with a real `--mcp` process)* With the window open and MCP on, changes appear live, and Ask mode shows the card in the window before applying. With no window, the stdio server runs headless on a named file and saves on request. Both are tested.
+- [ ] **Live check** with Claude Code on this PC as the client, with screenshots of the window during the run. *(2026-12-21: with the user's OK, registered in Claude Code's user settings (`claude mcp add --scope user`). The registered command answered a 2026-07-28 client (`server/discover`, 76 tools, approval asked, `overview`). Claude Code's own health check was skipped because the CLI does not trust the project folder. A session using the tools is still to be run.)*
+- [x] **Client setup** *(done 2026-12-21: Claude Code (its own command), Claude Desktop, Codex, Cursor (shown only), and a Microsoft Copilot section — GitHub Copilot in VS Code/CLI and in Visual Studio, Windows agents through `odr.exe` with an MCPB manifest (Microsoft 365 Copilot / Copilot Studio not offered: internet servers only); writing into real user files and ODR registration [UNVERIFIED])*: *Add to …* writes the config after asking, or shows it to paste.
+
+**Stage 2: assistant**
+- [ ] **Wire formats.** Anthropic Messages, OpenAI Responses and Chat Completions, and Gemini are tested against representative responses from the providers' documentation: text, streaming, parallel tool calls, images, usage including cache, errors, rate limits. Bedrock Converse, Azure and Vertex follow in stage 3. *(2026-12-21: all four built and tested for text, streaming, a tool call, images, usage with cache, and errors; rate limits and retries in the client. Parallel tool calls are tested only for Anthropic (end to end through the session); the other three decoders handle several calls, but no test covers it yet.)*
+- [ ] **Chat.** Streaming with Stop, retries with backoff (`Retry-After` honoured), a fallback model. Tools go through the tool layer. Plan/Ask/Auto with change cards and 3D previews; the always-ask list holds in every mode. *(2026-12-21: done, and screenshot-verified in the window with a scripted provider, except the fallback model: only Anthropic's server-side `fallbacks` is sent. There is no fallback for the other providers yet.)*
+- [ ] **Context.** Meter by part, `@` attachments, pins, leaving a message out, tool search, prompt caching where supported. *(2026-12-21: done except tool search. The small tool set (`command` with `help`) stands in for models with little context. Prompt caching: Anthropic's top-level `cache_control`; OpenAI and Gemini cache by themselves.)*
+- [x] **Compaction.** Automatic at the set fill and manual with a focus. Tool pairs stay intact; pinned items and the last turns stay verbatim; the full transcript stays on disk. Tested on long synthetic chats with a mock provider. *(done 2026-12-21: a 30-round chat summarized several times with every tool pair intact; manual compaction with a focus; pins and the last two requests with their answers kept word for word.)*
+- [ ] **Usage.** Token and money budgets per chat, day and month, per provider and in total. Warn at 80 %, stop at 100 % and ask. A dated, editable price table with sources; cost per message; CSV. *(2026-12-21: done except budgets per provider (the totals only), and a cost shown per message: each turn's cost is in the ledger and its CSV, while the chat shows its total.)*
+- [ ] **Live check** with at least one cloud provider and one local model. [UNVERIFIED] until the user supplies a key and a local server.
+
+**Stage 3: authentication**
+- [ ] **Flows.** API key, bearer, custom headers, token helper, authorization code + PKCE loopback (ChatGPT, OpenRouter, OIDC, Entra ID), device code, AWS (Bedrock key, SigV4 profiles, SSO, `credential_process`), Google ADC, Azure CLI.
+  - SigV4 and PKCE are checked against the published test vectors.
+  - The flows are tested against a mock authorization server.
+  - Tokens refresh before they expire.
+- [ ] **No secret leaks.** A test plants a secret and finds it in none of: settings, logs, station files, chats, the transfer archive.
+
+**Stage 4: extensions**
+- [ ] **Setup.** The Developer section is switched on in Preferences. The managed Python installs on first use, and offline from the transfer archive.
+- [ ] **Contributions.** One Python extension adds:
+  - a command, callable from the command line, scripts, MCP and the assistant;
+  - a ribbon button;
+  - a menu item;
+  - a panel, including picking in 3D;
+  - an event handler.
+  It hot-reloads on save. A crash shows the traceback and leaves OpenStation running; Cancel stops a hang.
+- [ ] **Undo and trying.** A run is one undo step. In Ask mode it runs on a copy, and Keep/Undo shows what changed.
+- [ ] **SDK.** Every engine command is callable from Python with editor stubs. The SDK has its own tests.
+- [ ] **Assistant authoring.** The assistant writes, checks and tests an extension, then installs it after approval. Export and import work as one file.
+
+**Stage 5: harness extras**
+- [ ] Skills, memory, subagents, hooks, the MCP client, slash commands, and chat history (search, fork, export), each with tests.
+
+**Stage 6: source mode**
+- [ ] With the sources and the toolchain present, the assistant changes OpenStation's code on a branch, builds, tests and lints it with the launcher, and restarts into it. One click goes back to the official build.
+
+**Everywhere**
+- [ ] Every feature has its engine command.
+- [ ] With the assistant and MCP off, OpenStation opens no network connection (tested).
+- [ ] DoD per CLAUDE.md for every stage.
+
+## Verification limits
+
+- **Real providers**: calls need the user's keys or accounts. Each provider is [UNVERIFIED] live until it has been used once; fixture tests are not live tests. The same goes for Sign in with ChatGPT eligibility, Entra ID with a company tenant, AWS SSO and Vertex.
+- **Real MCP clients other than Claude Code** (Claude Desktop, Cursor, VS Code, Codex) are [UNVERIFIED] until tried.
+- **macOS/Linux** (the HTTPS backend and secret store) are [UNVERIFIED] until built there, as everything else on those systems is.
+
+## Sources (research 2026-12-21)
+
+- MCP changelog 2026-07-28: https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2026-07-28/changelog.mdx
+- Sign in with ChatGPT: https://developers.openai.com/siwc/quickstart · https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+- Claude subscription sign-in in third-party apps (reported): https://winbuzzer.com/2026/02/19/anthropic-bans-claude-subscription-oauth-in-third-party-apps-xcxwbn/ — confirm on Anthropic's own legal and compliance page before writing the UI text.

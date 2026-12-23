@@ -1,0 +1,17 @@
+# M7 — Backups & Portability
+
+**Status:** slices done (2026-12-04, extended since) — `backup` crate (SHA-256 manifests, verify and restore with tamper naming), program package export, the controller-backup loop (open, edit, simulate and write back RobotWare 6 backups); open: the north-star restore E2E, the tamper acceptance test linked to this box, a controller restoring an edited backup [UNVERIFIED] (A29), the MOC base frame (A32) — see [../roadmap.md](../roadmap.md) · **Depends on:** M4, M6 · **Blocks:** release
+**Read with:** [../north-star.md](../north-star.md) · [../testing.md](../testing.md) · [../quality.md](../quality.md) (security: archive hardening)
+
+Goal: the user's "downloadable backups usable on other controllers".
+
+## Scope
+
+- **Station backup:** a single versioned archive — station JSON, geometry (content-hashed), RAPID modules, controller settings, manifest with SHA-256 per file. Create / verify / restore; restore is atomic (complete or untouched, never half-applied).
+- **Controller transfer package:** export the RAPID modules in the disk layout a real controller accepts for upload via RWS (the path already E2E-tested in [m6-controller-comms.md](m6-controller-comms.md)), plus a full OpenStation archive for other OpenStation instances.
+- **Honesty boundary — important:** do NOT claim to produce a bit-perfect RobotWare `.backup`; that requires real hardware to validate. Produce the verifiable artifacts above and document exactly what is and is not included in the user guide.
+
+## Acceptance
+
+- [ ] E2E: backup → wipe workspace → restore → run the north-star demo ([../north-star.md](../north-star.md)) → execution log is hash-identical to the pre-backup run.
+- [ ] A tampered archive (one flipped byte) is detected and rejected with a precise message.
