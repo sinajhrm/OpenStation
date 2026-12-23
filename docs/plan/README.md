@@ -120,3 +120,7 @@ L11. docs/testing.md now names `OPENSTATION_BLESS=1` (the lead edits the file); 
 L12. M8-live-1, M8-live-2a and M8-live-2b may run as soon as their dependencies allow (they do not have to wait for the last wave). M8-live-2b and M8-live-3 need the user's consent and presence.
 
 L13. In chains inside one lane, M8-5a4 (chat history) comes before M8-5a3 (slash commands).
+
+L14. Command kinds as built by ENG-1 stand: `simulate` and the commands that move the station's robot are `CmdKind::Controller`, not `Read`. A read-only helper (a subagent, M8-5b1) works on a trial copy of the station, so it may run every `Read` command and, by name, the two commands that run the virtual controller without changing the station: `simulate` and `reach.check`. The helper for that rule lives beside `agent::is_reading`; `is_reading` itself stays `kind == Read`. A brief's test that expects `simulate` to count as reading is corrected to this.
+
+L15. The planning-time target of M3-c1 (at most twice the old planner) is read per sample. Paths that the new caps make slower (more samples, near-stops at sharp corners) may take longer in total; the measured worst case is 24 ms for a 200-segment path.

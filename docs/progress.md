@@ -14,6 +14,142 @@
 
 ## Log
 
+### Session 2026-12-23 (b) — wave 1 of the completion plan: 16 packages
+
+Request: build the first wave of packages from [plan/packages.tsv](plan/packages.tsv). Each package was built in its own checkout, reviewed by a second agent and fixed; its one commit is on `main` (16 commits after `499353d`). What each decided and assumed: decisions.md, "Wave 1 of the completion plan — 2026-12-23".
+
+- **Done:**
+  - **Engine (ENG-1):** every engine command declares its kind (`api::CmdKind`: Read, Edit, Setting, File, Controller); `agent::always_asks`, `is_reading` and `tried_on_copy` follow from it instead of lists of names. Nothing a user or an AI client sees changes. Five new tests, each shown to fail with a wrong kind.
+  - **M1, RAPID toolchain:**
+    - M1-a1: the public span stripper `rapid_core::ast::normalize`; the caret line of `Diagnostic::render` fixed for tabs and wide characters; every diagnostic of every stage checked for its span and caret over the whole corpus; the invalid files' diagnostics pinned in `tests/golden/invalid-diagnostics.txt`; `whole_corpus_round_trips` over valid and invalid files (its reading waits for the user's OK); the `\Continue` message made independent of formatting (it broke the round trip on corpus file 108).
+    - M1-a4: builtin argument checks for RobotWare 6 up to 6.16.04, from the instructions manual's Syntax blocks: one generated table of 500 signatures (88 blocks skipped, each with a reason), the generator and a script that runs the manual's own examples, corpus files 109 to 116, and `valid_corpus_passes_rw6_builtin_signatures`.
+  - **M2, 3D station:**
+    - M2-a1: Vertex and Edge-midpoint snaps take the outlined face, not the triangle under the pointer (`AppState::snap_hit`; four tests).
+    - M2-a2: display modes through the engine: one render plan, `display.set|global|list|show-only`, `object.hide|show` as undo steps, all six choices in the ribbon and a new View menu, every selected part, `id:<n>` in `objects=`, display changes on the AI change cards. 33 new tests.
+    - M2-c1: STEP complex-instance accessors and the NURBS core (knots, basis functions, rational evaluation, closure and poles, nearest point). 18 new tests.
+    - M2-c2: STEP edges on B-spline curves, polylines, intersection and bounded surface curves; the round-edge note; the `HoleStyle::SplineRims` sample. Six new tests.
+    - M2-d1: the robot catalog in `station_model::robots` (six robots, every number with its page), `RobotModel::from_description`, inverse kinematics on axes whose range goes beyond ±180°.
+    - M2-d2: approximate link shells generated from the description, as convex pieces and merged per link. 11 new tests.
+  - **M3, kinematics and motion:**
+    - M3-a1: the acceptance proptest `crates/kine/tests/ik_conf.rs` (ten tests, 4096 cases per property, every catalogue robot, a tool, a far seed).
+    - M3-c1: planner limits: samples on the real line, arc or corner curve; local speed caps (axis speeds on a check grid, curvature, change of the reorientation rate); one acceleration budget shared with the turn; `Segment::accel_scale`; the per-move "held back by joint speed" note; a zone on a straight reversal planned as a stop (A-M3-13).
+    - M3-c2: reorientation zones (`pzone_ori`, `zone_ori` decoded and validated), a smooth turn of the tool inside them, the "almost no movement" rule, and the angular-acceleration budget as a sum (A-M3-2 corrected).
+  - **M6, controller communication (library only):**
+    - M6-a1a: in `controller-comms`, private hashes and base64, form and path spelling, the XHTML reader, `RwsError` with the messages a user will see, and the return-code table.
+    - M6-a1b: HTTP/1.1 over a kept connection (`TcpTransport`), digest sign-in (and Basic over HTTPS only), cookies, `Session`, and every socket opened in `net.rs` behind a `Gate`.
+  - **M8, assistant groundwork (library only):**
+    - M8-3b-1: `ai-core` crate-private hashes, CRC-32 and base64; public `timefmt`; `http::form_urlencode`. 18 new tests.
+    - M8-5b3a: `mcp::client` over stdio: which spec generation a server speaks, the 2025 handshake, tools, input-required rounds, cancel on time-out or Stop, a writer thread. 30 new tests.
+  - **Boxes ticked:** M1 "Entire corpus passes; every diagnostic carries a span and caret snippet."; M3 "Proptest: … honoring the requested configuration." The M1 round-trip box stays open: met under a stated reading, pending the user's OK.
+  - Every package showed that its new tests can fail, by breaking the code on purpose and running them. Each package's full notes (test lists, those mutations, its own test output) stay in git history: `git show <package commit>:docs/plan/notes/<id>.md`.
+- **Stubbed (honest):**
+  - M3-c1: the speed budget on a hairpin zig-zag is 2.55 times the old planning time in release, over the "at most 2 times" target. It needs a decision (table below).
+  - M3-c1: the whole path is still slowed in two cases the 0.5 mm grid cannot follow: a pass closer than about 0.1° to the wrist singularity, and a line that jumps to another configuration (seed 71). The run log now shows it on every move; refusing the jump or refining the grid is a behaviour decision for a later package.
+  - M2-c1 / M2-c2: faces on B-spline surfaces are still skipped and listed (M2-c3). Open for M2-c3: the vertex-on-curve tolerance, and a closed edge on a curve whose ends miss each other is drawn from the curve's start, not from its vertex (left open on purpose).
+  - M2-a2: Delete still names parts by plain name (two parts of one name are both deleted); the AI change snapshot's pose maps are still keyed by name alone.
+  - M2-d1 / M2-d2: nothing in the window yet; the app draws its hand-made IRB 4600 shells until M2-d3.
+  - M6, M8-3b-1, M8-5b3a: libraries with no caller in the app yet; nothing reaches a controller, a sign-in or an outside MCP server.
+  - M3-a1: the follow-up for singular postures (accept either value of a `cfx` bit the posture leaves undefined) is open and unowned.
+  - E2E still owed: SC-M2-13 (M2-a3), SC-M3-10 and SC-M3-11 (M3-c7), SC-M1-01 (M1-a6), SC-M2-21 (M2-d3), SC-M8-08 (M8-5b4a, M8-5b4b).
+  - Known, from before this wave: `cargo doc -p station-model` prints two warnings (`curves.rs` l. 52, `scene.rs` l. 172).
+- **[UNVERIFIED]:**
+  - The push and the CI run on Windows, Linux and macOS: pending the first push. macOS and Linux have never compiled this code. No package ran the cross-target clippy of D9.
+  - Real controllers: that RWS shapes hold on RobotWare 6.10 (R1), the form and path spelling (R13), the digest challenge (R3), the cookie alone keeping the session (R4), a 503 inside a session (R19), the bytes of a password outside ASCII; Basic sign-in on OmniCore (M6-a4).
+  - A-M3-1, A-M3-2, A-M3-3 and A-M3-13 against controller traces; A17 on a controller; A14, A16, A17 and A25 for every catalog robot; A41.
+  - A-sig and A-sig-modes: supported by the run on the private programs below, not retired (no controller asked).
+  - M2-a2's window controls clicked by a pointer (ribbon list, View menu, the Properties mode list, Visible box and colour picker, the Browser's box, right-click Display and Show only, the multi-selection's buttons): only the opacity drag, `--demo-menu hide`, the local API and `--exec` were run, by the package (screenshots not committed). That `build_frame` follows a display change is shown by screenshots only (M2-a5 writes the test).
+  - The generated robot shapes have not been looked at in 3D (M2-d3 is the first look).
+  - `StdioConn::from_child` with a real process; real third-party MCP servers.
+  - M3-c2's random-path tables were measured before its last fix for arcs and not run again.
+  - The user guide's wording for the builtin argument checks is to be confirmed against the window with M1-a6 (SC-M1-01).
+  - The M3-c1 commit message quotes "near-singular chain at v200: 29.252 s -> 7.283 s" and "96 fixed-seed blended paths: 81 / 89 / 23". They came from a first harness whose generator was not kept and cannot be reproduced; the reproducible record is the one below.
+- **Measurement records** (measured by the packages in their own lanes, not at integration; kept here as the notes asked):
+  - **Random blended paths (M3-c1, M3-c2).** Generator, one case per seed:
+    - SplitMix64 with the seed as its state: `state += 0x9E3779B97F4A7C15; z = state; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) * 0x94D049BB133111EB; next = z ^ (z >> 31)` (wrapping). `unit = (next >> 11) / 2^53`, `range(lo, hi) = lo + (hi - lo) * unit`, `pick(n) = next mod n`.
+    - A pose takes six draws in this order: x in [900, 1700], y in [-600, 600], z in [700, 1500] mm, a tilt direction in [0, 2 pi), a tilt in [0, 30°], a spin in [-90°, 90°]; orientation = Ry(pi) * R((cos dir, sin dir, 0), tilt) * Rz(spin).
+    - A case: `2 + pick(4)` segments; the start pose; then per segment, in this order: the end pose; the speed `pick(12)` of 50, 100, 150, 200, 300, 400, 500, 600, 800, 1000, 1500, 2000 mm/s (500°/s); the zone `pick(7)` of fine, 1, 5, 10, 20, 50, 100 mm (the last segment is always fine); an arc when `pick(4) == 0`, and then two more draws: an offset in [30, 150] mm and an angle in [0, 2 pi). The circle point is the chord midpoint plus `offset * (cos(angle) * u + sin(angle) * w)` with `c` the chord direction, `u = normalize(c x X)` (`c x Y` when `|c.x| >= 0.9`) and `w = c x u`; its orientation is halfway between the two ends.
+    - Tool (0, 0, 200) mm, 4 ms samples, default planner options, start joints = the solution nearest `[0, 0.3, -0.2, 0, 0.6, 0]` for the first pose. Assertions as numbered in the brief (m3-tests-motion.md, section 3), on FK of the samples; the active segment of a sample pair comes from `seg_end_times`, and a pair that straddles an apex is checked against the larger of the two programmed speeds. A scratch harness, not committed; M3-a3 writes the committed test.
+  - **M3-c1, seeds 1 to 96, before (`499353d`) and after** (all 96 planned on both):
+
+    | Assertion | Before: failing seeds | After: failing seeds |
+    |---|---|---|
+    | 1. TCP speed <= 1.01 x programmed | 77 (worst 1.208 x): 2-3, 5-8, 11-12, 14-19, 21-27, 29-31, 34-42, 44-50, 52-59, 62-63, 65-66, 68-70, 72-80, 82, 84, 86-96 | none (worst 1.000 x) |
+    | 2. Reorientation speed <= 1.01 x programmed | none (worst 0.839 x) | none (worst 0.772 x) |
+    | 3. Axis speed <= limit | none (worst 1.000 x) | none (worst 1.000 x) |
+    | 5. TCP acceleration <= 1.10 x planning | 90 (worst 30.4 x): all but 4, 59, 60, 71, 76, 81 | none (worst 1.000 x) |
+    | 5. TCP acceleration <= 49 m/s² | 34 (worst 9.31 x): 1, 8, 17, 21, 23, 25, 28, 30, 32-33, 36, 41-42, 46-47, 50-51, 53, 61, 67-69, 72-74, 77, 83, 87-89, 91-94 | none (worst 0.306 x) |
+    | 6. Angular acceleration <= 1.15 x planning | 93 (worst 61.9 x): all but 55, 59, 71 | 77 (worst 4.89 x): 2-8, 10-19, 21-27, 29-32, 34-35, 38-48, 50-54, 56-58, 60, 62, 64-65, 68-70, 72-77, 79-82, 85-93, 95-96 |
+    | 7. Endpoints | 5: 16, 71, 72, 85, 87 | 6: 16, 71, 72, 85, 87, 92 |
+    | (whole-path stretch <= 1.001) | 8 (worst 240.07): 4, 10, 13, 43, 60, 64, 71, 81 | 1 (240.00): 71 |
+
+    For M3-a3: assertion 6 needed M3-c2 (below). Assertion 7 fails on both versions, always the same way: a fly-by point came within 0.2 of its zone radius; M3-a3 settles whether the strategy or the bound changes. Seed 71 is the jump to another configuration; it passes assertion 3 only because the whole path is slowed 240 times.
+  - **M3-c1, single cases** (IRB 4600-40/2.55, 4 ms samples, accelerations read from three consecutive samples):
+
+    | Case | Before | After |
+    |---|---|---|
+    | Fine MoveL from rest, v1000 | 1.468 x planning acceleration | 1.000 x |
+    | 90° z10 corner at v2000 | 16.36 x (245 404 mm/s²) | 1.000 x |
+    | v1000 into v100 through z50: speed after the apex | 105.5 mm/s | 100.0 mm/s |
+    | z50 corner between two v200 moves: peak speed | 210.95 mm/s | 200.00 mm/s |
+    | The SC-M3-10 chain at v1000 | 14.948 s, stretch 10.256, A at 97.5 mm/s | 2.064 s, stretch 1.000, A at 1000.0 mm/s |
+    | Out, back and out on one 100 mm line, z100 at both turns, tool turned 0.35 rad between the ends | whole-path stretch 13.9 | stretch 1.000, three full moves |
+
+    The SC-M3-10 chain: posture `[-0.5, 0, -0.2, 2.6, 0.5°, 0.2]` rad, B 200 mm along world x through it, A and C 600 mm along world +y, one tool orientation, z10. Its virtual-controller log reads `MoveL pA: 0.663 s (t=2.063 s), fly-by`, `MoveL pB: 0.738 s (t=2.800 s), fly-by, held back by joint speed +0.48 s`, `MoveL pC: 0.663 s (t=3.463 s)`.
+  - **M3-c1, the whole path still slowed:** of 14 148 near-singular plans (the 4 716 chains of the recipe scan, each at v1000, v1500 and v2000), the 12 213 that stay 0.1° or more from the singularity have a stretch of at most 1.0059 in 12 168 cases and more than 1.1 in 45 (worst 262; the six looked at all jump to another configuration where axis 4 reaches the end of its range); of the 1 935 that pass closer than 0.1°, 597 are stretched by more than 1.01 (worst 252).
+  - **M3-c1, speed budget** (`plan_path`, release, best of 40 runs, two runs agreeing within 3 %; debug in brackets, best of 5; tool0, flange along world +x, 4 ms samples):
+
+    | Case | Before | After | Ratio (release) |
+    |---|---|---|---|
+    | Hairpin zig-zag: 200 segments of 40.3 mm (x 1300, y from -500 in 5 mm steps, z 1300 / 1340), z10, v500 | 9.50 ms, 2348 samples [41.7 ms] | 24.2 ms, 4620 samples [108.8 ms] | 2.55 (per sample 5.25 against 4.05 µs: 1.30) |
+    | Square wave: 200 segments, 100 mm up or down then 10 mm sideways, z10, v500 | 20.3 ms, 5280 samples [90.1 ms] | 34.9 ms, 6411 samples [153.6 ms] | 1.72 |
+    | 1000 mm line, v1000 | 1.08 ms [4.60 ms] | 1.82 ms [7.88 ms] | 1.69 |
+    | 1000 mm line, v100 | 8.36 ms [35.6 ms] | 9.16 ms [39.8 ms] | 1.10 |
+    | Virtual-controller test suite | 0.05 s (41 tests) | 0.05 s (43 tests) | 1.0 |
+
+    Where the hairpin's 25 ms go (release, one run with timers): curve and grid 1.0 ms, reorientation rates 0.95 ms, joint checks 4.7 ms (1200 solves), caps and the two passes 1.0 ms, samples 16.9 ms (4620 solves), the rest 0.4 ms. The path lasts 18.5 s where it lasted 9.4 s, because each hairpin now nearly stops. A check spacing of 16 mm in place of 8 mm saved about 3 % at most, so it stays at 8 mm. With it, 200 seeded fast paths (the generator above with speeds 2000, 3000, 5000 and 7000 mm/s, seeds 1 to 200) keep the leftover stretch within 1.001 and the busiest axis at 0.999999 of its limit, seed 71 aside.
+  - **M3-c2, the same generator** (release; "Before" is M3-c1):
+
+    | 96 paths, seeds 1 to 96 | Before | After, zones as position zones | After, full zone rows |
+    |---|---|---|---|
+    | 6. Angular acceleration <= 1.15 x planning | 77 fail, worst 4.892 x | none, worst 1.000 x | none, worst 1.000 x |
+    | 1. TCP speed <= 1.01 x programmed | none, worst 1.000 x | none, worst 1.000 x | none, worst 1.000 x |
+    | 2. Reorientation speed <= 1.01 x programmed | none, worst 0.772 x | none, worst 0.771 x | none, worst 0.771 x |
+    | 3. Axis speed <= limit | none, worst 1.000 x | none, worst 1.000 x | none, worst 1.000 x |
+    | 5. TCP acceleration <= 1.10 x planning | none, worst 1.000 x | none, worst 1.000 x | none, worst 1.000 x |
+    | 5. TCP acceleration <= 49 m/s² | none, worst 0.306 x | none, worst 0.306 x | none, worst 0.306 x |
+    | Whole-path stretch <= 1.001 | seed 71 (240.0) | seed 71 (240.0) | seed 71 (240.0) |
+    | Total path time | 5 462.7 s | 5 456.0 s | 5 456.5 s |
+    | Planning time for the 96 paths (two runs) | 1.13 to 1.15 s | 1.19 to 1.21 s | 1.17 to 1.22 s |
+
+    | 1000 paths, seeds 1 to 1000 | Before | After, full zone rows |
+    |---|---|---|
+    | Planned | 998 (seeds 377 and 674: no in-limit configuration) | 998 (the same two) |
+    | 6. Angular acceleration <= 1.15 x planning | 721 fail, worst 5.985 x | none, worst 1.000 x |
+    | 1, 2, 3, 5 | none fail | none fail |
+    | Whole-path stretch <= 1.001 | seeds 71, 256, 269 | seeds 71, 256, 269 |
+    | Total path time | 22 120.9 s | 21 834.9 s |
+    | Planning time (one run each) | 10.7 s | 10.8 s (11.8 s in the run with zones as position zones) |
+
+    The "before" column reproduces M3-c1's 77 failing seeds (worst 4.89) and seed 71, so the generator is the same. With the blend alone and the angular budget still a circle, assertion 6 failed on 46 (position zones) and 42 (full rows) of the 96 paths, worst 1.39 and 1.40 times; that led to the summed budget. Both tables were measured before the fix that counts the angle of an arc as the turn the tool performs, and were not run again: every MoveL is unchanged by it, and it can only make a MoveC's `zone_ori` share the same or smaller.
+  - **Other figures the packages measured:**
+    - M1-a1 (`--nocapture`, before M1-a4): `round-trip: complete 88, recovered 13, lex-error 6 (files x targets)`; `round-trip: 100 files, 94 lex clean, 6 with a lexical error`; `diagnostics: 71 checked over 107 files x targets (53 of them invalid files)`. After M1-a4's eight files: `round-trip: complete 96, recovered 13, lex-error 6 (files x targets)`; `round-trip: 108 files, 102 lex clean, 6 with a lexical error`; `builtin signatures: 96 checked, 0 without a module (files x targets)`.
+    - M1-a4 generator: `blocks: 588 rows: 500 skipped: 88 (data-type blocks left out: 8; Syntax headings outside a catalog section: 3)`, byte-identical on a second run; the manual's 1,205 example statements gave 1,104 files with `0 error(s)` and one "syntax p." diagnostic (`SetupCyclicBool m1, 5;`, which the manual calls wrong).
+    - M3-a1 soak (`PROPTEST_CASES=100000`, debug): `test result: ok. 10 passed; 0 failed; … finished in 59.10s`. M2-d1's two IK round-trip proptests at 200 000 cases each: `test result: ok. 2 passed; 0 failed; … finished in 9.48s`.
+    - M2-c1, debug build: 8 000 inversions of points 1e-6 mm off a bicubic patch took 0.235 s, against 2.75 s with the look-around forced on for every one. M2-c2, debug build, one run: the plate with spline rims read in 51 ms (1 052 triangles), the same plate with circle rims in 23 ms (652 triangles).
+- **How to run what exists (verified at integration, 2026-12-23, on the integrated `main`, Windows, `x86_64-pc-windows-msvc`):**
+  - `cargo fmt --all --check`: clean (exit 0).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: clean (exit 0).
+  - `cargo test --workspace`: 1113 passed, 0 failed, 0 ignored, 44 suites (806 before this wave).
+  - The RAPID checker for RobotWare 6.10.01 over the private real programs (counts only): 18 files in two samples, 0 errors, 0 warnings, 0 format failures, and no line from the new builtin-argument check.
+  - `openstation.cmd smoke` passed ("smoke: window opened and closed cleanly") and `doctor` was all ok, on the integrated `main`.
+  - Not yet run: the push and CI on Windows, Linux and macOS (pending the first push).
+  - To try (run by the packages in their lanes, not at integration): `cargo run -p rapid-core --example rapid_check -- --robotware 6.10.01 crates/rapid-core/tests/corpus/invalid/109-rw6-movel-id-before-topoint.mod` prints the MoveL order error ending "(kernel §3.11; instructions manual 3HAC050917-001 rev AC, syntax p. 466)" with its caret line, then `TOTAL files=1 errors=1 warnings=0 format_failures=0`; `openstation-app --exec "station.new name=Demo; shape kind=box size=300,200,10 at=1450,-100,720; select objects=Box*; display.set mode=points opacity=0.5 color=ff8800; display.global mode=wireframe; display.list objects=@all"` prints the display of the box; after a change to an invalid corpus file or a message, `OPENSTATION_BLESS=1 cargo test -p rapid-core --test diagnostics` re-blesses the snapshot (read the diff and say why).
+- **Next:**
+  - The user's answers: the quiet side of the reorientation zone (decisions.md, A-M3-3 item 5); the reading of the round-trip box (M1); the hairpin speed budget (M3-c1); whether the IRB 1200 specification may be treated like the manuals on file, and whether the cell has an IRC5 Compact (M2-d1).
+  - Before M8-5b1: settle whether `simulate` is reading (ENG-1's brief against `m8-s5-extras.md`).
+  - The first push and CI on the three systems; the cross-target clippy of D9.
+  - The next ready packages in `plan/packages.tsv`, among them the ones these notes hand work to: M2-a3 (SC-M2-13), M2-c3 (B-spline faces), M2-d3 (robots in the window, SC-M2-21), M3-a3 (the blended-path property test), M3-c7 (SC-M3-10, SC-M3-11), M1-a6 (SC-M1-01), M6-a2 (the typed RWS client).
+
 ### Session 2026-12-23 — the plan to finish every milestone, research briefs, publication
 
 Request: plan what is left and how to do it, research the best approach with as many agents as needed, then build it. During the session the user also gave a GitHub repository for CI.

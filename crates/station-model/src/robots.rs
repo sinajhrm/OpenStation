@@ -623,8 +623,7 @@ pub fn find(key: &str) -> Option<&'static RobotDescription> {
 /// so at most one name fits a line that names one robot; the longest-name
 /// rule is what keeps the answer right when a later entry's name contains
 /// an earlier one's.
-// ASSUMPTION: A41 (number allocated when the entry reaches
-// docs/decisions.md) - backups seen so far name the IRB 4600-40/2.55 by its
+// ASSUMPTION: A41 (docs/decisions.md) - backups seen so far name the IRB 4600-40/2.55 by its
 // product-specification designation followed by a revision suffix. That
 // other robots appear the same way is not verified; a line that matches
 // nothing is reported as an unknown robot, never guessed.

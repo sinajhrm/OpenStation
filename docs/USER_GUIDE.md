@@ -162,7 +162,8 @@ controller, and keep restorable backups. See `docs/charter.md` for scope.
   right-drag still pans) and opens its menu:
   - a part: Move / Rotate / Scale, Fit selected, **Display** (its own
     mode), **Hide**, **Show only this** (keeps the robot and work
-    objects), Delete;
+    objects), Delete; Display, Hide and Show only act on every selected
+    part when the part you clicked is one of them;
   - a station target: Move / Rotate, **Move the robot here**, Fit
     selected, Delete;
   - a backup's target or work object: Move / Rotate, Fit selected;
@@ -555,6 +556,27 @@ you type:
   `edit.move_window`; `ui.` in front when a command has the same name).
 - Every command that changes something is one undo step.
 
+**How parts are drawn** (display commands):
+
+| Command | What it does |
+|---|---|
+| `display.set objects=… mode=… visible=… opacity=… color=…` | Sets how parts are displayed. `objects` defaults to the selection. `mode` is one of `shaded`, `shaded_edges`, `wireframe`, `points`, `bounding_box`; `visible` is `true` or `false`; `opacity` is 0 to 1; `color` is six hexadecimal digits `rrggbb` (sRGB), for example `ff8800`. At least one of the four is needed. One undo step. |
+| `display.global mode=…` | Draws every part in one mode (`shaded`, `shaded_edges`, `wireframe`, `points`, `bounding_box`), or each in its own (`own`). Not an undo step. |
+| `display.list [objects=…]` | Lists the global mode, then every object (the robot and its links too) as `Plate: wireframe (own shaded), shown, opacity 1.00, #dcc294`. An object whose name is not its alone is listed with its id: `Plate (id:7): …`. |
+| `display.show-only objects=…` | Shows only these parts, with the robot and the work objects, and hides the others. One undo step. |
+| `object.hide objects=…` | Hides parts (one undo step). What is hidden is no longer selected. |
+| `object.show [objects=…]` | Shows everything again, or only the parts named (one undo step). |
+
+In a script, write the colour without `#` (a `#` starts a comment).
+
+Wherever a command takes `objects=`, an entry can be a name (`*` for any
+run of characters, capitals ignored), `@sel`, `@all`, or `id:<n>`:
+exactly the object with that id. Names need not be unique (a file
+imported twice gives two parts with one name) and a name then means all
+of them; the id means one. An id holds while the station is open; a
+station opened again numbers its objects anew (the file's ids are mapped
+on load), so a script kept for later should use names.
+
 Without a window: `openstation-app --script file.oscmd` runs a file,
 `openstation-app --exec "station.new; target.create name=a at=1500,0,800;
 list what=targets"` runs commands given on the line. Each prints what it
@@ -874,6 +896,10 @@ shows where the click will snap before you click:
 - the **snapped point** with a crosshair and the **frame** a target placed
   there gets (X red, Y green, Z blue — Z points into the surface);
 - a label with the mode, the part and the point's coordinates.
+
+Vertex and Edge midpoint take a corner or an edge of the outlined face. A
+flat face is one face however the part's file cut it into triangles: the
+lines and points inside it are never snapped to.
 
 A bar at the top of the view says what you are picking and shows the snap
 mode; click **Vertex**, **Edge midpoint**, **Face origin**, **Circle
@@ -1247,9 +1273,33 @@ robot, as for every configuration OpenStation writes.
   demo station — a table, a plate, a work object, an IRB 4600-40/2.55
   and two targets — so there is always something to look at.
   - **Camera and views:** see "The window" above.
-  - **Display modes:** a global override (View menu) plus, per part,
-    Shaded, Shaded + edges, Wireframe, Vertices or Bounding box,
-    visibility, opacity and colour (Properties → Display).
+  - **Display modes.** Every part has its own display mode: **Shaded**,
+    **Shaded + edges**, **Wireframe**, **Vertices** or **Bounding box**.
+    Set it in **Properties ▸ Display** (with Visible, Opacity and
+    Colour), or right-click the part in the 3D view and choose
+    **Display**. With several parts selected, the change goes to all of
+    them; where they differ, the mode reads **(mixed)** and the Visible
+    box is half-ticked (one click then shows them all).
+
+    To draw the whole station one way, pick a mode in **View ▸ Display
+    modes** (the menu bar) or in the **Display modes** list of the View
+    tab. **As set** goes back to each part's own mode. The global mode
+    does not change the parts' own modes.
+
+    **Hide**, **Show only this** and **Show everything** are in the
+    right-click menu and on the Geometry tab; the Browser's tick box in
+    front of a part shows or hides it. Hidden parts are not picked, not
+    snapped to and not checked for collisions.
+
+    A change to one part's display (mode, hidden, opacity, colour) is one
+    undo step, also when it changes many parts at once, and the station
+    then has unsaved work. Dragging the opacity slider or the colour
+    picker is one step per drag, and one `display.set` line in the
+    Command line when the mouse button comes up (the opacity rounded to
+    three decimals, the colour as `rrggbb`). The global mode is a setting
+    of the view: it is saved with the station but is not undone by
+    Ctrl+Z. The commands are under "The Command line and the OpenStation
+    API" above.
   - **Selection:** click an object in the 3D view or in the Browser.
   - **Targets:** pick the **Place target** tool (T), choose a snap mode
     in the toolbar (Vertex, Edge midpoint, Face origin, **Circle
@@ -1269,10 +1319,30 @@ robot, as for every configuration OpenStation writes.
     way you program pierce, drill and weld-nut points. The part's
     Properties → Size says how many exact circles it has.
     - Read today: planes, cylinders, cones, spheres and tori bounded by
-      lines, circles and ellipses — what plates, brackets and machined
-      parts are made of. Faces of other kinds (B-spline free-form
-      surfaces) are **skipped and listed** in the status line, never
-      approximated; units come from the file (mm, m, inch, …).
+      lines, circles, ellipses, B-spline curves and polylines — what
+      plates, brackets and machined parts are made of. Faces of other
+      kinds (B-spline free-form surfaces) are **skipped and listed** in
+      the status line, never approximated; units come from the file (mm,
+      m, inch, …).
+    - **Edges.** OpenStation reads edges that are lines, circles,
+      ellipses, B-spline curves and polylines. Only a real circle in the
+      file gives a circle-centre snap point. Some CAD systems write the
+      rim of a hole as a B-spline curve: such a hole is drawn round, but
+      its centre is not a snap point, and the import tells you how many
+      edges this concerns ("8 round edges are B-spline curves; their
+      centres are not snap points"). If you need the centres, export the
+      part again with analytic (circle) edges if your CAD system offers
+      that.
+    - **Reasons a face can be skipped because of an edge** (each names
+      the edge by its number in the file):
+      - "edge #n runs against its curve #m": the edge's start and end
+        points are in the opposite order to its direction flag, on a
+        curve that does not close.
+      - "edge #n has both its ends at one place on its curve #m": both
+        end points lie at the same place of the curve.
+      - "B-spline #m: ..." followed by what is wrong with the curve's
+        data (knots, weights, degree).
+      - "polyline #m has fewer than two points".
     - Assemblies are read as one part, without the placement of their
       sub-parts (the status line says so when the file has them).
     - **SAT (ACIS text, as AutoCAD exports it):** SAT version 7 files
@@ -1325,6 +1395,31 @@ robot, as for every configuration OpenStation writes.
   touching the programmed point, exactly as the RAPID reference
   describes; `fine` brings the TCP to a full stop. On joint moves,
   zones still run as stop points and the log says so.
+- **The tool turns inside the reorientation zone.** A zone has two sizes:
+  one for the TCP path and one for the tool's reorientation. z50, for
+  example, is 50 mm for the TCP and 75 mm or 7.5° for the tool, whichever
+  gives the smaller zone on the move in question. Up to the reorientation
+  zone of a fly-by point the tool follows the move it is on; inside the
+  zone it turns smoothly into the next move's orientation; when the TCP
+  leaves the zone the tool is on the next move's own reorientation. So
+  with z50 on a point between a move that keeps the tool's orientation and
+  one that turns it 30° over 400 mm, the tool starts to turn 75 mm before
+  the point. Zone data you declare yourself is used with its own
+  `pzone_ori` and `zone_ori`; a `pzone_ori` smaller than `pzone_tcp` is
+  raised to it. A zone that runs as a stop point (the log says "zone run
+  as a stop point") has no reorientation zone: the tool reaches the
+  programmed orientation at the stop.
+
+  The manual gives the size of the reorientation zone, not how the tool
+  turns inside it. That part is OpenStation's own model, so a real
+  controller may hold the tool a little differently inside a zone.
+  Outside the zones, and at every stop point, the orientation is the
+  programmed one. Where one move turns the tool less than a third as fast
+  as the move beside it (typically a long move next to a very short one
+  that turns the tool), that move's side of the zone is made smaller: the
+  tool starts to turn later than the zone's documented edge, so that it
+  never swings the wrong way first. This rule departs from the manual's
+  sizes (decisions.md, A-M3-3).
 - **The RAPID tab** (Properties panel, "Program", **RAPID** tab): the
   module text itself, prefilled from your rows. Edit it freely —
   including instructions the rows cannot express yet, like `Set` or
@@ -1350,6 +1445,11 @@ robot, as for every configuration OpenStation writes.
 - **The RAPID toolchain** (M1): lexer, parser, semantic checker, formatter
   and IR lowering, with checks against a chosen target RobotWare
   (`rapid_check --robotware 6.10.01`, see the CHANGELOG).
+  - `rapid_check` prints each problem as `file:line:column: error|warning:
+    message`, then the source line, then a caret line: `^` under the first
+    character of the problem and `~` under the rest of it on that line.
+    Tabs in front of the problem are repeated in the caret line, so the
+    caret lines up whatever width your terminal gives a tab.
 - The workspace builds and its tests pass on Windows (macOS and Linux
   await CI).
 
@@ -1697,6 +1797,21 @@ and data with their types; click one to go there.
 - **Check**: builds the edited text for the program's RobotWare without
   applying it; problems are listed under the editor — click one to go to
   its line.
+
+  **Arguments of ABB's own instructions.** When the program's RobotWare
+  is a RobotWare 6 release up to 6.16.04, OpenStation checks the
+  arguments you give to ABB's instructions and functions against the
+  RobotWare 6 instructions manual: how many there are, their order,
+  their names, which optional arguments exist, which exclude each other,
+  and whether a value may be passed where the instruction changes it.
+  `MoveL \ID:=11, p20, v500, fine, tool0;` is reported, because `\ID`
+  comes after the target. Each message ends with the manual page, for
+  example "syntax p. 466", so you can look the rule up in *Technical
+  reference manual - RAPID Instructions, Functions and Data types*
+  (3HAC050917-001). For RobotWare 7 and 8, and for RobotWare 6 releases
+  newer than 6.16.04, these arguments are not checked, because that
+  manual is not the one that describes them. About one builtin in seven
+  is not checked either, where the manual's own syntax text is unclear.
 - **Apply** (backups): writes each changed module into the opened backup,
   one undo step per module; the 3D targets and paths follow. A station's
   code is edited in place, so there is nothing to apply.
@@ -1785,6 +1900,28 @@ not built yet).
     **Cancel**).
   - **Pause all**, **Resume**, **Stop all** (stops every computation and
     puts the run playing back at its start).
+- **Where a move slows down.** A linear or circular move runs at its
+  programmed speed unless something holds it back on the way: the
+  reorientation speed of its speed data, an axis at its speed limit
+  (typically near a singularity), a tight corner or small arc, or a sharp
+  change in how fast the tool turns. OpenStation slows down only on that
+  stretch; the moves before and after keep their speed. When an axis speed
+  limit cost a move time, its line in the run log ends with "held back by
+  joint speed" and the seconds it cost, for example `MoveL pB: 0.738 s
+  (t=2.800 s), fly-by, held back by joint speed +0.48 s`. If every move of
+  a chain carries that note, the path passed so close to a singularity (or
+  jumped to another arm configuration) that the whole chain had to be
+  slowed.
+
+  The speed through corners and small arcs is OpenStation's own model: the
+  manuals give no rule for it. A real controller may take a corner faster
+  or slower, so treat cycle times through tight corners as estimates.
+- **A zone where the path turns straight back.** A zone needs a corner to
+  round. Where a move goes straight back along the move before it, there
+  is none: OpenStation stops at the edge of the zone and reverses there,
+  and the run log says "zone run as a stop point" for that move, for
+  example `MoveL p1: 0.477 s (t=0.989 s), zone run as a stop point`. This
+  too is OpenStation's own model.
 - **Trace** — what stays of the tool's path in the 3D view (here, or Edit
   ▸ Preferences, kept between sessions): **Stays** (the whole run: where
   the tool went bright, the rest dimmed), **Fades** (only the last

@@ -14,9 +14,10 @@ Written 2026-12-23, when the user asked for a plan to finish every milestone, th
 
 ## Where we stand (2026-12-23)
 
-- 806 tests pass locally on Windows. The core loop works end to end for an IRC5 cell with RobotWare 6.10 and an IRB 4600.
-- 45 acceptance boxes are open: M0 2, M1 4, M2 3, M3 4, M4 3, M5 2, M6 3, M7 2, M8 18, release 4.
-- The milestones were built as vertical slices, so most open boxes are the acceptance tests and the parts of scope a slice skipped. M6 is the only milestone with no code.
+- 1113 tests pass locally on Windows (806 before wave 1). The core loop works end to end for an IRC5 cell with RobotWare 6.10 and an IRB 4600.
+- Wave 1 is integrated (2026-12-23): 16 packages, marked `done` in [plan/packages.tsv](plan/packages.tsv). It ticked two boxes (M1: corpus and caret; M3: the IK proptest).
+- 43 acceptance boxes are open (45 when the plan was written): M0 2, M1 3, M2 3, M3 3, M4 3, M5 2, M6 3, M7 2, M8 18, release 4.
+- The milestones were built as vertical slices, so most open boxes are the acceptance tests and the parts of scope a slice skipped. M6 had no code when the plan was written; its protocol foundations landed in wave 1.
 - A GitHub remote exists since today, so the checks that needed CI on Windows, Linux and macOS can now run. The macOS and Linux code has never been compiled; the first CI runs are expected to fail there.
 
 ## What needs a person

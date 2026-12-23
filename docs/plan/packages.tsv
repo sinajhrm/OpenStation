@@ -1,14 +1,14 @@
 id	brief	kind	size	layer	status	depends_on	title
-ENG-1	eng-1	app	S	0	open		api::Spec gains CmdKind; is_reading and the ask rules derive from it
-M1-a1	m1-toolchain	lib	M	0	open		Public span stripper, diagnostic hygiene, whole-corpus round-trip
+ENG-1	eng-1	app	S	0	done		api::Spec gains CmdKind; is_reading and the ask rules derive from it
+M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	open		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	open	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
 M1-a3	m1-toolchain	lib	S	2	open	M1-a2b	Nightly CI fuzzing: stable-fuzz job and cargo-fuzz targets
-M1-a4	m1-toolchain	lib	M	0	open		Builtin argument checks from RW6 Syntax blocks: single signature table
+M1-a4	m1-toolchain	lib	M	0	done		Builtin argument checks from RW6 Syntax blocks: single signature table
 M1-a6	m1-toolchain	app	S	1	open	M1-a4	E2E SC-M1-01: builtin argument checks in station and backup
 M1-a5	m1-toolchain	lib	S	0	open		Parse budget, regression gate, CI bench job, coverage script
-M2-a1	m2-display-snap	app	S	0	open		Snap face outline for Vertex and Edge-midpoint in the app
-M2-a2	m2-display-snap	app	M	1	open	ENG-1,M2-a1	Display modes: render plan, display.* engine commands, undo, UI wiring
+M2-a1	m2-display-snap	app	S	0	done		Snap face outline for Vertex and Edge-midpoint in the app
+M2-a2	m2-display-snap	app	M	1	done	ENG-1,M2-a1	Display modes: render plan, display.* engine commands, undo, UI wiring
 M2-a3	m2-display-snap	app	M	2	open	M2-a1,M2-a2	Hook display/snap/place-on-ray ops, snap commands, trial_copy, SC-M2-13
 M2-a4	m2-display-snap	app	S	3	open	M2-a3	Target RobotWare editable: station.robotware, Controller card, SC-M2-19
 M2-a5	m2-display-snap	app	M	3	open	M2-a2,M2-a3	Headless window harness, hide/show/hover scenario, Open recent through engine
@@ -21,22 +21,22 @@ M2-b3	m2-perf	app	S	4	open	M2-b2	Import path: one transform, exact weld, timing,
 M2-b4	m2-perf	app	M	6	open	M2-b3,M2-c6	App per-frame work, lazy edge upload, background autosave through fsutil::write_atomic
 M2-b5	m2-perf	app	S	7	open	M2-b4	Acceptance run, SC-M2-20 E2E, docs
 M2-b6	m2-perf	app	M	8	open	M2-b5,M2-d3	Station load: measure sample stations and 1M station, fix what misses
-M2-c1	m2-step	lib	M	0	open		Complex-instance accessors and the NURBS core
-M2-c2	m2-step	lib	S	1	open	M2-c1	B-spline, polyline and surface-curve edges
+M2-c1	m2-step	lib	M	0	done		Complex-instance accessors and the NURBS core
+M2-c2	m2-step	lib	S	1	done	M2-c1	B-spline, polyline and surface-curve edges
 M2-c3	m2-step	lib	L	2	open	M2-c1,M2-c2	B-spline faces in the tessellator
 M2-c5	m2-step	lib	L	3	open	M2-c1,M2-c3	Assembly placements read and applied in station-model
 M2-c7	m2-step	lib	S	4	open	M2-c3,M2-c5	Public NIST exporter files as regression evidence
 M2-c4	m2-step	lib	S	5	optional	M2-c3,M2-c7	Optional: surfaces of revolution and linear extrusion
 M2-c6	m2-step	app	M	5	open	M2-c3,M2-c5,M2-b3	Station parts per leaf, import as= and import.check, SC-M2-22/23
-M2-d1	m2-robots	lib	S	0	open		Robot catalog in station-model, RobotModel::from_description, IK beyond +-180 degrees
-M2-d2	m2-robots	lib	S	1	open	M2-d1	Approximate link shells and their convex pieces generated from the description
+M2-d1	m2-robots	lib	S	0	done		Robot catalog in station-model, RobotModel::from_description, IK beyond +-180 degrees
+M2-d2	m2-robots	lib	S	1	done	M2-d1	Approximate link shells and their convex pieces generated from the description
 M2-d3	m2-robots	app	M	2	open	M2-d1,M2-d2	App: every catalog robot in New station, .ostation, backups, engine, SC-M2-21
-M3-c1	m3-tests-motion	lib	M	0	open		Planner limits: exact sampler, local joint caps, curvature and reorientation caps
-M3-c2	m3-tests-motion	lib	M	1	open	M3-c1	Reorientation zones: pzone_ori/zone_ori decoded, C1 orientation blend windows
+M3-c1	m3-tests-motion	lib	M	0	done		Planner limits: exact sampler, local joint caps, curvature and reorientation caps
+M3-c2	m3-tests-motion	lib	M	1	done	M3-c1	Reorientation zones: pzone_ori/zone_ori decoded, C1 orientation blend windows
 M3-c3	m3-tests-motion	lib	M	2	open	M3-c2,M3-c1	Motion settings in the VC: AccSet, \V \T \Z, recorded VelSet/PathAccLim/SingArea
 M3-c4	m3-tests-motion	lib	S	3	open	M3-c3,M3-c1	Singularity distances, per-move minima and run-log notes in kine and VC
 M3-c6	m3-tests-motion	lib	L	4	open	M3-c4,M3-c3	Fly-by on joint moves: plan_joint_chain and joint queue in the VC
-M3-a1	m3-tests-motion	lib	S	1	open	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
+M3-a1	m3-tests-motion	lib	S	1	done	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
 M3-a3	m3-tests-motion	lib	S	2	open	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
 M3-a2	m3-tests-motion	lib	S	5	open	M3-c1,M3-c2,M3-c6	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
 M3-c7	m3-tests-motion	app	S	3	open	M3-c1,M3-c2,M3-c3	Motion E2E scenarios SC-M3-10, SC-M3-11, SC-M3-12 through the app
@@ -80,8 +80,8 @@ M5-b2b	m5-visual	app	M	21	open	M5-b2a,M2-a5	Palette window, row forms, menus and
 M5-b3	m5-visual	app	S	21	open	M5-a2a,M4-c5,M5-a4	Program browser with tasks, modules and routine kinds
 M5-c1	m5-visual	app	M	20	open	M5-a3,M1-a1	Corpus round trip with goldens, SC-M5-07
 M5-c2	m5-visual	app	M	21	open	M5-b2a,M5-a5,M5-c1,M4-d1a,M4-d1b,M4-d2,M4-c3,M2-d3,M4-d3	North-star built visually and compared as AST, SC-M5-08/09
-M6-a1a	m6-rws	lib	M	0	open		Primitives (private codec candidates), form encoding, XHTML reader, RwsError
-M6-a1b	m6-rws	lib	M	1	open	M6-a1a	HTTP/1.1 transport, digest, cookies, net.rs socket choke point
+M6-a1a	m6-rws	lib	M	0	done		Primitives (private codec candidates), form encoding, XHTML reader, RwsError
+M6-a1b	m6-rws	lib	M	1	done	M6-a1a	HTTP/1.1 transport, digest, cookies, net.rs socket choke point
 M6-b1	m6-rws	lib	M	2	open	M6-a1b	Mock RWS server: digest, state machine, fixtures, failure injection
 M6-a2	m6-rws	lib	L	3	open	M6-a1b,M6-b1	Typed RWS 6 client with one test per endpoint and failure messages
 M6-a3	m6-rws	lib	M	4	open	M6-a2,M4-c1	WebSocket streaming, polling fallback, Link worker, stop_now, RwsController trait
@@ -122,7 +122,7 @@ M8-3a4	m8-s3-oauth	lib	M	5	open	M8-3a2,M8-3b-2,M8-2a4a,M8-2a4b	Chunked token sto
 M8-3a6	m8-s3-oauth	lib	M	3	open	M8-3a2	RS256 ID-token signature check for ChatGPT, own bignum, JWKS fetch
 M8-3a5	m8-s3-oauth	lib	M	7	open	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a5b,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
 M8-3a7	m8-s3-oauth	app	L	12	open	M8-3a5,M8-3b-2,M8-2a8,M8-2a10	App: signin/signout commands, Preferences cards, demo scene, E2E SC-M8-09
-M8-3b-1	m8-s3-clouds	lib	S	0	open		Primitives: crate-private crypto.rs, public timefmt.rs, http::form_urlencode
+M8-3b-1	m8-s3-clouds	lib	S	0	done		Primitives: crate-private crypto.rs, public timefmt.rs, http::form_urlencode
 M8-3b-2	m8-s3-clouds	app	M	2	open	M8-3b-1,M8-3a1	SigV4 signer and single sign-in step auth::apply with client reorder
 M8-3b-3	m8-s3-clouds	lib	S	3	open	M8-3b-1,M8-3b-2	AWS binary event stream decoder and client framing choice
 M8-3b-5a	m8-s3-clouds	lib	M	3	open	M8-3b-1,M8-3b-2	AWS profiles, static keys, credential_process, AWS CLI source, stored pair
@@ -147,7 +147,7 @@ M8-5a1	m8-s5-extras	app	M	10	open	M8-2a5a,M8-2a5b,M8-2a6,M8-3c3	Skills: parser, 
 M8-5a2	m8-s5-extras	app	M	11	open	M8-5a1,M8-2a7,M8-2a8	Memory: user and station files, tools, Remember card, commands
 M8-5a4	m8-s5-extras	app	M	11	open	M8-2a8,M8-5a1,M8-3c3	Chat history: index, search, rename, fork, edit-and-resend as fork
 M8-5a3	m8-s5-extras	app	S	12	open	M8-5a1,M8-5a2,M8-5a4,M8-2a7,M8-2a8	Slash commands mapped to owned engine commands, skill invocation
-M8-5b3a	m8-s5-extras	lib	M	0	open		MCP client core and stdio: probe, handshake, tools, MRTR, cancel
+M8-5b3a	m8-s5-extras	lib	M	0	done		MCP client core and stdio: probe, handshake, tools, MRTR, cancel
 M8-5b3b	m8-s5-extras	lib	M	1	open	M8-5b3a	MCP client Streamable HTTP: headers, sessions, SSE, resumption, x-mcp-header
 M8-5b1	m8-s5-extras	app	M	11	open	M8-5a1,M8-2a5a,M8-2a5b,M8-2a6	Shared ledger, read-only subagents on trial copies, is_reading
 M8-5b2	m8-s5-extras	app	M	12	open	M8-5b1	Event bus events.rs and hooks with engine and window fire sites
