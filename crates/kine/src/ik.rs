@@ -15,6 +15,14 @@
 //! −1 = −90°–0°, …) and `cfx` selects one of eight configurations from
 //! three predicates — axis-5 sign (+1 when negative), wrist center behind
 //! the lower arm (+2), wrist center behind axis 1 (+4).
+//!
+//! Which side counts as "behind" is assumption A17 (see [`conf_data`]).
+//! The acceptance test `tests/ik_conf.rs` shows, for every catalog robot,
+//! that the solver and [`conf_data`] agree with each other: a pose asked
+//! for with the configuration of the posture it was built from comes back
+//! as that posture, whatever the seed. That is internal consistency. It
+//! cannot show that `cfx` is numbered the way ABB's figures number it; A17
+//! stays open until a controller settles it.
 
 use std::f64::consts::{PI, TAU};
 
@@ -66,9 +74,16 @@ pub fn quadrant(angle: f64) -> i32 {
 /// when its radial coordinate in the arm plane is positive, and *in front
 /// of the lower arm* when the elbow bends the calibration-pose way
 /// (`sin(θ₃+χ) > 0`).
+///
+/// The solver numbers its own solutions with this function, so a requested
+/// configuration and a solved one are always numbered the same way
+/// (`tests/ik_conf.rs`). Whether that numbering is the controller's is
+/// A17, below.
 // ASSUMPTION: A17 — §3.20 defines the cfx predicates with figures
 // (xx0500002400–03) that are not machine-readable; the sign mapping here is
 // chosen so the calibration pose family yields cfx = 0 (docs/decisions.md).
+// Tests can only show that IK and this function agree with each other, not
+// that the mapping is ABB's.
 #[must_use]
 pub fn conf_data(model: &RobotModel, joints: &[f64; 6]) -> Option<ConfData> {
     let p = model.offset_wrist_params()?;
@@ -409,6 +424,13 @@ pub enum ConfMatch {
 /// the closest one in the same arm configuration, else the solution nearest
 /// to `seed`. Ties go to the candidate nearest to `seed`. `None` when the
 /// pose has no in-limit solution.
+///
+/// At a singular posture one bit of `cfx` is not defined: axis 5 at 0°
+/// (the solver sees exactly 0° up to about 1.5e-8 rad), the arm stretched
+/// straight, or the wrist center on the axis-1 line (where `cf1` is free as
+/// well). A request made there can name a configuration no solution has;
+/// the result is then [`ConfMatch::Nearest`], and only the pose is
+/// honored. `tests/ik_conf.rs` stands in each of these places.
 ///
 /// VERIFIED: with configuration control on (the default) "the robot moves
 /// to the programmed position with configuration parameters equal or close
