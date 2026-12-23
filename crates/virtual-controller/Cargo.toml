@@ -16,5 +16,11 @@ station-model = { version = "0.0.1", path = "../station-model" }
 # 3D math (ADR-007).
 glam = "0.34.3"
 
+[dev-dependencies]
+# Tests only: `tests/corpus_motion_settings.rs` runs RAPID corpus files, so
+# it needs the frontend to turn their text into IR. The engine itself still
+# takes IR only (docs/architecture.md); nothing in `src/` may use this.
+rapid-core = { version = "0.0.1", path = "../rapid-core" }
+
 [lints]
 workspace = true

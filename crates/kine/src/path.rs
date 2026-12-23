@@ -492,7 +492,8 @@ impl Segment {
     /// the circle and relative to it, which can be more than the angle
     /// between the two orientations (a tool fixed to the path over a
     /// 270° arc turns 270°, and its end orientations are 90° apart).
-    fn turned_angle(&self) -> f64 {
+    #[must_use]
+    pub fn turned_angle(&self) -> f64 {
         match &self.geometry {
             Geometry::Line { .. } => {
                 rotation_vector((self.q_from.inverse() * self.q_to).normalize()).length()

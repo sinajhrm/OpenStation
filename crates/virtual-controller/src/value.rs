@@ -428,6 +428,36 @@ fn zone_component(items: &[Value], index: usize, name: &str, what: &str) -> Resu
 /// must be non-negative numbers, and `pzone_ori` is raised to `pzone_tcp`
 /// when it is written smaller.
 pub fn decode_zonedata(v: &Value) -> Result<Zone, String> {
+    decode_zone(v, None)
+}
+
+/// Decode a `zonedata` record for a move that gives its TCP zone radius
+/// itself: `tcp_zone_mm` (RAPID `\Z`) is "substituted for the corresponding
+/// zone specified in the zone data" (3HAC050917-001 rev AC, MoveL p. 463),
+/// that is for `pzone_tcp`. The record is checked as [`decode_zonedata`]
+/// checks it, its own `pzone_tcp` included; `zone_ori` stays.
+///
+/// `pzone_ori` is the size the record writes, raised to the new TCP radius
+/// when it is smaller (p. 1826). A stop point stays a stop point.
+// ASSUMPTION: A-M3-14 — two readings the manual leaves open
+// (docs/decisions.md).
+// 1. What `\Z` does on a stop point. With `finep` TRUE "the remaining
+//    components in the zone data are not used" (p. 1826), and `\Z` replaces
+//    one of those components, so the point is read as still a stop point.
+// 2. When `pzone_ori` is raised. "If a lower value is specified, the size
+//    is automatically increased to make it the same as pzone_tcp" (p. 1826)
+//    does not say whether that happens where the data is defined or where
+//    it is used. Read as: where it is used, after the substitution, so the
+//    raise starts from the `pzone_ori` the record writes and not from the
+//    record's own `pzone_tcp`. `[FALSE,25,5,..]` with `\Z:=10` has a
+//    reorientation radius of 10 mm, not 25.
+pub fn decode_zonedata_with_tcp_zone(v: &Value, tcp_zone_mm: f64) -> Result<Zone, String> {
+    decode_zone(v, Some(tcp_zone_mm))
+}
+
+/// [`decode_zonedata`], with `tcp_zone` in the place of the record's
+/// `pzone_tcp` when given.
+fn decode_zone(v: &Value, tcp_zone: Option<f64>) -> Result<Zone, String> {
     let fine = decode_zone_is_fine(v)?;
     if fine {
         return Ok(Zone {
@@ -438,9 +468,10 @@ pub fn decode_zonedata(v: &Value) -> Result<Zone, String> {
         });
     }
     let items = v.as_aggregate().map_err(|e| format!("zonedata: {e}"))?;
-    let pzone_tcp = zone_component(items, 1, "pzone_tcp", "radius in mm")?;
+    let written_tcp = zone_component(items, 1, "pzone_tcp", "radius in mm")?;
     let pzone_ori = zone_component(items, 2, "pzone_ori", "radius in mm")?;
     let zone_ori_deg = zone_component(items, 4, "zone_ori", "angle in degrees")?;
+    let pzone_tcp = tcp_zone.unwrap_or(written_tcp);
     Ok(Zone {
         fine,
         pzone_tcp,
@@ -642,6 +673,59 @@ mod tests {
                 zone_ori_deg: 0.0,
             }
         );
+    }
+
+    #[test]
+    fn a_zone_size_given_in_the_instruction_replaces_pzone_tcp() {
+        let z50 = crate::sysdata::lookup("z50").unwrap();
+        let with = |v: &Value, mm: f64| decode_zonedata_with_tcp_zone(v, mm).unwrap();
+        // Smaller: only the TCP radius changes.
+        assert_eq!(
+            with(&z50, 10.0),
+            Zone {
+                fine: false,
+                pzone_tcp: 10.0,
+                pzone_ori: 75.0,
+                zone_ori_deg: 7.5,
+            }
+        );
+        // Larger than the reorientation radius: that is raised with it
+        // (p. 1826), the angle stays.
+        assert_eq!(
+            with(&z50, 120.0),
+            Zone {
+                fine: false,
+                pzone_tcp: 120.0,
+                pzone_ori: 120.0,
+                zone_ori_deg: 7.5,
+            }
+        );
+        // A record that writes its reorientation radius below its TCP
+        // radius: the raise starts from the 5 mm it writes, after the
+        // substitution, not from the record's own 25 mm (A-M3-14).
+        let low = zone_value(false, [25.0, 5.0, 5.0, 10.0, 35.0, 5.0]);
+        assert_eq!(decode_zonedata(&low).unwrap().pzone_ori, 25.0);
+        assert_eq!(
+            with(&low, 10.0),
+            Zone {
+                fine: false,
+                pzone_tcp: 10.0,
+                pzone_ori: 10.0,
+                zone_ori_deg: 10.0,
+            }
+        );
+        // ... and stays the written 5 mm when the new TCP radius is
+        // smaller still.
+        assert_eq!(with(&low, 2.0).pzone_ori, 5.0);
+        assert_eq!(with(&low, 2.0).pzone_tcp, 2.0);
+        // A stop point stays one (A-M3-14).
+        let fine = crate::sysdata::lookup("fine").unwrap();
+        assert_eq!(with(&fine, 10.0), decode_zonedata(&fine).unwrap());
+        assert!(with(&fine, 10.0).fine);
+        // The record is still checked, the replaced component included.
+        let bad = zone_value(false, [-1.0, 40.0, 40.0, 10.0, 35.0, 5.0]);
+        let err = decode_zonedata_with_tcp_zone(&bad, 10.0).unwrap_err();
+        assert!(err.contains("zonedata.pzone_tcp"), "{err}");
     }
 
     #[test]

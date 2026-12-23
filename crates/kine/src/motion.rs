@@ -165,10 +165,34 @@ impl JointMove {
         to: [f64; 6],
         speed_scale: f64,
     ) -> Result<Self, MotionError> {
+        Self::plan_scaled(model, from, to, speed_scale, 1.0)
+    }
+
+    /// [`JointMove::plan`] with the axis accelerations multiplied by
+    /// `accel_scale` (1 = the model's values, [`RobotModel::axis_accel`]).
+    /// The virtual controller passes the acceleration setting of the
+    /// program here (RAPID `AccSet`), the same factor it gives the path
+    /// planner as [`crate::path::Segment::accel_scale`]. The axis speed
+    /// limits are not changed by it.
+    ///
+    /// # Errors
+    ///
+    /// [`MotionError::InvalidInput`] for non-finite joints, a speed scale
+    /// outside `(0, 1]`, or an acceleration scale that is not finite and
+    /// positive.
+    pub fn plan_scaled(
+        model: &RobotModel,
+        from: [f64; 6],
+        to: [f64; 6],
+        speed_scale: f64,
+        accel_scale: f64,
+    ) -> Result<Self, MotionError> {
         if !from.iter().chain(to.iter()).all(|v| v.is_finite())
             || !speed_scale.is_finite()
             || speed_scale <= 0.0
             || speed_scale > 1.0
+            || !accel_scale.is_finite()
+            || accel_scale <= 0.0
         {
             return Err(MotionError::InvalidInput);
         }
@@ -180,7 +204,7 @@ impl JointMove {
             let d = (t - f).abs();
             if d > 1e-12 {
                 v_norm = v_norm.min(model.limits[i].max_speed * speed_scale / d);
-                a_norm = a_norm.min(model.axis_accel(i) / d);
+                a_norm = a_norm.min(model.axis_accel(i) * accel_scale / d);
             }
         }
         if !v_norm.is_finite() {
@@ -359,6 +383,51 @@ mod tests {
         // halves (same acceleration to half the speed): 2 s + 0.125 s.
         let mv2 = JointMove::plan(&m, [0.0; 6], [d(175.0), 0.0, 0.0, 0.0, 0.0, 0.0], 0.5).unwrap();
         assert!((mv2.duration - 2.125).abs() < 1e-9, "{}", mv2.duration);
+    }
+
+    #[test]
+    fn joint_move_acceleration_scale_lengthens_the_ramps_only() {
+        let m = RobotModel::irb4600_40_255();
+        let d = f64::to_radians;
+        let to = [d(175.0), 0.0, 0.0, 0.0, 0.0, 0.0];
+        // Axis 1, 175° at 175°/s: 1 s of travel at speed plus one ramp
+        // time, 0.25 s at the model's acceleration (A25).
+        let full = JointMove::plan_scaled(&m, [0.0; 6], to, 1.0, 1.0).unwrap();
+        assert_eq!(full, JointMove::plan(&m, [0.0; 6], to, 1.0).unwrap());
+        assert!((full.duration - 1.25).abs() < 1e-9, "{}", full.duration);
+        // Half the acceleration: the ramp time doubles, the speed stays.
+        let half = JointMove::plan_scaled(&m, [0.0; 6], to, 1.0, 0.5).unwrap();
+        assert!((half.duration - 1.5).abs() < 1e-9, "{}", half.duration);
+        // The axis speed limit is reached in both cases: read the speed
+        // at the middle of the move.
+        let speed_at = |mv: &JointMove, t: f64| {
+            let h = 1e-4;
+            (mv.sample(t + h)[0] - mv.sample(t - h)[0]) / (2.0 * h)
+        };
+        for mv in [full, half] {
+            let speed = speed_at(&mv, mv.duration / 2.0);
+            assert!((speed - d(175.0)).abs() < 1e-6, "{speed}");
+            assert!((mv.sample(mv.duration)[0] - d(175.0)).abs() < 1e-12);
+        }
+        // A fifth, 140°/s²: the ramps alone would need 218.75°, so the
+        // move never reaches the speed limit. It accelerates over half
+        // the way and brakes over the other: 2·sqrt(175/140) s.
+        let fifth = JointMove::plan_scaled(&m, [0.0; 6], to, 1.0, 0.2).unwrap();
+        let expect = 2.0 * (175.0f64 / 140.0).sqrt();
+        assert!((fifth.duration - expect).abs() < 1e-9, "{}", fifth.duration);
+        let quarter = speed_at(&fifth, fifth.duration / 4.0);
+        assert!(
+            (quarter - d(140.0) * fifth.duration / 4.0).abs() < 1e-6,
+            "{quarter}"
+        );
+        assert!((fifth.sample(fifth.duration)[0] - d(175.0)).abs() < 1e-12);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                JointMove::plan_scaled(&m, [0.0; 6], to, 1.0, bad),
+                Err(MotionError::InvalidInput),
+                "scale {bad}"
+            );
+        }
     }
 
     #[test]

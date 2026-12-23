@@ -3531,6 +3531,7 @@ dependencies = [
  "glam",
  "kine",
  "program-ir",
+ "rapid-core",
  "station-model",
 ]
 

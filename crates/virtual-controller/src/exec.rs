@@ -31,12 +31,26 @@
 //! straight back there, A-M3-13) is logged as "zone run as a stop point",
 //! not as "fly-by".
 //!
+//! Motion settings ([`crate::motion_settings`]): `AccSet` scales the
+//! planning accelerations of the moves executed after it (its two ramp
+//! values are kept, not modelled, A-M3-4); `ConfJ \Off` sends a `MoveJ`
+//! to the nearest solution in the arm's current configuration (A-M3-9);
+//! `VelSet`, `PathAccLim`, `SingArea \Wrist` and `SingArea \LockAxis4`
+//! are recorded with a note in the log and the run goes on at the
+//! defaults (A-M3-7); `ConfL` is recorded. These instructions run between
+//! zoned moves without breaking the blend (A-M3-5). In a move
+//! instruction, `\V` replaces the TCP speed of the speed data, `\T` sets
+//! the time the move is to take and `\Z` replaces the TCP zone radius of
+//! the zone data (3HAC050917-001 rev AC, MoveL p. 463).
+//!
 //! v1 boundaries, all reported honestly in the log or as errors (see
 //! `docs/decisions.md` A15, A18–A28, A22, A23): zones on *joint* moves
 //! still run as stop points (A18, narrowed); speeddata caps joint moves
 //! via the TCP chord (A20); logic between zoned moves synchronizes with
-//! the path instead of prefetching ahead of it (A28); `confdata` is not
-//! enforced; by-reference parameters are copy-in / copy-out; runtime
+//! the path instead of prefetching ahead of it (A28); a `MoveJ` goes to
+//! its programmed configuration, but linear and circular moves are not
+//! supervised for theirs (`ConfL` changes nothing); by-reference
+//! parameters are copy-in / copy-out; runtime
 //! faults end the run instead of raising a handler-recoverable `ERRNO`
 //! error (A19); an unmet `WaitDI`/`WaitDO` is an error (scripted inputs
 //! come later); interrupts never fire.
@@ -55,6 +69,9 @@ use program_ir::ir::{
 };
 use station_model::scene::Pose;
 
+use crate::motion_settings::{
+    AccelError, MotionSettings, PathAccelRecord, SingMode, VelocityRecord,
+};
 use crate::sysdata;
 use crate::value::{self, Value};
 use std::sync::Arc;
@@ -362,6 +379,105 @@ struct QueuedMove {
     end_tcp: Pose,
     /// The tool of this move; a chain must share one.
     tcp_to_flange: Pose,
+    /// The singularity mode this move is interpolated with
+    /// ([`MotionSettings::sing_interpolation`]); a chain must share one.
+    sing: SingMode,
+}
+
+/// What sets the time of a joint move, beyond the axis limits.
+#[derive(Clone, Copy)]
+enum JointPace {
+    /// The speed data: the move is stretched until the straight line
+    /// between its end points respects these speeds (mm/s, rad/s; A20).
+    Chord { v_tcp: f64, v_ori: f64 },
+    /// A time given in the instruction (`\T`): the move takes at least
+    /// this long (s).
+    Timed(f64),
+}
+
+/// An optional argument of a system procedure call, as given.
+enum OptValue<'a> {
+    /// `\Name` alone.
+    Switch,
+    /// `\Name := expression`.
+    Expr(&'a ExprIr),
+    /// `\Name ? parameter` with the parameter present: its value.
+    Passed(Value),
+}
+
+/// One optional argument that is present in a call.
+struct OptArg<'a> {
+    name: &'a Name,
+    value: OptValue<'a>,
+    span: Span,
+}
+
+/// The arguments of a system procedure call, split for reading: the
+/// positional ones in order, and the optional ones that are present. A
+/// conditional argument (`\Name ? parameter`) is present exactly when the
+/// calling routine's parameter is.
+fn split_call_args<'a>(args: &'a [ArgIr], frame: &Frame) -> (Vec<&'a ExprIr>, Vec<OptArg<'a>>) {
+    let mut positional = Vec::new();
+    let mut optional = Vec::new();
+    for arg in args {
+        match arg {
+            ArgIr::Positional(e) => positional.push(e),
+            ArgIr::Named { name, value, span } => optional.push(OptArg {
+                name,
+                value: match value {
+                    Some(e) => OptValue::Expr(e),
+                    None => OptValue::Switch,
+                },
+                span: *span,
+            }),
+            ArgIr::Conditional { name, param, span } => {
+                if let Some(Some(v)) = frame.params.get(*param) {
+                    optional.push(OptArg {
+                        name,
+                        value: OptValue::Passed(v.clone()),
+                        span: *span,
+                    });
+                }
+            }
+        }
+    }
+    (positional, optional)
+}
+
+/// The error for an optional argument a system procedure does not have;
+/// `takes` says what it does have ("only \FinePointRamp").
+fn unknown_option(proc_name: &str, takes: &str, opt: &OptArg<'_>) -> Flow {
+    fatal(
+        format!(
+            "{proc_name} has no argument \\{} (it takes {takes})",
+            opt.name.display
+        ),
+        opt.span,
+    )
+}
+
+/// A switch argument (`\On`, `\Wrist`) must come without a value.
+fn switch_only(proc_name: &str, opt: &OptArg<'_>) -> Result<(), Flow> {
+    if matches!(opt.value, OptValue::Expr(_)) {
+        return Err(fatal(
+            format!("{proc_name} \\{} takes no value", opt.name.display),
+            opt.span,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `identity` (a lower-case procedure name) is one of the
+/// instructions that only change the motion settings. They run between
+/// zoned moves without ending the blend.
+// ASSUMPTION: A-M3-5 — the new values apply from the next move queued;
+// whether a real controller turns the point before such an instruction
+// into a stop point is not documented (docs/decisions.md).
+fn is_motion_setting(identity: &str) -> bool {
+    matches!(
+        identity,
+        "accset" | "velset" | "pathacclim" | "singarea" | "confj" | "confl"
+    )
 }
 
 struct Engine<'a> {
@@ -380,6 +496,8 @@ struct Engine<'a> {
     tcp_trace: Vec<TcpSample>,
     /// Queued zoned cartesian moves, blended into one path on flush.
     pending: Vec<QueuedMove>,
+    /// The motion settings in force; the defaults when a run starts.
+    settings: MotionSettings,
     instructions: u64,
     warned: Vec<String>,
     marks: Vec<ExecMark>,
@@ -407,6 +525,7 @@ impl<'a> Engine<'a> {
                 pos: fk::flange_pose(robot, &opts.start_joints).translation,
             }],
             pending: Vec::new(),
+            settings: MotionSettings::default(),
             instructions: 0,
             warned: Vec::new(),
             marks: Vec::new(),
@@ -460,6 +579,10 @@ impl Engine<'_> {
         }
         self.log
             .push(format!("program started: {}", routine.name.display));
+        // The motion settings are at their defaults when "starting program
+        // execution from the beginning" (3HAC050917-001 rev AC, AccSet
+        // p. 28; the same list for SingArea, p. 734).
+        self.settings.reset();
         let params = vec![None; routine.params.len()];
         match self.run_routine(entry, params, 0) {
             Ok(_) | Err(Flow::Stop) => {
@@ -700,6 +823,12 @@ impl Engine<'_> {
                 callee: Callee::Routine(_),
                 ..
             } => {}
+            // Motion settings change what the next queued move gets;
+            // the moves already queued keep theirs (A-M3-5).
+            InstrKind::CallProcedure {
+                callee: Callee::External(name),
+                ..
+            } if is_motion_setting(&name.identity) => {}
             _ => self.flush_motion()?,
         }
         match &instr.kind {
@@ -1044,11 +1173,358 @@ impl Engine<'_> {
                 self.log.push("Stop".to_owned());
                 Err(Flow::Stop)
             }
+            // The motion settings (keep this list equal to
+            // `is_motion_setting`): the instruction spelling and the
+            // argument reading are here, the state and its rules in
+            // `motion_settings`.
+            "accset" => self.exec_accset(args, frame, depth, span),
+            "velset" => self.exec_velset(args, frame, depth, span),
+            "pathacclim" => self.exec_pathacclim(args, frame, depth, span),
+            "singarea" => self.exec_singarea(args, frame, span),
+            "confj" => self.exec_conf("ConfJ", args, frame, span),
+            "confl" => self.exec_conf("ConfL", args, frame, span),
             other => Err(fatal(
                 format!("procedure '{other}' is not available in the virtual controller yet"),
                 span,
             )),
         }
+    }
+
+    // ---- Motion settings -------------------------------------------------
+
+    /// A required numeric argument of a system procedure; `what` names it
+    /// in the error.
+    fn num_arg(
+        &mut self,
+        e: &ExprIr,
+        what: &str,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Result<f64, Flow> {
+        self.eval(e, frame, depth)?
+            .as_num()
+            .map_err(|err| fatal(format!("{what}: {err}"), e.span()))
+    }
+
+    /// A required boolean argument of a system procedure.
+    fn bool_arg(
+        &mut self,
+        e: &ExprIr,
+        what: &str,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Result<bool, Flow> {
+        self.eval(e, frame, depth)?
+            .as_bool()
+            .map_err(|err| fatal(format!("{what}: {err}"), e.span()))
+    }
+
+    /// The number an optional argument carries; `what` names it in the
+    /// error (for example `AccSet \FinePointRamp`).
+    fn opt_num(
+        &mut self,
+        arg: &OptArg<'_>,
+        what: &str,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Result<f64, Flow> {
+        let (value, span) = match &arg.value {
+            OptValue::Expr(e) => (self.eval(e, frame, depth)?, e.span()),
+            OptValue::Passed(v) => (v.clone(), arg.span),
+            OptValue::Switch => {
+                return Err(fatal(
+                    format!(
+                        "{what} needs a number (write \\{}:=<number>)",
+                        arg.name.display
+                    ),
+                    arg.span,
+                ));
+            }
+        };
+        value
+            .as_num()
+            .map_err(|err| fatal(format!("{what}: {err}"), span))
+    }
+
+    /// `AccSet Acc Ramp [\FinePointRamp]` (3HAC050917-001 rev AC
+    /// pp. 27–28): the acceleration of the moves executed from here on.
+    fn exec_accset(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        let [acc, ramp] = positional.as_slice() else {
+            return Err(fatal(
+                "AccSet takes two numbers, Acc and Ramp (percent), and the optional \
+                 \\FinePointRamp",
+                span,
+            ));
+        };
+        let acc = self.num_arg(acc, "AccSet Acc", frame, depth)?;
+        let ramp = self.num_arg(ramp, "AccSet Ramp", frame, depth)?;
+        let mut fine_point_ramp = None;
+        for opt in &optional {
+            if opt.name.identity != "finepointramp" {
+                return Err(unknown_option("AccSet", "only \\FinePointRamp", opt));
+            }
+            fine_point_ramp = Some(self.opt_num(opt, "AccSet \\FinePointRamp", frame, depth)?);
+        }
+        let adjusted = self
+            .settings
+            .set_acceleration(acc, ramp, fine_point_ramp)
+            .map_err(|e| {
+                let message = match e {
+                    AccelError::Accel(v) => format!("AccSet Acc must be a number, got {v}"),
+                    AccelError::Ramp(v) => format!("AccSet Ramp must be a number, got {v}"),
+                    AccelError::FinePointRamp(v) => format!(
+                        "AccSet \\FinePointRamp must be above 0 and at most 100 (percent), \
+                         got {}",
+                        fmt_num(v)
+                    ),
+                };
+                fatal(message, span)
+            })?;
+        if adjusted.accel_raised {
+            self.warn_once("AccSet: an Acc below 20 is used as 20 (percent)");
+        }
+        if adjusted.ramp_raised {
+            self.warn_once("AccSet: a Ramp below 10 is used as 10 (percent)");
+        }
+        if adjusted.lowered_to_100 {
+            self.warn_once("AccSet: a value above 100 is used as 100 (percent, A-M3-4)");
+        }
+        if !self.settings.ramps_are_default() {
+            self.warn_once(
+                "AccSet Ramp / FinePointRamp are recorded but not modelled (no jerk limit, \
+                 A-M3-4)",
+            );
+        }
+        Ok(())
+    }
+
+    /// `VelSet Override Max` (p. 1022). Recorded, not modelled: the run
+    /// goes on at the programmed speeds, and the log says so.
+    fn exec_velset(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        if let Some(opt) = optional.first() {
+            return Err(unknown_option("VelSet", "no optional arguments", opt));
+        }
+        let [override_pct, max_tcp] = positional.as_slice() else {
+            return Err(fatal(
+                "VelSet takes two numbers, Override (percent) and Max (mm/s)",
+                span,
+            ));
+        };
+        let override_pct = self.num_arg(override_pct, "VelSet Override", frame, depth)?;
+        let max_tcp = self.num_arg(max_tcp, "VelSet Max", frame, depth)?;
+        self.settings.recorded.velocity = Some(VelocityRecord {
+            override_pct,
+            max_tcp,
+        });
+        self.warn_once("VelSet is recorded but not modelled: speeds run as programmed");
+        Ok(())
+    }
+
+    /// `PathAccLim AccLim [\AccMax] DecelLim [\DecelMax]` (pp. 517–519).
+    /// Recorded, not modelled: the path acceleration stays at the planning
+    /// value, and the log says so when a limit was asked for.
+    fn exec_pathacclim(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        let [limit_accel, limit_decel] = positional.as_slice() else {
+            return Err(fatal(
+                "PathAccLim takes AccLim and DecelLim (TRUE or FALSE), each with an \
+                 optional limit in m/s2 (\\AccMax, \\DecelMax)",
+                span,
+            ));
+        };
+        let limit_accel = self.bool_arg(limit_accel, "PathAccLim AccLim", frame, depth)?;
+        let limit_decel = self.bool_arg(limit_decel, "PathAccLim DecelLim", frame, depth)?;
+        let mut accel_max = None;
+        let mut decel_max = None;
+        for opt in &optional {
+            match opt.name.identity.as_str() {
+                "accmax" => {
+                    accel_max = Some(self.opt_num(opt, "PathAccLim \\AccMax", frame, depth)?);
+                }
+                "decelmax" => {
+                    decel_max = Some(self.opt_num(opt, "PathAccLim \\DecelMax", frame, depth)?);
+                }
+                _ => {
+                    return Err(unknown_option(
+                        "PathAccLim",
+                        "only \\AccMax and \\DecelMax",
+                        opt,
+                    ));
+                }
+            }
+        }
+        let record = PathAccelRecord {
+            limit_accel,
+            accel_max,
+            limit_decel,
+            decel_max,
+        };
+        self.settings.recorded.path_accel = Some(record);
+        // `PathAccLim FALSE, FALSE` is the default state, which is what
+        // runs: nothing to report.
+        if record.limits_anything() {
+            self.warn_once(
+                "PathAccLim is recorded but not modelled: path acceleration runs at the \
+                 planning value",
+            );
+        }
+        Ok(())
+    }
+
+    /// `SingArea [\Wrist] | [\LockAxis4] | [\Off]` (pp. 733–734). "If none
+    /// of the arguments are specified the system will be set to \Off."
+    /// `\Wrist` and `\LockAxis4` are recorded and run as `\Off` (A-M3-7).
+    fn exec_singarea(&mut self, args: &[ArgIr], frame: &Frame, span: Span) -> Result<(), Flow> {
+        const FORMS: &str = "one of \\Wrist, \\LockAxis4 or \\Off";
+        let (positional, optional) = split_call_args(args, frame);
+        if !positional.is_empty() || optional.len() > 1 {
+            return Err(fatal(format!("SingArea takes {FORMS}"), span));
+        }
+        let mode = match optional.first() {
+            None => SingMode::Off,
+            Some(opt) => {
+                switch_only("SingArea", opt)?;
+                match opt.name.identity.as_str() {
+                    "off" => SingMode::Off,
+                    "wrist" => SingMode::Wrist,
+                    "lockaxis4" => SingMode::LockAxis4,
+                    _ => return Err(unknown_option("SingArea", FORMS, opt)),
+                }
+            }
+        };
+        self.settings.sing = mode;
+        match mode {
+            SingMode::Off => {}
+            SingMode::Wrist => self.warn_once(
+                "SingArea \\Wrist is recorded; linear and circular moves are interpolated \
+                 as \\Off (A-M3-7)",
+            ),
+            SingMode::LockAxis4 => self.warn_once(
+                "SingArea \\LockAxis4 is recorded; linear and circular moves are \
+                 interpolated as \\Off (A-M3-7)",
+            ),
+        }
+        Ok(())
+    }
+
+    /// `ConfJ [\On] | [\Off]` and `ConfL [\On] | [\Off]` (pp. 158–161).
+    /// `ConfJ` decides how a `MoveJ` picks its solution; `ConfL` is
+    /// recorded (linear and circular moves are not supervised here).
+    fn exec_conf(
+        &mut self,
+        proc_name: &str,
+        args: &[ArgIr],
+        frame: &Frame,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        if !positional.is_empty() || optional.len() > 1 {
+            return Err(fatal(format!("{proc_name} takes \\On or \\Off"), span));
+        }
+        let on = match optional.first() {
+            // ConfL: "If the argument \On (or no argument) is used"
+            // (p. 160).
+            // ASSUMPTION: A-M3-15 — ConfJ without an argument is read the
+            // same way, as \On; the pages on file do not say it for ConfJ
+            // (docs/decisions.md).
+            None => true,
+            Some(opt) => {
+                switch_only(proc_name, opt)?;
+                match opt.name.identity.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(unknown_option(proc_name, "\\On or \\Off", opt)),
+                }
+            }
+        };
+        if proc_name == "ConfJ" {
+            self.settings.conf_joint = on;
+        } else {
+            self.settings.conf_linear = on;
+        }
+        Ok(())
+    }
+
+    /// The joints of a `MoveJ` target with the configuration control off
+    /// (`ConfJ \Off`): "the robot cannot switch main axis configuration -
+    /// it will search for a solution with the same main axis configuration
+    /// as the current one, but it moves to the closest wrist configuration
+    /// for axes 4 and 6" (3HAC050917-001 rev AC pp. 158–159). `None` when
+    /// the pose has no in-limit solution at all.
+    // ASSUMPTION: A-M3-9 — the manual does not define "main axis
+    // configuration". Taken as the two arm bits of cfx: the wrist centre
+    // in front of or behind axis 1 (4) and the elbow (2), as
+    // `ik::conf_data` numbers them (A17). Among the in-limit solutions
+    // that keep both, the one nearest the current axes is used; when none
+    // keeps them, the nearest solution of all, with a note in the log
+    // (docs/decisions.md).
+    fn solve_keeping_the_arm(&mut self, flange: &Pose) -> Result<Option<[f64; 6]>, ik::IkError> {
+        const ARM_BITS: i32 = 0b110;
+        let seed = self.joints;
+        let Some(current) = ik::conf_data(self.robot, &seed) else {
+            // A robot family without configuration numbering: nearest.
+            return Ok(ik::nearest_to_seed(self.robot, flange, &seed)?.map(|s| s.joints));
+        };
+        let all = ik::solve_flange_seeded(self.robot, flange, Some(&seed))?;
+        let mut best: Option<(f64, [f64; 6])> = None;
+        for sol in &all.solutions {
+            if sol.conf.cfx & ARM_BITS != current.cfx & ARM_BITS {
+                continue;
+            }
+            // The solver returns axes 4 and 6 within half a turn of zero;
+            // the closest wrist can be a whole turn further.
+            for k4 in [-1.0, 0.0, 1.0] {
+                for k6 in [-1.0, 0.0, 1.0] {
+                    let mut joints = sol.joints;
+                    joints[3] += k4 * std::f64::consts::TAU;
+                    joints[5] += k6 * std::f64::consts::TAU;
+                    if !self.robot.limits[3].contains(joints[3])
+                        || !self.robot.limits[5].contains(joints[5])
+                    {
+                        continue;
+                    }
+                    let dist: f64 = joints
+                        .iter()
+                        .zip(seed.iter())
+                        .map(|(a, b)| (a - b) * (a - b))
+                        .sum();
+                    if best.as_ref().is_none_or(|(d, _)| dist < *d) {
+                        best = Some((dist, joints));
+                    }
+                }
+            }
+        }
+        if let Some((_, joints)) = best {
+            return Ok(Some(joints));
+        }
+        let nearest = ik::nearest_to_seed(self.robot, flange, &seed)?;
+        if nearest.is_some() {
+            self.warn_once(
+                "ConfJ \\Off: no solution of a MoveJ target keeps the arm's current \
+                 configuration; the nearest one was used",
+            );
+        }
+        Ok(nearest.map(|s| s.joints))
     }
 
     // ---- Motion ----------------------------------------------------------
@@ -1063,10 +1539,65 @@ impl Engine<'_> {
         depth: usize,
         span: Span,
     ) -> Result<(), Flow> {
-        for extra in &m.extras {
-            if let ArgIr::Named { name, .. } = extra {
-                self.warn_once(&format!("motion option \\{} is ignored (v1)", name.display));
+        // Speed, time and zone given in the instruction itself (`\V`, `\T`,
+        // `\Z`; 3HAC050917-001 rev AC, MoveL p. 463). Every other option
+        // is passed over with a note.
+        let (_, options) = split_call_args(&m.extras, frame);
+        let mut opt_v = None;
+        let mut opt_t = None;
+        let mut opt_z = None;
+        for opt in &options {
+            match opt.name.identity.as_str() {
+                "v" => {
+                    let v = self.opt_num(opt, "\\V", frame, depth)?;
+                    if !(v.is_finite() && v > 0.0) {
+                        return Err(fatal(
+                            format!("\\V must be a TCP speed above 0 mm/s, got {}", fmt_num(v)),
+                            opt.span,
+                        ));
+                    }
+                    opt_v = Some(v);
+                }
+                "t" => {
+                    let t = self.opt_num(opt, "\\T", frame, depth)?;
+                    if !(t.is_finite() && t > 0.0) {
+                        return Err(fatal(
+                            format!("\\T must be a time above 0 s, got {}", fmt_num(t)),
+                            opt.span,
+                        ));
+                    }
+                    opt_t = Some(t);
+                }
+                "z" => {
+                    let z = self.opt_num(opt, "\\Z", frame, depth)?;
+                    if !(z.is_finite() && z >= 0.0) {
+                        return Err(fatal(
+                            format!(
+                                "\\Z must be a zone radius of 0 mm or more, got {}",
+                                fmt_num(z)
+                            ),
+                            opt.span,
+                        ));
+                    }
+                    opt_z = Some(z);
+                }
+                _ => {
+                    if !matches!(opt.value, OptValue::Passed(_)) {
+                        self.warn_once(&format!(
+                            "motion option \\{} is ignored (v1)",
+                            opt.name.display
+                        ));
+                    }
+                }
             }
+        }
+        // The syntax allows one of the two: `Speed [\V] | [\T]` (p. 466).
+        if opt_v.is_some() && opt_t.is_some() {
+            return Err(fatal(
+                "a move takes \\V or \\T, not both (\\V gives the TCP speed, \\T the time of \
+                 the whole move)",
+                span,
+            ));
         }
         // Tool: default tool0.
         let tool_value = match &m.tool {
@@ -1105,11 +1636,52 @@ impl Engine<'_> {
         let speed = value::decode_speeddata(&speed_value)
             .map_err(|e| fatal(format!("speed: {e}"), m.speed.span()))?;
         let ovr = self.opts.speed_override.clamp(1e-3, 1.0);
-        let v_tcp = speed.v_tcp * ovr;
+        // `\V` "is then substituted for the corresponding velocity
+        // specified in the speed data" (p. 463); the run's speed override
+        // applies to it as to the speed data.
+        let v_tcp = opt_v.unwrap_or(speed.v_tcp) * ovr;
         let v_ori = speed.v_ori_deg.to_radians() * ovr;
+        // `\T`: the time of the whole move, stretched by the override
+        // like the speeds.
+        let timed = opt_t.map(|t| t / ovr);
+        // A timed move takes at least its time, so one that cannot end
+        // inside the run's time limit is refused here, before a path that
+        // long is planned and sampled (a time of days would otherwise be
+        // sampled in full first and only then run into the limit).
+        if let Some(t) = timed
+            && self.clock + t > self.opts.max_virtual_s
+        {
+            return Err(fatal(
+                format!(
+                    "virtual time limit exceeded ({} s): this move is timed to take {} s (\\T)",
+                    self.opts.max_virtual_s,
+                    fmt_num(t)
+                ),
+                span,
+            ));
+        }
         let zone_value = self.eval(&m.zone, frame, depth)?;
-        let zone = value::decode_zonedata(&zone_value)
-            .map_err(|e| fatal(format!("zone: {e}"), m.zone.span()))?;
+        let zone = match opt_z {
+            // `\Z` is "substituted for the corresponding zone specified
+            // in the zone data" (p. 463): the TCP zone radius. The
+            // reorientation radius the zone data writes is then kept at
+            // or above it (A-M3-14).
+            Some(z) => value::decode_zonedata_with_tcp_zone(&zone_value, z),
+            None => value::decode_zonedata(&zone_value),
+        }
+        .map_err(|e| fatal(format!("zone: {e}"), m.zone.span()))?;
+        if opt_z.is_some() && zone.fine {
+            self.warn_once(
+                "\\Z on a stop point changes nothing: the point stays a stop point (A-M3-14)",
+            );
+        }
+        // The acceleration setting in force when the instruction is
+        // executed (AccSet) goes with the move.
+        let accel_scale = self.settings.accel_scale();
+        let pace = match timed {
+            Some(t) => JointPace::Timed(t),
+            None => JointPace::Chord { v_tcp, v_ori },
+        };
         let target_name = expr_display_name(&m.target, self.module);
 
         match m.kind {
@@ -1136,7 +1708,7 @@ impl Engine<'_> {
                 if !zone.fine {
                     self.warn_once("fly-by zones on joint moves run as stop points (A18)");
                 }
-                let dur = self.play_joint_move(to, v_tcp, v_ori, ovr, &tool.tframe, span)?;
+                let dur = self.play_joint_move(to, pace, ovr, accel_scale, &tool.tframe, span)?;
                 self.marks.push(ExecMark {
                     t_start: self.clock - dur,
                     t_end: self.clock,
@@ -1151,37 +1723,49 @@ impl Engine<'_> {
                 self.flush_motion()?;
                 let (tcp, robconf) = self.motion_target(&m.target, frame, depth, &wobj)?;
                 let flange = tcp.compose(tool.tframe.inverse());
-                // A joint move goes to the programmed configuration
-                // (3HAC050917-001 §3.20); linear and circular moves keep
-                // the arm's current one along the path.
-                #[allow(clippy::cast_possible_truncation)]
-                let want = ik::ConfData {
-                    cf1: robconf[0].round() as i32,
-                    cf4: robconf[1].round() as i32,
-                    cf6: robconf[2].round() as i32,
-                    cfx: robconf[3].round() as i32,
+                let to = if self.settings.conf_joint {
+                    // A joint move goes to the programmed configuration
+                    // (3HAC050917-001 §3.20); linear and circular moves
+                    // keep the arm's current one along the path.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let want = ik::ConfData {
+                        cf1: robconf[0].round() as i32,
+                        cf4: robconf[1].round() as i32,
+                        cf6: robconf[2].round() as i32,
+                        cfx: robconf[3].round() as i32,
+                    };
+                    let sol = ik::solve_with_conf(self.robot, &flange, &self.joints, want)
+                        .map_err(|e| fatal(format!("{target_name}: {e}"), m.target.span()))?;
+                    let Some((sol, matched)) = sol else {
+                        return Err(self.reach_error(&flange, &target_name, m.target.span()));
+                    };
+                    match matched {
+                        ik::ConfMatch::Exact => {}
+                        ik::ConfMatch::Arm => self.warn_once(
+                            "a MoveJ target's axis-4/axis-6 quadrant could not be matched; \
+                             the arm configuration (cfx, cf1) is as programmed",
+                        ),
+                        ik::ConfMatch::Nearest => self.warn_once(
+                            "a MoveJ target's programmed configuration has no in-limit \
+                             solution in this model; the nearest configuration was used",
+                        ),
+                    }
+                    sol.joints
+                } else {
+                    // ConfJ \Off: the programmed configuration is not
+                    // used; the arm keeps the one it is in.
+                    let sol = self
+                        .solve_keeping_the_arm(&flange)
+                        .map_err(|e| fatal(format!("{target_name}: {e}"), m.target.span()))?;
+                    let Some(joints) = sol else {
+                        return Err(self.reach_error(&flange, &target_name, m.target.span()));
+                    };
+                    joints
                 };
-                let sol = ik::solve_with_conf(self.robot, &flange, &self.joints, want)
-                    .map_err(|e| fatal(format!("{target_name}: {e}"), m.target.span()))?;
-                let Some((sol, matched)) = sol else {
-                    return Err(self.reach_error(&flange, &target_name, m.target.span()));
-                };
-                match matched {
-                    ik::ConfMatch::Exact => {}
-                    ik::ConfMatch::Arm => self.warn_once(
-                        "a MoveJ target's axis-4/axis-6 quadrant could not be matched; the \
-                         arm configuration (cfx, cf1) is as programmed",
-                    ),
-                    ik::ConfMatch::Nearest => self.warn_once(
-                        "a MoveJ target's programmed configuration has no in-limit solution \
-                         in this model; the nearest configuration was used",
-                    ),
-                }
                 if !zone.fine {
                     self.warn_once("fly-by zones on joint moves run as stop points (A18)");
                 }
-                let dur =
-                    self.play_joint_move(sol.joints, v_tcp, v_ori, ovr, &tool.tframe, span)?;
+                let dur = self.play_joint_move(to, pace, ovr, accel_scale, &tool.tframe, span)?;
                 self.marks.push(ExecMark {
                     t_start: self.clock - dur,
                     t_end: self.clock,
@@ -1194,9 +1778,13 @@ impl Engine<'_> {
             }
             MotionKind::Linear | MotionKind::Circular => {
                 let tcp_to_flange = tool.tframe.inverse();
-                // A chain shares one tool; switching tools flushes first.
+                // A chain shares one tool and one singularity mode;
+                // a change of either flushes first. (Every mode is
+                // interpolated as off today, A-M3-7, so the mode never
+                // differs yet.)
+                let sing = self.settings.sing_interpolation();
                 if let Some(last) = self.pending.last()
-                    && !pose_close(&last.tcp_to_flange, &tcp_to_flange)
+                    && (!pose_close(&last.tcp_to_flange, &tcp_to_flange) || last.sing != sing)
                 {
                     self.flush_motion()?;
                 }
@@ -1234,9 +1822,29 @@ impl Engine<'_> {
                         )
                     }
                 };
+                let mut seg = seg.with_accel_scale(accel_scale);
                 // A zero-length move (same point, new orientation) cannot
                 // blend; it runs as its own path.
-                let zero_len = seg.geometry.length() < 0.01;
+                let length = seg.geometry.length();
+                let zero_len = length < 0.01;
+                if let Some(t) = timed {
+                    // `\T`: "The speed data is computed under the
+                    // assumption that the speed is constant during the
+                    // movement" (p. 463): the programmed length and the
+                    // tool's turn, each over the time. With ramps the
+                    // move then takes a little longer than the time
+                    // given, as the manual says it does from or to a
+                    // stop point. A move without length keeps its TCP
+                    // speed (there is nothing for it to act on), and one
+                    // without a turn its reorientation speed.
+                    if !zero_len {
+                        seg.v_tcp = length / t;
+                    }
+                    let turn = seg.turned_angle();
+                    if turn > 1e-9 {
+                        seg.v_ori = turn / t;
+                    }
+                }
                 if zero_len {
                     self.flush_motion()?;
                 }
@@ -1249,6 +1857,7 @@ impl Engine<'_> {
                     instr_span: span,
                     end_tcp: to_tcp,
                     tcp_to_flange,
+                    sing,
                 });
                 if zone.fine || zero_len || self.pending.len() >= Self::LOOKAHEAD {
                     self.flush_motion()?;
@@ -1393,24 +2002,35 @@ impl Engine<'_> {
     }
 
     /// Plan, sample and play a synchronized joint move with its trapezoid
-    /// profile, capped so the TCP chord respects the programmed speeds
-    /// (A20). Returns the duration.
+    /// profile: axis accelerations scaled by `accel_scale` (AccSet), then
+    /// stretched so the TCP chord respects the programmed speeds (A20)
+    /// or, for a timed move (`\T`), so it takes at least the time given.
+    /// Either way the axis limits keep the last word: "If the robot
+    /// cannot keep this speed during the whole movement … the actual
+    /// movement time will be larger than the programmed time"
+    /// (3HAC050917-001 rev AC p. 463). Returns the duration.
     fn play_joint_move(
         &mut self,
         to: [f64; 6],
-        v_tcp: f64,
-        v_ori: f64,
+        pace: JointPace,
         ovr: f64,
+        accel_scale: f64,
         tframe: &Pose,
         span: Span,
     ) -> Result<f64, Flow> {
-        let mv = JointMove::plan(self.robot, self.joints, to, ovr)
+        let mv = JointMove::plan_scaled(self.robot, self.joints, to, ovr, accel_scale)
             .map_err(|e| fatal(format!("joint move: {e}"), span))?;
-        let from_pose = fk::flange_pose(self.robot, &self.joints);
-        let to_pose = fk::flange_pose(self.robot, &to);
-        let dist = (to_pose.translation - from_pose.translation).length();
-        let angle = from_pose.rotation.angle_between(to_pose.rotation);
-        let mv = mv.stretched_to((dist / v_tcp).max(angle / v_ori));
+        let at_least = match pace {
+            JointPace::Chord { v_tcp, v_ori } => {
+                let from_pose = fk::flange_pose(self.robot, &self.joints);
+                let to_pose = fk::flange_pose(self.robot, &to);
+                let dist = (to_pose.translation - from_pose.translation).length();
+                let angle = from_pose.rotation.angle_between(to_pose.rotation);
+                (dist / v_tcp).max(angle / v_ori)
+            }
+            JointPace::Timed(t) => t,
+        };
+        let mv = mv.stretched_to(at_least);
         let duration = mv.duration;
         let start = self.clock;
         if duration > 0.0 {
@@ -3602,5 +4222,1440 @@ mod tests {
         assert_clean(&report);
         assert_eq!(tp_lines(&report), vec!["TPWrite: before"]);
         assert_logged(&report, "EXIT");
+    }
+
+    // ---- Motion settings and motion arguments ----------------------------
+
+    /// A call of a system procedure, such as `AccSet 50, 100`.
+    fn setting(name: &str, args: Vec<ArgIr>) -> Instr {
+        instr(InstrKind::CallProcedure {
+            callee: Callee::External(nm(name)),
+            args,
+        })
+    }
+
+    fn pos(e: ExprIr) -> ArgIr {
+        ArgIr::Positional(e)
+    }
+
+    /// `\Name`.
+    fn switch(name: &str) -> ArgIr {
+        ArgIr::Named {
+            name: nm(name),
+            value: None,
+            span: sp(),
+        }
+    }
+
+    /// `\Name := value`.
+    fn opt(name: &str, value: f64) -> ArgIr {
+        ArgIr::Named {
+            name: nm(name),
+            value: Some(lit(value)),
+            span: sp(),
+        }
+    }
+
+    fn accset(acc: f64, ramp: f64) -> Instr {
+        setting("AccSet", vec![pos(lit(acc)), pos(lit(ramp))])
+    }
+
+    /// [`motion`] with options in the instruction (`\V:=300`).
+    fn motion_with(
+        kind: MotionKind,
+        target: ExprIr,
+        speed: &str,
+        zone: &str,
+        extras: Vec<ArgIr>,
+    ) -> Instr {
+        instr(InstrKind::Motion(Box::new(MotionIr {
+            kind,
+            via: None,
+            target,
+            speed: load(ext(speed)),
+            zone: load(ext(zone)),
+            tool: None,
+            workobject: None,
+            extras,
+        })))
+    }
+
+    /// Flange Z along world +X, as in the other motion tests.
+    fn line_q() -> glam::DQuat {
+        glam::DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2)
+    }
+
+    const LINE_FROM: DVec3 = DVec3::new(1500.0, -250.0, 1300.0);
+    const LINE_TO: DVec3 = DVec3::new(1500.0, 250.0, 1300.0);
+
+    /// `MoveJ` to the start of a 500 mm line along world y (a stop point),
+    /// then `before`, then `MoveL pB` to its end, a stop point, with the
+    /// given speed data and options.
+    fn line_program(before: Vec<Instr>, speed: &str, extras: Vec<ArgIr>) -> ModuleIr {
+        let mut body = vec![motion(
+            MotionKind::Joint,
+            robtarget_expr(LINE_FROM, line_q()),
+            "v1000",
+            "fine",
+        )];
+        body.extend(before);
+        body.push(motion_with(
+            MotionKind::Linear,
+            load(data(0)),
+            speed,
+            "fine",
+            extras,
+        ));
+        module(
+            vec![named_target("pB", LINE_TO, line_q())],
+            vec![procedure("main", body)],
+        )
+    }
+
+    /// Run with 4 ms samples (the default 20 ms is too coarse to read an
+    /// acceleration from).
+    fn run_fine(module: &ModuleIr) -> RunReport {
+        let robot = irb4600_40_255();
+        let opts = ExecOptions {
+            sample_dt: 0.004,
+            ..ExecOptions::default()
+        };
+        execute(module, &robot, &opts)
+    }
+
+    /// Start and end time of the last instruction with a duration.
+    fn last_move(report: &RunReport) -> (f64, f64) {
+        let mark = report.marks.last().expect("a move must have run");
+        (mark.t_start, mark.t_end)
+    }
+
+    fn last_move_time(report: &RunReport) -> f64 {
+        let (start, end) = last_move(report);
+        end - start
+    }
+
+    /// The acceleration (mm/s²) the TCP leaves a stop with at time
+    /// `t_start`, read from the three samples after it: from rest at a
+    /// constant acceleration the TCP is `a·t²/2` from the stop.
+    fn start_acceleration(report: &RunReport, t_start: f64, dt: f64) -> [f64; 3] {
+        let i0 = report
+            .tcp_trace
+            .iter()
+            .rposition(|s| s.t <= t_start + 1e-9)
+            .expect("a sample at the stop");
+        let p0 = report.tcp_trace[i0].pos;
+        let mut out = [0.0; 3];
+        for (k, a) in out.iter_mut().enumerate() {
+            let s = &report.tcp_trace[i0 + k + 1];
+            let t = s.t - t_start;
+            #[allow(clippy::cast_precision_loss)]
+            let expect_t = (k + 1) as f64 * dt;
+            assert!((t - expect_t).abs() < 1e-9, "sample {k} at {t} s");
+            *a = 2.0 * (s.pos - p0).length() / (t * t);
+        }
+        out
+    }
+
+    /// Peak TCP speed (mm/s) between two times, from the TCP trace.
+    fn peak_tcp_speed(report: &RunReport, from: f64, to: f64) -> f64 {
+        let mut peak = 0.0f64;
+        for w in report.tcp_trace.windows(2) {
+            let dt = w[1].t - w[0].t;
+            if dt > 1e-9 && w[0].t >= from - 1e-9 && w[1].t <= to + 1e-9 {
+                peak = peak.max((w[1].pos - w[0].pos).length() / dt);
+            }
+        }
+        peak
+    }
+
+    fn notes(report: &RunReport, containing: &str) -> usize {
+        report
+            .log
+            .iter()
+            .filter(|l| l.starts_with("note: ") && l.contains(containing))
+            .count()
+    }
+
+    #[track_caller]
+    fn error_of(report: &RunReport) -> &str {
+        match &report.error {
+            Some(e) => &e.message,
+            None => panic!("the run must fail; log: {:#?}", report.log),
+        }
+    }
+
+    /// The motion settings a program leaves behind.
+    #[track_caller]
+    fn settings_after(module: &ModuleIr) -> MotionSettings {
+        let robot = irb4600_40_255();
+        let opts = ExecOptions::default();
+        let mut engine = Engine::new(module, &robot, &opts);
+        assert!(
+            matches!(engine.run(), Ok(())),
+            "the run failed: {:#?}",
+            engine.log
+        );
+        engine.settings
+    }
+
+    /// The ramp time `v / a` of a 1000 mm/s move at the planning
+    /// acceleration: a line of 500 mm takes `0.5 s` plus this.
+    const RAMP_V1000: f64 = 1000.0 / path::PLANNING_TCP_ACCEL;
+
+    #[test]
+    fn accset_halves_acceleration() {
+        // A fine MoveL of 500 mm at v1000 takes length/speed plus one
+        // ramp time speed/acceleration. AccSet 50 halves the
+        // acceleration, so the ramp time doubles; the speed stays.
+        let plain = run_fine(&line_program(Vec::new(), "v1000", Vec::new()));
+        assert_clean(&plain);
+        let half = run_fine(&line_program(
+            vec![accset(50.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        assert_clean(&half);
+        let ramp_plain = last_move_time(&plain) - 0.5;
+        let ramp_half = last_move_time(&half) - 0.5;
+        assert!(
+            (ramp_plain / RAMP_V1000 - 1.0).abs() < 0.02,
+            "ramp {ramp_plain} s"
+        );
+        assert!(
+            (ramp_half / ramp_plain - 2.0).abs() < 0.02,
+            "ramps {ramp_plain} s and {ramp_half} s"
+        );
+        for report in [&plain, &half] {
+            let (from, to) = last_move(report);
+            let peak = peak_tcp_speed(report, from, to);
+            assert!((peak / 1000.0 - 1.0).abs() < 0.01, "peak {peak} mm/s");
+            assert!(notes(report, "AccSet") == 0, "{:#?}", report.log);
+        }
+        // A joint move follows the setting too: the axes ramp at half
+        // their acceleration, so a move that is not held to its speed
+        // data by the chord takes longer. (5° on axes 2 and 3 is too
+        // short to reach an axis speed; its time is two ramps.)
+        let jt = |deg: [f64; 6]| {
+            agg(vec![
+                agg(deg.iter().map(|d| lit(*d)).collect()),
+                agg(vec![lit(9e9); 6]),
+            ])
+        };
+        let joint_program = |before: Vec<Instr>| {
+            let mut body = vec![motion(
+                MotionKind::JointAbsolute,
+                jt([0.0, 20.0, -20.0, 0.0, 30.0, 0.0]),
+                "v1000",
+                "fine",
+            )];
+            body.extend(before);
+            body.push(motion(
+                MotionKind::JointAbsolute,
+                jt([0.0, 25.0, -25.0, 0.0, 30.0, 0.0]),
+                "v7000",
+                "fine",
+            ));
+            module(Vec::new(), vec![procedure("main", body)])
+        };
+        let plain = run(&joint_program(Vec::new()));
+        assert_clean(&plain);
+        let quarter = run(&joint_program(vec![accset(25.0, 100.0)]));
+        assert_clean(&quarter);
+        // Two ramps of a triangular profile: time goes with 1/sqrt(a).
+        let ratio = last_move_time(&quarter) / last_move_time(&plain);
+        assert!((ratio - 2.0).abs() < 1e-6, "ratio {ratio}");
+    }
+
+    #[test]
+    fn accset_is_not_applied_twice() {
+        // AccSet 50 on a fine MoveL from rest: the TCP leaves the stop at
+        // half the planning acceleration, not a quarter (the factor goes
+        // to the planner once, with the move).
+        let dt = 0.004;
+        let plain = run_fine(&line_program(Vec::new(), "v1000", Vec::new()));
+        assert_clean(&plain);
+        for a in start_acceleration(&plain, last_move(&plain).0, dt) {
+            assert!(
+                (a / path::PLANNING_TCP_ACCEL - 1.0).abs() < 0.02,
+                "plain: {a} mm/s²"
+            );
+        }
+        let half = run_fine(&line_program(
+            vec![accset(50.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        assert_clean(&half);
+        for a in start_acceleration(&half, last_move(&half).0, dt) {
+            assert!(
+                (a / (0.5 * path::PLANNING_TCP_ACCEL) - 1.0).abs() < 0.02,
+                "AccSet 50: {a} mm/s²"
+            );
+        }
+        // Set twice, it is still a half: the setting replaces, it does
+        // not multiply.
+        let twice = run_fine(&line_program(
+            vec![accset(50.0, 100.0), accset(50.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        assert_clean(&twice);
+        assert!((last_move_time(&twice) - last_move_time(&half)).abs() < 1e-12);
+        // And back to 100 it is the plain run again.
+        let back = run_fine(&line_program(
+            vec![accset(50.0, 100.0), accset(100.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        assert_clean(&back);
+        assert!((last_move_time(&back) - last_move_time(&plain)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn accset_below_20_uses_20() {
+        // "Input value < 20% gives 20% of maximum acceleration": the ramp
+        // time of the 500 mm line is five times the plain one, for 10 as
+        // for 20.
+        let plain = run_fine(&line_program(Vec::new(), "v1000", Vec::new()));
+        let at_20 = run_fine(&line_program(
+            vec![accset(20.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        let at_10 = run_fine(&line_program(
+            vec![accset(10.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        for report in [&plain, &at_20, &at_10] {
+            assert_clean(report);
+        }
+        let ramp_plain = last_move_time(&plain) - 0.5;
+        let ramp_20 = last_move_time(&at_20) - 0.5;
+        assert!(
+            (ramp_20 / ramp_plain - 5.0).abs() < 0.05,
+            "ramps {ramp_plain} s and {ramp_20} s"
+        );
+        assert!((last_move_time(&at_10) - last_move_time(&at_20)).abs() < 1e-12);
+        assert_eq!(notes(&at_10, "an Acc below 20 is used as 20"), 1);
+        assert_eq!(notes(&at_20, "below 20"), 0);
+        let kept = settings_after(&line_program(vec![accset(10.0, 5.0)], "v1000", Vec::new()));
+        assert_eq!((kept.accel_pct, kept.ramp_pct), (20.0, 10.0));
+        // Above 100 is used as 100: the plain run, with a note.
+        let over = run_fine(&line_program(
+            vec![accset(250.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        assert_clean(&over);
+        assert!((last_move_time(&over) - last_move_time(&plain)).abs() < 1e-12);
+        assert_eq!(notes(&over, "above 100 is used as 100"), 1);
+    }
+
+    #[test]
+    fn accset_ramp_is_recorded_with_a_note() {
+        // Ramp and \FinePointRamp are kept, and the log says once that
+        // they do not change the run; the move takes its plain time.
+        let plain = run_fine(&line_program(Vec::new(), "v1000", Vec::new()));
+        assert_clean(&plain);
+        let note = "AccSet Ramp / FinePointRamp are recorded but not modelled";
+        let ramp = line_program(
+            vec![accset(100.0, 50.0), accset(100.0, 60.0)],
+            "v1000",
+            Vec::new(),
+        );
+        let report = run_fine(&ramp);
+        assert_clean(&report);
+        assert_eq!(notes(&report, note), 1, "{:#?}", report.log);
+        assert!((last_move_time(&report) - last_move_time(&plain)).abs() < 1e-12);
+        let kept = settings_after(&ramp);
+        assert_eq!(
+            (kept.accel_pct, kept.ramp_pct, kept.fine_point_ramp_pct),
+            (100.0, 60.0, 100.0)
+        );
+
+        let fine_point = line_program(
+            vec![setting(
+                "AccSet",
+                vec![pos(lit(100.0)), pos(lit(100.0)), opt("FinePointRamp", 40.0)],
+            )],
+            "v1000",
+            Vec::new(),
+        );
+        let report = run_fine(&fine_point);
+        assert_clean(&report);
+        assert_eq!(notes(&report, note), 1, "{:#?}", report.log);
+        assert!((last_move_time(&report) - last_move_time(&plain)).abs() < 1e-12);
+        assert_eq!(settings_after(&fine_point).fine_point_ramp_pct, 40.0);
+        // AccSet 100, 100 has nothing to say.
+        let quiet = run_fine(&line_program(
+            vec![accset(100.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        assert_eq!(notes(&quiet, "AccSet"), 0, "{:#?}", quiet.log);
+
+        // \FinePointRamp outside (0, 100], an argument of the wrong kind,
+        // a missing one and an unknown option each end the run with a
+        // message that names the argument.
+        let failing = |args: Vec<ArgIr>| {
+            run(&line_program(
+                vec![setting("AccSet", args)],
+                "v1000",
+                Vec::new(),
+            ))
+        };
+        let report = failing(vec![
+            pos(lit(100.0)),
+            pos(lit(100.0)),
+            opt("FinePointRamp", 0.0),
+        ]);
+        let err = error_of(&report);
+        assert!(
+            err.contains("AccSet \\FinePointRamp") && err.contains("got 0"),
+            "{err}"
+        );
+        let report = failing(vec![pos(lit(100.0)), pos(lit_bool(true))]);
+        assert_eq!(error_of(&report), "AccSet Ramp: expected a num, got a bool");
+        let report = failing(vec![pos(lit(100.0))]);
+        assert!(
+            error_of(&report).starts_with("AccSet takes two numbers"),
+            "{}",
+            error_of(&report)
+        );
+        let report = failing(vec![
+            pos(lit(100.0)),
+            pos(lit(100.0)),
+            switch("FinePointRamp"),
+        ]);
+        assert!(
+            error_of(&report).contains("\\FinePointRamp:=<number>"),
+            "{}",
+            error_of(&report)
+        );
+        let report = failing(vec![pos(lit(100.0)), pos(lit(100.0)), opt("Jerk", 3.0)]);
+        assert_eq!(
+            error_of(&report),
+            "AccSet has no argument \\Jerk (it takes only \\FinePointRamp)"
+        );
+    }
+
+    #[test]
+    fn timed_move_takes_at_least_t() {
+        // MoveL over 500 mm with \T:=5: the speed is 500 mm / 5 s, and
+        // with the two ramps the move takes a little more than 5 s
+        // ("the actual movement time will be larger than the programmed
+        // time" from or to a stop point).
+        let timed = run_fine(&line_program(Vec::new(), "v1000", vec![opt("T", 5.0)]));
+        assert_clean(&timed);
+        // (The ramps cost 100 mm/s over the planning acceleration, 7 ms,
+        // and up to 10 ms more each where the planner's 0.5 mm grid
+        // takes a whole step to reach so low a speed.)
+        let time = last_move_time(&timed);
+        assert!((5.0..5.03).contains(&time), "{time} s");
+        let (from, to) = last_move(&timed);
+        let peak = peak_tcp_speed(&timed, from, to);
+        assert!((peak / 100.0 - 1.0).abs() < 0.01, "peak {peak} mm/s");
+        assert_eq!(notes(&timed, "is ignored"), 0, "{:#?}", timed.log);
+
+        // The run's speed override stretches the time like any speed:
+        // at 50 % the same move takes 10 s plus its (shorter) ramps.
+        let robot = irb4600_40_255();
+        let slow = execute(
+            &line_program(Vec::new(), "v1000", vec![opt("T", 5.0)]),
+            &robot,
+            &ExecOptions {
+                sample_dt: 0.004,
+                speed_override: 0.5,
+                ..ExecOptions::default()
+            },
+        );
+        assert_clean(&slow);
+        let time = last_move_time(&slow);
+        assert!((10.0..10.03).contains(&time), "{time} s");
+        let (from, to) = last_move(&slow);
+        let peak = peak_tcp_speed(&slow, from, to);
+        assert!((peak / 50.0 - 1.0).abs() < 0.01, "peak {peak} mm/s");
+
+        // \T replaces the whole speed data, the reorientation speed too:
+        // with speed data of 1°/s a 30° turn would take 30 s; timed, the
+        // move takes its 5 s.
+        let q_to = line_q() * glam::DQuat::from_rotation_z(30f64.to_radians());
+        let slow_turn = |extras: Vec<ArgIr>| {
+            let body = vec![
+                motion(
+                    MotionKind::Joint,
+                    robtarget_expr(LINE_FROM, line_q()),
+                    "v1000",
+                    "fine",
+                ),
+                instr(InstrKind::Motion(Box::new(MotionIr {
+                    kind: MotionKind::Linear,
+                    via: None,
+                    target: robtarget_expr(LINE_TO, q_to),
+                    speed: agg(vec![lit(1000.0), lit(1.0), lit(5000.0), lit(1000.0)]),
+                    zone: load(ext("fine")),
+                    tool: None,
+                    workobject: None,
+                    extras,
+                }))),
+            ];
+            run_fine(&module(Vec::new(), vec![procedure("main", body)]))
+        };
+        let by_speed_data = slow_turn(Vec::new());
+        assert_clean(&by_speed_data);
+        assert!(last_move_time(&by_speed_data) > 30.0);
+        let timed_turn = slow_turn(vec![opt("T", 5.0)]);
+        assert_clean(&timed_turn);
+        let time = last_move_time(&timed_turn);
+        assert!((5.0..5.1).contains(&time), "{time} s");
+        let fin = fk::flange_pose(&robot, &timed_turn.final_joints);
+        assert!(fin.rotation.angle_between(q_to) < 1e-3);
+
+        // A turn in place (no length to derive a TCP speed from): the
+        // angle over the time.
+        let turn_in_place = |extras: Vec<ArgIr>| {
+            let q1 = line_q() * glam::DQuat::from_rotation_z(0.8);
+            let body = vec![
+                motion(
+                    MotionKind::Joint,
+                    robtarget_expr(LINE_FROM, line_q()),
+                    "v1000",
+                    "fine",
+                ),
+                motion_with(
+                    MotionKind::Linear,
+                    robtarget_expr(LINE_FROM, q1),
+                    "v1000",
+                    "fine",
+                    extras,
+                ),
+            ];
+            run_fine(&module(Vec::new(), vec![procedure("main", body)]))
+        };
+        let untimed = turn_in_place(Vec::new());
+        assert_clean(&untimed);
+        assert!(last_move_time(&untimed) < 1.0);
+        let timed = turn_in_place(vec![opt("T", 4.0)]);
+        assert_clean(&timed);
+        let time = last_move_time(&timed);
+        let expect = 4.0 + (0.8 / 4.0) / path::PLANNING_ORI_ACCEL;
+        assert!((time - expect).abs() < 0.005, "{time} s, expected {expect}");
+
+        // A joint move takes the time given when the axes can do it
+        // faster, and its own time when they cannot.
+        let joint = |extras: Vec<ArgIr>| {
+            let body = vec![
+                motion(
+                    MotionKind::Joint,
+                    robtarget_expr(LINE_FROM, line_q()),
+                    "v1000",
+                    "fine",
+                ),
+                motion_with(
+                    MotionKind::Joint,
+                    robtarget_expr(LINE_TO, line_q()),
+                    "v1000",
+                    "fine",
+                    extras,
+                ),
+            ];
+            run(&module(Vec::new(), vec![procedure("main", body)]))
+        };
+        let by_speed_data = joint(Vec::new());
+        assert_clean(&by_speed_data);
+        let untimed = last_move_time(&by_speed_data);
+        assert!(untimed < 3.0, "{untimed} s");
+        let timed = joint(vec![opt("T", 3.0)]);
+        assert_clean(&timed);
+        assert!((last_move_time(&timed) - 3.0).abs() < 1e-9);
+        let rushed = joint(vec![opt("T", 0.01)]);
+        assert_clean(&rushed);
+        let time = last_move_time(&rushed);
+        assert!(time > 0.01 && time <= untimed + 1e-9, "{time} s");
+
+        // A time that is none, and \V together with \T, are refused.
+        let report = run(&line_program(Vec::new(), "v1000", vec![opt("T", 0.0)]));
+        assert_eq!(error_of(&report), "\\T must be a time above 0 s, got 0");
+        let report = run(&line_program(
+            Vec::new(),
+            "v1000",
+            vec![opt("V", 300.0), opt("T", 5.0)],
+        ));
+        assert!(
+            error_of(&report).starts_with("a move takes \\V or \\T, not both"),
+            "{}",
+            error_of(&report)
+        );
+        // A time the run's time limit cannot hold is refused before the
+        // move is planned (nothing of it is sampled), for a linear move
+        // and for a joint move.
+        let limit = "virtual time limit exceeded (600 s): this move is timed to take \
+                     1000000000 s (\\T)";
+        let report = run(&line_program(Vec::new(), "v1000", vec![opt("T", 1e9)]));
+        assert_eq!(error_of(&report), limit);
+        assert_eq!(report.marks.len(), 1, "only the MoveJ before it ran");
+        assert!(report.cycle_time_s < 10.0, "{} s", report.cycle_time_s);
+        let report = joint(vec![opt("T", 1e9)]);
+        assert_eq!(error_of(&report), limit);
+        assert_eq!(report.marks.len(), 1, "only the MoveJ before it ran");
+        // Up to the limit a long time is taken as given.
+        let report = joint(vec![opt("T", 500.0)]);
+        assert_clean(&report);
+        assert!((last_move_time(&report) - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v_argument_replaces_tcp_speed() {
+        // MoveL pB, v1000 \V:=300: the TCP runs at 300 mm/s.
+        let report = run_fine(&line_program(Vec::new(), "v1000", vec![opt("V", 300.0)]));
+        assert_clean(&report);
+        let (from, to) = last_move(&report);
+        let quarter = (to - from) / 4.0;
+        let peak = peak_tcp_speed(&report, from + quarter, to - quarter);
+        assert!((peak / 300.0 - 1.0).abs() < 0.01, "peak {peak} mm/s");
+        let expect = 500.0 / 300.0 + 300.0 / path::PLANNING_TCP_ACCEL;
+        assert!(
+            (to - from - expect).abs() < 0.005,
+            "{} s, expected {expect}",
+            to - from
+        );
+        assert_eq!(notes(&report, "is ignored"), 0, "{:#?}", report.log);
+        // It can also be faster than the speed data.
+        let report = run_fine(&line_program(Vec::new(), "v100", vec![opt("V", 300.0)]));
+        assert_clean(&report);
+        let (from, to) = last_move(&report);
+        let peak = peak_tcp_speed(&report, from, to);
+        assert!((peak / 300.0 - 1.0).abs() < 0.01, "peak {peak} mm/s");
+        // A joint move takes \V in place of its speed data too: the
+        // straight line between its end points, 500 mm, at 50 mm/s (A20).
+        let joint = |extras: Vec<ArgIr>| {
+            let body = vec![
+                motion(
+                    MotionKind::Joint,
+                    robtarget_expr(LINE_FROM, line_q()),
+                    "v1000",
+                    "fine",
+                ),
+                motion_with(
+                    MotionKind::Joint,
+                    robtarget_expr(LINE_TO, line_q()),
+                    "v1000",
+                    "fine",
+                    extras,
+                ),
+            ];
+            run(&module(Vec::new(), vec![procedure("main", body)]))
+        };
+        let by_speed_data = joint(Vec::new());
+        assert_clean(&by_speed_data);
+        assert!(last_move_time(&by_speed_data) < 3.0);
+        let slow = joint(vec![opt("V", 50.0)]);
+        assert_clean(&slow);
+        assert!(
+            (last_move_time(&slow) - 10.0).abs() < 1e-9,
+            "{} s",
+            last_move_time(&slow)
+        );
+        // Other options keep their note; \V needs a speed above 0.
+        let report = run_fine(&line_program(
+            Vec::new(),
+            "v1000",
+            vec![switch("Conc"), opt("V", 300.0), opt("ID", 11.0)],
+        ));
+        assert_clean(&report);
+        assert_eq!(notes(&report, "motion option \\Conc is ignored"), 1);
+        assert_eq!(notes(&report, "motion option \\ID is ignored"), 1);
+        assert_eq!(notes(&report, "\\V"), 0, "{:#?}", report.log);
+        let report = run(&line_program(Vec::new(), "v1000", vec![opt("V", -5.0)]));
+        assert_eq!(
+            error_of(&report),
+            "\\V must be a TCP speed above 0 mm/s, got -5"
+        );
+        let report = run(&line_program(Vec::new(), "v1000", vec![switch("V")]));
+        assert_eq!(
+            error_of(&report),
+            "\\V needs a number (write \\V:=<number>)"
+        );
+    }
+
+    /// `MoveJ a`, `MoveL via` with the given zone and options, `MoveL c`
+    /// at a right angle; returns the run and how close the TCP came to
+    /// the via point.
+    fn corner_run(zone: &str, extras: Vec<ArgIr>, between: Vec<Instr>) -> (RunReport, f64) {
+        let q = line_q();
+        let a = DVec3::new(1500.0, -250.0, 1300.0);
+        let via = DVec3::new(1500.0, 0.0, 1300.0);
+        let c = DVec3::new(1500.0, 0.0, 1550.0);
+        let mut body = vec![
+            motion(MotionKind::Joint, robtarget_expr(a, q), "v1000", "fine"),
+            motion_with(MotionKind::Linear, load(data(0)), "v200", zone, extras),
+        ];
+        body.extend(between);
+        body.push(motion(MotionKind::Linear, load(data(1)), "v200", "fine"));
+        let m = module(
+            vec![named_target("pVia", via, q), named_target("pC", c, q)],
+            vec![procedure("main", body)],
+        );
+        let report = run_fine(&m);
+        let closest = report
+            .tcp_trace
+            .iter()
+            .map(|s| (s.pos - via).length())
+            .fold(f64::INFINITY, f64::min);
+        (report, closest)
+    }
+
+    #[test]
+    fn z_argument_replaces_the_zone() {
+        // z50 \Z:=10 rounds the corner like z10 does, not like z50.
+        let (z50, d50) = corner_run("z50", Vec::new(), Vec::new());
+        let (z10, d10) = corner_run("z10", Vec::new(), Vec::new());
+        let (replaced, d) = corner_run("z50", vec![opt("Z", 10.0)], Vec::new());
+        for report in [&z50, &z10, &replaced] {
+            assert_clean(report);
+            assert_logged_prefix(report, "MoveL pVia:", ", fly-by");
+        }
+        assert!(d > 0.5 && d < 10.0, "{d} mm");
+        assert!((d - d10).abs() < 1e-9, "{d} mm against z10's {d10} mm");
+        assert!(d50 > 3.0 * d, "z50 {d50} mm, replaced {d} mm");
+        assert!(
+            (replaced.cycle_time_s - z10.cycle_time_s).abs() < 1e-9,
+            "{} s against {} s",
+            replaced.cycle_time_s,
+            z10.cycle_time_s
+        );
+        assert_eq!(notes(&replaced, "is ignored"), 0, "{:#?}", replaced.log);
+        // Larger works the same way: z10 \Z:=50 is the z50 corner.
+        let (grown, d) = corner_run("z10", vec![opt("Z", 50.0)], Vec::new());
+        assert_clean(&grown);
+        assert!((d - d50).abs() < 1e-9, "{d} mm against z50's {d50} mm");
+        // On a stop point it changes nothing, and the log says so.
+        let (stop, d) = corner_run("fine", vec![opt("Z", 10.0)], Vec::new());
+        assert_clean(&stop);
+        assert!(d < 0.01, "the stop point was missed by {d} mm");
+        assert_eq!(notes(&stop, "\\Z on a stop point changes nothing"), 1);
+        assert!(
+            !stop.log.iter().any(|l| l.contains("fly-by")),
+            "{:#?}",
+            stop.log
+        );
+        // \Z:=0 leaves no zone to fly by in: the TCP stops at the point
+        // (within what a 4 ms sample can miss a stop by).
+        let (zero, d) = corner_run("z50", vec![opt("Z", 0.0)], Vec::new());
+        assert_clean(&zero);
+        assert!(d < 0.2, "the point was missed by {d} mm");
+        assert!(
+            !zero.log.iter().any(|l| l.contains("fly-by")),
+            "{:#?}",
+            zero.log
+        );
+        // A negative radius is refused.
+        let (bad, _) = corner_run("z50", vec![opt("Z", -1.0)], Vec::new());
+        assert_eq!(
+            error_of(&bad),
+            "\\Z must be a zone radius of 0 mm or more, got -1"
+        );
+    }
+
+    /// The log line that starts with `prefix` must end with `suffix`.
+    #[track_caller]
+    fn assert_logged_prefix(report: &RunReport, prefix: &str, suffix: &str) {
+        let line = report
+            .log
+            .iter()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no log line {prefix:?}: {:#?}", report.log));
+        assert!(line.ends_with(suffix), "{line}");
+    }
+
+    #[test]
+    fn velset_and_pathacclim_are_recorded_with_a_note() {
+        // VelSet 50, 800 and PathAccLim TRUE \AccMax:=3, TRUE \DecelMax:=4
+        // before a fine MoveL: no error, one note each however often they
+        // run, and the move takes exactly its plain time.
+        let plain = run_fine(&line_program(Vec::new(), "v1000", Vec::new()));
+        assert_clean(&plain);
+        let velset = || setting("VelSet", vec![pos(lit(50.0)), pos(lit(800.0))]);
+        let pathacclim = || {
+            setting(
+                "PathAccLim",
+                vec![
+                    pos(lit_bool(true)),
+                    opt("AccMax", 3.0),
+                    pos(lit_bool(true)),
+                    opt("DecelMax", 4.0),
+                ],
+            )
+        };
+        let program = line_program(
+            vec![velset(), pathacclim(), velset(), pathacclim()],
+            "v1000",
+            Vec::new(),
+        );
+        let report = run_fine(&program);
+        assert_clean(&report);
+        assert_logged(
+            &report,
+            "note: VelSet is recorded but not modelled: speeds run as programmed",
+        );
+        assert_logged(
+            &report,
+            "note: PathAccLim is recorded but not modelled: path acceleration runs at the \
+             planning value",
+        );
+        assert_eq!(notes(&report, "VelSet"), 1, "{:#?}", report.log);
+        assert_eq!(notes(&report, "PathAccLim"), 1, "{:#?}", report.log);
+        assert!((last_move_time(&report) - last_move_time(&plain)).abs() < 1e-12);
+        let (from, to) = last_move(&report);
+        let peak = peak_tcp_speed(&report, from, to);
+        assert!((peak / 1000.0 - 1.0).abs() < 0.01, "peak {peak} mm/s");
+        let kept = settings_after(&program).recorded;
+        assert_eq!(
+            kept.velocity,
+            Some(VelocityRecord {
+                override_pct: 50.0,
+                max_tcp: 800.0,
+            })
+        );
+        assert_eq!(
+            kept.path_accel,
+            Some(PathAccelRecord {
+                limit_accel: true,
+                accel_max: Some(3.0),
+                limit_decel: true,
+                decel_max: Some(4.0),
+            })
+        );
+        // PathAccLim FALSE, FALSE is the default state: recorded, no note.
+        let off = line_program(
+            vec![setting(
+                "PathAccLim",
+                vec![pos(lit_bool(false)), pos(lit_bool(false))],
+            )],
+            "v1000",
+            Vec::new(),
+        );
+        let report = run_fine(&off);
+        assert_clean(&report);
+        assert_eq!(notes(&report, "PathAccLim"), 0, "{:#?}", report.log);
+        assert_eq!(
+            settings_after(&off).recorded.path_accel,
+            Some(PathAccelRecord {
+                limit_accel: false,
+                accel_max: None,
+                limit_decel: false,
+                decel_max: None,
+            })
+        );
+        // An argument of the wrong kind ends the run and is named.
+        let failing = |name: &str, args: Vec<ArgIr>| {
+            run(&line_program(
+                vec![setting(name, args)],
+                "v1000",
+                Vec::new(),
+            ))
+        };
+        let report = failing("VelSet", vec![pos(lit_bool(true)), pos(lit(800.0))]);
+        assert_eq!(
+            error_of(&report),
+            "VelSet Override: expected a num, got a bool"
+        );
+        let report = failing("VelSet", vec![pos(lit(50.0))]);
+        assert!(
+            error_of(&report).starts_with("VelSet takes two numbers"),
+            "{}",
+            error_of(&report)
+        );
+        let report = failing("PathAccLim", vec![pos(lit(1.0)), pos(lit_bool(false))]);
+        assert_eq!(
+            error_of(&report),
+            "PathAccLim AccLim: expected a bool, got a num"
+        );
+        let report = failing(
+            "PathAccLim",
+            vec![
+                pos(lit_bool(true)),
+                ArgIr::Named {
+                    name: nm("AccMax"),
+                    value: Some(lit_str("fast")),
+                    span: sp(),
+                },
+                pos(lit_bool(false)),
+            ],
+        );
+        assert_eq!(
+            error_of(&report),
+            "PathAccLim \\AccMax: expected a num, got a string"
+        );
+        // None of these messages says the instruction is unknown.
+        assert!(!error_of(&report).contains("not available"));
+    }
+
+    #[test]
+    fn singarea_and_conf_instructions_no_longer_fail() {
+        let plain = run_fine(&line_program(Vec::new(), "v1000", Vec::new()));
+        assert_clean(&plain);
+        let sing = |arg: Option<&str>| setting("SingArea", arg.map(switch).into_iter().collect());
+        let conf =
+            |name: &str, arg: Option<&str>| setting(name, arg.map(switch).into_iter().collect());
+        // Every form, some of them twice.
+        let all = line_program(
+            vec![
+                sing(Some("Wrist")),
+                sing(Some("LockAxis4")),
+                sing(Some("Off")),
+                sing(None),
+                conf("ConfJ", Some("On")),
+                conf("ConfJ", Some("Off")),
+                conf("ConfJ", None),
+                conf("ConfL", Some("Off")),
+                conf("ConfL", Some("On")),
+                conf("ConfL", None),
+                sing(Some("LockAxis4")),
+                sing(Some("Wrist")),
+            ],
+            "v1000",
+            Vec::new(),
+        );
+        let report = run_fine(&all);
+        assert_clean(&report);
+        assert_logged(
+            &report,
+            "note: SingArea \\Wrist is recorded; linear and circular moves are interpolated \
+             as \\Off (A-M3-7)",
+        );
+        assert_logged(
+            &report,
+            "note: SingArea \\LockAxis4 is recorded; linear and circular moves are \
+             interpolated as \\Off (A-M3-7)",
+        );
+        assert_eq!(notes(&report, "SingArea"), 2, "{:#?}", report.log);
+        assert_eq!(notes(&report, "Conf"), 0, "{:#?}", report.log);
+        // The linear move runs as with \Off: the same samples, to the bit.
+        assert!((last_move_time(&report) - last_move_time(&plain)).abs() < 1e-12);
+        assert_eq!(report.final_joints, plain.final_joints);
+        let kept = settings_after(&all);
+        assert_eq!(kept.sing, SingMode::Wrist);
+        assert_eq!(kept.sing_interpolation(), SingMode::Off);
+        assert!(kept.conf_joint && kept.conf_linear);
+
+        // What each form sets.
+        let after =
+            |settings: Vec<Instr>| settings_after(&line_program(settings, "v1000", Vec::new()));
+        assert_eq!(
+            after(vec![sing(Some("LockAxis4"))]).sing,
+            SingMode::LockAxis4
+        );
+        assert_eq!(
+            after(vec![sing(Some("Wrist")), sing(Some("Off"))]).sing,
+            SingMode::Off
+        );
+        // "If none of the arguments are specified the system will be set
+        // to \Off."
+        assert_eq!(
+            after(vec![sing(Some("Wrist")), sing(None)]).sing,
+            SingMode::Off
+        );
+        let off = after(vec![conf("ConfJ", Some("Off"))]);
+        assert!(!off.conf_joint && off.conf_linear);
+        let off = after(vec![conf("ConfL", Some("Off"))]);
+        assert!(off.conf_joint && !off.conf_linear);
+        let on = after(vec![conf("ConfJ", Some("Off")), conf("ConfJ", None)]);
+        assert!(on.conf_joint);
+        let on = after(vec![conf("ConfL", Some("Off")), conf("ConfL", None)]);
+        assert!(on.conf_linear);
+        // Only SingArea \Off and no argument: no note at all.
+        let quiet = run_fine(&line_program(
+            vec![sing(Some("Off")), sing(None)],
+            "v1000",
+            Vec::new(),
+        ));
+        assert_clean(&quiet);
+        assert_eq!(notes(&quiet, "SingArea"), 0, "{:#?}", quiet.log);
+
+        // A form the instruction does not have is named in the error.
+        let failing = |name: &str, args: Vec<ArgIr>| {
+            run(&line_program(
+                vec![setting(name, args)],
+                "v1000",
+                Vec::new(),
+            ))
+        };
+        let report = failing("SingArea", vec![switch("Elbow")]);
+        assert_eq!(
+            error_of(&report),
+            "SingArea has no argument \\Elbow (it takes one of \\Wrist, \\LockAxis4 or \\Off)"
+        );
+        let report = failing("SingArea", vec![switch("Wrist"), switch("Off")]);
+        assert_eq!(
+            error_of(&report),
+            "SingArea takes one of \\Wrist, \\LockAxis4 or \\Off"
+        );
+        let report = failing("ConfJ", vec![switch("On"), switch("Off")]);
+        assert_eq!(error_of(&report), "ConfJ takes \\On or \\Off");
+        let report = failing("ConfL", vec![opt("Off", 1.0)]);
+        assert_eq!(error_of(&report), "ConfL \\Off takes no value");
+        let report = failing("ConfL", vec![pos(lit(1.0))]);
+        assert_eq!(error_of(&report), "ConfL takes \\On or \\Off");
+    }
+
+    /// A robtarget literal with its configuration.
+    fn robtarget_conf_expr(p: DVec3, q: glam::DQuat, conf: ik::ConfData) -> ExprIr {
+        agg(vec![
+            agg(vec![lit(p.x), lit(p.y), lit(p.z)]),
+            agg(vec![lit(q.w), lit(q.x), lit(q.y), lit(q.z)]),
+            agg(vec![
+                lit(f64::from(conf.cf1)),
+                lit(f64::from(conf.cf4)),
+                lit(f64::from(conf.cf6)),
+                lit(f64::from(conf.cfx)),
+            ]),
+            agg(vec![lit(9e9); 6]),
+        ])
+    }
+
+    #[test]
+    fn confj_off_keeps_the_arm_configuration() {
+        // A target programmed in another arm configuration than the one
+        // the robot stands in. With ConfJ \On (the default) MoveJ goes to
+        // the programmed configuration; with ConfJ \Off it stays in the
+        // arm configuration it has and takes the nearest wrist.
+        const ARM_BITS: i32 = 0b110;
+        let robot = irb4600_40_255();
+        let start = [0.0, 0.3, -0.2, 0.0, 0.5, 0.0];
+        let here = ik::conf_data(&robot, &start).unwrap();
+        // The pose of a posture near the start, and a solution of that
+        // pose in another arm configuration (elbow or shoulder).
+        let near = [0.3, 0.5, -0.4, 0.2, 0.6, 0.1];
+        assert_eq!(
+            ik::conf_data(&robot, &near).unwrap().cfx & ARM_BITS,
+            here.cfx & ARM_BITS
+        );
+        let goal = fk::flange_pose(&robot, &near);
+        let other = ik::solve_flange(&robot, &goal)
+            .unwrap()
+            .solutions
+            .into_iter()
+            .find(|s| s.conf.cfx & ARM_BITS != here.cfx & ARM_BITS)
+            .expect("the pose must have a solution in another arm configuration");
+        let jt = agg(vec![
+            agg(start.iter().map(|j| lit(j.to_degrees())).collect()),
+            agg(vec![lit(9e9); 6]),
+        ]);
+        let program = |before: Vec<Instr>| {
+            let mut body = vec![motion(
+                MotionKind::JointAbsolute,
+                jt.clone(),
+                "v1000",
+                "fine",
+            )];
+            body.extend(before);
+            body.push(motion(
+                MotionKind::Joint,
+                robtarget_conf_expr(goal.translation, goal.rotation, other.conf),
+                "v1000",
+                "fine",
+            ));
+            module(Vec::new(), vec![procedure("main", body)])
+        };
+        let reaches_goal = |report: &RunReport| {
+            let fin = fk::flange_pose(&robot, &report.final_joints);
+            assert!((fin.translation - goal.translation).length() < 0.01);
+            assert!(fin.rotation.angle_between(goal.rotation) < 1e-6);
+        };
+
+        let on = run(&program(Vec::new()));
+        assert_clean(&on);
+        reaches_goal(&on);
+        let conf_on = ik::conf_data(&robot, &on.final_joints).unwrap();
+        assert_eq!(conf_on, other.conf, "ConfJ \\On goes where it is told");
+
+        let off = run(&program(vec![setting("ConfJ", vec![switch("Off")])]));
+        assert_clean(&off);
+        reaches_goal(&off);
+        let conf_off = ik::conf_data(&robot, &off.final_joints).unwrap();
+        assert_eq!(
+            conf_off.cfx & ARM_BITS,
+            here.cfx & ARM_BITS,
+            "ConfJ \\Off keeps the arm configuration: {conf_off:?} from {here:?}"
+        );
+        // It is the solution nearest the start: the posture the pose was
+        // taken from.
+        for (a, b) in off.final_joints.iter().zip(&near) {
+            assert!((a - b).abs() < 1e-6, "{:?}", off.final_joints);
+        }
+        assert_eq!(notes(&off, "ConfJ"), 0, "{:#?}", off.log);
+
+        // Switched back on, the programmed configuration counts again.
+        let back = run(&program(vec![
+            setting("ConfJ", vec![switch("Off")]),
+            setting("ConfJ", vec![switch("On")]),
+        ]));
+        assert_clean(&back);
+        assert_eq!(
+            ik::conf_data(&robot, &back.final_joints).unwrap(),
+            other.conf
+        );
+    }
+
+    /// The two arm bits of `cfx` that `ConfJ \Off` keeps (A-M3-9).
+    const ARM_BITS: i32 = 0b110;
+
+    /// `ConfJ \Off` when `off`, then `rounds` times: `MoveAbsJ` to `start`
+    /// and `MoveJ` to the flange pose `goal` with `conf` written in the
+    /// target. Every point is a stop point.
+    fn confj_program(
+        start: &[f64; 6],
+        goal: &Pose,
+        conf: ik::ConfData,
+        off: bool,
+        rounds: usize,
+    ) -> ModuleIr {
+        let jt = agg(vec![
+            agg(start.iter().map(|j| lit(j.to_degrees())).collect()),
+            agg(vec![lit(9e9); 6]),
+        ]);
+        let mut body = Vec::new();
+        if off {
+            body.push(setting("ConfJ", vec![switch("Off")]));
+        }
+        for _ in 0..rounds {
+            body.push(motion(
+                MotionKind::JointAbsolute,
+                jt.clone(),
+                "v1000",
+                "fine",
+            ));
+            body.push(motion(
+                MotionKind::Joint,
+                robtarget_conf_expr(goal.translation, goal.rotation, conf),
+                "v1000",
+                "fine",
+            ));
+        }
+        module(Vec::new(), vec![procedure("main", body)])
+    }
+
+    /// Distance between two postures in joint space (rad).
+    fn joint_distance(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    #[track_caller]
+    fn assert_joints(got: &[f64; 6], want: &[f64; 6]) {
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-6, "{got:?}, expected {want:?}");
+        }
+    }
+
+    #[test]
+    fn confj_off_keeps_the_arm_when_another_configuration_is_nearer() {
+        // The case A-M3-9 is about: the solution nearest the robot lies in
+        // another arm configuration. The arm stands almost stretched with
+        // the elbow just in front; the goal is the pose of nearly the same
+        // posture with the elbow just behind. In joint space that posture
+        // is the nearest solution of all, and ConfJ \Off must not take it.
+        let robot = irb4600_40_255();
+        let chi = robot
+            .offset_wrist_params()
+            .expect("an offset-wrist model")
+            .chi();
+        let behind = [0.2, 0.3, -0.05 - chi, 0.4, 0.6, 0.1];
+        let mut start = behind;
+        start[2] = 0.002 - chi;
+        assert!(robot.within_limits(&behind) && robot.within_limits(&start));
+        let here = ik::conf_data(&robot, &start).unwrap();
+        let there = ik::conf_data(&robot, &behind).unwrap();
+        assert_ne!(here.cfx & ARM_BITS, there.cfx & ARM_BITS);
+        let goal = fk::flange_pose(&robot, &behind);
+
+        // The nearest solution of all is the posture the pose was taken
+        // from, in the other arm configuration.
+        let nearest = ik::nearest_to_seed(&robot, &goal, &start).unwrap().unwrap();
+        assert_eq!(nearest.conf.cfx & ARM_BITS, there.cfx & ARM_BITS);
+        assert_joints(&nearest.joints, &behind);
+        // The nearest solution that keeps the arm is further away.
+        let kept = ik::solve_flange(&robot, &goal)
+            .unwrap()
+            .solutions
+            .into_iter()
+            .filter(|s| s.conf.cfx & ARM_BITS == here.cfx & ARM_BITS)
+            .min_by(|a, b| {
+                joint_distance(&a.joints, &start).total_cmp(&joint_distance(&b.joints, &start))
+            })
+            .expect("the pose must have a solution in the arm configuration of the start");
+        let (d_kept, d_nearest) = (
+            joint_distance(&kept.joints, &start),
+            joint_distance(&nearest.joints, &start),
+        );
+        assert!(
+            d_kept > d_nearest + 0.01,
+            "kept {d_kept} rad, nearest {d_nearest} rad"
+        );
+
+        let reaches_goal = |report: &RunReport| {
+            let fin = fk::flange_pose(&robot, &report.final_joints);
+            assert!((fin.translation - goal.translation).length() < 0.01);
+            assert!(fin.rotation.angle_between(goal.rotation) < 1e-6);
+        };
+        let off = run(&confj_program(&start, &goal, there, true, 1));
+        assert_clean(&off);
+        reaches_goal(&off);
+        let conf_off = ik::conf_data(&robot, &off.final_joints).unwrap();
+        assert_eq!(
+            conf_off.cfx & ARM_BITS,
+            here.cfx & ARM_BITS,
+            "ConfJ \\Off keeps the arm configuration: {conf_off:?} from {here:?}"
+        );
+        assert_joints(&off.final_joints, &kept.joints);
+        assert_eq!(notes(&off, "ConfJ"), 0, "{:#?}", off.log);
+
+        // With ConfJ \On the same program goes to the configuration in
+        // the target, the nearer one.
+        let on = run(&confj_program(&start, &goal, there, false, 1));
+        assert_clean(&on);
+        reaches_goal(&on);
+        assert_joints(&on.final_joints, &behind);
+    }
+
+    #[test]
+    fn confj_off_without_a_solution_in_the_arm_uses_the_nearest_with_a_note() {
+        // The robot stands with the elbow behind. The goal is the pose of
+        // a posture with axis 3 at +30°: its elbow-behind twin would need
+        // axis 3 beyond −180°, so no in-limit solution of the pose has the
+        // arm configuration of the start. The run goes on to the nearest
+        // solution and says so, once however often it happens.
+        let robot = irb4600_40_255();
+        let start = [0.0, 0.2, (-100.0f64).to_radians(), 0.0, 0.5, 0.0];
+        let posture = [0.3, 0.0, 30.0f64.to_radians(), 0.2, 0.6, 0.1];
+        assert!(robot.within_limits(&start) && robot.within_limits(&posture));
+        let here = ik::conf_data(&robot, &start).unwrap();
+        let goal = fk::flange_pose(&robot, &posture);
+        let all = ik::solve_flange(&robot, &goal).unwrap().solutions;
+        assert!(!all.is_empty());
+        assert!(
+            all.iter()
+                .all(|s| s.conf.cfx & ARM_BITS != here.cfx & ARM_BITS),
+            "a solution keeps the arm of {here:?}: {all:#?}"
+        );
+        let nearest = ik::nearest_to_seed(&robot, &goal, &start).unwrap().unwrap();
+
+        let off = run(&confj_program(&start, &goal, nearest.conf, true, 2));
+        assert_clean(&off);
+        assert_joints(&off.final_joints, &nearest.joints);
+        let fin = fk::flange_pose(&robot, &off.final_joints);
+        assert!((fin.translation - goal.translation).length() < 0.01);
+        assert!(fin.rotation.angle_between(goal.rotation) < 1e-6);
+        assert_logged(
+            &off,
+            "note: ConfJ \\Off: no solution of a MoveJ target keeps the arm's current \
+             configuration; the nearest one was used",
+        );
+        assert_eq!(notes(&off, "ConfJ"), 1, "{:#?}", off.log);
+        // Both MoveJ ran.
+        assert_eq!(
+            off.log.iter().filter(|l| l.starts_with("MoveJ ")).count(),
+            2,
+            "{:#?}",
+            off.log
+        );
+
+        // With ConfJ \On the note is not written.
+        let on = run(&confj_program(&start, &goal, nearest.conf, false, 2));
+        assert_clean(&on);
+        assert_eq!(notes(&on, "ConfJ"), 0, "{:#?}", on.log);
+    }
+
+    #[test]
+    fn confj_off_takes_the_near_turn_of_an_axis_that_turns_more_than_once() {
+        // A test model, not a catalogue robot: the IRB 4600 with the range
+        // of axis 1 widened to ±220°. It stands at axis 1 = 200°; the goal
+        // is the pose of a posture at 210°, which the geometry gives as
+        // −150°. ConfJ \Off goes the 10° to 210°, not 350° back to −150°:
+        // the solver lists a solution in both turns of such an axis and
+        // the nearest of them is taken.
+        let mut robot = irb4600_40_255();
+        robot.limits[0].min = (-220.0f64).to_radians();
+        robot.limits[0].max = 220.0f64.to_radians();
+        let start = [200.0f64.to_radians(), 0.3, -0.2, 0.0, 0.5, 0.0];
+        let posture = [210.0f64.to_radians(), 0.4, -0.3, 0.2, 0.6, 0.1];
+        assert!(robot.within_limits(&start) && robot.within_limits(&posture));
+        let here = ik::conf_data(&robot, &start).unwrap();
+        let conf = ik::conf_data(&robot, &posture).unwrap();
+        assert_eq!(conf.cfx & ARM_BITS, here.cfx & ARM_BITS);
+        let goal = fk::flange_pose(&robot, &posture);
+        // Both turns of axis 1 are solutions of the pose.
+        let axis1: Vec<f64> = ik::solve_flange(&robot, &goal)
+            .unwrap()
+            .solutions
+            .iter()
+            .filter(|s| s.conf.cfx & ARM_BITS == here.cfx & ARM_BITS)
+            .map(|s| s.joints[0].to_degrees())
+            .collect();
+        assert!(
+            axis1.iter().any(|a| (a - 210.0).abs() < 1e-6)
+                && axis1.iter().any(|a| (a + 150.0).abs() < 1e-6),
+            "{axis1:?}"
+        );
+
+        let module = confj_program(&start, &goal, conf, true, 1);
+        let off = execute(&module, &robot, &ExecOptions::default());
+        assert_clean(&off);
+        assert_joints(&off.final_joints, &posture);
+        assert_eq!(notes(&off, "ConfJ"), 0, "{:#?}", off.log);
+    }
+
+    #[test]
+    fn settings_do_not_break_a_blend() {
+        // Motion settings between two zoned MoveLs: the corner stays a
+        // fly-by point, and the new acceleration applies from the move
+        // after the instruction.
+        let (plain, d_plain) = corner_run("z50", Vec::new(), Vec::new());
+        assert_clean(&plain);
+        let settings = vec![
+            accset(50.0, 100.0),
+            setting("SingArea", vec![switch("Wrist")]),
+            setting("VelSet", vec![pos(lit(50.0)), pos(lit(800.0))]),
+            setting(
+                "PathAccLim",
+                vec![
+                    pos(lit_bool(true)),
+                    opt("AccMax", 3.0),
+                    pos(lit_bool(false)),
+                ],
+            ),
+            setting("ConfJ", vec![switch("Off")]),
+            setting("ConfL", vec![switch("Off")]),
+        ];
+        let (between, d_between) = corner_run("z50", Vec::new(), settings);
+        assert_clean(&between);
+        assert_logged_prefix(&between, "MoveL pVia:", ", fly-by");
+        assert!(
+            d_between > 2.0,
+            "the via point was attained: {d_between} mm"
+        );
+        assert!(
+            (d_between - d_plain).abs() < 0.5,
+            "{d_between} against {d_plain}"
+        );
+        // One path: the two moves' marks meet without a stop between.
+        let n = between.marks.len();
+        assert!((between.marks[n - 2].t_end - between.marks[n - 1].t_start).abs() < 1e-12);
+        // The second move brakes at half the acceleration, so the run is
+        // longer than the plain one, and shorter than with AccSet before
+        // both moves (then the first one starts at half too).
+        let q = line_q();
+        let both = {
+            let body = vec![
+                motion(
+                    MotionKind::Joint,
+                    robtarget_expr(DVec3::new(1500.0, -250.0, 1300.0), q),
+                    "v1000",
+                    "fine",
+                ),
+                accset(50.0, 100.0),
+                motion(
+                    MotionKind::Linear,
+                    robtarget_expr(DVec3::new(1500.0, 0.0, 1300.0), q),
+                    "v200",
+                    "z50",
+                ),
+                motion(
+                    MotionKind::Linear,
+                    robtarget_expr(DVec3::new(1500.0, 0.0, 1550.0), q),
+                    "v200",
+                    "fine",
+                ),
+            ];
+            run_fine(&module(Vec::new(), vec![procedure("main", body)]))
+        };
+        assert_clean(&both);
+        let linear = |report: &RunReport| {
+            let n = report.marks.len();
+            report.marks[n - 1].t_end - report.marks[n - 2].t_start
+        };
+        // One ramp of 200 mm/s: 13.3 ms at the planning acceleration,
+        // 26.7 ms at half of it.
+        let ramp = 200.0 / path::PLANNING_TCP_ACCEL;
+        assert!(
+            linear(&between) > linear(&plain) + 0.3 * ramp,
+            "{} s against {} s",
+            linear(&between),
+            linear(&plain)
+        );
+        assert!(
+            linear(&both) > linear(&between) + 0.3 * ramp,
+            "{} s against {} s",
+            linear(&both),
+            linear(&between)
+        );
+        // An instruction with an effect in the same place does end the
+        // blend (the contrast that shows the settings do not).
+        let (flushed, d_flushed) = corner_run("z50", Vec::new(), vec![tpwrite(lit_str("x"))]);
+        assert_clean(&flushed);
+        assert!(d_flushed < 0.01, "{d_flushed} mm");
+        assert!(
+            !flushed.log.iter().any(|l| l.contains("fly-by")),
+            "{:#?}",
+            flushed.log
+        );
+    }
+
+    #[test]
+    fn defaults_reset_at_run_start() {
+        // Settings left over from before the run (a program that set
+        // AccSet 30, SingArea \Wrist, ConfJ \Off and never set them back)
+        // are gone when a run starts from the beginning.
+        let robot = irb4600_40_255();
+        let opts = ExecOptions {
+            sample_dt: 0.004,
+            ..ExecOptions::default()
+        };
+        let program = line_program(Vec::new(), "v1000", Vec::new());
+        let plain = execute(&program, &robot, &opts);
+        assert_clean(&plain);
+
+        let mut engine = Engine::new(&program, &robot, &opts);
+        engine
+            .settings
+            .set_acceleration(30.0, 40.0, Some(50.0))
+            .unwrap();
+        engine.settings.sing = SingMode::Wrist;
+        engine.settings.conf_joint = false;
+        engine.settings.conf_linear = false;
+        assert!(matches!(engine.run(), Ok(())), "{:#?}", engine.log);
+        assert_eq!(engine.settings, MotionSettings::default());
+        let mark = engine.marks.last().unwrap();
+        assert!(
+            (mark.t_end - mark.t_start - last_move_time(&plain)).abs() < 1e-12,
+            "the move ran with left-over settings: {} s against {} s",
+            mark.t_end - mark.t_start,
+            last_move_time(&plain)
+        );
+        // Within a run a setting stays until it is set again: a program
+        // that sets AccSet 30 ends with it.
+        let kept = settings_after(&line_program(
+            vec![accset(30.0, 100.0)],
+            "v1000",
+            Vec::new(),
+        ));
+        assert_eq!(kept.accel_pct, 30.0);
+        // And a second run of that program starts from the defaults
+        // again: both runs give the same times.
+        let setter_last = {
+            let mut m = line_program(Vec::new(), "v1000", Vec::new());
+            m.routines[0].body.instrs.push(accset(30.0, 100.0));
+            m
+        };
+        let first = execute(&setter_last, &robot, &opts);
+        let second = execute(&setter_last, &robot, &opts);
+        assert_clean(&first);
+        assert_eq!(first.cycle_time_s, second.cycle_time_s);
+        assert!((last_move_time(&first) - last_move_time(&plain)).abs() < 1e-12);
     }
 }

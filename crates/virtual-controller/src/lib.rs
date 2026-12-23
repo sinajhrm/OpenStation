@@ -31,6 +31,7 @@
 
 pub mod exec;
 pub mod inspect;
+pub mod motion_settings;
 pub mod sysdata;
 pub mod value;
 
