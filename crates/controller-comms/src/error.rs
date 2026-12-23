@@ -184,6 +184,9 @@ pub enum NotAllowed {
     /// The request body would be larger than Robot Web Services accepts;
     /// the size is in bytes.
     TooLarge(usize),
+    /// Another reason a request was held back before anything went out,
+    /// as a whole sentence that starts "Not sent:". It is shown as it is.
+    NotSent(String),
 }
 
 impl fmt::Display for NotAllowed {
@@ -214,6 +217,7 @@ impl fmt::Display for NotAllowed {
                 "Not sent: {bytes} bytes is more than Robot Web Services accepts in one \
                  request. Send a smaller file, or split the module."
             ),
+            Self::NotSent(why) => f.write_str(why),
         }
     }
 }
@@ -453,7 +457,7 @@ fn uploaded_file(path: &str) -> Option<&str> {
 /// spaces, runs of white space become one space, the ends are trimmed, and
 /// more than `max` characters are cut with "...". `None` when nothing is
 /// left.
-fn tidy(text: &str, max: usize) -> Option<String> {
+pub(crate) fn tidy(text: &str, max: usize) -> Option<String> {
     let mut out = String::new();
     let mut count = 0;
     for word in text
@@ -844,6 +848,17 @@ mod tests {
                 },
                 "Not sent: 120000 bytes is more than Robot Web Services accepts in one request. \
                  Send a smaller file, or split the module.",
+            ),
+            (
+                RwsError::NotAllowed {
+                    reason: NotAllowed::NotSent(
+                        "Not sent: the address is plain http, and OpenStation sends a user name \
+                         and password by Basic sign-in only over https."
+                            .to_string(),
+                    ),
+                },
+                "Not sent: the address is plain http, and OpenStation sends a user name and \
+                 password by Basic sign-in only over https.",
             ),
             (
                 RwsError::Protocol("the document stops in the middle of a tag.".to_string()),

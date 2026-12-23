@@ -11,7 +11,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the callers arrive with the next packages: digest.rs (M6-a1b) and ws.rs (M6-a3)"
+        reason = "digest.rs uses MD5, SHA-256, hex and base64; SHA-1 and the base64 reader wait for ws.rs (M6-a3) and the mock"
     )
 )]
 

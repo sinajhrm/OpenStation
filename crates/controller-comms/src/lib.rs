@@ -28,21 +28,36 @@
 //! # Status
 //!
 //! The client is being built in steps (`docs/milestones/m6-controller-comms.md`).
-//! What exists so far opens no connection:
+//! What exists so far carries a request to a controller and signs in; the
+//! typed operations (load a module, start, stop) are not written yet:
 //!
 //! - [`error`]: [`RwsError`], whose `Display` is the message for the user,
 //!   and the controller's return codes with their names;
 //! - [`xhtml`]: the reader for RWS answers and events;
 //! - [`form`]: form bodies and URL paths spelled as the RWS manual's
 //!   samples spell them;
+//! - [`http`]: requests and answers, the [`Transport`] trait, and
+//!   [`TcpTransport`], plain HTTP/1.1 over a kept connection;
+//! - [`digest`]: HTTP digest and Basic sign-in, and [`Session`], which
+//!   answers a controller's 401 and keeps its cookies;
+//! - [`cookies`]: the session cookies;
+//! - the one place that opens a socket, behind a [`Gate`] (private);
 //! - hashes and base64 for sign-in and the WebSocket handshake (private).
 
+pub mod cookies;
+pub mod digest;
 pub mod error;
 pub mod form;
 mod hash;
+pub mod http;
+mod net;
 pub mod xhtml;
 
+pub use cookies::CookieJar;
+pub use digest::{Auth, Secret, Session};
 pub use error::{CtrlState, Doing, NotAllowed, OpMode, RwsError};
+pub use http::{Limits, Phase, Request, Response, TcpTransport, Transport, TransportError};
+pub use net::Gate;
 
 /// This crate's version as compiled into the binary.
 #[must_use]
