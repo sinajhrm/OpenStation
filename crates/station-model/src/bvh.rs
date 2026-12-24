@@ -23,12 +23,15 @@
 //!   closed query box (a superset of the triangles whose own box overlaps).
 //! - [`Bvh::for_each_near`]: nearest-first branch and bound with a caller
 //!   lower bound per node box and a caller visitor per triangle.
+//! - [`Bvh::ray_nearest`]: the nearest ray hit with a caller triangle
+//!   test, giving exactly the result of testing every triangle in index
+//!   order (see its rules below).
 //!
 //! Node boxes are `f32`. A caller with `f64` geometry pads its query boxes
 //! and its node-box lower bounds (collision checks pad by 1e-3 mm), so
 //! rounding never drops a triangle.
 
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -42,6 +45,18 @@ const MAX_DEPTH: u32 = 48;
 const MAX_TRIANGLES: usize = (u32::MAX / 2) as usize;
 /// Traversal stacks hold at most one pending sibling per level.
 const STACK_CAPACITY: usize = 2 * (MAX_DEPTH as usize) + 2;
+/// A ray direction component below this magnitude counts as parallel to
+/// that axis in the ray slab test. The same value and rule as the
+/// viewport's ray-box test (`viewport::pick::ray_aabb`), so a node box
+/// and the mesh box are tested alike.
+const RAY_PARALLEL_EPS: f64 = 1e-12;
+/// Node boxes are widened by this times the scene's coordinate scale
+/// (at least 1 mm) for the ray walk. Rounding in the slab test and in a
+/// caller's triangle test may disagree by a few ulps, and CAD faces often
+/// lie exactly on a node box face; the pad only adds work. It keeps every
+/// hit whose point the triangle test places within the pad of its
+/// triangle (see `Bvh::ray_nearest` for the one case where it may not).
+const RAY_PAD: f64 = 1e-6;
 
 /// One tree node. `count == 0`: inner node, children at `first` and
 /// `first + 1`. `count > 0`: leaf over `tris[first..first + count]`.
@@ -291,6 +306,134 @@ impl Bvh {
             }
         }
     }
+
+    /// The nearest ray hit: `(triangle, t, u, v)` where `hit(triangle)`
+    /// is the caller's triangle test returning `(t, u, v)` for a hit.
+    ///
+    /// The result is identical, bit for bit, to testing every triangle
+    /// the tree holds in index order with `hit` and keeping the first
+    /// strict minimum of `t` (so among equal `t` the lowest triangle
+    /// index wins), provided two conditions hold:
+    ///
+    /// 1. `hit` gives the same answer for the same triangle every time;
+    /// 2. the point `origin + t * dir` of every hit `hit` reports lies
+    ///    within the pad (below) of that triangle's box, so the walk
+    ///    enters the leaf holding it before passing the hit's `t`.
+    ///
+    /// Condition 2 holds for any test whose rounding error stays below
+    /// the pad. A two-sided Moller-Trumbore test with a parallel
+    /// threshold near 1e-12 does not quite meet it: its error grows with
+    /// 1 / |det|, so for a ray within about 1e-10 rad of the triangle's
+    /// plane, a few metres away, the reported point may lie up to about
+    /// 1e-4 times the origin's distance outside the triangle, beyond the
+    /// pad, and the tree may then return another triangle than the
+    /// every-triangle loop. No test or camera pick has met this; it is
+    /// recorded in docs/decisions.md, package M2-b2.
+    ///
+    /// The walk keeps to that answer by never culling a node that could
+    /// hold it:
+    ///
+    /// - every node box is widened by a pad of 1e-6 times the largest of
+    ///   1 mm, the tree's largest coordinate and the ray origin's largest
+    ///   coordinate (it only adds work);
+    /// - the slab test is the viewport's (a direction component under
+    ///   1e-12 counts as parallel; then the origin must lie in the slab);
+    /// - the nearer child is walked first;
+    /// - a node is skipped only when its widened entry `t` is strictly
+    ///   greater than the best `t` so far;
+    /// - a hit replaces the best when `t < best_t`, or when
+    ///   `t == best_t` and its triangle index is lower.
+    ///
+    /// `t` is in units of `dir`'s length, as the caller's test reports it.
+    /// No triangles, or no hit, give `None`.
+    pub fn ray_nearest(
+        &self,
+        origin: DVec3,
+        dir: DVec3,
+        mut hit: impl FnMut(u32) -> Option<(f64, f64, f64)>,
+    ) -> Option<(u32, f64, f64, f64)> {
+        let root = self.nodes.first()?;
+        let scale = root
+            .min
+            .iter()
+            .chain(root.max.iter())
+            .map(|&c| f64::from(c).abs())
+            .chain(origin.to_array().map(f64::abs))
+            .fold(1.0_f64, f64::max);
+        let pad = RAY_PAD * scale;
+        let enter = |n: &Node| ray_enter(origin, dir, n, pad);
+
+        let mut best: Option<(u32, f64, f64, f64)> = None;
+        let mut stack: Vec<(u32, f64)> = Vec::with_capacity(STACK_CAPACITY);
+        if let Some(t) = enter(root) {
+            stack.push((0, t));
+        }
+        while let Some((i, t_in)) = stack.pop() {
+            if best.is_some_and(|b| t_in > b.1) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(i as usize) else {
+                continue;
+            };
+            if node.is_leaf() {
+                for &tri in self.leaf_tris(node) {
+                    let Some((t, u, v)) = hit(tri) else {
+                        continue;
+                    };
+                    if best.is_none_or(|b| t < b.1 || (t == b.1 && tri < b.0)) {
+                        best = Some((tri, t, u, v));
+                    }
+                }
+                continue;
+            }
+            let (a, b) = (node.first, node.first + 1);
+            let ta = self.nodes.get(a as usize).and_then(enter);
+            let tb = self.nodes.get(b as usize).and_then(enter);
+            // Push the farther child first so the nearer one is popped first.
+            match (ta, tb) {
+                (Some(ta), Some(tb)) if tb < ta => {
+                    stack.push((a, ta));
+                    stack.push((b, tb));
+                }
+                (Some(ta), Some(tb)) => {
+                    stack.push((b, tb));
+                    stack.push((a, ta));
+                }
+                (Some(ta), None) => stack.push((a, ta)),
+                (None, Some(tb)) => stack.push((b, tb)),
+                (None, None) => {}
+            }
+        }
+        best
+    }
+}
+
+/// Where the ray enters the node box widened by `pad` (clamped to
+/// `t >= 0`), or `None` when it misses: the viewport's slab test
+/// (`viewport::pick::ray_aabb`) on the widened box.
+fn ray_enter(origin: DVec3, dir: DVec3, node: &Node, pad: f64) -> Option<f64> {
+    let mut t0 = 0.0_f64;
+    let mut t1 = f64::INFINITY;
+    for axis in 0..3 {
+        let lo = f64::from(node.min[axis]) - pad;
+        let hi = f64::from(node.max[axis]) + pad;
+        let o = origin[axis];
+        let d = dir[axis];
+        if d.abs() < RAY_PARALLEL_EPS {
+            if o < lo || o > hi {
+                return None;
+            }
+            continue;
+        }
+        let a = (lo - o) / d;
+        let b = (hi - o) / d;
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some(t0)
 }
 
 impl fmt::Debug for Bvh {
@@ -633,6 +776,270 @@ mod tests {
                 assert!(top.binary_search(&u32::try_from(t).unwrap()).is_ok());
             }
         }
+    }
+
+    /// The viewport's two-sided Möller–Trumbore test, copied so the tree's
+    /// own tests can run a realistic triangle test (`station-model` does
+    /// not depend on `viewport`). `viewport::pick`'s tests run the real
+    /// one through the tree.
+    fn ray_tri(o: DVec3, d: DVec3, [a, b, c]: [Vec3; 3]) -> Option<(f64, f64, f64)> {
+        let (a, b, c) = (a.as_dvec3(), b.as_dvec3(), c.as_dvec3());
+        let e1 = b - a;
+        let e2 = c - a;
+        let p = d.cross(e2);
+        let det = e1.dot(p);
+        if det.abs() < 1e-12 * e1.length() * e2.length() || det == 0.0 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        let s = o - a;
+        let u = s.dot(p) * inv;
+        if !(0.0..=1.0).contains(&u) {
+            return None;
+        }
+        let q = s.cross(e1);
+        let v = d.dot(q) * inv;
+        if v < 0.0 || u + v > 1.0 {
+            return None;
+        }
+        let t = e2.dot(q) * inv;
+        (t >= 0.0).then_some((t, u, v))
+    }
+
+    type RayHit = Option<(u32, f64, f64, f64)>;
+
+    /// The reference: every triangle in index order, first strict minimum.
+    fn ray_brute(m: &Mesh, o: DVec3, d: DVec3) -> RayHit {
+        let mut best: RayHit = None;
+        for i in 0..m.triangle_count() {
+            let Some((t, u, v)) = ray_tri(o, d, m.triangle(i).unwrap()) else {
+                continue;
+            };
+            if best.is_none_or(|b| t < b.1) {
+                best = Some((u32::try_from(i).unwrap(), t, u, v));
+            }
+        }
+        best
+    }
+
+    /// Through the tree, with the number of triangle tests it made.
+    fn ray_tree(m: &Mesh, o: DVec3, d: DVec3) -> (RayHit, usize) {
+        let mut tests = 0;
+        let found = m.bvh().ray_nearest(o, d, |i| {
+            tests += 1;
+            ray_tri(o, d, m.triangle(i as usize)?)
+        });
+        (found, tests)
+    }
+
+    fn bits(h: RayHit) -> Option<(u32, u64, u64, u64)> {
+        h.map(|(i, t, u, v)| (i, t.to_bits(), u.to_bits(), v.to_bits()))
+    }
+
+    /// A small deterministic generator for the triangle soups (the
+    /// proptest seed drives it, so a failure names its case).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % (n as u64)).unwrap()
+        }
+        fn unit(&mut self) -> f64 {
+            #[allow(clippy::cast_precision_loss)]
+            let x = (self.next() >> 11) as f64 / (1_u64 << 53) as f64;
+            x
+        }
+        fn grid(&mut self) -> f32 {
+            // -50, -47.5, ..., 50 mm: shared planes and duplicate corners.
+            #[allow(clippy::cast_precision_loss)]
+            let k = self.below(41) as f32;
+            (k - 20.0) * 2.5
+        }
+    }
+
+    /// `n` triangles: a third free triangles on grid corners, a third
+    /// axis-aligned quads (two triangles each) on shared grid planes, the
+    /// rest exact duplicates of earlier triangles.
+    fn soup(seed: u64, n: usize) -> Mesh {
+        let mut r = Rng(seed | 1);
+        let mut positions: Vec<Vec3> = Vec::new();
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        let push = |positions: &mut Vec<Vec3>, p: Vec3| {
+            positions.push(p);
+            u32::try_from(positions.len() - 1).unwrap()
+        };
+        while triangles.len() < n {
+            match r.below(3) {
+                0 => {
+                    let mut corner = || Vec3::new(r.grid(), r.grid(), r.grid());
+                    let (a, b, c) = (corner(), corner(), corner());
+                    let t = [a, b, c].map(|p| push(&mut positions, p));
+                    triangles.push(t);
+                }
+                1 => {
+                    let axis = r.below(3);
+                    let level = r.grid();
+                    let (u0, u1) = (r.grid(), r.grid());
+                    let (v0, v1) = (r.grid(), r.grid());
+                    let mut at = |u: f32, v: f32| {
+                        let mut p = [0.0_f32; 3];
+                        p[axis] = level;
+                        p[(axis + 1) % 3] = u;
+                        p[(axis + 2) % 3] = v;
+                        push(&mut positions, Vec3::from_array(p))
+                    };
+                    let q = [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)];
+                    triangles.push([q[0], q[1], q[2]]);
+                    if triangles.len() < n {
+                        triangles.push([q[0], q[2], q[3]]);
+                    }
+                }
+                _ => {
+                    if let Some(&t) = triangles.get(r.below(triangles.len().max(1))) {
+                        triangles.push(t);
+                    }
+                }
+            }
+        }
+        Mesh::new(positions, triangles).unwrap()
+    }
+
+    /// Rays for a soup: from random origins towards random points, exactly
+    /// at vertices and at edge midpoints, and along the axes from grid
+    /// coordinates (in the quads' planes and parallel to them).
+    fn rays(m: &Mesh, seed: u64) -> Vec<(DVec3, DVec3)> {
+        let mut r = Rng(seed.rotate_left(17) | 1);
+        let mut out = Vec::new();
+        let origin =
+            |r: &mut Rng| DVec3::new(r.unit() - 0.5, r.unit() - 0.5, r.unit() - 0.5) * 400.0;
+        let n = m.triangle_count();
+        for k in 0..36 {
+            let o = origin(&mut r);
+            let [a, b, c] = m.triangle(r.below(n)).unwrap().map(Vec3::as_dvec3);
+            let aim = match k % 4 {
+                0 => DVec3::new(r.unit() - 0.5, r.unit() - 0.5, r.unit() - 0.5) * 100.0,
+                1 => [a, b, c][r.below(3)],
+                2 => [(a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5][r.below(3)],
+                _ => (a + b + c) / 3.0,
+            };
+            out.push((o, (aim - o).normalize_or_zero()));
+        }
+        for _ in 0..12 {
+            let axis = r.below(3);
+            let mut o = [
+                f64::from(r.grid()),
+                f64::from(r.grid()),
+                f64::from(r.grid()),
+            ];
+            o[axis] = if r.below(2) == 0 { -200.0 } else { 200.0 };
+            let mut d = [0.0; 3];
+            d[axis] = if o[axis] < 0.0 { 1.0 } else { -1.0 };
+            out.push((DVec3::from_array(o), DVec3::from_array(d)));
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn ray_nearest_equals_brute_force(seed in any::<u64>(), n in 1_usize..5000) {
+            let m = soup(seed, n);
+            for (o, d) in rays(&m, seed) {
+                let want = ray_brute(&m, o, d);
+                let (got, _) = ray_tree(&m, o, d);
+                prop_assert_eq!(
+                    bits(got), bits(want),
+                    "ray {:?} {:?}: tree {:?}, every triangle {:?}", o, d, got, want
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ray_nearest_prunes_and_breaks_ties_by_the_lowest_index() {
+        // A 40 x 40 grid of separate small triangles 10 mm apart.
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..40_u32 {
+            for j in 0..40_u32 {
+                #[allow(clippy::cast_precision_loss)]
+                let o = Vec3::new(i as f32 * 10.0, j as f32 * 10.0, 0.0);
+                let base = positions.len() as u32;
+                positions.extend([o, o + Vec3::X, o + Vec3::Y]);
+                triangles.push([base, base + 1, base + 2]);
+            }
+        }
+        let grid = Mesh::new(positions, triangles).unwrap();
+        let (o, d) = (DVec3::new(120.2, 200.3, 50.0), DVec3::NEG_Z);
+        let (got, tests) = ray_tree(&grid, o, d);
+        assert_eq!(bits(got), bits(ray_brute(&grid, o, d)));
+        assert_eq!(got.map(|h| h.0), Some(12 * 40 + 20));
+        assert!(tests <= 8, "{tests} of 1600 triangles tested");
+        // Misses test nothing beyond the leaves the ray passes.
+        let (none, _) = ray_tree(&grid, DVec3::new(-5.0, -5.0, 50.0), d);
+        assert!(none.is_none());
+
+        // The same triangle 1000 times, scattered over the leaves: every
+        // copy is hit at the same t, and the lowest index must win.
+        let same = Mesh::new(
+            vec![
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(0.0, 10.0, 0.0),
+            ],
+            vec![[0, 1, 2]; 1000],
+        )
+        .unwrap();
+        let o = DVec3::new(2.0, 3.0, 40.0);
+        let (got, _) = ray_tree(&same, o, d);
+        assert_eq!(got.map(|h| h.0), Some(0));
+        assert_eq!(bits(got), bits(ray_brute(&same, o, d)));
+
+        // No triangles: nothing.
+        let empty = Bvh::build(&[], &[]);
+        assert!(
+            empty
+                .ray_nearest(o, d, |_| panic!("no triangles"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_respects_leaf_size_and_depth_cap() {
+        // A 20 000-triangle soup: every leaf holds 1..=4 triangles and the
+        // median split keeps the depth at ceil(log2(n / 4)) + 1 at most,
+        // far under the cap of 48.
+        let m = soup(7, 20_000);
+        let bvh = m.bvh();
+        let ids = check_structure(&bvh, m.positions(), m.triangles());
+        assert_every_triangle_once(ids, 20_000);
+        let mut depth_max = 0;
+        let mut stack = vec![(0_u32, 0_u32)];
+        while let Some((i, depth)) = stack.pop() {
+            let node = bvh.nodes[i as usize];
+            depth_max = depth_max.max(depth);
+            if node.is_leaf() {
+                assert!((1..=4).contains(&node.count));
+            } else {
+                stack.push((node.first, depth + 1));
+                stack.push((node.first + 1, depth + 1));
+            }
+        }
+        // 20 000 / 4 = 5000 leaves at least; log2(5000) < 13.
+        assert!(depth_max <= 14, "depth {depth_max}");
+        assert!(depth_max <= MAX_DEPTH);
+        assert_eq!(MAX_DEPTH, 48, "the depth cap is shared with collisions");
     }
 
     #[test]

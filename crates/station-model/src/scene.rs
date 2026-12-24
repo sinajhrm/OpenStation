@@ -8,6 +8,7 @@
 use crate::mesh::{Aabb, CircleFeature, Mesh};
 use glam::{DAffine3, DQuat, DVec3, Vec3};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A rigid placement: rotation then translation, in millimetres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -261,7 +262,10 @@ impl std::error::Error for SceneError {}
 /// The whole station.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Station {
-    meshes: Vec<Mesh>,
+    /// Shared, never changed after they are added: a clone of the station
+    /// (undo snapshots, trial copies, background edits) copies pointers,
+    /// not vertices, and every copy shares each mesh's caches.
+    meshes: Vec<Arc<Mesh>>,
     /// Exact circles of meshes that came from CAD, by mesh index.
     circles: BTreeMap<usize, Vec<CircleFeature>>,
     objects: Vec<StationObject>,
@@ -280,7 +284,7 @@ impl Station {
 
     /// Store a mesh and return its id.
     pub fn add_mesh(&mut self, mesh: Mesh) -> MeshId {
-        self.meshes.push(mesh);
+        self.meshes.push(Arc::new(mesh));
         MeshId(self.meshes.len() - 1)
     }
 
@@ -296,7 +300,15 @@ impl Station {
     /// A stored mesh.
     #[must_use]
     pub fn mesh(&self, id: MeshId) -> Option<&Mesh> {
-        self.meshes.get(id.0)
+        self.meshes.get(id.0).map(AsRef::as_ref)
+    }
+
+    /// A stored mesh as a shared handle, for holders that outlive a
+    /// borrow of the station (a background thread, the renderer, a
+    /// collision scene). The handle shares the mesh's caches.
+    #[must_use]
+    pub fn mesh_arc(&self, id: MeshId) -> Option<Arc<Mesh>> {
+        self.meshes.get(id.0).map(Arc::clone)
     }
 
     /// The exact circles of a mesh (mesh frame); empty for meshes that did
@@ -683,6 +695,28 @@ mod tests {
 
     fn close(a: DVec3, b: DVec3) -> bool {
         (a - b).length() < 1e-9
+    }
+
+    #[test]
+    fn station_clones_share_meshes_and_their_caches() {
+        let mut s = Station::new();
+        let id = s.add_mesh(Mesh::cuboid(glam::Vec3::ZERO, glam::Vec3::splat(20.0)));
+        let tree = s.mesh(id).unwrap().bvh();
+        let copy = s.clone();
+        let (a, b) = (s.mesh_arc(id).unwrap(), copy.mesh_arc(id).unwrap());
+        // One mesh behind both stations, not a copy of its vertices.
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(
+            copy.mesh(id).unwrap().bvh_if_built().unwrap(),
+            &tree
+        ));
+        assert_eq!(copy, s);
+        // `mesh` and `mesh_arc` name the same mesh; a missing id is None.
+        assert!(std::ptr::eq(s.mesh(id).unwrap(), Arc::as_ptr(&a)));
+        assert!(s.mesh_arc(MeshId(7)).is_none());
+        // The handle outlives the station.
+        drop(s);
+        assert_eq!(a.triangle_count(), 12);
     }
 
     #[test]

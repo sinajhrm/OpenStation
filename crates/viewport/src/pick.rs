@@ -93,11 +93,42 @@ pub fn ray_aabb(ray: Ray, aabb: Aabb) -> Option<(f64, f64)> {
     Some((t0, t1))
 }
 
+/// Above this many triangles [`ray_mesh`] walks the mesh's cached BVH
+/// instead of testing every triangle; smaller meshes stay linear (the tree
+/// would cost more than it saves). An OpenStation choice, not a measured
+/// optimum; both paths give the same hit (docs/decisions.md, package
+/// M2-b2).
+pub const BVH_PICK_MIN_TRIANGLES: usize = 2048;
+
 /// The nearest hit of a ray (in the mesh's frame) on a mesh.
+///
+/// The ray first has to meet the mesh's bounding box. Then a mesh of more
+/// than [`BVH_PICK_MIN_TRIANGLES`] triangles is searched through its BVH
+/// ([`Mesh::bvh`], built on first use), which returns exactly the hit the
+/// linear loop over every triangle returns: the same triangle, `t` and
+/// barycentrics, bit for bit (lowest triangle index among equal `t`).
 #[must_use]
 pub fn ray_mesh(ray: Ray, mesh: &Mesh) -> Option<MeshHit> {
     let bounds = mesh.bounds()?;
     ray_aabb(ray, bounds)?;
+    if mesh.triangle_count() > BVH_PICK_MIN_TRIANGLES {
+        let tree = mesh.bvh();
+        let (i, t, u, v) = tree.ray_nearest(ray.origin, ray.dir, |i| {
+            let [a, b, c] = mesh.triangle(i as usize)?;
+            ray_triangle(ray, a.as_dvec3(), b.as_dvec3(), c.as_dvec3())
+        })?;
+        return Some(MeshHit {
+            triangle: i as usize,
+            t,
+            barycentric: DVec3::new(1.0 - u - v, u, v),
+            point: ray.at(t),
+        });
+    }
+    ray_mesh_linear(ray, mesh)
+}
+
+/// Every triangle in index order, keeping the first strict minimum `t`.
+fn ray_mesh_linear(ray: Ray, mesh: &Mesh) -> Option<MeshHit> {
     let mut best: Option<MeshHit> = None;
     for i in 0..mesh.triangle_count() {
         let Some([a, b, c]) = mesh.triangle(i) else {
@@ -268,6 +299,88 @@ mod tests {
         assert_eq!(hit.object, id);
         assert!((hit.point - DVec3::new(-5.0, 80.0, 10.0)).length() < 1e-9);
         assert!(pick(&s, down_ray(80.0, -5.0)).is_none());
+    }
+
+    /// A closed torus of `n` x `n` quads (2n² triangles), major radius
+    /// 400 mm, tube radius 100 mm, about the Z axis.
+    fn torus(n: u32) -> Mesh {
+        let mut positions = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let u = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                let v = std::f64::consts::TAU * f64::from(j) / f64::from(n);
+                let ring = 400.0 + 100.0 * v.cos();
+                positions
+                    .push(DVec3::new(ring * u.cos(), ring * u.sin(), 100.0 * v.sin()).as_vec3());
+            }
+        }
+        let id = |i: u32, j: u32| (i % n) * n + (j % n);
+        let mut triangles = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let (a, b, c, d) = (id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
+                triangles.push([a, b, c]);
+                triangles.push([a, c, d]);
+            }
+        }
+        Mesh::new(positions, triangles).unwrap()
+    }
+
+    fn hit_bits(h: Option<MeshHit>) -> Option<(usize, [u64; 7])> {
+        h.map(|h| {
+            let b = h.barycentric;
+            let p = h.point;
+            (
+                h.triangle,
+                [h.t, b.x, b.y, b.z, p.x, p.y, p.z].map(f64::to_bits),
+            )
+        })
+    }
+
+    #[test]
+    fn large_mesh_pick_matches_linear() {
+        let m = torus(100);
+        assert_eq!(m.triangle_count(), 20_000);
+        assert!(m.triangle_count() > BVH_PICK_MIN_TRIANGLES);
+        // A fixed linear congruential sequence: the same 1000 rays every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut unit = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            #[allow(clippy::cast_precision_loss)]
+            let x = (state >> 11) as f64 / (1_u64 << 53) as f64;
+            x
+        };
+        let mut hits = 0;
+        for k in 0..1000 {
+            let origin = DVec3::new(unit() - 0.5, unit() - 0.5, unit() - 0.5) * 3000.0;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let tri = ((unit() * 20_000.0) as usize).min(19_999);
+            let [a, b, c] = m.triangle(tri).unwrap().map(|p| p.as_dvec3());
+            let aim = match k % 4 {
+                0 => a,
+                1 => (a + b) * 0.5,
+                2 => (a + b + c) / 3.0,
+                _ => DVec3::new(unit() - 0.5, unit() - 0.5, unit() - 0.5) * 1200.0,
+            };
+            let ray = Ray {
+                origin,
+                dir: (aim - origin).normalize_or_zero(),
+            };
+            let tree = ray_mesh(ray, &m);
+            let linear = ray_mesh_linear(ray, &m);
+            assert_eq!(hit_bits(tree), hit_bits(linear), "ray {k}: {ray:?}");
+            hits += usize::from(tree.is_some());
+        }
+        // Most rays are aimed at the surface, so the comparison is mostly
+        // between hits, not between two misses.
+        assert!(hits > 600, "only {hits} of 1000 rays hit");
+        assert!(m.bvh_if_built().is_some(), "the tree was not used");
+        // A small mesh stays linear and builds no tree.
+        let cube = Mesh::cuboid(Vec3::ZERO, Vec3::splat(10.0));
+        assert!(ray_mesh(down_ray(5.0, 5.0), &cube).is_some());
+        assert!(cube.bvh_if_built().is_none());
     }
 
     proptest! {

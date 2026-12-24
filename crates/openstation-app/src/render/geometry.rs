@@ -185,7 +185,13 @@ impl MeshBuffers {
     pub fn from_mesh(mesh: &Mesh) -> Self {
         let positions = mesh.positions().iter().map(|p| p.to_array()).collect();
         let tri_indices = mesh.triangles().iter().flatten().copied().collect();
-        let edge_indices = mesh.display_edges().iter().flatten().copied().collect();
+        // The mesh's cached edges: built once per mesh, shared by clones.
+        let edge_indices = mesh
+            .display_edges_shared()
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
         Self {
             positions,
             tri_indices,

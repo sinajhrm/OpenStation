@@ -7,7 +7,6 @@
 
 use crate::bvh::Bvh;
 use glam::Vec3;
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -209,8 +208,11 @@ impl CircleFeature {
 /// [`Mesh::with_outline`]): every index is in range and every coordinate
 /// is finite.
 ///
-/// The triangle tree ([`Mesh::bvh`]) is built on first use and shared by
-/// clones; equality and `Debug` ignore it.
+/// The bounding box is computed when the mesh is built, so
+/// [`Mesh::bounds`] costs nothing per call. The display edges
+/// ([`Mesh::display_edges`]) and the triangle tree ([`Mesh::bvh`]) are
+/// built on first use and shared by clones; equality and `Debug` ignore
+/// these caches.
 #[derive(Clone, Default)]
 pub struct Mesh {
     positions: Vec<Vec3>,
@@ -218,13 +220,19 @@ pub struct Mesh {
     /// The part's real edges (CAD face boundaries), when known; the
     /// edge display modes draw these instead of every triangle edge.
     outline: Option<Vec<[u32; 2]>>,
+    /// Bounding box of every vertex (`None` without vertices), kept up to
+    /// date by every constructor and by [`Mesh::append_transformed`].
+    bounds: Option<Aabb>,
+    /// The edges to draw, built on first use. Reset whenever the
+    /// triangles or the outline change.
+    edges: OnceLock<Arc<[[u32; 2]]>>,
     /// The one BVH over the triangles (decision D5), built on first use.
     /// Reset by the one mutating method, [`Mesh::append_transformed`].
     bvh: OnceLock<Arc<Bvh>>,
 }
 
 impl PartialEq for Mesh {
-    /// Same geometry: positions, triangles and outline. The BVH cache is
+    /// Same geometry: positions, triangles and outline. The caches are
     /// not compared (a mesh with a built tree equals one without).
     fn eq(&self, other: &Self) -> bool {
         self.positions == other.positions
@@ -268,12 +276,30 @@ impl Mesh {
                 }
             }
         }
-        Ok(Self {
+        Ok(Self::assemble(positions, triangles))
+    }
+
+    /// A mesh from parts whose invariants hold, with its bounds computed
+    /// and empty caches.
+    fn assemble(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Self {
+        let bounds = Aabb::from_points(positions.iter().copied());
+        Self {
             positions,
             triangles,
             outline: None,
+            bounds,
+            edges: OnceLock::new(),
             bvh: OnceLock::new(),
-        })
+        }
+    }
+
+    /// Builds the display edges and the triangle tree now, so the first
+    /// draw with edges and the first pick or collision check find them
+    /// ready. Meant for a background thread; each cache is built at most
+    /// once whoever asks first.
+    pub fn prewarm(&self) {
+        let _ = self.display_edges_shared();
+        let _ = self.bvh();
     }
 
     /// The mesh's triangle tree, built on first use (it blocks while
@@ -312,6 +338,8 @@ impl Mesh {
             }
         }
         self.outline = Some(edges);
+        // The edges to draw are now the outline.
+        self.edges = OnceLock::new();
         Ok(self)
     }
 
@@ -329,6 +357,9 @@ impl Mesh {
         let positions: Vec<Vec3> = self.positions.iter().map(|p| *p * f).collect();
         let mut out = Self::new(positions, self.triangles.clone())?;
         out.outline.clone_from(&self.outline);
+        // Same triangles and outline: the edges to draw are the same
+        // vertex pairs, so a cache already built is shared.
+        out.edges = self.edges.clone();
         Ok(out)
     }
 
@@ -339,13 +370,23 @@ impl Mesh {
     }
 
     /// The edges to draw in the edge display modes: the outline when
-    /// there is one, otherwise every distinct triangle edge.
+    /// there is one, otherwise every distinct triangle edge
+    /// ([`Mesh::unique_edges`]). A copy of [`Mesh::display_edges_shared`];
+    /// prefer that one where a borrowed slice will do.
     #[must_use]
     pub fn display_edges(&self) -> Vec<[u32; 2]> {
-        match &self.outline {
-            Some(edges) => edges.clone(),
-            None => self.unique_edges(),
-        }
+        self.display_edges_shared().to_vec()
+    }
+
+    /// The edges to draw (see [`Mesh::display_edges`]) without a copy:
+    /// built on first use (it blocks while another thread builds them)
+    /// and then shared by every clone.
+    #[must_use]
+    pub fn display_edges_shared(&self) -> Arc<[[u32; 2]]> {
+        Arc::clone(self.edges.get_or_init(|| match &self.outline {
+            Some(edges) => Arc::from(edges.as_slice()),
+            None => Arc::from(self.unique_edges()),
+        }))
     }
 
     /// Vertex positions.
@@ -377,10 +418,11 @@ impl Mesh {
         ])
     }
 
-    /// Bounding box of all vertices; `None` for an empty mesh.
+    /// Bounding box of all vertices; `None` for an empty mesh. Computed
+    /// when the mesh was built, so a call costs nothing.
     #[must_use]
     pub fn bounds(&self) -> Option<Aabb> {
-        Aabb::from_points(self.positions.iter().copied())
+        self.bounds
     }
 
     /// Unit face normal per triangle (counter-clockwise winding is the front
@@ -418,19 +460,26 @@ impl Mesh {
 
     /// Every distinct edge once, as an ordered `(low, high)` index pair,
     /// sorted. Used for the edges and wireframe display modes.
+    ///
+    /// Each pair is packed into one `u64` (`low << 32 | high`, which sorts
+    /// exactly like the pair), sorted and deduplicated: no hashing, and
+    /// the same edges in the same order as a set followed by a sort.
     #[must_use]
     pub fn unique_edges(&self) -> Vec<[u32; 2]> {
-        let mut seen = HashSet::with_capacity(self.triangles.len() * 3 / 2);
+        let mut keys: Vec<u64> = Vec::with_capacity(self.triangles.len() * 3);
         for &[a, b, c] in &self.triangles {
             for (p, q) in [(a, b), (b, c), (c, a)] {
                 if p != q {
-                    seen.insert([p.min(q), p.max(q)]);
+                    keys.push((u64::from(p.min(q)) << 32) | u64::from(p.max(q)));
                 }
             }
         }
-        let mut edges: Vec<[u32; 2]> = seen.into_iter().collect();
-        edges.sort_unstable();
-        edges
+        keys.sort_unstable();
+        keys.dedup();
+        keys.into_iter()
+            // Both halves came from a `u32`, so the casts are exact.
+            .map(|k| [(k >> 32) as u32, (k & 0xFFFF_FFFF) as u32])
+            .collect()
     }
 
     /// Append another mesh, transforming its vertices by `transform`.
@@ -466,12 +515,19 @@ impl Mesh {
             let mut edges = self.display_edges();
             edges.extend(
                 other
-                    .display_edges()
-                    .into_iter()
-                    .map(|[a, b]| [a + offset, b + offset]),
+                    .display_edges_shared()
+                    .iter()
+                    .map(|&[a, b]| [a + offset, b + offset]),
             );
             self.outline = Some(edges);
         }
+        // Min and max round nothing, so the union compares equal to a
+        // full rescan, without walking the vertices already held.
+        let moved_bounds = Aabb::from_points(moved.iter().copied());
+        self.bounds = match (self.bounds, moved_bounds) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.or(b),
+        };
         self.positions.extend(moved);
         self.triangles.extend(
             other
@@ -479,7 +535,8 @@ impl Mesh {
                 .iter()
                 .map(|t| [t[0] + offset, t[1] + offset, t[2] + offset]),
         );
-        // The triangles changed: a tree built before no longer fits.
+        // The triangles changed: edges and a tree built before no longer fit.
+        self.edges = OnceLock::new();
         self.bvh = OnceLock::new();
         Ok(())
     }
@@ -535,12 +592,7 @@ impl Mesh {
             triangles.push([c0, k1, k]);
             triangles.push([c1, n32 + k, n32 + k1]);
         }
-        Self {
-            positions,
-            triangles,
-            outline: None,
-            bvh: OnceLock::new(),
-        }
+        Self::assemble(positions, triangles)
     }
 
     /// An axis-aligned box mesh (12 triangles, outward-facing), handy for
@@ -566,12 +618,7 @@ impl Mesh {
             triangles.push([a, b, cc]);
             triangles.push([a, cc, d]);
         }
-        Self {
-            positions: c.to_vec(),
-            triangles,
-            outline: None,
-            bvh: OnceLock::new(),
-        }
+        Self::assemble(c.to_vec(), triangles)
     }
 }
 
@@ -785,6 +832,174 @@ mod tests {
         assert!(Arc::ptr_eq(m.bvh_if_built().unwrap(), &after));
         // An empty mesh has an empty tree.
         assert_eq!(Mesh::default().bvh().node_count(), 0);
+    }
+
+    fn full_scan(m: &Mesh) -> Option<Aabb> {
+        Aabb::from_points(m.positions().iter().copied())
+    }
+
+    #[test]
+    fn bounds_are_cached_and_equal_a_full_scan() {
+        let quad = Mesh::new(
+            vec![
+                Vec3::new(-3.0, 0.5, 2.0),
+                Vec3::new(4.0, -1.0, 0.0),
+                Vec3::new(1.0, 7.0, -2.5),
+                Vec3::Y,
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        let outlined = quad.clone().with_outline(vec![[0, 1], [1, 2]]).unwrap();
+        let scaled = quad.scaled(glam::DVec3::new(2.0, 0.5, 3.0)).unwrap();
+        let cyl = Mesh::capped_cylinder(Vec3::ONE, Vec3::new(5.0, -4.0, 9.0), 3.0, 1.5, 20);
+        let cube = Mesh::cuboid(Vec3::new(4.0, 5.0, 6.0), Vec3::new(-1.0, -2.0, -3.0));
+        let mut merged = Mesh::default();
+        merged
+            .append_transformed(&cyl, glam::Mat4::from_rotation_z(0.7))
+            .unwrap();
+        merged
+            .append_transformed(
+                &cube,
+                glam::Mat4::from_translation(Vec3::new(-40.0, 10.0, 3.0)),
+            )
+            .unwrap();
+        // Appending an empty mesh keeps the bounds.
+        merged
+            .append_transformed(&Mesh::default(), glam::Mat4::IDENTITY)
+            .unwrap();
+        for (name, m) in [
+            ("new", &quad),
+            ("with_outline", &outlined),
+            ("scaled", &scaled),
+            ("capped_cylinder", &cyl),
+            ("cuboid", &cube),
+            ("append_transformed", &merged),
+        ] {
+            assert!(m.bounds().is_some(), "{name}");
+            assert_eq!(m.bounds(), full_scan(m), "{name}");
+        }
+        assert_eq!(Mesh::default().bounds(), None);
+        assert_eq!(Mesh::new(Vec::new(), Vec::new()).unwrap().bounds(), None);
+        // The bounds are stored, not rescanned: a mesh with vertices but
+        // no triangles still reports them.
+        let lone = Mesh::new(vec![Vec3::new(1.0, 2.0, 3.0)], Vec::new()).unwrap();
+        assert_eq!(lone.bounds().unwrap().min, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(merged.bounds().unwrap().min.x, -41.0);
+    }
+
+    /// The edge extraction before the sort-based one, kept as the oracle.
+    fn hashset_edges(m: &Mesh) -> Vec<[u32; 2]> {
+        let mut seen = std::collections::HashSet::new();
+        for &[a, b, c] in m.triangles() {
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                if p != q {
+                    seen.insert([p.min(q), p.max(q)]);
+                }
+            }
+        }
+        let mut edges: Vec<[u32; 2]> = seen.into_iter().collect();
+        edges.sort_unstable();
+        edges
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn unique_edges_match_the_hashset_reference(
+            thousands in 1_u32..80,
+            raw in proptest::collection::vec(
+                (0_u32..u32::MAX, 0_u32..u32::MAX, 0_u32..u32::MAX), 0..300),
+            degenerate in proptest::collection::vec(0_u32..u32::MAX, 0..40),
+        ) {
+            // Up to 79 000 vertices, so indices above 2^16 occur and the
+            // packed keys use more than their low bits.
+            let count = thousands as usize * 1000;
+            let positions: Vec<Vec3> = (0..count)
+                .map(|i| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let x = i as f32;
+                    Vec3::new(x, 0.0, 0.0)
+                })
+                .collect();
+            let n = u32::try_from(count).unwrap();
+            let mut triangles: Vec<[u32; 3]> =
+                raw.iter().map(|&(a, b, c)| [a % n, b % n, c % n]).collect();
+            // Degenerate triangles: two or three equal corners.
+            for &d in &degenerate {
+                let d = d % n;
+                triangles.push([d, d, (d + 1) % n]);
+                triangles.push([d, d, d]);
+            }
+            let m = Mesh::new(positions, triangles).unwrap();
+            let edges = m.unique_edges();
+            proptest::prop_assert_eq!(&edges, &hashset_edges(&m));
+            proptest::prop_assert_eq!(&m.display_edges()[..], &edges[..]);
+        }
+    }
+
+    #[test]
+    fn clones_share_caches_and_compare_by_geometry() {
+        let m = Mesh::capped_cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), 4.0, 4.0, 12);
+        let unbuilt = m.clone();
+        let edges = m.display_edges_shared();
+        let tree = m.bvh();
+        // A clone taken after the build shares both caches.
+        let clone = m.clone();
+        assert!(Arc::ptr_eq(&clone.display_edges_shared(), &edges));
+        assert!(Arc::ptr_eq(&clone.bvh(), &tree));
+        // A copy taken before the build has its own (empty) caches and
+        // still compares equal, both ways, and prints the same.
+        assert!(unbuilt.bvh_if_built().is_none());
+        assert_eq!(unbuilt, m);
+        assert_eq!(m, unbuilt);
+        assert_eq!(format!("{unbuilt:?}"), format!("{m:?}"));
+        assert!(!format!("{m:?}").contains("edges"));
+        assert_eq!(&unbuilt.display_edges_shared()[..], &edges[..]);
+        assert!(!Arc::ptr_eq(&unbuilt.display_edges_shared(), &edges));
+        // A scaled copy shares the edges (same vertex pairs), not the tree.
+        let scaled = m.scaled(glam::DVec3::splat(2.0)).unwrap();
+        assert!(Arc::ptr_eq(&scaled.display_edges_shared(), &edges));
+        assert!(scaled.bvh_if_built().is_none());
+        // prewarm builds both caches.
+        let fresh = Mesh::cuboid(Vec3::ZERO, Vec3::ONE);
+        fresh.prewarm();
+        assert!(fresh.bvh_if_built().is_some());
+        // A clone taken right after shares edges that prewarm built.
+        let copy = fresh.clone();
+        assert!(Arc::ptr_eq(
+            &copy.display_edges_shared(),
+            &fresh.display_edges_shared()
+        ));
+        // The copying form gives the same edges.
+        assert_eq!(fresh.display_edges(), fresh.display_edges_shared().to_vec());
+    }
+
+    #[test]
+    fn append_transformed_resets_the_caches() {
+        let mut m = Mesh::cuboid(Vec3::ZERO, Vec3::ONE);
+        let edges = m.display_edges_shared();
+        assert_eq!(edges.len(), 18);
+        let _ = m.bvh();
+        m.append_transformed(
+            &Mesh::cuboid(Vec3::ZERO, Vec3::ONE),
+            glam::Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)),
+        )
+        .unwrap();
+        assert!(m.bvh_if_built().is_none());
+        let after = m.display_edges_shared();
+        assert!(!Arc::ptr_eq(&after, &edges));
+        assert_eq!(after.len(), 36);
+        assert_eq!(&after[..], &m.unique_edges()[..]);
+        assert_eq!(m.bounds(), full_scan(&m));
+        assert_eq!(m.bounds().unwrap().max, Vec3::new(6.0, 1.0, 1.0));
+        // Attaching an outline replaces the cached triangle edges.
+        let outlined = m.with_outline(vec![[0, 1], [2, 3]]).unwrap();
+        assert_eq!(&outlined.display_edges_shared()[..], &[[0, 1], [2, 3]]);
     }
 
     #[test]
