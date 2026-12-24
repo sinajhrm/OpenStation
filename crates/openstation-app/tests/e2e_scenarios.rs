@@ -4168,7 +4168,7 @@ fn sc_m2_19_the_target_robotware_is_changed_saved_and_reloaded() {
 }
 
 // ---------------------------------------------------------------------------
-// M3 motion through the app: SC-M3-10, SC-M3-11, SC-M3-12.
+// M3 motion through the app: SC-M3-10 to SC-M3-13, SC-M3-15.
 //
 // RAPID motion instructions and the arguments `\V`, `\T`, `\Z` take effect
 // only where the code runs as written: a routine of an opened backup. A
@@ -5114,6 +5114,303 @@ fn sc_m3_13_singularities_reported_per_move() {
         format!("{summary} — the backup changed since this run; simulate again for current values")
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-M3-15: zoned joint moves fly by (M3-c6). A zone between two joint
+/// moves is a corner the robot cuts without stopping; where the axes, not
+/// the speed data, set the time of the moves, not stopping saves time. A
+/// zone between a joint move and a linear move stays a stop point, and the
+/// log says so once. The corner's shape is OpenStation's model (A-M3-12),
+/// not ABB's; the postures and the reason for them are in docs/decisions.md,
+/// package M3-c9.
+#[test]
+fn sc_m3_15_zoned_joint_moves_fly_by() {
+    use glam::DVec3;
+    use kine::fk;
+    use openstation_app::api::Call;
+
+    // Three postures (rad) of the IRB 4600-40/2.55. From each to the next
+    // the flange travels more than 300 mm while the wrist axes turn far,
+    // so at v1000 the axes set the time of the moves (checked below); at
+    // v200 the speed data sets it.
+    const P1: [f64; 6] = [0.0, 0.3, -0.2, 0.0, 0.5, 0.0];
+    const P2: [f64; 6] = [0.3, 0.3, -0.2, 1.4, -0.6, -1.2];
+    const P3: [f64; 6] = [0.3, 0.6, -0.5, -0.2, 0.7, 0.9];
+    // The mixed-corner note of the virtual controller, as the log writes it.
+    const MIXED: &str = "note: a zone between a joint move and a linear or circular move runs \
+                         as a stop point (OpenStation does not blend mixed corners)";
+    /// The closest a TCP trace comes to `point` (mm).
+    fn closest(trace: impl Iterator<Item = DVec3>, point: DVec3) -> f64 {
+        trace
+            .map(|p| (p - point).length())
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    // GIVEN the synthetic sample backup, opened, with robtargets at the
+    // three postures (the flange poses with their configurations, checked
+    // with the IK, in world coordinates through the cell's base) …
+    let (dir, mut app) = m3::open_sample_backup("sc-m3-15");
+    let model = m3::cell(&app).robot().clone();
+    let base = m3::cell(&app).base;
+    let world = |q: &[f64; 6]| base.compose(fk::flange_pose(&model, q));
+    let (w1, w2, w3) = (world(&P1), world(&P2), world(&P3));
+    let chords = (
+        (w2.translation - w1.translation).length(),
+        (w3.translation - w2.translation).length(),
+    );
+    assert!(chords.0 >= 300.0 && chords.1 >= 300.0, "chords {chords:?}");
+    let target = |name: &str, q: &[f64; 6]| {
+        format!(
+            "    CONST robtarget {name}:={};\n",
+            m3::robtarget(&world(q), m3::checked_conf(&model, q))
+        )
+    };
+    let decls = format!(
+        "{}{}{}",
+        target("pM315A", &P1),
+        target("pM315B", &P2),
+        target("pM315C", &P3)
+    );
+    // … and routines that differ only in the corner at pM315B and the
+    // speed: a z50 zone, a stop point, a joint move into a linear move.
+    let routine = |name: &str, speed: &str, zone: &str, last: &str| {
+        format!(
+            "    PROC {name}()\n\
+             \x20       MoveJ pM315A,{speed},fine,tool0;\n\
+             \x20       MoveJ pM315B,{speed},{zone},tool0;\n\
+             \x20       {last} pM315C,{speed},fine,tool0;\n\
+             \x20   ENDPROC\n"
+        )
+    };
+    let procs = [
+        routine("Sc_M3_15_Zone", "v1000", "z50", "MoveJ"),
+        routine("Sc_M3_15_Fine", "v1000", "fine", "MoveJ"),
+        routine("Sc_M3_15_Mixed", "v1000", "z50", "MoveL"),
+        routine("Sc_M3_15_Zone200", "v200", "z50", "MoveJ"),
+        routine("Sc_M3_15_Fine200", "v200", "fine", "MoveJ"),
+    ]
+    .concat();
+    m3::add_to_seams(&mut app, &decls, &procs);
+
+    /// What one run gives.
+    struct Run {
+        /// The closest the TCP came to pM315B after leaving pM315A (mm).
+        off: f64,
+        /// The time from leaving pM315A to standing at pM315C (s): the
+        /// moves to pM315B and pM315C. A run starts where the robot
+        /// stands, so the move to pM315A is left out.
+        took: f64,
+        /// The moves to pM315B and pM315C, each (start, end) (s).
+        spans: [(f64, f64); 2],
+        log: Vec<String>,
+    }
+    let simulate = |app: &mut AppAutomation, entry: &str| -> Run {
+        let out = m3::run(app, Call::new("simulate").with("entry", entry)).unwrap();
+        assert!(
+            out.message.starts_with(&format!("ran {entry}")),
+            "{}",
+            out.message
+        );
+        let report = &app.last_sim.as_ref().unwrap().report;
+        assert!(report.error.is_none(), "{entry}: {:?}", report.error);
+        let insights = m3::insights(app, entry);
+        let spans = [m3::move_span(app, "pM315B"), m3::move_span(app, "pM315C")];
+        // From leaving pM315A on: where the run starts (where the last run
+        // left the robot) plays no part.
+        let off = closest(
+            insights
+                .tcp_world
+                .iter()
+                .filter(|s| s.0 >= spans[0].0)
+                .map(|s| s.1),
+            w2.translation,
+        );
+        Run {
+            off,
+            took: spans[1].1 - spans[0].0,
+            spans,
+            log: m3::log(app),
+        }
+    };
+    let mixed_notes = |run: &Run| run.log.iter().filter(|l| *l == MIXED).count();
+
+    // WHEN each routine is simulated.
+    let zone = simulate(&mut app, "Sc_M3_15_Zone");
+    let fine = simulate(&mut app, "Sc_M3_15_Fine");
+    let mixed = simulate(&mut app, "Sc_M3_15_Mixed");
+    let zone200 = simulate(&mut app, "Sc_M3_15_Zone200");
+    let fine200 = simulate(&mut app, "Sc_M3_15_Fine200");
+
+    // THEN every run ended without an error (checked in `simulate`).
+    // With the zone the robot never reaches pM315B: it cuts the corner
+    // inside the 50 mm zone, more than 0.2 × 50 mm off the point, and the
+    // log calls the move a fly-by point. (The trace is sampled every 20 ms,
+    // so its closest sample can lie a few millimetres farther off than the
+    // path itself; it read 15.7 mm when this scenario was written.)
+    assert!(
+        zone.off > 10.0 && zone.off < 50.0,
+        "zone: closest {:.3} mm",
+        zone.off
+    );
+    assert!(
+        m3::move_line(&zone.log, "MoveJ", "pM315B").ends_with(", fly-by"),
+        "{:#?}",
+        zone.log
+    );
+    // With a stop point the robot stands at pM315B, and no fly-by is said.
+    assert!(fine.off < 0.5, "fine: closest {:.4} mm", fine.off);
+    assert!(
+        !m3::move_line(&fine.log, "MoveJ", "pM315B").contains("fly-by"),
+        "{:#?}",
+        fine.log
+    );
+    // The axes set the time here: between stops each move takes longer
+    // than its straight line at 1000 mm/s …
+    for (k, chord) in [chords.0, chords.1].into_iter().enumerate() {
+        let (t0, t1) = fine.spans[k];
+        assert!(
+            t1 - t0 > chord / 1000.0 + 0.01,
+            "move {} took {:.4} s, its line at 1000 mm/s {:.4} s",
+            k + 2,
+            t1 - t0,
+            chord / 1000.0
+        );
+    }
+    // … so flying by is faster: from pM315A to pM315C the zoned run is
+    // shorter than the run with the stop point.
+    assert!(
+        zone.took < fine.took - 0.01,
+        "pM315A to pM315C: {:.4} s flying by, {:.4} s stopping",
+        zone.took,
+        fine.took
+    );
+    // At v200 the speed data sets the time: the zone still rounds the
+    // corner, and the time from pM315A to pM315C stays the same (both are
+    // the straight lines over 200 mm/s, A20).
+    assert!(
+        zone200.off > 10.0 && zone200.off < 50.0,
+        "zone at v200: closest {:.3} mm",
+        zone200.off
+    );
+    assert!(
+        (zone200.took - fine200.took).abs() < 1e-6,
+        "at v200: {:.6} s flying by, {:.6} s stopping",
+        zone200.took,
+        fine200.took
+    );
+    assert!(
+        (fine200.took - (chords.0 + chords.1) / 200.0).abs() < 1e-6,
+        "at v200: {:.6} s, the lines {:.6} s",
+        fine200.took,
+        (chords.0 + chords.1) / 200.0
+    );
+    // A zone between the joint move and a linear move runs as a stop
+    // point: the robot stands at pM315B, and the log says why, once.
+    assert_eq!(mixed_notes(&mixed), 1, "{:#?}", mixed.log);
+    assert!(mixed.off < 0.5, "mixed: closest {:.4} mm", mixed.off);
+    assert!(
+        !m3::move_line(&mixed.log, "MoveJ", "pM315B").contains("fly-by"),
+        "{:#?}",
+        mixed.log
+    );
+    // No run of joint moves alone carries that note.
+    for (name, run) in [
+        ("zone", &zone),
+        ("fine", &fine),
+        ("zone at v200", &zone200),
+        ("fine at v200", &fine200),
+    ] {
+        assert_eq!(mixed_notes(run), 0, "{name}: {:#?}", run.log);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // AND the same in the demo station (one window for every source):
+    // Code to Station keeps plain MoveJ to declared targets with predefined
+    // speed and zone data, so the station runs the same corner.
+    let station_run = |zone: &str| -> (f64, f64, Vec<String>) {
+        let mut app = AppAutomation::new(AppState::demo());
+        let robot = app.state.robot.as_ref().unwrap();
+        let model = robot.model.clone();
+        let base = app.state.station.world_pose(robot.base).unwrap();
+        let world = |q: &[f64; 6]| base.compose(fk::flange_pose(&model, q));
+        let target = |name: &str, q: &[f64; 6]| {
+            format!(
+                "    CONST robtarget {name}:={};\n",
+                m3::robtarget(&world(q), m3::checked_conf(&model, q))
+            )
+        };
+        let text = format!(
+            "MODULE M3FlyBy\n{}{}{}\
+             \x20   PROC main()\n\
+             \x20       Path_M3_15;\n\
+             \x20   ENDPROC\n\
+             \x20   PROC Path_M3_15()\n\
+             \x20       MoveJ P1,v1000,fine,tool0;\n\
+             \x20       MoveJ P2,v1000,{zone},tool0;\n\
+             \x20       MoveJ P3,v1000,fine,tool0;\n\
+             \x20   ENDPROC\n\
+             ENDMODULE\n",
+            target("P1", &P1),
+            target("P2", &P2),
+            target("P3", &P3),
+        );
+        let said = m3::run(&mut app, Call::new("rapid.write").with("text", &text)).unwrap();
+        assert!(
+            said.message
+                .starts_with("the RAPID is now the station's program"),
+            "{}",
+            said.message
+        );
+        let out = m3::run(&mut app, Call::new("simulate")).unwrap();
+        assert!(out.message.starts_with("ran main"), "{}", out.message);
+        let report = &app.last_sim.as_ref().unwrap().report;
+        assert!(report.error.is_none(), "{zone}: {:?}", report.error);
+        assert_eq!(report.marks.len(), 3, "{:#?}", report.marks);
+        let p2 = world(&P2).translation;
+        let off = closest(
+            report
+                .trajectory
+                .iter()
+                .filter(|s| s.t >= report.marks[1].t_start)
+                .map(|s| world(&s.joints).translation),
+            p2,
+        );
+        let took = report.marks[2].t_end - report.marks[1].t_start;
+        (off, took, report.log.clone())
+    };
+    let (s_zone_off, s_zone_took, s_zone_log) = station_run("z50");
+    let (s_fine_off, s_fine_took, s_fine_log) = station_run("fine");
+    assert!(
+        s_zone_off > 10.0 && s_zone_off < 50.0,
+        "station zone: closest {s_zone_off:.3} mm"
+    );
+    assert!(
+        m3::move_line(&s_zone_log, "MoveJ", "P2").ends_with(", fly-by"),
+        "{s_zone_log:#?}"
+    );
+    assert!(s_fine_off < 0.5, "station fine: closest {s_fine_off:.4} mm");
+    assert!(
+        !m3::move_line(&s_fine_log, "MoveJ", "P2").contains("fly-by"),
+        "{s_fine_log:#?}"
+    );
+    assert!(
+        s_zone_took < s_fine_took - 0.01,
+        "station P1 to P3: {s_zone_took:.4} s flying by, {s_fine_took:.4} s stopping"
+    );
+    // The station writes its program with six decimals, the backup's
+    // routine was written with nine: the same corner, within a millimetre
+    // and a millisecond.
+    assert!(
+        (s_zone_off - zone.off).abs() < 1.0,
+        "closest {s_zone_off:.3} mm in the station, {:.3} mm in the backup",
+        zone.off
+    );
+    assert!(
+        (s_zone_took - zone.took).abs() < 1e-3 && (s_fine_took - fine.took).abs() < 1e-3,
+        "station {s_zone_took:.4} s / {s_fine_took:.4} s, backup {:.4} s / {:.4} s",
+        zone.took,
+        fine.took
+    );
 }
 
 // ---------------------------------------------------------------------------
