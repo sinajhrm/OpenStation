@@ -666,6 +666,133 @@ pub struct SlowSpan {
     pub lowest: f64,
 }
 
+/// How close one input segment comes to each singularity: for each kind,
+/// the smallest [`ik::SingularityDistance`] over the output samples of the
+/// segment, with the time it occurs (s from the path start).
+///
+/// A sample belongs to the segment whose time span holds it, the spans
+/// split at the times of [`PathPlan::seg_end_times`] (a corner apex), the
+/// same split as the moves' times. A segment too short to hold a sample
+/// is read at its start, middle and end, between the samples around them
+/// ([`joints_at`]), so every time lies inside the segment's own span.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegmentClosest {
+    /// Axis 5 from 0°/180° (rad), and when (s).
+    pub wrist: (f64, f64),
+    /// The wrist centre from the axis-1 line (mm), and when (s).
+    pub shoulder: (f64, f64),
+    /// The elbow from straight or folded (rad), and when (s).
+    pub elbow: (f64, f64),
+}
+
+impl SegmentClosest {
+    /// Nothing seen yet: every distance infinite.
+    pub const FAR: Self = Self {
+        wrist: (f64::INFINITY, 0.0),
+        shoulder: (f64::INFINITY, 0.0),
+        elbow: (f64::INFINITY, 0.0),
+    };
+
+    /// (smallest distance, time) for one kind.
+    #[must_use]
+    pub fn of(&self, kind: ik::SingularityKind) -> (f64, f64) {
+        match kind {
+            ik::SingularityKind::Wrist => self.wrist,
+            ik::SingularityKind::Shoulder => self.shoulder,
+            ik::SingularityKind::Elbow => self.elbow,
+        }
+    }
+
+    /// Keep the distances of a sample at time `t` that are smaller than
+    /// those seen so far (the earliest wins a tie).
+    fn take(&mut self, d: &ik::SingularityDistance, t: f64) {
+        for (slot, value) in [
+            (&mut self.wrist, d.wrist_rad),
+            (&mut self.shoulder, d.shoulder_mm),
+            (&mut self.elbow, d.elbow_rad),
+        ] {
+            if value < slot.0 {
+                *slot = (value, t);
+            }
+        }
+    }
+}
+
+/// [`SegmentClosest`] for each segment of a planned path from its joint
+/// samples (times already final) and its segment end times.
+fn segment_closest(
+    model: &RobotModel,
+    samples: &[LinearSample],
+    seg_end_times: &[f64],
+) -> Vec<SegmentClosest> {
+    let n = seg_end_times.len();
+    let mut out = vec![SegmentClosest::FAR; n];
+    let mut held = vec![false; n];
+    let distances: Vec<Option<ik::SingularityDistance>> = samples
+        .iter()
+        .map(|s| ik::singularity_distance(model, &s.joints))
+        .collect();
+    let mut segment = 0usize;
+    for (s, d) in samples.iter().zip(&distances) {
+        while segment + 1 < n && s.t > seg_end_times[segment] + 1e-12 {
+            segment += 1;
+        }
+        if let Some(d) = d {
+            out[segment].take(d, s.t);
+            held[segment] = true;
+        }
+    }
+    // A segment shorter than one sample step: its start, middle and end,
+    // read between the samples around them, stand for it, so its minima
+    // and their times stay inside its own time span.
+    for i in (0..n).filter(|i| !held[*i]) {
+        let from = if i == 0 { 0.0 } else { seg_end_times[i - 1] };
+        let to = seg_end_times[i];
+        for t in [from, 0.5 * (from + to), to] {
+            if let Some(d) = joints_at(samples, t).and_then(|j| ik::singularity_distance(model, &j))
+            {
+                out[i].take(&d, t);
+            }
+        }
+    }
+    out
+}
+
+/// The joints of a sampled path at time `t` (s): a sample's own joints at
+/// its time, linear between the two samples around `t` otherwise, and the
+/// first or last sample's outside them. `None` without samples.
+#[must_use]
+pub fn joints_at(samples: &[LinearSample], t: f64) -> Option<[f64; 6]> {
+    let first = samples.first()?;
+    if t <= first.t {
+        return Some(first.joints);
+    }
+    // The first sample at or after `t`; the one before it exists because
+    // `t` is after the first sample.
+    let i = samples.partition_point(|s| s.t < t);
+    let (Some(a), Some(b)) = (samples.get(i.wrapping_sub(1)), samples.get(i)) else {
+        return samples.last().map(|s| s.joints);
+    };
+    let step = b.t - a.t;
+    if b.t == t || step <= 0.0 {
+        return Some(b.joints);
+    }
+    let f = (t - a.t) / step;
+    let mut out = a.joints;
+    for (o, (x, y)) in out.iter_mut().zip(a.joints.iter().zip(&b.joints)) {
+        *o = x + f * (y - x);
+    }
+    Some(out)
+}
+
+/// Whether a path comes near the wrist singularity, as reported: some
+/// segment's wrist minimum below the default limit
+/// ([`ik::SingularityLimits`]).
+fn near_wrist_singularity(closest: &[SegmentClosest]) -> bool {
+    let limit = ik::SingularityLimits::default().wrist_rad;
+    closest.iter().any(|c| c.wrist.0 < limit)
+}
+
 /// A planned, sampled path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathPlan {
@@ -684,8 +811,13 @@ pub struct PathPlan {
     /// to another configuration at the end of an axis range. Then the
     /// whole path is slowed, as before the local caps.
     pub time_scale: f64,
-    /// True when any sample sat at the wrist singularity.
+    /// True when the path comes near the wrist singularity: some
+    /// segment's wrist minimum in [`PathPlan::closest`] is below the
+    /// default limit of [`ik::SingularityLimits`] (2°).
     pub passed_wrist_singularity: bool,
+    /// Per input segment: how close it comes to each singularity, and
+    /// when. Same length as the segment slice.
+    pub closest: Vec<SegmentClosest>,
     /// Per input segment: the time its corner apex (or final point) is
     /// reached. Same length as the segment slice.
     pub seg_end_times: Vec<f64>,
@@ -1852,7 +1984,6 @@ pub fn plan_path(
     let out_steps = ((duration / opts.sample_dt).ceil() as usize).max(1);
     let mut samples = Vec::with_capacity(out_steps + 1);
     let mut tcp = Vec::with_capacity(out_steps + 1);
-    let mut singular = false;
     let mut check_at = 0usize;
     for j in 0..=out_steps {
         #[allow(clippy::cast_precision_loss)]
@@ -1894,7 +2025,6 @@ pub fn plan_path(
             }
             Err(_) => return Err(PathError::Invalid),
         };
-        singular |= sol.wrist_singular;
         samples.push(LinearSample {
             t: tau,
             joints: sol.joints,
@@ -1935,6 +2065,7 @@ pub fn plan_path(
         .map(|i| t[junction_node[i]] * time_scale)
         .collect();
     seg_end_times.push(duration * time_scale);
+    let closest = segment_closest(model, &samples, &seg_end_times);
     let mut stop_after = vec![false; n];
     stop_after[n - 1] = true;
     for (_, junction) in &sharp_after {
@@ -2015,7 +2146,8 @@ pub fn plan_path(
         tcp,
         duration: duration * time_scale,
         time_scale,
-        passed_wrist_singularity: singular,
+        passed_wrist_singularity: near_wrist_singularity(&closest),
+        closest,
         seg_end_times,
         stop_after,
         length: total,
@@ -2037,15 +2169,18 @@ fn rotation_only(
     let pos = seg.geometry.point(0.0);
     if angle < 1e-9 {
         // Start equals end: nothing to do.
+        let samples = vec![LinearSample {
+            t: 0.0,
+            joints: start_joints,
+        }];
+        let closest = segment_closest(model, &samples, &[0.0]);
         return Ok(PathPlan {
-            samples: vec![LinearSample {
-                t: 0.0,
-                joints: start_joints,
-            }],
+            samples,
             tcp: vec![pos],
             duration: 0.0,
             time_scale: 1.0,
-            passed_wrist_singularity: false,
+            passed_wrist_singularity: near_wrist_singularity(&closest),
+            closest,
             seg_end_times: vec![0.0],
             stop_after: vec![true],
             length: 0.0,
@@ -2063,7 +2198,6 @@ fn rotation_only(
     let mut samples = Vec::with_capacity(steps + 1);
     let mut tcp = Vec::with_capacity(steps + 1);
     let mut prev = start_joints;
-    let mut singular = false;
     for j in 0..=steps {
         #[allow(clippy::cast_precision_loss)]
         let tau = (j as f64 * opts.sample_dt).min(duration);
@@ -2092,7 +2226,6 @@ fn rotation_only(
             }
             Err(_) => return Err(PathError::Invalid),
         };
-        singular |= sol.wrist_singular;
         samples.push(LinearSample {
             t: tau,
             joints: sol.joints,
@@ -2129,13 +2262,16 @@ fn rotation_only(
     // A turn in place has no path to cap along: an axis-speed limit
     // stretches the whole turn, and that stretch is what it costs.
     let joint_limited_s = duration * (time_scale - 1.0);
+    let seg_end_times = vec![duration * time_scale];
+    let closest = segment_closest(model, &samples, &seg_end_times);
     Ok(PathPlan {
         samples,
         tcp,
         duration: duration * time_scale,
         time_scale,
-        passed_wrist_singularity: singular,
-        seg_end_times: vec![duration * time_scale],
+        passed_wrist_singularity: near_wrist_singularity(&closest),
+        closest,
+        seg_end_times,
         stop_after: vec![true],
         length: 0.0,
         joint_limited_s,
@@ -2926,6 +3062,207 @@ mod tests {
         )
     }
 
+    /// The plan's near-singular line alone: 200 mm along world x through
+    /// the pose of a posture with axis 5 at 0.5°, the tool orientation
+    /// held, starting in that posture's configuration.
+    fn near_singular_line(m: &RobotModel, v: f64) -> ([f64; 6], Segment) {
+        let near = [-0.5, 0.0, -0.2, 2.6, 0.5f64.to_radians(), 0.2];
+        let mid = flange_pose(m, &near);
+        let q = mid.rotation;
+        let b0 = mid.translation - 100.0 * DVec3::X;
+        let b1 = mid.translation + 100.0 * DVec3::X;
+        let mut joints = near;
+        for k in 1..=100 {
+            let p = mid.translation.lerp(b0, f64::from(k) / 100.0);
+            joints = ik::nearest_to_seed(m, &pose(p.x, p.y, p.z, q), &joints)
+                .unwrap()
+                .expect("the line's start must be reachable")
+                .joints;
+        }
+        let at = |p: DVec3| pose(p.x, p.y, p.z, q);
+        (
+            joints,
+            Segment::line(&at(b0), &at(b1), v, 500f64.to_radians(), 0.0),
+        )
+    }
+
+    #[test]
+    fn a_line_near_the_wrist_singularity_has_a_small_segment_minimum() {
+        let m = model();
+        let (start, seg) = near_singular_line(&m, 500.0);
+        let plan = plan_path(&m, start, &[seg], &PathOptions::new(&m, 0.004)).unwrap();
+        assert_eq!(plan.closest.len(), 1);
+        let closest = plan.closest[0];
+        let (wrist, t) = closest.wrist;
+        // Axis 5 is at 0.5° in the middle of the line; it may come closer
+        // elsewhere.
+        assert!(wrist <= 0.5f64.to_radians() + 1e-6, "{closest:?}");
+        // The minimum is the smallest over every sample, and its time is
+        // that of the sample it was read from.
+        let distances: Vec<(f64, ik::SingularityDistance)> = plan
+            .samples
+            .iter()
+            .map(|s| (s.t, ik::singularity_distance(&m, &s.joints).unwrap()))
+            .collect();
+        let smallest = distances
+            .iter()
+            .map(|(_, d)| d.wrist_rad)
+            .fold(f64::INFINITY, f64::min);
+        assert_eq!(wrist, smallest);
+        let at_t = distances.iter().find(|(st, _)| *st == t).unwrap();
+        assert_eq!(at_t.1.wrist_rad, wrist);
+        // It lies in the middle part of the move, not at an end.
+        assert!(
+            t > 0.25 * plan.duration && t < 0.75 * plan.duration,
+            "t={t} of {}",
+            plan.duration
+        );
+        // Shoulder and elbow are far: the wrist centre is a metre or more
+        // from axis 1 and the arm is bent.
+        let limits = ik::SingularityLimits::default();
+        assert!(
+            closest.shoulder.0 > 10.0 * limits.shoulder_mm,
+            "{closest:?}"
+        );
+        assert!(closest.elbow.0 > 10.0 * limits.elbow_rad, "{closest:?}");
+        // The minimum of each kind is read from the samples too.
+        for (kind, (value, when)) in [
+            (ik::SingularityKind::Shoulder, closest.shoulder),
+            (ik::SingularityKind::Elbow, closest.elbow),
+        ] {
+            let smallest = distances
+                .iter()
+                .map(|(_, d)| d.of(kind))
+                .fold(f64::INFINITY, f64::min);
+            assert_eq!(value, smallest, "{kind:?}");
+            assert!((0.0..=plan.duration).contains(&when), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn passed_wrist_singularity_fires_near_not_only_at_zero() {
+        let m = model();
+        // Within 0.5° of the singularity, never on it: the old flag (set
+        // only for axis 5 within about 1e-8 rad of 0) stayed off here.
+        let (start, seg) = near_singular_line(&m, 500.0);
+        let plan = plan_path(&m, start, &[seg], &PathOptions::new(&m, 0.004)).unwrap();
+        assert!(
+            plan.samples.iter().all(|s| s.joints[4].abs() > 1e-6),
+            "the line touches axis 5 = 0"
+        );
+        assert!(plan.passed_wrist_singularity);
+        // The chain of three moves: the middle one comes nearest, within
+        // the limit; the first stays outside it. (The third starts in the
+        // corner after the middle one, still close to the singularity.)
+        let (start, segs) = near_singular_chain(&m, 1000.0);
+        let plan = plan_path(&m, start, &segs, &PathOptions::new(&m, 0.004)).unwrap();
+        assert!(plan.passed_wrist_singularity);
+        let limit = ik::SingularityLimits::default().wrist_rad;
+        let wrist: Vec<f64> = plan.closest.iter().map(|c| c.wrist.0).collect();
+        assert!(wrist[1] < limit && wrist[0] >= limit, "{wrist:?}");
+        assert!(wrist[1] < wrist[0].min(wrist[2]), "{wrist:?}");
+        // Each minimum's time lies in its own move's time span.
+        let mut from = 0.0;
+        for (c, end) in plan.closest.iter().zip(&plan.seg_end_times) {
+            for kind in ik::SingularityKind::ALL {
+                let when = c.of(kind).1;
+                assert!(
+                    when >= from - 1e-12 && when <= end + 1e-12,
+                    "{kind:?} at {when}, span {from}..{end}"
+                );
+            }
+            from = *end;
+        }
+        // A line far from the wrist singularity (axis 5 near 60°).
+        let far = [0.3, 0.2, 0.1, 0.4, 1.0, -0.2];
+        let p = flange_pose(&m, &far);
+        let to = pose(
+            p.translation.x,
+            p.translation.y + 150.0,
+            p.translation.z,
+            p.rotation,
+        );
+        let seg = Segment::line(&p, &to, 500.0, 500f64.to_radians(), 0.0);
+        let plan = plan_path(&m, far, &[seg], &PathOptions::new(&m, 0.004)).unwrap();
+        assert!(!plan.passed_wrist_singularity, "{:?}", plan.closest);
+        assert!(plan.closest[0].wrist.0 > 30f64.to_radians());
+    }
+
+    #[test]
+    fn a_turn_in_place_reports_its_closest_too() {
+        // A zero-length move (the tool turns about the TCP) from the home
+        // posture, where axis 5 is at 0°.
+        let m = model();
+        let home = [0.0; 6];
+        let p = flange_pose(&m, &home);
+        let turned = Pose {
+            translation: p.translation,
+            rotation: p.rotation * DQuat::from_rotation_x(0.3),
+        };
+        let seg = Segment::line(&p, &turned, 500.0, 200f64.to_radians(), 0.0);
+        let plan = plan_path(&m, home, &[seg], &PathOptions::new(&m, 0.004)).unwrap();
+        assert_eq!(plan.length, 0.0);
+        assert_eq!(plan.closest.len(), 1);
+        assert_eq!(plan.closest[0].wrist, (0.0, 0.0));
+        assert!(plan.passed_wrist_singularity);
+    }
+
+    #[test]
+    fn a_segment_without_a_sample_reports_inside_its_own_span() {
+        // 150 mm, 2 mm and 150 mm along world y, stops between, sampled
+        // every 0.2 s: the 2 mm move holds no output sample of its own.
+        let m = model();
+        let start = [0.3, 0.2, 0.1, 0.4, 1.0, -0.2];
+        let p = flange_pose(&m, &start);
+        let at = |dy: f64| {
+            pose(
+                p.translation.x,
+                p.translation.y + dy,
+                p.translation.z,
+                p.rotation,
+            )
+        };
+        let rot = 500f64.to_radians();
+        let segs = [
+            Segment::line(&at(0.0), &at(150.0), 500.0, rot, 0.0),
+            Segment::line(&at(150.0), &at(152.0), 500.0, rot, 0.0),
+            Segment::line(&at(152.0), &at(302.0), 500.0, rot, 0.0),
+        ];
+        let plan = plan_path(&m, start, &segs, &PathOptions::new(&m, 0.2)).unwrap();
+        let (from, to) = (plan.seg_end_times[0], plan.seg_end_times[1]);
+        assert!(
+            !plan.samples.iter().any(|s| s.t > from && s.t <= to),
+            "a sample inside {from}..{to}: the test needs a coarser step"
+        );
+        let c = plan.closest[1];
+        for kind in ik::SingularityKind::ALL {
+            let (distance, when) = c.of(kind);
+            assert!(
+                when >= from && when <= to,
+                "{kind:?} at {when}, span {from}..{to}"
+            );
+            // The distance is that of the posture read at that time.
+            let joints = joints_at(&plan.samples, when).unwrap();
+            let d = ik::singularity_distance(&m, &joints).unwrap();
+            assert_eq!(d.of(kind), distance, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn joints_at_reads_between_samples() {
+        let s = |t: f64, a: f64| LinearSample {
+            t,
+            joints: [a, -a, 0.0, 0.0, 0.0, 0.0],
+        };
+        let samples = [s(0.0, 0.0), s(0.1, 1.0), s(0.2, 3.0)];
+        assert_eq!(joints_at(&[], 0.0), None);
+        assert_eq!(joints_at(&samples, -1.0).unwrap()[0], 0.0);
+        assert_eq!(joints_at(&samples, 0.1).unwrap()[0], 1.0);
+        let mid = joints_at(&samples, 0.15).unwrap();
+        assert!((mid[0] - 2.0).abs() < 1e-12 && (mid[1] + 2.0).abs() < 1e-12);
+        assert_eq!(joints_at(&samples, 5.0).unwrap()[0], 3.0);
+    }
+
     #[test]
     fn a_short_near_singular_stretch_slows_only_itself() {
         // The whole-path stretch used to slow such a chain from end to
@@ -3114,6 +3451,7 @@ mod tests {
             duration: 2.4,
             time_scale,
             passed_wrist_singularity: false,
+            closest: vec![SegmentClosest::FAR; 2],
             seg_end_times: vec![1.2, 2.4],
             stop_after: vec![false, true],
             length: 500.0,

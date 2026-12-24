@@ -136,6 +136,138 @@ pub struct IkSolutions {
     /// True when the wrist center lies on the axis-1 line, making θ₁
     /// arbitrary (taken from the seed, or 0).
     pub shoulder_singular: bool,
+    /// True when a shoulder branch found the arm stretched straight or
+    /// folded flat: its two elbow solutions coincide, and the solver gave
+    /// that branch a single elbow.
+    pub elbow_singular: bool,
+}
+
+/// The three singular postures of an offset-spherical-wrist arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SingularityKind {
+    /// Axes 4 and 6 in line: axis 5 at 0° (or 180°).
+    Wrist,
+    /// The wrist centre on the axis-1 line.
+    Shoulder,
+    /// The arm stretched straight or folded flat (axes 2, 3 and the wrist
+    /// centre in line).
+    Elbow,
+}
+
+impl SingularityKind {
+    /// Every kind, in the order wrist, shoulder, elbow.
+    pub const ALL: [Self; 3] = [Self::Wrist, Self::Shoulder, Self::Elbow];
+}
+
+/// How far a posture is from each singularity ([`singularity_distance`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SingularityDistance {
+    /// Axis 5 from the nearer of 0° and 180° (rad, 0 to π/2).
+    pub wrist_rad: f64,
+    /// The wrist centre's distance from the axis-1 line (mm).
+    pub shoulder_mm: f64,
+    /// The elbow angle from straight or folded flat (rad, 0 to π/2): how
+    /// far `θ₃ + χ` is from the nearer of 0° and 180°.
+    pub elbow_rad: f64,
+}
+
+impl SingularityDistance {
+    /// The distance for one kind: radians for the wrist and the elbow,
+    /// millimetres for the shoulder.
+    #[must_use]
+    pub fn of(&self, kind: SingularityKind) -> f64 {
+        match kind {
+            SingularityKind::Wrist => self.wrist_rad,
+            SingularityKind::Shoulder => self.shoulder_mm,
+            SingularityKind::Elbow => self.elbow_rad,
+        }
+    }
+}
+
+/// How close to a singularity counts as "near" in reports.
+///
+/// The defaults are 2° for the wrist, 50 mm for the shoulder and 2° for
+/// the elbow.
+// ASSUMPTION: A-M3-6 — the three distances (axis 5 from 0°/180°, the wrist
+// centre from the axis-1 line, the elbow from straight or folded) and the
+// default limits are OpenStation's choices; ABB's own definitions of its
+// singular areas are in the RAPID Overview manual, which is not on file
+// (docs/decisions.md). ABB's "arm singularity" (motsetdata `sing.arm`,
+// 3HAC050917-001 rev AC p. 1706) is not mapped to any one of these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SingularityLimits {
+    /// Axis 5 from 0° or 180° below this is near the wrist singularity
+    /// (rad).
+    pub wrist_rad: f64,
+    /// The wrist centre closer than this to the axis-1 line is near the
+    /// shoulder singularity (mm).
+    pub shoulder_mm: f64,
+    /// The elbow closer than this to straight or folded is near the elbow
+    /// singularity (rad).
+    pub elbow_rad: f64,
+}
+
+impl Default for SingularityLimits {
+    fn default() -> Self {
+        Self {
+            wrist_rad: 2f64.to_radians(),
+            shoulder_mm: 50.0,
+            elbow_rad: 2f64.to_radians(),
+        }
+    }
+}
+
+impl SingularityLimits {
+    /// The limit for one kind, in the unit of [`SingularityDistance::of`].
+    #[must_use]
+    pub fn of(&self, kind: SingularityKind) -> f64 {
+        match kind {
+            SingularityKind::Wrist => self.wrist_rad,
+            SingularityKind::Shoulder => self.shoulder_mm,
+            SingularityKind::Elbow => self.elbow_rad,
+        }
+    }
+
+    /// Whether a distance of `kind` is below this limit.
+    #[must_use]
+    pub fn is_near(&self, kind: SingularityKind, distance: f64) -> bool {
+        distance < self.of(kind)
+    }
+}
+
+/// An angle's distance from the nearer of 0 and π, in `[0, π/2]`.
+fn from_line(angle: f64) -> f64 {
+    let a = wrap_angle(angle).abs();
+    a.min(PI - a)
+}
+
+/// How far the posture `joints` is from the wrist, shoulder and elbow
+/// singularities ([`SingularityDistance`]). `None` for a model that is not
+/// an offset-spherical-wrist arm.
+///
+/// These are the same three places where the solver's split becomes
+/// arbitrary ([`IkSolution::wrist_singular`],
+/// [`IkSolutions::shoulder_singular`], [`IkSolutions::elbow_singular`]),
+/// measured as distances so a report can say how close a path comes.
+#[must_use]
+pub fn singularity_distance(model: &RobotModel, joints: &[f64; 6]) -> Option<SingularityDistance> {
+    let p = model.offset_wrist_params()?;
+    let w = fk::wrist_center(model, joints)?;
+    Some(SingularityDistance {
+        wrist_rad: from_line(joints[4]),
+        shoulder_mm: w.x.hypot(w.y),
+        elbow_rad: from_line(joints[2] + p.chi()),
+    })
+}
+
+/// Whether the elbow of `joints` is nearer to straight (`Some(true)`) than
+/// to folded flat (`Some(false)`); `None` for a model that is not an
+/// offset-spherical-wrist arm. Words a report on
+/// [`SingularityDistance::elbow_rad`].
+#[must_use]
+pub fn elbow_nearer_straight(model: &RobotModel, joints: &[f64; 6]) -> Option<bool> {
+    let p = model.offset_wrist_params()?;
+    Some(wrap_angle(joints[2] + p.chi()).abs() < std::f64::consts::FRAC_PI_2)
 }
 
 /// Why a solve could not run.
@@ -213,6 +345,7 @@ pub fn solve_flange_seeded(
         out.reachable = true;
         let c0 = cos_c.clamp(-1.0, 1.0).acos();
         let elbows = if c0 < SINGULAR_EPS || (PI - c0) < SINGULAR_EPS {
+            out.elbow_singular = true;
             vec![c0] // Stretched or folded flat: both elbows coincide.
         } else {
             vec![c0, -c0]
@@ -754,6 +887,134 @@ mod tests {
             ..Pose::IDENTITY
         };
         assert_eq!(solve_flange(&m, &pose), Err(IkError::InvalidPose));
+    }
+
+    #[test]
+    fn singularity_distance_at_home_is_wrist_zero() {
+        let m = RobotModel::irb4600_40_255();
+        let home = [0.0; 6];
+        let d = singularity_distance(&m, &home).unwrap();
+        // Axis 5 at 0°: on the wrist singularity.
+        assert_eq!(d.wrist_rad, 0.0);
+        // The wrist centre is out in front, far from the axis-1 line, and
+        // the arm is bent by the elbow offset χ, not stretched.
+        let w = fk::wrist_center(&m, &home).unwrap();
+        assert!(d.shoulder_mm > 1000.0, "{d:?}");
+        assert!((d.shoulder_mm - w.x.hypot(w.y)).abs() < 1e-9);
+        let chi = m.offset_wrist_params().unwrap().chi();
+        assert!((d.elbow_rad - chi.abs()).abs() < 1e-12, "{d:?} chi={chi}");
+        assert!(d.elbow_rad > 2f64.to_radians());
+        // Folded from either side of 0° and from 180°.
+        let tilt = f64::to_radians(1.5);
+        for a5 in [tilt, -tilt, PI - tilt, -(PI - tilt)] {
+            let d = singularity_distance(&m, &[0.0, 0.0, 0.0, 0.0, a5, 0.0]).unwrap();
+            assert!((d.wrist_rad - tilt).abs() < 1e-12, "{a5}: {d:?}");
+        }
+        let limits = SingularityLimits::default();
+        assert!(limits.is_near(SingularityKind::Wrist, d.wrist_rad));
+        assert!(!limits.is_near(SingularityKind::Shoulder, d.shoulder_mm));
+        assert!(!limits.is_near(SingularityKind::Elbow, d.elbow_rad));
+        assert!(!limits.is_near(SingularityKind::Wrist, 2f64.to_radians()));
+    }
+
+    #[test]
+    fn shoulder_distance_is_wrist_centre_radius() {
+        let m = RobotModel::irb4600_40_255();
+        let postures: [[f64; 6]; 3] = [
+            [0.3, 0.2, 0.1, 0.4, 0.6, -0.2],
+            [-1.2, 0.5, -0.3, -2.0, -0.7, 2.5],
+            [2.4, 0.3, 0.2, 1.0, -1.1, 0.3],
+        ];
+        for joints in postures {
+            let d = singularity_distance(&m, &joints).unwrap();
+            let w = fk::wrist_center(&m, &joints).unwrap();
+            assert!((d.shoulder_mm - w.x.hypot(w.y)).abs() < 1e-9, "{d:?}");
+            // The wrist joints do not move the wrist centre.
+            let mut turned = joints;
+            turned[3] += 0.7;
+            turned[4] -= 0.3;
+            turned[5] += 1.1;
+            let e = singularity_distance(&m, &turned).unwrap();
+            assert!((e.shoulder_mm - d.shoulder_mm).abs() < 1e-9);
+        }
+        // Axis 2 leaning back far enough brings the wrist centre over the
+        // base: the radius crosses zero between two postures, so it is
+        // small somewhere in between.
+        let lean = |a2: f64| {
+            singularity_distance(&m, &[0.0, a2, -1.0, 0.0, 0.5, 0.0])
+                .unwrap()
+                .shoulder_mm
+        };
+        let mut lo = -1.5f64;
+        let mut hi = 0.5f64;
+        let signed = |a2: f64| {
+            fk::wrist_center(&m, &[0.0, a2, -1.0, 0.0, 0.5, 0.0])
+                .unwrap()
+                .x
+        };
+        assert!(
+            signed(lo) * signed(hi) < 0.0,
+            "{} {}",
+            signed(lo),
+            signed(hi)
+        );
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if signed(lo) * signed(mid) <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        assert!(lean(0.5 * (lo + hi)) < 1e-6, "{}", lean(0.5 * (lo + hi)));
+    }
+
+    #[test]
+    fn elbow_distance_zero_when_stretched() {
+        let m = RobotModel::irb4600_40_255();
+        let chi = m.offset_wrist_params().unwrap().chi();
+        let joints = [0.3, 0.5, -chi, 0.4, 0.6, -0.2];
+        assert!(m.within_limits(&joints));
+        let d = singularity_distance(&m, &joints).unwrap();
+        assert!(d.elbow_rad < 1e-12, "{d:?}");
+        assert_eq!(elbow_nearer_straight(&m, &joints), Some(true));
+        // Bent by 0.1 rad either way: 0.1 rad from straight.
+        for bend in [0.1, -0.1] {
+            let bent = [0.3, 0.5, -chi + bend, 0.4, 0.6, -0.2];
+            let d = singularity_distance(&m, &bent).unwrap();
+            assert!((d.elbow_rad - 0.1).abs() < 1e-12, "{d:?}");
+        }
+        // Folded flat counts the same way, from 180°.
+        let folded = [0.3, 0.5, PI - chi - 0.05, 0.4, 0.6, -0.2];
+        let d = singularity_distance(&m, &folded).unwrap();
+        assert!((d.elbow_rad - 0.05).abs() < 1e-12, "{d:?}");
+        assert_eq!(elbow_nearer_straight(&m, &folded), Some(false));
+
+        // The solver flags a stretched arm: the arm reaches the wrist centre
+        // with one elbow on the generator's side of axis 1. The wrist
+        // centre is moved just beyond the stretched reach, inside the
+        // solver's 1e-9 reach tolerance, so `cos_c` is clamped to 1 and the
+        // elbow angle is 0 exactly whatever the platform's rounding. (Built
+        // exactly stretched from joints, `cos_c` could land one bit below
+        // 1, and `acos` there is about 1.5e-8, above the 1e-9 test.)
+        let p = m.offset_wrist_params().unwrap();
+        let (l1, l2) = (p.a2, p.l2());
+        let w = fk::wrist_center(&m, &joints).unwrap();
+        let shoulder = DVec3::new(p.a1 * joints[0].cos(), p.a1 * joints[0].sin(), p.d1);
+        let outward = (w - shoulder).normalize();
+        let delta = 5e-10 * l1 * l2 / (l1 + l2);
+        let moved = w + delta * outward;
+        let (radial, dz) = (moved.x.hypot(moved.y) - p.a1, moved.z - p.d1);
+        let cos_c = (radial * radial + dz * dz - l1 * l1 - l2 * l2) / (2.0 * l1 * l2);
+        assert!(cos_c > 1.0 + 1e-10 && cos_c < 1.0 + 1e-9, "{cos_c}");
+        let mut flange = flange_pose(&m, &joints);
+        flange.translation += delta * outward;
+        let all = solve_flange(&m, &flange).unwrap();
+        assert!(all.reachable && all.elbow_singular, "{all:?}");
+        // A bent posture is not flagged.
+        let generic = [0.3, 0.5, -chi + 0.3, 0.4, 0.6, -0.2];
+        let all = solve_flange(&m, &flange_pose(&m, &generic)).unwrap();
+        assert!(!all.elbow_singular, "{all:?}");
     }
 
     #[test]

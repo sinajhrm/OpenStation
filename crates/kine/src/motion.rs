@@ -273,7 +273,8 @@ pub struct LinearPlan {
     /// What is left of a whole-move stretch after the local speed caps
     /// (see [`crate::path::PathPlan::time_scale`]); normally 1.
     pub time_scale: f64,
-    /// True when any sample sat at the wrist singularity.
+    /// True when the move comes near the wrist singularity (see
+    /// [`crate::path::PathPlan::passed_wrist_singularity`]).
     pub passed_wrist_singularity: bool,
     /// Time the axis speed limits add to the move (s); see
     /// [`crate::path::PathPlan::joint_limited_s`].

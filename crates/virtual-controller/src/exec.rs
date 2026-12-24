@@ -31,6 +31,15 @@
 //! straight back there, A-M3-13) is logged as "zone run as a stop point",
 //! not as "fly-by".
 //!
+//! Singularities: every executed `MoveL` / `MoveC` reports how close it
+//! came to the wrist, shoulder and elbow singularities, and when
+//! ([`RunReport::closest`], from `kine::path::PathPlan::closest`). A move
+//! that came nearer than the default limits (2°, 50 mm, 2°; A-M3-6) gets
+//! one note per kind in the log, for example "note: MoveL p20: near the
+//! wrist singularity (axis 5 at 1.2°) at t=3.412 s". Joint moves are not
+//! reported: interpolating the axes passes a singular posture without
+//! trouble.
+//!
 //! Motion settings ([`crate::motion_settings`]): `AccSet` scales the
 //! planning accelerations of the moves executed after it (its two ramp
 //! values are kept, not modelled, A-M3-4); `ConfJ \Off` sends a `MoveJ`
@@ -178,6 +187,86 @@ pub struct ExecMark {
     pub span: Span,
 }
 
+/// How close one executed `MoveL` or `MoveC` came to each singularity:
+/// for each kind, (smallest distance, virtual time in s). Distances as in
+/// [`kine::ik::SingularityDistance`]: axis 5 from 0°/180° (rad), the wrist
+/// centre from the axis-1 line (mm), the elbow from straight or folded
+/// (rad).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoveClosest {
+    /// Source range of the move instruction (the same span as its
+    /// [`ExecMark`]).
+    pub span: Span,
+    /// "MoveL" or "MoveC".
+    pub label: &'static str,
+    /// The target as written in the program.
+    pub target: String,
+    /// Axis 5 from 0°/180° (rad), and when (s).
+    pub wrist: (f64, f64),
+    /// The wrist centre from the axis-1 line (mm), and when (s).
+    pub shoulder: (f64, f64),
+    /// The elbow from straight or folded (rad), and when (s).
+    pub elbow: (f64, f64),
+}
+
+impl MoveClosest {
+    /// (smallest distance, time) for one kind.
+    #[must_use]
+    pub fn of(&self, kind: ik::SingularityKind) -> (f64, f64) {
+        match kind {
+            ik::SingularityKind::Wrist => self.wrist,
+            ik::SingularityKind::Shoulder => self.shoulder,
+            ik::SingularityKind::Elbow => self.elbow,
+        }
+    }
+}
+
+/// The text of a singularity note after "note: <label> <target>: ", for a
+/// minimum `distance` of `kind` (rad for the wrist and the elbow, mm for
+/// the shoulder) and the posture at its time, which picks the variant: a
+/// wrist minimum nearer to 180° than to 0°, an elbow nearer to folded flat
+/// than to straight. Near 0° the wrist note gives axis 5 with its sign.
+fn singularity_text(
+    robot: &RobotModel,
+    kind: ik::SingularityKind,
+    distance: f64,
+    joints: Option<&[f64; 6]>,
+) -> String {
+    let deg = distance.to_degrees();
+    match kind {
+        ik::SingularityKind::Wrist => {
+            let axis5 = joints.map_or(0.0, |j| ik::wrap_angle(j[4]));
+            if axis5.abs() > std::f64::consts::FRAC_PI_2 {
+                format!("near the wrist singularity (axis 5 {deg:.1}° from 180°)")
+            } else {
+                // A value that prints as 0.0 gets no sign.
+                let magnitude = format!("{deg:.1}");
+                let sign = if axis5 < 0.0 && magnitude != "0.0" {
+                    "-"
+                } else {
+                    ""
+                };
+                format!("near the wrist singularity (axis 5 at {sign}{magnitude}°)")
+            }
+        }
+        ik::SingularityKind::Shoulder => {
+            format!("near the shoulder singularity (wrist centre {distance:.0} mm from axis 1)")
+        }
+        ik::SingularityKind::Elbow => {
+            let folded = joints
+                .and_then(|j| ik::elbow_nearer_straight(robot, j))
+                .is_some_and(|straight| !straight);
+            if folded {
+                format!("near the elbow singularity (arm nearly folded flat, {deg:.1}° from flat)")
+            } else {
+                format!(
+                    "near the elbow singularity (arm nearly stretched, {deg:.1}° from straight)"
+                )
+            }
+        }
+    }
+}
+
 /// A runtime failure, pointing back into the source.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunError {
@@ -207,6 +296,11 @@ pub struct RunReport {
     pub instructions: u64,
     /// Start/end times of motions, waits and signal changes, in order.
     pub marks: Vec<ExecMark>,
+    /// How close each executed `MoveL` / `MoveC` came to each
+    /// singularity, one entry per move in execution order. Joint moves
+    /// have none: interpolating the axes passes a singular posture
+    /// without trouble.
+    pub closest: Vec<MoveClosest>,
     /// The failure that ended the run, if any.
     pub error: Option<RunError>,
 }
@@ -249,6 +343,7 @@ pub fn execute(module: &ModuleIr, robot: &RobotModel, opts: &ExecOptions) -> Run
         tcp_trace: engine.tcp_trace,
         instructions: engine.instructions,
         marks: engine.marks,
+        closest: engine.closest,
         error,
     }
 }
@@ -501,6 +596,8 @@ struct Engine<'a> {
     instructions: u64,
     warned: Vec<String>,
     marks: Vec<ExecMark>,
+    /// Singularity minima of the executed cartesian moves.
+    closest: Vec<MoveClosest>,
 }
 
 impl<'a> Engine<'a> {
@@ -529,6 +626,7 @@ impl<'a> Engine<'a> {
             instructions: 0,
             warned: Vec::new(),
             marks: Vec::new(),
+            closest: Vec::new(),
         }
     }
 }
@@ -1939,6 +2037,9 @@ impl Engine<'_> {
                 line.push_str(&format!(", held back by joint speed +{delay:.2} s"));
             }
             self.log.push(line);
+            if let Some(c) = plan.closest.get(i) {
+                self.report_closest(q, c, &plan.samples, start);
+            }
             if let Some(flags) = &q.flags {
                 if flags.collinear {
                     self.log.push(format!(
@@ -1964,10 +2065,46 @@ impl Engine<'_> {
             }
             prev_t = end_t;
         }
-        if plan.passed_wrist_singularity {
-            self.warn_once("path passes the wrist singularity (axis 5 near 0°)");
-        }
         Ok(())
+    }
+
+    /// Keep how close the executed move `q` came to each singularity
+    /// (`c`, times from the path start `start`), and write a note for
+    /// each kind it came nearer than the default limits
+    /// ([`ik::SingularityLimits`]: 2°, 50 mm, 2°).
+    fn report_closest(
+        &mut self,
+        q: &QueuedMove,
+        c: &path::SegmentClosest,
+        samples: &[kine::motion::LinearSample],
+        start: f64,
+    ) {
+        let absolute = |(d, t): (f64, f64)| (d, start + t);
+        let entry = MoveClosest {
+            span: q.instr_span,
+            label: q.label,
+            target: q.name.clone(),
+            wrist: absolute(c.wrist),
+            shoulder: absolute(c.shoulder),
+            elbow: absolute(c.elbow),
+        };
+        let limits = ik::SingularityLimits::default();
+        for kind in ik::SingularityKind::ALL {
+            let (distance, local_t) = c.of(kind);
+            if !limits.is_near(kind, distance) {
+                continue;
+            }
+            // The posture at the minimum's time words the note.
+            let joints = path::joints_at(samples, local_t);
+            let what = singularity_text(self.robot, kind, distance, joints.as_ref());
+            self.log.push(format!(
+                "note: {} {}: {what} at t={:.3} s",
+                q.label,
+                q.name,
+                start + local_t
+            ));
+        }
+        self.closest.push(entry);
     }
 
     /// The TCP pose (robot base frame) for a cartesian motion target.
@@ -3760,6 +3897,370 @@ mod tests {
                 assert!((new - old).abs() / dt <= lim.max_speed * (1.0 + 1e-6));
             }
         }
+    }
+
+    /// The log lines that report a singularity.
+    fn singularity_notes(report: &RunReport) -> Vec<&str> {
+        report
+            .log
+            .iter()
+            .filter(|l| l.starts_with("note: ") && l.contains("singularity"))
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn near_singular_move_logs_one_note() {
+        // The plan's near-singular move alone: 200 mm along world x
+        // through the pose of a posture with axis 5 at 0.5°, from a stop.
+        let robot = irb4600_40_255();
+        let near = [-0.5, 0.0, -0.2, 2.6, 0.5f64.to_radians(), 0.2];
+        let mid = fk::flange_pose(&robot, &near);
+        let q = mid.rotation;
+        let b0 = mid.translation - 100.0 * DVec3::X;
+        let b1 = mid.translation + 100.0 * DVec3::X;
+        let mut start = near;
+        for k in 1..=100 {
+            let flange = Pose {
+                translation: mid.translation.lerp(b0, f64::from(k) / 100.0),
+                rotation: q,
+            };
+            start = ik::nearest_to_seed(&robot, &flange, &start)
+                .unwrap()
+                .expect("the line's start must be reachable")
+                .joints;
+        }
+        let jt = agg(vec![
+            agg(start.iter().map(|j| lit(j.to_degrees())).collect()),
+            agg(vec![lit(9e9); 6]),
+        ]);
+        let body = vec![
+            motion(MotionKind::JointAbsolute, jt, "v1000", "fine"),
+            motion(MotionKind::Linear, load(data(0)), "v500", "fine"),
+        ];
+        let m = module(
+            vec![named_target("pB", b1, q)],
+            vec![procedure("main", body)],
+        );
+        let report = run(&m);
+        assert_clean(&report);
+
+        // One entry, for the MoveL, within 0.5° of the wrist singularity;
+        // shoulder and elbow far.
+        assert_eq!(report.closest.len(), 1, "{:?}", report.closest);
+        let c = &report.closest[0];
+        assert_eq!((c.label, c.target.as_str()), ("MoveL", "pB"));
+        assert!(c.wrist.0 <= 0.5f64.to_radians() + 1e-6, "{c:?}");
+        let limits = ik::SingularityLimits::default();
+        assert!(c.shoulder.0 > limits.shoulder_mm && c.elbow.0 > limits.elbow_rad);
+        let mark = &report.marks[1];
+        assert!(
+            c.wrist.1 > mark.t_start && c.wrist.1 <= mark.t_end,
+            "{c:?} {mark:?}"
+        );
+
+        // One note, for that move and that kind, with the entry's numbers.
+        let notes = singularity_notes(&report);
+        let expected = format!(
+            "note: MoveL pB: near the wrist singularity (axis 5 at {:.1}°) at t={:.3} s",
+            c.wrist.0.to_degrees(),
+            c.wrist.1
+        );
+        assert_eq!(notes, [expected.as_str()], "{:#?}", report.log);
+        assert!(expected.contains("(axis 5 at 0."), "{expected}");
+        // It follows the move's own line.
+        let at = |prefix: &str| report.log.iter().position(|l| l.starts_with(prefix));
+        assert_eq!(at("note: MoveL pB:"), at("MoveL pB:").map(|i| i + 1));
+        // The old one-time warning is gone.
+        assert!(
+            !report
+                .log
+                .iter()
+                .any(|l| l.contains("path passes the wrist")),
+            "{:#?}",
+            report.log
+        );
+    }
+
+    #[test]
+    fn joint_moves_are_not_reported() {
+        // Joint moves into and out of the home posture, where axis 5 is
+        // at 0° (on the wrist singularity), and a MoveJ to home's pose.
+        let robot = irb4600_40_255();
+        let posture = |deg: [f64; 6]| {
+            agg(vec![
+                agg(deg.iter().map(|d| lit(*d)).collect()),
+                agg(vec![lit(9e9); 6]),
+            ])
+        };
+        let away = [10.0, 15.0, -20.0, 0.0, 30.0, 0.0];
+        let home = fk::flange_pose(&robot, &[0.0; 6]);
+        let body = vec![
+            motion(MotionKind::JointAbsolute, posture(away), "v1000", "fine"),
+            motion(
+                MotionKind::JointAbsolute,
+                posture([0.0; 6]),
+                "v1000",
+                "fine",
+            ),
+            motion(MotionKind::JointAbsolute, posture(away), "v1000", "fine"),
+            motion(
+                MotionKind::Joint,
+                robtarget_expr(home.translation, home.rotation),
+                "v1000",
+                "fine",
+            ),
+        ];
+        let m = module(Vec::new(), vec![procedure("main", body)]);
+        let report = run(&m);
+        assert_clean(&report);
+        assert_eq!(report.marks.len(), 4);
+        // The run did pass the singular posture.
+        assert!(
+            report.trajectory.iter().any(|s| s.joints[4].abs() < 1e-9),
+            "never at axis 5 = 0"
+        );
+        assert!(report.closest.is_empty(), "{:?}", report.closest);
+        assert!(singularity_notes(&report).is_empty(), "{:#?}", report.log);
+    }
+
+    #[test]
+    fn run_report_has_one_closest_per_cartesian_move() {
+        // MoveJ, MoveL (zoned), MoveC (zoned), MoveL (stop), MoveJ: three
+        // entries, for the cartesian moves, in order, each read from the
+        // run's own postures inside that move's time span.
+        let robot = irb4600_40_255();
+        let q = glam::DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2);
+        let s = DVec3::new(1500.0, -200.0, 1300.0);
+        let a = DVec3::new(1500.0, -200.0, 1500.0);
+        let via = DVec3::new(1500.0, 0.0, 1700.0);
+        let b = DVec3::new(1500.0, 200.0, 1500.0);
+        let c = DVec3::new(1500.0, 200.0, 1300.0);
+        let body = vec![
+            motion(MotionKind::Joint, load(data(0)), "v1000", "fine"),
+            motion(MotionKind::Linear, load(data(1)), "v500", "z10"),
+            motion_c(robtarget_expr(via, q), load(data(2)), "v500", "z10"),
+            motion(MotionKind::Linear, load(data(3)), "v500", "fine"),
+            motion(MotionKind::Joint, load(data(0)), "v1000", "fine"),
+        ];
+        let m = module(
+            vec![
+                named_target("ps", s, q),
+                named_target("pa", a, q),
+                named_target("pb", b, q),
+                named_target("pc", c, q),
+            ],
+            vec![procedure("main", body)],
+        );
+        let opts = ExecOptions {
+            sample_dt: 0.004,
+            ..ExecOptions::default()
+        };
+        let report = execute(&m, &robot, &opts);
+        assert_clean(&report);
+        assert_eq!(report.marks.len(), 5);
+        let got: Vec<(&str, &str)> = report
+            .closest
+            .iter()
+            .map(|c| (c.label, c.target.as_str()))
+            .collect();
+        assert_eq!(got, [("MoveL", "pa"), ("MoveC", "pb"), ("MoveL", "pc")]);
+        let wrist_of = |j: &[f64; 6]| ik::singularity_distance(&robot, j).unwrap();
+        for (entry, mark) in report.closest.iter().zip(&report.marks[1..4]) {
+            assert_eq!(entry.span, mark.span);
+            for kind in ik::SingularityKind::ALL {
+                let (distance, t) = entry.of(kind);
+                assert!(
+                    t >= mark.t_start - 1e-9 && t <= mark.t_end + 1e-9,
+                    "{} {kind:?} at {t}, move {}..{}",
+                    entry.target,
+                    mark.t_start,
+                    mark.t_end
+                );
+                // A sample of the run at that time has that distance …
+                let sample = report
+                    .trajectory
+                    .iter()
+                    .find(|s| (s.t - t).abs() < 1e-9)
+                    .unwrap_or_else(|| panic!("no sample at {t}"));
+                assert!((wrist_of(&sample.joints).of(kind) - distance).abs() < 1e-12);
+                // … and none inside the move comes closer.
+                let inside = report
+                    .trajectory
+                    .iter()
+                    .filter(|s| s.t > mark.t_start + 1e-9 && s.t < mark.t_end - 1e-9)
+                    .map(|s| wrist_of(&s.joints).of(kind))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    distance <= inside + 1e-12,
+                    "{kind:?}: {distance} > {inside}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn singularity_texts_cover_every_variant() {
+        let robot = irb4600_40_255();
+        let chi = robot.offset_wrist_params().unwrap().chi();
+        let r = f64::to_radians;
+        let wrist = |a5: f64| [0.0, 0.0, 0.0, 0.0, a5, 0.0];
+        let elbow = |a3: f64| [0.0, 0.0, a3, 0.0, 0.5, 0.0];
+        let text = |kind, distance, joints: [f64; 6]| {
+            singularity_text(&robot, kind, distance, Some(&joints))
+        };
+        use ik::SingularityKind::{Elbow, Shoulder, Wrist};
+        assert_eq!(
+            text(Wrist, r(1.2), wrist(r(1.2))),
+            "near the wrist singularity (axis 5 at 1.2°)"
+        );
+        // Axis 5 with its sign; no sign on a value that prints as 0.0.
+        assert_eq!(
+            text(Wrist, r(0.5), wrist(r(-0.5))),
+            "near the wrist singularity (axis 5 at -0.5°)"
+        );
+        assert_eq!(
+            text(Wrist, r(0.01), wrist(r(-0.01))),
+            "near the wrist singularity (axis 5 at 0.0°)"
+        );
+        assert_eq!(
+            text(Wrist, r(1.2), wrist(r(178.8))),
+            "near the wrist singularity (axis 5 1.2° from 180°)"
+        );
+        assert_eq!(
+            text(Wrist, r(1.2), wrist(r(-178.8))),
+            "near the wrist singularity (axis 5 1.2° from 180°)"
+        );
+        assert_eq!(
+            text(Shoulder, 31.2, wrist(0.0)),
+            "near the shoulder singularity (wrist centre 31 mm from axis 1)"
+        );
+        assert_eq!(
+            text(Elbow, r(1.4), elbow(r(1.4) - chi)),
+            "near the elbow singularity (arm nearly stretched, 1.4° from straight)"
+        );
+        assert_eq!(
+            text(Elbow, r(1.2), elbow(std::f64::consts::PI - chi - r(1.2))),
+            "near the elbow singularity (arm nearly folded flat, 1.2° from flat)"
+        );
+        // Without a posture: the near-0°, stretched wording.
+        assert_eq!(
+            singularity_text(&robot, Elbow, r(1.4), None),
+            "near the elbow singularity (arm nearly stretched, 1.4° from straight)"
+        );
+    }
+
+    /// A run of one `MoveL` named `pX`: a MoveAbsJ to the posture whose
+    /// flange is `half` mm back along `dir` from the flange of `through`
+    /// (same orientation), then the line to `half` mm forward, from stop
+    /// to stop, sampled every 4 ms.
+    fn one_line_through(through: [f64; 6], dir: DVec3, half: f64) -> RunReport {
+        let robot = irb4600_40_255();
+        let mid = fk::flange_pose(&robot, &through);
+        let q = mid.rotation;
+        let b0 = mid.translation - half * dir;
+        let b1 = mid.translation + half * dir;
+        let mut start = through;
+        for k in 1..=100 {
+            let flange = Pose {
+                translation: mid.translation.lerp(b0, f64::from(k) / 100.0),
+                rotation: q,
+            };
+            start = ik::nearest_to_seed(&robot, &flange, &start)
+                .unwrap()
+                .expect("the line's start must be reachable")
+                .joints;
+        }
+        let jt = agg(vec![
+            agg(start.iter().map(|j| lit(j.to_degrees())).collect()),
+            agg(vec![lit(9e9); 6]),
+        ]);
+        let body = vec![
+            motion(MotionKind::JointAbsolute, jt, "v1000", "fine"),
+            motion(MotionKind::Linear, load(data(0)), "v500", "fine"),
+        ];
+        let m = module(
+            vec![named_target("pX", b1, q)],
+            vec![procedure("main", body)],
+        );
+        let opts = ExecOptions {
+            sample_dt: 0.004,
+            ..ExecOptions::default()
+        };
+        execute(&m, &robot, &opts)
+    }
+
+    /// The one note of `kind` ("wrist", "shoulder", "elbow") in a run of
+    /// [`one_line_through`], checked against the run's own entry.
+    fn the_note_of<'a>(report: &'a RunReport, kind: &str) -> &'a str {
+        assert_clean(report);
+        assert_eq!(report.closest.len(), 1, "{:?}", report.closest);
+        let notes: Vec<&str> = singularity_notes(report)
+            .into_iter()
+            .filter(|n| n.contains(&format!("near the {kind} singularity")))
+            .collect();
+        assert_eq!(notes.len(), 1, "{:#?}", report.log);
+        notes[0]
+    }
+
+    #[test]
+    fn a_move_near_the_shoulder_singularity_logs_its_note() {
+        // A line along world y whose wrist centre passes 30 mm from the
+        // axis-1 line (the SC-M3-13 recipe): axis 2 leans back until the
+        // wrist centre of [0, a2, -1, 0, 0.5, 0] is at x = 30 mm.
+        let robot = irb4600_40_255();
+        let posture = |a2: f64| [0.0, a2, -1.0, 0.0, 0.5, 0.0];
+        let x = |a2: f64| fk::wrist_center(&robot, &posture(a2)).unwrap().x - 30.0;
+        let (mut lo, mut hi) = (-1.5f64, 0.5f64);
+        assert!(x(lo) * x(hi) < 0.0, "{} {}", x(lo), x(hi));
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if x(lo) * x(mid) <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let through = posture(0.5 * (lo + hi));
+        assert!(robot.within_limits(&through), "{through:?}");
+        let report = one_line_through(through, DVec3::Y, 60.0);
+        let note = the_note_of(&report, "shoulder");
+        let c = &report.closest[0];
+        assert!(c.shoulder.0 > 29.5 && c.shoulder.0 < 30.5, "{c:?}");
+        let mark = &report.marks[1];
+        assert!(c.shoulder.1 > mark.t_start && c.shoulder.1 <= mark.t_end);
+        assert_eq!(
+            note,
+            format!(
+                "note: MoveL pX: near the shoulder singularity (wrist centre 30 mm from axis 1) at t={:.3} s",
+                c.shoulder.1
+            )
+        );
+    }
+
+    #[test]
+    fn a_move_near_the_stretched_arm_logs_its_note() {
+        // A 10 mm line along world y with the arm 1.5° from stretched in
+        // its middle (the ends only a little nearer to stretched).
+        let robot = irb4600_40_255();
+        let chi = robot.offset_wrist_params().unwrap().chi();
+        let through = [0.0, 0.5, 1.5f64.to_radians() - chi, 0.0, 0.6, 0.0];
+        assert!(robot.within_limits(&through), "{through:?}");
+        let report = one_line_through(through, DVec3::Y, 5.0);
+        let note = the_note_of(&report, "elbow");
+        let c = &report.closest[0];
+        assert!(
+            c.elbow.0 > 1f64.to_radians() && c.elbow.0 <= 1.5f64.to_radians() + 1e-6,
+            "{c:?}"
+        );
+        assert_eq!(
+            note,
+            format!(
+                "note: MoveL pX: near the elbow singularity (arm nearly stretched, {:.1}° from straight) at t={:.3} s",
+                c.elbow.0.to_degrees(),
+                c.elbow.1
+            )
+        );
     }
 
     #[test]
