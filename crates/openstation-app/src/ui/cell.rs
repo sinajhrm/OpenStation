@@ -4321,6 +4321,7 @@ impl OpenStationApp {
             .spawn(move || job.run())
         {
             Ok(handle) => {
+                crate::diag::log_run_start(&settings.entry);
                 self.cell_ui.running.push(RunningJob {
                     handle,
                     started: Instant::now(),
@@ -4343,6 +4344,7 @@ impl OpenStationApp {
         };
         match cell.job(&settings) {
             Ok(job) => {
+                crate::diag::log_run_start(&settings.entry);
                 let (report, insights) = job.run();
                 self.accept_cell_run(report, insights, true);
             }

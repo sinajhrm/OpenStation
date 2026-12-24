@@ -574,11 +574,27 @@ impl OpenStationApp {
             resident
         });
         let renderer_ok = resident.is_some();
+        // The graphics adapter, for the log and the diagnostics bundle.
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            let info = rs.adapter.get_info();
+            let gpu = format!(
+                "{} ({:?}, driver {} {})",
+                info.name, info.backend, info.driver, info.driver_info
+            );
+            log::info!(target: "openstation", "graphics: {gpu}");
+            crate::diag::set_gpu(gpu);
+        }
         let mut state = AppState::demo();
         state.station.global_mode = demo_mode;
         let mut automation = AppAutomation::new(state);
         // File ▸ Open recent and the `recent.*` commands share the list.
         automation.recent = recent;
+        // The log and crash folders: the user's, unless this is a
+        // verification run (they keep everything in memory).
+        if smoke == SmokeMode::Off {
+            automation.diag = crate::diag::DiagDirs::user_default()
+                .map(|d| crate::diag::DiagDirs { window: true, ..d });
+        }
         let mut app = Self {
             automation,
             smoke,
@@ -1400,6 +1416,7 @@ impl OpenStationApp {
     fn run_rapid_text(&mut self, robotware: &str) {
         self.build_failure = None;
         self.rapid_check = None;
+        crate::diag::log_run_start(crate::i18n::tw(crate::i18n::WorkText::RunLabelRapid));
         let result = {
             let state = &self.automation.state;
             match state.robot.as_ref() {
@@ -1435,6 +1452,7 @@ impl OpenStationApp {
     /// the outcome for the panel, the probes and playback.
     fn run_simulation(&mut self) {
         self.build_failure = None;
+        crate::diag::log_run_start("main");
         // Verification runs simulate at once (the screenshot shows it).
         if self.smoke != SmokeMode::Off {
             let result = {

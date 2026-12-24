@@ -3231,6 +3231,14 @@ work_texts! {
     ExtPhaseUnpack => "Unpacking uv",
     ExtPhasePython => "Installing Python",
     ExtPhaseRuff => "Installing ruff",
+    // Diagnostics and the log (REL-a1): the File menu's help entries, the
+    // save dialog and Preferences' log row.
+    MenuSaveDiagnostics => "Save diagnostics…",
+    MenuOpenLogFolder => "Open the log folder",
+    DialogSaveDiagnostics => "Save diagnostics",
+    FilterText => "Text file",
+    LogPrefLabel => "Log detail",
+    LogPrefTip => "How much OpenStation writes to its log (File, Open the log folder). Info is enough for most problems; debug and trace help when you report one.",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that
@@ -3304,6 +3312,16 @@ mod tests {
         for c in "°×−•–—·Ø…".chars() {
             if !ctx.fonts_mut(|f| f.has_glyph(&proportional, c)) {
                 missing.push((0, c, "ui code"));
+            }
+        }
+        // The log's name marks (`diag::NAME_MARKS`) and the bundle's mask,
+        // which `diagnostics` shows in the Command line, in either font.
+        let (open, close) = crate::diag::NAME_MARKS;
+        for c in [open, close, '…', '•'] {
+            for font in [&proportional, &monospace] {
+                if !ctx.fonts_mut(|f| f.has_glyph(font, c)) {
+                    missing.push((0, c, "diagnostics"));
+                }
             }
         }
         // What the Controller card shows under the RobotWare: the

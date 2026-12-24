@@ -361,6 +361,7 @@ impl OpenStationApp {
         rate: f64,
         take_over: bool,
     ) {
+        crate::diag::log_run(&label, &sim.report);
         let id = self.sims.new_id();
         if !take_over && self.automation.playback.playing && self.automation.last_sim.is_some() {
             self.sims.parked.insert(

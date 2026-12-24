@@ -113,6 +113,10 @@ const SITES: &[(&str, &str, &str)] = &[
         "process::Command",
         "Spawn",
     ),
+    // The application: Help, Open the log folder (the system's file
+    // manager; `log.folder` in the window).
+    ("openstation-app/src/diag.rs", "process::Command", "Spawn"),
+    ("openstation-app/src/diag.rs", "Command::new", "Spawn"),
 ];
 
 /// Crates that must not be in the build at all (no exception: decision D8

@@ -17,7 +17,7 @@
 
 ## Logging and observability
 
-- `tracing` for logging, with user-controllable levels. Never `println!`/`eprintln!` in library crates.
+- The `log` facade for logging, with OpenStation's own logger in the app (`openstation_app::diag::log`: one redacted file per run, user-controllable levels; decision D17). Library crates log nothing: they return errors and the app logs them. Never `println!`/`eprintln!` in library crates.
 - A diagnostics-bundle export (log tail + station summary + versions) exists for support (see [quality.md](quality.md)).
 
 ## `unsafe`

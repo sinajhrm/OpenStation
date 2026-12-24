@@ -296,6 +296,9 @@ pub struct Settings {
     strokes: crate::look::Strokes,
     /// Measuring: units and decimals.
     measure_units: crate::measure::Units,
+    /// How much the log keeps (`log.level`; `OPENSTATION_LOG` overrides it
+    /// for one run).
+    log_level: log::LevelFilter,
     store: Option<PathBuf>,
     // ---- The Developer section and extensions (M8-4a1).
     /// The Developer switch: extensions may run, and their Python may be
@@ -337,6 +340,7 @@ impl Default for Settings {
             ai: crate::assistant::AiSettings::in_memory(),
             strokes: crate::look::Strokes::default(),
             measure_units: crate::measure::Units::default(),
+            log_level: log::LevelFilter::Info,
             store: None,
             dev_enabled: false,
             ext_mode: PermissionMode::Ask,
@@ -500,6 +504,11 @@ impl Settings {
                         .map(str::to_owned)
                         .collect();
                 }
+                "log_level" => {
+                    if let Some(l) = crate::diag::log::level_from(value) {
+                        out.log_level = l;
+                    }
+                }
                 _ if out.strokes.read_line(name, value) => {}
                 _ if out.measure_units.read_line(name, value) => {}
                 _ => {
@@ -542,6 +551,10 @@ impl Settings {
         let assistant = if self.ai_enabled { "on" } else { "off" };
         text.push_str(&format!("ai_enabled = {assistant}\n"));
         text.push_str(&format!("ai_mode = {}\n", self.ai_mode.id()));
+        text.push_str(&format!(
+            "log_level = {}\n",
+            crate::diag::log::level_word(self.log_level)
+        ));
         text.push_str(&self.strokes.to_lines());
         text.push_str(&self.measure_units.to_lines());
         // The Developer section and extensions (M8-4a1).
@@ -728,6 +741,25 @@ impl Settings {
     pub fn set_ai_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
         self.ai_mode = mode;
         self.save()
+    }
+
+    /// How much the log keeps.
+    #[must_use]
+    pub fn log_level(&self) -> log::LevelFilter {
+        self.log_level
+    }
+
+    /// Choose how much the log keeps (the caller also sets the live
+    /// detail: `crate::diag::log::set_level`).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_log_level(&mut self, level: log::LevelFilter) -> Result<(), String> {
+        let before = self.log_level;
+        self.log_level = level;
+        // Not saved: the preference stays as it was (`log.level` changes
+        // nothing then).
+        self.save().inspect_err(|_| self.log_level = before)
     }
 
     /// How lines look in the 3D view.
@@ -1051,6 +1083,34 @@ mod tests {
         for m in TraceMode::ALL {
             assert_eq!(TraceMode::from_id(m.id()), Some(m));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_log_level_is_kept_between_runs() {
+        let dir = scratch("log-level");
+        let store = dir.join("settings.txt");
+        let mut s = Settings::load(store.clone());
+        assert_eq!(s.log_level(), log::LevelFilter::Info);
+        s.set_log_level(log::LevelFilter::Trace).unwrap();
+        assert_eq!(
+            Settings::load(store.clone()).log_level(),
+            log::LevelFilter::Trace
+        );
+        assert!(
+            std::fs::read_to_string(&store)
+                .unwrap()
+                .contains("log_level = trace\n")
+        );
+        // An unknown word keeps the default.
+        assert_eq!(
+            Settings::parse("log_level = loud\n").log_level(),
+            log::LevelFilter::Info
+        );
+        assert_eq!(
+            Settings::parse("log_level = OFF\n").log_level(),
+            log::LevelFilter::Off
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -87,6 +87,11 @@ pub(super) enum Command {
     Rename,
     /// The Measure tool on or off.
     Measure,
+    /// Write the diagnostics bundle where a Save dialog says
+    /// (`diagnostics.save`).
+    SaveDiagnostics,
+    /// Show the log folder in the file manager (`log.folder`).
+    OpenLogFolder,
 }
 
 /// The shortcut text of a command, for menus and tooltips.
@@ -359,6 +364,27 @@ impl OpenStationApp {
             Command::Rewind => self.rewind_playback(),
             Command::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
             Command::About => self.show_about = true,
+            // Both through the engine (`diagnostics.save`, `log.folder`).
+            Command::SaveDiagnostics => {
+                let name = format!(
+                    "openstation-diagnostics-{}.txt",
+                    crate::diag::file_stamp(crate::diag::now_ms())
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title(tw(W::DialogSaveDiagnostics))
+                    .add_filter(tw(W::FilterText), &["txt"])
+                    .set_file_name(name)
+                    .save_file()
+                {
+                    self.run_calls(vec![
+                        crate::api::Call::new("diagnostics.save")
+                            .with("path", with_extension(&path, "txt").display()),
+                    ]);
+                }
+            }
+            Command::OpenLogFolder => {
+                self.run_calls(vec![crate::api::Call::new("log.folder")]);
+            }
             Command::Preferences => self.show_preferences = !self.show_preferences,
             Command::CycleTheme => self.cycle_theme(ctx),
             Command::ToggleBrowser => self.show_browser = !self.show_browser,
@@ -931,6 +957,21 @@ impl OpenStationApp {
                 );
                 item(ui, &mut cmd, Command::Shortcuts, te(E::MenuShortcuts), true);
                 item(ui, &mut cmd, Command::About, te(E::MenuAbout), true);
+                // Help for support: the bundle and the log folder.
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::SaveDiagnostics,
+                    tw(W::MenuSaveDiagnostics),
+                    true,
+                );
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::OpenLogFolder,
+                    tw(W::MenuOpenLogFolder),
+                    true,
+                );
                 ui.separator();
                 item(ui, &mut cmd, Command::Quit, te(E::MenuQuit), true);
             });
@@ -1424,6 +1465,8 @@ pub(super) fn command_label(cmd: Command) -> String {
         Command::MoveWindow => tw(W::MoveWinOpen).to_owned(),
         Command::ToggleConsole => tw(W::ConsoleToggle).to_owned(),
         Command::ToggleAssistant => tw(W::AssistToggle).to_owned(),
+        Command::SaveDiagnostics => tw(W::MenuSaveDiagnostics).to_owned(),
+        Command::OpenLogFolder => tw(W::MenuOpenLogFolder).to_owned(),
     }
 }
 

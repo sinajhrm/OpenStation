@@ -102,6 +102,8 @@ pub(super) const ALL: &[Command] = &[
     Command::Rewind,
     Command::Shortcuts,
     Command::About,
+    Command::SaveDiagnostics,
+    Command::OpenLogFolder,
 ];
 
 impl Command {
@@ -187,6 +189,8 @@ impl Command {
             Self::Rewind => "sim.rewind",
             Self::Shortcuts => "help.shortcuts",
             Self::About => "help.about",
+            Self::SaveDiagnostics => "help.save_diagnostics",
+            Self::OpenLogFolder => "help.log_folder",
         }
     }
 }
@@ -675,7 +679,14 @@ fn sections() -> Vec<(&'static str, Vec<Command>)> {
         ),
         (te(E::MenuTools), tool),
         (te(E::MenuView), view),
-        (te(E::MenuHelp), vec![Command::Shortcuts]),
+        (
+            te(E::MenuHelp),
+            vec![
+                Command::Shortcuts,
+                Command::SaveDiagnostics,
+                Command::OpenLogFolder,
+            ],
+        ),
     ]
 }
 
@@ -782,6 +793,22 @@ impl OpenStationApp {
                                 self.change_settings(ctx, |s| s.set_scale(pct / 100.0));
                             }
                             ui.label(egui::RichText::new(tw(W::ScaleHint)).small().weak());
+                            ui.separator();
+                            // How much the log keeps: through the engine
+                            // (`log.level`).
+                            ui.strong(tw(W::LogPrefLabel))
+                                .on_hover_text(tw(W::LogPrefTip));
+                            let now = self.settings.log_level();
+                            let mut chosen = crate::diag::log::level_word(now);
+                            ui.horizontal_wrapped(|ui| {
+                                for w in crate::diag::log::LEVEL_WORDS {
+                                    ui.radio_value(&mut chosen, w, w)
+                                        .on_hover_text(tw(W::LogPrefTip));
+                                }
+                            });
+                            if chosen != crate::diag::log::level_word(now) {
+                                api_calls.push(Call::new("log.level").with("level", chosen));
+                            }
                             ui.separator();
                             // What stays of the tool's path after a run.
                             ui.strong(tw(W::TracePrefLabel));

@@ -144,7 +144,11 @@ pub fn run_stdio(
             )),
         }
     }
-    let mut app = AppAutomation::default();
+    let mut app = AppAutomation {
+        // `diagnostics` reads this run's log and crash folders.
+        diag: crate::diag::DiagDirs::user_default(),
+        ..AppAutomation::default()
+    };
     if let Some(p) = open {
         let mut ctx = crate::api::Ctx {
             app: &mut app,
@@ -167,7 +171,10 @@ pub fn run_stdio(
     let mut handler = Headless { app, mode };
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    mcp::stdio::serve(stdin.lock(), stdout.lock(), &mut handler).map_err(|e| e.to_string())?;
+    ::log::info!(target: "mcp", "MCP session started (headless, {} mode)", mode.id());
+    let served = mcp::stdio::serve(stdin.lock(), stdout.lock(), &mut handler);
+    ::log::info!(target: "mcp", "MCP session ended");
+    served.map_err(|e| e.to_string())?;
     Ok(Served::Headless)
 }
 

@@ -25,6 +25,7 @@ mod aicmds;
 mod assistcmds;
 mod collisioncmds;
 pub mod commands;
+mod diagcmds;
 mod displaycmds;
 mod importcmds;
 mod inspect;
@@ -181,7 +182,10 @@ impl Call {
 /// one list: every package that adds a secret-bearing argument adds its
 /// name here. `code` is not on it (it is an ordinary argument name
 /// elsewhere), so no command takes an authorization code as an argument.
-pub(crate) const SECRET_KEYS: [&str; 9] = [
+/// The log's redaction (`diag::redact`) masks `name=value` and `name:
+/// value` for the same names, so the two HTTP header names that carry keys
+/// are on it as well.
+pub(crate) const SECRET_KEYS: [&str; 11] = [
     "key",
     "token",
     "secret",
@@ -191,6 +195,8 @@ pub(crate) const SECRET_KEYS: [&str; 9] = [
     "refresh_token",
     "id_token",
     "client_secret",
+    "authorization",
+    "x-api-key",
 ];
 
 /// `name` is the name of a secret argument ([`SECRET_KEYS`]).
@@ -214,6 +220,18 @@ impl Call {
             }
         }
         c.to_text()
+    }
+
+    /// The command and its argument names without their values
+    /// (`target.create (name, x, y)`): what the log keeps of every call,
+    /// with no name, path or number of the user's in it.
+    #[must_use]
+    pub fn outline(&self) -> String {
+        if self.args.is_empty() {
+            return self.name.clone();
+        }
+        let names: Vec<&str> = self.args.iter().map(|(k, _)| k.as_str()).collect();
+        format!("{} ({})", self.name, names.join(", "))
     }
 }
 
@@ -652,12 +670,28 @@ pub fn find(name: &str) -> Option<&'static Spec> {
     specs().iter().find(|s| s.name.eq_ignore_ascii_case(name))
 }
 
-/// Run one command.
+/// Run one command. Every call is logged (detail `debug`) and every
+/// failure (`warn`) by its outline ([`Call::outline`]: no values); a
+/// failure's details (the call masked, [`Call::masked`], and why) go to
+/// the target `api.detail`, which the diagnostics bundle shows only when
+/// names are asked for. The window, the Command line, scripts, the local
+/// API and MCP all run commands here.
 ///
 /// # Errors
 /// [`ApiError`] for an unknown command or argument, a missing or bad
 /// value, or when what it asks cannot be done (nothing changed then).
 pub fn run(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
+    log::debug!(target: "api", "{}", call.outline());
+    let result = run_checked(ctx, call);
+    if let Err(e) = &result {
+        log::warn!(target: "api", "{} failed", call.outline());
+        log::warn!(target: "api.detail", "{} failed: {}", call.masked(), e.message);
+    }
+    result
+}
+
+/// [`run`] without the log lines.
+fn run_checked(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
     let spec = check_call(call)?;
     (spec.run)(ctx, &Args { call })
 }
@@ -842,7 +876,14 @@ mod tests {
                 );
             }
         }
-        for name in ["access_token", "refresh_token", "id_token", "client_secret"] {
+        for name in [
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "client_secret",
+            "authorization",
+            "x-api-key",
+        ] {
             assert!(SECRET_KEYS.contains(&name), "{name}");
         }
         assert!(

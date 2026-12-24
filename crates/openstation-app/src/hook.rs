@@ -76,6 +76,12 @@ pub struct AppAutomation {
     /// in the background is kept only while its run is still the last
     /// ([`crate::collision::CollisionReport::run`]).
     pub collisions: Option<crate::collision::CollisionReport>,
+    /// Where this run's log files and crash reports are
+    /// ([`crate::diag::DiagDirs`]): the settings folder for the window run
+    /// normally, `--serve` and `--mcp`; a scratch folder in tests; `None`
+    /// (memory only) everywhere else. The `diagnostics` and `log.*`
+    /// commands read only from here, never from the user's folder directly.
+    pub diag: Option<crate::diag::DiagDirs>,
 }
 
 /// The viewport's playback of the last run: the same for a station's run
@@ -121,6 +127,7 @@ impl AppAutomation {
             perf: crate::perf::PerfResults::default(),
             playback: Playback::default(),
             collisions: None,
+            diag: None,
         }
     }
 
@@ -145,6 +152,8 @@ impl AppAutomation {
     /// - `playback`: stopped at the start: with no run there is nothing to
     ///   play back.
     /// - `collisions`: none: a collision check belongs to a run.
+    /// - `diag`: none: nothing tried on a copy reads the user's logs or
+    ///   crash reports or opens their folder.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -158,6 +167,7 @@ impl AppAutomation {
             perf: crate::perf::PerfResults::default(),
             playback: Playback::default(),
             collisions: None,
+            diag: None,
         }
     }
 
@@ -399,8 +409,10 @@ impl AppAutomation {
                 reason: format!("simulation could not start: {e}"),
             })?;
         let started = std::time::Instant::now();
+        crate::diag::log_run_start(&request.entry);
         let (report, insights) = job.run();
         let run = insights.settings.clone();
+        crate::diag::log_run(&request.entry, &report);
         cell.record_run(insights);
         let out = report_out(robot_name, &report);
         let outcome = report.error.clone();
@@ -776,6 +788,7 @@ impl AutomationHook for AppAutomation {
             });
         };
         let started = std::time::Instant::now();
+        crate::diag::log_run_start("main");
         let sim =
             program::simulate(&self.state.station, robot, &self.state.program).map_err(|e| {
                 AutomationError::InvalidState {
@@ -783,6 +796,7 @@ impl AutomationHook for AppAutomation {
                 }
             })?;
         let report = &sim.report;
+        crate::diag::log_run("main", report);
         let outcome = report.error.clone();
         let robot_name = self
             .state

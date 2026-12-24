@@ -74,6 +74,8 @@
 //! - [`station_backup`]: station backups (`.osbackup`): the station, its
 //!   geometry, RAPID, linked controller backup and run settings in one
 //!   checked file, restored into a folder in one step.
+//! - [`diag`]: the log of every run, the diagnostics bundle (`diagnostics`,
+//!   `diagnostics.save`) and the redaction both go through.
 
 pub mod agent;
 pub mod align;
@@ -87,6 +89,7 @@ pub mod clipboard;
 pub mod codeassist;
 pub mod codesync;
 pub mod collision;
+pub mod diag;
 pub mod display;
 pub mod edgepath;
 pub mod ext;

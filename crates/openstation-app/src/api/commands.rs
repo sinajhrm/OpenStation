@@ -1749,6 +1749,68 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Read,
         run: super::netcmds::net_report,
     },
+    // ---- Diagnostics and the log (REL-a1): `super::diagcmds`
+    Spec {
+        name: "diagnostics",
+        summary: "The diagnostics bundle for support: versions, system, settings, network counts, what is open, crash reports, the log's last lines (no keys, no full paths)",
+        params: &[
+            opt(
+                "names",
+                Kind::Bool,
+                "also the names of parts, paths, modules and the file (default false)",
+            ),
+            opt(
+                "lines",
+                Kind::Integer,
+                "lines of this run's log, 0 to 2000 (default 400)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::diagcmds::diagnostics,
+    },
+    Spec {
+        name: "diagnostics.save",
+        summary: "Write the diagnostics bundle to a text file (it is never sent anywhere)",
+        params: &[
+            req("path", Kind::File, "the text file to write"),
+            opt(
+                "names",
+                Kind::Bool,
+                "also the names of parts, paths, modules and the file (default false)",
+            ),
+            opt(
+                "lines",
+                Kind::Integer,
+                "lines of this run's log, 0 to 2000 (default 400)",
+            ),
+        ],
+        edits: false,
+        // It writes the file the caller names.
+        kind: CmdKind::File,
+        run: super::diagcmds::diagnostics_save,
+    },
+    Spec {
+        name: "log.level",
+        summary: "How much the log keeps: error, warn, info (default), debug, trace or off",
+        params: &[req(
+            "level",
+            Kind::Choice(&["error", "warn", "info", "debug", "trace", "off"]),
+            "the detail",
+        )],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::diagcmds::log_level,
+    },
+    Spec {
+        name: "log.folder",
+        summary: "Show the log folder in the file manager (in the window; elsewhere it names the folder)",
+        params: &[],
+        edits: false,
+        // It starts the system's file manager: never a plain read.
+        kind: CmdKind::Setting,
+        run: super::diagcmds::log_folder,
+    },
     // ---- The assistant (M8 stage 2; never offered to AI clients)
     Spec {
         name: "ai.enable",

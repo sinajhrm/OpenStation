@@ -137,6 +137,33 @@ fn exit_with(code: i32) -> ! {
     std::process::exit(code)
 }
 
+/// The log's detail the preferences on disk name (read only; `None` when
+/// there are none).
+fn saved_log_level() -> Option<log::LevelFilter> {
+    let text = std::fs::read_to_string(openstation_app::settings::default_store()?).ok()?;
+    Some(openstation_app::settings::Settings::parse(&text).log_level())
+}
+
+/// Start the run's log: in the settings folder when `to_folder` (the
+/// window, `--serve`, `--mcp`), else in memory only (smoke runs,
+/// `--script` / `--exec`); the first line says how the program runs. A
+/// file that cannot be made leaves the log in memory, with a line that
+/// says why.
+fn start_log(to_folder: bool, mode: &str) {
+    use openstation_app::diag;
+    let dirs = if to_folder {
+        diag::DiagDirs::user_default()
+    } else {
+        None
+    };
+    let level = diag::start_level(saved_log_level());
+    let started = diag::log::init(dirs.as_ref(), level);
+    diag::banner(mode);
+    if let Err(e) = started {
+        log::warn!(target: "openstation", "{e}; the log is kept in memory only");
+    }
+}
+
 /// The network guard's switches as the settings on disk set them (all off
 /// when there are none): the start of every run without a window.
 fn policy_from_settings() {
@@ -180,6 +207,7 @@ fn main() -> eframe::Result {
                 exit_with(2);
             }
         };
+        start_log(false, "script");
         exit_with(run_headless(&text));
     }
     // MCP for AI applications (they start this): the open window's
@@ -195,6 +223,7 @@ fn main() -> eframe::Result {
             .position(|a| a == "--api-file")
             .and_then(|i| args.get(i + 1))
             .map(std::path::PathBuf::from);
+        start_log(true, "mcp");
         let log = |line: &str| say_err(line);
         match openstation_app::mcpserve::run_stdio(
             open.as_deref(),
@@ -230,6 +259,7 @@ fn main() -> eframe::Result {
             .and_then(|k| args.get(k + 1))
             .map(std::path::PathBuf::from)
             .or_else(openstation_app::server::default_file);
+        start_log(true, "serve");
         exit_with(run_server(port, file));
     }
     // Timing of every frame's parts, slow frames written to the file.
@@ -307,6 +337,8 @@ fn main() -> eframe::Result {
     };
     let is_smoke = matches!(smoke, SmokeMode::Smoke | SmokeMode::Shot(_));
     let is_perf_check = perf_check.is_some();
+    // Verification runs keep their log in memory, as their settings.
+    start_log(smoke == SmokeMode::Off, "window");
     // Dev/verification flag: preset the global display override so smoke
     // screenshots can exercise each draw path.
     let mut demo_mode = None;
@@ -580,8 +612,17 @@ fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
         .map_or(openstation_app::settings::PermissionMode::Ask, |s| {
             s.ai_mode()
         });
+    log::info!(
+        target: "openstation",
+        "serving the local API and MCP on 127.0.0.1:{}",
+        srv.port()
+    );
     let mut headless = openstation_app::mcpserve::Headless {
-        app: openstation_app::hook::AppAutomation::default(),
+        app: openstation_app::hook::AppAutomation {
+            // `diagnostics` reads this run's log and crash folders.
+            diag: openstation_app::diag::DiagDirs::user_default(),
+            ..openstation_app::hook::AppAutomation::default()
+        },
         mode,
     };
     // Ctrl+C ends this loop without running any code: the report is kept

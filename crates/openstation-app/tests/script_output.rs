@@ -45,15 +45,34 @@ fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
     found
 }
 
+/// The settings folder `recent::default_store` names for this temporary
+/// profile on this system.
+fn settings_folder(profile: &Path, home: &Path) -> PathBuf {
+    if cfg!(windows) {
+        profile.join("OpenStation")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("OpenStation")
+    } else {
+        profile.join("openstation")
+    }
+}
+
 #[test]
 fn script_output_never_shows_a_key() {
     let planted = format!("osk-{}-planted", mcp::random_hex());
     let profile = scratch("profile");
     let home = profile.join("home");
     std::fs::create_dir_all(&home).unwrap();
+    // The diagnostics bundle written at the end of the run (REL-a1): the
+    // scan below finds the key in it if the redaction lets it through.
+    let bundle = profile.join("diag.txt");
     let commands = format!(
         "ai.provider.add id=x kind=anthropic url=http://127.0.0.1:9 model=m; \
-         ai.key provider=x key={planted}; ai.provider.list"
+         ai.key provider=x key={planted}; ai.provider.list; \
+         diagnostics.save path=\"{}\" names=true",
+        bundle.display()
     );
     let out = Command::new(env!("CARGO_BIN_EXE_openstation-app"))
         .args(["--exec", &commands])
@@ -65,6 +84,9 @@ fn script_output_never_shows_a_key() {
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("OPENSTATION_SECRET_STORE", "memory")
+        // Every call in the log (detail debug), so the bundle's lines
+        // hold the call with the key.
+        .env("OPENSTATION_LOG", "debug")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -90,18 +112,15 @@ fn script_output_never_shows_a_key() {
     assert!(stdout.contains("key kept"), "stdout:\n{stdout}");
     // The settings were kept in the temporary profile, and no file there
     // holds the key.
-    let settings_folder = if cfg!(windows) {
-        profile.join("OpenStation")
-    } else if cfg!(target_os = "macos") {
-        home.join("Library")
-            .join("Application Support")
-            .join("OpenStation")
-    } else {
-        profile.join("openstation")
-    };
-    let ai_json = settings_folder.join("ai.json");
+    let ai_json = settings_folder(&profile, &home).join("ai.json");
     let json = std::fs::read_to_string(&ai_json).unwrap();
     assert!(json.contains("\"x\""), "{json}");
+    // The bundle was written, with the call's outline (no values) in its
+    // log lines.
+    let text = std::fs::read_to_string(&bundle).unwrap();
+    assert!(text.starts_with("OpenStation diagnostics\n"), "{text}");
+    assert!(text.contains("DEBUG api: ai.key (provider, key)"), "{text}");
+    assert!(stdout.contains("diagnostics saved to diag.txt"), "{stdout}");
     assert_eq!(files_holding(&profile, &planted), Vec::<PathBuf>::new());
     let _ = std::fs::remove_dir_all(&profile);
 }
@@ -289,5 +308,27 @@ fn serve_log_never_shows_a_key() {
     // Nor the local API's own key (registered when the server started).
     assert!(!stdout.contains(&token), "stdout:\n{stdout}");
     drop(served);
+    // The run's log file in the profile's settings folder (REL-a1): the
+    // failed call is there by its outline and, in its details, masked; no
+    // file of the profile holds the planted key or the local API's key.
+    let logs = settings_folder(&profile, &home).join("logs");
+    let files: Vec<PathBuf> = std::fs::read_dir(&logs)
+        .unwrap_or_else(|e| panic!("no log folder {}: {e}", logs.display()))
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let log = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(log.contains("started (serve)"), "{log}");
+    assert!(
+        log.contains("WARN  api: ai.key (provider, key) failed"),
+        "{log}"
+    );
+    assert!(
+        log.contains("WARN  api.detail: ai.key provider=nobody key=•••• failed: "),
+        "{log}"
+    );
+    assert_eq!(files_holding(&profile, &planted), Vec::<PathBuf>::new());
+    assert_eq!(files_holding(&logs, &token), Vec::<PathBuf>::new());
     let _ = std::fs::remove_dir_all(&profile);
 }

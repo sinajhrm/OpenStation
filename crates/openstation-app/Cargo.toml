@@ -41,6 +41,10 @@ rfd = "0.18"
 # ADR-013: JSON for MCP tool schemas and AI applications' settings files;
 # already in the build (gltf, and the mcp crate), MIT OR Apache-2.0.
 serde_json = "1"
+# Decision D17: the log facade with OpenStation's own logger (`diag::log`).
+# Already in the build through eframe, egui and wgpu (their warnings land
+# in the log too); MIT OR Apache-2.0.
+log = "0.4"
 
 # ADR-012: the Windows clipboard for copy and paste with other programs
 # (`osclip`). Already in the build through winit and wgpu; eframe's own

@@ -106,9 +106,16 @@ impl OpenStationApp {
             self.vc.last_status.clone_from(&self.status);
             if !self.status.trim().is_empty() {
                 let at_s = ctx.input(|i| i.time);
+                let warn = is_warning(&self.status);
+                // The run's log keeps every status line too (redacted).
+                if warn {
+                    log::warn!(target: "status", "{}", self.status);
+                } else {
+                    log::info!(target: "status", "{}", self.status);
+                }
                 self.vc.events.push(VcEvent {
                     at_s,
-                    warn: is_warning(&self.status),
+                    warn,
                     text: self.status.clone(),
                 });
                 if self.vc.events.len() > 500 {

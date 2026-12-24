@@ -113,6 +113,8 @@ impl OpenStationApp {
         let progress = Arc::new(Progress::new());
         let p = Arc::clone(&progress);
         let handle = std::thread::spawn(move || work(p));
+        // The label can name things: between the name marks.
+        log::info!(target: "task", "started: {}", crate::diag::named(&label));
         self.status = fill(tw(W::TaskStarted), &[&label]);
         self.tasks.list.push(Task {
             label,
@@ -134,9 +136,22 @@ impl OpenStationApp {
             .partition(|t| t.handle.is_finished());
         self.tasks.list = running;
         for task in done {
+            let secs = task.started.elapsed().as_secs_f64();
             match task.handle.join() {
-                Ok(finish) => finish(self),
+                Ok(finish) => {
+                    log::info!(
+                        target: "task",
+                        "finished after {secs:.1} s: {}",
+                        crate::diag::named(&task.label)
+                    );
+                    finish(self);
+                }
                 Err(_) => {
+                    log::error!(
+                        target: "task",
+                        "stopped on an internal error after {secs:.1} s: {}",
+                        crate::diag::named(&task.label)
+                    );
                     self.status = fill(tw(W::TaskPanicked), &[&task.label]);
                     self.console_failed();
                 }
@@ -186,8 +201,9 @@ impl OpenStationApp {
             .as_ref()
             .map(|r| (r.description, r.joints));
         let call = call.clone();
-        // What it is: the command as typed (shortened).
-        let text = call.to_text();
+        // What it is: the command as typed (shortened), a secret argument
+        // masked as everywhere a call is shown.
+        let text = call.masked();
         let label = if text.chars().count() > 56 {
             format!("{}…", text.chars().take(55).collect::<String>())
         } else {

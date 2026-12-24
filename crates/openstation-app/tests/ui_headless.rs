@@ -1968,3 +1968,89 @@ fn sc_m8_20_developer_section_offers_the_install_card_for_every_source() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-M0-03 in the window, with the demo station and with a backup open:
+/// a real click on Preferences' Log detail row runs `log.level`, File >
+/// Open the log folder runs `log.folder` (a verification window keeps its
+/// log in memory, so it names no folder and starts nothing), and the
+/// window's bundle and its saved file show the same sections for both.
+#[test]
+fn sc_m0_03_log_detail_and_diagnostics_in_the_window_for_every_source() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let dir = scratch("diagnostics-window");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let what = if with_backup { "backup" } else { "station" };
+        let mut h = Headless::new(Startup {
+            preferences: true,
+            ..Startup::default()
+        });
+        h.frames(3);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            h.frames(2);
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        // Preferences, Log detail: "debug".
+        assert!(h.click_text("debug"), "{what}: no Log detail row drawn");
+        h.frames(1);
+        assert!(
+            h.console_commands()
+                .iter()
+                .any(|c| c == "log.level level=debug"),
+            "{what}: {:?}",
+            h.console_commands()
+        );
+        let shown = h.run("diagnostics").unwrap();
+        assert!(
+            shown.rows.iter().any(|r| r == "log detail: debug"),
+            "{what}: {:#?}",
+            shown.rows
+        );
+        let open = if with_backup {
+            "what: a controller backup"
+        } else {
+            "what: the built-in demo station"
+        };
+        assert!(
+            shown.rows.iter().any(|r| r == open),
+            "{what}: {:#?}",
+            shown.rows
+        );
+        // File > Open the log folder, clicked.
+        assert!(h.click_text(te(E::MenuFile)), "{what}: no File menu");
+        assert!(
+            h.texts().iter().any(|t| t == tw(W::MenuSaveDiagnostics)),
+            "{what}: no Save diagnostics entry"
+        );
+        assert!(
+            h.click_text(tw(W::MenuOpenLogFolder)),
+            "{what}: no Open the log folder entry"
+        );
+        assert!(
+            h.console_commands().iter().any(|c| c == "log.folder"),
+            "{what}: {:?}",
+            h.console_commands()
+        );
+        assert!(h.status().contains("memory only"), "{what}: {}", h.status());
+        // The saved file has the same sections.
+        let file = dir.join(format!("{what}.txt"));
+        h.run(&format!("diagnostics.save path=\"{}\"", file.display()))
+            .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        for section in [
+            "[versions]",
+            "[settings]",
+            "[network]",
+            "[open]",
+            "[log of this run]",
+        ] {
+            assert!(text.contains(section), "{what}: {section} in\n{text}");
+        }
+        assert!(text.contains(open), "{what}: {text}");
+    }
+    openstation_app::diag::log::set_level(log::LevelFilter::Info);
+    let _ = std::fs::remove_dir_all(&dir);
+}

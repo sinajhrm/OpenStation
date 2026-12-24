@@ -188,6 +188,27 @@ pub struct Session {
     left_said: Vec<String>,
 }
 
+/// The run's log: how a turn of the assistant ended, never what it said
+/// (a failure's sentence between the name marks, which the diagnostics
+/// bundle leaves out unless names are asked for).
+fn log_turn_end(step: &Step) {
+    match step {
+        Step::Finished => log::info!(target: "ai", "assistant request ended"),
+        Step::Failed(why) => log::warn!(
+            target: "ai",
+            "assistant request failed: {}",
+            crate::diag::named(why)
+        ),
+        Step::Budget(_) => log::info!(target: "ai", "assistant request paused at its budget"),
+        Step::Tools(calls) => log::debug!(
+            target: "ai",
+            "assistant turn asks for {} tool call(s)",
+            calls.len()
+        ),
+        Step::Nothing | Step::Progress => {}
+    }
+}
+
 impl Session {
     /// A new chat with `provider`.
     #[must_use]
@@ -486,6 +507,14 @@ impl Session {
         if matches!(self.phase, Phase::Budget(_)) {
             self.phase = Phase::Idle;
         }
+        // The run's log: that a request started and with whom, never what
+        // it says.
+        log::info!(
+            target: "ai",
+            "assistant request started ({}, {})",
+            self.provider.id,
+            self.provider.model
+        );
         self.next();
         Ok(())
     }
@@ -519,6 +548,7 @@ impl Session {
     /// not run yet are answered "stopped".
     pub fn stop(&mut self) {
         if let Some(w) = self.work.take() {
+            log::info!(target: "ai", "assistant request stopped by the user");
             w.cancel.store(true, Ordering::Relaxed);
             self.keep_partial();
         }
@@ -587,7 +617,9 @@ impl Session {
                     let Some(work) = self.work.take() else {
                         return Step::Nothing;
                     };
-                    return self.done(work, *r);
+                    let step = self.done(work, *r);
+                    log_turn_end(&step);
+                    return step;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     return if progress {
@@ -597,6 +629,7 @@ impl Session {
                     };
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    log::warn!(target: "ai", "assistant request stopped unexpectedly");
                     self.work = None;
                     self.phase = Phase::Idle;
                     let m = "the request stopped unexpectedly".to_owned();
