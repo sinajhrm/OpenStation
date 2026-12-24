@@ -68,6 +68,16 @@ The crate `codec`, and the three crates and the app using it in place of their c
 - **Tests:** the PNG writer's existing tests pass unchanged (they pin the bytes of a written file).
 - **Docs:** a search result in the notes showing that no private copy of a `codec` primitive is left in the workspace.
 
+### ENG-2d — the MCP server's HTTP/1.1 reader moves to `codec::http1` (S; small crates only; added by the lead 2026-12-24)
+
+- **Why:** ENG-2b found a third HTTP/1.1 reader in `crates/mcp/src/http.rs` (`read_request`, `HttpResponse::write_to`, a table of reason phrases), and ENG-2c left it in place: moving it needs its own row in `codec::http1`'s table of what each reader accepts and refuses, which was not in ENG-2c's list (decisions.md, ENG-2c, decision 7). It is the last private copy of something `codec` has (decision D11).
+- **Depends on:** ENG-2b, ENG-2c; M8-3c1 (the network guard puts its check in front of the MCP server's listener in the same file; this package comes after it, never beside it).
+- **Steps:** (1) Write down what `mcp/src/http.rs` accepts and refuses today, in the columns of ENG-2b's table (line endings, field-name characters, obsolete line folding, duplicate `Content-Length`, `Transfer-Encoding` with `Content-Length`, chunked bodies, the limits on the head and the body, what each refusal answers with); that row goes into the notes and into `codec::http1`'s module comment. (2) If one of the existing rule sets (`Strict`, `Loose`) reads exactly as it does, use it; if not, either add a third rule set with its tests in `codec`, or change the MCP server to the stricter existing one and list in the notes every request that was accepted before and is refused now, with the reason that a local MCP client cannot send it. A request the MCP specification's Streamable HTTP transport allows must still be accepted: quote the specification's sentence for each such case, as the brief of the MCP server did. (3) The response writer and the reason phrases move only if `codec::http1` already writes responses for another crate; otherwise they stay and the notes say so.
+- **Must not change:** every answer the MCP server gives to a request it accepts today, byte for byte (the tests of `crates/mcp` that speak HTTP to the server pass unchanged), and its limits.
+- **Tests:** in `codec`, one per cell of the new row, as ENG-2b's; in `mcp`, the existing HTTP tests unchanged, plus one request for each case the table marks as newly refused, if any.
+- **Files:** `crates/codec/src/http1.rs`, `crates/mcp/src/http.rs`, `crates/mcp/Cargo.toml` if the edge to `codec` is not there yet.
+- **Docs:** the notes carry the row and a search result showing that no HTTP/1.1 reader outside `codec` is left in the workspace (tests and mocks that use `codec::http1` count as users, not copies).
+
 ## Order and care
 
 ENG-2a can run beside the RWS and sign-in packages because of Decision 2 (no call site changes). ENG-2b waits for M6-b2. ENG-2c runs in an app lane whenever one is free. None of the three is on the path of an acceptance box; they keep later packages (SigV4, the token store, the OmniCore client, the extension host) from adding a fourth copy.

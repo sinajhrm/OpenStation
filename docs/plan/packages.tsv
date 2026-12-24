@@ -2,7 +2,8 @@ id	brief	kind	size	layer	status	depends_on	title
 ENG-1	eng-1	app	S	0	done		api::Spec gains CmdKind; is_reading and the ask rules derive from it
 ENG-2a	eng-2	lib	M	4	done	M8-3a6,M8-5b3b,M6-a1b	codec crate: hashes, checksums, hex and Base64 in one home; ai-core, controller-comms and mcp use it
 ENG-2b	eng-2	lib	M	6	done	ENG-2a,M6-b2,M8-3a3	codec::http1: one HTTP/1.1 head and body reader for the RWS transport, the mocks and the loopback listener
-ENG-2c	eng-2	app	S	5	open	ENG-2a	App and station-model use codec (PNG checksums, Base64 test helper); no private copy is left
+ENG-2c	eng-2	app	S	5	done	ENG-2a	App and station-model use codec (PNG checksums, Base64 test helper); no private copy is left
+ENG-2d	eng-2	lib	S	6	open	ENG-2b,ENG-2c,M8-3c1	The MCP server's HTTP/1.1 reader moves to codec::http1 with its row in the table of what each reader accepts
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	done	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
@@ -32,7 +33,7 @@ M2-c5	m2-step	lib	L	3	done	M2-c1,M2-c3	Assembly placements read and applied in s
 M2-c7	m2-step	lib	S	4	done	M2-c3,M2-c5	Public NIST exporter files as regression evidence
 M2-c8	m2-step	lib	M	5	done	M2-c7	Round faces are refined to the tolerance, not beyond: torus fillets stop becoming tens of thousands of triangles
 M2-c4	m2-step	lib	S	5	optional	M2-c3,M2-c7	Optional: surfaces of revolution and linear extrusion
-M2-c6	m2-step	app	M	5	open	M2-c3,M2-c5,M2-b3	Station parts per leaf, import as= and import.check, SC-M2-22/23
+M2-c6	m2-step	app	M	5	done	M2-c3,M2-c5,M2-b3	Station parts per leaf, import as= and import.check, SC-M2-22/23
 M2-d1	m2-robots	lib	S	0	done		Robot catalog in station-model, RobotModel::from_description, IK beyond +-180 degrees
 M2-d2	m2-robots	lib	S	1	done	M2-d1	Approximate link shells and their convex pieces generated from the description
 M2-d3	m2-robots	app	M	2	done	M2-d1,M2-d2	App: every catalog robot in New station, .ostation, backups, engine, SC-M2-21
@@ -53,7 +54,7 @@ M3-c5	m3-tests-motion	lib	M	13	optional	M4-c4,M3-c3,M3-c4	SingArea \Wrist interp
 M3-b1a	m3-collision	lib	S	0	done		station-model BVH with AABB and nearest queries, cached on Mesh
 M3-b1b	m3-collision	lib	M	1	done	M3-b1a	kine::collide shapes, signed-volumes GJK, TriMesh over the shared BVH
 M3-b2	m3-collision	lib	M	2	done	M3-b1b	Scene, collision matrix, conservative-advancement contact time, scripted interference scene, bench
-M3-b3	m3-collision	app	M	4	open	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.rs rewrite, tool pieces, undo step, backup mode
+M3-b3	m3-collision	app	M	4	done	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.rs rewrite, tool pieces, undo step, backup mode
 M3-b4a	m3-collision	app	M	5	open	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
 M3-b4b	m3-collision	app	M	6	open	M3-b4a,M2-a5	Window: contact highlight, live check, event log, matrix editor, post-run check
 M4-a1	m4-signals-interrupts	lib	M	5	done	M3-c6	Error model, ERR table, retry limit, TPWrite fix and the D3 ADR
@@ -104,7 +105,7 @@ M7-a1	m7-backup	app	M	0	done		Extraction hardening: safe paths, caps, unique sta
 M7-a2	m7-backup	lib	M	1	done	M7-a1	Station backup format 1: strict tar, canonical headers, frozen manifest
 M7-a3	m7-backup	lib	M	1	done	M7-a1	Atomic restore engine with marker rule, journal recovery, fault injection
 M7-a4	m7-backup	app	M	0	done		Robot base frame read from MOC.cfg; FK sites fixed; SC-M7-22
-M7-a7	m7-backup	app	M	2	open	M7-a1,M7-a3	Transfer package layout, TRANSFER.txt, transfer_list, export.package; before M6-c2
+M7-a7	m7-backup	app	M	2	done	M7-a1,M7-a3	Transfer package layout, TRANSFER.txt, transfer_list, export.package; before M6-c2
 M7-a5	m7-backup	app	M	8	open	M7-a2,M7-a3,M7-a7,M4-c3	Station backup module, backup.* commands, SC-M7-19 first form, SC-M7-20, SC-M7-21
 M7-a8	m7-backup	app	S	9	open	M7-a5,M2-a5	Station backup File menu entries, dialogs and Replace question
 M7-a6	m7-backup	app	S	20	open	M7-a5,M4-c3,M4-d2,M4-d3	North-star backup, wipe, restore, hash-identical log (SC-M7-19 full)
@@ -136,8 +137,8 @@ M8-3b-3	m8-s3-clouds	lib	S	3	done	M8-3b-1,M8-3b-2	AWS binary event stream decode
 M8-3b-5a	m8-s3-clouds	lib	M	3	done	M8-3b-1,M8-3b-2	AWS profiles, static keys, credential_process, AWS CLI source, stored pair
 M8-3b-5b	m8-s3-clouds	lib	M	4	done	M8-3b-5a	AWS IAM Identity Center: cache file, refresh, write-back, portal credentials
 M8-3b-5c	m8-s3-clouds	lib	S	5	done	M8-3b-5b,M8-3b-7	One way to run a program for credentials: one limited run in auth/process.rs behind Env::run and Env::run_limited
-M8-3b-4	m8-s3-clouds	lib	M	6	open	M8-3b-2,M8-3b-3,M8-3a4	Bedrock Converse format, Claude via InvokeModel, base_model, URL labels
-M8-3b-6	m8-s3-clouds	lib	M	7	open	M8-3b-1,M8-3b-2,M8-3b-4	Google ADC authorized_user refresh and Vertex Claude and Gemini presets
+M8-3b-4	m8-s3-clouds	lib	M	6	done	M8-3b-2,M8-3b-3,M8-3a4	Bedrock Converse format, Claude via InvokeModel, base_model, URL labels
+M8-3b-6	m8-s3-clouds	lib	M	7	done	M8-3b-1,M8-3b-2,M8-3b-4	Google ADC authorized_user refresh and Vertex Claude and Gemini presets
 M8-3b-7	m8-s3-clouds	lib	S	3	done	M8-3b-2	Azure CLI token source and Azure OpenAI and Foundry presets
 M8-3b-8	m8-s3-clouds	app	M	13	open	M8-3b-4,M8-3b-5b,M8-3b-6,M8-3b-7,M8-3a7	App: cloud engine commands, Preferences fields, SC-M8-04 E2E, docs
 M8-3b-9	m8-s3-clouds	app	S	14	optional	M8-3b-8,M8-3c1	Optional: bedrock-mantle and Claude Platform on AWS presets with workspace field

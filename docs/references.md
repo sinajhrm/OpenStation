@@ -32,6 +32,14 @@
   - Log: decisions.md, "Reference log — user cell sample".
   - To re-check its RAPID: `rapid-core`'s `rapid_check` example with `--robotware 6.10.01` (progress.md, how to run).
 - **RWS:** the official ABB Developer Center Robot Web Services API reference. Build the mock server from real response shapes, and note in [decisions.md](decisions.md) which controller/RobotWare versions the fixtures represent.
+- **STEP (ISO 10303) for the CAD import:** the STEP Tools pages of the standard; the reader's facts and their quotations are logged in [decisions.md](decisions.md), entries "Exact-CAD STEP reader ... A35" and "STEP B-spline faces and assembly placements (ADR-010 follow-up)" (in "Round 8 of the completion plan"), and in [plan/m2-step.md](plan/m2-step.md) (Facts).
+  - Part 42 geometry schema (P42): `https://www.steptools.com/stds/smrl/data/resource_docs/geometric_and_topological_representation/sys/4_schema.htm`; topology schema: `.../sys/5_schema.htm`. Cite as `P42 4.5.n` / `P42 5.5.n`.
+  - Part 43 representation structures (P43): `https://www.steptools.com/stds/smrl/data/resource_docs/representation_structures/sys/4_schema.htm`. Cite as `P43 4.4.n`.
+  - ISO/TS 10303-1345 Annex F, assembly structure guide (G1345): `https://www.steptools.com/stds/smrl/data/modules/item_definition_structure/sys/f_guide.htm`. Cite as `G1345 F.n`.
+  - ISO/TS 10303-1027 contextual shape positioning: `https://www.steptools.com/stds/smrl/data/modules/contextual_shape_positioning/sys/4_info_reqs.htm`.
+  - Merged AP schema, entity pages (AIM): `https://www.steptools.com/stds/stp_aim/html/t_<entity>.html` (attribute orders; inherited attributes first, the Part 21 order of a simple instance). Cite as `AIM t_<entity>`.
+  - Part 21 exchange structure: only secondary sources so far (Wikipedia "ISO 10303-21"); what rests on them stays under A35.
+  - Real exporter files: NIST MBE PMI test files (`https://www.nist.gov/el/systems-integration-division-73400/mbe-pmi-validation-and-conformance-testing/download-free-cad`), "can be used without any restrictions", not committed while the user's answer is open. They show how exporters write files; they never define the standard.
 
 ## Policy
 

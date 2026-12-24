@@ -45,7 +45,7 @@ controller, and keep restorable backups. See `docs/charter.md` for scope.
     Snap) · Program (Synchronize to RAPID, **Reach check**, Run, Export .tar).
   - **Geometry**: Create (with **Export STL/OBJ**) · Modify · Snap ·
     **Measure** (the Measure tool, D).
-  - **Simulation**: Run · Check (**Reach check**, Tool collisions,
+  - **Simulation**: Run · Check (**Reach check**, **Collisions**,
     Optimize) · Trace and record.
   - **Controller**: Virtual controller · Execution · Transfer · Tools.
   - **Code**: Program · Edit · Transfer (Export, **Open module…**, **Save
@@ -115,7 +115,7 @@ controller, and keep restorable backups. See `docs/charter.md` for scope.
   from targets** (with optional **Sort by nearest neighbor**), bulk **Move
   speed / zone / MoveJ / MoveL**, and bulk **3D shape display mode** — all
   in one undo step. Without a backup the panel has
-  **Properties**, **Geometry** (make and place parts), **Program** (Paths, From edges, Optimize, RAPID), **Simulation** (run, tool collisions, last run) and **Robot** (jog); with one it has Properties, Geometry, Program (Paths, From edges, Optimize, RAPID, Backup), Simulation (Run, I/O), and Robot.
+  **Properties**, **Geometry** (make and place parts), **Program** (Paths, From edges, Optimize, RAPID), **Simulation** (run, collisions, last run) and **Robot** (jog); with one it has Properties, Geometry, Program (Paths, From edges, Optimize, RAPID, Backup), Simulation (Run, I/O), and Robot.
 - **Status bar**: the last message, what is selected, the tool and axes,
   and the snap steps.
 - **Selection bar & box selection**: the floating bar at the top of the
@@ -592,6 +592,13 @@ name=pEdge` puts `pEdge` on the midpoint of the plate edge nearest to
 (1550, -40). In a station, `target.snap` does not take `path=`: place the
 target, then add it with `path.add path=… target=…`.
 
+**Part files** (file commands):
+
+| Command | What it does |
+|---|---|
+| `import path=<file> [as=parts\|one]` | Imports a part file; a STEP assembly as one part per placed part (`parts`, the default) or as one part (`one`). One undo step. |
+| `import.check path=<file>` | What a part file holds, without importing it. |
+
 **Recent files** (file commands, beside `open`, `save` and `import`):
 
 | Command | What it does |
@@ -717,6 +724,43 @@ Notes on the providers:
   `az login`, then try again."; what the CLI printed is never shown, since
   it may hold a secret. These two providers have not been tried against a
   live Azure service yet.
+- **Amazon Bedrock.** Three ready-made providers reach Amazon Bedrock
+  (under *Add a provider*, after the other presets, or
+  `ai.provider.add preset=bedrock-claude`, `bedrock-claude-key` or
+  `bedrock-converse`). *Claude on Amazon Bedrock (AWS sign-in)* and
+  *Amazon Bedrock, any model (Converse)* sign every request with your AWS
+  keys: from the environment (`AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) or from your AWS profile
+  (`AWS_PROFILE`, else `default`). *Claude on Amazon Bedrock, API key*
+  uses an Amazon Bedrock API key instead (or the sign-in
+  `env:AWS_BEARER_TOKEN_BEDROCK` for the key in that variable). Each comes
+  with the example region `us-east-1`: put your own region in the address
+  and in the sign-in. As the model, give the inference profile id (for
+  example `global.anthropic.claude-opus-5-5`; most regions refuse a model
+  id without its prefix) or its ARN. Converse reaches every model on
+  Bedrock; for Claude the InvokeModel provider keeps Claude's own request
+  and answer form. OpenStation has not yet been tried against a live
+  Bedrock account.
+- **Google Cloud (Vertex AI).** Two ready-made providers reach Google
+  Cloud: *Claude on Google Cloud (Vertex AI)* and *Gemini on Google Cloud
+  (Vertex AI)* (`preset=vertex-claude`, `preset=vertex-gemini`). Both sign
+  in with Google's Application Default Credentials: run `gcloud auth
+  application-default login` once on this computer, and OpenStation reads
+  the file it leaves (`%APPDATA%\gcloud\application_default_credentials.json`
+  on Windows, `~/.config/gcloud/application_default_credentials.json` on
+  Linux and macOS, or the folder `CLOUDSDK_CONFIG` names; a file named by
+  `GOOGLE_APPLICATION_CREDENTIALS` comes first). OpenStation only reads
+  that file; it never changes it. If the file names a quota project,
+  requests are billed to it. Put your project in the address in place of
+  `my-project`, and your location in place of `global` if you use another
+  (`us`, `eu`, or a region such as `europe-west1`; regional locations
+  serve Claude Sonnet 4.6 and earlier only, and cost more than global). A
+  service-account key file is not read: use the sign-in
+  `helper:gcloud auth application-default print-access-token` instead.
+  When the sign-in has run out, OpenStation says to run `gcloud auth
+  application-default login` again. The Gemini provider's model id may
+  not be one your project lists: type the one it does. OpenStation has
+  not yet been tried against a live Google Cloud account.
 - A provider set up for OAuth sign-in shows "OAuth sign-in" in the
   provider list; signing in and out from the window comes later.
 
@@ -743,7 +787,9 @@ tab and click **Assistant**. It opens beside the other panels.
 | **Auto** | Changes go straight in, one undo step each. |
 
 In every mode, opening, saving, importing, a new station and the exports
-ask first. Undo takes back any change the assistant made.
+ask first. Each of them takes one file or folder: a list of several is
+refused, never joined into one name. Undo takes back any change the
+assistant made.
 
 **A declined request.** A provider can decline a request (a safety
 refusal). The panel then shows a notice with the provider's category ("no
@@ -882,7 +928,8 @@ The card says what changes (for example "4 targets move by (150.0,
 100.0, 40.0) mm"). Where things end up is drawn in the 3D view. A box on
 the card lets one application's changes through without asking until
 OpenStation closes. In every mode, opening, saving, importing, a new
-station and the exports ask first.
+station and the exports ask first, and each takes one file or folder (a
+list of several is refused, never joined into one name).
 
 **3. Add OpenStation to the application.** In Preferences, click it under
 *Add OpenStation to*:
@@ -1583,10 +1630,26 @@ robot, as for every configuration OpenStation writes.
         back to where it starts.
     - **Assemblies.** A STEP assembly is put together as the file
       describes it: each part at its place in its assembly (sub-assemblies
-      included), each in its own units. A part used several times is read
-      once. For now the whole assembly becomes one part in the station;
-      the import message says "N parts merged with their assembly
-      placements". What the import may tell you about an assembly:
+      included, through every level), each in its own units. A part used
+      several times is read once. OpenStation adds one part per placed
+      part, each where the assembly puts it and named after its CAD
+      product; a part used twice gets " 2" after its name ("SplinePlate",
+      "SplinePlate 2"), and a name the station already uses gets the next
+      free number (a second import of the same assembly brings
+      "SplinePlate 3" and "SplinePlate 4"). A file that holds one part
+      placed away from its own origin adds one part named after the file,
+      at that placement. Parts that are the same shape share one mesh. All
+      new parts are selected after the import, so Move, Display or Delete
+      acts on all of them; one **Undo** takes the whole import back. To
+      bring the file in as a single part instead, type `import
+      path=<file> as=one` in the Command line (the window's File ▸ Import
+      always adds one part per placed part); the import then notes that
+      its parts were merged. To see what a file
+      holds before importing it, type `import.check path=<file>`: it lists
+      the faces read, the faces left out and why, the notes, and each
+      placed part with its position (mm) and turn (degrees about X, Y, Z),
+      without changing the station. Parts kept in other files are not
+      read. What the import may tell you about an assembly:
       - "X has no placement in the file; shown at its assembly's origin":
         the file lists X as a part of the assembly but says nowhere where
         it goes.
@@ -1820,13 +1883,37 @@ robot, as for every configuration OpenStation writes.
   builds refuse instead of showing the wrong robot. If a station is linked
   to a controller backup whose robot differs, the station keeps its own
   robot and the status line says so.
-- **Export transfer package…** (File menu): asks for a folder and writes
-  `<module>_package/` in it, containing
-  `RAPID/TASK1/PROGMOD/<module>.mod` and `station.ostation` under a
-  SHA-256 manifest, so any later change to the files is detected and
-  named. Note: this is **not** a RobotWare `.backup` and cannot be
-  restored from a FlexPendant; loading the `.mod` onto a controller by
-  hand works, and direct transfer arrives with M6.
+- **Export transfer package…** (File menu; the command
+  `export.package path=<folder>`): asks for a folder and writes
+  `<module>_package/` in it. It works for a station and with a controller
+  backup open. The package holds:
+  - the program's RAPID modules in `RAPID/TASK1/PROGMOD/`, as a controller's
+    files hold them: CR LF line ends, ISO 8859-1 text. For a station this is
+    the program's RAPID code (the synchronized code, or the code generated
+    from the paths when you never synchronized); with a backup open, every
+    program module of the motion task with your unsaved edits, in the
+    backup's order. System modules are left out: they are part of the
+    controller's own system. The program must build first; a character
+    ISO 8859-1 cannot store is refused.
+  - `<module>.pgf`, the program file that lists the modules (for loading the
+    program by hand);
+  - `TRANSFER.txt`: `task: T_ROB1` (with a backup, its motion task), then one
+    `module: RAPID/TASK1/PROGMOD/<file>` line per module, in the order they
+    are loaded. Module file names may hold only letters, digits, `_`, `-`
+    and `.`, start with a letter, a digit or `_`, have at most 100
+    characters and end in `.mod`, `.modx`, `.sys` or `.pgf` (in any case);
+    another name is refused at export, by name;
+  - `station.ostation` (with a backup open it links the backup's folder, as
+    Save station does);
+  - `MANIFEST.sha256` and `PACKAGE.txt`: every file but the label is hashed,
+    so any later change is detected and named.
+
+  The folder must be new or empty; it is written in one step and appears
+  complete or not at all. This is **not** a RobotWare `.backup` and cannot
+  be restored from a FlexPendant. Sending it to a controller is the
+  controller connection's work (M6); that a real controller loads the
+  modules it lists is not verified yet. An AI client is asked before the
+  export in every mode, and gives one folder (a list of several is refused).
 
   Restoring a package is not offered in the window yet; OpenStation's
   backup library does it as follows. A package can be restored into a new or an empty folder. The
@@ -2414,11 +2501,24 @@ not built yet).
   **Until cleared** (where the tool went stays, run after run, until you
   click **Clear trace**). **Clear trace** removes what is drawn; the trace
   starts again from where the tool is.
-- **Tool collisions**: after a run, checks the tool's body — the line from
-  the flange to 5 mm short of the TCP (with tool0, a 50 mm stub) — against
-  every visible part, fixture and obstacle along the run, up to 2000
-  positions. Each hit lists its time, the object and the point; **Show**
-  moves playback there. The robot's arm is not checked.
+- **Collisions**: after a run, press **Collisions** (Simulation ribbon,
+  Check group, or the Check card in the Simulation tab; in an opened
+  backup, the card in the Run tab). OpenStation checks, in the background,
+  the robot's base, links and tool against each other and against every
+  visible part, fixture and obstacle, all the way between the run's
+  positions. The status bar shows its progress; **Cancel** there stops it
+  and keeps what it found up to that moment. Each row names the two
+  bodies, the time the contact begins and, when it ends, "until ... s";
+  **Show** moves the playback to that moment.
+  - The shapes checked are the drawn ones (OpenStation's approximations,
+    not ABB CAD). The tool's last 5 mm before the TCP are left out, and
+    without a tool a thin 50 mm stub on the flange stands for one.
+  - In a backup the station's mounted tool is checked, not the tooldata
+    each move names, and the robot stands where the station places it.
+  - Hidden objects are not checked. Pairs next to each other on the arm,
+    and robot pairs whose shapes touch at the all-zero pose, are left out.
+  - The check runs from the window only for now: there is no command for
+    it in the Command line, scripts or AI clients yet.
 - **Measure** (D, Geometry ▸ Measure, right-click ▸ Measure): distances,
   chains, angles, holes, points, frames and clearances in any frame and
   unit — see [Measuring](#measuring-d).
