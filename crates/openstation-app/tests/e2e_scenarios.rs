@@ -6939,3 +6939,271 @@ fn sc_m2_23_circle_snap_on_a_rotated_assembly_instance() {
     let tool_z = DQuat::from_xyzw(x, y, z, w) * DVec3::Z;
     assert!((tool_z - DVec3::NEG_Z).length() < 1e-12, "{tool_z}");
 }
+
+// ---- SC-M2-20: a generated million-triangle glTF (structural half) -------
+
+/// `(triangle, t, u, v)` with `t`, `u`, `v` as their bit patterns, so two
+/// hits computed in this run compare exactly.
+type HitBits = (usize, [u64; 3]);
+
+/// The nearest hit of `ray` (in the mesh's frame) by testing every triangle
+/// in index order and keeping the first strict minimum `t`: the brute-force
+/// loop the pick tree must agree with, written out here rather than taken
+/// from the pick code.
+fn brute_force_hit(
+    ray: viewport::camera::Ray,
+    mesh: &station_model::mesh::Mesh,
+) -> Option<HitBits> {
+    let mut best: Option<(usize, f64, f64, f64)> = None;
+    for i in 0..mesh.triangle_count() {
+        let Some([a, b, c]) = mesh.triangle(i) else {
+            continue;
+        };
+        let Some((t, u, v)) =
+            viewport::pick::ray_triangle(ray, a.as_dvec3(), b.as_dvec3(), c.as_dvec3())
+        else {
+            continue;
+        };
+        if best.is_none_or(|(_, bt, _, _)| t < bt) {
+            best = Some((i, t, u, v));
+        }
+    }
+    best.map(|(i, t, u, v)| (i, [t, u, v].map(f64::to_bits)))
+}
+
+/// A pick's mesh hit as [`HitBits`]: `u` and `v` are the barycentric
+/// weights of the triangle's second and third corners.
+fn mesh_hit_bits(hit: viewport::pick::MeshHit) -> HitBits {
+    let w = hit.barycentric;
+    (hit.triangle, [hit.t, w.y, w.z].map(f64::to_bits))
+}
+
+/// Wait until the import's background prewarm has built the mesh's pick
+/// tree and edge list, without asking for either (asking would build it on
+/// this thread). The bound only stops a hang; nothing is timed.
+fn wait_for_prewarm(mesh: &station_model::mesh::Mesh, what: &str) {
+    let start = std::time::Instant::now();
+    while mesh.bvh_if_built().is_none() || mesh.display_edges_if_built().is_none() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(120),
+            "{what}: no pick tree and edge list 120 s after the import (no background prewarm?)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// SC-M2-20, the structural half: the generated torus, indexed and not,
+/// imported as the window imports it, with its counts, bounds, cached edges
+/// and picks through the camera equal to the brute-force loop. The window
+/// half (load time and frame intervals with vsync off) is `--perf-check`,
+/// run by the launcher's `perf` on a real GPU: timing is never asserted in
+/// `cargo test` (docs/decisions.md, package M2-b5).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sc_m2_20_generated_gltf_imports_with_caches_and_fast_picks() {
+    use glam::{DVec2, DVec3};
+    use openstation_app::i18n::{WorkText as W, tw};
+    use openstation_app::state::{ImportAs, read_part_timed};
+    use viewport::camera::{Ray, ViewPreset};
+    use viewport::pick::{BVH_PICK_MIN_TRIANGLES, ray_mesh};
+
+    let dir = scratch("sc-m2-20");
+    // The cargo-test size: 20 000 triangles asked for gives n = 100, a
+    // multiple of 4, so the torus has vertices on its extremes.
+    let n = station_model::gltf_sample::torus_n_for(20_000);
+    assert_eq!(n, 100);
+    let triangles = 2 * (n as usize).pow(2);
+    let vertices = (n as usize).pow(2);
+    assert!(
+        triangles > BVH_PICK_MIN_TRIANGLES,
+        "the pick must use the tree"
+    );
+    // Per model: its positions as sorted bit patterns, and the hit of the
+    // camera pick, so the two files can be compared with each other.
+    let mut seen: Vec<(Vec<[u32; 3]>, HitBits)> = Vec::new();
+
+    for (indexed, name) in [(true, "torus"), (false, "torus_soup")] {
+        let mut app = AppAutomation::new(AppState::demo());
+        // The robot turned away, so nothing of it stands above the ring.
+        app.state.set_robot_joint(0, -std::f64::consts::FRAC_PI_2);
+
+        // GIVEN perf.model writes the torus .glb into a temporary folder.
+        let path = dir.join(format!("{name}.glb"));
+        engine(
+            &mut app,
+            &format!(
+                "perf.model file=\"{}\" triangles=20000 indexed={indexed}",
+                path.display()
+            ),
+        )
+        .unwrap();
+
+        // WHEN it is imported through the window's import path: read as the
+        // background task reads it, then added on the window's side.
+        let (read, _phases) = read_part_timed(&path);
+        let part = app
+            .state
+            .add_read_part(&path, read.unwrap(), ImportAs::Parts)
+            .unwrap();
+        assert_eq!(part.ids, [part.id], "{name}: one part");
+        assert_eq!(part.triangles, triangles, "{name}");
+        let mesh_id = app.state.station.object(part.id).unwrap().mesh.unwrap();
+        let mesh = app.state.station.mesh_arc(mesh_id).unwrap();
+        // AND the background prewarm the import started has finished.
+        wait_for_prewarm(&mesh, name);
+
+        // THEN 2n² triangles and n² vertices, also for the unindexed file
+        // (three vertices per triangle in the file, welded on import).
+        assert_eq!(mesh.triangle_count(), triangles, "{name}");
+        assert_eq!(mesh.positions().len(), vertices, "{name}: n² vertices");
+        // Display edges from the cache: a closed torus has E = 1.5 T.
+        let edges = mesh.display_edges();
+        assert_eq!(
+            2 * edges.len(),
+            3 * triangles,
+            "{name}: 1.5 edges per triangle"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&edges, mesh.display_edges_if_built().unwrap()),
+            "{name}: the edges come from the prewarmed cache"
+        );
+        // World bounds: ±(R + r) = ±500 mm in X and Y, ±r = ±100 mm in Z.
+        let b = app.state.station.world_bounds(part.id).unwrap();
+        for (got, want) in [
+            (b.min.x, -500.0),
+            (b.max.x, 500.0),
+            (b.min.y, -500.0),
+            (b.max.y, 500.0),
+            (b.min.z, -100.0),
+            (b.max.z, 100.0),
+        ] {
+            assert!((f64::from(got) - want).abs() <= 1e-3, "{name}: {b:?}");
+        }
+
+        // WHEN a pick is made through the camera at the top of the ring.
+        let size = DVec2::new(1280.0, 800.0);
+        app.state.camera.set_preset(ViewPreset::Top);
+        app.state.camera.fit(b, size.x / size.y);
+        // Above the tube's top at (0, 400, 100), a little off its vertex.
+        let aim = DVec3::new(7.0, 403.0, 100.0);
+        let pixel = app.state.camera.project(aim, size).unwrap();
+        let hit = app.state.hit_at(pixel, size).unwrap();
+        assert_eq!(hit.object, part.id, "{name}: the pick lands on the torus");
+        // The hit is on the ring's upper side, on the torus: its distance
+        // from the tube's centre circle is r = 100 mm less at most the
+        // facets' sag, (R + r)(1 - cos(π/n)) ≈ 0.25 mm for n = 100.
+        let p = hit.point;
+        let from_centre_circle = DVec2::new(p.truncate().length() - 400.0, p.z).length();
+        assert!(
+            (from_centre_circle - 100.0).abs() < 0.3 && p.z > 99.0,
+            "{name}: {p}"
+        );
+        assert!(
+            (p.truncate() - aim.truncate()).length() < 1.0,
+            "{name}: {p}"
+        );
+        // THEN it is the brute-force loop's hit: the same triangle, t, u, v.
+        let world = app.state.station.world_pose(part.id).unwrap();
+        let to_local = |ray: Ray| {
+            let inv = world.inverse();
+            Ray {
+                origin: inv.transform_point(ray.origin),
+                dir: inv.rotation * ray.dir,
+            }
+        };
+        let ray = to_local(app.state.camera.ray_through(pixel, size).unwrap());
+        let picked = mesh_hit_bits(hit.local);
+        assert_eq!(Some(picked), brute_force_hit(ray, &mesh), "{name}");
+
+        // AND more picks through the camera, each the tree's answer against
+        // the brute-force loop's (hits and misses alike): a grid over the
+        // whole view, and pixels aimed at triangles on the ring's upper
+        // side (at a corner, where triangles meet, at an edge's middle and
+        // inside), so most comparisons are between hits.
+        let mut pixels: Vec<DVec2> = Vec::new();
+        for i in 0..=16 {
+            for j in 0..=10 {
+                pixels.push(DVec2::new(
+                    size.x * f64::from(i) / 16.0,
+                    size.y * f64::from(j) / 10.0,
+                ));
+            }
+        }
+        let grid = pixels.len();
+        let mut k = 0;
+        while pixels.len() < grid + 96 {
+            let tri = (k * 2087) % triangles;
+            k += 1;
+            let [a, b, c] = mesh
+                .triangle(tri)
+                .unwrap()
+                .map(|q| world.transform_point(q.as_dvec3()));
+            if (a + b + c).z / 3.0 < 30.0 {
+                continue; // the lower side or the outer and inner rims
+            }
+            let at = match pixels.len() % 3 {
+                0 => a,
+                1 => (a + b) * 0.5,
+                _ => (a + b + c) / 3.0,
+            };
+            pixels.push(app.state.camera.project(at, size).unwrap());
+        }
+        // The prewarmed tree itself is queried too, so the comparison goes
+        // through the tree even if `ray_mesh` stopped using it (that it
+        // does use it is pinned by `viewport::pick::tests`, which checks a
+        // fresh mesh holds a tree after a pick).
+        let bvh = std::sync::Arc::clone(mesh.bvh_if_built().unwrap());
+        let tree_query = |ray: Ray| -> Option<HitBits> {
+            bvh.ray_nearest(ray.origin, ray.dir, |i| {
+                let [a, b, c] = mesh.triangle(i as usize)?;
+                viewport::pick::ray_triangle(ray, a.as_dvec3(), b.as_dvec3(), c.as_dvec3())
+            })
+            .map(|(i, t, u, v)| (i as usize, [t, u, v].map(f64::to_bits)))
+        };
+        assert_eq!(Some(picked), tree_query(ray), "{name}: the tree's query");
+        let mut aimed_hits = 0;
+        for (index, &p) in pixels.iter().enumerate() {
+            let ray = to_local(app.state.camera.ray_through(p, size).unwrap());
+            let brute = brute_force_hit(ray, &mesh);
+            let tree = ray_mesh(ray, &mesh).map(mesh_hit_bits);
+            assert_eq!(tree, brute, "{name}: pixel {p}");
+            assert_eq!(
+                tree_query(ray),
+                brute,
+                "{name}: the tree's query, pixel {p}"
+            );
+            if index >= grid {
+                aimed_hits += usize::from(tree.is_some());
+            }
+        }
+        assert!(
+            aimed_hits >= 90,
+            "{name}: {aimed_hits} of 96 aimed rays hit"
+        );
+
+        // AND perf.orbit without a window refuses and asks for nothing.
+        assert_eq!(
+            engine(&mut app, "perf.orbit").err().as_deref(),
+            Some(tw(W::PerfOrbitNeedsWindow))
+        );
+        assert!(app.perf_request.is_none(), "{name}");
+
+        let mut bits: Vec<[u32; 3]> = mesh
+            .positions()
+            .iter()
+            .map(|p| p.to_array().map(f32::to_bits))
+            .collect();
+        bits.sort_unstable();
+        seen.push((bits, picked));
+    }
+
+    // The welded file holds exactly the indexed file's vertices, bit for
+    // bit, and the same pick finds the same triangle at the same t, u, v
+    // (the weld keeps the triangles in file order).
+    let [(indexed_bits, indexed_hit), (soup_bits, soup_hit)] = &seen[..] else {
+        panic!("two models expected, got {}", seen.len());
+    };
+    assert!(indexed_bits == soup_bits, "the welded vertices differ");
+    assert_eq!(indexed_hit, soup_hit);
+    let _ = std::fs::remove_dir_all(&dir);
+}

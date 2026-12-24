@@ -11,6 +11,8 @@
 - M1 parse budget: 5,000-line RAPID module under 100 ms on CI hardware.
 - `criterion` benchmarks with a 20% regression gate.
 
+How the 1M-triangle budget runs: `openstation.cmd perf` (`./openstation.sh perf`) builds the optimized program and runs `--perf-check` for a generated torus of 1,002,528 triangles, indexed and unindexed; it fails a load of 5 s or more, a p95 frame interval above 16.7 ms in any display mode (vsync off for the run), and an empty-scene floor near a refresh period ("capped"). It needs a real GPU on an unshared machine, so it is run on the development PC and its result is quoted with the adapter line in progress.md; it is not a CI step (testing.md, "3D view speed and load time").
+
 How the parse budget and the gate run: CI's `bench` job (`.github/workflows/ci.yml`, ubuntu-latest, on pull requests and pushes to `main`) benchmarks the base commit with `--save-baseline base` and the new commit with `--baseline base` on the same runner, then `cargo run --release -p rapid-core --example bench_gate -- <target dir>/criterion` fails when the lower bound of the 95 % confidence interval of the change in mean parse time is above +20 % (criterion itself exits 0 on a regression). `cargo run --release -p rapid-core --example parse_budget` then times 30 parses of the generated module and fails when the median is not under 100 ms; it takes its own times and runs the same way on a developer's computer. The comparison is skipped (and said so in the job summary) when there is no base commit, the base has no parse benchmark, or the generated module (`benches/gen_module.rs`) differs between the two commits.
 
 ## Packaging (from M4 onward)

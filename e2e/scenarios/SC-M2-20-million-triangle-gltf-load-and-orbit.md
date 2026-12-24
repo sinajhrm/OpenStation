@@ -2,7 +2,7 @@
 
 **Milestone:** M2 (Acceptance 1: "A ≥1M-triangle glTF loads in under 5 s and orbits smoothly at 60 fps (budgets in quality.md)"; docs/quality.md: "60 fps viewport at 1M triangles")
 **Brief:** [docs/plan/m2-perf.md](../../docs/plan/m2-perf.md), packages M2-b1 .. M2-b6
-**Status:** written by M2-b1 (the perf harness). The structural half grows with M2-b2 .. M2-b5 (caches, BVH pick, welding); the window half is `openstation.cmd perf` / `openstation.sh perf` and is judged in M2-b5.
+**Status:** written by M2-b1 (the perf harness), structural half completed by M2-b5 (the E2E test below). The window half is `openstation.cmd perf` / `openstation.sh perf`; its figures are taken at integration on the development PC and quoted in docs/progress.md. The M2 performance box stays open until both models pass that run and the question of what "60 fps" is judged on (docs/plan/m2-perf.md, question 1) is answered. The station-load step is added by M2-b6.
 **Tags:** M2 perf import
 
 ## User goal
@@ -16,7 +16,7 @@ A large mesh (about a million triangles) opens in a few seconds and the 3D view 
 SCENARIO SC-M2-20: A generated million-triangle glTF loads and orbits within budget
   GIVEN  perf.model writes a torus .glb to a temp dir (cargo test: triangles=20000 → n=100,
          indexed and unindexed; perf check: triangles=1000000 → n=708, 1,002,528 triangles)
-  WHEN   it is imported through the import path the window uses (read_part + add_read_part),
+  WHEN   it is imported through the import path the window uses (read_part_timed + add_read_part),
          the background prewarm has finished, a pick is made through the camera at the torus,
          and (window half) `--perf-check` orbits it in every display mode with scripted pointer drags
   THEN   triangles = 2n² and vertices = n² for both files (the unindexed one welded),
@@ -29,12 +29,17 @@ SCENARIO SC-M2-20: A generated million-triangle glTF loads and orbits within bud
   TAGS:  M2 perf import
 ```
 
-## What is automated, and where (as of M2-b1)
+## What is automated, and where (as of M2-b5)
 
 Runs in `cargo test`, in CI on Windows, Linux and macOS (no timing is asserted anywhere in `cargo test`):
 
 | Step | Test |
 |---|---|
+| **The scenario end to end** (n = 100, indexed and unindexed): `perf.model` writes the file; it is read with `read_part_timed` and added with `add_read_part`, as the window's background import does; the background prewarm the import starts builds the pick tree and the edge list (the test waits for them without asking for either); `2n²` triangles and `n²` vertices for both files; display edges = 1.5 × triangles, served from the prewarmed cache; world bounds ±500 / ±500 / ±100 mm to 1e-3 mm; a pick through the camera (top view, the window's `hit_at`) lands on the torus's upper side and equals the brute-force loop over every triangle, written out in the test, in triangle, t, u and v (compared exactly: both computed in the same run); the same for a grid of 187 pixels over the view and 96 pixels aimed at corners, edge middles and insides of triangles, each through `ray_mesh` and through the prewarmed tree's own query (`Bvh::ray_nearest`), so the comparison goes through the tree whatever `ray_mesh` does (that `ray_mesh` uses the tree above `BVH_PICK_MIN_TRIANGLES` is pinned by `viewport::pick::tests::large_mesh_pick_matches_linear`, which finds a tree on a fresh mesh after its picks); `perf.orbit` without a window refuses and asks for nothing; the welded file has exactly the indexed file's vertices and the same pick gives the same hit in both | `tests/e2e_scenarios.rs::sc_m2_20_generated_gltf_imports_with_caches_and_fast_picks` |
+| The exact weld of unindexed glTF primitives (first-occurrence order, bit-identical coordinates) | `station_model::import::tests::gltf_unindexed_is_welded_exactly` and its neighbours |
+| Cached bounds and display edges; sort-based unique edges equal the old hash-set version | `station_model::mesh::tests::bounds_are_cached_and_equal_a_full_scan`, `unique_edges_match_the_hashset_reference` |
+| The tree's ray query equals the brute-force loop on random triangle soups; a 20 000-triangle torus picked through `ray_mesh` equals the linear loop for 1 000 rays | `station_model::bvh::tests::ray_nearest_equals_brute_force`, `viewport::pick::tests::large_mesh_pick_matches_linear` |
+| A large mesh's tree is built in the background after an import and a station load | `state::tests::prewarm_in_background_builds_the_bvh`, `station_load_prewarms_every_large_mesh` |
 | The generator: `2n²` triangles and `n²` vertices through the glTF import, bounds ±500 / ±100 mm to 1e-3 (n = 52 and 100) | `station_model::gltf_sample::tests::torus_glb_imports_with_exact_counts` |
 | The unindexed file has three positions per triangle and the same `f32` values as the indexed one | `gltf_sample::tests::torus_glb_unindexed_has_three_vertices_per_triangle_before_weld` |
 | Same bytes every time; `n` rounds up to a multiple of 4 (1 000 000 → 708, 20 000 → 100, 8 → 4) | `gltf_sample::tests::torus_glb_is_deterministic`, `torus_n_for_rounds_up_to_a_multiple_of_four` |
@@ -47,7 +52,7 @@ Runs in `cargo test`, in CI on Windows, Linux and macOS (no timing is asserted a
 | Stage logic: floor first, then each mode; skip, count, release | `ui::perfrun::tests::a_run_counts_each_stage_after_the_skipped_frames` |
 | Nearest-rank percentiles, the capped floor, the JSON summary | `perf::tests::percentiles_of_known_series`, `capped_floor_is_detected`, `stats_json_has_every_mode_and_the_context` |
 
-Still to come (named in the brief): the weld of unindexed files (M2-b3), display edges = 1.5 × triangles from the cached edges and the BVH pick equal to the brute-force loop (M2-b2), and the E2E test `tests/e2e_scenarios.rs::sc_m2_20_generated_gltf_imports_with_caches_and_fast_picks` (M2-b5); the station-load step (M2-b6).
+Still to come (named in the brief): the station-load step (M2-b6).
 
 ## The window half
 
