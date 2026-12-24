@@ -14,13 +14,23 @@
 //! came from a cache that can give a fresh one ([`auth::forget`]), it is
 //! dropped and the request is signed and sent once more, without counting
 //! as a retry; a key the user keeps or sets is never tried again.
+//!
+//! A fallback chain ([`Client::turn_chain`]) sits above all that: when a
+//! provider still cannot answer after its own retries, or its model
+//! declines, the next model of the chain is asked with the same
+//! conversation ([`FallbackReason`] says when). Each entry is one
+//! [`Client::turn`] with its own sign-in; the chain adds no retry and no
+//! sign-in of its own.
 
 use crate::auth::{self, AuthCtx, Env};
-use crate::chat::{ChatRequest, Event, Limit, RateLimits, Turn};
+use crate::chat::{
+    Attempt, AttemptOutcome, ChatRequest, Event, Limit, RateLimits, Stop, Turn, Usage,
+};
 use crate::eventstream::Frames;
 use crate::http::{HttpError, Transport};
 use crate::providers::{self, Auth, Provider};
 use crate::secrets::{Helpers, SecretStore};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -185,6 +195,221 @@ fn quota(body: &[u8]) -> bool {
     .any(|k| t.contains(k))
 }
 
+/// How Anthropic's error for an account's own spending limit begins: "HTTP
+/// 400 with error type `invalid_request_error`. The message starts with
+/// `You have reached your specified API usage limits`" (Anthropic's rate
+/// limits page, read 2026-12-23 for the M8 stage 2 brief).
+const OWN_USAGE_LIMIT: &str = "You have reached your specified API usage limits";
+
+/// Why a turn moves on to the next model of a fallback chain
+/// ([`Client::turn_chain`]). Errors count only once the provider's own
+/// retries are spent and nothing of the answer was shown; a decline counts
+/// even after its words were shown (they are not an answer).
+///
+/// Never a reason: other 400s, 401, 403 and the other statuses (setup
+/// errors a fallback would hide), a failed sign-in, Stop, an unreadable
+/// address or a system without HTTPS, and a decline of the categories
+/// `reasoning_extraction` or `general_harms`. Rules and sources:
+/// docs/decisions.md, package M8-2a4a.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackReason {
+    /// Rate limited (429, a ramp limit included).
+    RateLimited,
+    /// Out of credit or over a spending limit: a 429 about money (a spend
+    /// cap's `enforced_spend_limit_reached`, `insufficient_quota`, …), or
+    /// Anthropic's 400 for the account's own usage limit. Only another
+    /// provider can help.
+    Quota {
+        /// The HTTP status.
+        code: u16,
+    },
+    /// Overloaded or a server error (500, 502, 503, 504, 529), or an
+    /// "overloaded" error inside the stream (`None`).
+    Overloaded {
+        /// The HTTP status, when it came as one.
+        code: Option<u16>,
+    },
+    /// The provider could not be reached (no connection, a dropped one, a
+    /// time-out). Only another provider can help.
+    Network,
+    /// 404: the provider has no such model (or no such address).
+    NotFound,
+    /// The model declined.
+    Refused {
+        /// The provider's category, when it named one.
+        category: Option<String>,
+    },
+}
+
+impl FallbackReason {
+    /// Only a different provider can help: the same account or server
+    /// would fail the same way with any model.
+    #[must_use]
+    pub fn other_provider_only(&self) -> bool {
+        matches!(self, Self::Quota { .. } | Self::Network)
+    }
+
+    /// The reason in words, after the model's name: "was overloaded (HTTP
+    /// 529)".
+    #[must_use]
+    pub fn words(&self) -> String {
+        match self {
+            Self::RateLimited => "was rate limited (HTTP 429)".to_owned(),
+            Self::Quota { code } => {
+                format!("is out of credit or over its spending limit (HTTP {code})")
+            }
+            Self::Overloaded { code: Some(c) } => format!("was overloaded (HTTP {c})"),
+            Self::Overloaded { code: None } => {
+                "broke off (overloaded or a server error in the stream)".to_owned()
+            }
+            Self::Network => "could not be reached".to_owned(),
+            Self::NotFound => "was not found (HTTP 404)".to_owned(),
+            Self::Refused { category } => format!(
+                "declined ({})",
+                category.as_deref().unwrap_or("no category")
+            ),
+        }
+    }
+
+    /// The reason a declined turn gives to ask the next model; `None` when
+    /// the turn was not declined, or when no other model may be asked:
+    /// `reasoning_extraction` ("A `reasoning_extraction` refusal takes the
+    /// first option only": remove or rephrase the declined turn) and
+    /// `general_harms` (Anthropic's own fallback "never retries a
+    /// `general_harms` or `reasoning_extraction` refusal" on its 5.6
+    /// models, and OpenStation does not route around that). Sources:
+    /// Anthropic's refusal reference and server-side fallback pages, read
+    /// 2026-12-23 for the M8 stage 2 brief.
+    #[must_use]
+    pub fn of_refusal(stop: &Stop) -> Option<Self> {
+        let Stop::Refusal { category, .. } = stop else {
+            return None;
+        };
+        match category.as_deref() {
+            Some("reasoning_extraction" | "general_harms") => None,
+            _ => Some(Self::Refused {
+                category: category.clone(),
+            }),
+        }
+    }
+
+    /// The reason a provider's error answer gives, from its status, its
+    /// body and the message read from it.
+    fn of_status(code: u16, body: &[u8], message: &str) -> Option<Self> {
+        match code {
+            429 if quota(body) => Some(Self::Quota { code }),
+            429 => Some(Self::RateLimited),
+            400 if message.trim_start().starts_with(OWN_USAGE_LIMIT) => Some(Self::Quota { code }),
+            404 => Some(Self::NotFound),
+            500 | 502 | 503 | 504 | 529 => Some(Self::Overloaded { code: Some(code) }),
+            _ => None,
+        }
+    }
+}
+
+/// The words of a switch to the next model: "claude-opus-5-5 (anthropic)
+/// was overloaded (HTTP 529); asking gpt-6.2-sol (openai) instead".
+/// `from` and `to` are (provider id, model), as [`Event::Fallback`] has
+/// them.
+#[must_use]
+pub fn fallback_words(from: &(String, String), to: &(String, String), reason: &str) -> String {
+    format!(
+        "{} ({}) {reason}; asking {} ({}) instead",
+        from.1, from.0, to.1, to.0
+    )
+}
+
+/// A turn of one provider that failed, and whether the chain may go on.
+struct Failed {
+    error: TurnError,
+    reason: Option<FallbackReason>,
+}
+
+impl Failed {
+    /// A failure that ends the chain.
+    fn end(error: TurnError) -> Self {
+        Self {
+            error,
+            reason: None,
+        }
+    }
+}
+
+/// An entry of a fallback chain may be asked: not asked already for the
+/// same model, and its provider (or, for an unreachable one, its address)
+/// not left out.
+fn may_ask(
+    p: &Provider,
+    tried: &[(String, String)],
+    ruled_out: &[(String, Option<String>)],
+) -> bool {
+    !tried.iter().any(|(id, m)| *id == p.id && *m == p.model)
+        && !ruled_out
+            .iter()
+            .any(|(id, url)| *id == p.id || url.as_deref() == Some(p.base_url.as_str()))
+}
+
+/// `turn` with the attempts of the entries asked before it in front of its
+/// own.
+fn after(mut earlier: Vec<Attempt>, mut turn: Turn) -> Turn {
+    earlier.append(&mut turn.attempts);
+    turn.attempts = earlier;
+    turn
+}
+
+/// The end of a fallback chain in which no entry answered: Stop stays a
+/// stop; else the last decline (its words were shown and it carries tokens
+/// to bill), with every attempt and the last error as a notice; else the
+/// last error.
+fn chain_end(
+    error: Option<TurnError>,
+    declined: Option<Turn>,
+    attempts: Vec<Attempt>,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Turn, TurnError> {
+    if error == Some(TurnError::Cancelled) {
+        return Err(TurnError::Cancelled);
+    }
+    match (declined, error) {
+        (Some(mut turn), error) => {
+            if let Some(e) = error {
+                on_event(Event::Notice(format!(
+                    "the next model could not answer either: {e}"
+                )));
+            }
+            turn.attempts = attempts;
+            Ok(turn)
+        }
+        (None, Some(e)) => Err(e),
+        (None, None) => Err(TurnError::Stream(
+            "no model of the fallback chain answered".to_owned(),
+        )),
+    }
+}
+
+/// What a failed entry leaves out for the rest of a fallback chain: out of
+/// credit its provider id, unreachable its id and its address too (another
+/// id at the same address cannot be reached either); `None` for the other
+/// reasons.
+fn ruled_out_by(reason: &FallbackReason, p: &Provider) -> Option<(String, Option<String>)> {
+    match reason {
+        FallbackReason::Network => Some((p.id.clone(), Some(p.base_url.clone()))),
+        FallbackReason::Quota { .. } => Some((p.id.clone(), None)),
+        _ => None,
+    }
+}
+
+/// The wait before retry `attempt` (from 0) when the provider asks for
+/// none: 1, 2, 4, 8 s. A unit test may turn it off for its own thread
+/// (`tests::no_backoff`) to script dropped connections without waiting.
+fn backoff(attempt: u32) -> Duration {
+    #[cfg(test)]
+    if tests::NO_BACKOFF.with(std::cell::Cell::get) {
+        return Duration::ZERO;
+    }
+    Duration::from_secs(1 << attempt.min(5))
+}
+
 /// Wait, stopping early when cancelled. `false` when cancelled.
 fn wait(d: Duration, cancel: &AtomicBool) -> bool {
     let step = Duration::from_millis(50);
@@ -251,6 +476,150 @@ impl Client<'_> {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Turn, TurnError> {
+        self.turn_of(p, framing, req, cancel, on_event)
+            .map_err(|f| f.error)
+    }
+
+    /// Run one turn on the first provider of `chain` that answers: the
+    /// first entry is the primary, the others its fallbacks in order (each
+    /// with its own model, output limit and effort; the primary as `req`
+    /// asks). The next entry is asked, with the same conversation, only
+    /// for a [`FallbackReason`]; for out of credit and for an unreachable
+    /// provider, only an entry of another provider (and, when unreachable,
+    /// at another address). An entry already asked for the same model is
+    /// not asked again.
+    ///
+    /// A decline on a request that carried Anthropic's server-side
+    /// fallbacks was already retried by the server: the chain goes on only
+    /// when the decline recommends a model (the server's fallback model
+    /// was rate limited or overloaded), and asks that model on the same
+    /// provider first.
+    ///
+    /// Each switch sends [`Event::Fallback`], then an [`Event::Notice`]
+    /// with its words. The turn returned carries every entry's attempts in
+    /// order (a failed entry as a [`AttemptOutcome::Failed`] attempt with
+    /// no tokens). When no entry answers, the last decline is returned as
+    /// it came (its words stay, the caller keeps it out of the
+    /// conversation), else the last error.
+    ///
+    /// # Errors
+    /// See [`TurnError`]; an empty chain is a [`TurnError::SignIn`].
+    pub fn turn_chain(
+        &self,
+        chain: &[Provider],
+        req: &ChatRequest<'_>,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Turn, TurnError> {
+        let mut queue: VecDeque<Provider> = chain.iter().cloned().collect();
+        let Some(mut p) = queue.pop_front() else {
+            return Err(TurnError::SignIn(
+                "no provider is set up for the assistant".to_owned(),
+            ));
+        };
+        let mut primary = true;
+        // (provider id, model) already asked.
+        let mut tried: Vec<(String, String)> = Vec::new();
+        // Providers left out for the rest of the chain: the id, and for an
+        // unreachable one its address too.
+        let mut ruled_out: Vec<(String, Option<String>)> = Vec::new();
+        // Every attempt so far, in order.
+        let mut attempts: Vec<Attempt> = Vec::new();
+        let mut declined: Option<Turn> = None;
+        loop {
+            let entry_req = if primary {
+                *req
+            } else {
+                ChatRequest {
+                    model: &p.model,
+                    max_output: p.max_output,
+                    effort: p.effort,
+                    ..*req
+                }
+            };
+            let model = entry_req.model.to_owned();
+            tried.push((p.id.clone(), model.clone()));
+            // The reason to go on, and the error when this entry failed
+            // (`None`: it declined).
+            let answered = self.turn_of(
+                &p,
+                providers::framing(&p),
+                &entry_req,
+                cancel,
+                &mut *on_event,
+            );
+            let (reason, error) = match answered {
+                Ok(turn) => {
+                    let Some(reason) = FallbackReason::of_refusal(&turn.stop) else {
+                        return Ok(after(attempts, turn));
+                    };
+                    if providers::anthropic::server_fallbacks(&p, &model) {
+                        // The server already tried its recommended model.
+                        let recommended = match &turn.stop {
+                            Stop::Refusal {
+                                recommended: Some(m),
+                                ..
+                            } if !m.trim().is_empty() => m.trim().to_owned(),
+                            _ => return Ok(after(attempts, turn)),
+                        };
+                        queue.push_front(Provider {
+                            model: recommended,
+                            ..p.clone()
+                        });
+                    }
+                    attempts.extend(turn.attempts.iter().cloned());
+                    declined = Some(turn);
+                    (reason, None)
+                }
+                Err(f) => match f.reason {
+                    Some(reason) => {
+                        attempts.push(Attempt {
+                            provider: p.id.clone(),
+                            model: model.clone(),
+                            usage: Usage::default(),
+                            outcome: AttemptOutcome::Failed,
+                        });
+                        ruled_out.extend(ruled_out_by(&reason, &p));
+                        (reason, Some(f.error))
+                    }
+                    None => return chain_end(Some(f.error), declined, attempts, on_event),
+                },
+            };
+            let next = loop {
+                match queue.pop_front() {
+                    None => break None,
+                    Some(n) if may_ask(&n, &tried, &ruled_out) => break Some(n),
+                    Some(_) => {}
+                }
+            };
+            let Some(next) = next else {
+                return chain_end(error, declined, attempts, on_event);
+            };
+            let from = (p.id.clone(), model);
+            let to = (next.id.clone(), next.model.clone());
+            let words = reason.words();
+            let notice = fallback_words(&from, &to, &words);
+            on_event(Event::Fallback {
+                from,
+                to,
+                reason: words,
+            });
+            on_event(Event::Notice(notice));
+            p = next;
+            primary = false;
+        }
+    }
+
+    /// One turn of one provider, with its retries and its one sign-in
+    /// again; a failure says whether a fallback chain may go on.
+    fn turn_of(
+        &self,
+        p: &Provider,
+        framing: Framing,
+        req: &ChatRequest<'_>,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Turn, Failed> {
         let mut attempt = 0;
         let mut signed_in_again = false;
         loop {
@@ -258,11 +627,11 @@ impl Client<'_> {
             // A sign-in source that runs a program (the Azure CLI) gives up
             // when Stop is pressed: that is a stop, not a sign-in failure.
             auth::apply(p, &mut http, &self.auth_ctx(cancel)).map_err(|e| {
-                if cancel.load(Ordering::Relaxed) {
+                Failed::end(if cancel.load(Ordering::Relaxed) {
                     TurnError::Cancelled
                 } else {
                     TurnError::SignIn(e.to_string())
-                }
+                })
             })?;
             let mut decoder = providers::decoder(p);
             let mut parser = Frames::new(framing);
@@ -307,11 +676,19 @@ impl Client<'_> {
                 };
                 self.transport.send(&http, &mut sink, cancel)
             };
+            let cancelled = || Failed::end(TurnError::Cancelled);
             if cancel.load(Ordering::Relaxed) {
-                return Err(TurnError::Cancelled);
+                return Err(cancelled());
             }
             let can_retry = !shown && attempt < MAX_RETRIES;
-            let backoff = Duration::from_secs(1 << attempt.min(5));
+            let backoff = backoff(attempt);
+            // A stream error that retries could not cure: another model
+            // may answer, unless part of this answer was shown.
+            let broke = |e: providers::WireError| Failed {
+                reason: (e.retryable && !shown)
+                    .then_some(FallbackReason::Overloaded { code: None }),
+                error: TurnError::Stream(e.message),
+            };
             match result {
                 Err(HttpError::Cancelled) => {
                     if let Some(e) = stream_err {
@@ -319,26 +696,31 @@ impl Client<'_> {
                             on_event(Event::Notice(format!("{}; trying again", e.message)));
                             attempt += 1;
                             if !wait(backoff, cancel) {
-                                return Err(TurnError::Cancelled);
+                                return Err(cancelled());
                             }
                             continue;
                         }
-                        return Err(TurnError::Stream(e.message));
+                        return Err(broke(e));
                     }
-                    return Err(TurnError::Cancelled);
+                    return Err(cancelled());
                 }
                 Err(HttpError::Io(e)) => {
                     if can_retry {
                         on_event(Event::Notice(format!("{e}; trying again")));
                         attempt += 1;
                         if !wait(backoff, cancel) {
-                            return Err(TurnError::Cancelled);
+                            return Err(cancelled());
                         }
                         continue;
                     }
-                    return Err(TurnError::Network(e));
+                    return Err(Failed {
+                        error: TurnError::Network(e),
+                        reason: (!shown).then_some(FallbackReason::Network),
+                    });
                 }
-                Err(e) => return Err(TurnError::Network(e.to_string())),
+                // An address that cannot be read, or no HTTPS on this
+                // system: a setup error, never hidden by a fallback.
+                Err(e) => return Err(Failed::end(TurnError::Network(e.to_string()))),
                 Ok(head) if head.status == 200 => {
                     // A damaged or cut-off frame ends the stream like an
                     // error inside it.
@@ -348,16 +730,16 @@ impl Client<'_> {
                             on_event(Event::Notice(format!("{}; trying again", e.message)));
                             attempt += 1;
                             if !wait(backoff, cancel) {
-                                return Err(TurnError::Cancelled);
+                                return Err(cancelled());
                             }
                             continue;
                         }
-                        Err(e) => return Err(TurnError::Stream(e.message)),
+                        Err(e) => return Err(broke(e)),
                     };
                     if let Some(ev) = last {
                         out.clear();
                         if let Err(e) = decoder.on_event(&ev, &mut out) {
-                            return Err(TurnError::Stream(e.message));
+                            return Err(broke(e));
                         }
                         for e in out.drain(..) {
                             on_event(e);
@@ -373,10 +755,10 @@ impl Client<'_> {
                             on_event(Event::Notice(format!("{}; trying again", e.message)));
                             attempt += 1;
                             if !wait(backoff, cancel) {
-                                return Err(TurnError::Cancelled);
+                                return Err(cancelled());
                             }
                         }
-                        Err(e) => return Err(TurnError::Stream(e.message)),
+                        Err(e) => return Err(broke(e)),
                     }
                 }
                 Ok(head) => {
@@ -418,13 +800,21 @@ impl Client<'_> {
                         )));
                         attempt += 1;
                         if !wait(d, cancel) {
-                            return Err(TurnError::Cancelled);
+                            return Err(cancelled());
                         }
                         continue;
                     }
-                    return Err(TurnError::Status {
-                        code: head.status,
-                        message,
+                    let reason = if shown {
+                        None
+                    } else {
+                        FallbackReason::of_status(head.status, &raw, &message)
+                    };
+                    return Err(Failed {
+                        error: TurnError::Status {
+                            code: head.status,
+                            message,
+                        },
+                        reason,
                     });
                 }
             }
@@ -441,6 +831,17 @@ mod tests {
     use crate::http::{HttpHead, HttpRequest};
     use crate::secrets::MemoryStore;
     use std::sync::Mutex;
+
+    thread_local! {
+        /// The backoff of this test's thread is off (`backoff`).
+        pub(super) static NO_BACKOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Turn the 1, 2, 4, 8 s backoff off for the rest of this test (its
+    /// own thread only).
+    pub(super) fn no_backoff() {
+        NO_BACKOFF.with(|b| b.set(true));
+    }
 
     /// One scripted answer: a status (0: the connection drops), headers
     /// and a body.
@@ -1037,5 +1438,904 @@ mod tests {
                 message: "Rate limited; used up: input tokens (resets 2026-12-23T10:03:10Z)".into()
             }
         );
+    }
+
+    // ---- The fallback chain. Every retryable scripted answer carries
+    // `retry-after-ms: 0`, so no test waits through the backoff.
+
+    fn no_wait() -> Vec<(String, String)> {
+        vec![("retry-after-ms".to_owned(), "0".to_owned())]
+    }
+
+    const OVERLOADED: &str =
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+
+    /// A finished OpenAI Responses answer.
+    const OPENAI_OK: &str = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi from OpenAI\"}]}],\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n";
+
+    /// An OpenAI Responses answer that declines (a `refusal` part; the
+    /// stream names no category).
+    const OPENAI_REFUSAL: &str = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"I can't help with that.\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":9}}}\n\n";
+
+    /// An Anthropic answer that declines after some text, with the
+    /// refusal's `stop_details` in the final `message_delta`'s `delta`.
+    fn anthropic_refusal(category: Option<&str>, recommended: Option<&str>) -> String {
+        let mut details =
+            serde_json::json!({"type": "refusal", "category": category, "explanation": null});
+        if let Some(m) = recommended {
+            details["recommended_model"] = serde_json::json!(m);
+        }
+        let delta = serde_json::json!({"type": "message_delta",
+            "delta": {"stop_reason": "refusal", "stop_details": details},
+            "usage": {"output_tokens": 4}});
+        format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":1}}}}}}\n\n\
+             event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+             event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"I can\"}}}}\n\n\
+             event: message_delta\ndata: {delta}\n\n"
+        )
+    }
+
+    /// Preset `i` with a key in `store`.
+    fn keyed(i: usize, store: &MemoryStore) -> Provider {
+        let p = crate::providers::presets().remove(i).provider;
+        store
+            .set(&crate::secrets::key_name(&p.id), &format!("sk-{}", p.id))
+            .unwrap();
+        p
+    }
+
+    /// Anthropic (on its own API), with a key.
+    fn anthropic(store: &MemoryStore) -> Provider {
+        keyed(0, store)
+    }
+
+    /// OpenAI (Responses), with a key.
+    fn openai(store: &MemoryStore) -> Provider {
+        keyed(2, store)
+    }
+
+    /// The same provider with another model.
+    fn with_model(p: &Provider, model: &str) -> Provider {
+        Provider {
+            model: model.to_owned(),
+            ..p.clone()
+        }
+    }
+
+    /// One chained turn against the script (asked with the primary's
+    /// model): the result, the events and the requests sent.
+    fn chain_with(
+        chain: &[Provider],
+        script: Vec<Answer>,
+        store: &MemoryStore,
+        env: &dyn Env,
+    ) -> (Result<Turn, TurnError>, Vec<Event>, Vec<HttpRequest>) {
+        let t = Script(Mutex::new(script), Mutex::new(Vec::new()));
+        let helpers = Helpers::default();
+        let c = Client {
+            transport: &t,
+            secrets: store,
+            helpers: &helpers,
+            env,
+        };
+        let msgs = [Message::user("hi")];
+        let mut events = Vec::new();
+        let r = c.turn_chain(
+            chain,
+            &ChatRequest {
+                model: chain.first().map_or("", |p| p.model.as_str()),
+                system: "",
+                messages: &msgs,
+                tools: &[],
+                max_output: 100,
+                effort: None,
+            },
+            &AtomicBool::new(false),
+            &mut |e| events.push(e),
+        );
+        let sent = t.1.lock().unwrap().clone();
+        (r, events, sent)
+    }
+
+    fn chain(
+        chain: &[Provider],
+        script: Vec<Answer>,
+        store: &MemoryStore,
+    ) -> (Result<Turn, TurnError>, Vec<Event>, Vec<HttpRequest>) {
+        chain_with(chain, script, store, &MapEnv::empty())
+    }
+
+    /// The switches the events report: (from, to, reason).
+    fn switches(events: &[Event]) -> Vec<(String, String, String)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Fallback { from, to, reason } => Some((
+                    format!("{}/{}", from.0, from.1),
+                    format!("{}/{}", to.0, to.1),
+                    reason.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn body(r: &HttpRequest) -> serde_json::Value {
+        serde_json::from_slice(&r.body).unwrap()
+    }
+
+    fn outcomes(t: &Turn) -> Vec<(String, String, AttemptOutcome)> {
+        t.attempts
+            .iter()
+            .map(|a| (a.provider.clone(), a.model.clone(), a.outcome))
+            .collect()
+    }
+
+    #[test]
+    fn overload_after_retries_falls_back() {
+        let store = MemoryStore::default();
+        let (a, o) = (anthropic(&store), openai(&store));
+        let mut script = vec![(529, no_wait(), OVERLOADED.to_owned()); 5];
+        script.push((200, Vec::new(), OPENAI_OK.to_owned()));
+        let (r, events, sent) = chain(&[a, o], script, &store);
+        let t = r.unwrap();
+        // The primary's own retries first (1 + MAX_RETRIES), then OpenAI.
+        assert_eq!(sent.len(), 6);
+        assert!(sent[..5].iter().all(|r| r.url.ends_with("/v1/messages")));
+        assert!(sent[5].url.ends_with("/responses"), "{}", sent[5].url);
+        assert_eq!(body(&sent[5])["model"], "gpt-6.2-sol");
+        // OpenAI signed with its own key.
+        assert_eq!(header(&sent[5], "authorization"), Some("Bearer sk-openai"));
+        assert_eq!(t.message.text(), "Hi from OpenAI");
+        assert_eq!(t.served.provider, "openai");
+        assert_eq!(
+            switches(&events),
+            [(
+                "anthropic/claude-opus-5-5".to_owned(),
+                "openai/gpt-6.2-sol".to_owned(),
+                "was overloaded (HTTP 529)".to_owned()
+            )]
+        );
+        // The notice with the words follows the switch.
+        let at = events
+            .iter()
+            .position(|e| matches!(e, Event::Fallback { .. }))
+            .unwrap();
+        assert_eq!(
+            events[at + 1],
+            Event::Notice(
+                "claude-opus-5-5 (anthropic) was overloaded (HTTP 529); asking gpt-6.2-sol \
+                 (openai) instead"
+                    .to_owned()
+            )
+        );
+        // Every entry's attempt, the failed one without tokens.
+        assert_eq!(
+            outcomes(&t),
+            [
+                (
+                    "anthropic".to_owned(),
+                    "claude-opus-5-5".to_owned(),
+                    AttemptOutcome::Failed
+                ),
+                (
+                    "openai".to_owned(),
+                    "gpt-6.2-sol".to_owned(),
+                    AttemptOutcome::Answered
+                ),
+            ]
+        );
+        assert_eq!(t.attempts[0].usage.total(), 0);
+        assert_eq!(t.billed().input, 7);
+        // Without a fallback, the same answers end in the error.
+        let mut script = vec![(529, no_wait(), OVERLOADED.to_owned()); 5];
+        script.push((200, Vec::new(), OPENAI_OK.to_owned()));
+        let (r, events, sent) = chain(&[anthropic(&store)], script, &store);
+        assert_eq!(sent.len(), 5);
+        assert!(switches(&events).is_empty());
+        assert!(matches!(r, Err(TurnError::Status { code: 529, .. })));
+        // A missing model (404) is not retried, and falls back at once,
+        // also to the same provider.
+        let a = anthropic(&store);
+        let (r, events, sent) = chain(
+            &[a.clone(), with_model(&a, "claude-sonnet-5-6")],
+            vec![
+                (
+                    404,
+                    Vec::new(),
+                    r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-opus-5-5"}}"#.to_owned(),
+                ),
+                (200, Vec::new(), OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(body(&sent[1])["model"], "claude-sonnet-5-6");
+        assert_eq!(switches(&events)[0].2, "was not found (HTTP 404)");
+        assert_eq!(r.unwrap().served.model, "claude-sonnet-5-6");
+    }
+
+    #[test]
+    fn quota_falls_back_only_to_another_provider() {
+        let store = MemoryStore::default();
+        let a = anthropic(&store);
+        let o = openai(&store);
+        let money = r#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        // The same provider's other model is skipped: the account is the
+        // same. The 429 about money is not retried.
+        let (r, events, sent) = chain(
+            &[a.clone(), with_model(&a, "claude-sonnet-5-6"), o.clone()],
+            vec![
+                (429, no_wait(), money.to_owned()),
+                (200, Vec::new(), OPENAI_OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].url.ends_with("/responses"));
+        assert_eq!(
+            switches(&events),
+            [(
+                "anthropic/claude-opus-5-5".to_owned(),
+                "openai/gpt-6.2-sol".to_owned(),
+                "is out of credit or over its spending limit (HTTP 429)".to_owned()
+            )]
+        );
+        assert_eq!(r.unwrap().served.provider, "openai");
+        // Anthropic's own usage limit is a 400 that names it: money too.
+        let own = r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."}}"#;
+        let (r, events, sent) = chain(
+            &[a.clone(), with_model(&a, "claude-sonnet-5-6"), o.clone()],
+            vec![
+                (400, Vec::new(), own.to_owned()),
+                (200, Vec::new(), OPENAI_OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(switches(&events)[0].1, "openai/gpt-6.2-sol");
+        assert!(switches(&events)[0].2.contains("(HTTP 400)"));
+        assert_eq!(r.unwrap().served.provider, "openai");
+        // With only the same provider behind it, the error stands.
+        let (r, events, sent) = chain(
+            &[a.clone(), with_model(&a, "claude-sonnet-5-6")],
+            vec![
+                (429, no_wait(), money.to_owned()),
+                (200, Vec::new(), OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(switches(&events).is_empty());
+        assert!(matches!(r, Err(TurnError::Status { code: 429, .. })));
+        // A plain rate limit (after its retries) may go to the same
+        // provider's other model.
+        let limited =
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#;
+        let mut script = vec![(429, no_wait(), limited.to_owned()); 5];
+        script.push((200, Vec::new(), OK.to_owned()));
+        let (r, events, sent) = chain(
+            &[a.clone(), with_model(&a, "claude-sonnet-5-6")],
+            script,
+            &store,
+        );
+        assert_eq!(sent.len(), 6);
+        assert_eq!(switches(&events)[0].2, "was rate limited (HTTP 429)");
+        assert_eq!(r.unwrap().served.model, "claude-sonnet-5-6");
+    }
+
+    #[test]
+    fn spend_cap_429_is_quota() {
+        // "The error type is `rate_limit_error`, the same as for a rate
+        // limit, but the response has no `retry-after` header" and
+        // "`error.details.error_code` is `enforced_spend_limit_reached`".
+        let cap = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Your organization has reached its spend limit.","details":{"error_code":"enforced_spend_limit_reached"}}}"#;
+        assert_eq!(
+            FallbackReason::of_status(
+                429,
+                cap.as_bytes(),
+                "Your organization has reached its spend limit."
+            ),
+            Some(FallbackReason::Quota { code: 429 })
+        );
+        // A ramp limit is a rate limit, not money.
+        let ramp = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Slow down","details":{"error_code":"ramp_limit_exceeded"}}}"#;
+        assert_eq!(
+            FallbackReason::of_status(429, ramp.as_bytes(), "Slow down"),
+            Some(FallbackReason::RateLimited)
+        );
+        // Through the chain: not retried, the same provider skipped.
+        let store = MemoryStore::default();
+        let a = anthropic(&store);
+        let (r, events, sent) = chain(
+            &[
+                a.clone(),
+                with_model(&a, "claude-sonnet-5-6"),
+                openai(&store),
+            ],
+            vec![
+                (429, Vec::new(), cap.to_owned()),
+                (200, Vec::new(), OPENAI_OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(switches(&events)[0].1, "openai/gpt-6.2-sol");
+        assert_eq!(r.unwrap().served.provider, "openai");
+    }
+
+    #[test]
+    fn bad_request_never_falls_back() {
+        let store = MemoryStore::default();
+        let a = anthropic(&store);
+        for (code, body) in [
+            (
+                400,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: too large"}}"#,
+            ),
+            (
+                401,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            ),
+            (
+                403,
+                r#"{"type":"error","error":{"type":"permission_error","message":"not allowed"}}"#,
+            ),
+            (
+                413,
+                r#"{"type":"error","error":{"type":"request_too_large","message":"too large"}}"#,
+            ),
+        ] {
+            let (r, events, sent) = chain(
+                &[a.clone(), openai(&store)],
+                vec![
+                    (code, Vec::new(), body.to_owned()),
+                    (200, Vec::new(), OPENAI_OK.to_owned()),
+                ],
+                &store,
+            );
+            assert_eq!(sent.len(), 1, "{code}");
+            assert!(switches(&events).is_empty(), "{code}");
+            assert!(
+                matches!(&r, Err(TurnError::Status { code: c, .. }) if *c == code),
+                "{code}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_in_error_never_falls_back() {
+        // The primary's sign-in step fails (its key variable is not set):
+        // nothing is sent and the chain does not hide the sentence.
+        let store = MemoryStore::default();
+        let mut a = anthropic(&store);
+        a.auth = Auth::EnvKey(
+            crate::providers::KeyPlace::XApiKey,
+            "NO_SUCH_KEY_VAR".into(),
+        );
+        let (r, events, sent) = chain(
+            &[a, openai(&store)],
+            vec![(200, Vec::new(), OPENAI_OK.to_owned())],
+            &store,
+        );
+        assert!(sent.is_empty());
+        assert!(switches(&events).is_empty());
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::SignIn("the environment variable NO_SUCH_KEY_VAR is not set".into())
+        );
+        // A fallback whose sign-in fails ends the chain with its sentence.
+        let mut o = openai(&store);
+        o.auth = Auth::EnvKey(crate::providers::KeyPlace::Bearer, "NO_OPENAI_VAR".into());
+        let mut script = vec![(529, no_wait(), OVERLOADED.to_owned()); 5];
+        script.push((200, Vec::new(), OPENAI_OK.to_owned()));
+        let (r, events, sent) = chain(&[anthropic(&store), o], script, &store);
+        assert_eq!(sent.len(), 5);
+        assert_eq!(switches(&events).len(), 1);
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::SignIn("the environment variable NO_OPENAI_VAR is not set".into())
+        );
+        // An empty chain says so.
+        let (r, _, sent) = chain(&[], Vec::new(), &store);
+        assert!(sent.is_empty());
+        assert!(matches!(r, Err(TurnError::SignIn(_))));
+    }
+
+    #[test]
+    fn refusal_on_openai_falls_back_to_next() {
+        let store = MemoryStore::default();
+        let o = openai(&store);
+        // An Anthropic-format server elsewhere: no server-side fallbacks.
+        let mut local = anthropic(&store);
+        local.id = "gateway".to_owned();
+        local.base_url = "http://127.0.0.1:9".to_owned();
+        // The fallback asks with its own output limit and effort, not the
+        // request's (100, none).
+        local.max_output = 777;
+        local.effort = Some(crate::chat::Effort::Low);
+        store
+            .set(&crate::secrets::key_name("gateway"), "sk-gateway")
+            .unwrap();
+        let (r, events, sent) = chain(
+            &[o, local],
+            vec![
+                (200, Vec::new(), OPENAI_REFUSAL.to_owned()),
+                (200, Vec::new(), OK.to_owned()),
+            ],
+            &store,
+        );
+        let t = r.unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].url.starts_with("http://127.0.0.1:9/v1/messages"));
+        // The primary as the request asks; the fallback as its entry says.
+        assert_eq!(body(&sent[0])["max_output_tokens"], 100);
+        assert!(body(&sent[0])["reasoning"].get("effort").is_none());
+        assert_eq!(body(&sent[1])["max_tokens"], 777);
+        assert_eq!(body(&sent[1])["output_config"]["effort"], "low");
+        // The same conversation goes to the next model: the declined turn
+        // is not in it.
+        let msgs = &body(&sent[1])["messages"];
+        assert_eq!(msgs.as_array().unwrap().len(), 1);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(t.message.text(), "Hi");
+        assert_eq!(t.stop, Stop::EndTurn);
+        assert_eq!(t.served.provider, "gateway");
+        assert_eq!(
+            switches(&events),
+            [(
+                "openai/gpt-6.2-sol".to_owned(),
+                "gateway/claude-opus-5-5".to_owned(),
+                "declined (no category)".to_owned()
+            )]
+        );
+        // The declined attempt is billed with its tokens.
+        assert_eq!(
+            outcomes(&t),
+            [
+                (
+                    "openai".to_owned(),
+                    "gpt-6.2-sol".to_owned(),
+                    AttemptOutcome::Refused
+                ),
+                (
+                    "gateway".to_owned(),
+                    "claude-opus-5-5".to_owned(),
+                    AttemptOutcome::Answered
+                ),
+            ]
+        );
+        assert_eq!(t.attempts[0].usage.output, 9);
+        // When nothing answers after the decline, the decline comes back
+        // as it was (with every attempt) and the error is a notice.
+        let mut script = vec![(200, Vec::new(), OPENAI_REFUSAL.to_owned())];
+        script.extend(vec![(529, no_wait(), OVERLOADED.to_owned()); 5]);
+        let mut local = anthropic(&store);
+        local.id = "gateway".to_owned();
+        local.base_url = "http://127.0.0.1:9".to_owned();
+        let (r, events, sent) = chain(&[openai(&store), local], script, &store);
+        assert_eq!(sent.len(), 6);
+        let t = r.unwrap();
+        assert!(matches!(t.stop, Stop::Refusal { .. }));
+        assert_eq!(t.message.text(), "I can't help with that.");
+        assert_eq!(t.served.provider, "openai");
+        assert_eq!(
+            t.attempts.iter().map(|a| a.outcome).collect::<Vec<_>>(),
+            [AttemptOutcome::Refused, AttemptOutcome::Failed]
+        );
+        assert!(events.iter().any(|e| matches!(e, Event::Notice(n)
+            if n.starts_with("the next model could not answer either: Overloaded (HTTP 529)"))));
+    }
+
+    #[test]
+    fn reasoning_extraction_never_falls_back() {
+        let store = MemoryStore::default();
+        let (r, events, sent) = chain(
+            &[anthropic(&store), openai(&store)],
+            vec![
+                (
+                    200,
+                    Vec::new(),
+                    anthropic_refusal(Some("reasoning_extraction"), Some("claude-opus-5")),
+                ),
+                (200, Vec::new(), OPENAI_OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(switches(&events).is_empty());
+        let t = r.unwrap();
+        assert_eq!(
+            t.stop,
+            Stop::Refusal {
+                category: Some("reasoning_extraction".into()),
+                recommended: Some("claude-opus-5".into())
+            }
+        );
+        assert_eq!(
+            FallbackReason::of_refusal(&t.stop),
+            None,
+            "only a different prompt helps"
+        );
+    }
+
+    #[test]
+    fn general_harms_never_falls_back() {
+        let store = MemoryStore::default();
+        // Also where no server-side fallback ran (an Anthropic-format
+        // server elsewhere).
+        let mut local = anthropic(&store);
+        local.base_url = "http://127.0.0.1:9".to_owned();
+        for primary in [anthropic(&store), local] {
+            let (r, events, sent) = chain(
+                &[primary, openai(&store)],
+                vec![
+                    (
+                        200,
+                        Vec::new(),
+                        anthropic_refusal(Some("general_harms"), None),
+                    ),
+                    (200, Vec::new(), OPENAI_OK.to_owned()),
+                ],
+                &store,
+            );
+            assert_eq!(sent.len(), 1);
+            assert!(switches(&events).is_empty());
+            assert!(matches!(
+                r.unwrap().stop,
+                Stop::Refusal { category: Some(ref c), .. } if c == "general_harms"
+            ));
+        }
+        // Other categories, and none, may go on.
+        for stop in [
+            Stop::Refusal {
+                category: Some("cyber".into()),
+                recommended: None,
+            },
+            Stop::Refusal {
+                category: None,
+                recommended: None,
+            },
+        ] {
+            assert!(FallbackReason::of_refusal(&stop).is_some(), "{stop:?}");
+        }
+        assert_eq!(FallbackReason::of_refusal(&Stop::EndTurn), None);
+    }
+
+    #[test]
+    fn anthropic_server_side_fallback_is_not_repeated_client_side() {
+        let store = MemoryStore::default();
+        let a = anthropic(&store);
+        let (r, events, sent) = chain(
+            &[
+                a.clone(),
+                with_model(&a, "claude-sonnet-5-6"),
+                openai(&store),
+            ],
+            vec![
+                (200, Vec::new(), anthropic_refusal(Some("cyber"), None)),
+                (200, Vec::new(), OPENAI_OK.to_owned()),
+            ],
+            &store,
+        );
+        // The request carried the server-side fallbacks...
+        assert_eq!(body(&sent[0])["fallbacks"], "default");
+        // ...so the server already tried; no client switch.
+        assert_eq!(sent.len(), 1);
+        assert!(switches(&events).is_empty());
+        let t = r.unwrap();
+        assert!(matches!(t.stop, Stop::Refusal { .. }));
+        assert_eq!(outcomes(&t).len(), 1);
+        // The same decline from a model without server-side fallbacks goes
+        // on to the chain.
+        let haiku = with_model(&a, "claude-haiku-5-5");
+        let (r, events, sent) = chain(
+            &[haiku, openai(&store)],
+            vec![
+                (200, Vec::new(), anthropic_refusal(Some("cyber"), None)),
+                (200, Vec::new(), OPENAI_OK.to_owned()),
+            ],
+            &store,
+        );
+        assert!(body(&sent[0]).get("fallbacks").is_none());
+        assert_eq!(sent.len(), 2);
+        assert_eq!(switches(&events)[0].2, "declined (cyber)");
+        assert_eq!(r.unwrap().served.provider, "openai");
+    }
+
+    #[test]
+    fn recommended_model_is_tried_first() {
+        let store = MemoryStore::default();
+        let a = anthropic(&store);
+        let (r, events, sent) = chain(
+            &[a, openai(&store)],
+            vec![
+                (
+                    200,
+                    Vec::new(),
+                    anthropic_refusal(Some("cyber"), Some("claude-opus-5")),
+                ),
+                (200, Vec::new(), OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 2);
+        // The same provider, the recommended model.
+        assert!(sent[1].url.ends_with("/v1/messages"));
+        assert_eq!(body(&sent[1])["model"], "claude-opus-5");
+        assert_eq!(
+            switches(&events),
+            [(
+                "anthropic/claude-opus-5-5".to_owned(),
+                "anthropic/claude-opus-5".to_owned(),
+                "declined (cyber)".to_owned()
+            )]
+        );
+        let t = r.unwrap();
+        assert_eq!(t.served.model, "claude-opus-5");
+        assert_eq!(
+            t.attempts.iter().map(|a| a.outcome).collect::<Vec<_>>(),
+            [AttemptOutcome::Refused, AttemptOutcome::Answered]
+        );
+        // When the recommended model is overloaded too, the configured
+        // chain comes next.
+        let mut script = vec![(
+            200,
+            Vec::new(),
+            anthropic_refusal(Some("cyber"), Some("claude-opus-5")),
+        )];
+        script.extend(vec![(529, no_wait(), OVERLOADED.to_owned()); 5]);
+        script.push((200, Vec::new(), OPENAI_OK.to_owned()));
+        let (r, events, sent) = chain(&[anthropic(&store), openai(&store)], script, &store);
+        assert_eq!(sent.len(), 7);
+        assert_eq!(
+            switches(&events)
+                .iter()
+                .map(|s| s.1.as_str())
+                .collect::<Vec<_>>(),
+            ["anthropic/claude-opus-5", "openai/gpt-6.2-sol"]
+        );
+        assert_eq!(r.unwrap().served.provider, "openai");
+    }
+
+    #[test]
+    fn unreachable_providers_are_left_out_by_id_and_address() {
+        // The rule of the chain on its own (through the client:
+        // `unreachable_provider_falls_back_past_its_address`).
+        let store = MemoryStore::default();
+        let a = anthropic(&store);
+        let ruled = vec![(a.id.clone(), Some(a.base_url.clone()))];
+        // The same provider, and another id at the same address: no.
+        assert!(!may_ask(&with_model(&a, "claude-sonnet-5-6"), &[], &ruled));
+        let mut twin = a.clone();
+        twin.id = "anthropic-team".to_owned();
+        assert!(!may_ask(&twin, &[], &ruled));
+        // Another provider, and one on this computer: yes.
+        assert!(may_ask(&openai(&store), &[], &ruled));
+        let ollama = crate::providers::presets().remove(4).provider;
+        assert!(ollama.is_local() && may_ask(&ollama, &[], &ruled));
+        // Out of credit leaves out the id only.
+        let quota = vec![(a.id.clone(), None)];
+        assert!(!may_ask(&with_model(&a, "claude-sonnet-5-6"), &[], &quota));
+        assert!(may_ask(&twin, &[], &quota));
+        // An entry already asked for the same model is not asked again.
+        let tried = vec![(a.id.clone(), a.model.clone())];
+        assert!(!may_ask(&a, &tried, &[]));
+        assert!(may_ask(&with_model(&a, "claude-sonnet-5-6"), &tried, &[]));
+        // What each reason leaves out: unreachable the id and the address,
+        // out of credit the id, the others nothing.
+        assert_eq!(
+            ruled_out_by(&FallbackReason::Network, &a),
+            Some((a.id.clone(), Some(a.base_url.clone())))
+        );
+        assert_eq!(
+            ruled_out_by(&FallbackReason::Quota { code: 400 }, &a),
+            Some((a.id.clone(), None))
+        );
+        for other in [
+            FallbackReason::RateLimited,
+            FallbackReason::Overloaded { code: None },
+            FallbackReason::NotFound,
+            FallbackReason::Refused { category: None },
+        ] {
+            assert_eq!(ruled_out_by(&other, &a), None, "{other:?}");
+        }
+        assert!(FallbackReason::Network.other_provider_only());
+        assert!(FallbackReason::Quota { code: 429 }.other_provider_only());
+        assert!(!FallbackReason::Overloaded { code: Some(529) }.other_provider_only());
+        assert!(!FallbackReason::RateLimited.other_provider_only());
+        assert!(!FallbackReason::NotFound.other_provider_only());
+    }
+
+    #[test]
+    fn fallback_statuses_follow_the_table() {
+        let none = |code| FallbackReason::of_status(code, b"{}", "");
+        for code in [500, 502, 503, 504, 529] {
+            assert_eq!(
+                none(code),
+                Some(FallbackReason::Overloaded { code: Some(code) })
+            );
+        }
+        assert_eq!(none(429), Some(FallbackReason::RateLimited));
+        assert_eq!(none(404), Some(FallbackReason::NotFound));
+        for code in [400, 401, 403, 408, 409, 413, 422, 501] {
+            assert_eq!(none(code), None, "{code}");
+        }
+    }
+
+    /// A chained turn that the user stops as soon as a retry is announced:
+    /// the result, the switches made and the requests sent.
+    fn chain_stopped_at_retry(
+        chain: &[Provider],
+        script: Vec<Answer>,
+        store: &MemoryStore,
+    ) -> (Result<Turn, TurnError>, usize, usize) {
+        let t = Script(Mutex::new(script), Mutex::new(Vec::new()));
+        let helpers = Helpers::default();
+        let c = Client {
+            transport: &t,
+            secrets: store,
+            helpers: &helpers,
+            env: &MapEnv::empty(),
+        };
+        let msgs = [Message::user("hi")];
+        let cancel = AtomicBool::new(false);
+        let mut switched = 0;
+        let r = c.turn_chain(
+            chain,
+            &ChatRequest {
+                model: chain.first().map_or("", |p| p.model.as_str()),
+                system: "",
+                messages: &msgs,
+                tools: &[],
+                max_output: 100,
+                effort: None,
+            },
+            &cancel,
+            &mut |e| {
+                if matches!(&e, Event::Notice(n) if n.contains("trying again")) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                if matches!(e, Event::Fallback { .. }) {
+                    switched += 1;
+                }
+            },
+        );
+        let sent = t.1.lock().unwrap().len();
+        (r, switched, sent)
+    }
+
+    #[test]
+    fn stop_during_a_chain_stays_a_stop() {
+        let store = MemoryStore::default();
+        let (r, switched, sent) = chain_stopped_at_retry(
+            &[anthropic(&store), openai(&store)],
+            vec![(529, no_wait(), OVERLOADED.to_owned()); 6],
+            &store,
+        );
+        assert_eq!(r.unwrap_err(), TurnError::Cancelled);
+        assert_eq!(switched, 0);
+        assert_eq!(sent, 1);
+        // Stop while the fallback after a decline is retrying: still a
+        // stop, not the earlier decline with a notice.
+        let mut local = anthropic(&store);
+        local.id = "gateway".to_owned();
+        local.base_url = "http://127.0.0.1:9".to_owned();
+        store
+            .set(&crate::secrets::key_name("gateway"), "sk-gateway")
+            .unwrap();
+        let mut script = vec![(200, Vec::new(), OPENAI_REFUSAL.to_owned())];
+        script.extend(vec![(529, no_wait(), OVERLOADED.to_owned()); 5]);
+        let (r, switched, sent) = chain_stopped_at_retry(&[openai(&store), local], script, &store);
+        assert_eq!(r.unwrap_err(), TurnError::Cancelled);
+        assert_eq!(switched, 1);
+        assert_eq!(sent, 2);
+    }
+
+    #[test]
+    fn unreachable_provider_falls_back_past_its_address() {
+        no_backoff();
+        let store = MemoryStore::default();
+        let a = anthropic(&store);
+        // Another id at the same address cannot be reached either.
+        let mut twin = a.clone();
+        twin.id = "anthropic-team".to_owned();
+        store
+            .set(&crate::secrets::key_name("anthropic-team"), "sk-team")
+            .unwrap();
+        // The connection drops on the first try and every retry.
+        let mut script = vec![(0, Vec::new(), String::new()); 5];
+        script.push((200, Vec::new(), OPENAI_OK.to_owned()));
+        let (r, events, sent) = chain(
+            &[
+                a.clone(),
+                with_model(&a, "claude-sonnet-5-6"),
+                twin,
+                openai(&store),
+            ],
+            script,
+            &store,
+        );
+        assert_eq!(sent.len(), 6);
+        assert!(sent[..5].iter().all(|r| r.url.ends_with("/v1/messages")));
+        assert!(sent[5].url.ends_with("/responses"), "{}", sent[5].url);
+        assert_eq!(
+            switches(&events),
+            [(
+                "anthropic/claude-opus-5-5".to_owned(),
+                "openai/gpt-6.2-sol".to_owned(),
+                "could not be reached".to_owned()
+            )]
+        );
+        let t = r.unwrap();
+        assert_eq!(t.served.provider, "openai");
+        assert_eq!(
+            t.attempts.iter().map(|a| a.outcome).collect::<Vec<_>>(),
+            [AttemptOutcome::Failed, AttemptOutcome::Answered]
+        );
+        // With only that address behind it, the error stands.
+        let (r, events, sent) = chain(
+            &[a.clone(), with_model(&a, "claude-sonnet-5-6")],
+            vec![(0, Vec::new(), String::new()); 6],
+            &store,
+        );
+        assert_eq!(sent.len(), 5);
+        assert!(switches(&events).is_empty());
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::Network("connection reset".into())
+        );
+    }
+
+    /// An "overloaded" error inside an Anthropic stream.
+    const STREAM_OVERLOADED: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+
+    #[test]
+    fn overload_in_the_stream_falls_back_only_before_text() {
+        no_backoff();
+        let store = MemoryStore::default();
+        let mut script = vec![(200, Vec::new(), STREAM_OVERLOADED.to_owned()); 5];
+        script.push((200, Vec::new(), OPENAI_OK.to_owned()));
+        let (r, events, sent) = chain(&[anthropic(&store), openai(&store)], script, &store);
+        // The primary's own retries first, then OpenAI.
+        assert_eq!(sent.len(), 6);
+        assert!(sent[5].url.ends_with("/responses"), "{}", sent[5].url);
+        assert_eq!(
+            switches(&events),
+            [(
+                "anthropic/claude-opus-5-5".to_owned(),
+                "openai/gpt-6.2-sol".to_owned(),
+                "broke off (overloaded or a server error in the stream)".to_owned()
+            )]
+        );
+        assert_eq!(r.unwrap().served.provider, "openai");
+        // Once text was shown, the break is neither retried nor sent to
+        // another model: the shown words are not taken back.
+        let before_end = OK.split("event: message_delta").next().unwrap();
+        let (r, events, sent) = chain(
+            &[anthropic(&store), openai(&store)],
+            vec![
+                (200, Vec::new(), format!("{before_end}{STREAM_OVERLOADED}")),
+                (200, Vec::new(), OPENAI_OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(switches(&events).is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Text(t) if t == "Hi"))
+        );
+        assert_eq!(r.unwrap_err(), TurnError::Stream("Overloaded".into()));
+    }
+
+    #[test]
+    fn backoff_is_one_two_four_eight_seconds() {
+        let secs: Vec<u64> = (0..MAX_RETRIES).map(|a| backoff(a).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8]);
+        no_backoff();
+        assert_eq!(backoff(3), Duration::ZERO);
     }
 }

@@ -358,6 +358,16 @@ pub enum Event {
     },
     /// A notice (retrying, falling back).
     Notice(String),
+    /// The turn moves on to the next model of the fallback chain (a
+    /// [`Event::Notice`] with the words follows).
+    Fallback {
+        /// The provider's id and the model that could not answer.
+        from: (String, String),
+        /// The provider's id and the model asked next.
+        to: (String, String),
+        /// Why, in words ("was overloaded (HTTP 529)").
+        reason: String,
+    },
 }
 
 /// Who answered a turn.

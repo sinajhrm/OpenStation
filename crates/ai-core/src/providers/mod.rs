@@ -276,6 +276,53 @@ impl Auth {
     }
 }
 
+/// Most fallback models a provider keeps (the rest of a longer list in a
+/// settings file is not read).
+pub const MAX_FALLBACKS: usize = 3;
+
+/// A model to try when a provider cannot answer (overloaded, rate limited,
+/// out of credit, unreachable, no such model, or the model declined): the
+/// client-side fallback chain of [`crate::Client::turn_chain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackTarget {
+    /// Another provider the user set up, by its id; `None`: the same
+    /// provider.
+    pub provider: Option<String>,
+    /// The model to ask.
+    pub model: String,
+}
+
+impl FallbackTarget {
+    /// As JSON: `{"provider": "openai", "model": "gpt-6.2-sol"}`, or
+    /// `{"model": "…"}` for the same provider.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        match &self.provider {
+            Some(p) => json!({"provider": p, "model": self.model}),
+            None => json!({"model": self.model}),
+        }
+    }
+
+    /// A target saved with [`FallbackTarget::to_json`]; `None` without a
+    /// model. An empty provider means the same provider.
+    #[must_use]
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let model = v.get("model")?.as_str()?.trim();
+        if model.is_empty() {
+            return None;
+        }
+        Some(Self {
+            provider: v
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
+            model: model.to_owned(),
+        })
+    }
+}
+
 /// A provider the user set up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Provider {
@@ -300,6 +347,9 @@ pub struct Provider {
     /// Send the small tool set (one tool for every command), for models
     /// with little context.
     pub compact_tools: bool,
+    /// The models tried, in order, when this one cannot answer (at most
+    /// [`MAX_FALLBACKS`]; empty: none).
+    pub fallbacks: Vec<FallbackTarget>,
 }
 
 impl Provider {
@@ -324,6 +374,7 @@ impl Provider {
             "max_output": self.max_output,
             "context_window": self.context_window,
             "compact_tools": self.compact_tools,
+            "fallbacks": self.fallbacks.iter().map(FallbackTarget::to_json).collect::<Vec<_>>(),
         })
     }
 
@@ -362,6 +413,17 @@ impl Provider {
                 .get("compact_tools")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            // Files written before fallbacks existed have none.
+            fallbacks: v
+                .get("fallbacks")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(FallbackTarget::from_json)
+                        .take(MAX_FALLBACKS)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -399,6 +461,7 @@ fn preset(
             max_output: 32_000,
             context_window: None,
             compact_tools: false,
+            fallbacks: Vec::new(),
         },
         note,
     }
@@ -671,6 +734,67 @@ mod tests {
             KeyPlace::Bearer.header("k"),
             ("Authorization".into(), "Bearer k".into())
         );
+    }
+
+    #[test]
+    fn provider_fallbacks_round_trip_and_old_files_load() {
+        let mut p = presets().remove(0).provider;
+        p.fallbacks = vec![
+            FallbackTarget {
+                provider: None,
+                model: "claude-sonnet-5-6".to_owned(),
+            },
+            FallbackTarget {
+                provider: Some("openai".to_owned()),
+                model: "gpt-6.2-sol".to_owned(),
+            },
+        ];
+        let v = p.to_json();
+        assert_eq!(
+            v["fallbacks"],
+            json!([{"model": "claude-sonnet-5-6"}, {"provider": "openai", "model": "gpt-6.2-sol"}])
+        );
+        assert_eq!(Provider::from_json(&v).unwrap(), p);
+        // A file written before fallbacks existed: none.
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("fallbacks");
+        let read = Provider::from_json(&old).unwrap();
+        assert!(read.fallbacks.is_empty());
+        assert_eq!(read.model, p.model);
+        // The brief's saved form, entries without a model left out, an
+        // empty provider is the same provider, at most three are read.
+        let v = json!({"id": "a", "kind": "anthropic", "base_url": "https://x", "model": "m",
+        "fallbacks": [
+            {"provider": "openai", "model": "gpt-6.2-sol"},
+            {"provider": "openai"},
+            {"model": "  "},
+            {"provider": "", "model": "m2"},
+            {"model": "m3"},
+            {"model": "m4"},
+        ]});
+        let read = Provider::from_json(&v).unwrap();
+        assert_eq!(
+            read.fallbacks,
+            vec![
+                FallbackTarget {
+                    provider: Some("openai".into()),
+                    model: "gpt-6.2-sol".into()
+                },
+                FallbackTarget {
+                    provider: None,
+                    model: "m2".into()
+                },
+                FallbackTarget {
+                    provider: None,
+                    model: "m3".into()
+                },
+            ]
+        );
+        assert_eq!(read.fallbacks.len(), MAX_FALLBACKS);
+        // Not a list: none.
+        let v = json!({"id": "a", "kind": "anthropic", "base_url": "https://x", "model": "m",
+            "fallbacks": "default"});
+        assert!(Provider::from_json(&v).unwrap().fallbacks.is_empty());
     }
 
     #[test]

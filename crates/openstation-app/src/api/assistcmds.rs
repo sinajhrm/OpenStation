@@ -123,6 +123,7 @@ pub(super) fn provider_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, A
                 max_output: 32_000,
                 context_window: None,
                 compact_tools: false,
+                fallbacks: Vec::new(),
             }
         }
     };

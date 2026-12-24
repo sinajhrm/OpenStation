@@ -446,6 +446,12 @@ impl Session {
             Event::Thinking(t) => self.live.thinking.push_str(&t),
             Event::ToolCall { name, .. } => self.live.tools.push(name),
             Event::Notice(n) => self.live.notice = Some(n),
+            // Shown as a notice for now: the session does not run the
+            // fallback chain yet (the client's `turn_chain`; the assistant's
+            // use of it is a later package, M8-2a4b).
+            Event::Fallback { from, to, reason } => {
+                self.live.notice = Some(ai_core::client::fallback_words(&from, &to, &reason));
+            }
         }
     }
 

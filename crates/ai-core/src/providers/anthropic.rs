@@ -83,6 +83,15 @@ fn fallbacks(model: &str) -> bool {
     FALLBACK_MODELS.contains(&m.as_str())
 }
 
+/// A request of this provider for this model carries server-side refusal
+/// fallbacks (`fallbacks: "default"`): Anthropic's own API, a model that
+/// takes them. The client-side chain does not repeat what the server
+/// already tried.
+#[must_use]
+pub fn server_fallbacks(p: &Provider, model: &str) -> bool {
+    p.kind == super::Kind::Anthropic && p.base_url.contains("api.anthropic.com") && fallbacks(model)
+}
+
 fn block_type(block: &Value) -> Option<&str> {
     block.get("type").and_then(Value::as_str)
 }
@@ -234,7 +243,7 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
     // elsewhere neither `fallbacks` nor `fallback` blocks are sent.
     let own_api = p.base_url.contains("api.anthropic.com");
     // Refusal fallbacks: Anthropic's own API, on the models that take them.
-    let fallback = own_api && fallbacks(req.model);
+    let fallback = server_fallbacks(p, req.model);
     // The beta also goes with every request whose history holds a
     // `fallback` block, even to a model without `fallbacks`: "A `fallback`
     // block is accepted only with a `server-side-fallback` beta, even on a
