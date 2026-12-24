@@ -563,6 +563,66 @@ mod tests {
     }
 
     #[test]
+    fn stop_during_sign_in_inside_a_chain_is_a_stop_and_no_other_model_is_asked() {
+        use crate::chat::Event;
+        use crate::client::{Client, TurnError};
+        let store = MemoryStore::default();
+        let helpers = Helpers::default();
+        let p = with_cli("foundry-claude");
+        // A fallback that has its key and would be asked.
+        let fallback = presets().remove(0).provider;
+        store.set(&key_name(&fallback.id), "sk").unwrap();
+        let msgs = [Message::user("hi")];
+        // The transport refuses every request, so an entry that got as far
+        // as sending would end the turn as a network error.
+        let chain_turn = |env: &dyn Env, stop: &AtomicBool| {
+            let c = Client {
+                transport: &Unavailable,
+                secrets: &store,
+                helpers: &helpers,
+                env,
+            };
+            let mut switched = 0;
+            let r = c.turn_chain(
+                &[p.clone(), fallback.clone()],
+                &ChatRequest {
+                    model: &p.model,
+                    system: "",
+                    messages: &msgs,
+                    tools: &[],
+                    max_output: 100,
+                    effort: None,
+                },
+                stop,
+                &mut |e| {
+                    if matches!(e, Event::Fallback { .. }) {
+                        switched += 1;
+                    }
+                },
+            );
+            (r.map(|_| ()), switched)
+        };
+        // Stop pressed while the Azure CLI runs for the first entry: the
+        // turn is stopped; the chain does not take the stop for a failure
+        // of that entry and go on to the next.
+        let stop = AtomicBool::new(false);
+        let env = LimitsEnv::new(az_env(r#"{"accessToken":"t"}"#), true);
+        let (r, switched) = chain_turn(&env, &stop);
+        assert_eq!(r, Err(TurnError::Cancelled));
+        assert_eq!(switched, 0);
+        assert_eq!(env.seen().len(), 1, "the CLI ran once");
+        // Without Stop, a sign-in that fails ends the chain as a sign-in
+        // failure, and no other model hides it either.
+        let stop = AtomicBool::new(false);
+        let (r, switched) = chain_turn(&MapEnv::empty(), &stop);
+        assert!(
+            matches!(&r, Err(TurnError::SignIn(m)) if m.contains("az login")),
+            "{r:?}"
+        );
+        assert_eq!(switched, 0);
+    }
+
+    #[test]
     fn azure_cli_refreshes_before_expiry() {
         let store = MemoryStore::default();
         let helpers = Helpers::default();

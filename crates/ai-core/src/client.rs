@@ -736,12 +736,19 @@ impl Client<'_> {
                         }
                         Err(e) => return Err(broke(e)),
                     };
+                    // An event the server did not close with its empty
+                    // line is read here, after the stream; its words are
+                    // on the screen like every other event's.
+                    let mut shown_last = false;
                     if let Some(ev) = last {
                         out.clear();
                         if let Err(e) = decoder.on_event(&ev, &mut out) {
                             return Err(broke(e));
                         }
                         for e in out.drain(..) {
+                            if !matches!(e, Event::Notice(_)) {
+                                shown_last = true;
+                            }
                             on_event(e);
                         }
                     }
@@ -750,6 +757,11 @@ impl Client<'_> {
                             t.settle(&p.id, req.model);
                             t.limits = rate_limits(p.kind, &head);
                             return Ok(t);
+                        }
+                        // Words already shown are not asked for again, and
+                        // no other model continues them.
+                        Err(e) if shown_last => {
+                            return Err(Failed::end(TurnError::Stream(e.message)));
                         }
                         Err(e) if e.retryable && can_retry => {
                             on_event(Event::Notice(format!("{}; trying again", e.message)));
@@ -2231,6 +2243,217 @@ mod tests {
         assert_eq!(r.unwrap_err(), TurnError::Cancelled);
         assert_eq!(switched, 1);
         assert_eq!(sent, 2);
+    }
+
+    #[test]
+    fn text_in_the_last_open_event_counts_as_shown() {
+        no_backoff();
+        let store = MemoryStore::default();
+        // The answer's only event is not closed with its empty line, and
+        // the stream ends there without `response.completed`: the event is
+        // read after the stream, and its word is on the screen. The turn
+        // is not asked again and no other model takes over (before, it was
+        // sent five times and then handed to the fallback, which answered
+        // under the word already shown).
+        let open = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}";
+        for body in [open.to_owned(), format!("{open}\n")] {
+            let mut script = vec![(200, Vec::new(), body); 5];
+            script.push((200, Vec::new(), OK.to_owned()));
+            let (r, events, sent) = chain(&[openai(&store), anthropic(&store)], script, &store);
+            assert_eq!(sent.len(), 1, "asked once");
+            assert!(switches(&events).is_empty(), "{events:?}");
+            assert_eq!(
+                r.unwrap_err(),
+                TurnError::Stream("the answer ended before it was complete".into())
+            );
+            let shown = events
+                .iter()
+                .filter(|e| matches!(e, Event::Text(s) if s == "Hello"))
+                .count();
+            assert_eq!(shown, 1, "{events:?}");
+        }
+        // The same word in an event that was closed: the same end (this
+        // path counted its words before).
+        let script = vec![(200, Vec::new(), format!("{open}\n\n")); 2];
+        let (r, events, sent) = chain(&[openai(&store), anthropic(&store)], script, &store);
+        assert_eq!(sent.len(), 1);
+        assert!(switches(&events).is_empty(), "{events:?}");
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::Stream("the answer ended before it was complete".into())
+        );
+        // Nothing shown at all (the stream ends before any event): the
+        // turn is asked again, and after the retries another model may
+        // answer.
+        let mut script = vec![(200, Vec::new(), String::new()); 5];
+        script.push((200, Vec::new(), OK.to_owned()));
+        let (r, events, sent) = chain(&[openai(&store), anthropic(&store)], script, &store);
+        assert_eq!(r.unwrap().message.text(), "Hi");
+        assert_eq!(sent.len(), 6);
+        assert_eq!(switches(&events).len(), 1, "{events:?}");
+    }
+
+    /// Binary answers in turn (status and body, in pieces of 7 bytes), and
+    /// how many requests were sent.
+    struct Binary(Mutex<Vec<(u16, Vec<u8>)>>, Mutex<usize>);
+
+    impl Transport for Binary {
+        fn send(
+            &self,
+            _: &HttpRequest,
+            sink: &mut dyn FnMut(&[u8]) -> bool,
+            _: &AtomicBool,
+        ) -> Result<HttpHead, HttpError> {
+            *self.1.lock().unwrap() += 1;
+            let (status, body) = self.0.lock().unwrap().remove(0);
+            for piece in body.chunks(7) {
+                if !sink(piece) {
+                    return Err(HttpError::Cancelled);
+                }
+            }
+            Ok(HttpHead {
+                status,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    /// The Anthropic stream of "Hi" (`OK`), each event in a message of the
+    /// AWS binary event stream.
+    fn hi_as_event_stream() -> Vec<Vec<u8>> {
+        use crate::eventstream::{Value, encode};
+        [
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            ),
+        ]
+        .iter()
+        .map(|(kind, data)| {
+            encode(
+                &[
+                    (":message-type", Value::Str("event".into())),
+                    (":event-type", Value::Str((*kind).into())),
+                    (":content-type", Value::Str("application/json".into())),
+                ],
+                data.as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect()
+    }
+
+    /// One turn of Anthropic read as an event stream, as an entry of a
+    /// chain is asked: the answer's text, or the error with what it says
+    /// about a fallback; and how many requests were sent.
+    #[allow(clippy::type_complexity)]
+    fn event_stream_turn(
+        answers: Vec<(u16, Vec<u8>)>,
+    ) -> (Result<String, (TurnError, Option<FallbackReason>)>, usize) {
+        no_backoff();
+        let t = Binary(Mutex::new(answers), Mutex::new(0));
+        let store = MemoryStore::default();
+        let p = anthropic(&store);
+        let helpers = Helpers::default();
+        let c = Client {
+            transport: &t,
+            secrets: &store,
+            helpers: &helpers,
+            env: &MapEnv::empty(),
+        };
+        let msgs = [Message::user("hi")];
+        let r = c.turn_of(
+            &p,
+            Framing::EventStream,
+            &ChatRequest {
+                model: "claude-opus-5-5",
+                system: "",
+                messages: &msgs,
+                tools: &[],
+                max_output: 100,
+                effort: None,
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let sent = *t.1.lock().unwrap();
+        (
+            r.map(|t| t.message.text()).map_err(|f| (f.error, f.reason)),
+            sent,
+        )
+    }
+
+    #[test]
+    fn a_broken_event_stream_says_whether_another_model_may_answer() {
+        let whole = || hi_as_event_stream().concat();
+        let parts = hi_as_event_stream();
+        let before_text = parts[..3].concat().len();
+        // Damaged at the first message, on the first try and every retry:
+        // nothing was shown, so another model may answer.
+        let mut damaged = whole();
+        damaged[20] ^= 0x10;
+        let (r, sent) = event_stream_turn(vec![(200, damaged); 5]);
+        let (error, reason) = r.unwrap_err();
+        assert!(
+            matches!(&error, TurnError::Stream(why) if why.contains("message at byte 0 is damaged")),
+            "{error:?}"
+        );
+        assert_eq!(reason, Some(FallbackReason::Overloaded { code: None }));
+        assert_eq!(sent, 5);
+        // Cut off before any word, then a whole answer: tried again.
+        let (r, sent) = event_stream_turn(vec![(200, whole()[..10].to_vec()), (200, whole())]);
+        assert_eq!(r, Ok("Hi".to_owned()));
+        assert_eq!(sent, 2);
+        // Cut off before any word every time: another model may answer.
+        let (r, sent) = event_stream_turn(vec![(200, whole()[..10].to_vec()); 5]);
+        let (error, reason) = r.unwrap_err();
+        assert!(
+            matches!(&error, TurnError::Stream(why)
+                if why.contains("ended inside the event-stream message at byte 0")),
+            "{error:?}"
+        );
+        assert_eq!(reason, Some(FallbackReason::Overloaded { code: None }));
+        assert_eq!(sent, 5);
+        // Cut off after "Hi" was shown: the turn ends there, asked once,
+        // and no other model continues it.
+        let mut cut = parts[..3].concat();
+        cut.extend(&parts[3][..20]);
+        let (r, sent) = event_stream_turn(vec![(200, cut), (200, whole())]);
+        let (error, reason) = r.unwrap_err();
+        assert!(
+            matches!(&error, TurnError::Stream(why)
+                if why.contains(&format!("at byte {before_text}: 20 of its"))),
+            "{error:?}"
+        );
+        assert_eq!(reason, None);
+        assert_eq!(sent, 1);
+        // Damaged after "Hi" was shown: the same.
+        let mut late = parts[..3].concat();
+        let mut bad = parts[3].clone();
+        bad[30] ^= 0x01;
+        late.extend(&bad);
+        late.extend(vec![0_u8; 4096]);
+        let (r, sent) = event_stream_turn(vec![(200, late), (200, whole())]);
+        let (error, reason) = r.unwrap_err();
+        assert!(
+            matches!(&error, TurnError::Stream(why)
+                if why.contains(&format!("message at byte {before_text} is damaged"))),
+            "{error:?}"
+        );
+        assert_eq!(reason, None);
+        assert_eq!(sent, 1);
     }
 
     #[test]
