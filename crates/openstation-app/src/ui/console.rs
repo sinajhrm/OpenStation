@@ -16,6 +16,9 @@ use eframe::egui;
 /// Lines kept in the log.
 const MAX_LOG: usize = 400;
 
+/// Where a local API request's answer goes (its JSON line).
+pub(super) type ApiAnswer = Box<dyn FnOnce(String) + Send>;
+
 /// One line of the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Line {
@@ -323,31 +326,75 @@ impl OpenStationApp {
             }
         }
         for request in waiting {
-            let json = match api::parse_script(&request.text) {
-                Err(e) => crate::server::reply_json(false, &e.message, &[]),
-                Ok(calls) => {
-                    let mut last = crate::server::reply_json(true, "", &[]);
-                    for (_, call) in calls {
-                        match self.run_call(&call) {
-                            Ok(o) => last = crate::server::reply_json(true, &o.message, &o.rows),
-                            Err(e) => {
-                                last = crate::server::reply_json(
-                                    false,
-                                    &format!("{}: {}", call.name, e.message),
-                                    &[],
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    self.after_change();
-                    last
-                }
-            };
-            request.answer(json);
+            let text = request.text.clone();
+            self.serve_api_text(&text, Box::new(move |json| request.answer(json)));
             self.api_served += 1;
             self.api_last_t = self.egui.input(|i| i.time);
         }
+    }
+
+    /// One request of the local API: its commands in order, as typed ones
+    /// run. A collision check runs in the background (as typed); the
+    /// commands after it wait for it, and `answer` gets the JSON line when
+    /// the last has run (at once when nothing went to the background).
+    pub(super) fn serve_api_text(&mut self, text: &str, answer: ApiAnswer) {
+        match api::parse_script(text) {
+            Err(e) => answer(crate::server::reply_json(false, &e.message, &[])),
+            Ok(calls) => {
+                let calls: std::collections::VecDeque<Call> =
+                    calls.into_iter().map(|(_, call)| call).collect();
+                let done = crate::server::reply_json(true, "", &[]);
+                self.continue_api(calls, done, false, answer);
+            }
+        }
+    }
+
+    /// The local API's commands left to run, `last` the answer so far;
+    /// `ran` some command other than a collision check has run (the window
+    /// then catches up with what it changed, once, at the end).
+    fn continue_api(
+        &mut self,
+        mut calls: std::collections::VecDeque<Call>,
+        mut last: String,
+        mut ran: bool,
+        answer: ApiAnswer,
+    ) {
+        let failed = |call: &Call, e: &ApiError| {
+            crate::server::reply_json(false, &format!("{}: {}", call.name, e.message), &[])
+        };
+        while let Some(call) = calls.pop_front() {
+            if api::collision_check_in_background(&call) {
+                let asked = call.clone();
+                let _ = self.collision_check_then(
+                    &call,
+                    Box::new(move |app: &mut OpenStationApp, r| match r {
+                        Ok(o) => {
+                            let last = crate::server::reply_json(true, &o.message, &o.rows);
+                            app.continue_api(calls, last, ran, answer);
+                        }
+                        Err(e) => {
+                            if ran {
+                                app.after_change();
+                            }
+                            answer(failed(&asked, &e));
+                        }
+                    }),
+                );
+                return;
+            }
+            ran = true;
+            match self.run_call(&call) {
+                Ok(o) => last = crate::server::reply_json(true, &o.message, &o.rows),
+                Err(e) => {
+                    last = failed(&call, &e);
+                    break;
+                }
+            }
+        }
+        if ran {
+            self.after_change();
+        }
+        answer(last);
     }
 
     /// A command that went to the background failed: the queued ones

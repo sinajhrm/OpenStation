@@ -97,6 +97,9 @@ fn in_background(name: &str) -> bool {
         && !ON_THE_WINDOW.iter().any(|n| n.eq_ignore_ascii_case(name))
         && !name.starts_with("object.")
         && !name.starts_with("select")
+        // The collision settings belong to the station, not to the backup's
+        // RAPID: a copy of the backup would not carry the change back.
+        && !name.starts_with("collision.")
 }
 impl OpenStationApp {
     /// Start work on another thread. `work` gets the progress to report
@@ -146,10 +149,18 @@ impl OpenStationApp {
     /// Run an engine command, in the background when it can take long on
     /// the opened backup (on a copy of it, swapped in when done). Returns
     /// `None` when it went to the background.
+    ///
+    /// A collision check of the last run (`collision.check`) always runs
+    /// in the background, with a station or a backup: it changes nothing,
+    /// so the commands after it go on at once (the card and the Command
+    /// line get its result when it is done).
     pub(super) fn run_call_maybe_background(
         &mut self,
         call: &Call,
     ) -> Option<Result<Outcome, ApiError>> {
+        if crate::api::collision_check_in_background(call) {
+            return Some(self.collision_check_call(call));
+        }
         let long = self.automation.state.cell.is_some() && in_background(&call.name);
         if !long {
             return Some(self.run_call(call));

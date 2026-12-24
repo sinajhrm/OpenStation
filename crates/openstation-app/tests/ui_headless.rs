@@ -1615,6 +1615,165 @@ fn collision_check_runs_in_the_background_for_every_source() {
         if with_backup {
             assert!(texts.iter().any(|t| t == tw(W::CollisionBackupNote)));
         }
+        // AND the button ran the engine's command: the Command line shows
+        // it, as every command a window runs.
+        assert!(
+            h.console_commands().iter().any(|c| c == "collision.check"),
+            "backup {with_backup}: {:?}",
+            h.console_commands()
+        );
+        // WHEN the pair is turned off and the check typed in the Command
+        // line: the matrix change is made on the window's station (with a
+        // backup open too: it is not a change of the backup's RAPID), and
+        // the typed check runs in the background as the button's does.
+        let undo_before = h.app.automation.state.journal.undo_len();
+        h.type_line("collision.matrix a=tool0 b=Clamp on=false");
+        assert_eq!(
+            h.app.automation.state.collision.overrides.len(),
+            1,
+            "backup {with_backup}: {}",
+            h.status()
+        );
+        assert_eq!(h.app.automation.state.journal.undo_len(), undo_before + 1);
+        h.type_line_without_waiting("collision.check");
+        assert!(
+            h.task_running(tw(W::CollisionTask)),
+            "backup {with_backup}: typed, no task, status {}",
+            h.status()
+        );
+        assert!(h.settle(), "backup {with_backup}: the check did not end");
+        let report = h.app.automation.collisions.clone().unwrap();
+        assert!(
+            !report
+                .events
+                .iter()
+                .any(|e| e.a == "tool0" && e.b == "Clamp"),
+            "backup {with_backup}: {:?}",
+            report.events
+        );
+        assert_eq!(
+            h.console_commands()
+                .iter()
+                .filter(|c| *c == "collision.check")
+                .count(),
+            2
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every collision check in the window is background work, wherever it
+/// comes from: a typed check of the pose, a line of the local API and an
+/// AI client's tool call. The frames go on while it runs; the client's
+/// answer comes when it ends (and the API's commands after it run then).
+#[test]
+fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
+    use glam::DVec3;
+    use openstation_app::i18n::{WorkText as W, tw};
+    use std::sync::mpsc::TryRecvError;
+
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    // GIVEN a run of the demo station and a 10 mm block on the flange's
+    // stub (no tool is mounted) where the run ends.
+    h.run("simulate").unwrap();
+    for _ in 0..600 {
+        if h.app.automation.last_sim.is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    let sim = h.app.automation.last_sim.clone().unwrap();
+    let state = &mut h.app.automation.state;
+    let robot = state.robot.as_ref().unwrap();
+    let last = sim.report.trajectory.last().unwrap().joints;
+    let flange = state
+        .station
+        .world_pose(robot.base)
+        .unwrap()
+        .compose(kine::fk::flange_pose(&robot.model, &last));
+    let mesh = state.station.add_mesh(station_model::mesh::Mesh::cuboid(
+        glam::Vec3::splat(-5.0),
+        glam::Vec3::splat(5.0),
+    ));
+    state
+        .station
+        .add_object(
+            "Clamp",
+            ObjectKind::Obstacle,
+            station_model::scene::Pose::from_translation(
+                flange.transform_point(DVec3::new(0.0, 0.0, 25.0)),
+            ),
+            Some(mesh),
+        )
+        .unwrap();
+    let found_clamp = |h: &Headless| {
+        h.app
+            .automation
+            .collisions
+            .as_ref()
+            .is_some_and(|r| r.events.iter().any(|e| e.a == "tool0" && e.b == "Clamp"))
+    };
+
+    // WHEN the pose check is typed: a task on the frame it starts.
+    h.type_line_without_waiting("collision.check what=pose");
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    assert!(h.settle());
+    assert!(h.status().contains("at the robot's pose"), "{}", h.status());
+
+    // WHEN a local API client sends a check.
+    let rx = h.api_request("collision.check");
+    // THEN the check is a task, and the client waits for its answer.
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    assert!(h.settle());
+    let json = rx.try_recv().unwrap();
+    // AND the answer is the check's, and the window keeps its report.
+    assert!(json.contains("\"ok\":true"), "{json}");
+    assert!(json.contains("tool0 - Clamp"), "{json}");
+    assert!(found_clamp(&h), "{:?}", h.app.automation.collisions);
+    // AND a check that cannot start answers at once, with the reason.
+    let rx = h.api_request("collision.check bodies=Nope; collision.matrix");
+    let json = rx.try_recv().unwrap();
+    assert!(json.contains("\"ok\":false"), "{json}");
+    assert!(json.contains("Nope"), "{json}");
+    assert!(!h.task_running(tw(W::CollisionTask)));
+
+    // WHEN an AI client calls the check as a tool.
+    h.app.automation.collisions = None;
+    let rx = h.tool_call("collision_check", mcp::Map::new());
+    // THEN it is a task too, and the reply waits for it.
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    assert!(h.settle());
+    let Ok(mcp::ToolReply::Done(result)) = rx.try_recv() else {
+        panic!("no reply");
+    };
+    assert!(!result.is_error, "{result:?}");
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("tool0 - Clamp"), "{text}");
+    assert!(found_clamp(&h));
+
+    // WHEN an API line holds a command after the check.
+    let rx = h.api_request("collision.check; collision.matrix");
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    assert!(h.settle());
+    // THEN it ran when the check ended, and its answer is the client's.
+    let json = rx.try_recv().unwrap();
+    assert!(json.contains("\"ok\":true"), "{json}");
+    assert!(json.contains("every other pair is checked"), "{json}");
+    // AND the Command line shows each check, as every command a window runs.
+    assert_eq!(
+        h.console_commands(),
+        [
+            "simulate",
+            "collision.check what=pose",
+            "collision.check",
+            "collision.check bodies=Nope",
+            "collision.check",
+            "collision.check",
+            "collision.matrix"
+        ]
+    );
 }

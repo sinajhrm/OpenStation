@@ -32,6 +32,12 @@ pub struct Snapshot {
     /// id: names need not be unique, and every object is compared with
     /// itself.
     display: BTreeMap<(String, u64), Shown>,
+    /// The collision settings: the pairs turned on or off over the
+    /// defaults, and the clearance's bits.
+    collision: (
+        Vec<(kine::collide::BodyKey, kine::collide::BodyKey, bool)>,
+        u64,
+    ),
 }
 
 /// How an object is displayed, in a form that compares and hashes exactly.
@@ -100,6 +106,10 @@ impl Snapshot {
     pub fn take(s: &AppState) -> Self {
         let mut out = Self {
             joints: s.robot.as_ref().map_or([0.0; 6], |r| r.joints),
+            collision: (
+                s.collision.overrides.clone(),
+                s.collision.clearance_mm.to_bits(),
+            ),
             ..Self::default()
         };
         for o in s.station.objects() {
@@ -201,6 +211,7 @@ impl Snapshot {
             j.to_bits().hash(&mut h);
         }
         self.display.hash(&mut h);
+        self.collision.hash(&mut h);
         h.finish()
     }
 
@@ -253,6 +264,20 @@ impl Snapshot {
             c.rows.push("the robot moves".to_owned());
         }
         display_rows(&mut c, &self.display, &after.display);
+        if self.collision.0 != after.collision.0 {
+            c.rows.push(format!(
+                "the collision matrix changes ({} pairs set by you, now {})",
+                self.collision.0.len(),
+                after.collision.0.len()
+            ));
+        }
+        if self.collision.1 != after.collision.1 {
+            c.rows.push(format!(
+                "the collision clearance changes ({} mm, now {} mm)",
+                f64::from_bits(self.collision.1),
+                f64::from_bits(after.collision.1)
+            ));
+        }
         c
     }
 }

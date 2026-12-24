@@ -28,7 +28,10 @@
 //!   it and the station's mounted tool (none when a backup opens), not the
 //!   `tooldata` each RAPID move names.
 //!
-//! For the full story: docs/decisions.md, package M3-b3.
+//! The engine's `collision.check` and `collision.matrix` (`api`) run
+//! through this module, and the window's check runs the same command.
+//!
+//! For the full story: docs/decisions.md, packages M3-b3 and M3-b4a.
 
 use crate::hook::AppAutomation;
 use crate::i18n::{WorkText as W, tw};
@@ -268,6 +271,57 @@ struct Prepared {
     bodies: Option<Vec<BodyKey>>,
 }
 
+/// Why a part, fixture or obstacle of the station is not in the scene a
+/// check builds: a collision command that names it is refused rather than
+/// reporting "clear" for a body that was never looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unchecked {
+    /// It is hidden: hidden objects are not checked.
+    Hidden,
+    /// It hangs under one of the robot's links or its tool, so it moves
+    /// with the arm (not a part that stays where it is).
+    MovesWithArm,
+    /// It has no shape to check: no mesh, a mesh without triangles, or no
+    /// place in the world.
+    NoShape,
+}
+
+/// What moves during a run: the robot's six links and its tool's object.
+/// The base stands still, so its other children are statics like any part.
+fn movers(robot: &crate::robot::RobotInstance) -> Vec<ObjectId> {
+    let mut movers: Vec<ObjectId> = robot.links.to_vec();
+    movers.extend(robot.tool_object);
+    movers
+}
+
+/// Whether the scene holds the station object `o` (a part, fixture or
+/// obstacle), and why not: the one rule [`Prepared::gather`] and
+/// [`bodies`] share.
+fn unchecked(
+    station: &Station,
+    o: &station_model::scene::StationObject,
+    movers: &[ObjectId],
+) -> Option<Unchecked> {
+    if !o.display.visible {
+        return Some(Unchecked::Hidden);
+    }
+    // ASSUMPTION (OpenStation's choice, docs/decisions.md, package M3-b3):
+    // what hangs under a link or the tool moves with the arm, so it is not
+    // a part that stays where it is; it is left out rather than checked
+    // where it stood when the check began.
+    if moves_with(station, o.id, movers) {
+        return Some(Unchecked::MovesWithArm);
+    }
+    let has_triangles = o
+        .mesh
+        .and_then(|m| station.mesh(m))
+        .is_some_and(|m| m.triangle_count() > 0);
+    if !has_triangles || station.world_pose(o.id).is_none() {
+        return Some(Unchecked::NoShape);
+    }
+    None
+}
+
 /// The object `id` is one of `movers` or its parent chain reaches one of
 /// them.
 fn moves_with(station: &Station, id: ObjectId, movers: &[ObjectId]) -> bool {
@@ -339,25 +393,15 @@ impl Prepared {
             Some(t) => (t.pieces(opts.tip_clearance_mm), false),
             None => (tool0_stub_pieces(opts.tip_clearance_mm), true),
         };
-        // What moves during a run: the six links and the tool. The base
-        // stands still, so its other children are statics like any part.
-        let mut movers: Vec<ObjectId> = robot.links.to_vec();
-        movers.extend(robot.tool_object);
-        let statics = station
+        let movers = movers(robot);
+        let statics: Vec<(BodyKey, Arc<Mesh>, Pose)> = station
             .objects()
             .iter()
             .filter(|o| {
-                o.display.visible
-                    && matches!(
-                        o.kind,
-                        ObjectKind::Part | ObjectKind::Fixture | ObjectKind::Obstacle
-                    )
-                    // ASSUMPTION (OpenStation's choice, docs/decisions.md,
-                    // package M3-b3): what hangs under a link or the tool
-                    // moves with the arm, so it is not a part that stays
-                    // where it is; it is left out rather than checked where
-                    // it stood when the check began.
-                    && !moves_with(station, o.id, &movers)
+                matches!(
+                    o.kind,
+                    ObjectKind::Part | ObjectKind::Fixture | ObjectKind::Obstacle
+                ) && unchecked(station, o, &movers).is_none()
             })
             .filter_map(|o| {
                 let mesh = station.mesh_arc(o.mesh?)?;
@@ -365,6 +409,33 @@ impl Prepared {
                 Some((BodyKey::Object(o.id.0), mesh, world))
             })
             .collect();
+        // A body named for the check must be in the scene: limited to bodies
+        // the scene does not hold, every pair would be off and the check
+        // would read as "clear" for something it never looked at. The
+        // engine's resolver refuses such names first (`refs::bodies`); this
+        // holds for any other caller.
+        if let Some(only) = &opts.bodies {
+            for key in only {
+                let held = match key {
+                    BodyKey::Link(k) => *k <= 6,
+                    BodyKey::Tool => !tool.is_empty(),
+                    BodyKey::Object(_) => statics.iter().any(|(k, ..)| k == key),
+                };
+                if !held {
+                    let (name, _) = name_of(&body_names(state), *key);
+                    return Err(match key {
+                        BodyKey::Tool => format!(
+                            "{name} is not checked: the tip clearance leaves none of it (give a \
+                             smaller tip=)"
+                        ),
+                        _ => format!(
+                            "{name} is not in the collision check (hidden, moving with the arm, \
+                             or without a shape)"
+                        ),
+                    });
+                }
+            }
+        }
         Ok(Self {
             model: robot.model.clone(),
             description: robot.description,
@@ -461,6 +532,152 @@ fn name_of(names: &BTreeMap<BodyKey, BodyName>, key: BodyKey) -> (String, Option
 #[must_use]
 pub fn body_name(state: &AppState, key: BodyKey) -> (String, Option<ObjectId>) {
     name_of(&body_names(state), key)
+}
+
+/// One body a collision command can name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodyEntry {
+    /// The body in the matrix's terms.
+    pub key: BodyKey,
+    /// Its name, as reports give it.
+    pub name: String,
+    /// Its station object; `None` for the stub that stands for a missing
+    /// tool.
+    pub object: Option<ObjectId>,
+    /// A part, fixture or obstacle the scene does not hold, and why (the
+    /// same rule as the check's); `None` for every body that is checked.
+    pub unchecked: Option<Unchecked>,
+}
+
+/// Every body of the station's collision check, in the matrix's order:
+/// the robot's base, links and tool (the stub without one), then every
+/// part, fixture and obstacle (those the check leaves out marked with the
+/// reason). Empty without a robot.
+#[must_use]
+pub fn bodies(state: &AppState) -> Vec<BodyEntry> {
+    let Some(robot) = &state.robot else {
+        return Vec::new();
+    };
+    let movers = movers(robot);
+    body_names(state)
+        .into_iter()
+        .map(|(key, n)| BodyEntry {
+            key,
+            unchecked: n
+                .object
+                .filter(|_| !key.is_robot())
+                .and_then(|id| state.station.object(id))
+                .and_then(|o| unchecked(&state.station, o, &movers)),
+            name: n.name,
+            object: n.object,
+        })
+        .collect()
+}
+
+/// The matrix the robot's check starts from: its neighbours on the arm and
+/// the robot pairs that touch at the all-zero pose are off (with the tool
+/// as checked with the default tip clearance). Pairs of a robot body and a
+/// part are never off by default.
+///
+/// # Errors
+/// A sentence when there is no robot.
+pub fn default_matrix(state: &AppState) -> Result<kine::collide::Matrix, String> {
+    let mut prepared = Prepared::gather(state, &CollisionOptions::default())?;
+    // The defaults are the robot's own: building the parts' shapes would
+    // only cost time.
+    prepared.statics.clear();
+    prepared.overrides.clear();
+    Ok(prepared.scene().matrix)
+}
+
+/// What a check at one pose found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoseCheck {
+    /// The joints checked (rad).
+    pub joints: [f64; 6],
+    /// The pairs in contact (or, with a clearance, closer than it).
+    pub hits: Vec<PairHitNamed>,
+    /// No tool is mounted: the 50 mm stub stood for one.
+    pub tool_stub: bool,
+}
+
+/// Check the robot where it stands now against itself and the station,
+/// with the station's collision settings and `opts`.
+///
+/// # Errors
+/// A sentence when there is no robot or `opts.bodies` is an empty list.
+pub fn check_current_pose(state: &AppState, opts: &CollisionOptions) -> Result<PoseCheck, String> {
+    Ok(PoseJob::for_current_pose(state, opts)?.check(None))
+}
+
+/// A check of the robot where it stands, ready to run on any thread: what
+/// the station holds and the robot's joints, gathered when it was made.
+/// Building the scene (every visible part's triangles) can take long for a
+/// large part, so the window runs it in the background as it runs a check
+/// of a run.
+#[derive(Debug, Clone)]
+pub struct PoseJob {
+    prepared: Prepared,
+    joints: [f64; 6],
+    clearance_mm: f64,
+}
+
+impl PoseJob {
+    /// A check of the robot's current pose against the station as it is
+    /// now, with the station's collision settings and `opts`.
+    ///
+    /// # Errors
+    /// A sentence when there is no robot or `opts.bodies` names nothing the
+    /// scene holds.
+    pub fn for_current_pose(state: &AppState, opts: &CollisionOptions) -> Result<Self, String> {
+        Ok(Self {
+            prepared: Prepared::gather(state, opts)?,
+            joints: state.robot.as_ref().map_or([0.0; 6], |r| r.joints),
+            clearance_mm: opts.clearance_mm,
+        })
+    }
+
+    /// The clearance the check reports near misses at (mm).
+    #[must_use]
+    pub fn clearance_mm(&self) -> f64 {
+        self.clearance_mm
+    }
+
+    /// Check: build the scene and look at the one pose. `progress`
+    /// (optional) gets the phase.
+    #[must_use]
+    pub fn check(&self, progress: Option<&Progress>) -> PoseCheck {
+        if let Some(p) = progress {
+            p.set_phase(tw(W::CollisionPhasePreparing));
+        }
+        let scene = self.prepared.scene();
+        if let Some(p) = progress {
+            p.set_phase(tw(W::CollisionPhaseChecking));
+        }
+        let hits = scene
+            .check_pose(&self.joints, self.clearance_mm)
+            .into_iter()
+            .map(|hit| {
+                let (a, a_id) = self.prepared.name(hit.a);
+                let (b, b_id) = self.prepared.name(hit.b);
+                PairHitNamed {
+                    a,
+                    b,
+                    a_key: hit.a,
+                    b_key: hit.b,
+                    a_id,
+                    b_id,
+                    distance: hit.distance,
+                    point: hit.point,
+                }
+            })
+            .collect();
+        PoseCheck {
+            joints: self.joints,
+            hits,
+            tool_stub: self.prepared.tool_stub,
+        }
+    }
 }
 
 /// The scene of the station as it is now, with its settings and `opts`;
@@ -1289,6 +1506,83 @@ mod tests {
         let err = check_run(&state, &traj, &none, None).unwrap_err();
         assert!(err.contains("no bodies to check"), "{err}");
         assert!(scene_for(&state, &none).is_none());
+    }
+
+    #[test]
+    fn a_check_limited_to_bodies_the_scene_does_not_hold_is_refused() {
+        let mut state = bare_robot(true);
+        let link6 = state.robot.as_ref().unwrap().links[5];
+        let at = flange_at(&state, &[0.0; 6]);
+        let traj = axis1_sweep(-0.3, 0.0, 15);
+        // A part with no mesh, a part with an empty mesh, a part carried
+        // by link 6 and a hidden part: none is in the scene.
+        let ghost = state
+            .station
+            .add_object("Ghost", ObjectKind::Obstacle, Pose::IDENTITY, None)
+            .unwrap();
+        let empty_mesh = state.station.add_mesh(Mesh::default());
+        let empty = state
+            .station
+            .add_object("Empty", ObjectKind::Part, Pose::IDENTITY, Some(empty_mesh))
+            .unwrap();
+        let carried = add_block(
+            &mut state,
+            "Carried",
+            ObjectKind::Part,
+            at.transform_point(DVec3::new(0.0, 0.0, 150.0)),
+            20.0,
+        );
+        state.station.set_parent(carried, Some(link6)).unwrap();
+        let hidden = add_block(
+            &mut state,
+            "Hidden",
+            ObjectKind::Part,
+            DVec3::new(3000.0, 0.0, 0.0),
+            20.0,
+        );
+        state.station.object_mut(hidden).unwrap().display.visible = false;
+        let entries = bodies(&state);
+        let reason = |id: ObjectId| {
+            entries
+                .iter()
+                .find(|b| b.object == Some(id))
+                .and_then(|b| b.unchecked)
+        };
+        assert_eq!(reason(ghost), Some(Unchecked::NoShape));
+        assert_eq!(reason(empty), Some(Unchecked::NoShape));
+        assert_eq!(reason(carried), Some(Unchecked::MovesWithArm));
+        assert_eq!(reason(hidden), Some(Unchecked::Hidden));
+        assert!(
+            entries
+                .iter()
+                .filter(|b| b.key.is_robot())
+                .all(|b| b.unchecked.is_none())
+        );
+        // Limited to any of them, the check would turn every pair off and
+        // read as clear: refused, for a run and for the pose.
+        for id in [ghost, empty, carried, hidden] {
+            let only = CollisionOptions {
+                bodies: Some(vec![BodyKey::Object(id.0)]),
+                ..CollisionOptions::default()
+            };
+            let err = check_run(&state, &traj, &only, None).unwrap_err();
+            assert!(err.contains("is not in the collision check"), "{err}");
+            assert!(check_current_pose(&state, &only).is_err());
+        }
+        // The tool when the tip clearance leaves none of it.
+        let no_tool = CollisionOptions {
+            bodies: Some(vec![BodyKey::Tool]),
+            tip_clearance_mm: 400.0,
+            ..CollisionOptions::default()
+        };
+        let err = check_run(&state, &traj, &no_tool, None).unwrap_err();
+        assert!(err.contains("tip clearance leaves none"), "{err}");
+        // With a body the scene holds among them, the check runs.
+        let mixed = CollisionOptions {
+            bodies: Some(vec![BodyKey::Tool, BodyKey::Link(3)]),
+            ..CollisionOptions::default()
+        };
+        assert!(check_run(&state, &traj, &mixed, None).is_ok());
     }
 
     #[test]

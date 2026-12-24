@@ -23,6 +23,7 @@
 
 mod aicmds;
 mod assistcmds;
+mod collisioncmds;
 pub mod commands;
 mod displaycmds;
 mod importcmds;
@@ -37,6 +38,11 @@ mod refs;
 mod renaming;
 mod snapcmds;
 
+pub(crate) use collisioncmds::{
+    CheckDone as CollisionCheckDone, CheckJob as CollisionCheckJob,
+    finish_check as collision_finish, plan_check as collision_plan,
+    runs_in_background as collision_check_in_background,
+};
 pub(crate) use recentcmds::{path_to_open as recent_path_to_open, remember as remember_recent};
 pub(crate) use refs::{glob, object_list};
 pub(crate) use renaming::{items as rename_items, plan as rename_preview};
@@ -669,6 +675,13 @@ pub fn run(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
             )
         })
     })?;
+    check_args(spec, call)?;
+    (spec.run)(ctx, &Args { call })
+}
+
+/// The call's arguments are the command's and the required ones are
+/// given: what [`run`] checks before a command runs.
+fn check_args(spec: &Spec, call: &Call) -> Result<(), ApiError> {
     for (k, _) in &call.args {
         if !spec.params.iter().any(|p| p.key.eq_ignore_ascii_case(k)) {
             let keys: Vec<&str> = spec.params.iter().map(|p| p.key).collect();
@@ -691,7 +704,7 @@ pub fn run(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
             )));
         }
     }
-    (spec.run)(ctx, &Args { call })
+    Ok(())
 }
 
 /// Run a script's commands in order, stopping at the first that fails.

@@ -2067,6 +2067,70 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::assistcmds::fallback,
     },
+    // ---- Collisions (M3): `super::collisioncmds`
+    Spec {
+        name: "collision.check",
+        summary: "Check the last run (station or backup) for collisions of the robot's base, links and tool with each other and the parts, with contact times; what=pose checks the robot where it stands",
+        params: &[
+            opt(
+                "what",
+                Kind::Choice(super::collisioncmds::WHAT),
+                "run (the last run, default) or pose (the robot's axes now)",
+            ),
+            opt(
+                "clearance",
+                Kind::Number,
+                "mm: pairs closer than this are near misses (default: the station's, 0)",
+            ),
+            opt(
+                "tip",
+                Kind::Number,
+                "mm of the tool before its TCP left out (default 5)",
+            ),
+            opt(
+                "bodies",
+                Kind::Text,
+                "only pairs with one of these: names (* any run), id:<n>, robot, links, tool, parts, @sel, @all",
+            ),
+        ],
+        edits: false,
+        // It reports; the report is kept with the run it is of (the
+        // window's card shows it), like the run itself.
+        kind: CmdKind::Read,
+        run: super::collisioncmds::check,
+    },
+    Spec {
+        name: "collision.matrix",
+        summary: "Which pairs of bodies the collision check looks at: with nothing, the pairs that are off and why; a= [b=] on= turns pairs on or off, reset=true puts every pair back, clearance= the station's near-miss distance (one undo step, saved with the station)",
+        params: &[
+            opt(
+                "a",
+                Kind::Text,
+                "bodies: names (* any run), id:<n>, robot, links, tool, parts, @sel, @all",
+            ),
+            opt(
+                "b",
+                Kind::Text,
+                "the bodies on the other side of each pair (default: every pair within a=)",
+            ),
+            opt(
+                "on",
+                Kind::Bool,
+                "true checks the pairs, false leaves them out",
+            ),
+            opt("reset", Kind::Bool, "every pair back to its default"),
+            opt(
+                "clearance",
+                Kind::Number,
+                "mm: the station's near-miss distance (0: contacts only)",
+            ),
+        ],
+        edits: true,
+        // With nothing it only lists, but every other form is an undo
+        // step: the stricter kind.
+        kind: CmdKind::Edit,
+        run: super::collisioncmds::matrix,
+    },
 ];
 
 // ---------------------------------------------------------------------------

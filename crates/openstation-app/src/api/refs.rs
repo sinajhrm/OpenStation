@@ -12,10 +12,13 @@
 //! a name, a pattern or `@sel`). Parts and work objects also take
 //! `id:<n>`: the one object with that id, whatever it is called (names
 //! need not be unique; `display.list` shows the ids of those that are not).
+//! The collision commands name bodies ([`bodies`]): the robot's base, links
+//! and tool and the visible parts, by name or by group.
 
 use super::ApiError;
 use crate::align::{FrameChoice, MoveItem};
 use crate::state::AppState;
+use kine::collide::BodyKey;
 use station_model::scene::{ObjectId, ObjectKind, TargetId};
 
 /// Targets a command names.
@@ -480,6 +483,145 @@ pub(crate) fn object_list(state: &AppState, ids: &[ObjectId]) -> String {
         .join(",")
 }
 
+/// The words that name groups of collision bodies.
+const BODY_GROUPS: [&str; 4] = ["robot", "links", "tool", "parts"];
+
+/// The bodies of the collision check a list names (`collision.check
+/// bodies=`, `collision.matrix a= b=`): the robot's base (its name, such
+/// as `IRB4600`), its links (`IRB4600_link1` …), its tool (the tool's name,
+/// or `tool0` without one) and the visible parts, fixtures and obstacles,
+/// by name (`*` wildcards) or `id:<n>`; the groups `robot` (base and
+/// links), `links`, `tool` and `parts`; `@sel` and `@all` (or `all`). A
+/// body whose name is exactly a group word is that body, not the group.
+/// A part the check leaves out (hidden, hanging under the arm or the tool,
+/// or without a shape) is refused with the reason when named, and left out
+/// of groups and patterns.
+pub(crate) fn bodies(state: &AppState, list: &str) -> Result<Vec<BodyKey>, ApiError> {
+    if state.robot.is_none() {
+        return Err(ApiError::new(
+            "there is no robot: the collision check's bodies are a robot's base, links and tool \
+             and the parts around it (add a robot first)",
+        ));
+    }
+    use crate::collision::Unchecked;
+    let known = crate::collision::bodies(state);
+    let visible = || known.iter().filter(|b| b.unchecked.is_none());
+    // A body the check leaves out is refused, with the reason, rather than
+    // resolved: the check would turn every pair off and read as "clear".
+    let refusal = |b: &crate::collision::BodyEntry| {
+        let name = &b.name;
+        ApiError::new(match b.unchecked {
+            Some(Unchecked::MovesWithArm) => format!(
+                "{name} hangs under the robot's arm or tool, so it moves with it and is not \
+                 checked for collisions (give it another parent to check it)"
+            ),
+            Some(Unchecked::NoShape) => format!(
+                "{name} has no shape to check for collisions (no mesh, or one without triangles)"
+            ),
+            _ => format!(
+                "{name} is hidden, and hidden objects are not checked for collisions \
+                 (object.show objects={name} first)"
+            ),
+        })
+    };
+    let mut out = Vec::new();
+    if entries(list).next().is_none() {
+        return Err(ApiError::new(
+            "name at least one body: a part, the robot's base, a link or the tool, or a group \
+             (robot, links, tool, parts)",
+        ));
+    }
+    for e in entries(list) {
+        let exact: Vec<&crate::collision::BodyEntry> = if e.contains('*') {
+            Vec::new()
+        } else {
+            known
+                .iter()
+                .filter(|b| b.name.eq_ignore_ascii_case(e))
+                .collect()
+        };
+        if !exact.is_empty() {
+            if let [first, ..] = exact.as_slice()
+                && exact.iter().all(|b| b.unchecked.is_some())
+            {
+                return Err(refusal(first));
+            }
+            exact
+                .iter()
+                .filter(|b| b.unchecked.is_none())
+                .for_each(|b| push_unique(&mut out, b.key));
+        } else if let Some(group) = BODY_GROUPS.iter().find(|g| g.eq_ignore_ascii_case(e)) {
+            visible()
+                .filter(|b| match *group {
+                    "robot" => matches!(b.key, BodyKey::Link(_)),
+                    "links" => matches!(b.key, BodyKey::Link(k) if k > 0),
+                    "tool" => b.key == BodyKey::Tool,
+                    _ => matches!(b.key, BodyKey::Object(_)),
+                })
+                .for_each(|b| push_unique(&mut out, b.key));
+        } else if is_all(e) || e.eq_ignore_ascii_case("all") {
+            visible().for_each(|b| push_unique(&mut out, b.key));
+        } else if is_sel(e) {
+            let selected = selected_objects(state);
+            let found: Vec<BodyKey> = visible()
+                .filter(|b| b.object.is_some_and(|id| selected.contains(&id)))
+                .map(|b| b.key)
+                .collect();
+            if found.is_empty() {
+                return Err(ApiError::new(
+                    "nothing selected is a collision body (a visible part, the robot's base, a \
+                     link or the tool)",
+                ));
+            }
+            found.into_iter().for_each(|k| push_unique(&mut out, k));
+        } else if let Some(n) = id_entry(e) {
+            let body = known
+                .iter()
+                .find(|b| b.object.is_some_and(|id| id.0 == n))
+                .ok_or_else(|| {
+                    ApiError::unknown_name(
+                        e,
+                        format!(
+                            "no collision body has id {n} (bodies are the robot's base, links \
+                             and tool and the parts, fixtures and obstacles)"
+                        ),
+                    )
+                })?;
+            if body.unchecked.is_some() {
+                return Err(refusal(body));
+            }
+            push_unique(&mut out, body.key);
+        } else {
+            let found: Vec<BodyKey> = visible()
+                .filter(|b| glob(e, &b.name))
+                .map(|b| b.key)
+                .collect();
+            if found.is_empty() {
+                if let Some(h) = known
+                    .iter()
+                    .find(|b| b.unchecked.is_some() && glob(e, &b.name))
+                {
+                    return Err(refusal(h));
+                }
+                return Err(ApiError::unknown_name(
+                    e,
+                    format!(
+                        "{e} names no collision body: a visible part, the robot's base, a link, \
+                         the tool, or a group (robot, links, tool, parts)"
+                    ),
+                ));
+            }
+            found.into_iter().for_each(|k| push_unique(&mut out, k));
+        }
+    }
+    if out.is_empty() {
+        return Err(ApiError::new(format!(
+            "{list} names no collision body (a group with nothing in it)"
+        )));
+    }
+    Ok(out)
+}
+
 /// Axes or a frame a command names.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Frame {
@@ -668,5 +810,115 @@ mod tests {
         assert_eq!(objects(&state, "@sel").unwrap(), [table, twin]);
         assert_eq!(object_list(&state, &[table]), "Table");
         assert_eq!(object_list(&state, &[]), "");
+    }
+
+    #[test]
+    fn bodies_resolves_groups_globs_and_exact_names_first() {
+        use station_model::scene::Pose;
+        let mut state = AppState::demo();
+        let link3 = state.robot.as_ref().unwrap().links[2];
+        let table = BodyKey::Object(state.object_by_name("Table").unwrap().0);
+        let plate_id = state.object_by_name("Plate").unwrap();
+        let plate = BodyKey::Object(plate_id.0);
+        let links = |from: u8| (from..=6).map(BodyKey::Link).collect::<Vec<_>>();
+        // Names, case ignored, in the order given; the demo has no tool, so
+        // the stub that stands for one is named tool0.
+        assert_eq!(
+            bodies(&state, "table, IRB4600_LINK3, tool0").unwrap(),
+            [table, BodyKey::Link(3), BodyKey::Tool]
+        );
+        // The groups.
+        assert_eq!(bodies(&state, "robot").unwrap(), links(0));
+        assert_eq!(bodies(&state, "LINKS").unwrap(), links(1));
+        assert_eq!(bodies(&state, "tool").unwrap(), [BodyKey::Tool]);
+        let mut parts = bodies(&state, "parts").unwrap();
+        parts.sort();
+        let mut want = vec![table, plate];
+        want.sort();
+        assert_eq!(parts, want);
+        // A pattern over every body's name, and everything.
+        assert_eq!(bodies(&state, "IRB4600_link*").unwrap(), links(1));
+        assert_eq!(bodies(&state, "@all").unwrap().len(), 10);
+        assert_eq!(bodies(&state, "all").unwrap().len(), 10);
+        // What is selected, of the bodies; nothing selected is refused.
+        assert!(bodies(&state, "@sel").is_err());
+        state.selected = Some(link3);
+        state.selection.objects = vec![plate_id];
+        let mut sel = bodies(&state, "@sel").unwrap();
+        sel.sort();
+        assert_eq!(sel, [BodyKey::Link(3), plate]);
+        // By id.
+        assert_eq!(
+            bodies(&state, &format!("id:{}", plate_id.0)).unwrap(),
+            [plate]
+        );
+        // A body named exactly like a group is that body, not the group.
+        let cube = |state: &mut AppState| {
+            state.station.add_mesh(station_model::mesh::Mesh::cuboid(
+                glam::Vec3::splat(-5.0),
+                glam::Vec3::splat(5.0),
+            ))
+        };
+        let mesh = cube(&mut state);
+        let named_parts = state
+            .station
+            .add_object("Parts", ObjectKind::Obstacle, Pose::IDENTITY, Some(mesh))
+            .unwrap();
+        assert_eq!(
+            bodies(&state, "parts").unwrap(),
+            [BodyKey::Object(named_parts.0)]
+        );
+        // A part without a shape is not in the check: named, it is refused
+        // with the reason (a check limited to it would read as clear);
+        // groups, patterns and everything leave it out.
+        let empty = state
+            .station
+            .add_object("Ghost", ObjectKind::Obstacle, Pose::IDENTITY, None)
+            .unwrap();
+        let err = bodies(&state, "Ghost").unwrap_err();
+        assert!(err.message.contains("Ghost has no shape"), "{err}");
+        assert!(bodies(&state, &format!("id:{}", empty.0)).is_err());
+        assert!(bodies(&state, "Gho*").is_err());
+        assert!(
+            !bodies(&state, "@all")
+                .unwrap()
+                .contains(&BodyKey::Object(empty.0))
+        );
+        // A part that hangs under a link moves with the arm: refused too.
+        let mesh = cube(&mut state);
+        let carried = state
+            .station
+            .add_object("Carried", ObjectKind::Part, Pose::IDENTITY, Some(mesh))
+            .unwrap();
+        assert_eq!(
+            bodies(&state, "Carried").unwrap(),
+            [BodyKey::Object(carried.0)]
+        );
+        state.station.set_parent(carried, Some(link3)).unwrap();
+        let err = bodies(&state, "Carried").unwrap_err();
+        assert!(err.message.contains("moves with it"), "{err}");
+        assert!(bodies(&state, "Car*").is_err());
+        assert!(
+            !bodies(&state, "@all")
+                .unwrap()
+                .contains(&BodyKey::Object(carried.0))
+        );
+        // A misspelt name is a question about that name.
+        let err = bodies(&state, "Tabel").unwrap_err();
+        assert_eq!(err.unknown.as_deref(), Some("Tabel"));
+        assert!(err.message.contains("names no collision body"), "{err}");
+        // A hidden part is not checked: named, it is refused with the way
+        // to show it; the groups leave it out.
+        state.station.object_mut(plate_id).unwrap().display.visible = false;
+        let err = bodies(&state, "Plate").unwrap_err();
+        assert!(err.message.contains("Plate is hidden"), "{err}");
+        assert!(err.message.contains("object.show objects=Plate"), "{err}");
+        assert!(bodies(&state, "Pla*").is_err());
+        assert!(!bodies(&state, "parts,table").unwrap().contains(&plate));
+        assert!(!bodies(&state, "@all").unwrap().contains(&plate));
+        // Without a robot there are no bodies.
+        let err = bodies(&AppState::default(), "all").unwrap_err();
+        assert!(err.message.contains("there is no robot"), "{err}");
+        assert!(bodies(&state, " , ").is_err());
     }
 }

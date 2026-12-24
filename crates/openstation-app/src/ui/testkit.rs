@@ -303,6 +303,51 @@ impl Headless {
         self.settle();
     }
 
+    /// [`Headless::type_line`] without waiting: background work it starts
+    /// is still running when this returns (no frame has run since).
+    pub fn type_line_without_waiting(&mut self, text: &str) {
+        self.app.run_console_text(text);
+    }
+
+    /// A line of the local API, as the window serves one from a client
+    /// (the server itself is off here): the receiver gets its JSON answer,
+    /// at once or, when background work is waited for, on a later frame.
+    pub fn api_request(&mut self, text: &str) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.app.serve_api_text(
+            text,
+            Box::new(move |json| {
+                let _ = tx.send(json);
+            }),
+        );
+        rx
+    }
+
+    /// An AI client's tool call, as the window serves one (an MCP client's
+    /// or the Assistant's), in Auto mode: the receiver gets the reply, at
+    /// once or, when background work is waited for, on a later frame.
+    pub fn tool_call(
+        &mut self,
+        name: &str,
+        arguments: mcp::Map<String, mcp::Value>,
+    ) -> std::sync::mpsc::Receiver<mcp::ToolReply> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let call = mcp::ToolCall {
+            name: name.to_owned(),
+            arguments,
+            answers: mcp::Map::new(),
+            can_ask: false,
+            client: "test".to_owned(),
+        };
+        let env = crate::agent::Env {
+            mode: crate::settings::PermissionMode::Auto,
+            window: true,
+        };
+        let next = crate::agent::call(&mut self.app.automation, &env, &call);
+        self.app.mcp_next(next, tx);
+        rx
+    }
+
     /// The commands the Command line shows, oldest first, in their text
     /// form: what the menus, buttons, keys and typing ran.
     #[must_use]

@@ -5,11 +5,16 @@
 use super::OpenStationApp;
 use super::kit;
 use super::shell::fill;
-use crate::collision::{CollisionEvent, CollisionJob, CollisionOptions, CollisionReport};
+use crate::api::{ApiError, Call, CollisionCheckDone, CollisionCheckJob, Outcome};
+use crate::collision::CollisionEvent;
 use crate::i18n::{WorkText as W, tw};
 use crate::program::Simulation;
 use eframe::egui;
 use std::path::PathBuf;
+
+/// What to do with a collision check's outcome when it ends (on the
+/// window's thread): answer the local API's client or an AI client.
+pub(super) type CheckThen = Box<dyn FnOnce(&mut OpenStationApp, Result<Outcome, ApiError>) + Send>;
 
 impl OpenStationApp {
     /// The Simulation tab without a backup: run, playback, checks.
@@ -172,56 +177,110 @@ impl OpenStationApp {
         self.show_properties = true;
     }
 
-    /// Check the last run (a station's or a backup's) for collisions, in
-    /// the background with progress and Cancel in the status bar. The task
-    /// calls [`crate::collision::CollisionJob::check`], the function the
-    /// engine's check calls; what the station holds is gathered here, so
-    /// edits made while it runs do not reach it.
+    /// Check the last run (a station's or a backup's) for collisions: the
+    /// engine's `collision.check`, run as the Command line runs it (in the
+    /// background with progress and Cancel in the status bar).
     pub(super) fn check_collisions(&mut self) {
-        if self.tasks.running(tw(W::CollisionTask)) {
-            self.status = tw(W::CollisionBusy).to_owned();
-            return;
-        }
-        if self.automation.last_sim.is_none() {
-            self.status = tw(W::CollisionNeedsRun).to_owned();
-            return;
-        }
-        let opts = CollisionOptions::from_settings(&self.automation.state.collision);
-        let job = match CollisionJob::for_last_run(&self.automation, &opts) {
-            Ok(job) => job,
-            Err(e) => {
-                self.status = e;
-                return;
-            }
-        };
-        self.show_collision_card();
-        self.spawn_task(tw(W::CollisionTask).to_owned(), false, move |progress| {
-            let report = job.check(Some(&progress));
-            Box::new(move |app: &mut OpenStationApp| app.finish_collisions(report))
-        });
+        let _ = self.run_call_maybe_background(&Call::new("collision.check"));
     }
 
-    /// A collision check is done: its report is kept when its run is still
-    /// the one shown.
-    fn finish_collisions(&mut self, report: CollisionReport) {
-        let shown = self.automation.last_sim.as_ref().map(Simulation::run_id);
-        if report.run != shown {
-            self.status = tw(W::CollisionStale).to_owned();
-            return;
+    /// `collision.check` typed or from a button: [`Self::collision_check_then`]
+    /// with nothing more to do when it ends (the Command line gets what it
+    /// found).
+    pub(super) fn collision_check_call(&mut self, call: &Call) -> Result<Outcome, ApiError> {
+        let result = self.collision_check_then(call, Box::new(|_, _| {}));
+        if result.is_err() {
+            self.console_failed();
         }
-        let secs = format!("{:.2}", report.elapsed_s);
-        self.status = if report.stopped {
-            tw(W::CollisionStopped).to_owned()
-        } else if report.events.is_empty() {
-            fill(tw(W::CollisionClear), &[&report.samples, &secs])
-        } else {
-            fill(
-                tw(W::CollisionFound),
-                &[&report.events.len(), &report.samples, &secs],
-            )
+        result
+    }
+
+    /// `collision.check` (of the last run or of the pose) in the window,
+    /// wherever the call comes from: its arguments are read and what the
+    /// station holds is gathered here (so edits made while it runs do not
+    /// reach it), the check runs on a worker thread with progress and
+    /// Cancel, and [`Self::finish_collisions`] keeps a run's report. One
+    /// check at a time. `then` gets the command's outcome on the window's
+    /// thread exactly once: when the check ends, or at once when it cannot
+    /// start (the local API and AI clients answer from it). Returns what
+    /// the start said.
+    pub(super) fn collision_check_then(
+        &mut self,
+        call: &Call,
+        then: CheckThen,
+    ) -> Result<Outcome, ApiError> {
+        match self.plan_collision_check(call) {
+            Ok(job) => {
+                let result = Ok(Outcome::say(tw(W::CollisionChecking)));
+                self.after_call(call, &result);
+                if job.is_run() {
+                    self.show_collision_card();
+                }
+                self.spawn_task(tw(W::CollisionTask).to_owned(), false, move |progress| {
+                    let done = job.run(Some(&progress));
+                    Box::new(move |app: &mut OpenStationApp| {
+                        let r = app.finish_collisions(done);
+                        then(app, r);
+                    })
+                });
+                result
+            }
+            Err(e) => {
+                let result = Err(e.clone());
+                self.after_call(call, &result);
+                then(self, Err(e));
+                result
+            }
+        }
+    }
+
+    fn plan_collision_check(&mut self, call: &Call) -> Result<CollisionCheckJob, ApiError> {
+        if self.tasks.running(tw(W::CollisionTask)) {
+            return Err(ApiError::new(tw(W::CollisionBusy)));
+        }
+        let pose = call
+            .get("what")
+            .is_some_and(|w| w.trim().eq_ignore_ascii_case("pose"));
+        if !pose && self.automation.last_sim.is_none() {
+            // A check of a run with nothing run: the window's own words.
+            return Err(ApiError::new(tw(W::CollisionNeedsRun)));
+        }
+        crate::api::collision_plan(&self.automation, call)
+    }
+
+    /// A collision check is done: a run's report is kept when its run is
+    /// still the one shown (else the check is stale and says so), and the
+    /// Command line gets what the command found.
+    fn finish_collisions(&mut self, done: CollisionCheckDone) -> Result<Outcome, ApiError> {
+        let status = match &done {
+            CollisionCheckDone::Run(report) => {
+                let shown = self.automation.last_sim.as_ref().map(Simulation::run_id);
+                if report.run != shown {
+                    self.status = tw(W::CollisionStale).to_owned();
+                    return Err(ApiError::new(tw(W::CollisionStale)));
+                }
+                let secs = format!("{:.2}", report.elapsed_s);
+                Some(if report.stopped {
+                    tw(W::CollisionStopped).to_owned()
+                } else if report.events.is_empty() {
+                    fill(tw(W::CollisionClear), &[&report.samples, &secs])
+                } else {
+                    fill(
+                        tw(W::CollisionFound),
+                        &[&report.events.len(), &report.samples, &secs],
+                    )
+                })
+            }
+            CollisionCheckDone::Pose(..) => None,
         };
-        self.automation.collisions = Some(report);
-        self.show_collision_card();
+        let run = status.is_some();
+        let outcome = crate::api::collision_finish(&mut self.automation, done);
+        self.console_report(&outcome.message, &outcome.rows);
+        self.status = status.unwrap_or_else(|| outcome.message.clone());
+        if run {
+            self.show_collision_card();
+        }
+        Ok(outcome)
     }
 
     /// Save the 3D view as a PNG where the user chooses (a Save dialog,

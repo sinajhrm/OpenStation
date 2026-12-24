@@ -205,6 +205,20 @@ impl OpenStationApp {
             Next::Reply(r) => {
                 let _ = reply.send(r);
             }
+            // A collision check runs in the background as a typed one does
+            // (building the scene and sweeping a run can take long); the
+            // client gets its answer when it ends.
+            Next::Run { call, changes } if api::collision_check_in_background(&call) => {
+                let asked = call.clone();
+                let _ = self.collision_check_then(
+                    &call,
+                    // It changes nothing: no `after_change` (which would
+                    // put the run and its new report aside).
+                    Box::new(move |_: &mut OpenStationApp, r| {
+                        let _ = reply.send(ToolReply::Done(agent::result_of(&asked, &r, &changes)));
+                    }),
+                );
+            }
             Next::Run { call, changes } => {
                 let r = self.mcp_run(&call, &changes);
                 let _ = reply.send(ToolReply::Done(r));

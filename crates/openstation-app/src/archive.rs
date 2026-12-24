@@ -17,6 +17,7 @@ use crate::program::{MoveKind, ProgramPath, ProgramRow};
 use crate::robot;
 use crate::state::AppState;
 use glam::{DQuat, DVec3, Vec3};
+use kine::collide::BodyKey;
 use station_model::mesh::{CircleFeature, Mesh};
 use station_model::robots::{self, RobotDescription};
 use station_model::scene::{DisplayMode, ObjectId, ObjectKind, Pose, Rgba, TargetId};
@@ -51,17 +52,26 @@ pub const FORMAT: &str = "ostation";
 /// and their exact bytes, and an older build refuses a station with
 /// another robot instead of showing the wrong one.
 ///
+/// Version 6 ([`V_COLLISION`]): the collision settings (`collision`:
+/// `clearance` in mm and `pairs[]` of `a`, `b` and `on`, each body
+/// `"base"`, `"link1"` … `"link6"`, `"tool"` or `{"object": id}`), the
+/// pairs the user turned on or off over the default matrix. Written only
+/// when they differ from the defaults; other stations keep their version
+/// and their bytes.
+///
 /// A file is written with the lowest version that holds its content; a
 /// later format change adds its own condition above the others in
 /// `save_text` (highest version first).
-pub const VERSION: f64 = V_ROBOT_MODEL;
+pub const VERSION: f64 = V_COLLISION;
 /// The version that added path calls, instructions, process tags, given
 /// configurations and the program's own speeds.
 const V4: f64 = 4.0;
 /// The version that added robots other than the IRB 4600-40/2.55.
 pub const V_ROBOT_MODEL: f64 = 5.0;
+/// The version that added the collision settings.
+pub const V_COLLISION: f64 = 6.0;
 /// Every version this build reads.
-const READABLE_VERSIONS: [f64; 5] = [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL];
+const READABLE_VERSIONS: [f64; 6] = [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION];
 /// The model string station files have always written for the
 /// IRB 4600-40/2.55 (one of its aliases in the catalog); still written for
 /// it, so its stations keep their bytes.
@@ -422,7 +432,10 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
         .any(|p| !p.calls.is_empty() || !p.instructions.is_empty() || p.process.is_some())
         || !state.program.confs.is_empty()
         || !state.program.speeds.is_empty();
-    let version = if other_robot {
+    let collision = collision_json(state);
+    let version = if collision.is_some() {
+        V_COLLISION
+    } else if other_robot {
         V_ROBOT_MODEL
     } else if v4_content {
         V4
@@ -544,6 +557,9 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
         .and_then(|f| crate::measure::frame_ref(state, f))
     {
         fields.push(("measure_frame".to_owned(), Json::Str(r)));
+    }
+    if let Some(c) = collision {
+        fields.push(("collision".to_owned(), c));
     }
     let doc = Json::Obj(fields);
     jsonio::write(&doc).map_err(|e| ArchiveError::Json(e.to_string()))
@@ -1031,6 +1047,9 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
             Err(e) => state.load_notes.push(e),
         }
     }
+    // The collision settings (version 6); a pair naming an object the file
+    // does not hold is dropped.
+    state.collision = read_collision(&doc, &object_map)?;
     #[allow(clippy::cast_possible_truncation)]
     state.restore_counters(state.station.targets().len() as u32);
     Ok(state)
@@ -1574,6 +1593,126 @@ fn read_circles(v: Option<&Json>, ctx: &str) -> Result<Vec<CircleFeature>, Archi
         .collect()
 }
 
+/// A collision body as the station file writes it: `"base"`, `"link1"` …
+/// `"link6"`, `"tool"`, or `{"object": id}` with the id the file's object
+/// list gives it.
+fn body_json(key: BodyKey) -> Json {
+    match key {
+        BodyKey::Link(0) => Json::Str("base".to_owned()),
+        BodyKey::Link(k) => Json::Str(format!("link{k}")),
+        BodyKey::Tool => Json::Str("tool".to_owned()),
+        #[allow(clippy::cast_precision_loss)]
+        BodyKey::Object(id) => Json::Obj(vec![("object".to_owned(), Json::Num(id as f64))]),
+    }
+}
+
+/// The `collision` section, when the station's collision settings differ
+/// from the defaults. A pair naming an object the file does not hold (it
+/// was deleted) is left out.
+fn collision_json(state: &AppState) -> Option<Json> {
+    let settings = &state.collision;
+    let saved_object = |id: u64| {
+        state.station.object(ObjectId(id)).is_some()
+            && state.robot.as_ref().is_none_or(|r| {
+                r.base.0 != id
+                    && !r.links.iter().any(|l| l.0 == id)
+                    && r.tool_object.map(|t| t.0) != Some(id)
+            })
+    };
+    let keep = |k: BodyKey| match k {
+        BodyKey::Object(id) => saved_object(id),
+        _ => true,
+    };
+    let pairs: Vec<Json> = settings
+        .overrides
+        .iter()
+        .filter(|(a, b, _)| keep(*a) && keep(*b))
+        .map(|&(a, b, on)| {
+            Json::Obj(vec![
+                ("a".to_owned(), body_json(a)),
+                ("b".to_owned(), body_json(b)),
+                ("on".to_owned(), Json::Bool(on)),
+            ])
+        })
+        .collect();
+    if pairs.is_empty() && settings.clearance_mm == 0.0 {
+        return None;
+    }
+    Some(Json::Obj(vec![
+        ("clearance".to_owned(), Json::Num(settings.clearance_mm)),
+        ("pairs".to_owned(), Json::Arr(pairs)),
+    ]))
+}
+
+/// A collision body of the station file; `Ok(None)` for an object the
+/// file does not hold (the pair is dropped: what it named is gone).
+fn read_body(
+    v: Option<&Json>,
+    ctx: &str,
+    object_map: &HashMap<u64, ObjectId>,
+) -> Result<Option<BodyKey>, ArchiveError> {
+    let bad = || {
+        schema(format!(
+            "{ctx} is not a collision body (\"base\", \"link1\" to \"link6\", \"tool\" or \
+             {{\"object\": id}})"
+        ))
+    };
+    match v {
+        Some(Json::Str(s)) => match s.as_str() {
+            "base" => Ok(Some(BodyKey::Link(0))),
+            "tool" => Ok(Some(BodyKey::Tool)),
+            other => other
+                .strip_prefix("link")
+                .and_then(|k| k.parse::<u8>().ok())
+                .filter(|k| (1..=6).contains(k))
+                .map(|k| Some(BodyKey::Link(k)))
+                .ok_or_else(bad),
+        },
+        Some(o @ Json::Obj(_)) => {
+            let old = read_u64(o.get("object"), &format!("{ctx}.object"))?;
+            Ok(object_map.get(&old).map(|id| BodyKey::Object(id.0)))
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// The station's collision settings from the file's `collision` section
+/// (none: the defaults).
+fn read_collision(
+    doc: &Json,
+    object_map: &HashMap<u64, ObjectId>,
+) -> Result<crate::collision::CollisionSettings, ArchiveError> {
+    let mut out = crate::collision::CollisionSettings::default();
+    let Some(c) = doc.get("collision").filter(|c| !c.is_null()) else {
+        return Ok(out);
+    };
+    if let Some(v) = c.get("clearance") {
+        out.clearance_mm = v
+            .num()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or_else(|| schema("collision.clearance is not a distance of 0 mm or more"))?;
+    }
+    for (i, p) in c
+        .get("pairs")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let ctx = format!("collision.pairs[{i}]");
+        let a = read_body(p.get("a"), &format!("{ctx}.a"), object_map)?;
+        let b = read_body(p.get("b"), &format!("{ctx}.b"), object_map)?;
+        let on = p
+            .get("on")
+            .and_then(Json::boolean)
+            .ok_or_else(|| schema(format!("{ctx}.on is not true or false")))?;
+        if let (Some(a), Some(b)) = (a, b) {
+            out.overrides.push((a, b, on));
+        }
+    }
+    Ok(out)
+}
+
 fn kind_name(kind: ObjectKind) -> Result<&'static str, ArchiveError> {
     Ok(match kind {
         ObjectKind::Tool => "tool",
@@ -2068,13 +2207,16 @@ mod tests {
     fn loader_accepts_every_listed_version() {
         // A literal list, not READABLE_VERSIONS: dropping an old version
         // from the constant must fail here.
-        for version in [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL] {
+        for version in [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION] {
             let text = format!("{{\"format\":\"ostation\",\"version\":{version}}}");
             assert!(load_text(&text).is_ok(), "version {version}");
         }
-        assert_eq!(READABLE_VERSIONS, [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL]);
-        assert_eq!(VERSION, V_ROBOT_MODEL);
-        let newer = V_ROBOT_MODEL + 1.0;
+        assert_eq!(
+            READABLE_VERSIONS,
+            [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION]
+        );
+        assert_eq!(VERSION, V_COLLISION);
+        let newer = V_COLLISION + 1.0;
         let text = format!("{{\"format\":\"ostation\",\"version\":{newer}}}");
         let Err(err) = load_text(&text) else {
             panic!("a newer version must be refused");
@@ -2301,5 +2443,111 @@ mod tests {
         assert!(fallback.cell.is_none());
         assert!(fallback.object_by_name(&part.name).is_ok());
         assert!(!fallback.load_notes.is_empty());
+    }
+
+    /// The demo station with the Table's pair with the tool turned off.
+    fn demo_with_a_pair_off() -> (AppState, ObjectId) {
+        let mut state = AppState::demo();
+        let table = state.object_by_name("Table").unwrap();
+        state.collision.overrides = vec![(BodyKey::Tool, BodyKey::Object(table.0), false)];
+        (state, table)
+    }
+
+    #[test]
+    fn collision_section_absent_keeps_old_version_bytes() {
+        // Collision settings at their defaults: no section, and the version
+        // the rest of the content needs (3 for the demo), byte for byte as
+        // before this format change.
+        let state = AppState::demo();
+        let text = save_text(&state).unwrap();
+        assert!(!text.contains("\"collision\""), "{text}");
+        assert_eq!(version_of(&text), 3.0);
+        // Turned off and back to the defaults: the same bytes again.
+        let (mut changed, _) = demo_with_a_pair_off();
+        assert_ne!(save_text(&changed).unwrap(), text);
+        changed.collision = crate::collision::CollisionSettings::default();
+        assert_eq!(save_text(&changed).unwrap(), text);
+        // An older file without the section loads with the defaults.
+        let loaded = load_text(&text).unwrap();
+        assert_eq!(
+            loaded.collision,
+            crate::collision::CollisionSettings::default()
+        );
+        // A version-4 station stays version 4.
+        let mut v4 = AppState::demo();
+        let i = v4.add_path();
+        v4.add_call(i, 0, None).unwrap();
+        assert_eq!(version_of(&save_text(&v4).unwrap()), V4);
+    }
+
+    #[test]
+    fn collision_section_writes_the_allocated_version() {
+        let (mut state, _) = demo_with_a_pair_off();
+        state
+            .collision
+            .overrides
+            .push((BodyKey::Link(5), BodyKey::Link(6), true));
+        state.collision.clearance_mm = 2.5;
+        let text = save_text(&state).unwrap();
+        // The number the format allocates now, not a literal.
+        assert_eq!(version_of(&text), VERSION);
+        assert_eq!(VERSION, V_COLLISION);
+        let section = jsonio::parse(&text).unwrap();
+        let c = section.get("collision").unwrap();
+        assert_eq!(c.get("clearance").and_then(Json::num), Some(2.5));
+        let pairs = c.get("pairs").and_then(Json::arr).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].get("a").and_then(Json::str), Some("tool"));
+        assert_eq!(pairs[1].get("a").and_then(Json::str), Some("link5"));
+        assert_eq!(pairs[1].get("b").and_then(Json::str), Some("link6"));
+        // Loaded, the object key names the loaded Table (ids renumber).
+        let loaded = load_text(&text).unwrap();
+        let table2 = loaded.object_by_name("Table").unwrap();
+        assert_eq!(
+            loaded.collision.overrides,
+            [
+                (BodyKey::Tool, BodyKey::Object(table2.0), false),
+                (BodyKey::Link(5), BodyKey::Link(6), true)
+            ]
+        );
+        assert_eq!(loaded.collision.clearance_mm, 2.5);
+        // A fixed point from the first load on.
+        let again = save_text(&loaded).unwrap();
+        assert_eq!(save_text(&load_text(&again).unwrap()).unwrap(), again);
+        // A clearance alone also needs the section.
+        let mut only = AppState::demo();
+        only.collision.clearance_mm = 1.0;
+        assert_eq!(version_of(&save_text(&only).unwrap()), V_COLLISION);
+        // A broken section is refused with its place named.
+        let bad = text.replacen("\"link5\"", "\"link9\"", 1);
+        assert_ne!(bad, text);
+        let Err(err) = load_text(&bad) else {
+            panic!("link9 must be refused");
+        };
+        assert!(err.to_string().contains("collision.pairs[1].a"), "{err}");
+        let bad = text.replacen("\"clearance\":2.5", "\"clearance\":-1", 1);
+        assert_ne!(bad, text);
+        assert!(load_text(&bad).is_err());
+    }
+
+    #[test]
+    fn collision_pair_with_missing_object_is_dropped_on_load() {
+        let (state, table) = demo_with_a_pair_off();
+        let text = save_text(&state).unwrap();
+        // The file names an object id no object of the file has.
+        let missing = text.replacen(
+            &format!("{{\"object\":{}}}", table.0),
+            "{\"object\":987654}",
+            1,
+        );
+        assert_ne!(missing, text, "the pair names the Table by its id");
+        let loaded = load_text(&missing).unwrap();
+        assert!(loaded.collision.overrides.is_empty());
+        assert!(loaded.load_notes.is_empty(), "{:?}", loaded.load_notes);
+        // An object deleted before saving: its pair is not written.
+        let (mut deleted, table) = demo_with_a_pair_off();
+        deleted.station.remove_object(table).unwrap();
+        let text = save_text(&deleted).unwrap();
+        assert!(!text.contains("\"collision\""), "{text}");
     }
 }
