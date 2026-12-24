@@ -28,6 +28,12 @@ pub(super) enum Command {
     Save,
     SaveAs,
     ExportPackage,
+    /// File > Back up station (`backup.create`).
+    BackupCreate,
+    /// File > Restore station backup (`backup.restore`).
+    BackupRestore,
+    /// File > Verify station backup (`backup.verify`).
+    BackupVerify,
     WriteBackup,
     CloseBackup,
     Quit,
@@ -99,6 +105,18 @@ pub(super) fn shortcut_text(ctx: &egui::Context, cmd: Command) -> Option<String>
     super::keys::keys_of(ctx, cmd)
         .first()
         .map(|k| ctx.format_shortcut(k))
+}
+
+/// File > Restore station backup waits for an answer about the folder
+/// chosen: it is not new or empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RestoreAsk {
+    /// The station backup to restore.
+    file: PathBuf,
+    /// The folder chosen.
+    to: PathBuf,
+    /// What the folder is (the question follows from it).
+    folder: crate::station_backup::RestoreFolder,
 }
 
 /// The part files the importer reads (`station_model::import::Format`).
@@ -252,6 +270,11 @@ impl OpenStationApp {
                     self.export_package_to(&dir);
                 }
             }
+            // A station, an opened backup and a station file alike, through
+            // the engine (`backup.create`, `backup.restore`, `backup.verify`).
+            Command::BackupCreate => self.backup_create_dialog(),
+            Command::BackupRestore => self.backup_restore_dialog(),
+            Command::BackupVerify => self.backup_verify_dialog(),
             Command::WriteBackup => {
                 if cell_mode {
                     self.cell_ui.tab = super::cell::CellTab::Export;
@@ -805,6 +828,208 @@ impl OpenStationApp {
         ]);
     }
 
+    // ---- Station backups (File menu) ----------------------------------------
+    //
+    // Each entry asks for its files with the system's dialogs and runs the
+    // engine command (`backup.create`, `backup.verify`, `backup.restore`),
+    // which the window runs in the background with progress and Cancel.
+    // The only thing decided here is which question to ask about the
+    // folder chosen for a restore, by `station_backup::restore_folder`.
+
+    /// The system's file dialogs may open (never in verification and test
+    /// runs: nobody would answer them).
+    fn dialogs_allowed(&self) -> bool {
+        self.smoke == super::SmokeMode::Off
+    }
+
+    /// The name a new station backup is offered under: the station file's,
+    /// the station's or the opened backup's, with `.osbackup`.
+    fn backup_file_suggestion(&self) -> String {
+        let state = &self.automation.state;
+        let stem = state
+            .station_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .or_else(|| state.station_name.clone())
+            .or_else(|| {
+                state
+                    .cell
+                    .as_ref()
+                    .and_then(|c| c.origin.file_stem())
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "station".to_owned());
+        format!("{stem}.osbackup")
+    }
+
+    /// File > Back up station: a Save dialog, then `backup.create`.
+    fn backup_create_dialog(&mut self) {
+        if !self.dialogs_allowed() {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title(tw(W::DialogBackupCreate))
+            .add_filter(tw(W::FilterOsbackup), &["osbackup"])
+            .set_file_name(self.backup_file_suggestion())
+            .save_file()
+        {
+            self.backup_create_to(&with_extension(&path, "osbackup"));
+        }
+    }
+
+    /// Back up the station into `path` (what the Save dialog answered).
+    pub(super) fn backup_create_to(&mut self, path: &Path) {
+        self.run_calls(vec![
+            crate::api::Call::new("backup.create").with("path", path.display()),
+        ]);
+    }
+
+    /// File > Verify station backup: an Open dialog, then `backup.verify`.
+    fn backup_verify_dialog(&mut self) {
+        if !self.dialogs_allowed() {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title(tw(W::DialogBackupVerify))
+            .add_filter(tw(W::FilterOsbackup), &["osbackup"])
+            .pick_file()
+        {
+            self.backup_verify_file(&path);
+        }
+    }
+
+    /// Verify the station backup `path` (what the Open dialog answered).
+    pub(super) fn backup_verify_file(&mut self, path: &Path) {
+        self.run_calls(vec![
+            crate::api::Call::new("backup.verify").with("path", path.display()),
+        ]);
+    }
+
+    /// File > Restore station backup: an Open dialog for the backup, then
+    /// a folder dialog for where it goes.
+    fn backup_restore_dialog(&mut self) {
+        if !self.dialogs_allowed() {
+            return;
+        }
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title(tw(W::DialogBackupFile))
+            .add_filter(tw(W::FilterOsbackup), &["osbackup"])
+            .pick_file()
+        {
+            self.backup_restore_pick_folder(file);
+        }
+    }
+
+    /// The folder dialog of a restore (again after Choose another folder).
+    fn backup_restore_pick_folder(&mut self, file: PathBuf) {
+        if !self.dialogs_allowed() {
+            return;
+        }
+        if let Some(to) = rfd::FileDialog::new()
+            .set_title(tw(W::DialogBackupFolder))
+            .pick_folder()
+        {
+            self.backup_restore_into(file, to);
+        }
+    }
+
+    /// Restore `file` into the folder `to` (what the dialogs answered): at
+    /// once into a new or empty folder; over a folder OpenStation restored
+    /// before only after Replace; any other folder is never offered
+    /// Replace, only another folder.
+    pub(super) fn backup_restore_into(&mut self, file: PathBuf, to: PathBuf) {
+        let folder = crate::station_backup::restore_folder(&to);
+        if folder.is_free() {
+            self.backup_restore_go(&file, &to, false);
+        } else {
+            self.backup_ask = Some(RestoreAsk { file, to, folder });
+        }
+    }
+
+    /// Run the restore (unsaved work is asked about first: the restored
+    /// station takes the place of what is open).
+    fn backup_restore_go(&mut self, file: &Path, to: &Path, replace: bool) {
+        let mut call = crate::api::Call::new("backup.restore")
+            .with("path", file.display())
+            .with("to", to.display());
+        if replace {
+            call = call.with("replace", "true");
+        }
+        if self.ask_first(super::guard::Pending::Call(call.clone())) {
+            return;
+        }
+        self.run_calls(vec![call]);
+    }
+
+    /// The question about the folder chosen for a restore, while it waits:
+    /// Replace / Choose another folder / Cancel over a folder OpenStation
+    /// restored before, Choose another folder / Cancel over any other.
+    fn backup_restore_window(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.backup_ask.clone() else {
+            return;
+        };
+        let marked = ask.folder == crate::station_backup::RestoreFolder::Restored;
+        let mut answer: Option<u8> = None;
+        egui::Window::new(tw(W::DialogBackupTitle))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                let to = ask.to.display().to_string();
+                let text = match ask.folder {
+                    crate::station_backup::RestoreFolder::Restored => {
+                        let from = ask.file.file_name().map_or_else(
+                            || ask.file.display().to_string(),
+                            |n| n.to_string_lossy().into_owned(),
+                        );
+                        fill(tw(W::BackupReplaceAsk), &[&to, &from])
+                    }
+                    crate::station_backup::RestoreFolder::NotAFolder => {
+                        fill(tw(W::BackupFolderNotFolder), &[&to])
+                    }
+                    crate::station_backup::RestoreFolder::Unreadable(why) => {
+                        fill(tw(W::BackupFolderUnreadable), &[&to, &why.to_string()])
+                    }
+                    _ => fill(tw(W::BackupFolderTaken), &[&to]),
+                };
+                ui.label(text);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if marked && super::kit::primary(ui, tw(W::DialogBackupReplace), true).clicked()
+                    {
+                        answer = Some(0);
+                    }
+                    let other = if marked {
+                        ui.button(tw(W::DialogBackupOther))
+                    } else {
+                        super::kit::primary(ui, tw(W::DialogBackupOther), true)
+                    };
+                    if other.clicked() {
+                        answer = Some(1);
+                    }
+                    if ui.button(tw(W::Cancel)).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        answer = Some(2);
+                    }
+                });
+            });
+        match answer {
+            Some(0) => {
+                self.backup_ask = None;
+                self.backup_restore_go(&ask.file, &ask.to, true);
+            }
+            Some(1) => {
+                self.backup_ask = None;
+                self.backup_restore_pick_folder(ask.file);
+            }
+            Some(_) => self.backup_ask = None,
+            None => {}
+        }
+    }
+
     /// Keyboard shortcuts, unless a text field has the keyboard.
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // A text field has the keyboard, or the shortcuts window waits
@@ -947,6 +1172,30 @@ impl OpenStationApp {
                         true,
                     );
                 }
+                // Station backups: the same entries for a station, an
+                // opened backup and a station file.
+                ui.separator();
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::BackupCreate,
+                    tw(W::MenuBackupCreate),
+                    true,
+                );
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::BackupRestore,
+                    tw(W::MenuBackupRestore),
+                    true,
+                );
+                item(
+                    ui,
+                    &mut cmd,
+                    Command::BackupVerify,
+                    tw(W::MenuBackupVerify),
+                    true,
+                );
                 ui.separator();
                 item(
                     ui,
@@ -1284,6 +1533,7 @@ impl OpenStationApp {
 
     pub(super) fn windows(&mut self, ctx: &egui::Context) {
         self.settings_windows(ctx);
+        self.backup_restore_window(ctx);
         if self.show_about {
             let mut open = true;
             egui::Window::new(te(E::MenuAbout))
@@ -1409,6 +1659,9 @@ pub(super) fn command_label(cmd: Command) -> String {
         Command::Save => te(E::SaveShortcut).to_owned(),
         Command::SaveAs => te(E::MenuSaveAs).to_owned(),
         Command::ExportPackage => te(E::MenuPackage).to_owned(),
+        Command::BackupCreate => tw(W::MenuBackupCreate).to_owned(),
+        Command::BackupRestore => tw(W::MenuBackupRestore).to_owned(),
+        Command::BackupVerify => tw(W::MenuBackupVerify).to_owned(),
         Command::WriteBackup => te(E::MenuWriteBackup).to_owned(),
         Command::CloseBackup => tc(C::CloseCell).to_owned(),
         Command::Quit => te(E::MenuQuit).to_owned(),
@@ -1488,5 +1741,399 @@ fn with_extension(path: &Path, ext: &str) -> PathBuf {
         path.to_path_buf()
     } else {
         path.with_extension(ext)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::ui::Startup;
+    use crate::ui::testkit::Headless;
+    use std::collections::BTreeMap;
+
+    /// A folder of the test's own under the system temp folder: never the
+    /// user's documents.
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "openstation-shell-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Every file under `root` with its bytes.
+    fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(dir) = todo.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else {
+                    let bytes = std::fs::read(&p).unwrap();
+                    out.insert(p, bytes);
+                }
+            }
+        }
+        out
+    }
+
+    /// The window with a station backup of the demo station written.
+    fn window_with_backup(dir: &Path) -> (Headless, PathBuf) {
+        let mut h = Headless::new(Startup::default());
+        h.frames(2);
+        let file = dir.join("demo.osbackup");
+        h.run(&format!("backup.create path=\"{}\"", file.display()))
+            .unwrap();
+        (h, file)
+    }
+
+    /// The texts of the open question about the restore folder.
+    fn question(h: &mut Headless) -> Vec<String> {
+        h.frames(2);
+        h.texts()
+    }
+
+    #[test]
+    fn restore_into_marked_folder_asks_replace() {
+        let dir = temp("marked");
+        let (mut h, file) = window_with_backup(&dir);
+        let ws = dir.join("ws");
+        // A new folder: no question, restored in the background.
+        h.app.backup_restore_into(file.clone(), ws.clone());
+        assert_eq!(h.app.backup_ask, None);
+        assert!(h.app.tasks.any(), "the restore runs in the background");
+        assert!(h.settle());
+        assert!(ws.join(backup::restore::MARKER).is_file());
+        let before = tree(&ws);
+        // The same folder again: it holds the restore mark, so the window
+        // asks, with Replace among the answers.
+        h.app.backup_restore_into(file.clone(), ws.clone());
+        let texts = question(&mut h);
+        assert!(texts.iter().any(|t| t == tw(W::DialogBackupReplace)));
+        assert!(texts.iter().any(|t| t == tw(W::DialogBackupOther)));
+        assert!(texts.iter().any(|t| t == tw(W::Cancel)));
+        assert!(
+            texts.iter().any(|t| t.contains("restored before")),
+            "{texts:?}"
+        );
+        assert!(!h.app.tasks.any(), "nothing runs before the answer");
+        // Cancel: the question goes, the folder stays as it was.
+        assert!(h.click_text(tw(W::Cancel)));
+        assert_eq!(h.app.backup_ask, None);
+        assert!(!h.app.tasks.any());
+        assert_eq!(tree(&ws), before);
+        // Asked again, Replace runs the engine's restore with replace=true.
+        h.app.backup_restore_into(file.clone(), ws.clone());
+        let _ = question(&mut h);
+        assert!(h.click_text(tw(W::DialogBackupReplace)));
+        assert_eq!(h.app.backup_ask, None);
+        assert!(h.settle());
+        let last = h.console_commands().pop().unwrap();
+        assert!(
+            last.starts_with("backup.restore") && last.contains("replace=true"),
+            "{last}"
+        );
+        assert!(
+            h.status().contains("earlier restore was replaced"),
+            "{}",
+            h.status()
+        );
+        let station = std::path::absolute(ws.join("station.ostation")).unwrap();
+        assert_eq!(
+            h.app.automation.state.station_path.as_deref(),
+            Some(station.as_path())
+        );
+        assert!(ws.join(backup::restore::MARKER).is_file());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_into_unmarked_folder_offers_no_replace() {
+        let dir = temp("unmarked");
+        let (mut h, file) = window_with_backup(&dir);
+        // A folder with someone's file, which OpenStation did not restore.
+        let theirs = dir.join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("notes.txt"), b"mine").unwrap();
+        let before = tree(&theirs);
+        h.app.backup_restore_into(file.clone(), theirs.clone());
+        let texts = question(&mut h);
+        assert!(!texts.iter().any(|t| t == tw(W::DialogBackupReplace)));
+        assert!(texts.iter().any(|t| t == tw(W::DialogBackupOther)));
+        assert!(texts.iter().any(|t| t == tw(W::Cancel)));
+        assert!(
+            texts.iter().any(|t| t.contains("did not restore it")),
+            "{texts:?}"
+        );
+        // Choose another folder: the question goes (the folder dialog is
+        // not opened in tests), nothing is written.
+        assert!(h.click_text(tw(W::DialogBackupOther)));
+        assert_eq!(h.app.backup_ask, None);
+        assert!(!h.app.tasks.any());
+        assert_eq!(tree(&theirs), before);
+        // A file in place of a folder: no Replace either.
+        h.app
+            .backup_restore_into(file.clone(), theirs.join("notes.txt"));
+        let texts = question(&mut h);
+        assert!(!texts.iter().any(|t| t == tw(W::DialogBackupReplace)));
+        assert!(
+            texts.iter().any(|t| t.contains("not a folder")),
+            "{texts:?}"
+        );
+        assert!(h.click_text(tw(W::Cancel)));
+        assert_eq!(h.app.backup_ask, None);
+        assert_eq!(tree(&theirs), before);
+        // A folder that cannot be read: said so, with the reason, and no
+        // Replace (a name every system refuses stands in for a folder
+        // without list permission, which takes the same way).
+        h.app
+            .backup_restore_into(file.clone(), dir.join("bad\0name"));
+        let texts = question(&mut h);
+        assert!(!texts.iter().any(|t| t == tw(W::DialogBackupReplace)));
+        assert!(
+            texts.iter().any(|t| t.contains("could not be read")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("not a folder")),
+            "{texts:?}"
+        );
+        assert!(h.click_text(tw(W::Cancel)));
+        assert_eq!(h.app.backup_ask, None);
+        assert!(!h.app.tasks.any());
+        assert!(
+            !h.console_commands()
+                .iter()
+                .any(|c| c.starts_with("backup.restore")),
+            "{:?}",
+            h.console_commands()
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is open changes while a restore runs (a part's display changed
+    /// on the window's thread): the restored station is not put in its
+    /// place, nothing of that work is lost, and the sentence says where the
+    /// restored station is. The unsaved-work question was asked (or not
+    /// needed) before the restore started, so it never covered that work.
+    #[test]
+    fn restore_does_not_open_over_work_done_meanwhile() {
+        let dir = temp("meanwhile");
+        let (mut h, file) = window_with_backup(&dir);
+        let ws = dir.join("ws");
+        let before = h.app.automation.state.station_path.clone();
+        assert!(!h.app.automation.state.is_dirty());
+        h.app.backup_restore_into(file.clone(), ws.clone());
+        assert!(h.app.tasks.any(), "the restore runs in the background");
+        // No frame has run, so the restore cannot have ended yet.
+        h.run("display.set objects=Plate mode=wireframe").unwrap();
+        assert!(h.app.automation.state.is_dirty());
+        assert!(h.settle());
+        assert!(
+            ws.join("station.ostation").is_file(),
+            "the folder is written"
+        );
+        assert_eq!(h.app.automation.state.station_path, before);
+        assert!(h.app.automation.state.is_dirty(), "the edit is still there");
+        assert!(
+            h.status().contains("changed while the restore ran"),
+            "{}",
+            h.status()
+        );
+        // Restored again with nothing changed meanwhile, it opens (the
+        // work counted as saved, so no unsaved-work question comes first).
+        h.app.automation.state.mark_saved();
+        let ws2 = dir.join("ws2");
+        h.app.backup_restore_into(file, ws2.clone());
+        assert!(h.settle());
+        let station = std::path::absolute(ws2.join("station.ostation")).unwrap();
+        assert_eq!(
+            h.app.automation.state.station_path.as_deref(),
+            Some(station.as_path())
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The local API's line with station backup commands: each runs in the
+    /// background in turn, the client is answered once, after the last;
+    /// one that fails ends the line (the commands after it never run) and
+    /// is the answer.
+    #[test]
+    fn api_line_with_backup_commands_answers_once_at_the_end() {
+        use std::sync::mpsc::TryRecvError;
+        let dir = temp("apiline");
+        let mut h = Headless::new(Startup::default());
+        h.frames(2);
+        let file = dir.join("api.osbackup");
+        let rx = h.api_request(&format!(
+            "backup.create path=\"{0}\"; backup.verify path=\"{0}\"",
+            file.display()
+        ));
+        assert!(h.app.tasks.any(), "the create runs in the background");
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(h.settle());
+        let json = rx.try_recv().unwrap();
+        assert!(json.contains("\"ok\":true"), "{json}");
+        assert!(json.contains("is a sound station backup"), "{json}");
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected), "once");
+        let commands = h.console_commands();
+        assert!(
+            commands.iter().any(|c| c.starts_with("backup.create"))
+                && commands.iter().any(|c| c.starts_with("backup.verify")),
+            "{commands:?}"
+        );
+        // A verify that fails in the background ends the line.
+        let missing = dir.join("missing.osbackup");
+        let after = dir.join("after.osbackup");
+        let rx = h.api_request(&format!(
+            "backup.verify path=\"{}\"; backup.create path=\"{}\"",
+            missing.display(),
+            after.display()
+        ));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(h.settle());
+        let json = rx.try_recv().unwrap();
+        assert!(json.contains("\"ok\":false"), "{json}");
+        assert!(json.contains("backup.verify"), "{json}");
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected), "once");
+        assert!(!after.exists(), "the command after the failure never ran");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An AI client's station backup command waits for the user (it works
+    /// with files) and, once applied, runs as a background task: the
+    /// status bar shows the task, not "applied", and the client's reply
+    /// comes when the work has ended.
+    #[test]
+    fn ai_client_backup_command_waits_for_its_task() {
+        use std::sync::mpsc::TryRecvError;
+        let dir = temp("aiclient");
+        let (mut h, file) = window_with_backup(&dir);
+        let mut args = mcp::Map::new();
+        args.insert(
+            "path".to_owned(),
+            mcp::Value::String(file.display().to_string()),
+        );
+        let rx = h.tool_call("backup_verify", args);
+        assert_eq!(h.app.ai_cards_waiting(), 1, "files: the user is asked");
+        assert!(!h.app.tasks.any(), "nothing runs before the answer");
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        h.app.answer_first_card(true);
+        assert!(h.app.tasks.any(), "the verify runs in the background");
+        let started = fill(
+            tw(W::TaskStarted),
+            &[&format!("Verify {}", "demo.osbackup")],
+        );
+        assert_eq!(h.status(), started);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(h.settle());
+        let Ok(mcp::ToolReply::Done(result)) = rx.try_recv() else {
+            panic!("no reply");
+        };
+        assert!(!result.is_error, "{result:?}");
+        let text = format!("{:?}", result.content);
+        assert!(text.contains("is a sound station backup"), "{text}");
+        assert!(
+            h.status().contains("is a sound station backup"),
+            "{}",
+            h.status()
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The three File menu entries work the same for a station, an opened
+    /// controller backup and a station opened from its file, each through
+    /// its engine command in the background.
+    #[test]
+    fn backup_entries_work_for_every_source() {
+        let dir = temp("sources");
+        let sample = dir.join("sample-cell");
+        crate::imported::write_sample_backup(&sample).unwrap();
+        for source in ["station", "backup", "file"] {
+            let mut h = Headless::new(Startup::default());
+            h.frames(2);
+            let expected_station = match source {
+                "backup" => {
+                    h.run(&format!("open path=\"{}\"", sample.display()))
+                        .unwrap();
+                    assert!(h.app.automation.state.cell.is_some());
+                    "station.ostation"
+                }
+                "file" => {
+                    let saved = dir.join("mine.ostation");
+                    h.run(&format!("save path=\"{}\"", saved.display()))
+                        .unwrap();
+                    h.run(&format!("open path=\"{}\"", saved.display()))
+                        .unwrap();
+                    assert_eq!(
+                        h.app.automation.state.station_path.as_deref(),
+                        Some(saved.as_path())
+                    );
+                    "mine.ostation"
+                }
+                _ => "station.ostation",
+            };
+            let file = dir.join(format!("{source}.osbackup"));
+            h.app.backup_create_to(&file);
+            assert!(h.app.tasks.any(), "{source}: create runs in the background");
+            assert!(h.settle());
+            assert!(
+                h.status().starts_with("Station backup written to"),
+                "{source}: {}",
+                h.status()
+            );
+            assert!(file.is_file());
+            h.app.backup_verify_file(&file);
+            assert!(h.app.tasks.any(), "{source}: verify runs in the background");
+            assert!(h.settle());
+            assert!(
+                h.status().contains("is a sound station backup"),
+                "{source}: {}",
+                h.status()
+            );
+            let ws = dir.join(format!("{source}-ws"));
+            h.app.backup_restore_into(file.clone(), ws.clone());
+            assert!(
+                h.app.tasks.any(),
+                "{source}: restore runs in the background"
+            );
+            assert!(h.settle());
+            assert!(h.status().contains("opened"), "{source}: {}", h.status());
+            let station = std::path::absolute(ws.join(expected_station)).unwrap();
+            let state = &h.app.automation.state;
+            assert_eq!(
+                state.station_path.as_deref(),
+                Some(station.as_path()),
+                "{source}"
+            );
+            // The opened backup comes back as the restored station's linked
+            // controller backup, from the restored folder.
+            let ctrl = std::path::absolute(ws.join("controller")).unwrap();
+            assert_eq!(
+                state.cell.as_ref().map(|c| c.origin.starts_with(&ctrl)),
+                (source == "backup").then_some(true),
+                "{source}"
+            );
+            let commands = h.console_commands();
+            for name in ["backup.create", "backup.verify", "backup.restore"] {
+                assert!(
+                    commands.iter().any(|c| c.starts_with(name)),
+                    "{source}: {name} in {commands:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

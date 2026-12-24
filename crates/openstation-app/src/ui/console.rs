@@ -420,6 +420,25 @@ impl OpenStationApp {
                 );
                 return;
             }
+            // A station backup command runs in the background too; a
+            // restore may open another station, so the window catches up.
+            if api::backup_in_background(&call) {
+                let asked = call.clone();
+                let _ = self.start_backup_call(
+                    &call,
+                    Box::new(move |app: &mut OpenStationApp, r| match r {
+                        Ok(o) => {
+                            let last = crate::server::reply_json(true, &o.message, &o.rows);
+                            app.continue_api(calls, last, true, answer);
+                        }
+                        Err(e) => {
+                            app.after_change();
+                            answer(failed(&asked, &e));
+                        }
+                    }),
+                );
+                return;
+            }
             ran = true;
             match self.run_call(&call) {
                 Ok(o) => last = crate::server::reply_json(true, &o.message, &o.rows),

@@ -291,7 +291,7 @@ pub(super) static SPECS: &[Spec] = &[
         ],
         edits: false,
         kind: CmdKind::File,
-        run: backup_create,
+        run: super::backupcmds::create,
     },
     Spec {
         name: "backup.verify",
@@ -303,7 +303,7 @@ pub(super) static SPECS: &[Spec] = &[
         )],
         edits: false,
         kind: CmdKind::File,
-        run: backup_verify,
+        run: super::backupcmds::verify,
     },
     Spec {
         name: "backup.restore",
@@ -330,7 +330,7 @@ pub(super) static SPECS: &[Spec] = &[
         // `open` does.
         edits: true,
         kind: CmdKind::File,
-        run: backup_restore,
+        run: super::backupcmds::restore,
     },
     // ---- Moving things
     Spec {
@@ -2887,157 +2887,11 @@ fn export_package(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> 
 /// True when `value` reads as several paths joined with commas: a comma
 /// followed by the start of an absolute path (`/`, `\` or a drive letter).
 /// A comma inside one folder name passes.
-fn reads_as_path_list(value: &str) -> bool {
+pub(super) fn reads_as_path_list(value: &str) -> bool {
     value.split(',').skip(1).any(|part| {
         let p = part.trim_start().as_bytes();
         matches!(p.first(), Some(b'/' | b'\\'))
             || (p.len() >= 2 && p[0].is_ascii_alphabetic() && p[1] == b':')
-    })
-}
-
-// ---- Station backups (M7-a5) -------------------------------------------------
-
-/// The one file or folder a `backup.*` argument names: given twice, or a
-/// value that reads as several paths joined with commas, is refused.
-fn one_path<'a>(a: &'a Args<'_>, key: &str) -> Result<&'a str, ApiError> {
-    use crate::i18n::{WorkText, fill, tw};
-    let value = a.need(key)?;
-    let given = a
-        .call()
-        .args
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
-        .count();
-    if given > 1 || reads_as_path_list(value) {
-        return Err(ApiError::new(fill(
-            tw(WorkText::BackupOneValue),
-            &[&a.call().name, key, value],
-        )));
-    }
-    Ok(value)
-}
-
-/// `backup.create`: a station backup of the station or the opened backup,
-/// with the settings of the last run (its start pose).
-fn backup_create(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
-    use crate::i18n::{WorkText, fill, tw};
-    use crate::station_backup::{SimulationSettings, create};
-    let dest = Path::new(one_path(a, "path")?);
-    let controller = a.flag_or("controller", true)?;
-    let settings = SimulationSettings::of_app(ctx.app);
-    let out = create(&ctx.app.state, &settings, dest, controller)
-        .map_err(|e| ApiError::new(fill(tw(WorkText::BackupCreateFailed), &[&e])))?;
-    let message = fill(
-        tw(WorkText::BackupWritten),
-        &[
-            &dest.display().to_string(),
-            &out.files.to_string(),
-            &out.geometry.to_string(),
-            &out.rapid.to_string(),
-            &out.controller_files.to_string(),
-            &out.bytes.to_string(),
-        ],
-    );
-    let mut rows: Vec<String> = settings.to_text().lines().map(str::to_owned).collect();
-    if let Some(cell) = ctx.app.state.cell.as_ref().filter(|_| !controller) {
-        rows.push(fill(
-            tw(WorkText::BackupLinkKept),
-            &[&cell.origin.display().to_string()],
-        ));
-    }
-    Ok(Outcome {
-        message,
-        rows,
-        reloaded: false,
-    })
-}
-
-/// `backup.verify`: every check of the format; the rows are what the
-/// backup says of itself and holds.
-fn backup_verify(_ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
-    use crate::i18n::{WorkText, fill, tw};
-    let path = Path::new(one_path(a, "path")?);
-    let checked = crate::station_backup::verify(path)
-        .map_err(|e| ApiError::new(fill(tw(WorkText::BackupVerifyFailed), &[&e])))?;
-    let h = &checked.header;
-    let message = fill(
-        tw(WorkText::BackupSound),
-        &[
-            &path.display().to_string(),
-            &h.version.to_string(),
-            &h.created_by,
-            &checked.files.to_string(),
-        ],
-    );
-    let mut rows = vec![
-        format!("format version: {}", h.version),
-        format!("created by: {}", h.created_by),
-        format!("station: {}", h.station),
-    ];
-    if let Some(rw) = &h.robotware {
-        rows.push(format!("robotware: {rw}"));
-    }
-    rows.push(format!("files: {}", checked.files));
-    rows.push(format!("geometry files: {}", checked.geometry));
-    rows.push(format!(
-        "controller backup: {}",
-        if checked.has_controller { "yes" } else { "no" }
-    ));
-    Ok(Outcome {
-        message,
-        rows,
-        reloaded: false,
-    })
-}
-
-/// `backup.restore`: the station file and controller backup into a folder
-/// in one step; with `open=true` the restored station is opened and the
-/// robot put where the backed-up run started.
-fn backup_restore(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
-    use crate::i18n::{WorkText, fill, tw};
-    let path = Path::new(one_path(a, "path")?);
-    let to = Path::new(one_path(a, "to")?);
-    let replace = a.flag_or("replace", false)?;
-    let open = a.flag_or("open", true)?;
-    let restored = crate::station_backup::restore(path, to, replace)
-        .map_err(|e| ApiError::new(fill(tw(WorkText::BackupRestoreFailed), &[&e])))?;
-    let shown = to.display().to_string();
-    let count = restored.files.to_string();
-    let mut message = if restored.replaced {
-        fill(tw(WorkText::BackupRestoredReplaced), &[&shown, &count])
-    } else {
-        fill(tw(WorkText::BackupRestored), &[&shown, &count])
-    };
-    let mut rows = vec![format!("station: {}", restored.station.display())];
-    if let Some(c) = &restored.controller {
-        rows.push(format!("controller backup: {}", c.display()));
-    }
-    rows.extend(restored.notes.iter().cloned());
-    if open {
-        // The folder is written: an open that fails says so, with the
-        // folder, as well as why it did not open.
-        let opened = open_path(ctx, &restored.station).map_err(|e| {
-            ApiError::new(fill(
-                tw(WorkText::BackupRestoredNotOpened),
-                &[&shown, &count, &e.message],
-            ))
-        })?;
-        message = format!("{message} {}", opened.message);
-        let s = state(ctx);
-        let settings = &restored.settings;
-        if let Some(robot) = &mut s.robot {
-            robot.set_joints(&mut s.station, settings.run.start_joints);
-        }
-        if let (Some(cell), Some(response)) = (&mut s.cell, settings.input_response_s) {
-            cell.response_s = response;
-        }
-        rows.push(tw(WorkText::BackupStartPose).to_owned());
-    }
-    rows.extend(restored.settings.to_text().lines().map(str::to_owned));
-    Ok(Outcome {
-        message,
-        rows,
-        reloaded: open,
     })
 }
 

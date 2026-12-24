@@ -38,8 +38,15 @@
 //! a folder OpenStation restored before can be replaced. `rapid/` and
 //! `settings/` are checked but not written: the settings come back to the
 //! caller, and `rapid/` is compared with what the restored station gives.
+//! The restored station is loaded once, and [`restore_loaded`] hands it on
+//! so that opening it does not load it again.
 //!
-//! The full story: docs/decisions.md, package M7-a5.
+//! In the window the work runs in the background: [`create_with`] and
+//! [`restore_loaded`] report their steps to a [`Progress`] and read its
+//! Cancel before they write; [`restore_folder`] tells the window which
+//! question to ask about the folder chosen for a restore.
+//!
+//! The full story: docs/decisions.md, packages M7-a5 and M7-a8.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,6 +59,7 @@ use backup::safe_path::{self, Limits};
 use crate::hook::AppAutomation;
 use crate::i18n::{WorkText, fill, tw};
 use crate::imported::RunSettings;
+use crate::jobs::Progress;
 use crate::jsonio::{self, Json};
 use crate::state::AppState;
 
@@ -574,13 +582,34 @@ pub fn create(
     dest: &Path,
     controller: bool,
 ) -> Result<CreateSummary, String> {
+    create_with(state, settings, dest, controller, None)
+}
+
+/// [`create`] reporting its steps to `progress` (the window's background
+/// task). Its Cancel is read once the backup is built, before the file is
+/// written: a cancelled backup writes nothing.
+///
+/// # Errors
+/// As [`create`]; cancelled before writing.
+pub fn create_with(
+    state: &AppState,
+    settings: &SimulationSettings,
+    dest: &Path,
+    controller: bool,
+    progress: Option<&Progress>,
+) -> Result<CreateSummary, String> {
     if dest.is_dir() {
         return Err(fill(
             tw(WorkText::BackupDestIsFolder),
             &[&dest.display().to_string()],
         ));
     }
+    phase(progress, WorkText::BackupPhaseBuild);
     let (bytes, summary) = build(state, settings, controller)?;
+    if progress.is_some_and(Progress::cancelled) {
+        return Err(tw(WorkText::BackupCancelled).to_owned());
+    }
+    phase(progress, WorkText::BackupPhaseWrite);
     crate::fsutil::write_atomic(dest, &bytes).map_err(|e| {
         fill(
             tw(WorkText::BackupWriteFailed),
@@ -588,6 +617,70 @@ pub fn create(
         )
     })?;
     Ok(summary)
+}
+
+/// Say what the work does now, when someone watches.
+fn phase(progress: Option<&Progress>, what: WorkText) {
+    if let Some(p) = progress {
+        p.set_phase(tw(what));
+    }
+}
+
+/// What a folder chosen for a restore is, by the restore engine's rule
+/// (`backup::restore`): a missing folder or an empty one is restored into,
+/// a folder that holds the restore mark only with Replace, and anything
+/// else is refused. The window asks its question from this; the restore
+/// itself decides again when it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreFolder {
+    /// Nothing there yet: the folder is made.
+    Missing,
+    /// An empty folder.
+    Empty,
+    /// A folder OpenStation restored before (it holds the restore mark):
+    /// it can be replaced.
+    Restored,
+    /// A folder with content OpenStation did not restore: never replaced.
+    Taken,
+    /// A file or a link.
+    NotAFolder,
+    /// It could not be looked at or listed (no permission, a name the
+    /// system refuses, …): the kind of error says why. Never replaced.
+    Unreadable(std::io::ErrorKind),
+}
+
+impl RestoreFolder {
+    /// A restore without Replace writes there.
+    #[must_use]
+    pub fn is_free(self) -> bool {
+        matches!(self, Self::Missing | Self::Empty)
+    }
+}
+
+/// [`RestoreFolder`] of `to`, looked at without following a link.
+#[must_use]
+pub fn restore_folder(to: &Path) -> RestoreFolder {
+    let meta = match std::fs::symlink_metadata(to) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RestoreFolder::Missing,
+        Err(e) => return RestoreFolder::Unreadable(e.kind()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return RestoreFolder::NotAFolder;
+    }
+    let mut entries = match std::fs::read_dir(to) {
+        Ok(entries) => entries,
+        Err(e) => return RestoreFolder::Unreadable(e.kind()),
+    };
+    if entries.next().is_none() {
+        return RestoreFolder::Empty;
+    }
+    let marked = std::fs::symlink_metadata(to.join(restore::MARKER)).is_ok_and(|m| m.is_file());
+    if marked {
+        RestoreFolder::Restored
+    } else {
+        RestoreFolder::Taken
+    }
 }
 
 /// Read and check a station backup file: every check of the format, then
@@ -632,6 +725,27 @@ pub fn restore(path: &Path, to: &Path, replace: bool) -> Result<Restored, String
     restore_with(path, to, replace, Fault::None)
 }
 
+/// The restored station as [`restore_loaded`] loaded it, or why it could
+/// not be loaded.
+pub type Loaded = Result<AppState, String>;
+
+/// [`restore`], also giving the restored station as the restore loaded it
+/// (for its notes), so that opening it needs no second load: the station
+/// file and its linked controller backup are read and built once.
+/// `progress` gets the steps; its Cancel is read before the folder is
+/// written (a cancelled restore writes nothing).
+///
+/// # Errors
+/// As [`restore`]; cancelled before writing.
+pub fn restore_loaded(
+    path: &Path,
+    to: &Path,
+    replace: bool,
+    progress: Option<&Progress>,
+) -> Result<(Restored, Loaded), String> {
+    restore_inner(path, to, replace, Fault::None, progress)
+}
+
 /// [`restore`] with a test fault in the restore engine.
 ///
 /// # Errors
@@ -643,6 +757,17 @@ pub fn restore_with(
     replace: bool,
     fault: Fault,
 ) -> Result<Restored, String> {
+    restore_inner(path, to, replace, fault, None).map(|(restored, _)| restored)
+}
+
+fn restore_inner(
+    path: &Path,
+    to: &Path,
+    replace: bool,
+    fault: Fault,
+    progress: Option<&Progress>,
+) -> Result<(Restored, Loaded), String> {
+    phase(progress, WorkText::BackupPhaseCheck);
     let verified = open(path)?;
     let (header, mut files, dirs) = verified.into_parts();
     let to = std::path::absolute(to).unwrap_or_else(|_| to.to_path_buf());
@@ -702,6 +827,11 @@ pub fn restore_with(
     } else {
         Existing::Refuse
     };
+    // The last moment a Cancel leaves everything as it was.
+    if progress.is_some_and(Progress::cancelled) {
+        return Err(tw(WorkText::BackupCancelled).to_owned());
+    }
+    phase(progress, WorkText::BackupPhaseRestore);
     let report = restore::restore_tree(
         &Tree::new(&tree_files, &tree_dirs),
         &to,
@@ -719,8 +849,10 @@ pub fn restore_with(
     }
 
     // The restored station, loaded once (it opens the restored controller
-    // backup it links): the settings' defaults and the RAPID check.
-    let loaded = crate::archive::load_text(&joined);
+    // backup it links): the settings' defaults, the RAPID check, and the
+    // station that `backup.restore open=true` opens.
+    phase(progress, WorkText::BackupPhaseLoad);
+    let loaded = crate::archive::load_text(&joined).map_err(|e| e.to_string());
     let settings = match saved_settings {
         Some(settings) => settings,
         None => {
@@ -758,11 +890,11 @@ pub fn restore_with(
             notes.len() == before
         }
         Err(e) => {
-            notes.push(fill(tw(WorkText::BackupRapidUnchecked), &[&e.to_string()]));
+            notes.push(fill(tw(WorkText::BackupRapidUnchecked), &[e]));
             false
         }
     };
-    Ok(Restored {
+    let restored = Restored {
         station: to.join(&station_name),
         controller,
         settings,
@@ -770,7 +902,8 @@ pub fn restore_with(
         replaced: report.replaced,
         rapid_matches,
         notes,
-    })
+    };
+    Ok((restored, loaded))
 }
 
 /// A restore engine error in words, with the hint that a folder restored
@@ -1299,6 +1432,104 @@ mod tests {
             assert!(err.contains(SETTINGS_FILE), "{tag}: {err}");
             assert_eq!(contents(&ws), before, "{tag}: the earlier restore is kept");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the window asks about a folder follows the restore engine's own
+    /// rule: for each kind of folder, a restore without Replace writes
+    /// exactly into the free ones, and one with Replace exactly into those
+    /// and the folders OpenStation restored before.
+    #[test]
+    fn restore_folder_agrees_with_the_restore_engine() {
+        let dir = scratch("folders");
+        let state = AppState::demo();
+        let file = dir.join("demo.osbackup");
+        create(&state, &SimulationSettings::of_state(&state), &file, true).unwrap();
+        // Each kind of folder, made fresh for each try.
+        let make = |tag: &str, kind: RestoreFolder| -> PathBuf {
+            let p = dir.join(tag);
+            let _ = std::fs::remove_dir_all(&p);
+            let _ = std::fs::remove_file(&p);
+            match kind {
+                RestoreFolder::Missing => {}
+                RestoreFolder::Empty => std::fs::create_dir(&p).unwrap(),
+                RestoreFolder::Restored => {
+                    restore(&file, &p, false).unwrap();
+                }
+                RestoreFolder::Taken => {
+                    std::fs::create_dir(&p).unwrap();
+                    std::fs::write(p.join("notes.txt"), b"mine").unwrap();
+                    // A mark that is a folder is no mark.
+                    std::fs::create_dir(p.join(restore::MARKER)).unwrap();
+                }
+                RestoreFolder::NotAFolder => std::fs::write(&p, b"a file").unwrap(),
+                // Made below, by a name no system takes.
+                RestoreFolder::Unreadable(_) => unreachable!("not in this list"),
+            }
+            p
+        };
+        for kind in [
+            RestoreFolder::Missing,
+            RestoreFolder::Empty,
+            RestoreFolder::Restored,
+            RestoreFolder::Taken,
+            RestoreFolder::NotAFolder,
+        ] {
+            let tag = format!("{kind:?}");
+            assert_eq!(restore_folder(&make(&tag, kind)), kind, "{tag}");
+            for replace in [false, true] {
+                let to = make(&tag, kind);
+                let wrote = restore(&file, &to, replace).is_ok();
+                let expected = kind.is_free() || (replace && kind == RestoreFolder::Restored);
+                assert_eq!(wrote, expected, "{tag}, replace={replace}");
+            }
+        }
+        // A folder that cannot even be looked at is said to be unreadable,
+        // with the reason, not a file or a link; it is never written. (A
+        // name with a NUL byte is refused by every system's file calls; a
+        // folder without list permission takes the same way.)
+        let bad = dir.join("bad\0name");
+        let kind = restore_folder(&bad);
+        assert!(
+            matches!(kind, RestoreFolder::Unreadable(k) if k != std::io::ErrorKind::NotFound),
+            "{kind:?}"
+        );
+        assert!(!kind.is_free());
+        assert!(restore(&file, &bad, true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Cancel asked for before the write leaves nothing written: no
+    /// backup file, no restored folder.
+    #[test]
+    fn cancelled_before_writing_writes_nothing() {
+        let dir = scratch("cancelled");
+        let state = AppState::demo();
+        let settings = SimulationSettings::of_state(&state);
+        let stopped = Progress::new();
+        stopped.cancel();
+        let file = dir.join("demo.osbackup");
+        let err = create_with(&state, &settings, &file, true, Some(&stopped)).unwrap_err();
+        assert_eq!(err, tw(WorkText::BackupCancelled));
+        assert!(!file.exists());
+        // Steps are reported to the progress.
+        let watched = Progress::new();
+        create_with(&state, &settings, &file, true, Some(&watched)).unwrap();
+        assert_eq!(watched.phase(), tw(WorkText::BackupPhaseWrite));
+        let ws = dir.join("ws");
+        let err = restore_loaded(&file, &ws, false, Some(&stopped))
+            .err()
+            .unwrap();
+        assert_eq!(err, tw(WorkText::BackupCancelled));
+        assert!(!ws.exists());
+        let watched = Progress::new();
+        let (restored, loaded) = restore_loaded(&file, &ws, false, Some(&watched)).unwrap();
+        assert_eq!(watched.phase(), tw(WorkText::BackupPhaseLoad));
+        assert!(restored.station.is_file());
+        assert_eq!(
+            loaded.unwrap().station.objects().len(),
+            state.station.objects().len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

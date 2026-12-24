@@ -275,6 +275,9 @@ pub struct OpenStationApp {
     /// and user-chosen pane widths immune to main-window resize drift.
     dock: dock::DockState,
     open_path_window: bool,
+    /// File > Restore station backup's question about the folder chosen,
+    /// while it waits.
+    backup_ask: Option<shell::RestoreAsk>,
     /// The right panel's tab without a backup.
     station_tab: StationTab,
     /// The left panel's tab with a backup.
@@ -637,6 +640,7 @@ impl OpenStationApp {
             show_properties: true,
             dock: dock::DockState::default(),
             open_path_window: false,
+            backup_ask: None,
             station_tab: StationTab::Properties,
             browser_tab: BrowserTab::Program,
             viewport_rect: egui::Rect::NOTHING,

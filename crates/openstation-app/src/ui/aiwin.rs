@@ -262,10 +262,22 @@ impl OpenStationApp {
 
     /// Run an AI client's command ([`Self::mcp_run`]) and send the reply: at
     /// once, or for a station's `simulate` when its collision check, run in
-    /// the background, has ended.
+    /// the background, has ended, or for a station backup command (asked
+    /// for and approved) when its file work, run in the background as a
+    /// typed one does, has ended.
     fn mcp_run_reply(&mut self, call: &Call, changes: &[String], reply: Sender<ToolReply>) {
         if call.name.eq_ignore_ascii_case("simulate") && self.automation.state.cell.is_none() {
             self.mcp_station_run(call, changes, reply);
+        } else if api::backup_in_background(call) {
+            let asked = call.clone();
+            let changes = changes.to_vec();
+            let _ = self.start_backup_call(
+                call,
+                Box::new(move |app: &mut OpenStationApp, r| {
+                    app.after_change();
+                    let _ = reply.send(ToolReply::Done(agent::result_of(&asked, &r, &changes)));
+                }),
+            );
         } else {
             let r = self.mcp_run(call, changes);
             let _ = reply.send(ToolReply::Done(r));
@@ -534,9 +546,14 @@ impl OpenStationApp {
                     }
                 }
             });
-        let Some(yes) = done else {
-            return;
-        };
+        if let Some(yes) = done {
+            self.answer_first_card(yes);
+        }
+    }
+
+    /// The first card's answer: Apply / Answer (`yes`) or Skip / Cancel,
+    /// as its buttons give it.
+    pub(super) fn answer_first_card(&mut self, yes: bool) {
         let Some(card) = self.ai.cards.pop_front() else {
             return;
         };
@@ -550,8 +567,14 @@ impl OpenStationApp {
                     if trust {
                         self.ai.trusted.insert(approval.client.clone());
                     }
+                    // A station backup command has only started: the
+                    // status bar shows its task, then its own sentence.
+                    let background = api::backup_in_background(&approval.call);
                     self.mcp_run_reply(&approval.call, &approval.rows, reply);
-                    self.status = fill(tw(W::McpApplied), &[&approval.client, &approval.call.name]);
+                    if !background {
+                        self.status =
+                            fill(tw(W::McpApplied), &[&approval.client, &approval.call.name]);
+                    }
                 } else {
                     self.status = fill(tw(W::McpSkipped), &[&approval.call.to_text()]);
                     let _ = reply.send(ToolReply::Done(agent::skipped_result(&approval.call)));

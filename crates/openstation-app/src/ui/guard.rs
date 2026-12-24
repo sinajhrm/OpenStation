@@ -46,6 +46,9 @@ pub(super) enum Pending {
     Run(Command),
     /// Open a station file or a backup in place of what is open.
     Open(PathBuf),
+    /// An engine command that opens another station (File > Restore
+    /// station backup runs `backup.restore`).
+    Call(crate::api::Call),
 }
 
 impl OpenStationApp {
@@ -173,6 +176,7 @@ impl OpenStationApp {
                 // A failure is in the status bar.
                 self.open_any(&path);
             }
+            Pending::Call(call) => self.run_calls(vec![call]),
         }
         self.leave_ok = false;
     }

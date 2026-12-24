@@ -23,6 +23,7 @@
 
 mod aicmds;
 mod assistcmds;
+mod backupcmds;
 mod collisioncmds;
 pub mod commands;
 mod diagcmds;
@@ -42,6 +43,10 @@ mod snapcmds;
 // The Developer section and the managed Python (M8-4a1).
 mod extcmds;
 
+pub(crate) use backupcmds::{
+    Ending as BackupEnding, OpenMark, finish as backup_finish, plan as backup_plan,
+    runs_in_background as backup_in_background,
+};
 pub(crate) use collisioncmds::{
     CheckDone as CollisionCheckDone, CheckJob as CollisionCheckJob,
     check_after_run as collision_check_after_run, finish_check as collision_finish,

@@ -585,12 +585,27 @@ pub fn save_file(state: &AppState, path: &Path) -> Result<(), ArchiveError> {
 
 // ---- Loading ---------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! {
+    /// Stations loaded on this thread, for tests that show a station is
+    /// built once.
+    static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`load_text`] ran on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn loads_on_this_thread() -> usize {
+    LOADS.with(std::cell::Cell::get)
+}
+
 /// Rebuild a full application state from `.ostation` text. The camera
 /// starts fresh (view state is not part of the station).
 ///
 /// # Errors
 /// [`ArchiveError`] naming the first schema problem.
 pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
+    #[cfg(test)]
+    LOADS.with(|n| n.set(n.get() + 1));
     let doc = jsonio::parse(text).map_err(|e| ArchiveError::Json(e.to_string()))?;
     // Text and numbers from the file are shown by `jsonio::shown` and
     // `shown_number`: short, without control characters (the

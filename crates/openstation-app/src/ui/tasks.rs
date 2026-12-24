@@ -29,7 +29,8 @@ pub(super) struct Task {
     progress: Arc<Progress>,
     started: Instant,
     handle: JoinHandle<Finish>,
-    /// It works on a copy of the opened backup.
+    /// It works on a copy of the opened backup, or is a station backup
+    /// command: the commands queued after it wait for it.
     edits_backup: bool,
 }
 
@@ -64,8 +65,10 @@ impl Tasks {
 /// a backup open: they open or save files, change the station, the robot,
 /// the history or settings, or play back. Every other command that changes
 /// something runs in the background there (every backup edit rebuilds the
-/// whole program).
-const ON_THE_WINDOW: [&str; 20] = [
+/// whole program). The station backup commands are not here: the window
+/// runs them in the background with a station or a backup open
+/// ([`OpenStationApp::start_backup_call`]).
+const ON_THE_WINDOW: [&str; 17] = [
     "open",
     "station.new",
     // Never edits a backup (with one open it is refused at once).
@@ -84,11 +87,6 @@ const ON_THE_WINDOW: [&str; 20] = [
     "simulate",
     "paste",
     "plate.program",
-    // Station backups: they read or write files, and a restore with
-    // open=true replaces the station, as `open` does.
-    "backup.create",
-    "backup.verify",
-    "backup.restore",
 ];
 
 /// A command that runs in the background with a backup open.
@@ -182,6 +180,12 @@ impl OpenStationApp {
         if crate::api::collision_check_in_background(call) {
             return Some(self.collision_check_call(call));
         }
+        if crate::api::backup_in_background(call) {
+            return self
+                .start_backup_call(call, Box::new(|_, _| {}))
+                .err()
+                .map(Err);
+        }
         // A call the engine refuses before it runs (an unknown argument, a
         // missing value) is refused at once: no copy of the backup is made
         // for it, and no task is named after what was typed.
@@ -250,6 +254,83 @@ impl OpenStationApp {
             })
         });
         None
+    }
+
+    /// `backup.create`, `backup.verify` or `backup.restore` in the window,
+    /// wherever the call comes from (a File menu entry, the Command line,
+    /// the local API, an AI client): the arguments are read and a snapshot
+    /// of the station taken here, the file work runs on a worker with
+    /// progress and Cancel in the status bar, and the end comes back to the
+    /// window's thread, where a restore with `open=true` opens the station
+    /// the restore loaded. The commands queued after it wait for it (a
+    /// script's next line may read the file it writes, or the station it
+    /// opens). `then` gets the command's outcome exactly once: when it ends,
+    /// or at once when it cannot start (returned too; the Command line has
+    /// recorded it then).
+    ///
+    /// The command's parts run here and not through the engine's `run`, so
+    /// its log lines are written here (`api::log_call`, `api::log_failure`:
+    /// the call when it starts, a failure at its start or at its end), and
+    /// the engine's refusals (an unknown argument, a missing value) come
+    /// before the window's own (other work on the backup still running).
+    pub(super) fn start_backup_call(
+        &mut self,
+        call: &Call,
+        then: super::simview::CheckThen,
+    ) -> Result<(), ApiError> {
+        api::log_call(call);
+        let job = api::check_call(call).and_then(|_| match self.tasks.backup_busy() {
+            Some(busy) => Err(ApiError::new(fill(tw(W::TaskBusy), &[&busy]))),
+            None => crate::api::backup_plan(&self.automation, call),
+        });
+        let job = match job {
+            Ok(job) => job,
+            Err(e) => {
+                api::log_failure(call, &e);
+                let result = Err(e.clone());
+                self.after_call(call, &result);
+                then(self, result);
+                return Err(e);
+            }
+        };
+        let call = call.clone();
+        // A restore opens its station only over what was open when it
+        // started (the unsaved-work question was asked then).
+        let mark = crate::api::OpenMark::of(&self.automation);
+        self.spawn_task(job.label(), true, move |progress| {
+            let done = job.run(&progress);
+            Box::new(move |app: &mut OpenStationApp| {
+                let ending = if progress.cancelled() {
+                    crate::api::BackupEnding::Cancelled
+                } else if crate::api::OpenMark::of(&app.automation) != mark {
+                    crate::api::BackupEnding::Changed
+                } else {
+                    crate::api::BackupEnding::Done
+                };
+                let result = crate::api::backup_finish(&mut app.automation, done, ending);
+                if let Err(e) = &result {
+                    api::log_failure(&call, e);
+                    app.console_failed();
+                }
+                app.after_call(&call, &result);
+                if result.as_ref().is_ok_and(|o| o.reloaded) {
+                    app.after_restored_station();
+                }
+                then(app, result);
+            })
+        });
+        Ok(())
+    }
+
+    /// A restored station was opened by the engine: the backup's panels
+    /// follow the controller backup it links, as opening its station file
+    /// does.
+    fn after_restored_station(&mut self) {
+        self.focus = super::Focus::None;
+        if let Some(cell) = self.automation.state.cell.as_ref() {
+            self.cell_ui = super::cell::CellUi::for_cell(cell, cell.origin.display().to_string());
+            self.check_reach();
+        }
     }
 
     /// A backup command done on a copy: the copy takes the backup's place

@@ -476,6 +476,35 @@ fn the_window_logs_its_own_paths_and_keeps_typed_words_out_for_every_source() {
             "{what}: once started, once failed:\n{}",
             since.join("\n")
         );
+
+        // WHEN a station backup command is typed (the window runs its file
+        // work in the background), THEN the same: the engine's refusal of a
+        // misspelt argument first, and the engine's lines for a call that
+        // fails, once each.
+        let start = mark("backup");
+        h.type_line_without_waiting("backup.verify pth=nowhere.osbackup");
+        assert_eq!(
+            h.status(),
+            "backup.verify has no argument pth= (it takes path)",
+            "{what}"
+        );
+        h.frames(2);
+        let missing = dir.join(format!("no-such-{what}.osbackup"));
+        h.type_line(&format!("backup.verify path=\"{}\"", missing.display()));
+        let since = lines_since(&start);
+        for want in [
+            "DEBUG api: backup.verify (?)",
+            "WARN  api: backup.verify (?) failed",
+            "DEBUG api: backup.verify (path)",
+            "WARN  api: backup.verify (path) failed",
+        ] {
+            assert_eq!(
+                since.iter().filter(|l| l.ends_with(want)).count(),
+                1,
+                "{what}: {want:?} once in\n{}",
+                since.join("\n")
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
