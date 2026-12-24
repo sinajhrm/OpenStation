@@ -25,6 +25,9 @@ criterion = { version = "0.7", default-features = false, features = ["cargo_benc
 # Property-based testing is mandated by docs/testing.md; justification in
 # docs/decisions.md (ADR-003).
 proptest = "1"
+# OpenStation's own fuzz engine (dev-only workspace crate, std only; decision
+# D12): used by the RAPID fuzzer's test and example (M1-a2b).
+fuzzkit = { path = "../fuzzkit" }
 
 [lints]
 workspace = true

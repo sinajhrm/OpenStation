@@ -1,0 +1,24 @@
+[package]
+name = "fuzzkit"
+description = "Development-only fuzz engine: RNG, byte and line mutators, ddmin, guarded runs, a process pool, crash files, common CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# Never published and never a normal dependency of a shipped crate: it is used
+# only through [dev-dependencies] (ADR in docs/decisions.md, decision D12).
+publish = false
+
+# Standard library only, on purpose (D12): no third-party crate.
+[dependencies]
+
+[lints]
+workspace = true
+
+# The worker the pool tests drive (tests/pool.rs, through
+# CARGO_BIN_EXE_fuzzkit-selftest). It has no unit tests of its own.
+[[bin]]
+name = "fuzzkit-selftest"
+path = "src/bin/fuzzkit-selftest.rs"
+test = false
+doc = false
