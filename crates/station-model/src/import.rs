@@ -17,6 +17,10 @@
 //!   `f32` mesh).
 //! - SAT (ACIS 7.x, [`crate::sat`]) is read the same way: its header's
 //!   unit is converted to millimetres and its axes kept.
+//! - A STEP assembly is also kept part by part ([`Imported::assembly`]):
+//!   each distinct shape once and every placed use of it, so a station can
+//!   show one part per placed part with the parts of one shape sharing a
+//!   mesh. The single mesh holds all of them at their placements.
 //!
 //! Textures and materials are ignored (geometry only). Importers never panic;
 //! every failure is an [`ImportError`].
@@ -38,6 +42,8 @@
 //! keep the file's vertices as they are.
 
 use crate::mesh::{CircleFeature, Mesh, MeshError};
+use crate::scene::Pose;
+use crate::step::{CadPart, StepError, assembly::CadAssembly};
 use glam::{DQuat, Mat4, Vec3};
 use std::fmt;
 use std::io::Cursor;
@@ -119,7 +125,8 @@ impl ImportOptions {
 /// The result of a successful import.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imported {
-    /// All of the file's triangle geometry, baked into one mesh.
+    /// All of the file's triangle geometry, baked into one mesh (a STEP
+    /// assembly's parts each at its placement).
     pub mesh: Mesh,
     /// Primitives skipped because they are not triangles (points, lines),
     /// or STEP faces outside the supported subset.
@@ -128,8 +135,47 @@ pub struct Imported {
     /// meshes.
     pub circles: Vec<CircleFeature>,
     /// What the user should know about the import (STEP, SAT: faces
-    /// skipped and why, units assumed, assembly placements not applied).
+    /// skipped and why, units assumed, links of an assembly ignored).
     pub notes: Vec<String>,
+    /// Exact-CAD faces read (each distinct shape once); 0 for meshes.
+    pub faces: usize,
+    /// The exact-CAD faces left out, each as "face: why" (also at the
+    /// start of [`Imported::notes`]); empty for meshes.
+    pub skipped_faces: Vec<String>,
+    /// A STEP assembly's parts one by one: set when the file places more
+    /// than one part, or places its one part away from its own origin.
+    /// [`Imported::mesh`] and [`Imported::circles`] hold the same geometry
+    /// merged.
+    pub assembly: Option<ImportedAssembly>,
+}
+
+/// A STEP assembly as its distinct shapes and their placed uses, in the
+/// station's units and axes (the [`ImportOptions`] of the import applied:
+/// the shapes are scaled, the poses take the rotation and the scaled
+/// translation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedAssembly {
+    /// The root product's name.
+    pub name: String,
+    /// Each distinct shape once, in its own coordinates: its mesh and its
+    /// exact circles. Several instances may use one shape.
+    pub shapes: Vec<(Mesh, Vec<CircleFeature>)>,
+    /// Every placed use of a shape, in the order the assembly lists them.
+    pub instances: Vec<ImportedInstance>,
+}
+
+/// One placed use of a shape of an [`ImportedAssembly`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedInstance {
+    /// The part's name: its product's, made unique in the assembly (" 2",
+    /// " 3", …).
+    pub name: String,
+    /// The names of the assemblies it sits in, outermost first.
+    pub path: Vec<String>,
+    /// The index of its shape in [`ImportedAssembly::shapes`].
+    pub shape: usize,
+    /// Where the shape goes: shape coordinates to the file's root (mm).
+    pub pose: Pose,
 }
 
 /// Why an import failed.
@@ -281,6 +327,19 @@ fn import_bytes_inner(
 ) -> Result<Imported, ImportError> {
     let mut circles = Vec::new();
     let mut notes = Vec::new();
+    let mut faces = 0;
+    let mut skipped_faces = Vec::new();
+    let mut assembly = None;
+    // An exact-CAD part: its faces, notes and circles are kept.
+    let mut take_cad = |part: CadPart| {
+        faces = part.faces;
+        notes.extend(part.skipped.iter().cloned());
+        notes.extend(part.notes);
+        circles = part.circles;
+        let count = part.skipped.len();
+        skipped_faces = part.skipped;
+        (part.mesh, count)
+    };
     let (raw, skipped) = match format {
         // Already in the station's units and axes (one transform).
         Format::Gltf => read_gltf(bytes, base_dir, options.transform(), timing)?,
@@ -288,18 +347,15 @@ fn import_bytes_inner(
         Format::Obj => (read_obj(bytes)?, 0),
         Format::Step => {
             let text = String::from_utf8_lossy(bytes);
-            let part = crate::step::read(&text).map_err(|e| parse_err(Format::Step, e))?;
-            notes.extend(part.skipped.iter().cloned());
-            notes.extend(part.notes);
-            circles = part.circles;
-            (part.mesh, part.skipped.len())
+            let read = crate::step::assembly::read_assembly(&text)
+                .and_then(split_assembly)
+                .map_err(|e| parse_err(Format::Step, e))?;
+            assembly = read.1;
+            take_cad(read.0)
         }
         Format::Sat => {
             let part = crate::sat::read(bytes).map_err(|e| parse_err(Format::Sat, e))?;
-            notes.extend(part.skipped.iter().cloned());
-            notes.extend(part.notes);
-            circles = part.circles;
-            (part.mesh, part.skipped.len())
+            take_cad(part)
         }
     };
     if raw.triangle_count() == 0 {
@@ -330,11 +386,124 @@ fn import_bytes_inner(
             c.radius *= scale;
         }
     }
+    let assembly = match assembly {
+        Some(a) => {
+            let started = Instant::now();
+            let converted = convert_assembly(a, options);
+            timing.convert += started.elapsed();
+            Some(converted?)
+        }
+        None => None,
+    };
     Ok(Imported {
         mesh,
         skipped_primitives: skipped,
         circles,
         notes,
+        faces,
+        skipped_faces,
+        assembly,
+    })
+}
+
+/// A STEP file read as its shapes and their placements, as one part (all
+/// of it, each use at its placement) and, when the file places more than
+/// one part or its one part away from its own origin, the parts one by
+/// one (in the file's millimetres and axes).
+///
+/// The one part is what [`crate::step::read`] gives, except that it does
+/// not add the note that the parts were merged: the caller says that when
+/// it shows them merged.
+fn split_assembly(asm: CadAssembly) -> Result<(CadPart, Option<ImportedAssembly>), StepError> {
+    let single = matches!(asm.instances.as_slice(), [one] if one.placement.is_identity());
+    if single || asm.instances.is_empty() {
+        // One part where it is (the reader's own result, bit for bit), or
+        // nothing to place (the reader's error).
+        return Ok((asm.into_part()?, None));
+    }
+    let CadAssembly {
+        name,
+        shapes,
+        instances,
+        notes,
+        skipped,
+        mm_per_unit,
+    } = asm;
+    let mut parts = Vec::with_capacity(instances.len());
+    for i in &instances {
+        let shape = shapes.get(i.shape).ok_or(StepError::NoShapes)?;
+        parts.push(shape.transformed(&i.placement).map_err(StepError::Mesh)?);
+    }
+    let mut merged =
+        crate::step::assembly::merge_parts(parts, notes, mm_per_unit).map_err(StepError::Mesh)?;
+    merged.skipped = skipped;
+    // The faces the file holds, each read once: a shape used twice is not
+    // read twice.
+    merged.faces = shapes.iter().map(|s| s.faces).sum();
+    let instances = instances
+        .into_iter()
+        .map(|i| ImportedInstance {
+            name: i.name,
+            path: i.path,
+            shape: i.shape,
+            pose: Pose {
+                translation: i.placement.translation,
+                // A proper rotation by construction (determinant 1).
+                rotation: DQuat::from_mat3(&i.placement.rotation).normalize(),
+            },
+        })
+        .collect();
+    let shapes = shapes.into_iter().map(|s| (s.mesh, s.circles)).collect();
+    Ok((
+        merged,
+        Some(ImportedAssembly {
+            name,
+            shapes,
+            instances,
+        }),
+    ))
+}
+
+/// The assembly in the station's units and axes: each shape scaled (its
+/// mesh and circles), each pose turned by the axis change with its
+/// translation scaled. The defaults of a STEP import (×1, no turn) leave
+/// the poses exactly as read.
+fn convert_assembly(
+    a: ImportedAssembly,
+    options: ImportOptions,
+) -> Result<ImportedAssembly, ImportError> {
+    let scale = f64::from(options.mm_per_unit);
+    let shape_transform = Mat4::from_scale(Vec3::splat(options.mm_per_unit));
+    let mut shapes = Vec::with_capacity(a.shapes.len());
+    for (raw, mut circles) in a.shapes {
+        let mut mesh = Mesh::default();
+        mesh.append_transformed(&raw, shape_transform)?;
+        if scale != 1.0 {
+            for c in &mut circles {
+                c.centre *= scale;
+                c.radius *= scale;
+            }
+        }
+        shapes.push((mesh, circles));
+    }
+    let mut instances = a.instances;
+    if scale != 1.0 || options.y_up {
+        let axes = if options.y_up {
+            DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2)
+        } else {
+            DQuat::IDENTITY
+        };
+        for i in &mut instances {
+            i.pose = Pose {
+                translation: axes * (i.pose.translation * scale),
+                rotation: (axes * i.pose.rotation).normalize(),
+            };
+        }
+    }
+    Ok(ImportedAssembly {
+        name: a.name,
+        shapes,
+        instances,
     })
 }
 
@@ -1155,6 +1324,129 @@ endsolid t
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn step_assembly_import_keeps_instances_and_shapes() {
+        use crate::step::sample::{SPLINE_ASSEMBLY_PARTS, spline_assembly_step};
+        use glam::{DMat3, DVec3};
+        let text = spline_assembly_step();
+        let im = import_bytes(
+            Format::Step,
+            text.as_bytes(),
+            None,
+            ImportOptions::defaults_for(Format::Step),
+        )
+        .unwrap();
+        // Nothing skipped, nothing to say: the merge is not a note here.
+        assert!(im.notes.is_empty(), "{:?}", im.notes);
+        assert!(im.skipped_faces.is_empty());
+        // Each shape's faces once: plate 10, pillow 6, block 6.
+        assert_eq!(im.faces, 22);
+        let asm = im.assembly.as_ref().expect("an assembly");
+        assert_eq!(asm.name, "Cell fixture");
+        assert_eq!(asm.shapes.len(), 3);
+        assert_eq!(asm.instances.len(), 5);
+        // Placements as the sample writes them: whole numbers, +90° about Z
+        // where turned.
+        let quarter = DQuat::from_mat3(&DMat3::from_cols(DVec3::Y, -DVec3::X, DVec3::Z));
+        for (i, (name, at, turned)) in asm.instances.iter().zip(SPLINE_ASSEMBLY_PARTS) {
+            assert_eq!(i.name, name);
+            assert_eq!(i.pose.translation, DVec3::from_array(at), "{name}");
+            let want = if turned { quarter } else { DQuat::IDENTITY };
+            assert!(i.pose.rotation.angle_between(want) < 1e-12, "{name}");
+        }
+        // Both plates share a shape, both pillows another; the inch block
+        // is the third.
+        let shape_of: Vec<usize> = asm.instances.iter().map(|i| i.shape).collect();
+        assert_eq!(shape_of[0], shape_of[1]);
+        assert_eq!(shape_of[2], shape_of[3]);
+        assert_ne!(shape_of[0], shape_of[2]);
+        assert_ne!(shape_of[4], shape_of[0]);
+        assert_ne!(shape_of[4], shape_of[2]);
+        // The merged mesh is every use of every shape: 2 plates of 8
+        // circles, pillows and block with none.
+        let triangles: usize = shape_of
+            .iter()
+            .map(|&s| asm.shapes[s].0.triangle_count())
+            .sum();
+        assert_eq!(im.mesh.triangle_count(), triangles);
+        assert_eq!(im.circles.len(), 16);
+        assert_eq!(asm.shapes[shape_of[0]].1.len(), 8);
+        // The second plate's circles in the merged list are its shape's
+        // moved by its pose (to rounding: the pose is a quaternion).
+        let pose = asm.instances[1].pose;
+        for c in &asm.shapes[shape_of[0]].1 {
+            let moved = pose.transform_point(c.centre);
+            assert!(
+                im.circles
+                    .iter()
+                    .any(|k| k.centre.distance(moved) < 1e-9 && k.radius == c.radius),
+                "{moved}"
+            );
+        }
+
+        // Other units scale the shapes and the translations, not the turns.
+        let cm = ImportOptions {
+            mm_per_unit: 10.0,
+            y_up: false,
+        };
+        let scaled = import_bytes(Format::Step, text.as_bytes(), None, cm).unwrap();
+        let sa = scaled.assembly.unwrap();
+        assert_eq!(
+            sa.instances[1].pose.translation,
+            DVec3::new(10000.0, 5000.0, 0.0)
+        );
+        assert!(
+            sa.instances[1]
+                .pose
+                .rotation
+                .angle_between(asm.instances[1].pose.rotation)
+                < 1e-12
+        );
+        let (mm_plate, cm_plate) = (&asm.shapes[shape_of[0]], &sa.shapes[shape_of[0]]);
+        assert_eq!(cm_plate.1[0].radius, mm_plate.1[0].radius * 10.0);
+        assert_eq!(cm_plate.1[0].centre, mm_plate.1[0].centre * 10.0);
+        let (a, b) = (mm_plate.0.bounds().unwrap(), cm_plate.0.bounds().unwrap());
+        assert!((b.size() - a.size() * 10.0).length() < 1e-3);
+        // Y up: every pose turns +90° about X as well; a point of the
+        // turned plate lands where the merged, turned mesh has it.
+        let y_up = ImportOptions {
+            mm_per_unit: 1.0,
+            y_up: true,
+        };
+        let turned = import_bytes(Format::Step, text.as_bytes(), None, y_up).unwrap();
+        let ta = turned.assembly.unwrap();
+        let x90 = DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2);
+        for (k, i) in ta.instances.iter().enumerate() {
+            let read = asm.instances[k].pose;
+            assert!((i.pose.translation - x90 * read.translation).length() < 1e-9);
+            assert!(i.pose.rotation.angle_between(x90 * read.rotation) < 1e-12);
+        }
+        let c = &ta.shapes[shape_of[0]].1[0];
+        let world = ta.instances[1].pose.transform_point(c.centre);
+        assert!(
+            turned
+                .circles
+                .iter()
+                .any(|k| k.centre.distance(world) < 1e-9),
+            "{world}"
+        );
+
+        // A file with one part where it is: no assembly, the reader's part.
+        let plate = crate::step::sample::plate_step(&crate::step::sample::plasma_plate());
+        let single = import_bytes(
+            Format::Step,
+            plate.as_bytes(),
+            None,
+            ImportOptions::defaults_for(Format::Step),
+        )
+        .unwrap();
+        assert!(single.assembly.is_none());
+        let part = crate::step::read(&plate).unwrap();
+        assert_eq!(single.faces, part.faces);
+        assert_eq!(single.circles, part.circles);
+        assert_eq!(single.mesh.positions(), part.mesh.positions());
     }
 
     #[test]

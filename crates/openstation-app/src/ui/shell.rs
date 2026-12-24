@@ -501,7 +501,11 @@ impl OpenStationApp {
             self.import_file(path)
         };
         self.focus = Focus::None;
-        if let Some(id) = self.automation.state.selected {
+        if self.automation.state.selection.is_multi() {
+            // Several things selected (the parts of an assembly an import
+            // added): the multi-selection keeps the focus.
+            self.apply_selection_sync();
+        } else if let Some(id) = self.automation.state.selected {
             self.focus = Focus::Object(id);
         }
         opened

@@ -6185,3 +6185,238 @@ fn sc_m2_17_tree_menu_actions_and_teach_through_the_engine() {
     assert_eq!((undo_len(&h), edits(&h)), (n + 10, e + 10));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The committed synthetic STEP assembly (`e2e/samples/spline-assembly.step`,
+/// written by `station_model::step::sample::spline_assembly_step`).
+fn sample_spline_assembly() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/samples/spline-assembly.step")
+}
+
+/// The parts of the assembly sample as the file places them, written out
+/// here (not taken from the reader): name, translation (mm), turned +90°
+/// about Z.
+const ASSEMBLY_PARTS: [(&str, [f64; 3], bool); 5] = [
+    ("SplinePlate", [1000.0, 0.0, 0.0], false),
+    ("SplinePlate 2", [1000.0, 500.0, 0.0], true),
+    ("Pillow", [0.0, 1000.0, 0.0], false),
+    ("Pillow 2", [300.0, 1000.0, 0.0], true),
+    ("InchBlock", [-400.0, 0.0, 0.0], false),
+];
+
+/// +90° about Z as the integer matrix a quarter turn is: x to y, y to -x.
+fn quarter_turn(v: glam::DVec3) -> glam::DVec3 {
+    glam::DVec3::new(-v.y, v.x, v.z)
+}
+
+/// Every triangle edge, matched by position, is shared by exactly two
+/// triangles: the mesh is closed, with no cracks between faces.
+fn assert_watertight(mesh: &station_model::mesh::Mesh, what: &str) {
+    let key = |p: glam::Vec3| p.to_array().map(f32::to_bits);
+    let mut count: std::collections::HashMap<[[u32; 3]; 2], usize> =
+        std::collections::HashMap::new();
+    let p = mesh.positions();
+    for t in mesh.triangles() {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (ka, kb) = (key(p[a as usize]), key(p[b as usize]));
+            if ka != kb {
+                *count
+                    .entry(if ka < kb { [ka, kb] } else { [kb, ka] })
+                    .or_default() += 1;
+            }
+        }
+    }
+    let open = count.values().filter(|&&n| n != 2).count();
+    assert_eq!(open, 0, "{what}: {open} edges not shared by two triangles");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sc_m2_22_step_assembly_lands_as_placed_parts_with_spline_faces() {
+    use glam::{DQuat, DVec3};
+
+    let mut app = AppAutomation::new(AppState::demo());
+    let objects_before = app.state.station.objects().len();
+    let undo_before = app.state.journal.undo_len();
+
+    // WHEN the assembly is imported as drag and drop imports a file.
+    let part = app.state.import_path(&sample_spline_assembly()).unwrap();
+
+    // THEN five parts, named after their products, no skipped face, no note.
+    assert!(part.notes.is_empty(), "{:?}", part.notes);
+    assert_eq!(part.ids.len(), 5);
+    assert_eq!(part.shapes, 3);
+    assert_eq!(part.circles, 16);
+    assert_eq!(app.state.station.objects().len(), objects_before + 5);
+    let station = &app.state.station;
+    let quarter = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+    for (&id, (name, at, turned)) in part.ids.iter().zip(ASSEMBLY_PARTS) {
+        let o = station.object(id).unwrap();
+        assert_eq!(o.name, name);
+        assert_eq!(o.kind, station_model::scene::ObjectKind::Part);
+        assert_eq!(o.parent, None, "{name}: a top-level part");
+        // Each world pose is its composed CAD placement.
+        let pose = station.world_pose(id).unwrap();
+        let want = DVec3::from_array(at);
+        if name == "SplinePlate" {
+            assert_eq!(pose.translation, want, "the first plate to the bit");
+        } else {
+            assert!((pose.translation - want).length() < 1e-9, "{name}");
+        }
+        let rotation = if turned { quarter } else { DQuat::IDENTITY };
+        assert!(
+            pose.rotation.angle_between(rotation) < 1e-12,
+            "{name}: {:?}",
+            pose.rotation
+        );
+        assert_watertight(station.mesh(o.mesh.unwrap()).unwrap(), name);
+    }
+    // Both plates share one mesh, both pillows another.
+    let mesh_of = |k: usize| station.object(part.ids[k]).unwrap().mesh.unwrap();
+    assert_eq!(mesh_of(0), mesh_of(1));
+    assert_eq!(mesh_of(2), mesh_of(3));
+    assert_ne!(mesh_of(0), mesh_of(2));
+    assert_ne!(mesh_of(4), mesh_of(0));
+    // The new parts are selected.
+    assert_eq!(app.state.selection.objects, part.ids);
+
+    // 16 plate circles in the world, each the CAD rim moved by its plate's
+    // placement: R·c + t with R the integer quarter turn for the second.
+    let plate = station_model::step::sample::plasma_plate();
+    let world = station.world_circles();
+    for (k, turned) in [(0, false), (1, true)] {
+        let id = part.ids[k];
+        let mine: Vec<_> = world.iter().filter(|(o, _)| *o == id).collect();
+        assert_eq!(mine.len(), 8, "plate {k}");
+        let t = DVec3::from_array(ASSEMBLY_PARTS[k].1);
+        for &(cx, cy, dia) in &plate.holes {
+            for z in [0.0, plate.thickness] {
+                let c = DVec3::new(cx, cy, z);
+                let want = if turned { quarter_turn(c) } else { c } + t;
+                assert!(
+                    mine.iter().any(|(_, w)| {
+                        (w.centre - want).length() < 1e-9
+                            && (w.radius - dia / 2.0).abs() < 1e-12
+                            && (w.axis.dot(DVec3::Z).abs() - 1.0).abs() < 1e-12
+                    }),
+                    "plate {k}: no circle at {want}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        world
+            .iter()
+            .filter(|(o, _)| part.ids[..2].contains(o))
+            .count(),
+        16
+    );
+
+    // Every selected part is acted on in one step: one move, one undo.
+    let undo_len = app.state.journal.undo_len();
+    engine(&mut app, "move objects=@sel frame=world d=0,0,100").unwrap();
+    assert_eq!(app.state.journal.undo_len(), undo_len + 1);
+    for (&id, (name, at, _)) in part.ids.iter().zip(ASSEMBLY_PARTS) {
+        let z = app.state.station.world_pose(id).unwrap().translation;
+        assert!(
+            (z - DVec3::from_array(at) - DVec3::Z * 100.0).length() < 1e-9,
+            "{name}"
+        );
+    }
+    app.state.undo().unwrap();
+
+    // One Undo removes all five.
+    app.state.undo().unwrap();
+    assert_eq!(app.state.station.objects().len(), objects_before);
+    assert_eq!(app.state.journal.undo_len(), undo_before);
+    for (name, _, _) in ASSEMBLY_PARTS {
+        assert!(app.state.object_by_name(name).is_err(), "{name} is gone");
+    }
+
+    // AND "as=one" adds one part with all 16 circles and says it merged.
+    let file = sample_spline_assembly();
+    let out = engine(
+        &mut app,
+        &format!("import path=\"{}\" as=one", file.display()),
+    )
+    .unwrap();
+    assert_eq!(app.state.station.objects().len(), objects_before + 1);
+    let one = app.state.object_by_name("spline-assembly").unwrap();
+    let mesh = app.state.station.object(one).unwrap().mesh.unwrap();
+    assert_eq!(app.state.station.circles(mesh).len(), 16);
+    assert_eq!(
+        out.rows,
+        ["note: 5 parts merged with their assembly placements"]
+    );
+    // AND import.check lists five parts and no skipped face.
+    let check = engine(
+        &mut app,
+        &format!("import.check path=\"{}\"", file.display()),
+    )
+    .unwrap();
+    assert!(
+        check.rows.contains(&"faces skipped: 0".to_owned()),
+        "{:?}",
+        check.rows
+    );
+    let parts: Vec<&String> = check
+        .rows
+        .iter()
+        .filter(|r| r.starts_with("part "))
+        .collect();
+    assert_eq!(parts.len(), 5, "{:?}", check.rows);
+    assert!(
+        check.message.contains("5 parts (3 shapes)"),
+        "{}",
+        check.message
+    );
+}
+
+#[test]
+fn sc_m2_23_circle_snap_on_a_rotated_assembly_instance() {
+    use glam::{DQuat, DVec2, DVec3};
+    use openstation_app::state::ClickTool;
+    use viewport::camera::ViewPreset;
+    use viewport::snap::SnapMode;
+
+    // GIVEN the assembly imported; the robot jogged out of the view.
+    let mut app = AppAutomation::new(AppState::demo());
+    let part = app.state.import_path(&sample_spline_assembly()).unwrap();
+    let plate2 = part.ids[1];
+    assert_eq!(
+        app.state.station.object(plate2).unwrap().name,
+        "SplinePlate 2"
+    );
+    app.state.set_robot_joint(0, -std::f64::consts::FRAC_PI_2);
+
+    // WHEN a target is placed beside the hole at (150, 150) of the turned
+    // plate with the Circle-centre snap, clicking through the top view.
+    app.state.snap_mode = SnapMode::CircleCentre;
+    app.state.tool = ClickTool::PlaceTarget;
+    let size = DVec2::new(1280.0, 800.0);
+    app.state.camera.set_preset(ViewPreset::Top);
+    let bounds = app.state.station.world_bounds(plate2).unwrap();
+    app.state.camera.fit(bounds, size.x / size.y);
+    let t = DVec3::new(1000.0, 500.0, 0.0);
+    // Beside the hole on the plate's top, in the plate's own coordinates,
+    // then turned and moved as the file places the plate.
+    let beside = quarter_turn(DVec3::new(150.0 + 15.0 + 4.0, 150.0, 10.0)) + t;
+    let pixel = app.state.camera.project(beside, size).unwrap();
+    let placed = app.state.click_place_target(pixel, size).unwrap();
+
+    // THEN the target is R·c + t of the hole's top rim, its tool Z down
+    // the hole's axis.
+    assert_eq!(placed.object, plate2, "the click lands on the turned plate");
+    let want = quarter_turn(DVec3::new(150.0, 150.0, 10.0)) + t;
+    let hook: &dyn AutomationHook = &app;
+    let ProbeValue::Pose(p) = hook
+        .probe(&Probe::EntityPose(EntityId(placed.name.clone())))
+        .unwrap()
+    else {
+        panic!("EntityPose answered with the wrong variant");
+    };
+    let got = DVec3::from_array(p.translation_mm);
+    assert!((got - want).length() < 1e-9, "{got} vs {want}");
+    let [w, x, y, z] = p.rotation_wxyz;
+    let tool_z = DQuat::from_xyzw(x, y, z, w) * DVec3::Z;
+    assert!((tool_z - DVec3::NEG_Z).length() < 1e-12, "{tool_z}");
+}

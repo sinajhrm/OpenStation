@@ -4253,23 +4253,66 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../e2e/samples/plasma-plate.step");
         let want = plate_step(&plasma_plate());
-        if std::env::var_os("OPENSTATION_BLESS").is_some() {
-            std::fs::write(&path, &want).unwrap();
-        }
-        let got = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .replace("\r\n", "\n");
-        assert!(
-            got == want,
-            "{} is stale: rerun with OPENSTATION_BLESS=1",
-            path.display()
-        );
-        let part = read(&got).unwrap();
+        crate::testutil::compare_or_bless(&path, &want);
+        let part = read(&want).unwrap();
         assert_eq!(part.circles.len(), 8);
         // Lean enough to draw: ear clipping plus flips keeps each hole wall
         // a strip (78 triangles), with no refinement cascade.
         let n = part.mesh.triangles().len();
         assert!(n <= 700, "{n} triangles");
+    }
+
+    /// The committed assembly sample of SC-M2-22 / SC-M2-23 is exactly
+    /// what the generator writes, and reads as five placed parts of three
+    /// shapes with nothing skipped; set `OPENSTATION_BLESS=1` to rewrite it
+    /// after a deliberate change.
+    #[test]
+    fn committed_spline_assembly_matches_the_generator() {
+        use super::sample::{SPLINE_ASSEMBLY_PARTS, spline_assembly_step};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../e2e/samples/spline-assembly.step");
+        let want = spline_assembly_step();
+        crate::testutil::compare_or_bless(&path, &want);
+        let asm = assembly::read_assembly(&want).unwrap();
+        assert!(asm.skipped.is_empty(), "{:?}", asm.skipped);
+        assert!(asm.notes.is_empty(), "{:?}", asm.notes);
+        assert_eq!(asm.name, "Cell fixture");
+        assert_eq!(asm.shapes.len(), 3, "plate, pillow, inch block");
+        assert_eq!(asm.instances.len(), SPLINE_ASSEMBLY_PARTS.len());
+        let turned = glam::DMat3::from_cols(DVec3::Y, -DVec3::X, DVec3::Z);
+        for (i, (name, at, quarter)) in asm.instances.iter().zip(SPLINE_ASSEMBLY_PARTS) {
+            assert_eq!(i.name, name);
+            assert_eq!(i.placement.translation, DVec3::from_array(at), "{name}");
+            let want = if quarter {
+                turned
+            } else {
+                glam::DMat3::IDENTITY
+            };
+            assert!(
+                i.placement.rotation.abs_diff_eq(want, 1e-12),
+                "{name}: {:?}",
+                i.placement.rotation
+            );
+        }
+        // Both plates use one shape, both pillows another.
+        assert_eq!(asm.instances[0].shape, asm.instances[1].shape);
+        assert_eq!(asm.instances[2].shape, asm.instances[3].shape);
+        assert_eq!(
+            asm.instances[3].path,
+            ["Cell fixture".to_owned(), "Pillow pair".to_owned()]
+        );
+        let plate = &asm.shapes[asm.instances[0].shape];
+        assert_eq!(plate.circles.len(), 8);
+        // The inch block is read in millimetres: 4 x 2 x 1 inch.
+        let block = &asm.shapes[asm.instances[4].shape];
+        let size = block.mesh.bounds().unwrap().size();
+        assert!(
+            (size - Vec3::new(101.6, 50.8, 25.4)).length() < 1e-4,
+            "{size}"
+        );
+        for shape in &asm.shapes {
+            assert_watertight(&shape.mesh, "spline assembly shape");
+        }
     }
 
     #[test]

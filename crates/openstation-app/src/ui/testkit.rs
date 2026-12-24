@@ -435,6 +435,13 @@ impl Headless {
         &self.app.status
     }
 
+    /// Several things have the focus together (the multi-selection:
+    /// Properties, menus and the Move window act on all of them).
+    #[must_use]
+    pub fn multi_focused(&self) -> bool {
+        self.app.focus == super::Focus::Multi
+    }
+
     /// A background task with this label is listed in the status bar.
     #[must_use]
     pub fn task_running(&self, label: &str) -> bool {

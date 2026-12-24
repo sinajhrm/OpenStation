@@ -1128,10 +1128,11 @@ mod tests {
     /// The commands that asked in every mode when that was a list of names
     /// in this file, before commands declared a kind. A package that adds
     /// a File command adds its name here.
-    const FILE_COMMANDS: [&str; 13] = [
+    const FILE_COMMANDS: [&str; 14] = [
         "open",
         "save",
         "import",
+        "import.check",
         "station.new",
         "export.backup",
         "export.program",
@@ -1198,6 +1199,35 @@ mod tests {
                 panic!("{name} in Plan: {n:?}")
             };
             assert!(!r.is_error, "{name}");
+        }
+        assert_eq!(Snapshot::take(&app.state), before);
+        assert!(app.previews.is_empty());
+    }
+
+    #[test]
+    fn import_check_always_asks_ai_clients() {
+        // It changes nothing, yet it reads a file the client names: even in
+        // Auto an AI client's call waits for the user, nothing is tried on
+        // a copy, and the file is not read before the user says yes.
+        let mut app = AppAutomation::new(AppState::demo());
+        let before = Snapshot::take(&app.state);
+        let s = spec("import.check");
+        assert_eq!(s.kind, CmdKind::File);
+        assert!(!s.edits);
+        assert!(always_asks(s));
+        assert!(!is_reading(s));
+        assert!(!tried_on_copy(s));
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            let env = Env { mode, window: true };
+            let tool = tc(
+                &tool_name("import.check"),
+                json!({"path": "nowhere/assembly.step"}),
+            );
+            let n = call(&mut app, &env, &tool);
+            assert!(
+                matches!(n, Next::Approve(Approval { files: true, .. })),
+                "{mode:?}: {n:?}"
+            );
         }
         assert_eq!(Snapshot::take(&app.state), before);
         assert!(app.previews.is_empty());

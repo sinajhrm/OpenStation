@@ -39,16 +39,40 @@ pub const DEMO_STEP_PLATE_AT: DVec3 = DVec3::new(1450.0, 100.0, 720.0);
 /// What an import added.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportedPart {
-    /// The new object.
+    /// The new object (the first of [`ImportedPart::ids`]).
     pub id: ObjectId,
-    /// Its name.
+    /// Every new object, in the order the file lists them: one, or one
+    /// per placed part of a STEP assembly ([`ImportAs::Parts`]).
+    pub ids: Vec<ObjectId>,
+    /// The name of the import: the file's name without its extension (a
+    /// single part is called so, also when its file places it away from its
+    /// origin; an assembly's parts keep their CAD names, made unique in the
+    /// station).
     pub name: String,
-    /// Triangles of its mesh.
+    /// Distinct meshes added: 1, or an assembly's distinct shapes (parts
+    /// of one shape share its mesh).
+    pub shapes: usize,
+    /// Triangles drawn: every new object's mesh counted once per object.
     pub triangles: usize,
-    /// Exact circles kept (STEP parts; 0 for meshes).
+    /// Exact circles kept, counted once per object (STEP and SAT parts; 0
+    /// for meshes).
     pub circles: usize,
     /// The reader's notes: faces skipped and why, units assumed, …
     pub notes: Vec<String>,
+}
+
+/// How an import adds a STEP file that places several parts (an
+/// assembly). A file of one part is one station part either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportAs {
+    /// One station part per placed part, at its placement and with its
+    /// CAD name; parts of one shape share one mesh (`import as=parts`, the
+    /// default).
+    #[default]
+    Parts,
+    /// The whole file as one station part at the origin, every part at its
+    /// placement inside it (`import as=one`).
+    One,
 }
 
 /// Result of a target-placing click.
@@ -412,24 +436,176 @@ impl AppState {
     /// [`ImportError`] from the underlying reader, or a mesh/scene error
     /// mapped into it.
     pub fn import_path(&mut self, path: &Path) -> Result<ImportedPart, ImportError> {
+        self.import_path_as(path, ImportAs::Parts)
+    }
+
+    /// [`AppState::import_path`], saying how a STEP assembly is added.
+    ///
+    /// # Errors
+    /// As [`AppState::import_path`].
+    pub fn import_path_as(
+        &mut self,
+        path: &Path,
+        how: ImportAs,
+    ) -> Result<ImportedPart, ImportError> {
         let imported = read_part(path)?;
-        self.add_read_part(path, imported)
+        self.add_read_part(path, imported, how)
     }
 
     /// Add a part read with [`read_part`] (on another thread, say) as
-    /// [`AppState::import_path`] does: one undo step.
+    /// [`AppState::import_path`] does: one undo step; several new parts are
+    /// selected together. A STEP assembly becomes one part per placed part
+    /// ([`ImportAs::Parts`]) or one part of everything ([`ImportAs::One`],
+    /// with a note that its parts were merged).
     ///
     /// # Errors
     /// A scene error mapped into [`ImportError`].
     pub fn add_read_part(
         &mut self,
         path: &Path,
-        imported: import::Imported,
+        mut imported: import::Imported,
+        how: ImportAs,
     ) -> Result<ImportedPart, ImportError> {
         let name = path
             .file_stem()
             .map_or_else(|| "Part".to_owned(), |s| s.to_string_lossy().into_owned());
-        self.add_imported(name, imported, Pose::IDENTITY)
+        let part = match (imported.assembly.take(), how) {
+            (Some(assembly), ImportAs::Parts) => {
+                self.add_assembly(name, assembly, imported.notes)?
+            }
+            (Some(assembly), ImportAs::One) => {
+                imported.notes.push(match assembly.instances.len() {
+                    1 => te(E::ImportShownPlaced).to_owned(),
+                    n => te(E::ImportMerged).replacen("{}", &n.to_string(), 1),
+                });
+                self.add_imported(name, imported, Pose::IDENTITY)?
+            }
+            (None, _) => self.add_imported(name, imported, Pose::IDENTITY)?,
+        };
+        // The parts of an assembly are what the user works on next: all of
+        // them are selected, so one move, display change or delete acts on
+        // every one. (A single part is focused by the window, as before.)
+        if part.ids.len() > 1 {
+            self.selection.clear();
+            for &id in &part.ids {
+                self.selection.insert(crate::selection::SelKey::Object(id));
+            }
+            self.selected = Some(part.id);
+        }
+        Ok(part)
+    }
+
+    /// A STEP assembly as one station part per placed part, at the world
+    /// level (no parent), each at its placement and with its CAD name made
+    /// unique in the station ([`AppState::free_part_name`]); the parts of
+    /// one shape share its mesh. One undo step removes them all. A file
+    /// whose one part is placed away from its origin is one part named
+    /// after the file, as every single part is, at that placement.
+    fn add_assembly(
+        &mut self,
+        file: String,
+        assembly: import::ImportedAssembly,
+        notes: Vec<String>,
+    ) -> Result<ImportedPart, ImportError> {
+        let import::ImportedAssembly {
+            shapes, instances, ..
+        } = assembly;
+        let single = instances.len() == 1;
+        let shapes: Vec<(station_model::scene::MeshId, usize, usize)> = shapes
+            .into_iter()
+            .map(|(mesh, circles)| {
+                let (triangles, count) = (mesh.triangle_count(), circles.len());
+                (
+                    self.station.add_mesh_with_circles(mesh, circles),
+                    triangles,
+                    count,
+                )
+            })
+            .collect();
+        let mut ids: Vec<ObjectId> = Vec::with_capacity(instances.len());
+        let (mut triangles, mut circles) = (0, 0);
+        for instance in &instances {
+            let added = shapes
+                .get(instance.shape)
+                .ok_or_else(|| te(E::ImportNoShape).replacen("{}", &instance.name, 1))
+                .and_then(|&(mesh, t, c)| {
+                    let name = if single {
+                        file.clone()
+                    } else {
+                        self.free_part_name(&instance.name)
+                    };
+                    let id = self
+                        .station
+                        .add_object(name, ObjectKind::Part, instance.pose, Some(mesh))
+                        .map_err(|e| e.to_string())?;
+                    Ok((id, t, c))
+                });
+            match added {
+                Ok((id, t, c)) => {
+                    ids.push(id);
+                    triangles += t;
+                    circles += c;
+                }
+                Err(why) => {
+                    // All or nothing: the parts added so far go again.
+                    for &id in ids.iter().rev() {
+                        let _ = self.station.remove_object(id);
+                    }
+                    return Err(ImportError::Io(why));
+                }
+            }
+        }
+        let Some(&first) = ids.first() else {
+            return Err(ImportError::NoTriangles);
+        };
+        // Drawable at once; the edges and pick trees of the large ones are
+        // built meanwhile, on one thread for the whole batch.
+        let meshes: Vec<station_model::scene::MeshId> = shapes.iter().map(|s| s.0).collect();
+        let _ = self.prewarm_meshes_in_background(&meshes);
+        let label = if single {
+            te(E::JournalImport).replacen("{}", &file, 1)
+        } else {
+            crate::i18n::fill(te(E::JournalImportParts), &[&file, &ids.len().to_string()])
+        };
+        self.journal.record(
+            Step::Batch(ids.iter().rev().map(|&id| Step::RemoveObject(id)).collect()),
+            label,
+            None,
+        );
+        Ok(ImportedPart {
+            id: first,
+            ids,
+            name: file,
+            shapes: shapes.len(),
+            triangles,
+            circles,
+            notes,
+        })
+    }
+
+    /// `name` when no object, target or path uses it yet (case ignored, as
+    /// [`AppState::name_in_use`]); else the first free `<base> 2`,
+    /// `<base> 3`, …, where `<base>` is `name` without a ` <number>` at its
+    /// end (the STEP reader numbers repeats inside one file that way, so a
+    /// second import of an assembly goes on counting: "SplinePlate 3").
+    /// Every command that names a part then finds exactly one.
+    fn free_part_name(&self, name: &str) -> String {
+        let free = |n: &str| !self.name_in_use(n) && self.program.path_index(n).is_none();
+        if free(name) {
+            return name.to_owned();
+        }
+        let base = match name.rsplit_once(' ') {
+            Some((base, n))
+                if !base.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                base
+            }
+            _ => name,
+        };
+        (2u32..=u32::MAX)
+            .map(|k| format!("{base} {k}"))
+            .find(|n| free(n))
+            .unwrap_or_else(|| name.to_owned())
     }
 
     /// The synthetic "PlasmaCut-01" plate (docs/north-star.md: 300 × 200 ×
@@ -483,7 +659,9 @@ impl AppState {
         );
         Ok(ImportedPart {
             id,
+            ids: vec![id],
             name,
+            shapes: 1,
             triangles,
             circles,
             notes: imported.notes,
@@ -532,7 +710,29 @@ impl AppState {
     /// station has no large mesh or no thread could be started (the caches
     /// are then built on first use). The handle is for tests.
     pub fn prewarm_all_in_background(&self) -> Option<std::thread::JoinHandle<()>> {
-        let meshes = self.large_meshes();
+        Self::prewarm_on_one_thread(self.large_meshes())
+    }
+
+    /// [`AppState::prewarm_in_background`] for the large meshes among
+    /// `ids` (the shapes of one import), on ONE background thread. `None`
+    /// when none of them is large or no thread could be started.
+    pub fn prewarm_meshes_in_background(
+        &self,
+        ids: &[station_model::scene::MeshId],
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let meshes = ids
+            .iter()
+            .filter_map(|&id| self.station.mesh_arc(id))
+            .filter(|m| m.triangle_count() > pick::BVH_PICK_MIN_TRIANGLES)
+            .collect();
+        Self::prewarm_on_one_thread(meshes)
+    }
+
+    /// Prewarm `meshes` in turn on one background thread (`None`: nothing
+    /// to do, or no thread).
+    fn prewarm_on_one_thread(
+        meshes: Vec<std::sync::Arc<Mesh>>,
+    ) -> Option<std::thread::JoinHandle<()>> {
         if meshes.is_empty() {
             return None;
         }
@@ -1623,9 +1823,35 @@ mod tests {
         );
         // The window's import (read, then add) starts the build by itself:
         // nothing else here asks for the tree, yet it gets built.
-        let part = state.add_read_part(&file, imported).unwrap();
+        let part = state
+            .add_read_part(&file, imported, ImportAs::Parts)
+            .unwrap();
         let added = state.station.object(part.id).unwrap().mesh.unwrap();
         assert!(tree_gets_built(state.station.mesh(added).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prewarm_of_an_import_batch_builds_its_large_meshes_on_one_thread() {
+        let dir = scratch_dir("prewarm-batch");
+        let file = torus_file(&dir);
+        let mut state = AppState::demo();
+        let big = [
+            state.station.add_mesh(read_part(&file).unwrap().mesh),
+            state.station.add_mesh(read_part(&file).unwrap().mesh),
+        ];
+        let plate = state.object_by_name("Plate").unwrap();
+        let small = state.station.object(plate).unwrap().mesh.unwrap();
+        let handle = state
+            .prewarm_meshes_in_background(&[big[0], small, big[1]])
+            .expect("one thread");
+        handle.join().unwrap();
+        for id in big {
+            assert!(state.station.mesh(id).unwrap().bvh_if_built().is_some());
+        }
+        // Only small meshes (or none): no thread.
+        assert!(state.prewarm_meshes_in_background(&[small]).is_none());
+        assert!(state.prewarm_meshes_in_background(&[]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -185,11 +185,27 @@ pub(super) static SPECS: &[Spec] = &[
     },
     Spec {
         name: "import",
-        summary: "Import a part (STEP, SAT, STL, OBJ, glTF)",
-        params: &[req("path", Kind::File, "the file")],
+        summary: "Import a part (STEP, SAT, STL, OBJ, glTF); a STEP assembly as one part per placed part",
+        params: &[
+            req("path", Kind::File, "the file"),
+            opt(
+                "as",
+                Kind::Choice(super::importcmds::IMPORT_AS),
+                "a STEP assembly: parts (one part per placed part, the default) or one (one part of everything)",
+            ),
+        ],
         edits: true,
         kind: CmdKind::File,
-        run: import,
+        run: super::importcmds::import,
+    },
+    Spec {
+        name: "import.check",
+        summary: "Read a part file without importing it: faces read and skipped, notes, each placed part",
+        params: &[req("path", Kind::File, "the file")],
+        edits: false,
+        // It reads a file the caller names: an AI client asks the user first.
+        kind: CmdKind::File,
+        run: super::importcmds::check,
     },
     Spec {
         name: "recent.list",
@@ -2349,30 +2365,6 @@ fn save(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     s.mark_saved();
     let mut message = format!("saved {}", path.display());
     super::remember_recent(&mut ctx.app.recent, &path, &mut message);
-    Ok(Outcome::say(message))
-}
-
-fn import(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
-    import_path(ctx, Path::new(a.need("path")?))
-}
-
-/// Import a part file (`import`, `recent.open` on a part); the file goes
-/// on top of Open recent.
-pub(super) fn import_path(ctx: &mut Ctx<'_>, path: &Path) -> Result<Outcome, ApiError> {
-    // The same sentence as the window's import: it names the file, then
-    // says what is wrong with it.
-    let part = state(ctx).import_path(path).map_err(|e| {
-        ApiError::new(crate::i18n::fill(
-            crate::i18n::tr(crate::i18n::Text::StatusImportFailed),
-            &[&path.display().to_string(), &e.to_string()],
-        ))
-    })?;
-    let mut message = format!(
-        "imported {} ({} triangles, {} exact circles)",
-        part.name, part.triangles, part.circles
-    );
-    // As File ▸ Import does: the part file goes on top of Open recent.
-    super::remember_recent(&mut ctx.app.recent, path, &mut message);
     Ok(Outcome::say(message))
 }
 

@@ -176,7 +176,11 @@ impl OpenStationApp {
                         self.cell_ui.after_command(&cell.build);
                     }
                 }
-                if call.name.starts_with("select") {
+                // An import of an assembly selects every part it added: the
+                // window focuses them, as after File ▸ Import.
+                let assembly_imported = call.name.eq_ignore_ascii_case("import")
+                    && self.automation.state.selection.is_multi();
+                if call.name.starts_with("select") || assembly_imported {
                     self.focus_from_selection();
                 }
                 // What was hidden is no longer selected.

@@ -350,11 +350,15 @@ impl OpenStationApp {
         part: &crate::state::ImportedPart,
     ) {
         let station = &self.automation.state.station;
-        let vertices = station
-            .object(part.id)
-            .and_then(|o| o.mesh)
-            .and_then(|m| station.mesh(m))
-            .map_or(0, |m| m.positions().len());
+        // Every new object's mesh, once per object (as the triangles are
+        // counted: an assembly's parts of one shape each count).
+        let vertices = part
+            .ids
+            .iter()
+            .filter_map(|&id| station.object(id).and_then(|o| o.mesh))
+            .filter_map(|m| station.mesh(m))
+            .map(|m| m.positions().len())
+            .sum();
         self.pending_load = Some(PendingLoad {
             what: path.file_name().map_or_else(
                 || path.display().to_string(),

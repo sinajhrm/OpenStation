@@ -99,7 +99,7 @@ pub(super) fn open(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
     let is_part = !crate::state::is_backup_path(&path)
         && station_model::import::Format::from_path(&path).is_some();
     if is_part {
-        super::commands::import_path(ctx, &path)
+        super::importcmds::import_path(ctx, &path)
     } else {
         super::commands::open_path(ctx, &path)
     }

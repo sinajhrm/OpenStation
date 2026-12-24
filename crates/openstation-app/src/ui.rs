@@ -2393,7 +2393,10 @@ impl OpenStationApp {
                     let read_s = started.elapsed().as_secs_f64();
                     Box::new(move |app: &mut OpenStationApp| {
                         let adding = std::time::Instant::now();
-                        let result = read.and_then(|r| app.state().add_read_part(&p, r));
+                        let result = read.and_then(|r| {
+                            app.state()
+                                .add_read_part(&p, r, crate::state::ImportAs::Parts)
+                        });
                         if let Ok(part) = &result {
                             let add_s = adding.elapsed().as_secs_f64();
                             app.note_import(&p, started, read_s, reading, add_s, part);
@@ -2411,7 +2414,10 @@ impl OpenStationApp {
         let (read, reading) = crate::state::read_part_timed(path);
         let read_s = started.elapsed().as_secs_f64();
         let adding = std::time::Instant::now();
-        let result = read.and_then(|r| self.state().add_read_part(path, r));
+        let result = read.and_then(|r| {
+            self.state()
+                .add_read_part(path, r, crate::state::ImportAs::Parts)
+        });
         if let Ok(part) = &result {
             let add_s = adding.elapsed().as_secs_f64();
             self.note_import(path, started, read_s, reading, add_s, part);
@@ -2433,8 +2439,14 @@ impl OpenStationApp {
             Ok(part) => {
                 self.fitted = false;
                 // The new part has the focus (its handles, its properties),
-                // and the Browser shows where it went.
-                self.set_focus(Focus::Object(part.id));
+                // and the Browser shows where it went; the parts of an
+                // assembly are all selected (the import selected them), so
+                // a menu or a command acts on every one.
+                if part.ids.len() > 1 {
+                    self.apply_selection_sync();
+                } else {
+                    self.set_focus(Focus::Object(part.id));
+                }
                 self.browser_tab = BrowserTab::Station;
                 self.status = format_imported_status(&part);
             }
@@ -2487,7 +2499,18 @@ fn format_target_status(name: &str, point: DVec3) -> String {
 }
 
 fn format_imported_status(part: &crate::state::ImportedPart) -> String {
-    let mut s = if part.circles > 0 {
+    let mut s = if part.ids.len() > 1 {
+        crate::i18n::fill(
+            tr(Text::StatusImportedAssembly),
+            &[
+                &part.name,
+                &part.ids.len().to_string(),
+                &part.shapes.to_string(),
+                &part.triangles.to_string(),
+                &part.circles.to_string(),
+            ],
+        )
+    } else if part.circles > 0 {
         tr(Text::StatusImportedCad)
             .replacen("{}", &part.name, 1)
             .replacen("{}", &part.triangles.to_string(), 1)

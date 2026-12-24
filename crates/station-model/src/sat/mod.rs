@@ -1159,18 +1159,8 @@ mod tests {
             ..crate::step::sample::plasma_plate()
         };
         let want = plate_sat(&plate, Dialect::Asm);
-        if std::env::var_os("OPENSTATION_BLESS").is_some() {
-            std::fs::write(&path, &want).unwrap();
-        }
-        let got = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .replace("\r\n", "\n");
-        assert!(
-            got == want,
-            "{} is stale: rerun with OPENSTATION_BLESS=1",
-            path.display()
-        );
-        let part = read(got.as_bytes()).unwrap();
+        crate::testutil::compare_or_bless(&path, &want);
+        let part = read(want.as_bytes()).unwrap();
         assert_eq!(part.circles.len(), 8);
         assert_closed_and_oriented(&part, "sample");
     }

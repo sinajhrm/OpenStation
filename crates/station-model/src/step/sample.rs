@@ -1,7 +1,8 @@
 //! Synthetic STEP parts for tests and the demo, written as AP214 boundary
 //! representations: a rectangular plate with round through-holes, a
-//! block with a curved (B-spline) top, and assemblies of plates
-//! ([`assembly_step`]).
+//! block with a curved (B-spline) top, assemblies of plates
+//! ([`assembly_step`]) and an assembly of all three
+//! ([`spline_assembly_step`]).
 //!
 //! Nothing here comes from a user's CAD: dimensions are parameters, and
 //! [`plasma_plate`] is the north-star "PlasmaCut-01" plate (300 × 200 ×
@@ -399,6 +400,18 @@ impl Writer {
         context: fn(&mut Self) -> u64,
         marks: &[Axes],
     ) -> Component {
+        self.part_with(name, context, marks, |s| s.plate_faces(plate))
+    }
+
+    /// A part called `name` as [`Writer::plate_part`] writes one, its
+    /// solid made of the faces `faces` writes.
+    pub(crate) fn part_with(
+        &mut self,
+        name: &str,
+        context: fn(&mut Self) -> u64,
+        marks: &[Axes],
+        faces: impl FnOnce(&mut Self) -> Vec<u64>,
+    ) -> Component {
         let product = self.product(name);
         let ctx = context(self);
         let origin = self.placement([0.0; 3], Z, X);
@@ -406,7 +419,7 @@ impl Writer {
             .iter()
             .map(|&(o, z, x)| self.placement(o, z, x))
             .collect();
-        let faces = self.plate_faces(plate);
+        let faces = faces(self);
         let mut items = vec![origin];
         items.extend(&marks);
         let rep = self.brep(name, &faces, ctx, &items);
@@ -927,6 +940,21 @@ fn even_controls(mults: &[usize], knots: &[f64], side: f64) -> Vec<f64> {
 pub fn pillow_step() -> String {
     let mut s = Writer::new();
     let product = s.part("pillow");
+    let faces = s.pillow_faces();
+    s.solid("pillow", &faces, product);
+    s.finish()
+}
+
+impl Writer {
+    /// The pillow's faces (a closed solid's, see [`pillow_step`]), written
+    /// into this file.
+    pub(crate) fn pillow_faces(&mut self) -> Vec<u64> {
+        faces_of_pillow(self)
+    }
+}
+
+/// The pillow's faces, written by `s` (see [`Writer::pillow_faces`]).
+fn faces_of_pillow(s: &mut Writer) -> Vec<u64> {
     let side = PILLOW_SIDE;
     let (u, v) = (
         (&PILLOW_KNOTS_U.0[..], &PILLOW_KNOTS_U.1[..]),
@@ -965,18 +993,8 @@ pub fn pillow_step() -> String {
     ];
     let vx: Vec<(u64, [f64; 3])> = corners.iter().map(|&p| (s.vertex(p), p)).collect();
     let line = |s: &mut Writer, a: usize, b: usize| s.line_edge(vx[a], vx[b]);
-    let (e01, e12, e23, e30) = (
-        line(&mut s, 0, 1),
-        line(&mut s, 1, 2),
-        line(&mut s, 2, 3),
-        line(&mut s, 3, 0),
-    );
-    let (e04, e15, e26, e37) = (
-        line(&mut s, 0, 4),
-        line(&mut s, 1, 5),
-        line(&mut s, 2, 6),
-        line(&mut s, 3, 7),
-    );
+    let (e01, e12, e23, e30) = (line(s, 0, 1), line(s, 1, 2), line(s, 2, 3), line(s, 3, 0));
+    let (e04, e15, e26, e37) = (line(s, 0, 4), line(s, 1, 5), line(s, 2, 6), line(s, 3, 7));
     // The top's four rims: its boundary curves, each the spline of one
     // outer row or column of control points. Two run with the way round
     // the top (4 → 5 → 6), two against it (6 → 7 → 4): those edges are
@@ -1038,8 +1056,7 @@ pub fn pillow_step() -> String {
         let b = s.bound(lp, true);
         faces.push(s.face(&[b], plane, true));
     }
-    s.solid("pillow", &faces, product);
-    s.finish()
+    faces
 }
 
 #[cfg(test)]
@@ -1265,5 +1282,113 @@ pub fn assembly_step(layout: AssemblyLayout) -> String {
             s.place("Block-1", (fixture, rep), &block, block.marks[0], target);
         }
     }
+    s.finish()
+}
+
+/// The parts of [`spline_assembly_step`] and where the file puts each one
+/// (in the root's millimetres): the name a reader gives it, the origin of
+/// its own coordinates, and whether it is turned +90° about Z. Every
+/// number is whole, so a reader that places them right gets them exactly.
+pub const SPLINE_ASSEMBLY_PARTS: [(&str, [f64; 3], bool); 5] = [
+    ("SplinePlate", [1000.0, 0.0, 0.0], false),
+    ("SplinePlate 2", [1000.0, 500.0, 0.0], true),
+    ("Pillow", [0.0, 1000.0, 0.0], false),
+    ("Pillow 2", [300.0, 1000.0, 0.0], true),
+    ("InchBlock", [-400.0, 0.0, 0.0], false),
+];
+
+/// A synthetic assembly with B-spline faces and parts in two units, as a
+/// complete STEP (AP214) file, made up for this project (the sample of
+/// scenarios SC-M2-22 and SC-M2-23, `e2e/samples/spline-assembly.step`).
+///
+/// The root "Cell fixture" holds:
+///
+/// - "SplinePlate", the north-star plate whose hole walls are B-spline
+///   surfaces ([`HoleStyle::SplineSeam`]; the rims stay circles), twice,
+///   each use placed by a representation relationship with transformation
+///   tied to its occurrence (ISO/TS 10303-1345 F.2.3): its origin put at
+///   (1000, 0, 0), and at (1000, 500, 0) turned +90° about Z;
+/// - the sub-assembly "Pillow pair", its origin put at (0, 1000, 0) the
+///   same way, which holds "Pillow" (the block with a B-spline top of
+///   [`pillow_step`]) twice through mapped items among its own items
+///   (F.2.2): at its origin, and at (300, 0, 0) turned +90° about Z;
+/// - "InchBlock", a 4 × 2 × 1 inch block modelled in inches, its origin
+///   put at (−400, 0, 0) mm.
+///
+/// [`SPLINE_ASSEMBLY_PARTS`] lists where each part lands. Every product's
+/// shape has a context of its own (Fact 31 of docs/plan/m2-step.md), and
+/// no trigonometric function is called, so the text is the same on every
+/// system.
+#[must_use]
+pub fn spline_assembly_step() -> String {
+    let mut s = Writer::new();
+    let spline_plate = Plate {
+        style: HoleStyle::SplineSeam,
+        ..plasma_plate()
+    };
+    let plate = s.plate_part("SplinePlate", &spline_plate, Writer::mm_context, &[]);
+    let pillow = s.part_with("Pillow", Writer::mm_context, &[], Writer::pillow_faces);
+    let block_shape = Plate {
+        width: 4.0,
+        depth: 2.0,
+        thickness: 1.0,
+        holes: Vec::new(),
+        style: HoleStyle::Seam,
+    };
+    let block = s.plate_part("InchBlock", &block_shape, Writer::inch_context, &[]);
+
+    // The sub-assembly: the pillow twice, through mapped items among the
+    // pair's own items.
+    let pair = s.product("Pillow pair");
+    let pair_ctx = s.mm_context();
+    let pair_origin = s.placement([0.0; 3], Z, X);
+    let first = s.placement([0.0; 3], Z, X);
+    let second = s.placement([300.0, 0.0, 0.0], Z, Y);
+    let m1 = s.mapped_item(pillow.rep, pillow.origin, first);
+    let m2 = s.mapped_item(pillow.rep, pillow.origin, second);
+    let pair_rep = s.shape_rep(
+        "SHAPE_REPRESENTATION",
+        &[pair_origin, first, second, m1, m2],
+        pair_ctx,
+    );
+    s.sdr(pair.pds, pair_rep);
+    s.nauo("Pillow-1", pair.pd, pillow.product.pd);
+    s.nauo("Pillow-2", pair.pd, pillow.product.pd);
+    let pair_part = Component {
+        product: pair,
+        ctx: pair_ctx,
+        origin: pair_origin,
+        marks: vec![first, second],
+        rep: pair_rep,
+    };
+
+    // The root: every use placed by a relationship with transformation.
+    let cell = s.product("Cell fixture");
+    let ctx = s.mm_context();
+    let origin = s.placement([0.0; 3], Z, X);
+    let plate_at = [
+        s.placement([1000.0, 0.0, 0.0], Z, X),
+        s.placement([1000.0, 500.0, 0.0], Z, Y),
+    ];
+    let pair_at = s.placement([0.0, 1000.0, 0.0], Z, X);
+    let block_at = s.placement([-400.0, 0.0, 0.0], Z, X);
+    let rep = s.shape_rep(
+        "SHAPE_REPRESENTATION",
+        &[origin, plate_at[0], plate_at[1], pair_at, block_at],
+        ctx,
+    );
+    s.sdr(cell.pds, rep);
+    for (k, target) in plate_at.into_iter().enumerate() {
+        let id = format!("SplinePlate-{}", k + 1);
+        s.place(&id, (cell, rep), &plate, plate.origin, target);
+    }
+    s.place(
+        "Pillow pair-1",
+        (cell, rep),
+        &pair_part,
+        pair_origin,
+        pair_at,
+    );
+    s.place("InchBlock-1", (cell, rep), &block, block.origin, block_at);
     s.finish()
 }

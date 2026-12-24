@@ -100,6 +100,7 @@ pub enum Text {
     StatusNoSurface,
     StatusImported,
     StatusImportedCad,
+    StatusImportedAssembly,
     StatusImportNotes,
     StatusNoCircles,
     StatusImportFailed,
@@ -229,6 +230,10 @@ pub fn tr(key: Text) -> &'static str {
         Text::StatusImportedCad => {
             "Imported {} as exact CAD ({} triangles, {} exact circles). Drag it with the Move \
              tool (W) or set its Placement under Properties."
+        }
+        Text::StatusImportedAssembly => {
+            "Imported {}: {} parts from {} shapes ({} triangles, {} exact circles), each at its \
+             assembly placement and selected."
         }
         Text::StatusImportNotes => " Note: {}",
         Text::StatusNoCircles => {
@@ -895,6 +900,14 @@ pub enum EditText {
     JournalRotate,
     JournalScale,
     JournalImport,
+    /// An import that added one part per placed part of an assembly.
+    JournalImportParts,
+    /// The note of `import as=one` for an assembly of several parts.
+    ImportMerged,
+    /// The note of `import as=one` for one part away from its origin.
+    ImportShownPlaced,
+    /// An assembly part whose shape is missing (a reader bug).
+    ImportNoShape,
     JournalPlace,
     JournalDelete,
     NothingToUndo,
@@ -1079,6 +1092,10 @@ pub fn te(key: EditText) -> &'static str {
         E::JournalRotate => "Rotate {}",
         E::JournalScale => "Scale {}",
         E::JournalImport => "Import {}",
+        E::JournalImportParts => "Import {} ({} parts)",
+        E::ImportMerged => "{} parts merged with their assembly placements",
+        E::ImportShownPlaced => "the part is shown at its assembly placement",
+        E::ImportNoShape => "{}: the file names no shape for this part",
         E::JournalPlace => "Place {}",
         E::JournalDelete => "Delete {}",
         E::NothingToUndo => "There is nothing to undo.",

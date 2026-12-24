@@ -25,6 +25,7 @@ mod aicmds;
 mod assistcmds;
 pub mod commands;
 mod displaycmds;
+mod importcmds;
 mod inspect;
 mod measuring;
 mod pathcmds;
@@ -819,8 +820,10 @@ mod tests {
             let n = s.name;
             // Open recent first: `recent.list` shows the user's file paths,
             // so it asks like the other File commands (not Read).
-            let expected = if matches!(n, "open" | "save" | "import" | "station.new")
-                || n.starts_with("export.")
+            let expected = if matches!(
+                n,
+                "open" | "save" | "import" | "import.check" | "station.new"
+            ) || n.starts_with("export.")
                 || n.starts_with("recent.")
             {
                 CmdKind::File

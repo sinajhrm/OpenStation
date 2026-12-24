@@ -2227,3 +2227,435 @@ fn export_package_always_asks() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The committed synthetic STEP assembly: five placed parts of three shapes.
+fn spline_assembly() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/samples/spline-assembly.step")
+}
+
+/// The committed synthetic STEP plate: one part.
+fn plate_step() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/samples/plasma-plate.step")
+}
+
+const ASSEMBLY_NAMES: [&str; 5] = [
+    "SplinePlate",
+    "SplinePlate 2",
+    "Pillow",
+    "Pillow 2",
+    "InchBlock",
+];
+
+#[test]
+fn import_as_one_and_parts() {
+    let file = spline_assembly();
+    let mut app = AppAutomation::new(AppState::demo());
+    let objects = app.state.station.objects().len();
+    let history = app.state.journal.undo_len();
+
+    // as=parts, the default: five parts in one undo step.
+    let out = run(&mut app, &format!("import path=\"{}\"", file.display()));
+    // The triangles every part draws (how many depends on the tessellation).
+    let triangles: usize = ASSEMBLY_NAMES
+        .iter()
+        .map(|n| {
+            let id = app.state.object_by_name(n).unwrap();
+            let mesh = app.state.station.object(id).unwrap().mesh.unwrap();
+            app.state.station.mesh(mesh).unwrap().triangle_count()
+        })
+        .sum();
+    assert!(
+        out.message.starts_with(&format!(
+            "imported spline-assembly: 5 parts (3 shapes), {triangles} triangles, 16 exact circles"
+        )),
+        "{}",
+        out.message
+    );
+    assert!(out.rows.is_empty(), "no notes: {:?}", out.rows);
+    assert_eq!(app.state.station.objects().len(), objects + 5);
+    assert_eq!(app.state.journal.undo_len(), history + 1);
+    for name in ASSEMBLY_NAMES {
+        assert!(app.state.object_by_name(name).is_ok(), "{name}");
+    }
+    let listed = run(&mut app, "list what=parts").rows;
+    assert!(
+        ASSEMBLY_NAMES
+            .iter()
+            .all(|n| listed.iter().any(|r| r.contains(n))),
+        "{listed:?}"
+    );
+    run(&mut app, "undo");
+    assert_eq!(app.state.station.objects().len(), objects);
+
+    // as=one: one part named after the file, every circle, the merge said.
+    let out = run(
+        &mut app,
+        &format!("import path=\"{}\" as=ONE", file.display()),
+    );
+    assert!(
+        out.message.starts_with(&format!(
+            "imported spline-assembly ({triangles} triangles, 16 exact circles)"
+        )),
+        "{}",
+        out.message
+    );
+    assert_eq!(
+        out.rows,
+        ["note: 5 parts merged with their assembly placements"]
+    );
+    assert_eq!(app.state.station.objects().len(), objects + 1);
+    let one = app.state.object_by_name("spline-assembly").unwrap();
+    let mesh = app.state.station.object(one).unwrap().mesh.unwrap();
+    assert_eq!(app.state.station.circles(mesh).len(), 16);
+    for name in ASSEMBLY_NAMES {
+        assert!(app.state.object_by_name(name).is_err(), "{name}");
+    }
+
+    // A file of one part is one part either way.
+    for how in ["parts", "one"] {
+        let out = run(
+            &mut app,
+            &format!("import path=\"{}\" as={how}", plate_step().display()),
+        );
+        assert!(
+            out.message.starts_with("imported plasma-plate ("),
+            "{how}: {}",
+            out.message
+        );
+        assert!(out.rows.is_empty(), "{how}: {:?}", out.rows);
+    }
+}
+
+#[test]
+fn import_check_reports_without_editing() {
+    let mut app = AppAutomation::new(AppState::demo());
+    let generation = app.state.journal.generation();
+    let objects = app.state.station.objects().len();
+    // Meshes are stored from id 0 up: the count is the first id not held.
+    let mesh_count = |app: &AppAutomation| {
+        (0..)
+            .map_while(|i| app.state.station.mesh(station_model::scene::MeshId(i)))
+            .count()
+    };
+    let meshes = mesh_count(&app);
+
+    let out = run(
+        &mut app,
+        &format!("import.check path=\"{}\"", spline_assembly().display()),
+    );
+    assert!(
+        out.message
+            .starts_with("spline-assembly.step: 5 parts (3 shapes), 22 faces read, 0 skipped"),
+        "{}",
+        out.message
+    );
+    assert_eq!(out.rows[0], "faces read: 22");
+    assert_eq!(out.rows[1], "faces skipped: 0");
+    let parts: Vec<&String> = out.rows.iter().filter(|r| r.starts_with("part ")).collect();
+    // Positions and turns rounded for reading (two and three decimals).
+    let flat = "r [0.000, 0.000, 0.000] deg (about X, Y, Z)";
+    let turned = "r [0.000, 0.000, 90.000] deg (about X, Y, Z)";
+    assert_eq!(
+        parts,
+        [
+            &format!("part SplinePlate (in Cell fixture): at [1000.00, 0.00, 0.00] mm, {flat}"),
+            &format!(
+                "part SplinePlate 2 (in Cell fixture): at [1000.00, 500.00, 0.00] mm, {turned}"
+            ),
+            &format!(
+                "part Pillow (in Cell fixture > Pillow pair): at [0.00, 1000.00, 0.00] mm, {flat}"
+            ),
+            &format!(
+                "part Pillow 2 (in Cell fixture > Pillow pair): at [300.00, 1000.00, 0.00] mm, \
+                 {turned}"
+            ),
+            &format!("part InchBlock (in Cell fixture): at [-400.00, 0.00, 0.00] mm, {flat}"),
+        ]
+    );
+    // Nothing changed: no undo step, no object, no mesh.
+    assert_eq!(app.state.journal.generation(), generation);
+    assert_eq!(app.state.station.objects().len(), objects);
+    assert_eq!(mesh_count(&app), meshes);
+
+    // A single part, and a file that is not there.
+    let out = run(
+        &mut app,
+        &format!("import.check path=\"{}\"", plate_step().display()),
+    );
+    assert!(
+        out.message
+            .starts_with("plasma-plate.step: one part, 10 faces read, 0 skipped"),
+        "{}",
+        out.message
+    );
+    assert!(!out.rows.iter().any(|r| r.starts_with("part ")));
+    let e = fails(&mut app, "import.check path=nowhere/missing.step");
+    assert!(
+        e.contains("missing.step") && e.contains("cannot read the file"),
+        "{e}"
+    );
+    assert_eq!(app.state.journal.generation(), generation);
+}
+
+#[test]
+fn import_check_groups_skipped_faces_by_reason() {
+    // The sample plate with its planes (top, bottom, four sides) renamed to
+    // a surface kind the reader leaves out, saying why; the hole walls are
+    // still read.
+    let dir = scratch("import-check-skips");
+    let plate = std::fs::read_to_string(plate_step()).unwrap();
+    let odd = plate.replace("PLANE('',", "OFFSET_SURFACE('',");
+    let file = dir.join("odd.step");
+    std::fs::write(&file, odd).unwrap();
+    let mut app = AppAutomation::new(AppState::demo());
+    let out = run(
+        &mut app,
+        &format!("import.check path=\"{}\"", file.display()),
+    );
+    let skipped: usize = out.rows[1]
+        .strip_prefix("faces skipped: ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(skipped >= 2, "{:?}", out.rows);
+    // One row per reason, with its count: the counts add up.
+    let counted: usize = out
+        .rows
+        .iter()
+        .filter_map(|r| r.strip_prefix("  "))
+        .map(|r| r.split(" x ").next().unwrap().parse::<usize>().unwrap())
+        .sum();
+    assert_eq!(counted, skipped, "{:?}", out.rows);
+    assert!(
+        out.rows
+            .iter()
+            .any(|r| r.starts_with("  ") && r.contains("OFFSET_SURFACE")),
+        "{:?}",
+        out.rows
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_refuses_unknown_as_value() {
+    let mut app = AppAutomation::new(AppState::demo());
+    let objects = app.state.station.objects().len();
+    let generation = app.state.journal.generation();
+    let e = fails(
+        &mut app,
+        &format!("import path=\"{}\" as=many", spline_assembly().display()),
+    );
+    assert!(e.contains("as=many is not one of parts, one"), "{e}");
+    // The value is checked before anything is read or added.
+    let e = fails(&mut app, "import path=nowhere/missing.step as=many");
+    assert!(e.contains("as=many"), "{e}");
+    assert_eq!(app.state.station.objects().len(), objects);
+    assert_eq!(app.state.journal.generation(), generation);
+    // help shows the choice.
+    let help = run(&mut app, "help name=import").rows.join("\n");
+    assert!(help.contains("parts|one"), "{help}");
+}
+
+#[test]
+fn import_parts_survive_save_and_reload() {
+    let dir = scratch("import-parts-save");
+    // A station with an imported assembly, and one with a single part.
+    let mut app = AppAutomation::new(AppState::demo());
+    run(
+        &mut app,
+        &format!("import path=\"{}\"", spline_assembly().display()),
+    );
+    let assembly_file = dir.join("assembly.ostation");
+    run(
+        &mut app,
+        &format!("save path=\"{}\"", assembly_file.display()),
+    );
+    let mut single = AppAutomation::new(AppState::demo());
+    run(
+        &mut single,
+        &format!("import path=\"{}\"", plate_step().display()),
+    );
+    let single_file = dir.join("single.ostation");
+    run(
+        &mut single,
+        &format!("save path=\"{}\"", single_file.display()),
+    );
+
+    // The format version written is the same (the writer picks it by what
+    // the station holds): parts with poses sharing a mesh were already
+    // station content.
+    let json = |p: &std::path::Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
+    let (saved, other) = (json(&assembly_file), json(&single_file));
+    assert!(saved["version"].is_number(), "{}", saved["version"]);
+    assert_eq!(saved["version"], other["version"]);
+    // The plates' mesh is written once: the demo's table and plate, then
+    // plate, pillow and block shapes.
+    assert_eq!(saved["meshes"].as_array().unwrap().len(), 5);
+
+    // Opened again: five parts, poses as saved, the plates on one mesh.
+    let mut fresh = AppAutomation::default();
+    run(
+        &mut fresh,
+        &format!("open path=\"{}\"", assembly_file.display()),
+    );
+    for name in ASSEMBLY_NAMES {
+        let was = app.state.object_by_name(name).unwrap();
+        let now = fresh.state.object_by_name(name).unwrap();
+        let (a, b) = (
+            app.state.station.world_pose(was).unwrap(),
+            fresh.state.station.world_pose(now).unwrap(),
+        );
+        assert!((a.translation - b.translation).length() < 1e-9, "{name}");
+        assert!(a.rotation.angle_between(b.rotation) < 1e-12, "{name}");
+    }
+    let mesh = |n: &str| {
+        let id = fresh.state.object_by_name(n).unwrap();
+        fresh.state.station.object(id).unwrap().mesh.unwrap()
+    };
+    assert_eq!(mesh("SplinePlate"), mesh("SplinePlate 2"));
+    assert_eq!(mesh("Pillow"), mesh("Pillow 2"));
+    assert_eq!(fresh.state.station.circles(mesh("SplinePlate 2")).len(), 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_parts_with_a_backup_open() {
+    // One window for every source: with a backup open the same command
+    // adds the same five parts to the station around it, as one undo step.
+    let dir = scratch("import-parts-backup");
+    write_sample_backup(&dir.join("Cell")).unwrap();
+    let mut app = AppAutomation::default();
+    run(
+        &mut app,
+        &format!("open path=\"{}\"", dir.join("Cell").display()),
+    );
+    assert!(app.state.cell.is_some());
+    let objects = app.state.station.objects().len();
+    let out = run(
+        &mut app,
+        &format!("import path=\"{}\"", spline_assembly().display()),
+    );
+    assert!(
+        out.message.contains("5 parts (3 shapes)"),
+        "{}",
+        out.message
+    );
+    assert_eq!(app.state.station.objects().len(), objects + 5);
+    assert_eq!(app.state.selection.objects.len(), 5);
+    // The selection is acted on as a whole: hide all five at once.
+    run(&mut app, "display.set objects=@sel visible=false");
+    for name in ASSEMBLY_NAMES {
+        let id = app.state.object_by_name(name).unwrap();
+        assert!(
+            !app.state.station.object(id).unwrap().display.visible,
+            "{name}"
+        );
+    }
+    run(&mut app, "undo");
+    run(&mut app, "undo");
+    assert_eq!(app.state.station.objects().len(), objects);
+    assert!(app.state.cell.is_some(), "the backup stays open");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_single_placed_part_is_named_after_the_file() {
+    // A file whose one part ("Block", in inches) is placed away from its own
+    // origin: the block's point (1, 0, 0) inch put at (500, 0, 0) mm. It is
+    // one part like any single part: named after the file in the station,
+    // the sentence and the undo step, standing at its placement.
+    let dir = scratch("import-single-placed");
+    let file = dir.join("bracket_v2.step");
+    std::fs::write(
+        &file,
+        station_model::step::sample::assembly_step(
+            station_model::step::sample::AssemblyLayout::MixedUnits,
+        ),
+    )
+    .unwrap();
+    let mut app = AppAutomation::new(AppState::demo());
+    let objects = app.state.station.objects().len();
+    let out = run(&mut app, &format!("import path=\"{}\"", file.display()));
+    assert!(
+        out.message.starts_with("imported bracket_v2 ("),
+        "{}",
+        out.message
+    );
+    assert_eq!(app.state.station.objects().len(), objects + 1);
+    assert!(app.state.object_by_name("Block").is_err());
+    let id = app.state.object_by_name("bracket_v2").unwrap();
+    let pose = app.state.station.world_pose(id).unwrap();
+    // 500 mm less the inch the block's point lies from its origin.
+    let at = DVec3::new(500.0 - 25.4, 0.0, 0.0);
+    assert!(
+        (pose.translation - at).length() < 1e-9,
+        "{:?}",
+        pose.translation
+    );
+    assert!(
+        pose.rotation.angle_between(glam::DQuat::IDENTITY) < 1e-12,
+        "{:?}",
+        pose.rotation
+    );
+    assert_eq!(app.state.journal.undo_label(), Some("Import bracket_v2"));
+    run(&mut app, "undo");
+    assert_eq!(app.state.station.objects().len(), objects);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn importing_an_assembly_twice_keeps_every_part_name_unique() {
+    // The second import goes on counting after the first's names, so every
+    // command that names a part finds exactly one.
+    let mut app = AppAutomation::new(AppState::demo());
+    let line = format!("import path=\"{}\"", spline_assembly().display());
+    run(&mut app, &line);
+    let first: Vec<_> = ASSEMBLY_NAMES
+        .iter()
+        .map(|n| app.state.object_by_name(n).unwrap())
+        .collect();
+    run(&mut app, &line);
+    assert_eq!(
+        app.state.journal.undo_label(),
+        Some("Import spline-assembly (5 parts)")
+    );
+    let again = [
+        "SplinePlate 3",
+        "SplinePlate 4",
+        "Pillow 3",
+        "Pillow 4",
+        "InchBlock 2",
+    ];
+    // The new parts are the selection.
+    let mut selected = app.state.selection.objects.clone();
+    selected.sort_unstable();
+    let mut named: Vec<_> = again
+        .iter()
+        .map(|n| app.state.object_by_name(n).unwrap())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(selected, named);
+    // The first import's parts keep their names and are found alone.
+    for (name, id) in ASSEMBLY_NAMES.iter().zip(&first) {
+        assert_eq!(app.state.object_by_name(name), Ok(*id), "{name}");
+    }
+    // A name the user moves by is not ambiguous.
+    let id = app.state.object_by_name("SplinePlate 3").unwrap();
+    let z = app.state.station.world_pose(id).unwrap().translation.z;
+    run(&mut app, "move objects=\"SplinePlate 3\" d=0,0,10");
+    let moved = app.state.station.world_pose(id).unwrap().translation.z;
+    assert!((moved - z - 10.0).abs() < 1e-9, "{z} -> {moved}");
+    // A part already called like a CAD product: the product takes a number.
+    run(&mut app, "undo");
+    run(&mut app, "undo");
+    run(&mut app, "undo");
+    let plate = app.state.object_by_name("SplinePlate").err();
+    assert_eq!(plate, Some(0), "every import taken back");
+    run(&mut app, "rename name=Plate to=Pillow");
+    run(&mut app, &line);
+    assert!(app.state.object_by_name("Pillow").is_ok());
+    assert!(app.state.object_by_name("Pillow 2").is_ok());
+    assert!(app.state.object_by_name("Pillow 3").is_ok());
+}

@@ -180,6 +180,96 @@ fn an_import_in_the_window_is_timed_for_perf_report() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SC-M2-22 in the window, with the demo station and with a backup open:
+/// a STEP assembly opened as File > Import opens a part file lands as five
+/// parts, all selected and focused together, the status bar says so, and
+/// the import is timed with every part's triangles; typed in the Command
+/// line, `import` does the same.
+#[test]
+fn a_step_assembly_imported_in_the_window_is_five_selected_parts() {
+    const NAMES: [&str; 5] = [
+        "SplinePlate",
+        "SplinePlate 2",
+        "Pillow",
+        "Pillow 2",
+        "InchBlock",
+    ];
+    let file =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/samples/spline-assembly.step");
+    let dir = scratch("assembly-window");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.frames(3);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            h.frames(2);
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        let what = if with_backup { "backup" } else { "station" };
+        for typed in [false, true] {
+            let line = if typed {
+                format!("import path=\"{}\"", file.display())
+            } else {
+                format!("open path=\"{}\"", file.display())
+            };
+            h.run(&line).unwrap();
+            h.frames(1);
+            let s = &h.app.automation.state;
+            let ids: Vec<_> = NAMES
+                .iter()
+                .map(|n| {
+                    s.object_by_name(n)
+                        .unwrap_or_else(|_| panic!("{what}: {n}"))
+                })
+                .collect();
+            assert_eq!(s.selection.objects, ids, "{what}");
+            assert!(h.multi_focused(), "{what}: the five parts have the focus");
+            let (mut triangles, mut vertices) = (0, 0);
+            for &id in &ids {
+                let m = s
+                    .station
+                    .mesh(s.station.object(id).unwrap().mesh.unwrap())
+                    .unwrap();
+                triangles += m.triangle_count();
+                vertices += m.positions().len();
+            }
+            if typed {
+                assert!(
+                    h.status()
+                        .starts_with("imported spline-assembly: 5 parts (3 shapes)"),
+                    "{what}: {}",
+                    h.status()
+                );
+            } else {
+                let want = fill(
+                    tr(Text::StatusImportedAssembly),
+                    &["spline-assembly", "5", "3", &triangles.to_string(), "16"],
+                );
+                assert_eq!(h.status(), want, "{what}");
+                let load = h.app.automation.perf.last_import.clone().expect("timed");
+                assert_eq!((load.triangles, load.vertices), (triangles, vertices));
+            }
+            // The plates' one mesh is drawn twice, once per plate.
+            let plate = mesh_of(&h, "SplinePlate");
+            assert_eq!(mesh_of(&h, "SplinePlate 2"), plate);
+            assert_eq!(items_of(&h.scene_frame(), plate).len(), 2, "{what}");
+            // One undo takes all five away again.
+            h.run("undo").unwrap();
+            h.frames(1);
+            for n in NAMES {
+                assert!(
+                    h.app.automation.state.object_by_name(n).is_err(),
+                    "{what}: {n}"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn display_mode_change_reaches_the_frame() {
     let mut h = Headless::new(Startup::default());

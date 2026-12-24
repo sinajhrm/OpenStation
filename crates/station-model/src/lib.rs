@@ -41,6 +41,9 @@ pub mod shapes;
 pub mod step;
 pub mod toolpath;
 
+#[cfg(test)]
+mod testutil;
+
 /// This crate's version as compiled into the binary.
 #[must_use]
 pub fn crate_version() -> &'static str {
