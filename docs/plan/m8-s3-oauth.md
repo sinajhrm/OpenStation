@@ -584,7 +584,7 @@ Every package ends compiling with clippy `-D warnings` and fmt clean and no `unw
 - Tests: `rsa::tests::rfc7515_a2_verifies` (the complete JWS and JWK from Fact 22), `tampered_payload_fails`, `short_padding_fails`, `alg_none_refused`, `wrong_kid_refetches_once`, `mock_signed_token_verifies`.
 - Docs: decisions.md (no RSA crate, keeping ADR-013's "no RSA dependency"; D22 and the OpenAI quote).
 
-**M8-3a5: profiles and presets (M).** Small crates only (ai-core). Depends on M8-3a3, M8-3a4, M8-3a6 (when built, see Order), and on M8-2a5 / M8-2a1 (their edits to `openai_responses.rs` land first).
+**M8-3a5: profiles and presets (M).** Small crates only (ai-core). Depends on M8-3a3, M8-3a4, M8-3a6 (when built, see Order), and on M8-2a5a / M8-2a1 (their edits to `openai_responses.rs` land first; M8-2a5b edits no ai-core file, so this package does not wait for it: lead note L31).
 - Files: `providers/mod.rs` (presets `chatgpt`, `openrouter-signin`), `oauth/mod.rs` and `flow.rs` (the profile behaviour and extras; ChatGPT calls `verify_rs256`), `providers/openai_responses.rs` (the ChatGPT request shape), `oauth/mock.rs` (OpenRouter keys and models routes).
 - Tests:
   - `chatgpt_first_registration_sends_dynamic_client_host_and_name` (asserts on mock `requests()`), `chatgpt_reauth_uses_issued_client_same_host_no_name_and_hint_redacted`;

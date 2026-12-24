@@ -62,7 +62,7 @@ M4-a2a	m4-signals-interrupts	lib	M	8	done	M4-a1,M4-c2,M4-c3	Signal matrix, scrip
 M4-a2b	m4-signals-interrupts	lib	S	9	done	M4-a2a	Wait options (MaxTime, TimeFlag, ErrorNumber, TimeOutSignal) and WaitUntil polling
 M4-b1a	m4-signals-interrupts	lib	M	10	open	M4-a2b	CONNECT, ISignalDI/DO, ITimer, IDelete; TRAP delivery as pushed activations
 M4-b1b	m4-signals-interrupts	lib	S	11	open	M4-b1a	ISleep, IWatch, IDisable, IEnable, queue limits and the not-yet list
-M4-a3a	m4-signals-interrupts	app	M	13	open	M4-a2b,M4-b1a,M4-c4	App I/O model, .ostation io section, io.* commands, facade, goldens, SC-M4-02
+M4-a3a	m4-signals-interrupts	app	M	13	open	M4-a2b,M4-b1a	App I/O model, .ostation io section, io.* commands, facade, goldens, SC-M4-02
 M4-a3b	m4-signals-interrupts	app	M	14	open	M4-a3a,M2-a5	I/O tab for station and backup, through the io.* commands
 M4-b2	m4-signals-interrupts	app	S	15	open	M4-b1b,M4-a3b	Interrupts end to end: trap lines in the I/O tab, trap goldens, SC-M4-03
 M4-c1	m4-services	lib	S	0	done		controller-api crate, trait vocabulary and ADR (or fallback services module)
@@ -130,7 +130,7 @@ M8-3a2	m8-s3-oauth	lib	M	2	done	M8-3a1	Loopback listener, browser opener, discov
 M8-3a3	m8-s3-oauth	lib	S	3	done	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
 M8-3a4	m8-s3-oauth	lib	M	5	done	M8-3a2,M8-3b-2,M8-2a4a,M8-2a4b	Chunked token store, token cache with cross-process lock, OAuth arm of auth::apply, sign-out
 M8-3a6	m8-s3-oauth	lib	M	3	done	M8-3a2	RS256 ID-token signature check for ChatGPT, own bignum, JWKS fetch
-M8-3a5	m8-s3-oauth	lib	M	7	open	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a5b,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
+M8-3a5	m8-s3-oauth	lib	M	7	open	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
 M8-3a7	m8-s3-oauth	app	L	12	open	M8-3a5,M8-3b-2,M8-2a8,M8-2a10	App: signin/signout commands, Preferences cards, demo scene, E2E SC-M8-09
 M8-3b-1	m8-s3-clouds	lib	S	0	done		Primitives: crate-private crypto.rs, public timefmt.rs, http::form_urlencode
 M8-3b-2	m8-s3-clouds	app	M	2	done	M8-3b-1,M8-3a1	SigV4 signer and single sign-in step auth::apply with client reorder
