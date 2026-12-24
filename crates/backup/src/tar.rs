@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
+use crate::safe_path::Limits;
+
 const BLOCK: usize = 512;
 const NAME: Range<usize> = 0..100;
 const SIZE: Range<usize> = 124..136;
@@ -69,6 +71,11 @@ pub enum TarError {
         /// Which field.
         field: &'static str,
     },
+    /// The archive has more members than the limit allows.
+    TooManyEntries {
+        /// The limit.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for TarError {
@@ -101,6 +108,10 @@ impl fmt::Display for TarError {
             Self::FieldOverflow { path, field } => write!(
                 f,
                 "the new {field} of {path:?} does not fit the archive's header field"
+            ),
+            Self::TooManyEntries { limit } => write!(
+                f,
+                "the archive has more than {limit} entries, more than OpenStation reads"
             ),
         }
     }
@@ -143,11 +154,21 @@ pub struct TarArchive {
 }
 
 impl TarArchive {
-    /// Parse `bytes`, checking every header checksum and every path.
+    /// Parse `bytes`, checking every header checksum and every path, with
+    /// the default caps ([`Limits::DEFAULT`]).
     ///
     /// # Errors
     /// [`TarError`] naming the entry at fault.
     pub fn parse(bytes: Vec<u8>) -> Result<Self, TarError> {
+        Self::parse_limited(bytes, &Limits::DEFAULT)
+    }
+
+    /// [`TarArchive::parse`] with explicit caps: more than
+    /// `limits.max_entries` members is refused.
+    ///
+    /// # Errors
+    /// [`TarError`] naming the entry at fault; [`TarError::TooManyEntries`].
+    pub fn parse_limited(bytes: Vec<u8>, limits: &Limits) -> Result<Self, TarError> {
         let mut entries = Vec::new();
         let mut at = 0usize;
         loop {
@@ -160,6 +181,11 @@ impl TarArchive {
             };
             if header.iter().all(|&b| b == 0) {
                 break; // end-of-archive marker
+            }
+            if index >= limits.max_entries {
+                return Err(TarError::TooManyEntries {
+                    limit: limits.max_entries,
+                });
             }
             let stored = parse_octal(&header[CHECKSUM]).ok_or(TarError::BadNumber {
                 entry: index,
@@ -684,5 +710,31 @@ mod tests {
         assert_eq!(write_octal(&mut small, 0o123_456), None);
         assert_eq!(parse_octal(b"            "), Some(0));
         assert_eq!(parse_octal(b"12x\0"), None);
+    }
+
+    #[test]
+    fn too_many_entries_refused() {
+        // The sample has five members.
+        let five = Limits {
+            max_entries: 5,
+            ..Limits::DEFAULT
+        };
+        let four = Limits {
+            max_entries: 4,
+            ..Limits::DEFAULT
+        };
+        for dialect in [Dialect::V7Spaces, Dialect::Ustar] {
+            let tar = TarArchive::parse_limited(sample(dialect), &five).unwrap();
+            assert_eq!(tar.entries().len(), 5);
+            let err = TarArchive::parse_limited(sample(dialect), &four).unwrap_err();
+            assert_eq!(err, TarError::TooManyEntries { limit: 4 });
+            assert!(err.to_string().contains("more than 4 entries"), "{err}");
+        }
+        // The default cap is the one `parse` applies.
+        let many: Vec<String> = (0..6).map(|i| format!("d{i}/")).collect();
+        let members: Vec<(&str, Option<&[u8]>)> = many.iter().map(|p| (p.as_str(), None)).collect();
+        let bytes = archive(&members, Dialect::Ustar);
+        assert_eq!(TarArchive::parse(bytes.clone()).unwrap().entries().len(), 6);
+        assert!(TarArchive::parse_limited(bytes, &five).is_err());
     }
 }

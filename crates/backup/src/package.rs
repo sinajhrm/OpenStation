@@ -7,14 +7,19 @@
 //! Restore verifies first and is atomic: the destination appears complete
 //! or not at all.
 //!
-//! Manifest paths are relative, `/`-separated, and may not contain `..`,
-//! drive letters or leading separators (`docs/quality.md`, archive
-//! hardening).
+//! Manifest paths are relative, `/`-separated, and pass
+//! [`safe_path::check_all`] (no `..`, drive letters, leading separators,
+//! Windows-reserved names or characters, or case collisions;
+//! `docs/quality.md`, archive hardening). Verification reads plain files
+//! only: a link or junction anywhere on a listed path is refused, and the
+//! size and count caps of [`Limits`] apply.
 
+use crate::safe_path::{self, Limits, PathProblem};
 use crate::sha256;
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
 
 /// Manifest file name.
 pub const MANIFEST: &str = "MANIFEST.sha256";
@@ -43,9 +48,25 @@ pub enum PackageError {
         /// The offending text.
         text: String,
     },
-    /// A path in the manifest (or given to create) escapes the package
-    /// directory or is absolute.
+    /// A path given to create is one of the package's own file names
+    /// ([`MANIFEST`], [`LABEL`]).
     UnsafePath(String),
+    /// A path in the manifest (or given to create) may not be written to
+    /// disk.
+    PathRefused {
+        /// The path as written.
+        path: String,
+        /// Why.
+        problem: PathProblem,
+    },
+    /// A link (symbolic link or junction) where the package must hold a
+    /// plain file or folder.
+    Link(PathBuf),
+    /// The package exceeds a size or count cap.
+    TooLarge {
+        /// Which cap, in words.
+        what: String,
+    },
     /// A listed file is missing from the package.
     MissingFile(PathBuf),
     /// A file's content does not match its manifest hash.
@@ -81,6 +102,15 @@ impl std::fmt::Display for PackageError {
                 f,
                 "path {p:?} is not a safe relative path inside the package"
             ),
+            Self::PathRefused { path, problem } => {
+                write!(f, "{}", safe_path::message(path, problem))
+            }
+            Self::Link(p) => write!(
+                f,
+                "{} is a link; packages hold plain files only",
+                p.display()
+            ),
+            Self::TooLarge { what } => write!(f, "the package is too large to check ({what})"),
             Self::MissingFile(p) => write!(f, "{} is listed but missing", p.display()),
             Self::Tampered {
                 path,
@@ -105,14 +135,19 @@ fn io_err(path: &Path, e: &std::io::Error) -> PackageError {
     }
 }
 
-/// True for a relative, `..`-free, non-absolute path with normal
-/// components only.
-fn safe_rel_path(p: &str) -> bool {
-    if p.is_empty() || p.contains('\\') || p.starts_with('/') {
-        return false;
-    }
-    let path = Path::new(p);
-    path.components().all(|c| matches!(c, Component::Normal(_)))
+/// True for the package's own file names, compared as a disk that ignores
+/// case would.
+fn is_own_name(rel: &str) -> bool {
+    rel.eq_ignore_ascii_case(MANIFEST) || rel.eq_ignore_ascii_case(LABEL)
+}
+
+/// Every path through [`safe_path::check_all`].
+fn check_paths<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    limits: &Limits,
+) -> Result<(), PackageError> {
+    safe_path::check_all(paths, limits)
+        .map_err(|(path, problem)| PackageError::PathRefused { path, problem })
 }
 
 /// Create a package at `dest` (which must not exist) from `(relative
@@ -134,11 +169,10 @@ pub fn create(dest: &Path, files: &[(String, Vec<u8>)], label: &str) -> Result<(
 }
 
 fn create_inner(dest: &Path, files: &[(String, Vec<u8>)], label: &str) -> Result<(), PackageError> {
-    for (rel, _) in files {
-        if !safe_rel_path(rel) || rel == MANIFEST || rel == LABEL {
-            return Err(PackageError::UnsafePath(rel.clone()));
-        }
+    if let Some((rel, _)) = files.iter().find(|(rel, _)| is_own_name(rel)) {
+        return Err(PackageError::UnsafePath(rel.clone()));
     }
+    check_paths(files.iter().map(|(rel, _)| rel.as_str()), &Limits::DEFAULT)?;
     fs::create_dir_all(dest).map_err(|e| io_err(dest, &e))?;
     let mut entries: Vec<(String, String)> = Vec::with_capacity(files.len());
     for (rel, bytes) in files {
@@ -166,13 +200,85 @@ fn create_inner(dest: &Path, files: &[(String, Vec<u8>)], label: &str) -> Result
     Ok(())
 }
 
-/// Parse a manifest into `(relative path, hex hash)` pairs.
-fn read_manifest(dir: &Path) -> Result<Vec<(String, String)>, PackageError> {
-    let path = dir.join(MANIFEST);
-    if !path.is_file() {
-        return Err(PackageError::ManifestMissing(dir.to_path_buf()));
+/// Read at most `cap` bytes of the plain file `path`; `None` when it holds
+/// more. Counts what is really read, not what the file system reports.
+fn read_capped(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, PackageError> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(cap.saturating_add(1)).read_to_end(&mut bytes))
+        .map_err(|e| io_err(path, &e))?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    Ok((read <= cap).then_some(bytes))
+}
+
+/// What sits at `path`, without following a link: `Ok(None)` when nothing
+/// does.
+fn lstat(path: &Path) -> Result<Option<fs::Metadata>, PackageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(path, &e)),
     }
-    let text = fs::read_to_string(&path).map_err(|e| io_err(&path, &e))?;
+}
+
+/// True for a symbolic link, a junction, or any other entry that is
+/// neither a plain file nor a plain folder (std reports junctions as links
+/// and other name-surrogate reparse points as neither).
+fn is_link(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir())
+}
+
+/// `dir/rel` when it is a plain file reached through plain folders only.
+/// `checked` remembers folders already found plain.
+fn plain_file(
+    dir: &Path,
+    rel: &str,
+    checked: &mut BTreeSet<String>,
+) -> Result<PathBuf, PackageError> {
+    let full = dir.join(rel);
+    let mut end = 0usize;
+    while let Some(slash) = rel[end..].find('/') {
+        let folder = &rel[..end + slash];
+        end += slash + 1;
+        if checked.contains(folder) {
+            continue;
+        }
+        let path = dir.join(folder);
+        match lstat(&path)? {
+            None => return Err(PackageError::MissingFile(full)),
+            Some(meta) if is_link(&meta) => return Err(PackageError::Link(path)),
+            Some(meta) if !meta.is_dir() => return Err(PackageError::MissingFile(full)),
+            Some(_) => {
+                checked.insert(folder.to_owned());
+            }
+        }
+    }
+    match lstat(&full)? {
+        None => Err(PackageError::MissingFile(full)),
+        Some(meta) if is_link(&meta) => Err(PackageError::Link(full)),
+        Some(meta) if !meta.is_file() => Err(PackageError::MissingFile(full)),
+        Some(_) => Ok(full),
+    }
+}
+
+/// Parse a manifest into `(relative path, hex hash)` pairs.
+fn read_manifest(dir: &Path, limits: &Limits) -> Result<Vec<(String, String)>, PackageError> {
+    let path = dir.join(MANIFEST);
+    match lstat(&path)? {
+        Some(meta) if is_link(&meta) => return Err(PackageError::Link(path)),
+        Some(meta) if meta.is_file() => {}
+        _ => return Err(PackageError::ManifestMissing(dir.to_path_buf())),
+    }
+    // A line is a hash, two spaces, a path and a line break (CR LF at most).
+    let line_bytes = 64 + 2 + limits.max_path_bytes + 2;
+    let cap = u64::try_from(limits.max_entries.saturating_mul(line_bytes)).unwrap_or(u64::MAX);
+    let bytes = read_capped(&path, cap)?.ok_or_else(|| PackageError::TooLarge {
+        what: format!("{MANIFEST} is longer than {cap} bytes"),
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| PackageError::Io {
+        path: path.clone(),
+        error: "the manifest is not UTF-8 text".to_owned(),
+    })?;
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -186,27 +292,55 @@ fn read_manifest(dir: &Path) -> Result<Vec<(String, String)>, PackageError> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || rel.is_empty() {
             return Err(bad());
         }
-        if !safe_rel_path(rel) {
+        if is_own_name(rel) {
             return Err(PackageError::UnsafePath(rel.to_owned()));
+        }
+        if out.len() >= limits.max_entries {
+            return Err(PackageError::TooLarge {
+                what: format!("the manifest lists more than {} files", limits.max_entries),
+            });
         }
         out.push((rel.to_owned(), hash.to_ascii_lowercase()));
     }
+    check_paths(out.iter().map(|(rel, _)| rel.as_str()), limits)?;
     Ok(out)
 }
 
 /// Verify every file in the package against its manifest. Returns the
 /// number of files checked.
 ///
+/// Only plain files are read: a link or junction on any listed path, the
+/// manifest or the label is refused, and the caps of [`Limits::DEFAULT`]
+/// apply.
+///
 /// # Errors
-/// [`PackageError`] naming the first missing or modified file.
+/// [`PackageError`] naming the first missing, linked, oversized or
+/// modified file.
 pub fn verify(dir: &Path) -> Result<usize, PackageError> {
-    let entries = read_manifest(dir)?;
+    verify_limited(dir, &Limits::DEFAULT)
+}
+
+/// [`verify`] with explicit caps.
+fn verify_limited(dir: &Path, limits: &Limits) -> Result<usize, PackageError> {
+    let entries = read_manifest(dir, limits)?;
+    let mut checked = BTreeSet::new();
+    let mut total: u64 = 0;
     for (rel, expected) in &entries {
-        let path = dir.join(rel);
-        if !path.is_file() {
-            return Err(PackageError::MissingFile(path));
-        }
-        let bytes = fs::read(&path).map_err(|e| io_err(&path, &e))?;
+        let path = plain_file(dir, rel, &mut checked)?;
+        let remaining = limits.max_total_bytes.saturating_sub(total);
+        let cap = remaining.min(limits.max_file_bytes);
+        let Some(bytes) = read_capped(&path, cap)? else {
+            let what = if cap < remaining {
+                format!("{rel} is larger than {} bytes", limits.max_file_bytes)
+            } else {
+                format!(
+                    "the files add up to more than {} bytes",
+                    limits.max_total_bytes
+                )
+            };
+            return Err(PackageError::TooLarge { what });
+        };
+        total = total.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         let actual = sha256::hex_digest(&bytes);
         if actual != *expected {
             return Err(PackageError::Tampered {
@@ -216,11 +350,26 @@ pub fn verify(dir: &Path) -> Result<usize, PackageError> {
             });
         }
     }
+    label(dir)?;
     Ok(entries.len())
 }
 
+/// The package's label when it is a plain file, `None` when there is none
+/// (or something other than a file sits there: the label is informative,
+/// not load-bearing). A label that is a link or junction is refused, so a
+/// restore never copies what it points at.
+fn label(dir: &Path) -> Result<Option<PathBuf>, PackageError> {
+    let path = dir.join(LABEL);
+    match lstat(&path)? {
+        Some(meta) if is_link(&meta) => Err(PackageError::Link(path)),
+        Some(meta) if meta.is_file() => Ok(Some(path)),
+        _ => Ok(None),
+    }
+}
+
 /// Verify `src`, then copy it to `dest` atomically: files are staged into
-/// a sibling directory and moved into place with one rename, so `dest`
+/// a fresh sibling directory (a name that already exists is skipped, never
+/// reused or deleted) and moved into place with one rename, so `dest`
 /// exists complete or not at all. `dest` must not exist. Returns the
 /// number of files restored.
 ///
@@ -231,47 +380,32 @@ pub fn restore(src: &Path, dest: &Path) -> Result<usize, PackageError> {
     if dest.exists() {
         return Err(PackageError::DestinationExists(dest.to_path_buf()));
     }
-    let mut stage = dest.as_os_str().to_owned();
-    stage.push(".partial");
-    let stage = PathBuf::from(stage);
-    if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|e| io_err(&stage, &e))?;
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| io_err(parent, &e))?;
     }
-    let result = copy_tree(src, &stage).and_then(|()| {
-        fs::rename(&stage, dest).map_err(|e| io_err(dest, &e))?;
-        Ok(())
-    });
-    if result.is_err() {
+    let stage = safe_path::create_staging_dir(dest).map_err(|e| io_err(dest, &e))?;
+    let result = copy_tree(src, &stage)
+        .and_then(|()| fs::rename(&stage, dest).map_err(|e| io_err(dest, &e)));
+    if let Err(e) = result {
+        // The stage is the fresh folder made above, never someone else's.
         let _ = fs::remove_dir_all(&stage);
-        return Err(match result {
-            Err(e) => e,
-            Ok(()) => unreachable_io(dest),
-        });
+        return Err(e);
     }
     Ok(count)
 }
 
-/// An impossible branch kept total (never panic in library code).
-fn unreachable_io(path: &Path) -> PackageError {
-    PackageError::Io {
-        path: path.to_path_buf(),
-        error: "internal: restore failed without an error".to_owned(),
-    }
-}
-
 /// Copy the manifest-listed files plus manifest and label into `dest`.
 fn copy_tree(src: &Path, dest: &Path) -> Result<(), PackageError> {
-    let entries = read_manifest(src)?;
+    let entries = read_manifest(src, &Limits::DEFAULT)?;
     fs::create_dir_all(dest).map_err(|e| io_err(dest, &e))?;
     let mut names: Vec<String> = entries.into_iter().map(|(rel, _)| rel).collect();
     names.push(MANIFEST.to_owned());
-    names.push(LABEL.to_owned());
+    if label(src)?.is_some() {
+        names.push(LABEL.to_owned());
+    }
     for rel in names {
         let from = src.join(&rel);
         let to = dest.join(&rel);
-        if rel == LABEL && !from.is_file() {
-            continue; // The label is informative, not load-bearing.
-        }
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).map_err(|e| io_err(parent, &e))?;
         }
@@ -362,10 +496,19 @@ mod tests {
             "/abs.txt",
             "a\\b.txt",
             "a/../b.txt",
-            MANIFEST,
+            "RAPID/CON.mod",
+            "x.mod:stream",
         ] {
             let err = create(&pkg, &[(bad.to_owned(), Vec::new())], "x").unwrap_err();
-            assert!(matches!(err, PackageError::UnsafePath(_)), "{bad}: {err}");
+            assert!(
+                matches!(err, PackageError::PathRefused { .. }),
+                "{bad}: {err}"
+            );
+            assert!(!pkg.exists());
+        }
+        for own in [MANIFEST, "package.TXT"] {
+            let err = create(&pkg, &[(own.to_owned(), Vec::new())], "x").unwrap_err();
+            assert!(matches!(err, PackageError::UnsafePath(_)), "{own}: {err}");
             assert!(!pkg.exists());
         }
         // A manifest smuggling a traversal path is rejected on read.
@@ -375,7 +518,285 @@ mod tests {
         text.push_str(&format!("{}  ../evil.txt\n", "0".repeat(64)));
         fs::write(&manifest, text).unwrap();
         let err = verify(&pkg).unwrap_err();
-        assert!(matches!(err, PackageError::UnsafePath(_)), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "entry \"../evil.txt\" is not a safe file name here (it has a '.' or '..' \
+             part, which would point outside its own folder)"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_case_collision_refused() {
+        let root = temp_dir("case");
+        let pkg = root.join("pkg");
+        // Two names for one file on a disk that ignores case.
+        let files = vec![
+            ("RAPID/Main.mod".to_owned(), b"a".to_vec()),
+            ("rapid/MAIN.MOD".to_owned(), b"b".to_vec()),
+        ];
+        let err = create(&pkg, &files, "x").unwrap_err();
+        assert!(matches!(err, PackageError::PathRefused { .. }), "{err}");
+        assert!(!pkg.exists());
+        // The same collision written into a manifest by hand.
+        create(&pkg, &sample_files(), "x").unwrap();
+        let manifest = pkg.join(MANIFEST);
+        let mut text = fs::read_to_string(&manifest).unwrap();
+        let first = text.lines().next().unwrap().to_owned();
+        text.push_str(&first.replace("MainModule.mod", "MAINMODULE.MOD"));
+        text.push('\n');
+        fs::write(&manifest, text).unwrap();
+        match verify(&pkg).unwrap_err() {
+            PackageError::PathRefused { path, problem } => {
+                assert_eq!(path, "RAPID/TASK1/PROGMOD/MAINMODULE.MOD");
+                assert!(matches!(problem, PathProblem::Duplicate(_)), "{problem:?}");
+            }
+            other => panic!("{other}"),
+        }
+        // The manifest may not list the package's own files either.
+        let text = format!("{}  {MANIFEST}\n", "0".repeat(64));
+        fs::write(&manifest, text).unwrap();
+        assert!(matches!(
+            verify(&pkg).unwrap_err(),
+            PackageError::UnsafePath(_)
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_applies_size_and_count_limits() {
+        let root = temp_dir("limits");
+        let pkg = root.join("pkg");
+        // Two files: 28 bytes and 14 bytes.
+        create(&pkg, &sample_files(), "x").unwrap();
+        let caps = |file: u64, total: u64, entries: usize| Limits {
+            max_file_bytes: file,
+            max_total_bytes: total,
+            max_entries: entries,
+            ..Limits::DEFAULT
+        };
+        assert_eq!(verify_limited(&pkg, &caps(28, 42, 2)).unwrap(), 2);
+        let too_large = |l: Limits| match verify_limited(&pkg, &l) {
+            Err(PackageError::TooLarge { what }) => what,
+            other => panic!("{other:?}"),
+        };
+        assert!(too_large(caps(27, 1000, 2)).contains("MainModule.mod is larger than 27"));
+        assert!(too_large(caps(1000, 41, 2)).contains("add up to more than 41"));
+        assert!(too_large(caps(1000, 1000, 1)).contains("lists more than 1 files"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_never_deletes_existing_partial() {
+        let root = temp_dir("partial");
+        let pkg = root.join("pkg");
+        create(&pkg, &sample_files(), "x").unwrap();
+        // Someone's folders under the old fixed staging name and the first
+        // unique one.
+        let dest = root.join("restored");
+        let old = root.join("restored.partial");
+        let first = root.join(format!(".restored.partial-{}-0", std::process::id()));
+        for dir in [&old, &first] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("mine.txt"), b"keep me").unwrap();
+        }
+        assert_eq!(restore(&pkg, &dest).unwrap(), 2);
+        assert_eq!(verify(&dest).unwrap(), 2);
+        for dir in [&old, &first] {
+            assert_eq!(fs::read(dir.join("mine.txt")).unwrap(), b"keep me");
+        }
+        // A failed restore (tampered source) leaves them as well.
+        let victim = pkg.join("station.ostation");
+        fs::write(&victim, b"changed").unwrap();
+        assert!(restore(&pkg, &root.join("again")).is_err());
+        for dir in [&old, &first] {
+            assert_eq!(fs::read(dir.join("mine.txt")).unwrap(), b"keep me");
+        }
+        let mut names: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut want = vec![
+            format!(".restored.partial-{}-0", std::process::id()),
+            "pkg".to_owned(),
+            "restored".to_owned(),
+            "restored.partial".to_owned(),
+        ];
+        want.sort();
+        assert_eq!(names, want);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A package whose listed file `linked/outside.txt` is reached through
+    /// a link to a folder outside it; the hashes match, so only the link
+    /// check can refuse it.
+    fn package_through_link(
+        root: &Path,
+        make_link: impl Fn(&Path, &Path) -> bool,
+    ) -> Option<PathBuf> {
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("outside.txt"), b"secret").unwrap();
+        let pkg = root.join("pkg");
+        create(&pkg, &sample_files(), "x").unwrap();
+        if !make_link(&outside, &pkg.join("linked")) {
+            return None;
+        }
+        let manifest = pkg.join(MANIFEST);
+        let mut text = fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!(
+            "{}  linked/outside.txt\n",
+            sha256::hex_digest(b"secret")
+        ));
+        fs::write(&manifest, text).unwrap();
+        Some(pkg)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    // The skip reason is printed, so a run without junctions says why.
+    #[allow(clippy::print_stdout)]
+    fn verify_refuses_link_inside_package() {
+        let root = temp_dir("junction");
+        let made = package_through_link(&root, |target, link| {
+            // A junction needs no administrator rights, unlike a symbolic
+            // link; `mklink` is a built-in command of cmd.
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        });
+        let Some(pkg) = made else {
+            println!("skipped: `mklink /J` could not make a junction on this system");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+        let err = verify(&pkg).unwrap_err();
+        assert!(
+            matches!(&err, PackageError::Link(p) if p.ends_with("linked")),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("packages hold plain files only"),
+            "{err}"
+        );
+        assert!(restore(&pkg, &root.join("restored")).is_err());
+        assert!(!root.join("restored").exists());
+        // Remove the junction itself first (never what it points at).
+        fs::remove_dir(pkg.join("linked")).unwrap();
+        assert_eq!(
+            fs::read(root.join("outside/outside.txt")).unwrap(),
+            b"secret"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A linked label is refused by verify and restore, and nothing is
+    /// restored.
+    fn assert_label_link_refused(root: &Path, pkg: &Path) {
+        let err = verify(pkg).unwrap_err();
+        assert!(
+            matches!(&err, PackageError::Link(p) if p.ends_with(LABEL)),
+            "{err}"
+        );
+        let restored = root.join("restored");
+        let err = restore(pkg, &restored).unwrap_err();
+        assert!(matches!(&err, PackageError::Link(_)), "{err}");
+        assert!(!restored.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    // The skip reason is printed, so a run without junctions says why.
+    #[allow(clippy::print_stdout)]
+    fn verify_refuses_linked_label() {
+        let root = temp_dir("label-junction");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        let pkg = root.join("pkg");
+        create(&pkg, &sample_files(), "x").unwrap();
+        fs::remove_file(pkg.join(LABEL)).unwrap();
+        // A junction (no administrator rights needed) where the label was;
+        // the old `is_file` test followed it, found a folder and skipped it.
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(pkg.join(LABEL))
+            .arg(&outside)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !made {
+            println!("skipped: `mklink /J` could not make a junction on this system");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        assert_label_link_refused(&root, &pkg);
+        // Remove the junction itself first (never what it points at).
+        fs::remove_dir(pkg.join(LABEL)).unwrap();
+        assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"secret");
+        // A label that is a plain folder is still only skipped.
+        fs::create_dir(pkg.join(LABEL)).unwrap();
+        assert_eq!(restore(&pkg, &root.join("restored")).unwrap(), 2);
+        assert!(!root.join("restored").join(LABEL).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_refuses_symlinked_label() {
+        let root = temp_dir("label-symlink");
+        let outside = root.join("secret.txt");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, b"secret").unwrap();
+        let pkg = root.join("pkg");
+        create(&pkg, &sample_files(), "x").unwrap();
+        fs::remove_file(pkg.join(LABEL)).unwrap();
+        std::os::unix::fs::symlink(&outside, pkg.join(LABEL)).unwrap();
+        assert_label_link_refused(&root, &pkg);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_refuses_symlink_inside_package() {
+        let root = temp_dir("symlink");
+        let pkg = package_through_link(&root, |target, link| {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        })
+        .unwrap();
+        let err = verify(&pkg).unwrap_err();
+        assert!(
+            matches!(&err, PackageError::Link(p) if p.ends_with("linked")),
+            "{err}"
+        );
+        // A listed file that is itself a link is refused too.
+        fs::remove_file(pkg.join("linked")).unwrap();
+        let module = pkg.join("RAPID/TASK1/PROGMOD/MainModule.mod");
+        let copy = root.join("copy.mod");
+        fs::rename(&module, &copy).unwrap();
+        std::os::unix::fs::symlink(&copy, &module).unwrap();
+        let manifest = pkg.join(MANIFEST);
+        let text = fs::read_to_string(&manifest).unwrap();
+        let kept: String = text
+            .lines()
+            .filter(|l| !l.contains("linked/"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&manifest, kept).unwrap();
+        let err = verify(&pkg).unwrap_err();
+        assert!(
+            matches!(&err, PackageError::Link(p) if p.ends_with("MainModule.mod")),
+            "{err}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

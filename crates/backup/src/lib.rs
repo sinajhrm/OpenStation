@@ -23,8 +23,10 @@
 //! [`package`] — create / verify / restore of a manifest-hashed file
 //! package (`MANIFEST.sha256`, one line per file). Verification names the
 //! exact file a single flipped byte lands in; restore verifies first and
-//! is atomic (staged copy + one rename). Manifest paths are hardened
-//! against traversal. The app uses this for controller transfer packages
+//! is atomic (staged copy + one rename). Every path from an archive or a
+//! manifest that is written to disk goes through [`safe_path`] first
+//! (traversal, Windows-reserved names and characters, case collisions,
+//! size and count caps). The app uses this for controller transfer packages
 //! (RAPID module in the `RAPID/TASK1/PROGMOD` layout observed in real
 //! IRC5 backups) — which are, per the honesty boundary, OpenStation
 //! packages, **not** RobotWare `.backup` archives, and say so in their
@@ -45,6 +47,7 @@
 pub mod cfg;
 pub mod irc5;
 pub mod package;
+pub mod safe_path;
 pub mod sha256;
 pub mod tar;
 

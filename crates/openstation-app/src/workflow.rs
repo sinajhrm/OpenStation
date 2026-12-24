@@ -683,12 +683,8 @@ impl AppState {
         if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        let staging = dest.with_extension("tar.partial");
-        std::fs::write(&staging, &bytes).map_err(|e| format!("{}: {e}", staging.display()))?;
-        std::fs::rename(&staging, dest).map_err(|e| {
-            let _ = std::fs::remove_file(&staging);
-            format!("{}: {e}", dest.display())
-        })?;
+        crate::fsutil::write_atomic(dest, &bytes)
+            .map_err(|e| format!("{}: {e}", dest.display()))?;
         Ok(ProgramPackage {
             dest: dest.to_path_buf(),
             files: files.into_iter().map(|(p, _)| p).collect(),

@@ -68,6 +68,8 @@
 //!   API, HTTP) and headless serving.
 //! - [`singularities`]: which linear and circular moves of the last run
 //!   came near a singularity (`motion.singularities`, both Run tabs).
+//! - [`fsutil`]: whole-file writes that appear complete or not at all
+//!   (`write_atomic`).
 
 pub mod agent;
 pub mod align;
@@ -84,6 +86,7 @@ pub mod collision;
 pub mod display;
 pub mod edgepath;
 pub mod faces;
+pub mod fsutil;
 pub mod holes;
 pub mod hook;
 pub mod i18n;

@@ -1057,15 +1057,53 @@ pub fn export_package(state: &AppState, dest: &Path) -> Result<usize, ArchiveErr
     Ok(files.len())
 }
 
-/// Load from a file.
+/// The largest station file [`load_file`] reads: 1 GiB, the cap the backup
+/// crate puts on archives.
+// ASSUMPTION: 1 GiB is an OpenStation choice (the same cap as controller
+// backups), not a format rule; see docs/decisions.md, package M7-a1.
+pub const MAX_LOAD_BYTES: u64 = 1 << 30;
+
+/// Load from a file (at most [`MAX_LOAD_BYTES`]).
 ///
 /// # Errors
-/// [`ArchiveError`] with the path on I/O failure.
+/// [`ArchiveError`] with the path on I/O failure or when the file is
+/// larger than the cap.
 pub fn load_file(path: &Path) -> Result<AppState, ArchiveError> {
-    let text = std::fs::read_to_string(path).map_err(|e| ArchiveError::Io {
+    load_file_capped(path, MAX_LOAD_BYTES)
+}
+
+/// [`load_file`] with an explicit cap in bytes. Counts what is really
+/// read, so a file that grows while it is read cannot slip past the cap.
+fn load_file_capped(path: &Path, cap: u64) -> Result<AppState, ArchiveError> {
+    use std::io::Read as _;
+    let io = |error: String| ArchiveError::Io {
         path: path.display().to_string(),
-        error: e.to_string(),
-    })?;
+        error,
+    };
+    let limit = if cap >= 1 << 30 && cap.is_multiple_of(1 << 30) {
+        format!("{} GiB", cap >> 30)
+    } else if cap >= 1 << 20 && cap.is_multiple_of(1 << 20) {
+        format!("{} MiB", cap >> 20)
+    } else {
+        format!("{cap} bytes")
+    };
+    let too_large = || {
+        io(format!(
+            "the file is larger than {limit}, more than a station file may be; \
+             it is not an OpenStation station, or it is damaged"
+        ))
+    };
+    let file = std::fs::File::open(path).map_err(|e| io(e.to_string()))?;
+    if file.metadata().is_ok_and(|m| m.len() > cap) {
+        return Err(too_large());
+    }
+    let mut text = String::new();
+    file.take(cap.saturating_add(1))
+        .read_to_string(&mut text)
+        .map_err(|e| io(e.to_string()))?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > cap {
+        return Err(too_large());
+    }
     load_text(&text)
 }
 
@@ -1385,6 +1423,40 @@ mod tests {
     use super::*;
     use crate::program;
     use glam::DVec3;
+
+    #[test]
+    fn oversize_file_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-archive-oversize-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 2 KiB of JSON whitespace around an empty object: refused by size
+        // before it is parsed.
+        let big = dir.join("big.ostation");
+        let mut text = " ".repeat(2048 - 2);
+        text.push_str("{}");
+        std::fs::write(&big, &text).unwrap();
+        let err = load_file_capped(&big, 1024).err().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("big.ostation"), "{msg}");
+        assert!(msg.contains("larger than 1024 bytes"), "{msg}");
+        // The same file under a cap it fits is read and parsed (and then
+        // refused for what it says, not for its size).
+        let err = load_file_capped(&big, 2048).err().unwrap();
+        assert!(!err.to_string().contains("larger than"), "{err}");
+        // A real station under the cap loads.
+        let small = dir.join("small.ostation");
+        let saved = save_text(&AppState::demo()).unwrap();
+        std::fs::write(&small, &saved).unwrap();
+        let cap = saved.len() as u64;
+        assert!(load_file_capped(&small, cap).is_ok());
+        assert!(load_file_capped(&small, cap - 1).is_err());
+        assert_eq!(MAX_LOAD_BYTES, 1 << 30);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn save_load_save_is_byte_identical() {

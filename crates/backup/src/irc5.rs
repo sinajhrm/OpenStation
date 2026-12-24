@@ -26,14 +26,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{Read as _, Write as _};
+use std::path::Path;
 
+use crate::safe_path::{self, Limits, PathProblem};
 use crate::tar::{EntryKind, TarArchive, TarError};
-
-/// Largest archive or folder (sum of file sizes) that is read: 1 GiB.
-const MAX_TOTAL_BYTES: u64 = 1 << 30;
-/// Most files a backup folder may hold.
-const MAX_FILES: usize = 50_000;
 
 /// Why a backup could not be read or written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +66,14 @@ pub enum Irc5Error {
     },
     /// A `.tar` export was asked of a backup that was read from a folder.
     NotFromArchive,
+    /// A path in the backup may not be written to disk (checked before
+    /// anything is written).
+    UnsafePath {
+        /// The path inside the backup.
+        path: String,
+        /// Why.
+        problem: PathProblem,
+    },
 }
 
 impl fmt::Display for Irc5Error {
@@ -90,6 +95,11 @@ impl fmt::Display for Irc5Error {
             Self::NotFromArchive => write!(
                 f,
                 "this backup was read from a folder, so it is exported as a folder"
+            ),
+            Self::UnsafePath { path, problem } => write!(
+                f,
+                "{}; nothing was written",
+                safe_path::message(path, problem)
             ),
         }
     }
@@ -282,10 +292,10 @@ impl Irc5Backup {
     pub fn open(path: &Path) -> Result<Self, Irc5Error> {
         let meta = fs::metadata(path).map_err(|e| io_error(path, &e))?;
         if meta.is_dir() {
-            let (files, dirs) = read_tree(path)?;
+            let (files, dirs) = read_tree_limited(path, &Limits::DEFAULT)?;
             Self::assemble(SourceKind::Directory, files, dirs, None, path)
         } else {
-            if meta.len() > MAX_TOTAL_BYTES {
+            if meta.len() > Limits::DEFAULT.max_archive_bytes {
                 return Err(Irc5Error::TooLarge {
                     what: "archive larger than 1 GiB",
                 });
@@ -301,7 +311,22 @@ impl Irc5Backup {
     /// # Errors
     /// As [`Irc5Backup::open`].
     pub fn from_tar_bytes(bytes: Vec<u8>, origin: &Path) -> Result<Self, Irc5Error> {
-        let archive = TarArchive::parse(bytes)?;
+        Self::from_tar_bytes_limited(bytes, origin, &Limits::DEFAULT)
+    }
+
+    /// [`Irc5Backup::from_tar_bytes`] with explicit caps (tests pass small
+    /// ones; every other caller the defaults, which the messages name).
+    fn from_tar_bytes_limited(
+        bytes: Vec<u8>,
+        origin: &Path,
+        limits: &Limits,
+    ) -> Result<Self, Irc5Error> {
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limits.max_archive_bytes {
+            return Err(Irc5Error::TooLarge {
+                what: "archive larger than 1 GiB",
+            });
+        }
+        let archive = TarArchive::parse_limited(bytes, limits)?;
         let mut files = BTreeMap::new();
         let mut dirs = Vec::new();
         for entry in archive.entries() {
@@ -470,12 +495,14 @@ impl Irc5Backup {
     /// the given files' contents replaced (keys are paths inside the
     /// backup, spelled as [`Irc5Backup::file_paths`] gives them).
     ///
-    /// The folder is staged next to `dest` and renamed into place, so a
-    /// failure leaves no half-written backup behind.
+    /// Every path is checked ([`safe_path::check_all`]) before anything is
+    /// written. The folder is staged in a fresh sibling folder (a name that
+    /// already exists is skipped, never reused or deleted) and renamed into
+    /// place, so a failure leaves no half-written backup behind.
     ///
     /// # Errors
-    /// [`Irc5Error::DestinationExists`], [`Irc5Error::UnknownFile`], or an
-    /// I/O failure.
+    /// [`Irc5Error::DestinationExists`], [`Irc5Error::UnknownFile`],
+    /// [`Irc5Error::UnsafePath`], or an I/O failure.
     pub fn export_dir(
         &self,
         dest: &Path,
@@ -483,7 +510,16 @@ impl Irc5Backup {
     ) -> Result<ExportSummary, Irc5Error> {
         let changed = self.changed(replacements)?;
         refuse_existing(dest)?;
-        let staging = staging_path(dest);
+        let dirs: Vec<String> = self.dirs.iter().map(|d| format!("{d}/")).collect();
+        safe_path::check_all(
+            dirs.iter()
+                .map(String::as_str)
+                .chain(self.files.keys().map(String::as_str)),
+            &Limits::DEFAULT,
+        )
+        .map_err(|(path, problem)| Irc5Error::UnsafePath { path, problem })?;
+        create_parent(dest)?;
+        let staging = safe_path::create_staging_dir(dest).map_err(|e| io_error(dest, &e))?;
         let result = self
             .write_tree(&staging, replacements)
             .and_then(|()| fs::rename(&staging, dest).map_err(|e| io_error(dest, &e)));
@@ -513,7 +549,14 @@ impl Irc5Backup {
                 fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
             }
             let data = replacements.get(logical).unwrap_or(original);
-            fs::write(&path, data).map_err(|e| io_error(&path, &e))?;
+            // `create_new`: a second name for the same file (which the
+            // path check refuses) can never overwrite the first.
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(data))
+                .map_err(|e| io_error(&path, &e))?;
         }
         Ok(())
     }
@@ -571,16 +614,30 @@ impl Irc5Backup {
     }
 }
 
-/// Write `bytes` beside `dest`, then rename: a failure leaves no file.
+/// Write `bytes` to a fresh file beside `dest`, then rename: a failure
+/// leaves no file, and only that fresh file is ever removed.
 fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<(), Irc5Error> {
-    let staging = staging_path(dest);
-    let result = fs::write(&staging, bytes)
+    create_parent(dest)?;
+    let (staging, mut file) =
+        safe_path::create_staging_file(dest).map_err(|e| io_error(dest, &e))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written
         .map_err(|e| io_error(&staging, &e))
         .and_then(|()| fs::rename(&staging, dest).map_err(|e| io_error(dest, &e)));
     if result.is_err() {
         let _ = fs::remove_file(&staging);
     }
     result
+}
+
+/// Create the folders above `dest` that do not exist yet: an export may
+/// name a destination in a new folder (the staging name sits beside it).
+fn create_parent(dest: &Path) -> Result<(), Irc5Error> {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+    }
+    Ok(())
 }
 
 fn refuse_existing(dest: &Path) -> Result<(), Irc5Error> {
@@ -590,16 +647,6 @@ fn refuse_existing(dest: &Path) -> Result<(), Irc5Error> {
         });
     }
     Ok(())
-}
-
-/// `<dest>.partial` beside the destination.
-fn staging_path(dest: &Path) -> PathBuf {
-    let mut name = dest
-        .file_name()
-        .map(std::ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    name.push(".partial");
-    dest.with_file_name(name)
 }
 
 /// The path prefix under which the backup's own layout starts: `""` when
@@ -694,8 +741,15 @@ fn resolve_tasks(info: &BackInfo, files: &BTreeMap<String, Vec<u8>>) -> Vec<Task
 
 /// Every file (relative path with forward slashes → content) and every
 /// directory under `root`. Symbolic links are not followed.
+///
+/// The caps count what is really read (a file that grows after it was
+/// listed cannot slip past them) and count folders as well as files. Every
+/// caller but the tests passes [`Limits::DEFAULT`], which the messages name.
 #[allow(clippy::type_complexity)]
-fn read_tree(root: &Path) -> Result<(BTreeMap<String, Vec<u8>>, Vec<String>), Irc5Error> {
+fn read_tree_limited(
+    root: &Path,
+    limits: &Limits,
+) -> Result<(BTreeMap<String, Vec<u8>>, Vec<String>), Irc5Error> {
     let mut files = BTreeMap::new();
     let mut dirs = Vec::new();
     let mut total: u64 = 0;
@@ -712,22 +766,32 @@ fn read_tree(root: &Path) -> Result<(BTreeMap<String, Vec<u8>>, Vec<String>), Ir
                 format!("{rel}/{name}")
             };
             let meta = fs::symlink_metadata(&path).map_err(|e| io_error(&path, &e))?;
+            if (meta.is_dir() || meta.is_file()) && files.len() + dirs.len() >= limits.max_entries {
+                return Err(Irc5Error::TooLarge {
+                    what: "more than 50 000 files and folders",
+                });
+            }
             if meta.is_dir() {
                 dirs.push(rel_path.clone());
                 pending.push((path, rel_path));
             } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
-                if total > MAX_TOTAL_BYTES {
+                let remaining = limits.max_total_bytes.saturating_sub(total);
+                let cap = remaining.min(limits.max_file_bytes);
+                let mut data = Vec::new();
+                fs::File::open(&path)
+                    .and_then(|f| f.take(cap.saturating_add(1)).read_to_end(&mut data))
+                    .map_err(|e| io_error(&path, &e))?;
+                let read = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                if read > cap {
                     return Err(Irc5Error::TooLarge {
-                        what: "folder larger than 1 GiB",
+                        what: if read > remaining {
+                            "folder larger than 1 GiB"
+                        } else {
+                            "a file larger than 1 GiB"
+                        },
                     });
                 }
-                if files.len() >= MAX_FILES {
-                    return Err(Irc5Error::TooLarge {
-                        what: "more than 50 000 files",
-                    });
-                }
-                let data = fs::read(&path).map_err(|e| io_error(&path, &e))?;
+                total = total.saturating_add(read);
                 files.insert(rel_path, data);
             }
         }
@@ -789,6 +853,7 @@ mod tests {
 
     use super::*;
     use crate::tar::testkit::{Dialect, archive};
+    use std::path::PathBuf;
 
     // A synthetic backup: invented names and values, the real layout.
     const INDEX: &str = "#\r\n# Generated backup file, do not edit.\r\n#\r\n\
@@ -1079,5 +1144,217 @@ mod tests {
             assert_eq!(encode_text(&text, found).as_deref(), Some(bytes));
         }
         assert_eq!(encode_text("\u{4e2d}", TextEncoding::Latin1), None);
+    }
+
+    /// The names in `dir`, sorted (to see what an export left behind).
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The synthetic backup with extra file members, as a `.tar` in memory.
+    fn backup_with(extra: &[(&str, &'static [u8])]) -> Irc5Backup {
+        let mut owned = members("");
+        owned.extend(extra.iter().map(|(p, d)| ((*p).to_owned(), Some(*d))));
+        let borrowed: Vec<(&str, Option<&[u8]>)> =
+            owned.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        Irc5Backup::from_tar_bytes(archive(&borrowed, Dialect::Ustar), Path::new("m.tar")).unwrap()
+    }
+
+    #[test]
+    fn export_refuses_unsafe_names_before_writing() {
+        let root = scratch("unsafe-names");
+        for (extra, want) in [
+            (
+                &[("HOME/aux.txt", &b"x"[..])][..],
+                PathProblem::Reserved("aux.txt".to_owned()),
+            ),
+            (
+                &[("HOME/notes.txt:hidden", &b"x"[..])][..],
+                PathProblem::Colon,
+            ),
+            (
+                &[("HOME/a.txt", &b"1"[..]), ("HOME/A.TXT", &b"2"[..])][..],
+                PathProblem::Duplicate("HOME/A.TXT".to_owned()),
+            ),
+        ] {
+            // Reading stays tolerant: the backup opens.
+            let backup = backup_with(extra);
+            let dest = root.join("out");
+            let err = backup.export_dir(&dest, &BTreeMap::new()).unwrap_err();
+            match &err {
+                Irc5Error::UnsafePath { problem, .. } => assert_eq!(problem, &want),
+                other => panic!("{other}"),
+            }
+            assert!(err.to_string().contains("nothing was written"), "{err}");
+            // Nothing at all was written: no destination, no staging folder.
+            assert!(listing(&root).is_empty(), "{:?}", listing(&root));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn export_never_deletes_existing_partial() {
+        let root = scratch("existing-partial");
+        let backup = Irc5Backup::from_tar_bytes(tar_bytes(""), Path::new("mem.tar")).unwrap();
+        // Paths that look like staging names but belong to someone else:
+        // the old fixed name and the first unique name of each kind.
+        let pid = std::process::id();
+        let keep = |p: &Path| {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("mine.txt"), b"keep me").unwrap();
+        };
+        let old_dir = root.join("out.partial");
+        let first_dir = root.join(format!(".out.partial-{pid}-0"));
+        keep(&old_dir);
+        keep(&first_dir);
+        let old_file = root.join("out.tar.partial");
+        let first_file = root.join(format!(".out.tar.partial-{pid}-0"));
+        fs::write(&old_file, b"keep me").unwrap();
+        fs::write(&first_file, b"keep me").unwrap();
+
+        backup
+            .export_dir(&root.join("out"), &BTreeMap::new())
+            .unwrap();
+        backup
+            .export_tar(&root.join("out.tar"), &BTreeMap::new())
+            .unwrap();
+        // A failed export leaves them too.
+        let bad = backup_with(&[("HOME/con", b"x")]);
+        assert!(
+            bad.export_dir(&root.join("out2"), &BTreeMap::new())
+                .is_err()
+        );
+
+        assert_eq!(fs::read(old_dir.join("mine.txt")).unwrap(), b"keep me");
+        assert_eq!(fs::read(first_dir.join("mine.txt")).unwrap(), b"keep me");
+        assert_eq!(fs::read(&old_file).unwrap(), b"keep me");
+        assert_eq!(fs::read(&first_file).unwrap(), b"keep me");
+        // The exports are complete and no staging of theirs is left.
+        check_structure(&Irc5Backup::open(&root.join("out")).unwrap());
+        assert_eq!(fs::read(root.join("out.tar")).unwrap(), tar_bytes(""));
+        let mut want = vec![
+            format!(".out.partial-{pid}-0"),
+            format!(".out.tar.partial-{pid}-0"),
+            "out".to_owned(),
+            "out.partial".to_owned(),
+            "out.tar".to_owned(),
+            "out.tar.partial".to_owned(),
+        ];
+        want.sort();
+        assert_eq!(listing(&root), want);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn export_into_missing_parent_folder() {
+        let root = scratch("missing-parent");
+        let backup = Irc5Backup::from_tar_bytes(tar_bytes(""), Path::new("mem.tar")).unwrap();
+        // Neither `new_sub` nor `deeper` exists yet.
+        let dest = root.join("new_sub").join("deeper").join("out");
+        backup.export_dir(&dest, &BTreeMap::new()).unwrap();
+        check_structure(&Irc5Backup::open(&dest).unwrap());
+        let tar = root.join("tar_sub").join("out.tar");
+        backup.export_tar(&tar, &BTreeMap::new()).unwrap();
+        assert_eq!(fs::read(&tar).unwrap(), tar_bytes(""));
+        // Only the destinations: no staging of theirs is left.
+        assert_eq!(listing(&root.join("new_sub").join("deeper")), vec!["out"]);
+        assert_eq!(listing(&root.join("tar_sub")), vec!["out.tar"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn export_merges_folders_differing_in_case() {
+        let root = scratch("folder-case");
+        let mut owned = members("");
+        // A second spelling of HOME/ and the same folder listed twice.
+        owned.push(("Home/".to_owned(), None));
+        owned.push(("HOME/".to_owned(), None));
+        let borrowed: Vec<(&str, Option<&[u8]>)> =
+            owned.iter().map(|(p, d)| (p.as_str(), *d)).collect();
+        let backup =
+            Irc5Backup::from_tar_bytes(archive(&borrowed, Dialect::Ustar), Path::new("m.tar"))
+                .unwrap();
+        let dest = root.join("out");
+        backup.export_dir(&dest, &BTreeMap::new()).unwrap();
+        check_structure(&Irc5Backup::open(&dest).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The byte caps are checked against what is read. A file that grows
+    /// between the folder listing and the read (the case where that differs
+    /// from the size on disk) cannot be simulated portably, so here every
+    /// file's size on disk equals what is read: these assertions pin the
+    /// cap boundaries and the folder count, not the source of the byte
+    /// count.
+    #[test]
+    fn folder_caps_count_bytes_and_folders() {
+        let root = scratch("folder-cap");
+        // 2 folders, 3 files, 4 + 5 + 6 = 15 bytes.
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("one.txt"), b"1234").unwrap();
+        fs::write(root.join("a/two.txt"), b"12345").unwrap();
+        fs::write(root.join("a/b/three.txt"), b"123456").unwrap();
+        let caps = |total: u64, file: u64, entries: usize| Limits {
+            max_total_bytes: total,
+            max_file_bytes: file,
+            max_entries: entries,
+            ..Limits::DEFAULT
+        };
+        let (files, dirs) = read_tree_limited(&root, &caps(15, 6, 5)).unwrap();
+        assert_eq!((files.len(), dirs.len()), (3, 2));
+        assert_eq!(files.values().map(Vec::len).sum::<usize>(), 15);
+        // One byte under the total: refused as a folder too large.
+        assert_eq!(
+            read_tree_limited(&root, &caps(14, 6, 5)),
+            Err(Irc5Error::TooLarge {
+                what: "folder larger than 1 GiB"
+            })
+        );
+        // One byte under the largest file: refused as a file too large.
+        assert_eq!(
+            read_tree_limited(&root, &caps(100, 5, 5)),
+            Err(Irc5Error::TooLarge {
+                what: "a file larger than 1 GiB"
+            })
+        );
+        // Folders count toward the entry cap.
+        assert_eq!(
+            read_tree_limited(&root, &caps(100, 100, 4)),
+            Err(Irc5Error::TooLarge {
+                what: "more than 50 000 files and folders"
+            })
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn archive_caps_apply_to_tar_bytes() {
+        let bytes = tar_bytes("");
+        let len = bytes.len() as u64;
+        let caps = |archive: u64, entries: usize| Limits {
+            max_archive_bytes: archive,
+            max_entries: entries,
+            ..Limits::DEFAULT
+        };
+        assert!(
+            Irc5Backup::from_tar_bytes_limited(bytes.clone(), Path::new("m"), &caps(len, 10))
+                .is_ok()
+        );
+        assert_eq!(
+            Irc5Backup::from_tar_bytes_limited(bytes.clone(), Path::new("m"), &caps(len - 1, 10))
+                .unwrap_err(),
+            Irc5Error::TooLarge {
+                what: "archive larger than 1 GiB"
+            }
+        );
+        assert_eq!(
+            Irc5Backup::from_tar_bytes_limited(bytes, Path::new("m"), &caps(len, 9)).unwrap_err(),
+            Irc5Error::Tar(TarError::TooManyEntries { limit: 9 })
+        );
     }
 }
