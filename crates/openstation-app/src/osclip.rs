@@ -552,14 +552,24 @@ mod tests {
         assert!(rgba_from_dib(&lost).is_err());
     }
 
-    /// Text goes out and comes back, Unicode included; the user's text is
-    /// put back afterwards. A clipboard holding an image or files is left
-    /// alone (only reading is checked then).
+    /// Text goes out and comes back, Unicode included; the text that was
+    /// there is put back afterwards. A clipboard holding an image or files
+    /// is left alone (only reading is checked then).
+    ///
+    /// The system clipboard is the user's on a developer's computer: the
+    /// probe would show in its clipboard history, and an empty clipboard
+    /// would be left holding it. So the round trip runs only where
+    /// `OPENSTATION_TEST_CLIPBOARD=1` says the clipboard is nobody's (CI's
+    /// Windows job sets it for this one test); every other run returns
+    /// here without reading or writing it.
     #[test]
-    fn text_round_trips_through_the_system_clipboard() {
+    fn text_round_trips_through_the_system_clipboard_when_asked() {
         if !AVAILABLE {
             assert!(!set_text("x"));
             assert_eq!(get_text(), None);
+            return;
+        }
+        if std::env::var_os("OPENSTATION_TEST_CLIPBOARD").is_none_or(|v| v != "1") {
             return;
         }
         let before = get_text();

@@ -68,6 +68,22 @@ jobs:
           # one line per compared run: how much of the tolerance it used.
           OPENSTATION_GOLDEN_DEVIATIONS: ${{ github.workspace }}/target/golden-deviations.txt
 
+      # The one test that writes the system clipboard (and puts back what was
+      # there) returns at once in the Test step, as on a developer's computer,
+      # where the clipboard is the user's. Here it is nobody's: this step asks
+      # for it, and checks that exactly that one test ran and passed.
+      - name: System clipboard round trip (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          OPENSTATION_TEST_CLIPBOARD: "1"
+        run: |
+          # --workspace as in the Test step, so nothing is built again: every
+          # crate's unit tests are asked for this one name, and one has it.
+          out=$(cargo test --workspace --locked --lib text_round_trips_through_the_system_clipboard_when_asked 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          echo "$out" | grep -q "test result: ok. 1 passed"
+
       # Widest first, so a system whose C library drifts towards the tolerance
       # is seen here before a test fails. 1 means the limit; a line that
       # starts with 9.999 is a run beyond it (the Test step failed on it).
