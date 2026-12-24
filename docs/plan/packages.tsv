@@ -1,13 +1,13 @@
 id	brief	kind	size	layer	status	depends_on	title
 ENG-1	eng-1	app	S	0	done		api::Spec gains CmdKind; is_reading and the ask rules derive from it
 ENG-2a	eng-2	lib	M	4	done	M8-3a6,M8-5b3b,M6-a1b	codec crate: hashes, checksums, hex and Base64 in one home; ai-core, controller-comms and mcp use it
-ENG-2b	eng-2	lib	M	6	open	ENG-2a,M6-b2,M8-3a3	codec::http1: one HTTP/1.1 head and body reader for the RWS transport, the mocks and the loopback listener
+ENG-2b	eng-2	lib	M	6	done	ENG-2a,M6-b2,M8-3a3	codec::http1: one HTTP/1.1 head and body reader for the RWS transport, the mocks and the loopback listener
 ENG-2c	eng-2	app	S	5	open	ENG-2a	App and station-model use codec (PNG checksums, Base64 test helper); no private copy is left
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	done	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
-M1-a3	m1-toolchain	lib	S	2	open	M1-a2b	Nightly CI fuzzing: stable-fuzz job and cargo-fuzz targets
-M1-a7	m1-toolchain	lib	S	3	open	M1-a3	The parser frees its grammar: no leak on every parse (found by the nightly cargo-fuzz job); allocation-count test
+M1-a3	m1-toolchain	lib	S	2	done	M1-a2b	Nightly CI fuzzing: stable-fuzz job and cargo-fuzz targets
+M1-a7	m1-toolchain	lib	S	3	done	M1-a3	The parser frees its grammar: no leak on every parse (found by the nightly cargo-fuzz job); allocation-count test
 M1-a4	m1-toolchain	lib	M	0	done		Builtin argument checks from RW6 Syntax blocks: single signature table
 M1-a6	m1-toolchain	app	S	1	done	M1-a4	E2E SC-M1-01: builtin argument checks in station and backup
 M1-a5	m1-toolchain	lib	S	0	done		Parse budget, regression gate, CI bench job, coverage script
@@ -28,8 +28,8 @@ M2-b6	m2-perf	app	M	8	open	M2-b5,M2-d3	Station load: measure sample stations and
 M2-c1	m2-step	lib	M	0	done		Complex-instance accessors and the NURBS core
 M2-c2	m2-step	lib	S	1	done	M2-c1	B-spline, polyline and surface-curve edges
 M2-c3	m2-step	lib	L	2	done	M2-c1,M2-c2	B-spline faces in the tessellator
-M2-c5	m2-step	lib	L	3	open	M2-c1,M2-c3	Assembly placements read and applied in station-model
-M2-c7	m2-step	lib	S	4	open	M2-c3,M2-c5	Public NIST exporter files as regression evidence
+M2-c5	m2-step	lib	L	3	done	M2-c1,M2-c3	Assembly placements read and applied in station-model
+M2-c7	m2-step	lib	S	4	done	M2-c3,M2-c5	Public NIST exporter files as regression evidence
 M2-c8	m2-step	lib	M	5	open	M2-c7	Round faces are refined to the tolerance, not beyond: torus fillets stop becoming tens of thousands of triangles
 M2-c4	m2-step	lib	S	5	optional	M2-c3,M2-c7	Optional: surfaces of revolution and linear extrusion
 M2-c6	m2-step	app	M	5	open	M2-c3,M2-c5,M2-b3	Station parts per leaf, import as= and import.check, SC-M2-22/23
@@ -40,22 +40,22 @@ M3-c1	m3-tests-motion	lib	M	0	done		Planner limits: exact sampler, local joint c
 M3-c2	m3-tests-motion	lib	M	1	done	M3-c1	Reorientation zones: pzone_ori/zone_ori decoded, C1 orientation blend windows
 M3-c3	m3-tests-motion	lib	M	2	done	M3-c2,M3-c1	Motion settings in the VC: AccSet, \V \T \Z, recorded VelSet/PathAccLim/SingArea
 M3-c4	m3-tests-motion	lib	S	3	done	M3-c3,M3-c1	Singularity distances, per-move minima and run-log notes in kine and VC
-M3-c6	m3-tests-motion	lib	L	4	open	M3-c4,M3-c3	Fly-by on joint moves: plan_joint_chain and joint queue in the VC
+M3-c6	m3-tests-motion	lib	L	4	done	M3-c4,M3-c3	Fly-by on joint moves: plan_joint_chain and joint queue in the VC
 M3-a1	m3-tests-motion	lib	S	1	done	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
 M3-a3	m3-tests-motion	lib	S	2	done	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
-M3-c10	m3-tests-motion	lib	M	5	open	M3-a3,M3-c6	Reorientation near a reversal keeps the tool's angular acceleration within the planning value; M3-a3's known-open flag goes
-M3-a2	m3-tests-motion	lib	S	6	open	M3-c1,M3-c2,M3-c6,M3-c10	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
+M3-c10	m3-tests-motion	lib	M	5	done	M3-a3,M3-c6	Reorientation near a reversal keeps the tool's angular acceleration within the planning value; M3-a3's known-open flag goes
+M3-a2	m3-tests-motion	lib	S	6	done	M3-c1,M3-c2,M3-c6,M3-c10	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
 M3-c7	m3-tests-motion	app	S	3	done	M3-c1,M3-c2,M3-c3	Motion E2E scenarios SC-M3-10, SC-M3-11, SC-M3-12 through the app
 M3-c8	m3-tests-motion	app	M	4	done	M3-c4	Singularity reporting in both Run tabs, motion.singularities, SC-M3-13
 M3-c9	m3-tests-motion	app	S	5	open	M3-c6	Joint fly-by E2E scenario SC-M3-15 through the app
 M3-c5	m3-tests-motion	lib	M	13	optional	M4-c4,M3-c3,M3-c4	SingArea \Wrist interpolation (not scheduled; only if later approved)
 M3-b1a	m3-collision	lib	S	0	done		station-model BVH with AABB and nearest queries, cached on Mesh
 M3-b1b	m3-collision	lib	M	1	done	M3-b1a	kine::collide shapes, signed-volumes GJK, TriMesh over the shared BVH
-M3-b2	m3-collision	lib	M	2	open	M3-b1b	Scene, collision matrix, conservative-advancement contact time, scripted interference scene, bench
+M3-b2	m3-collision	lib	M	2	done	M3-b1b	Scene, collision matrix, conservative-advancement contact time, scripted interference scene, bench
 M3-b3	m3-collision	app	M	4	open	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.rs rewrite, tool pieces, undo step, backup mode
 M3-b4a	m3-collision	app	M	5	open	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
 M3-b4b	m3-collision	app	M	6	open	M3-b4a,M2-a5	Window: contact highlight, live check, event log, matrix editor, post-run check
-M4-a1	m4-signals-interrupts	lib	M	5	open	M3-c6	Error model, ERR table, retry limit, TPWrite fix and the D3 ADR
+M4-a1	m4-signals-interrupts	lib	M	5	done	M3-c6	Error model, ERR table, retry limit, TPWrite fix and the D3 ADR
 M4-a2a	m4-signals-interrupts	lib	M	8	open	M4-a1,M4-c2,M4-c3	Signal matrix, scripted inputs, outputs, blocked waits and motion on the machine
 M4-a2b	m4-signals-interrupts	lib	S	9	open	M4-a2a	Wait options (MaxTime, TimeFlag, ErrorNumber, TimeOutSignal) and WaitUntil polling
 M4-b1a	m4-signals-interrupts	lib	M	10	open	M4-a2b	CONNECT, ISignalDI/DO, ITimer, IDelete; TRAP delivery as pushed activations
@@ -90,8 +90,8 @@ M6-a1a	m6-rws	lib	M	0	done		Primitives (private codec candidates), form encoding
 M6-a1b	m6-rws	lib	M	1	done	M6-a1a	HTTP/1.1 transport, digest, cookies, net.rs socket choke point
 M6-b1	m6-rws	lib	M	2	done	M6-a1b	Mock RWS server: digest, state machine, fixtures, failure injection
 M6-a2	m6-rws	lib	L	3	done	M6-a1b,M6-b1	Typed RWS 6 client with one test per endpoint and failure messages
-M6-a3	m6-rws	lib	M	4	open	M6-a2,M4-c1	WebSocket streaming, polling fallback, Link worker, stop_now, RwsController trait
-M6-b2	m6-rws	lib	S	5	open	M6-a3,M6-b1,M4-c1	Mock backed by any RobotController, os-vtime span read by client
+M6-a3	m6-rws	lib	M	4	done	M6-a2,M4-c1	WebSocket streaming, polling fallback, Link worker, stop_now, RwsController trait
+M6-b2	m6-rws	lib	S	5	done	M6-a3,M6-b1,M4-c1	Mock backed by any RobotController, os-vtime span read by client
 M6-a4	m6-rws	lib	M	11	open	M6-a2,M6-a3,M8-3c1,REL-c2	RWS 2.0 dialect, mock routes, ai-core WinHttpSession with pinning (OmniCore, later)
 M6-c1a	m6-rws	app	L	22	open	M6-a3,M4-c5,M4-d1a,M4-d1b,M8-3c1,M8-3c3,M5-c2	App engine: ControllerStore, host Real, controller commands with kinds, agent rules
 M6-c1b	m6-rws	app	M	23	open	M6-c1a,M4-c6,M2-a5	Window: Virtual/Real switch, connect card, confirm modal, indicator, load dialog
@@ -180,7 +180,7 @@ REL-b1a	release	app	S	6	open	REL-b4	Windows program: GUI subsystem, terminal att
 REL-b1b	release	lib	M	7	open	REL-b1a	Third-party notices, NSIS per-user installer, installer command in both launchers
 REL-a5	release	app	M	18	open	M4-d1a,M4-d1b,REL-a1,M2-a5	Bundled PlasmaCut-01 sample, welcome card, sample.open, SC-M0-02
 REL-a7	release	app	M	19	open	REL-a5,M2-a5	Accessibility: focus ring, default keys for primary actions, no colour-only status
-REL-a3a	release	lib	M	1	open	M1-a2a	Malformed-input harness: fuzzkit generators, station-model and backup tests, examples
+REL-a3a	release	lib	M	1	done	M1-a2a	Malformed-input harness: fuzzkit generators, station-model and backup tests, examples
 REL-a3b	release	app	M	2	open	REL-a3a	Malformed-input harness: app, mcp and ai-core parsers
 REL-a3c	release	lib	S	3	open	REL-a3a,M1-a3	cargo-fuzz workspaces for station-model and backup plus nightly rows
 REL-a4a	release	app	M	19	open	REL-a3a,REL-a3b,REL-a5	Panic-site census and lock-down of parser modules
@@ -203,6 +203,6 @@ M8-live-1	m8-live	app	M	26	open	M2-a5,M8-3c1,M8-3c3,M8-ev2	Verification mode, ve
 M8-live-2a	m8-live	app	S	27	open	M8-live-1	Stage 1 PowerShell harness, scripted MCP client self-test, SC-M8-14, CI step
 M8-live-2b	m8-live	app	S	28	with-user	M8-live-2a	Live Claude Code session in print mode with screenshots and evidence
 M8-live-3	m8-live	app	M	29	with-user	M8-live-2b,M8-2a8,M8-3c1,M8-3c3	Live assistant runs with one cloud provider and one local model
-LIC-3	licences	app	M	0	open		A Windows build without Microsoft libraries (LLVM/MinGW): experiment, then the switch
-LIC-1	licences	app	M	0	open		The licence rule as a test: policy file, cargo metadata check, hash-pinned embedded fonts
-LIC-2	licences	app	M	1	open	LIC-1,LIC-3	The Windows build chain on record: ADR, launcher texts, notices (what remains after LIC-3)
+LIC-3	licences	app	M	0	done		A Windows build without Microsoft libraries (LLVM/MinGW): experiment, then the switch
+LIC-1	licences	app	M	0	done		The licence rule as a test: policy file, cargo metadata check, hash-pinned embedded fonts
+LIC-2	licences	app	M	1	with-user	LIC-1,LIC-3	The Windows build chain on record: ADR, launcher texts, notices (what remains after LIC-3)

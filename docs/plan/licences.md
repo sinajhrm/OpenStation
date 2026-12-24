@@ -353,3 +353,13 @@ Tests:
 - `r-efi` and `clipboard-win` ship no licence file. Their expressions come from cargo metadata only, and neither is built.
 - Trademark questions (Ubuntu and Canonical, the logos in egui-icons, the egui logo, ABB's names) and ABB's terms for its manuals are outside the copyright licences read here.
 - File formats (STEP, ACIS SAT, STL, OBJ): only glTF's royalty-free statement was seen by a researcher. ADR-010's SAT notes remain [UNVERIFIED].
+
+## Since the audit (2026-12-23, round 4)
+
+Found by the packages built since; the full records are in [../decisions.md](../decisions.md), "Round 4 of the completion plan".
+
+- **The gnu pre-main crash is explained** (LIC-3): the import libraries an llvm-dlltool makes, linked by GNU ld, leave 39 imports without an import descriptor. With GNU dlltool, or with rust-lld as the linker, the gnu program starts. The line "The cause of the gnu pre-main crash ... is a hypothesis" above is settled by it.
+- **gnullvm starts** (LIC-3): the whole workspace builds for `x86_64-pc-windows-gnullvm`, the app starts, the tests pass, and none of the 36 MinGW-w64 runtime objects linked into it comes from a Cephes file. It links the MinGW-w64 runtime, under ZPL-2.1, which is outside the list; the switch waits for the owner (completion-plan.md, "Still open for the user"). Whether Cephes code is linked into a gnu program is still open (its 57 math objects were not traced to their sources).
+- **Correction** (LIC-1): `unicode-ident-1.0.27/LICENSE-UNICODE` is not byte-identical to yoke's and zerofrom's `LICENSE` (SHA-256 prefixes F7DB8105 and F367C1B8); each is headed "UNICODE LICENSE V3", as is unicode-properties' `LICENSE-UNICODE`.
+- **The fuzz workspace's crates, CI only** (M1-a3): `crates/rapid-core/fuzz/Cargo.lock` adds, beyond the root lock, arbitrary 1.5.0, cc 1.15.0, find-msvc-tools 0.1.18, getrandom 0.4.4, jobserver 0.1.36, libc 0.2.192, memchr 2.8.4, r-efi 7.2.0 (MIT OR Apache-2.0 OR LGPL-2.1-or-later; permissive side, UEFI targets only), serde / serde_core / serde_derive 1.0.230 and unicode-segmentation 1.14.0; each is free for commercial use (MIT / Apache-2.0 / Unlicense OR MIT), and libfuzzer-sys 0.4.13 is the approved NCSA exception.
+- **The rule is a test now** (LIC-1): `packaging/licence-policy.txt` and `crates/openstation-app/tests/licence_rule.rs`.

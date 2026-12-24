@@ -1,6 +1,6 @@
 # M4 — Virtual Controller ("OpenVC")
 
-**Status:** vertical slice done (2026-12-04, extended since) — IR executor (expressions, routines, error handlers, I/O trace) with blended cartesian motion, background runs of backups with stop and progress; open: the north-star demo headless, in the UI and with identical logs, WaitSignal input scripting, the ERR_* table (A19), prefetch timing (A28), multitasking — see [../roadmap.md](../roadmap.md) · **Depends on:** M1, M3 · **Blocks:** M5, M6, M7
+**Status:** vertical slice done (2026-12-04, extended since) — IR executor (expressions, routines, error handlers, I/O trace) with blended cartesian motion, background runs of backups with stop and progress; 2026-12-23 (round 4): the error model (the `ERR_*` table with OpenStation's own numbers, runtime faults an `ERROR` handler can catch, the manual's retry limit, `BookErrNo`, `ResetRetryCount`, the TPWrite number format; M4-a1, ADR-017) and fly-by zones between joint moves (M3-c6); open: the north-star demo headless, in the UI and with identical logs, WaitSignal input scripting, long-jump error recovery, prefetch timing (A28), multitasking — see [../roadmap.md](../roadmap.md) · **Depends on:** M1, M3 · **Blocks:** M5, M6, M7
 **Read with:** [../north-star.md](../north-star.md) · [../architecture.md](../architecture.md) · [../testing.md](../testing.md) · [../references.md](../references.md)
 
 Goal: a real RAPID execution engine — the heart of offline simulation and the stand-in for a real controller.

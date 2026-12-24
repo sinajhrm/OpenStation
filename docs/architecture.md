@@ -28,7 +28,7 @@ All domain logic lives in UI-agnostic library crates with **zero** rendering or 
 | `mcp` | JSON-RPC 2.0, Model Context Protocol server and client (both spec generations), stdio and loopback-HTTP transports (M8, ADR-013) |
 | `automation-api` | Test-automation hook trait (`AutomationHook`) + op/probe vocabulary; zero-dependency; implemented by the UI crate, driven by the E2E harness (ADR-002) |
 | `fuzzkit` | Development-only fuzz engine (RNG, byte and line mutators, ddmin, guarded runs, worker-process pool, crash files, common CLI); standard library only; used only as a dev-dependency, never in the shipped program (D12, ADR-014) |
-| `codec` | Shared primitives: SHA-256, HMAC-SHA-256, SHA-1, MD5 (protocols that name them only), CRC-32, Adler-32, hex, Base64 standard and URL-safe; zero-dependency, standard library only; used by ai-core, controller-comms and mcp through their door modules (D11, ADR-016) |
+| `codec` | Shared primitives: SHA-256, HMAC-SHA-256, SHA-1, MD5 (protocols that name them only), CRC-32, Adler-32, hex, Base64 standard and URL-safe, and an HTTP/1.1 reader (`http1`: message heads by strict or loose rules, body framing, chunked bodies, an answer writer for local servers); zero-dependency, standard library only, opens no socket; used by ai-core, controller-comms and mcp through their door modules (D11, ADR-016) |
 | `openstation-app` | The UI crate (ADR-001, approved): eframe/egui + wgpu application shell; thin layer over the crates above; implements `AutomationHook` |
 
 Dependency direction: **UI → domain crates, never the reverse.** If you feel the need for the reverse, stop and ask the user.
@@ -36,6 +36,9 @@ Dependency direction: **UI → domain crates, never the reverse.** If you feel t
 **Test-only edges** (`[dev-dependencies]`; nothing under `src/` uses them, so the shipped program's dependency graph does not change; lead note L20 in [plan/README.md](plan/README.md)):
 - `virtual-controller` → `rapid-core`: the engine's tests run files of the RAPID corpus (M3-c3). "The engine takes IR only" is a rule about `src/`. Decisions.md, "Round 2 of the completion plan".
 - `rapid-core` → `fuzzkit`: the shared fuzz engine, for the RAPID fuzzer in rapid-core's tests and its `rapid_fuzz` example (edge added by M1-a2a; the fuzzer built by M1-a2b; ADR-014).
+- `station-model` → `fuzzkit` and `backup` → `fuzzkit`: the malformed-input tests (`tests/malformed.rs`) and the `import_fuzz` and `backup_fuzz` examples (REL-a3a; decisions.md, "Round 4 of the completion plan").
+
+The cargo-fuzz targets of `crates/rapid-core/fuzz/` are a workspace of their own (`libfuzzer-sys`, CI only); the root workspace does not reach it, and nothing of it is in the shipped program (M1-a3; decisions.md, round 4).
 
 ## Language abstraction (multi-brand readiness)
 

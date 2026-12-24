@@ -1397,9 +1397,10 @@ robot, as for every configuration OpenStation writes.
       approximated; units come from the file (mm, m, inch, …).
     - **How exact a B-spline face must be.** The edge points of a face
       have to lie on its surface. "On" means within 0.01 mm, or within
-      twice the accuracy the file states for itself if that is more, but
-      never more than 1 mm (for very large parts: a millionth of the
-      part's size if that is more). A face farther off than that is left
+      twice the accuracy the file states if that is more, but never more
+      than 1 mm (for very large parts: a millionth of the part's size if
+      that is more). The accuracy that counts is the one the file states
+      for the part the face belongs to. A face farther off than that is left
       out and named; OpenStation does not bend a face to make it fit.
       Inside, a face is refined until its triangles are within 0.05 mm of
       the surface.
@@ -1450,8 +1451,40 @@ robot, as for every configuration OpenStation writes.
       - "edge #n is closed, but the ends of its curve #m are 1.000 mm
         apart": the edge has one end point, but its curve does not come
         back to where it starts.
-    - Assemblies are read as one part, without the placement of their
-      sub-parts (the status line says so when the file has them).
+    - **Assemblies.** A STEP assembly is put together as the file
+      describes it: each part at its place in its assembly (sub-assemblies
+      included), each in its own units. A part used several times is read
+      once. For now the whole assembly becomes one part in the station;
+      the import message says "N parts merged with their assembly
+      placements". What the import may tell you about an assembly:
+      - "X has no placement in the file; shown at its assembly's origin":
+        the file lists X as a part of the assembly but says nowhere where
+        it goes.
+      - "X has no shape in this file; parts kept in other files are not
+        read": X is listed, but its shape is in another file (multi-file
+        assemblies are not read).
+      - "X: its placement is a transformation operator, which is not
+        applied; shown in its own coordinates": this form of placement is
+        not read yet.
+      - "X: its placement could not be read (...); shown in its own
+        coordinates".
+      - "the assembly refers to itself at X; that branch is left out" and
+        "the assembly is nested more than 32 levels deep at X; that branch
+        is left out".
+      - "the assembly places more than 100000 parts and sub-assemblies;
+        the rest are left out": a file can describe an enormous number of
+        part uses in a few lines (a sub-assembly used twice inside one used
+        twice, and so on); OpenStation stops after 100 000.
+      - "N shell(s) belong to no part of the assembly; they are shown in
+        the file's own coordinates as "Unplaced shapes"": geometry that no
+        part of the assembly uses is still shown, where the file has it.
+      - "a shape relationship between two parts' shapes without a
+        placement is ignored" and "a shape relationship between
+        representations in different length units is ignored": a link in
+        the file that would draw a part twice, or in the wrong size, is not
+        followed.
+      - "X: no face of its shape could be read; it is left out": every
+        face of that part was refused (the faces and reasons are listed).
     - **SAT (ACIS text, as AutoCAD exports it):** SAT version 7 files
       (header `700`; the AutoCAD export tried so far writes this) are
       read: planes, cylinders and cones bounded by lines, circles and
@@ -1507,8 +1540,12 @@ robot, as for every configuration OpenStation writes.
   a trapezoidal speed profile; fly-by zones (z10, z50, …) blend linear
   and circular moves through a corner inside the zone radius without
   touching the programmed point, exactly as the RAPID reference
-  describes; `fine` brings the TCP to a full stop. On joint moves,
-  zones still run as stop points and the log says so.
+  describes; `fine` brings the TCP to a full stop. Between two joint
+  moves (`MoveJ`, `MoveAbsJ`) a zone is flown as well: the robot leaves
+  the first move where the TCP enters the zone around the point and joins
+  the second where the TCP leaves it, without stopping at the point. A
+  zone between a joint move and a linear or circular move is not blended;
+  that point runs as a stop point, and the log says so once.
 - **The tool turns inside the reorientation zone.** A zone has two sizes:
   one for the TCP path and one for the tool's reorientation. z50, for
   example, is 50 mm for the TCP and 75 mm or 7.5° for the tool, whichever
@@ -1534,6 +1571,19 @@ robot, as for every configuration OpenStation writes.
   tool starts to turn later than the zone's documented edge, so that it
   never swings the wrong way first. This rule departs from the manual's
   sizes (decisions.md, A-M3-3).
+- **What a zone between joint moves does to the time.** A joint move
+  takes at least the straight line between its end points over the
+  programmed TCP speed, or the time given with `\T`; in a row of zoned
+  joint moves that holds for each move, counted from the middle of one
+  corner to the middle of the next. So at an ordinary programmed speed a
+  zone between two joint moves rounds the corner and leaves the cycle
+  time as it is. Where the axes are the limit (the fastest speeds, large
+  turns of the wrist), not stopping saves the braking and the speeding
+  up. A corner is passed at one pace: between a fast joint move and a
+  much slower one the fast move goes through its half of the zone at the
+  slower move's pace, which with a large zone can make it take longer
+  than with a stop point. How the robot rounds a joint corner, and how
+  fast, is OpenStation's model; a controller may do it differently.
 - **Motion settings and motion arguments in RAPID code.** When the
   virtual controller runs RAPID as written (a routine of an opened backup,
   or a module in the Code tab), it follows these:
@@ -1572,6 +1622,25 @@ robot, as for every configuration OpenStation writes.
   to Station keeps moves, targets, work objects and the tool: `AccSet`,
   `\V` and the others stay in the code and are not part of the program a
   station simulates.
+- **Error handlers.** A routine's `ERROR` handler catches the errors a
+  program raises with `RAISE` and the runtime errors the RAPID manual
+  names: division by zero (`ERR_DIVZERO`), `DIV`/`MOD` on a non-integer
+  (`ERR_NOTINTVAL`), an array index out of range (`ERR_OUTOFBND`), an
+  optional parameter that was not passed (`ERR_NOTPRES`) and a function
+  without `RETURN` (`ERR_FNCNORET`). Every `ERR_*` name of the manual can
+  be used in `ERROR (...)` filters and compared with `ERRNO`. The numbers
+  behind the names are OpenStation's own (1001 and up), not ABB's, so
+  compare with the names, not with numbers. `RAISE` takes 1 to 90 or a
+  number booked with `BookErrNo`. `RETRY` is allowed four times in a row;
+  the fifth raises `ERR_EXCRTYMAX` (`ResetRetryCount` starts the count
+  again). An error inside an error handler stops the program, as on a
+  controller. Each handled error is logged as "error <name> handled in
+  <routine> (t=... s)". Data of type `errnum` or `dionum` declared
+  without a value reads 0. `TPWrite` prints numbers as a controller does
+  (six significant digits, no space before the `\Num` value). Not yet:
+  long-jump recovery (`LONG_JMP_ALL_ERR`), and `TRYNEXT` after an error in
+  the condition of an `IF`, `WHILE`, `FOR` or `TEST` statement (the
+  program stops with a message saying so; `RETRY` works there).
 - **The RAPID tab** (Properties panel, "Program", **RAPID** tab): the
   module text itself, prefilled from your rows. Edit it freely —
   including instructions the rows cannot express yet, like `Set` or
@@ -2331,6 +2400,34 @@ The launchers get an `xcheck` command for this later.
 
 How to run the project's other checks (parse speed, coverage, the fuzz
 engine, the RAPID fuzzer) is in `docs/testing.md`, "Running the checks".
+
+**Building for Windows without Microsoft's libraries (experimental).** The
+normal Windows build (`x86_64-pc-windows-msvc`) links Microsoft's C runtime
+and Windows SDK libraries into the program. OpenStation also builds for
+`x86_64-pc-windows-gnullvm`, which uses the MinGW-w64 runtime and LLVM's
+unwinder instead, and the C runtime that Windows 10 and 11 already contain.
+The launchers do not use this target yet. To try it:
+
+1. `rustup target add x86_64-pc-windows-gnullvm`
+2. Download the llvm-mingw tool chain (the `ucrt-x86_64.zip` archive of a
+   release at https://github.com/mstorsjo/llvm-mingw/releases), check its
+   SHA-256 against the one GitHub publishes for the release file, and unpack
+   it into a folder of its own. Do not add it to PATH.
+3. Tell cargo where its linker is: set
+   `CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER` to
+   `<that folder>\bin\x86_64-w64-mingw32-clang.exe`, or put the same path
+   under `[target.x86_64-pc-windows-gnullvm]` as `linker` in your own
+   `~/.cargo/config.toml`.
+4. `cargo fetch --locked --target x86_64-pc-windows-gnullvm` once, then
+   `cargo build --release --target x86_64-pc-windows-gnullvm` and
+   `cargo test --workspace --target x86_64-pc-windows-gnullvm`.
+
+The program is `target\x86_64-pc-windows-gnullvm\release\openstation-app.exe`.
+It needs nothing installed beside it: the C runtime it uses is part of
+Windows 10 and 11. So far it has been run on one Windows 11 PC only; Windows
+10 has not been tried. A debug build of
+this target is large (more than 200 MB), because its debug information is
+inside the program file.
 
 ## Running the application
 
