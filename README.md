@@ -29,6 +29,8 @@ From the checkout, run the launcher. The first run checks the build prerequisite
 | Windows | `openstation.cmd` |
 | Linux, macOS | `./openstation.sh` |
 
+On the first start a welcome card offers the sample station PlasmaCut-01: open it and press Run (F5) to see the cutting program simulated.
+
 Useful launcher commands: `doctor` (report what is installed, change nothing), `test`, `check` (formatting, lints, all tests), `smoke` (start the app, save a screenshot, exit).
 
 By hand, with [Rust](https://rustup.rs) installed:

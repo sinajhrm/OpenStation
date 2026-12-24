@@ -18,6 +18,31 @@ you have: `openstation 0.0.1 (abc1234)` names the commit it was built from
 > guide grows with every user-facing feature (`docs/conventions.md`,
 > documentation duties).
 
+## Trying OpenStation for the first time
+
+The first time OpenStation starts, a welcome card opens over the 3D view.
+Click **Open the sample station** (or press Enter): the sample
+PlasmaCut-01 opens, an IRB 4600 that cuts four holes in a plate with its
+torch signals. It is not saved anywhere yet; the title bar says
+"PlasmaCut-01 (sample)" and Save asks where to put it. Press **Run** on
+the Home tab (or F5): the virtual controller runs the cutting program and
+the robot plays it back. The strip under the ribbon then shows the cycle
+time; change a speed in Program ▸ Paths and run again, or open the Code
+tab to read the RAPID.
+
+The card no longer opens after the sample's first run, or when you untick
+**Show this at start**. **Help, Welcome** (in the File menu) shows it
+again; `welcome show=true` brings it back at start too. File ▸ Open
+sample (Ctrl+Shift+F1 for PlasmaCut-01) opens the sample at any time; it
+asks first when there is unsaved work, as File ▸ Open does.
+
+*Checklist for a person trying an installed copy (run once a CI-built
+installer exists; the release box stays open until then):* install from
+the CI-built installer; start OpenStation; without reading anything, open
+the sample and reach a simulated run; note the time from the start of the
+install to the first finished run (the goal is under 30 minutes) and
+anything that made you hesitate.
+
 ## What OpenStation will be
 
 A cross-platform (Windows / macOS / Linux) robot programming and simulation
@@ -28,11 +53,12 @@ controller, and keep restorable backups. See `docs/charter.md` for scope.
 ## The window
 
 - **Menu row**: **File** (New station…, Open…, Open backup folder…, Open
-  path…, Open recent, Sample cell, Import part…, **Export geometry…**,
+  path…, Open recent, Open sample (PlasmaCut-01, Demo station, Sample
+  cell), Import part…, **Export geometry…**,
   + STEP plate, Save station / Save station as… (`.ostation`, separate from
   the robot program), Export robot backup… / Close backup for an opened
   backup, Export program (.tar)… / Export transfer package… for a station,
-  Preferences, Keyboard shortcuts, About, Quit), **Edit** (Undo, Redo, Cut,
+  Preferences, Keyboard shortcuts, About, Welcome, Quit), **Edit** (Undo, Redo, Cut,
   Copy, Paste, Duplicate, Delete, Select all moves, Box select, Selection
   mode, Preferences), quick-access **Save station**,
   **Undo** and **Redo**, then the six ribbon tabs. At the right end: what
@@ -323,6 +349,7 @@ directly; on macOS and Linux copy and paste work inside OpenStation only
 | Ctrl+Shift+P | Repeat path (nest / multiply), station path or backup routine |
 | Ctrl+Shift+Y, Ctrl+Shift+U | Synchronize to RAPID (station to code), to station (code to station) |
 | Ctrl+O, Ctrl+Shift+O, Ctrl+I | Open, open a backup folder, import a part |
+| Ctrl+Shift+F1 | Open the sample station PlasmaCut-01 (saved nowhere until you save) |
 | Ctrl+S, Ctrl+Shift+S, Ctrl+Q | Save, save as, quit |
 
 Shortcuts do nothing while you are typing in a text field.
@@ -622,6 +649,13 @@ local API and MCP without a window keep their own list in memory for that
 run. An AI application's call of any `recent.*` command is always shown to
 you first, in every mode.
 
+**Samples and the welcome card** (beside `open`):
+
+| Command | What it does |
+|---|---|
+| `sample.open [name=plasmacut-01\|demo\|cell]` | Opens a sample OpenStation carries in place of what is open, as a station saved nowhere: `plasmacut-01` (the default) is the cutting demo with its robot, table, plate, signals and program run as written; `demo` is the station the window starts with; `cell` is a synthetic controller backup (written to the system's temporary folder first). An AI application is always asked first (it replaces the station). A name that is no sample is refused with the three names. |
+| `welcome show=true\|false` | Whether the window opens its welcome card at start; in the window it also opens or closes the card now. Without a window (`--script`, `--exec`, `--serve`) it is refused: a script never changes your preferences. |
+
 **Reading the last run** (simulation commands, beside `simulate`):
 
 | Command | What it does |
@@ -845,7 +879,31 @@ holes on a table, a torch, a program that runs as written with its I/O and
 error handler), or run `openstation-app --script
 e2e/northstar/plasmacut-01/run.oscmd` from the repository folder to run it
 without a window and check it with `sim.expect`. Everything in it is
-synthetic (`e2e/northstar/README.md`). File ▸ Open sample comes later.
+synthetic (`e2e/northstar/README.md`). The same station ships inside the
+program: File ▸ Open sample ▸ PlasmaCut-01, or `sample.open`.
+
+Two variants show what the program does when the arc does not answer:
+`variants/arc-retry.oscmd` (hole 3's arc answers late once: the wait
+times out, the program's error handler strikes again and `RETRY`
+succeeds) and `variants/arc-fails.oscmd` (hole 3's arc never answers:
+the run stops with `ERR_WAIT_MAXTIME`). Each opens its own station file
+(`variants/arc-retry.ostation`, `variants/arc-fails.ostation`: the demo
+station with other scripted inputs for the arc), runs it and checks it
+with `sim.expect`. A script whose program is meant to stop with an error
+runs `simulate allow_failure=true`, so it goes on to `sim.expect`, which
+checks that error (`"error": "ERR_WAIT_MAXTIME"` in the expectations
+file).
+
+`e2e/northstar/pickandplace-01/` holds the second demo, PickAndPlace-01:
+an IRB 1200-7/0.7 picks a part from a nest and places it in another. Its
+program waits for the part with `\MaxTime` (the first wait always times
+out once, and the error handler retries with `RETRY`) and watches the
+photo-eye with an interrupt (`CONNECT`, `ISignalDI`, a `TRAP` that
+reports an object it did not expect). Open `station.ostation` to see it,
+or run `openstation-app --script e2e/northstar/pickandplace-01/run.oscmd`
+from the repository folder to run it without a window and check it with
+`sim.expect`. Everything in it is synthetic: the feeder's, the
+photo-eye's and the stray object's timings are simulation choices.
 
 ### Getting help: diagnostics
 
@@ -963,6 +1021,66 @@ Each command runs in the window as if typed in the Command line (it
 shows there, one undo step) and answers one JSON line: `ok`, `message`,
 `rows`. Without a window, `openstation-app --serve` serves the API on an
 empty station (Ctrl+C stops it).
+
+### Hooks: commands that run when something happens
+
+A hook runs OpenStation commands when something happens. Add one in
+Edit ▸ Preferences ▸ Automation ▸ **Hooks**, or with `hook.add`:
+
+| Event | When | Words for the commands |
+|---|---|---|
+| `station.opened` | a station file, a controller backup (also one read in the background) or a new station became what is open | `${path}`, `${source}` (`ostation`, `backup` or `new`) |
+| `station.saved` | the station was saved to its file | `${path}` |
+| `export.before` | before an export (`export.program`, `export.backup`, `export.geometry`, `export.package`, and the window's Write backup, Export modules and program into a backup) | `${command}`, `${path}` |
+| `simulation.finished` | a run ended and was kept (a station's or a backup's; one that stopped on a program error too) | `${ok}` (`true`/`false`), `${cycle_s}`, `${moves}` |
+| `tool.before` | before the assistant or an MCP client calls a tool | `${tool}`, `${client}`, `${args}` |
+
+`hook.add name=check event=export.before run="program.check strict=true"
+blocks=true` refuses to export a program that does not build: the export
+says "export stopped by hook check: …" and writes nothing. `hook.add
+name=after-run event=simulation.finished run=measure.list` lists the kept
+measurements after every run. Several commands go in one `run=`, `;`
+between them; the words of the event (`${path}` …) are filled into the
+commands' values only, after the line has been read, so a path that holds
+`;` or `open path=…` stays one value. A hook with the name of an existing
+one replaces it. What a hook ran shows in the Command line as `hook
+<name>: <command> - <what it said>`.
+
+**What a hook may do.** Only you set hooks: AI applications never see the
+`hook.*` commands. Hooks are kept in `hooks.json` beside your settings,
+never in a station file (a station you receive brings none); a run that
+keeps its settings in memory keeps its hooks in memory. A hook never runs
+`open`, `recent.open`, `station.new`, `import` or `backup.restore` (they
+would replace the station in the middle of an event), nor `ai.*`, `mcp.*`
+or `hook.*`. A `tool.before` hook may only run commands that read, and
+none that names a file; `when=target_*` (or `target.*`) limits it to some
+tools. Only `export.before` and `tool.before` hooks can stop something,
+and only with `blocks=true`: a failed command stops the export or the tool
+call (the AI application is told "stopped by the user's hook …"). Hooks
+only tighten: they never approve a change and never lift Plan mode or the
+questions about files. A failed command stops the rest of its hook; other
+hooks still run. A hook does not fire hooks, and nothing tried on a copy
+of the station (a subagent, a change shown before it is approved,
+`hook.test`) fires one. `selection.changed` and `station.changed` happen
+too often for a hook (an extension can follow them). Opening the station
+that `backup.restore open=true` restored, and importing a part, fire no
+`station.opened`.
+
+**Keep hooks short.** They run before the window goes on (a `simulate` of
+a large backup in a hook holds the window while it runs). `hook.test
+name=…` tries a hook on a copy of the station with sample words and says
+what it would run and whether it would block; a command that writes a
+file or changes a setting is listed there, not run.
+
+From the Command line:
+
+| Command | What it does |
+|---|---|
+| `hook.add name=<name> event=<event> run="<commands>" [when=<tools>] [blocks=true]` | Add (or replace) a hook. |
+| `hook.list` | The hooks: event, what runs, blocks, on or off; where they are kept. |
+| `hook.remove name=` / `hook.enable name=` / `hook.disable name=` | Remove a hook, switch it on or off. |
+| `hook.test name=` | Try a hook on a copy of the station with sample words. |
+| `program.check strict=true` | As `program.check`, but fails when the program does not build (for an `export.before` hook). |
 
 ### The assistant
 
@@ -1212,6 +1330,46 @@ a station you receive cannot bring instructions with it. OpenStation never
 runs a skill's scripts, and ignores a skill's `allowed-tools`: what the
 assistant may change still follows your mode.
 
+**Subagents.** For a question that takes some looking (is every target of
+a path reachable, what does a module do, a first draft of a routine) the
+assistant can ask a helper, a *subagent*: a row `Subagent <kind>: <task>`
+appears in the panel, with a spinner while it works (a long task is cut
+with "…" to the panel's width; hover it for the whole). A subagent works
+on a copy of your station in a context of its own: it may only read (and
+run `simulate` or `reach.check` on its copy), never writes a file, never
+changes your station, settings or files, and cannot ask subagents of its
+own. When it is done its row shows its answer (a RAPID draft as a code
+block with Copy and Open in Code tab; click the row to see its tool calls)
+and the assistant goes on with it. The assistant may ask several at once
+(at most three run at the same time); **Stop** ends them too. What a
+subagent spends counts for the chat that asked it: the chat's budget
+covers its subagents (their spending is kept under the chat's id).
+OpenStation comes with three: `explore` (looks through the station and its
+program and answers a question), `reach-check` (builds and simulates the
+program on its copy, checks reach and configurations, lists the problems)
+and `rapid-draft` (drafts RAPID from the program's modules and the
+station; writes nothing). `ai.agent.list` lists them; `ai.agent.run
+kind=reach-check task="Is every target of Path_10 reachable?"` asks one
+yourself (in the window its row appears in the open chat and its answer is
+not sent to the model; the chat waits for it: a new message is refused
+until it ends, and **Stop** ends it). Subagents are not kept with a chat:
+a chat closed (or the program ended) while one still worked shows its row
+as not finished, "the chat was closed before it finished", when you open
+it again.
+
+**Your own subagents.** A subagent is a Markdown file in the `agents`
+folder beside your settings (`<name>.md`): a front matter block (`---`,
+then `name:`, `description:` (what it does: the assistant reads it to
+decide when to ask it), optionally `tools:` (a comma list or a `- item`
+list of OpenStation tools, written `rapid.read` or `rapid_read`; without
+it, every tool a subagent may use), `model:` (`same`, or a model of the
+chat's provider) and `maxTurns:` (at most 12), then `---`), followed by
+its instructions. One with your name of a built-in subagent takes its
+place (`ai.agent.list` says so). A definition that lists a tool which
+changes the station, a setting or files, a tool OpenStation does not have,
+or `agent`, is refused, and `ai.agent.list` says why. A new chat takes the
+subagents as they are when it begins.
+
 **What it may change** (Plan / Ask / Auto, above the chat):
 
 | Mode | What happens |
@@ -1337,6 +1495,44 @@ with ×. A model on another provider receives the chat's history.
   could not answer" or ": declined".
 - Other errors (a wrong key, a bad request, a failed sign-in) are shown as
   they are.
+
+**Models and effort.** Under the provider in the Assistant panel's header,
+**Model** lists the models your provider reported. Open it and press
+**Read the list of models** to ask the provider (the assistant must be on;
+nothing is read unless you ask). The list is kept with the date it was
+read; Preferences ▸ AI providers ▸ the provider's **Models** section shows
+it, with **Read again** and a model picker (the AI ribbon tab's **Models**
+goes there too). Picking a model is `ai.model provider=<id>
+model=<model>`; an open chat uses it from its next request. **Effort**
+sets how hard the model thinks (`ai.model
+effort=low|medium|high|xhigh|max|default`); it offers the levels the
+provider reported for the model, or every level when it said none.
+Changing the effort restarts the provider's prompt cache, so the next
+request pays for the whole conversation again. From the Command line:
+`ai.models` lists the models of the default provider (`provider=`
+another), with their context window, output limit, effort levels and
+whether they read pictures; `ai.models refresh=true` reads the list again.
+Claude on Amazon Bedrock or Google Cloud and Bedrock's Converse have no
+list here: type the model's id.
+
+**A cheaper model for summaries.** Preferences ▸ AI providers ▸
+**Summaries by**: type `anthropic:claude-haiku-5-5` (a provider and its
+model) or just a model of the chat's provider, and press **Keep**
+(`ai.budget summary=anthropic:claude-haiku-5-5`). When a chat is
+summarized (Compact, or by itself when the context fills), the summary
+goes to that model and is billed at its price. Leave the field empty
+(`ai.budget summary=none`) to summarize with the chat's own model. A model
+typed without a provider is one of the chat's own provider, even while the
+chat runs on a fallback model. When the summary model's provider is
+removed or over its budget, or it refuses the summary request (a model
+name it does not know, for one), the chat's own model summarizes and the
+chat says so. If the part before `:` is not a provider you set up, the
+answer says that the whole is taken for a model name: check it for a
+misspelt provider.
+
+**The context window.** A chat's window is the provider's own setting
+(`ai.provider.add … context=`), else what the provider reported for the
+model, else the price table's, else 128 000 tokens. `ai.context` shows it.
 
 **When a provider cannot be reached.** OpenStation says why: the
 provider's name does not resolve (no network, or a proxy in the way), the
@@ -1466,18 +1662,21 @@ Each chat has its own: a new chat starts without any.
 | `ai.skill.reload [others=true\|false]` | Read the skills again; `others=` also reads (or stops reading) other assistants' skills. |
 | `ai.skill.use name=<skill> [args=<text>]` | In the window: use a skill in the open chat now, as `/name` does. |
 | `ai.skill.folder` | Show your skills folder (in the window); otherwise say where it is. |
+| `ai.agent.list` | The assistant's subagents: built in and yours, each with its tools, with what could not be read. |
+| `ai.agent.run kind=<subagent> task=<text> [provider=<id>]` | Ask a subagent: it works on a copy of the station and changes nothing. In the window its row joins the open chat, which waits for it; otherwise it runs at once and prints its answer. |
+| `ai.models [provider=<id>] [refresh=true]` | The models a provider reported, with their context window, output limit, effort levels and pictures; `refresh=true` reads the list again (the assistant must be on). |
 | `ai.fallback [provider=<id>] [models=<list>] [reset=true]` | A provider's fallback models (default: the default provider). `models=` sets up to three, in order, comma separated, each `model` (the same provider) or `provider:model` (another provider set up; a model name containing `:`, such as `qwen3:8b`, stays whole unless the part before the `:` is a provider's id); `models=` with nothing clears; without `models=` the list is shown. `reset=true` takes the open chat in the Assistant panel back to its own provider after a decline moved it (the window only; it goes alone). |
 | `ai.key provider=anthropic key=…` | Keeps a key. It shows as `key=••••`. |
 | `ai.mode mode=plan` | Chooses what the assistant may change. |
 | `ai.ask text="…" [images="a.png;b.jpg"] [attached=true] [provider=<id>]` | Ask the assistant. `images=` sends picture files with it (several separated by `;`). In the window, `attached=true` also sends the pictures attached in the Assistant panel. Without a window `attached=true` is refused: name the files with `images=`. |
-| `ai.model provider=<id> tools=full\|deferred\|compact` | How the provider's new chats get OpenStation's commands: all of them, found on demand, or the small set (see "How the assistant gets OpenStation's commands"). Kept in `ai.json`. |
+| `ai.model provider=<id> tools=full\|deferred\|compact` | How the provider's new chats get OpenStation's commands: all of them, found on demand, or the small set (see "How the assistant gets OpenStation's commands"). Kept in `ai.json`. `model=` picks the provider's model and `effort=low\|medium\|high\|xhigh\|max\|default` its effort (`default`: the provider's own); an open chat follows from its next request (see "Models and effort"). |
 | `ai.compact focus="the offsets"` | Summarizes the chat now. |
 | `ai.pin text="…"` | Pins a note to the chat. |
 | `ai.instructions [text="…"]` | The open chat's own instructions (the window only). `text=` sets them, `text=""` takes them away, and with no `text=` they are shown. They go with the next message. |
 | `ai.chat.new [provider=<id>]` | Starts a new chat in the Assistant panel (the window only). `ai.new` is the older name and does the same. |
 | `ai.provider.test [provider=<id>]` | Sends one tiny request to check a provider (default: the default one). `ai.test` is the older name and does the same. Refused while the assistant is off. |
 | `ai.stop` | Stops the assistant. |
-| `ai.budget [provider=<id>] [clear=true] [chat_usd=…] [day_usd=…] [month_usd=…] [chat_tokens=…] [day_tokens=…] [month_tokens=…] [compact_at=…]` | Spending limits per chat, day and month, in US dollars and tokens (0 removes one). Without `provider=` they are the limits for all providers together; with it, that provider's own limits, which count only its spending. `clear=true` removes every limit of that scope first. Warns at 80 %, asks before going on at 100 %. `compact_at` (a percentage or 0 to 1) is when a chat is summarized; it is the same for every provider. |
+| `ai.budget [provider=<id>] [clear=true] [chat_usd=…] [day_usd=…] [month_usd=…] [chat_tokens=…] [day_tokens=…] [month_tokens=…] [compact_at=…]` | Spending limits per chat, day and month, in US dollars and tokens (0 removes one). Without `provider=` they are the limits for all providers together; with it, that provider's own limits, which count only its spending. `clear=true` removes every limit of that scope first. Warns at 80 %, asks before going on at 100 %. `compact_at` (a percentage or 0 to 1) is when a chat is summarized; it is the same for every provider. `summary=<provider:model>` (or a model of the chat's provider) sends a chat's summaries to that model; `summary=none` clears it (see "A cheaper model for summaries"). |
 | `ai.usage [days=<n>] [provider=<id>] [path=<file.csv>]` | Tokens and money spent today and this month; one row per day for the last `days` days (7 when not given, at most 400; days with no spending are left out); each provider's rate limits as its last answer reported them, with the time they were reported; the budget state of the total and, below it, of each provider with limits of its own. `provider=` narrows the totals, the days and the limits to one provider. `path=` writes every turn as CSV. |
 | `ai.enable on=` | Turns "Use the assistant" on or off; described under "The network and the local API" in the Command line's tables. |
 
@@ -2028,7 +2227,9 @@ shows its pose in its work object (read only) above the Move button.
     end; onto one of its moves: right after that move;
   - drag **moves or calls** (the picked ones, or the one under the
     pointer) onto a path or a move: they move there; hold **Ctrl** to copy
-    them instead;
+    them instead. A call stays where you drop it, also between two
+    instructions of the path (a wait, a signal): the path's procedure is
+    written in the order the tree shows;
   - drag a **target** onto a path or a move: a move to it is added there
     (a MoveJ when the path was empty, else a MoveL);
   - in the path editor (Properties ▸ Program ▸ Paths) drag a move onto
@@ -2624,6 +2825,13 @@ robot, as for every configuration OpenStation writes.
   from=code` or `from=paths` (one undo step). A station that runs its code
   is saved as station file version 7; an older OpenStation refuses such a
   file instead of running its paths.
+  A station whose program holds what rows alone cannot say (a call of a
+  path placed after an instruction with no move between them today; with
+  the coming versions also statements, error handlers, trap routines and a
+  `main` of its own taken from RAPID code) is written as format version 8,
+  which an older OpenStation refuses with "station format version 8 is not
+  supported by this build". Every other station keeps the version it had,
+  and its file is written byte for byte as before.
 - **Saving your station** (File menu): **Save station** (Ctrl+S) writes
   a `.ostation` file (plain JSON; saved where it was loaded from, or
   `station.ostation` in the working directory the first time); **Save

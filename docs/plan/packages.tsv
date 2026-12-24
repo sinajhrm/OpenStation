@@ -77,15 +77,15 @@ M4-c4	m4-services	lib	L	12	done	M4-c3,M4-a2a,M4-a2b,M4-b1a,M4-b1b	Machine servic
 M4-c5	m4-services	app	L	15	done	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trait impl, controller host, controller.* engine commands, simulate speed
 M4-c6	m4-services	app	M	16	done	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
 M4-c7	m4-services	lib	S	8	done	M4-c3,M4-a2b,M4-b1b	A deep recursion of functions in expressions ends with its error in every build and on a small stack
-M4-c8	m4-signals-interrupts	app	S	19	open	M4-b2,M4-d3	The execution log's place after a trap routine returns; the three app traces written again
+M4-c8	m4-signals-interrupts	app	S	19	done	M4-b2,M4-d3	The execution log's place after a trap routine returns; the three app traces written again
 M4-d1a	northstar	app	M	16	done	M4-c5,M3-b4a,M3-b4b,M4-a3a,M4-a3b	Code-run stations and the one station-run entry point (run_station, station_source)
 M4-d1b	northstar	app	M	17	done	M4-d1a,M4-a3a,M4-a3b,M2-a4,ENG-2e	North-star files, builders, expectations checker, sim.expect, CLI script
-M4-d2	northstar	app	S	18	open	M4-d1b,M4-a1,M4-a2a,M4-a2b,M4-a3a,M4-a3b,M4-c3,M3-c6	PlasmaCut-01 headless complete: goldens, variants, SC-M4-01 in CI
-M4-d3	northstar	app	M	19	open	M4-d2,M2-d3,M4-b1a,M4-b1b,M4-b2,M4-c3,M3-c6	PickAndPlace-01 headless on the IRB 1200: TRAP, retry, SC-M4-04
+M4-d2	northstar	app	S	18	done	M4-d1b,M4-a1,M4-a2a,M4-a2b,M4-a3a,M4-a3b,M4-c3,M3-c6	PlasmaCut-01 headless complete: goldens, variants, SC-M4-01 in CI
+M4-d3	northstar	app	M	19	done	M4-d2,M2-d3,M4-b1a,M4-b1b,M4-b2,M4-c3,M3-c6	PickAndPlace-01 headless on the IRB 1200: TRAP, retry, SC-M4-04
 M4-e1	northstar	app	M	20	open	M4-c5,M4-a3a,M4-a3b,M4-d2,M4-d3,M2-a5	Demos through the window: live host run, speed override, signal panel, SC-M4-05
 M4-e2	northstar	app	S	21	open	M4-e1	Launcher northstar window check in both scripts plus CI e2e-smoke step
 M5-b1	m5-visual	lib	M	1	done	M1-a4	Palette metadata on M1-a4's signature table
-M5-a2a	m5-visual	app	L	18	open	M4-d1a,M4-d1b,M1-a1	Lossless program model, generator with remembered declarations, archive version
+M5-a2a	m5-visual	app	L	18	done	M4-d1a,M4-d1b,M1-a1	Lossless program model, generator with remembered declarations, archive version
 M5-a2b	m5-visual	app	M	19	open	M5-a2a,M2-a7	Names in carried text, clipboard and tree nodes for traps and handlers
 M5-a3	m5-visual	app	M	19	open	M5-a2a	Code to station statement by statement, SC-M5-03
 M5-a5	m5-visual	app	M	19	open	M5-a2a,M3-b3	Per-row tool and work object, station and backup, SC-M5-05
@@ -129,7 +129,7 @@ M8-2a9	m8-s2	app	M	8	done	M8-2a8	Pictures in the input, Markdown messages, colla
 M8-2a6a	m8-s2	lib	S	7	done	M8-3b-4,M8-3c1,M8-3a6	Per-provider timeouts and reach errors in ai-core: timeout_ms, Unreachable and Reach, the WinHTTP codes, TurnError::Offline
 M8-2a6	m8-s2	app	M	9	done	M8-2a9,M8-3a6,M8-2a6a	Capped tool results with read_more, ai.result, timeout= and the offline words in the assistant
 M8-2a7	m8-s2	app	M	10	done	M8-2a6,M8-2a9	Allow rules from Spec kind, Apply all, sent-data log, ai.context, @module attachments
-M8-2a10	m8-s2	app	M	11	open	M8-2a7	Models endpoint, model and effort controls, cheaper summaries
+M8-2a10	m8-s2	app	M	11	done	M8-2a7	Models endpoint, model and effort controls, cheaper summaries
 M8-2a11	m8-s2	app	M	12	done	M2-a5	Headless view through an offscreen wgpu render matching the window picture
 M8-3a1	m8-s3-oauth	lib	S	1	done	M8-3b-1	OAuth core: random, PKCE, base64url, form/query, token parsing, claim checks
 M8-3a2	m8-s3-oauth	lib	M	2	done	M8-3a1	Loopback listener, browser opener, discovery, auth-code flow, mock authorization server
@@ -166,8 +166,8 @@ M8-5a4	m8-s5-extras	app	M	11	open	M8-2a8,M8-5a1,M8-3c3	Chat history: index, sear
 M8-5a3	m8-s5-extras	app	S	12	open	M8-5a1,M8-5a2,M8-5a4,M8-2a7,M8-2a8	Slash commands mapped to owned engine commands, skill invocation
 M8-5b3a	m8-s5-extras	lib	M	0	done		MCP client core and stdio: probe, handshake, tools, MRTR, cancel
 M8-5b3b	m8-s5-extras	lib	M	1	done	M8-5b3a	MCP client Streamable HTTP: headers, sessions, SSE, resumption, x-mcp-header
-M8-5b1	m8-s5-extras	app	M	11	open	M8-5a1,M8-2a5a,M8-2a5b,M8-2a6	Shared ledger, read-only subagents on trial copies, is_reading
-M8-5b2	m8-s5-extras	app	M	12	open	M8-5b1	Event bus events.rs and hooks with engine and window fire sites
+M8-5b1	m8-s5-extras	app	M	11	done	M8-5a1,M8-2a5a,M8-2a5b,M8-2a6	Shared ledger, read-only subagents on trial copies, is_reading
+M8-5b2	m8-s5-extras	app	M	12	done	M8-5b1	Event bus events.rs and hooks with engine and window fire sites
 M8-5b4a	m8-s5-extras	app	M	15	open	M8-5b3a,M8-5b3b,M8-5b2,M8-5a1,M8-3c1,M8-3c3,M8-2a5a,M8-2a5b,M8-2a6,M8-4a2-1,M8-4a2-2	MCP client in app: config, hub, spawner, permissions, ai.mcp commands
 M8-5b4b	m8-s5-extras	app	M	16	open	M8-5b4a,M2-a5	MCP client window: External and ServerAsks cards, forms, Preferences
 M8-3c3	m8-s6-everywhere	app	M	6	done	M8-3b-2,M8-3a4	Test-safe key store, Redactor, masked call display, leak fixes (early, W8)
@@ -190,7 +190,7 @@ REL-a1	release	app	M	7	done	M8-3c1,M8-3c3,M8-3b-1	Log file, diagnostics bundle, 
 REL-a2	release	app	S	8	done	REL-a1	Crash reports: panic hook, next-start card, crash.list/show
 REL-b1a	release	app	S	6	done	REL-b4	Windows program: GUI subsystem, terminal attach, generated icon
 REL-b1b	release	lib	M	7	open	REL-b1a	Third-party notices, NSIS per-user installer, installer command in both launchers
-REL-a5	release	app	M	18	open	M4-d1a,M4-d1b,REL-a1,M2-a5	Bundled PlasmaCut-01 sample, welcome card, sample.open, SC-M0-02
+REL-a5	release	app	M	18	done	M4-d1a,M4-d1b,REL-a1,M2-a5	Bundled PlasmaCut-01 sample, welcome card, sample.open, SC-M0-02
 REL-a7	release	app	M	19	open	REL-a5,M2-a5	Accessibility: focus ring, default keys for primary actions, no colour-only status
 REL-a3a	release	lib	M	1	done	M1-a2a	Malformed-input harness: fuzzkit generators, station-model and backup tests, examples
 REL-a3b	release	app	M	2	done	REL-a3a	Malformed-input harness: app, mcp and ai-core parsers
