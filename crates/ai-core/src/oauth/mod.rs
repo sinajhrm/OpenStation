@@ -10,7 +10,10 @@
 //! - [`request`]: the one place a sign-in request is built;
 //! - [`token`]: what a token endpoint answers (RFC 6749 §5);
 //! - [`jwt`]: the claims of an identity token and their checks (OpenID
-//!   Connect Core §3.1.3.7);
+//!   Connect Core §3.1.3.7), and the check of its RS256 signature against
+//!   the keys a server publishes, for the providers that ask for it;
+//! - `rsa` (private): the RSA arithmetic of that signature check, written
+//!   here, for public values only;
 //! - [`discovery`]: a server's published settings (OpenID Connect
 //!   Discovery, RFC 8414);
 //! - [`loopback`]: the address on this computer the browser comes back to;
@@ -35,6 +38,9 @@ pub mod mock;
 pub mod pkce;
 pub mod random;
 pub mod request;
+// Crate-private on purpose: see the top of `rsa.rs` (public values only,
+// never a real private key).
+mod rsa;
 pub mod token;
 
 pub use browser::{Opener, SystemBrowser};

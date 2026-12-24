@@ -10,26 +10,30 @@
 //!   `authorization_code` grant on `POST /token`, and the sign-in with a
 //!   code: `POST /device` (RFC 8628 §3.1-3.2) and the device-code grant on
 //!   `POST /token` (§3.4-3.5), which answers `authorization_pending` and
-//!   `slow_down` as often as it is told to. It checks what a real server
-//!   checks (RFC 7636 §4.6: `BASE64URL-ENCODE(SHA256(ASCII(
-//!   code_verifier))) == code_challenge`; RFC 6749 §4.1.3: the same
-//!   `redirect_uri`; RFC 8252 §8.5: no client secret from a native app)
-//!   and can be told to misbehave ([`MockFail`]).
+//!   `slow_down` as often as it is told to, and the keys its identity
+//!   tokens are signed with at `GET /jwks.json` (a JWK Set, RFC 7517 §5).
+//!   It checks what a real server checks (RFC 7636 §4.6:
+//!   `BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == code_challenge`;
+//!   RFC 6749 §4.1.3: the same `redirect_uri`; RFC 8252 §8.5: no client
+//!   secret from a native app) and can be told to misbehave ([`MockFail`]).
 //! - [`PlainHttp`]: a [`Transport`] for `http://` on this computer, so the
 //!   flows run without WinHTTP or curl.
 //! - [`MockBrowser`]: an [`Opener`] that does what a browser does with the
 //!   sign-in page, without one: it asks for the page, follows the redirect
 //!   to the loopback address, and records what it saw.
 //!
-//! The identity tokens it issues are unsigned (`alg` none) and its tokens
-//! are random text: nothing here is a real credential.
+//! Its access and refresh tokens are random text, and its identity tokens
+//! are signed (RS256) with the RSA key that RFC 7515 Appendix A.2 prints in
+//! full, private part included. Anyone can sign with that key: nothing
+//! here is a real credential.
 
 use super::browser::{Opener, check_url};
 use super::discovery::on_this_computer;
 use super::flow::DEVICE_GRANT;
 use super::http1;
 use super::random;
-use crate::crypto::{b64url_encode, sha256};
+use super::rsa;
+use crate::crypto::{b64url_decode, b64url_encode, sha256};
 use crate::http::{self, HttpError, HttpHead, Transport, Url};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -79,6 +83,13 @@ pub struct MockConfig {
     /// A sign-in with a code: the answer carries `verification_uri_complete`
     /// (Microsoft Entra ID's does not).
     pub device_complete: bool,
+    /// Its identity tokens are signed with RS256 by the key at
+    /// `/jwks.json`, as a real server's are. When not, they are unsigned
+    /// (`alg` none, an empty signature).
+    pub sign_id_token: bool,
+    /// The name (`kid`) of its signing key, in its tokens and in its key
+    /// set.
+    pub key_id: String,
     /// How it misbehaves, if it does.
     pub fail: Option<MockFail>,
 }
@@ -99,6 +110,8 @@ impl Default for MockConfig {
             device_slow_down_on: Vec::new(),
             device_expires_in: 900,
             device_complete: true,
+            sign_id_token: true,
+            key_id: MOCK_KEY_ID.to_owned(),
             fail: None,
         }
     }
@@ -106,6 +119,14 @@ impl Default for MockConfig {
 
 /// The code a user types in a sign-in with a code on the mock server.
 pub const MOCK_USER_CODE: &str = "WDJB-MJHT";
+
+/// The name (`kid`) of the mock server's signing key, unless
+/// [`MockConfig::key_id`] gives another.
+pub const MOCK_KEY_ID: &str = "mock-key-1";
+
+/// The account an identity token names after it was changed
+/// ([`MockFail::BadSignature`]).
+pub const MOCK_INTRUDER: &str = "intruder@example.invalid";
 
 /// One way for the mock server to misbehave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +166,14 @@ pub enum MockFail {
     /// A device-code poll answers `bad_verification_code` (Microsoft Entra
     /// ID's; a code the flow does not know).
     DeviceBadCode,
+    /// The identity token was changed after it was signed: it names the
+    /// account [`MOCK_INTRUDER`] under the signature made for
+    /// [`MockConfig::account`].
+    BadSignature,
+    /// The first answer of `/jwks.json` is a key set from before the keys
+    /// were changed: it holds the signing key under another name (the name
+    /// with `-old` appended). Every later answer is the current one.
+    StaleKeys,
 }
 
 /// The client id the answer to the browser carries with
@@ -287,6 +316,12 @@ impl MockAuth {
         self.shared.issuer()
     }
 
+    /// Where the keys that sign its identity tokens are published.
+    #[must_use]
+    pub fn jwks_uri(&self) -> String {
+        self.shared.jwks_uri()
+    }
+
     /// Every request received so far, in order.
     #[must_use]
     pub fn requests(&self) -> Vec<Seen> {
@@ -308,6 +343,10 @@ impl Drop for MockAuth {
 impl Shared {
     fn issuer(&self) -> String {
         format!("{}{}", self.base, self.config.issuer_path)
+    }
+
+    fn jwks_uri(&self) -> String {
+        format!("{}/jwks.json", self.base)
     }
 
     fn fails(&self, f: MockFail) -> bool {
@@ -372,6 +411,7 @@ impl Shared {
                 json_reply(200, &self.settings())
             }
             ("GET", p) if p == rfc8414 => json_reply(200, &self.settings()),
+            ("GET", "/jwks.json") => json_reply(200, &self.keys()),
             ("GET", "/authorize") => self.authorize(r),
             ("POST", "/device") => self.device(r),
             ("POST", "/token") => self.token(r),
@@ -391,6 +431,10 @@ impl Shared {
             "authorization_endpoint": format!("{}/authorize", self.base),
             "token_endpoint": format!("{}/token", self.base),
             "device_authorization_endpoint": format!("{}/device", self.base),
+            "jwks_uri": self.jwks_uri(),
+            "id_token_signing_alg_values_supported": [
+                if self.config.sign_id_token { "RS256" } else { "none" }
+            ],
             "response_types_supported": ["code"],
             "grant_types_supported": [
                 "authorization_code",
@@ -409,6 +453,32 @@ impl Shared {
             doc["code_challenge_methods_supported"] = methods;
         }
         doc
+    }
+
+    /// `GET /jwks.json`: the key set (RFC 7517 §5), with the public part
+    /// of the signing key as the JWK that RFC 7515 Appendix A.2 prints,
+    /// marked as an RS256 signing key and named.
+    fn keys(&self) -> Value {
+        // The request being answered is already among the ones seen.
+        let asked = lock(&self.seen)
+            .iter()
+            .filter(|seen| seen.method == "GET" && seen.path == "/jwks.json")
+            .count();
+        let kid = if self.fails(MockFail::StaleKeys) && asked <= 1 {
+            format!("{}-old", self.config.key_id)
+        } else {
+            self.config.key_id.clone()
+        };
+        json!({
+            "keys": [{
+                "kty": "RSA",
+                "use": "sig",
+                "alg": "RS256",
+                "kid": kid,
+                "n": rsa::RFC7515_A2_N,
+                "e": rsa::RFC7515_A2_E,
+            }]
+        })
     }
 
     /// `GET /authorize`: check the request, hand out a code, send the
@@ -636,8 +706,8 @@ impl Shared {
     }
 
     /// A token answer for `client_id`: random access and refresh tokens,
-    /// and an unsigned identity token when `scope` holds `openid` (with
-    /// `nonce` when one was sent).
+    /// and an identity token when `scope` holds `openid` (with `nonce`
+    /// when one was sent), signed unless the configuration says not.
     fn issue(&self, client_id: &str, scope: &str, nonce: Option<&str>) -> Value {
         let now = unix_now();
         let mut answer = json!({
@@ -658,7 +728,19 @@ impl Shared {
             if let Some(nonce) = nonce {
                 claims["nonce"] = json!(nonce);
             }
-            answer["id_token"] = json!(unsigned_jwt(&claims));
+            let id_token = if !self.config.sign_id_token {
+                unsigned_jwt(&claims)
+            } else if self.fails(MockFail::BadSignature) {
+                // Signed for the account, then changed to name another.
+                let signed = signed_jwt(&claims, &self.config.key_id);
+                let signature = signed.rsplit('.').next().unwrap_or_default();
+                claims["email"] = json!(MOCK_INTRUDER);
+                let changed = unsigned_jwt_parts(&rs256_header(&self.config.key_id), &claims);
+                format!("{changed}.{signature}")
+            } else {
+                signed_jwt(&claims, &self.config.key_id)
+            };
+            answer["id_token"] = json!(id_token);
         }
         if self.config.scope_in_response {
             answer["scope"] = json!(scope);
@@ -675,13 +757,39 @@ fn error_reply(status: u16, code: &str, description: &str) -> Vec<u8> {
     )
 }
 
-/// An unsigned JWT (`alg` none, an empty signature) with these claims.
-fn unsigned_jwt(claims: &Value) -> String {
+/// The first two parts of a JWT, joined by a period: the header and the
+/// claims, each as base64url text. It is what a signature is made over
+/// (the JWS Signing Input of RFC 7515).
+fn unsigned_jwt_parts(header: &Value, claims: &Value) -> String {
     format!(
-        "{}.{}.",
-        b64url_encode(br#"{"alg":"none","typ":"JWT"}"#),
+        "{}.{}",
+        b64url_encode(header.to_string().as_bytes()),
         b64url_encode(claims.to_string().as_bytes())
     )
+}
+
+/// An unsigned JWT (`alg` none, an empty signature) with these claims.
+fn unsigned_jwt(claims: &Value) -> String {
+    let header = json!({"alg": "none", "typ": "JWT"});
+    format!("{}.", unsigned_jwt_parts(&header, claims))
+}
+
+/// The header of a JWT signed with RS256 by the key named `kid`.
+fn rs256_header(kid: &str) -> Value {
+    json!({"alg": "RS256", "typ": "JWT", "kid": kid})
+}
+
+/// A JWT with these claims, signed with RS256 by the published key of RFC
+/// 7515 Appendix A.2 under the name `kid`.
+fn signed_jwt(claims: &Value, kid: &str) -> String {
+    let input = unsigned_jwt_parts(&rs256_header(kid), claims);
+    // The key's parts are constants of this crate and decode; were they
+    // ever not to, the token would carry an empty signature and be refused.
+    let signature = b64url_decode(rsa::RFC7515_A2_N)
+        .zip(b64url_decode(rsa::RFC7515_A2_D))
+        .and_then(|(n, d)| rsa::sign_sha256(&n, &d, input.as_bytes()))
+        .unwrap_or_default();
+    format!("{input}.{}", b64url_encode(&signature))
 }
 
 /// A JSON answer that must not be cached.

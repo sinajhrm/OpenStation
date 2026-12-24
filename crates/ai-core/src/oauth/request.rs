@@ -112,6 +112,7 @@ mod tests {
             "pkce.rs",
             "random.rs",
             "request.rs",
+            "rsa.rs",
             "token.rs",
         ] {
             assert!(read.iter().any(|n| n == name), "{name} was not scanned");

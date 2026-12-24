@@ -12,8 +12,9 @@
 //! - [`sse`]: Server-Sent Events;
 //! - [`secrets`]: keys in the OS credential store, token commands;
 //! - [`oauth`]: signing in with OAuth 2.0 (M8 stage 3) — random bytes from
-//!   the system, PKCE, token answers, identity-token claims, the browser
-//!   sign-in with a loopback address, a mock sign-in server for tests;
+//!   the system, PKCE, token answers, identity-token claims and the check
+//!   of an identity token's RS256 signature, the browser sign-in with a
+//!   loopback address, a mock sign-in server for tests;
 //! - [`usage`]: prices, the ledger of spending, budgets;
 //! - [`context`]: how full the context is, and compaction;
 //! - [`timefmt`]: times as text (RFC 3339, the dates of a signed AWS

@@ -12,8 +12,10 @@ use ai_core::KeyPlace;
 use ai_core::http::{self, Transport};
 use ai_core::oauth::discovery;
 use ai_core::oauth::flow::DEVICE_GRANT;
+use ai_core::oauth::jwt;
 use ai_core::oauth::mock::{
-    MOCK_USER_CODE, MockAuth, MockBrowser, MockConfig, MockFail, OTHER_CLIENT_ID, PlainHttp, Seen,
+    MOCK_INTRUDER, MOCK_KEY_ID, MOCK_USER_CODE, MockAuth, MockBrowser, MockConfig, MockFail,
+    OTHER_CLIENT_ID, PlainHttp, Seen,
 };
 use ai_core::oauth::{
     BrowserOpts, Ctx, DeviceOpts, Endpoints, LoopHost, OAuth, OAuthError, Opener, Pages, Profile,
@@ -1193,4 +1195,219 @@ fn device_answers_without_a_complete_address_and_refusals_of_the_client() {
     );
     assert!(!run.steps.iter().any(|s| matches!(s, Step::Device { .. })));
     assert!(polls(&mock).is_empty());
+}
+
+/// The identity token of a browser sign-in on `mock`.
+fn id_token_from(mock: &MockAuth) -> String {
+    let browser = MockBrowser::new();
+    let rec = record(&sign_in(&oidc(mock), &browser));
+    rec.tokens.unwrap().id_token.unwrap()
+}
+
+/// The header of a token, as JSON text.
+fn header_of(id_token: &str) -> String {
+    // Read the way a stranger would: base64url by hand, so this does not
+    // lean on the code under test.
+    let part = id_token.split('.').next().unwrap();
+    let mut bits = 0u32;
+    let mut have = 0;
+    let mut out = Vec::new();
+    for c in part.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            other => panic!("not base64url: {other}"),
+        };
+        bits = (bits << 6) | u32::from(v);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn refused_token(result: Result<(), OAuthError>) -> String {
+    match result {
+        Err(OAuthError::IdToken(why)) => why,
+        other => panic!("expected a refused token, got {other:?}"),
+    }
+}
+
+#[test]
+fn mock_signed_token_verifies() {
+    let idle = AtomicBool::new(false);
+
+    // The mock signs its identity tokens with RS256 and names its key; its
+    // settings say where the keys are.
+    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let id_token = id_token_from(&mock);
+    let header: serde_json::Value = serde_json::from_str(&header_of(&id_token)).unwrap();
+    assert_eq!(header["alg"], "RS256");
+    assert_eq!(header["kid"], MOCK_KEY_ID);
+    let settings = discovery::discover(&PlainHttp, &mock.issuer(), &idle).unwrap();
+    assert_eq!(settings.jwks_uri, Some(mock.jwks_uri()));
+    assert_eq!(mock.jwks_uri(), format!("{}/jwks.json", mock.base));
+
+    // The signature checks against the keys the mock publishes, asked for
+    // once, as JSON, with nothing of the token in the request.
+    assert!(requests_to(&mock, "/jwks.json").is_empty());
+    jwt::verify_signature(&PlainHttp, &mock.jwks_uri(), &id_token, &idle).unwrap();
+    let asked = requests_to(&mock, "/jwks.json");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].method, "GET");
+    assert!(asked[0].query.is_empty() && asked[0].form.is_empty());
+    assert!(
+        asked[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Accept" && v == "application/json")
+    );
+    assert!(!asked[0].headers.iter().any(|(k, _)| k == "Authorization"));
+    // The same check on the key set as text.
+    let (head, keys) = http::fetch(
+        &PlainHttp,
+        &ai_core::oauth::request::get(&mock.jwks_uri()),
+        &idle,
+    )
+    .unwrap();
+    assert_eq!(head.status, 200);
+    jwt::verify_rs256(&id_token, &keys).unwrap();
+    let set: serde_json::Value = serde_json::from_slice(&keys).unwrap();
+    assert_eq!(set["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(set["keys"][0]["kty"], "RSA");
+    assert_eq!(set["keys"][0]["kid"], MOCK_KEY_ID);
+    assert_eq!(set["keys"][0]["e"], "AQAB");
+    // Only the public part is published.
+    assert!(set["keys"][0].get("d").is_none());
+
+    // A token changed after it was signed: the claims still pass their
+    // checks (a provider that does not ask for the signature signs in as
+    // the intruder), and the signature check is what refuses it. One
+    // request: a signature that is not valid is not asked about twice.
+    let mock = MockAuth::start(MockConfig {
+        fail: Some(MockFail::BadSignature),
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let browser = MockBrowser::new();
+    let rec = record(&sign_in(&oidc(&mock), &browser));
+    assert_eq!(rec.account.as_deref(), Some(MOCK_INTRUDER));
+    let changed = rec.tokens.unwrap().id_token.unwrap();
+    assert_eq!(
+        refused_token(jwt::verify_signature(
+            &PlainHttp,
+            &mock.jwks_uri(),
+            &changed,
+            &idle
+        )),
+        format!("its signature is not valid for the server's key \"{MOCK_KEY_ID}\"")
+    );
+    assert_eq!(requests_to(&mock, "/jwks.json").len(), 1);
+    // The good token of the first mock still passes here (the same key):
+    // the refusal is the changed token's.
+    jwt::verify_signature(&PlainHttp, &mock.jwks_uri(), &id_token, &idle).unwrap();
+
+    // A mock told not to sign: the token says so, and is refused before
+    // any key is asked for.
+    let mock = MockAuth::start(MockConfig {
+        sign_id_token: false,
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let unsigned = id_token_from(&mock);
+    assert!(header_of(&unsigned).contains(r#""alg":"none""#));
+    assert!(unsigned.ends_with('.'));
+    assert_eq!(
+        refused_token(jwt::verify_signature(
+            &PlainHttp,
+            &mock.jwks_uri(),
+            &unsigned,
+            &idle
+        )),
+        "it is not signed (alg none), and this provider's tokens have to be signed with RS256"
+    );
+    assert!(requests_to(&mock, "/jwks.json").is_empty());
+
+    // Keys that are not there: said with the status and the host.
+    assert_eq!(
+        refused_token(jwt::verify_signature(
+            &PlainHttp,
+            &format!("{}/no-keys.json", mock.base),
+            &id_token,
+            &idle
+        )),
+        "the server's signing keys could not be read (HTTP 404 from 127.0.0.1)"
+    );
+}
+
+#[test]
+fn wrong_kid_refetches_once() {
+    let idle = AtomicBool::new(false);
+    let no_cache = |seen: &Seen| {
+        seen.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Cache-Control") && v == "no-cache")
+    };
+
+    // The server changed its keys: the first answer still names the key
+    // the old way. The keys are asked for once more, past the caches, and
+    // the token passes.
+    let mock = MockAuth::start(MockConfig {
+        fail: Some(MockFail::StaleKeys),
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let id_token = id_token_from(&mock);
+    jwt::verify_signature(&PlainHttp, &mock.jwks_uri(), &id_token, &idle).unwrap();
+    let asked = requests_to(&mock, "/jwks.json");
+    assert_eq!(asked.len(), 2);
+    assert!(!no_cache(&asked[0]));
+    assert!(no_cache(&asked[1]));
+
+    // A token that names a key the server never publishes (here: the token
+    // of a server whose key has another name): asked twice, never a third
+    // time, and the refusal names the key.
+    let elsewhere = MockAuth::start(MockConfig {
+        key_id: "another-name".to_owned(),
+        ..MockConfig::default()
+    })
+    .unwrap();
+    assert_eq!(
+        refused_token(jwt::verify_signature(
+            &PlainHttp,
+            &elsewhere.jwks_uri(),
+            &id_token,
+            &idle
+        )),
+        format!("the server's key set has no key named \"{MOCK_KEY_ID}\"")
+    );
+    let asked = requests_to(&elsewhere, "/jwks.json");
+    assert_eq!(asked.len(), 2);
+    assert!(!no_cache(&asked[0]));
+    assert!(no_cache(&asked[1]));
+    // That server's own token names its key and passes with one request
+    // more.
+    let own = id_token_from(&elsewhere);
+    assert!(header_of(&own).contains(r#""kid":"another-name""#));
+    jwt::verify_signature(&PlainHttp, &elsewhere.jwks_uri(), &own, &idle).unwrap();
+    assert_eq!(requests_to(&elsewhere, "/jwks.json").len(), 3);
+
+    // A key the keys do hold costs one request (the mock without the
+    // stale first answer).
+    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    jwt::verify_signature(&PlainHttp, &mock.jwks_uri(), &id_token, &idle).unwrap();
+    assert_eq!(requests_to(&mock, "/jwks.json").len(), 1);
+
+    // Stopped by the user: nothing is asked.
+    let stopped = AtomicBool::new(true);
+    assert_eq!(
+        jwt::verify_signature(&PlainHttp, &mock.jwks_uri(), &id_token, &stopped),
+        Err(OAuthError::Cancelled)
+    );
+    assert_eq!(requests_to(&mock, "/jwks.json").len(), 1);
 }
