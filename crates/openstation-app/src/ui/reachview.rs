@@ -33,6 +33,8 @@ impl OpenStationApp {
         self.status.clear();
         self.station_reach(None);
         self.station_tab = StationTab::Simulation;
+        // Its card is on the Run tab (not I/O).
+        self.cell_ui.tab = super::cell::CellTab::Run;
         self.show_properties = true;
     }
 

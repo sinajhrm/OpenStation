@@ -443,6 +443,14 @@ pub struct SignalLine {
 /// not simulate, and a scripted input on a signal outside a station's list.
 #[must_use]
 pub fn lines(state: &AppState) -> Vec<SignalLine> {
+    lines_with(state, &uses(state))
+}
+
+/// [`lines`] with the program's signal instructions already found
+/// ([`uses`]): the I/O tab keeps them between frames, since finding them
+/// in a station builds its RAPID code.
+#[must_use]
+pub fn lines_with(state: &AppState, uses: &[Use]) -> Vec<SignalLine> {
     let cell = state.cell.as_ref();
     let rows = state.io.rows(cell);
     let strict = cell.is_none() && !state.io.signals.is_empty();
@@ -479,7 +487,7 @@ pub fn lines(state: &AppState) -> Vec<SignalLine> {
         .collect();
     let find =
         |out: &[SignalLine], name: &str| out.iter().position(|l| l.name.eq_ignore_ascii_case(name));
-    for u in uses(state) {
+    for u in uses {
         let i = match find(&out, &u.signal) {
             Some(i) => i,
             None => {

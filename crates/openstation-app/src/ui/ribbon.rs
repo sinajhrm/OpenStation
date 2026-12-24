@@ -289,9 +289,8 @@ impl OpenStationApp {
             }
             RibbonTab::Simulation => {
                 self.station_tab = StationTab::Simulation;
-                if cell {
-                    self.cell_ui.tab = super::cell::CellTab::Run;
-                }
+                // Run | I/O is one choice for a station and a backup.
+                self.cell_ui.tab = super::cell::CellTab::Run;
             }
             RibbonTab::Controller | RibbonTab::Code | RibbonTab::Ai | RibbonTab::View => {}
         }
@@ -1034,7 +1033,14 @@ impl OpenStationApp {
                                 ) {
                                     go(Act::Controller(VcAct::ClearLog));
                                 }
-                                if big(ui, Icon::Io, tw(W::BtnIo), tw(W::BtnIoTip), cell, false) {
+                                if big(
+                                    ui,
+                                    Icon::Io,
+                                    tw(W::BtnIo),
+                                    tw(W::IoTabButtonTip),
+                                    true,
+                                    false,
+                                ) {
                                     go(Act::Controller(VcAct::Io));
                                 }
                             });

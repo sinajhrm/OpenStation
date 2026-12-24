@@ -10,8 +10,8 @@ use crate::hook::AppAutomation;
 use crate::i18n::{CellText as C, Text, WorkText as W, tc, tr, tw};
 use crate::imported::{
     self, AutoBlock, AutoConf, AutoSkip, CellBuild, CellError, CellTool, ConfChange, ConfOptions,
-    ExportOutcome, ImportedCell, InsertAt, IoIssue, Reach, ReachSummary, RunInsights, RunSettings,
-    RunStart, SignalKind, SignalUse, SlowMove,
+    ExportOutcome, ImportedCell, InsertAt, Reach, ReachSummary, RunInsights, RunSettings, RunStart,
+    SlowMove,
 };
 use crate::look::{Pen, Role};
 use crate::program::{self, Simulation};
@@ -44,8 +44,6 @@ const RATES: [f64; 8] = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0];
 const OVERLAY_CHARS: usize = 150;
 /// Slow moves listed in the Run tab (the most time lost first).
 const SLOW_ROWS: usize = 5;
-/// A signal that is on at the playback time (I/O tab).
-const COLOR_SIGNAL_ON: egui::Color32 = egui::Color32::from_rgb(90, 220, 110);
 
 // Line colors (sRGB, straight alpha): the look's (Preferences ▸ 3D lines),
 // except the checks' own marks below.
@@ -511,8 +509,6 @@ pub(super) struct CellUi {
     speed_pct: f64,
     /// Measure from where a first run ends ([`RunSettings::warm_start`]).
     pub(super) warm_start: bool,
-    answer_inputs: bool,
-    response_s: f64,
     running: Vec<RunningJob>,
     reach: Option<(u64, Vec<Reach>)>,
     show_all: bool,
@@ -581,8 +577,6 @@ impl CellUi {
             open_path,
             entry,
             speed_pct: 100.0,
-            answer_inputs: cell.response_s.is_some(),
-            response_s: cell.response_s.unwrap_or(imported::DEFAULT_RESPONSE_S),
             show_all: true,
             show_targets: true,
             follow: true,
@@ -599,6 +593,13 @@ impl CellUi {
         self.sel.mv = None;
         self.picked = None;
         self.more_moves.clear();
+    }
+
+    /// Open a module of the backup in the RAPID tab (the I/O tab's Show).
+    pub(super) fn show_module(&mut self, module: usize) {
+        self.text_module = module;
+        self.text_loaded = None;
+        self.tab = CellTab::Text;
     }
 
     /// Whether all routines' paths are drawn in 3D.
@@ -2214,23 +2215,17 @@ impl OpenStationApp {
     /// Backup Simulation section body (sub-tabs Run | I/O) used inside the
     /// dockable Simulation panel.
     pub(super) fn cell_simulation_section(&mut self, ui: &mut egui::Ui) {
-        if !matches!(self.cell_ui.tab, CellTab::Run | CellTab::Io) {
-            self.cell_ui.tab = CellTab::Run;
+        // The I/O tab is the station's too (`ui/io.rs`).
+        if self.simulation_tabs(ui) {
+            self.io_tab(ui);
+            return;
         }
-        let subs = [(CellTab::Run, tc(C::TabRun)), (CellTab::Io, tc(C::TabIo))];
-        super::kit::segmented(ui, &mut self.cell_ui.tab, &subs);
+        self.cell_run_tab(ui);
+        // Every run, computing or computed; the tool trace.
         ui.add_space(6.0);
-        match self.cell_ui.tab {
-            CellTab::Io => self.cell_io_tab(ui),
-            _ => {
-                self.cell_run_tab(ui);
-                // Every run, computing or computed; the tool trace.
-                ui.add_space(6.0);
-                self.sim_manager_card(ui);
-                // The collision check, as in a station's Simulation tab.
-                self.collision_card(ui);
-            }
-        }
+        self.sim_manager_card(ui);
+        // The collision check, as in a station's Simulation tab.
+        self.collision_card(ui);
     }
 
     /// A procedure was added to the backup (a path from edges): select it,
@@ -2250,194 +2245,6 @@ impl OpenStationApp {
         self.cell_ui.tab = CellTab::Edit;
         self.focus = super::Focus::Cell;
         self.browser_tab = super::BrowserTab::Program;
-    }
-
-    /// The I/O tab: EIO.cfg's signals against the program's signal
-    /// instructions, and each signal's value at the playback time.
-    fn cell_io_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(cell) = self.automation.state.cell.as_ref() else {
-            return;
-        };
-        let uses = &cell.build.signal_uses;
-        let issues = cell.io_issues();
-        let mut show: Option<usize> = None;
-
-        match &cell.io {
-            None => {
-                ui.colored_label(ui.visuals().warn_fg_color, tc(C::IoNoEio));
-            }
-            Some(io) => {
-                ui.label(fill(
-                    tc(C::IoSummary),
-                    &[&io.signals.len(), &uses.len(), &issues.len()],
-                ));
-            }
-        }
-
-        // Problems first: each opens its line's module in the RAPID tab.
-        if !issues.is_empty() {
-            ui.separator();
-            for (i, issue) in &issues {
-                let Some(u) = uses.get(*i) else {
-                    continue;
-                };
-                let place = cell.describe_at(u.at);
-                let text = match issue {
-                    IoIssue::NotConfigured => {
-                        fill(tc(C::IoNotConfigured), &[&place, &u.instruction, &u.signal])
-                    }
-                    IoIssue::WrongKind {
-                        expected,
-                        configured,
-                    } => fill(
-                        tc(C::IoWrongKind),
-                        &[
-                            &place,
-                            &u.instruction,
-                            &u.signal,
-                            &expected.label(),
-                            &configured.label(),
-                        ],
-                    ),
-                };
-                ui.horizontal(|ui| {
-                    if let Some(at) = u.at
-                        && ui.small_button(tc(C::IoShow)).clicked()
-                    {
-                        show = Some(at.module);
-                    }
-                    ui.colored_label(ui.visuals().warn_fg_color, text);
-                });
-            }
-        }
-
-        // One row per signal: configured ones in EIO.cfg order, then the
-        // program's signals EIO.cfg does not have.
-        struct Row<'a> {
-            name: &'a str,
-            kind: Option<&'a SignalKind>,
-            device: Option<&'a str>,
-            uses: Vec<&'a SignalUse>,
-        }
-        let mut rows: Vec<Row<'_>> = cell
-            .io
-            .iter()
-            .flat_map(|io| &io.signals)
-            .map(|s| Row {
-                name: &s.name,
-                kind: Some(&s.kind),
-                device: s.device.as_deref(),
-                uses: Vec::new(),
-            })
-            .collect();
-        for u in uses {
-            match rows
-                .iter_mut()
-                .find(|r| r.name.eq_ignore_ascii_case(&u.signal))
-            {
-                Some(r) => r.uses.push(u),
-                None => rows.push(Row {
-                    name: &u.signal,
-                    kind: None,
-                    device: None,
-                    uses: vec![u],
-                }),
-            }
-        }
-        let trace = self
-            .automation
-            .last_sim
-            .as_ref()
-            .map(|s| s.report.io_trace.as_slice())
-            .unwrap_or_default();
-        let play_t = self.automation.playback.t;
-        ui.separator();
-        ui.label(egui::RichText::new(tc(C::IoNowHint)).small().weak());
-        egui::ScrollArea::vertical()
-            .id_salt("cell_io_scroll")
-            .show(ui, |ui| {
-                egui::Grid::new("cell_io_grid")
-                    .striped(true)
-                    .num_columns(5)
-                    .show(ui, |ui| {
-                        ui.strong(tc(C::IoSignal));
-                        ui.strong(tc(C::IoType));
-                        ui.strong(tc(C::IoDevice));
-                        ui.strong(tc(C::IoUsed));
-                        ui.strong(tc(C::IoNow));
-                        ui.end_row();
-                        for r in &rows {
-                            ui.monospace(r.name);
-                            match r.kind {
-                                Some(k) => ui.label(k.label()),
-                                None => {
-                                    ui.colored_label(ui.visuals().warn_fg_color, tc(C::IoNotInCfg))
-                                }
-                            };
-                            ui.label(r.device.unwrap_or("–"));
-                            if r.uses.is_empty() {
-                                ui.label(egui::RichText::new(tc(C::IoUnused)).weak());
-                            } else {
-                                let mut words: Vec<&str> =
-                                    r.uses.iter().map(|u| u.instruction.as_str()).collect();
-                                words.dedup();
-                                ui.label(format!("{} × {}", r.uses.len(), words.join(", ")))
-                                    .on_hover_text(
-                                        r.uses
-                                            .iter()
-                                            .map(|u| {
-                                                format!(
-                                                    "{}: {} {}",
-                                                    cell.describe_at(u.at),
-                                                    u.instruction,
-                                                    u.signal
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
-                                    );
-                            }
-                            // The value at the playback time: the last event
-                            // at or before it.
-                            let now = trace
-                                .iter()
-                                .rev()
-                                .find(|e| e.t <= play_t && e.name.eq_ignore_ascii_case(r.name));
-                            match now {
-                                Some(e) => {
-                                    let v = if e.value.fract() == 0.0 {
-                                        format!("{:.0}", e.value)
-                                    } else {
-                                        format!("{:.2}", e.value)
-                                    };
-                                    let on = e.value != 0.0;
-                                    let text = egui::RichText::new(if e.simulated {
-                                        fill(tc(C::IoSimulated), &[&v])
-                                    } else {
-                                        v
-                                    })
-                                    .monospace();
-                                    if on {
-                                        ui.colored_label(COLOR_SIGNAL_ON, text);
-                                    } else {
-                                        ui.label(text);
-                                    }
-                                }
-                                None => {
-                                    ui.label("–");
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
-
-        if let Some(module) = show {
-            let cu = &mut self.cell_ui;
-            cu.text_module = module;
-            cu.text_loaded = None;
-            cu.tab = CellTab::Text;
-        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2491,19 +2298,11 @@ impl OpenStationApp {
                 .response
                 .on_hover_text(tc(C::StartHint));
         });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut cu.answer_inputs, tc(C::SimInputs))
-                .on_hover_text(tc(C::SimInputsHint));
-            ui.add_enabled(
-                cu.answer_inputs,
-                crate::ui::kit::num(&mut cu.response_s)
-                    .range(0.0..=60.0)
-                    .speed(0.05)
-                    .max_decimals(2)
-                    .suffix(" s"),
-            );
-        });
-        cell.response_s = cu.answer_inputs.then_some(cu.response_s);
+        // The automatic answer is changed in the I/O tab only (io.answer,
+        // one undo step); here it is shown, as in a station's Run tab.
+        if super::io::answer_line(ui, cell.response_s) {
+            cu.tab = CellTab::Io;
+        }
         ui.horizontal(|ui| {
             // More runs may be computed at once (the Simulations card
             // lists them, stops them).

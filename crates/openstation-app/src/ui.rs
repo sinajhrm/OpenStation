@@ -42,6 +42,7 @@ mod guard;
 mod handles;
 mod icons;
 mod inline_rename;
+mod io;
 mod keys;
 mod kit;
 mod linesview;
@@ -299,6 +300,8 @@ pub struct OpenStationApp {
     vc: controller::VcState,
     /// The Code tab.
     code: code::CodeUi,
+    /// The Simulation ▸ I/O tab (station and backup alike).
+    io_ui: io::IoUi,
     /// The Measure tool, while open.
     measure: Option<measurewin::MeasureTool>,
     /// What the kept measurements and the live one read this frame.
@@ -645,6 +648,7 @@ impl OpenStationApp {
             ribbon: ribbon::RibbonTab::default(),
             vc: controller::VcState::default(),
             code: code::CodeUi::default(),
+            io_ui: io::IoUi::default(),
             measure: None,
             measure_view: measurewin::MeasureView::default(),
             lines_draft: None,
@@ -888,6 +892,8 @@ impl OpenStationApp {
             Some("ortho") => app.automation.state.camera.orthographic = true,
             Some(m @ ("movewin" | "confghost" | "treeshift")) => app.demo_move_scene(m),
             Some("simman") => app.demo_sim_manager(),
+            // The I/O tab set up through the io.* commands, after a run.
+            Some("io") => app.demo_io(),
             // Two paths selected, one of them dragged onto a third: both
             // are called (the scripted drag below).
             Some("dragcalls") => {

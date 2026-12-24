@@ -105,15 +105,38 @@ impl Headless {
         self.size = size;
     }
 
+    /// The right dock's width, points, as the user drags its splitter: a
+    /// wide one lays a wide table out whole (egui draws nothing outside
+    /// the panel).
+    pub fn set_right_dock_width(&mut self, width: f32) {
+        self.app.dock.right_width = width;
+    }
+
     /// Show the Run tab of what is open, as a click on Simulation does: the
     /// station's Run panel, or an opened backup's Run tab.
     pub fn show_run_tab(&mut self) {
-        if self.app.automation.state.cell.is_some() {
-            self.app.cell_ui.tab = super::cell::CellTab::Run;
-        } else {
+        // Run | I/O is one choice for both (the I/O tab is shared).
+        self.app.cell_ui.tab = super::cell::CellTab::Run;
+        if self.app.automation.state.cell.is_none() {
             self.app.station_tab = super::StationTab::Simulation;
         }
         self.app.show_properties = true;
+    }
+
+    /// Show the Simulation section's I/O tab of what is open, as the
+    /// Controller's I/O button does: the same tab for a station and an
+    /// opened backup.
+    pub fn show_io_tab(&mut self) {
+        self.app.show_io_tab();
+    }
+
+    /// The id of one of the I/O tab's text fields, for
+    /// [`Headless::type_into`]: `add_names`, `add_initial`, `edit_initial`,
+    /// `edit_min`, `edit_max`, `edit_bits`, `at_t`, `at_signal`, `at_value`, `react_when`, `react_becomes`,
+    /// `react_after`, `react_signal`, `react_value`, `react_n`, `answer`.
+    #[must_use]
+    pub fn io_field(which: &str) -> egui::Id {
+        super::io::field(which)
     }
 
     /// Show the Controller tab's panel (the virtual controller's cards), as

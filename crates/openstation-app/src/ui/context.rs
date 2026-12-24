@@ -452,8 +452,9 @@ impl OpenStationApp {
 /// `inlinebad`: a name with a problem while typing. `batchrename`: the
 /// Rename window on every path and their targets. `opacity`: the plate's
 /// Opacity slider in Properties dragged with the pointer (one `display.set`
-/// in the Command line when the button comes up).
-pub const DEMO_MENUS: [&str; 48] = [
+/// in the Command line when the button comes up). `io`: the Simulation ▸
+/// I/O tab with signals, scripted inputs and a run (station or backup).
+pub const DEMO_MENUS: [&str; 49] = [
     "context",
     "recent",
     "hover",
@@ -502,6 +503,7 @@ pub const DEMO_MENUS: [&str; 48] = [
     "assistantauto",
     "aiproviders",
     "opacity",
+    "io",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays

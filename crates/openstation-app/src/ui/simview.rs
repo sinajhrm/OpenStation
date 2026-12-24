@@ -19,9 +19,16 @@ pub(super) type CheckThen = Box<dyn FnOnce(&mut OpenStationApp, Result<Outcome, 
 impl OpenStationApp {
     /// The Simulation tab without a backup: run, playback, checks.
     pub(super) fn simulation_panel(&mut self, ui: &mut egui::Ui) {
+        // Run | I/O, as in an opened backup (`ui/io.rs`).
+        if self.simulation_tabs(ui) {
+            self.io_tab(ui);
+            return;
+        }
         let mut run_main = false;
         let mut run_path = false;
         let mut reach_now = false;
+        let mut open_io = false;
+        let answer = super::io::current_answer(&self.automation.state);
         kit::card(ui, tw(W::GroupRun), |ui| {
             ui.horizontal_wrapped(|ui| {
                 if kit::primary(ui, tw(W::SimulateMain), true).clicked() {
@@ -52,7 +59,13 @@ impl OpenStationApp {
                         });
                 });
             }
+            // The automatic answer, as in a backup's Run tab; changed in
+            // the I/O tab.
+            open_io = super::io::answer_line(ui, answer);
         });
+        if open_io {
+            self.show_io_tab();
+        }
         if run_main {
             self.run_simulation();
         }
@@ -167,13 +180,11 @@ impl OpenStationApp {
         }
     }
 
-    /// Bring the collision card into view: the station's Simulation tab or
-    /// the backup's Run tab.
+    /// Bring the collision card into view: the Simulation section's Run
+    /// tab (a station's and a backup's alike).
     fn show_collision_card(&mut self) {
         self.station_tab = super::StationTab::Simulation;
-        if self.automation.state.cell.is_some() {
-            self.cell_ui.tab = super::cell::CellTab::Run;
-        }
+        self.cell_ui.tab = super::cell::CellTab::Run;
         self.show_properties = true;
     }
 

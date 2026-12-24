@@ -191,12 +191,8 @@ impl OpenStationApp {
                 self.vc.events.clear();
                 self.vc.last_status.clone_from(&self.status);
             }
-            VcAct::Io => {
-                if self.automation.state.cell.is_some() {
-                    self.ribbon = super::ribbon::RibbonTab::Simulation;
-                    self.cell_ui.tab = super::cell::CellTab::Io;
-                }
-            }
+            // The I/O tab, for a station and an opened backup alike.
+            VcAct::Io => self.show_io_tab(),
         }
     }
 

@@ -2054,3 +2054,756 @@ fn sc_m0_03_log_detail_and_diagnostics_in_the_window_for_every_source() {
     openstation_app::diag::log::set_level(log::LevelFilter::Info);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- The I/O tab (M4-a3b): Simulation > I/O, one tab for every source ----
+
+/// The texts that make up the I/O tab's layout, whatever is open: the four
+/// cards' titles (drawn in capitals), the signal table's headers, the
+/// editors' words and buttons.
+fn io_tab_layout() -> Vec<String> {
+    use openstation_app::i18n::{CellText as C, WorkText as W, tc, tw};
+    let mut out: Vec<String> = [
+        W::IoTabSignals,
+        W::IoTabRules,
+        W::IoTabAnswerTitle,
+        W::IoTabTraceTitle,
+    ]
+    .iter()
+    .map(|k| tw(*k).to_uppercase())
+    .collect();
+    out.extend(
+        [
+            tc(C::TabRun),
+            tc(C::TabIo),
+            tc(C::IoSignal),
+            tc(C::IoType),
+            tw(W::IoTabStartsAt),
+            tc(C::IoNow),
+            tw(W::IoTabFrom),
+            tw(W::IoTabUsedBy),
+            tw(W::IoTabProblem),
+            tw(W::IoTabSelectHint),
+            tw(W::IoTabAddLabel),
+            tw(W::IoTabAddSignals),
+            tw(W::IoTabRulesHint),
+            tw(W::IoTabAt),
+            tw(W::IoTabAddAt),
+            tw(W::IoTabWhen),
+            tw(W::IoTabAddReact),
+            tw(W::IoTabAnswerOn),
+            tw(W::IoTabApply),
+            tw(W::IoTabDeleteRules),
+        ]
+        .map(str::to_owned),
+    );
+    out
+}
+
+/// Run frames until the window holds a run (a station's comes at once, a
+/// backup's on a thread the frames collect).
+fn wait_for_run(h: &mut Headless) {
+    for _ in 0..1200 {
+        if h.app.automation.last_sim.is_some() {
+            return;
+        }
+        h.frames(1);
+    }
+    panic!("no run: {}", h.status());
+}
+
+/// The I/O tab is one window for a station and an opened backup: the same
+/// cards, table headers, editors and buttons in both, each with its own
+/// rows (the station's own signals; the backup's EIO.cfg signals) and its
+/// last run's trace, opened by the Controller's I/O button in both.
+#[test]
+fn io_tab_shows_the_same_sections_in_station_and_backup_mode() {
+    use openstation_app::i18n::{WorkText as W, tw};
+
+    let dir = scratch("io-tab-sections");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut layouts: Vec<Vec<String>> = Vec::new();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        // The panel as wide as it goes: the signal table whole.
+        h.set_right_dock_width(620.0);
+        h.frames(2);
+        // GIVEN a station with two signals and a timed input, or the sample
+        // backup with a reaction that answers its torch's WaitDI.
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+            h.run("io.react when=doTorch becomes=1 after=0.2 signal=diArcOk value=1")
+                .unwrap();
+        } else {
+            h.run("io.signal.add names=doLamp type=do").unwrap();
+            h.run("io.signal.add names=diStart type=di").unwrap();
+            h.run("io.at t=0.25 signal=diStart value=1").unwrap();
+        }
+        // AND a run made as the window makes it.
+        h.run("simulate").unwrap();
+        wait_for_run(&mut h);
+
+        // WHEN the Controller's I/O button is pressed.
+        h.show_controller_tab();
+        h.frames(2);
+        let io_button = h.text_centres(tw(W::BtnIo));
+        assert!(!io_button.is_empty(), "backup {with_backup}: no I/O button");
+        h.click_at(io_button[0]);
+        h.frames(3);
+
+        // THEN the I/O tab shows every part of its layout.
+        let texts = h.texts();
+        let shown: Vec<String> = io_tab_layout()
+            .into_iter()
+            .filter(|t| texts.contains(t))
+            .collect();
+        assert_eq!(
+            shown,
+            io_tab_layout(),
+            "backup {with_backup}: missing from the I/O tab: {texts:#?}"
+        );
+        layouts.push(shown);
+        // AND its own rows: where each signal comes from, and the hint
+        // that says what the list means for this source.
+        let (rows, from, hint, other_hint) = if with_backup {
+            (
+                vec!["doTorch", "diArcOk", "doBeacon"],
+                tw(W::IoTabFromEio),
+                tw(W::IoTabBackupHint),
+                tw(W::IoTabStationHint),
+            )
+        } else {
+            (
+                vec!["doLamp", "diStart"],
+                tw(W::IoTabFromStation),
+                tw(W::IoTabStationHint),
+                tw(W::IoTabBackupHint),
+            )
+        };
+        for r in rows {
+            assert!(
+                texts.iter().any(|t| t == r),
+                "backup {with_backup}: {r} not in {texts:#?}"
+            );
+        }
+        assert!(texts.iter().any(|t| t == from), "backup {with_backup}");
+        assert!(texts.iter().any(|t| t == hint), "backup {with_backup}");
+        assert!(
+            !texts.iter().any(|t| t == other_hint),
+            "backup {with_backup}"
+        );
+        // AND the last run's trace, line by line, as `io.trace` words it.
+        let report = h.app.automation.last_sim.as_ref().unwrap().report.clone();
+        assert!(report.error.is_none(), "{:?}", report.error);
+        let trace = openstation_app::io::trace_lines(&report);
+        assert!(!trace.is_empty(), "backup {with_backup}: no signal changed");
+        for line in &trace {
+            assert!(
+                texts.contains(line),
+                "backup {with_backup}: {line:?} not in {texts:#?}"
+            );
+        }
+        if with_backup {
+            assert!(trace.iter().any(|l| l.ends_with("diArcOk = 1  (rule 1)")));
+        } else {
+            // The timed input at 0.25 s (a literal: no arithmetic).
+            assert!(trace.contains(&"0.250 s  diStart = 1  (rule 1)".to_owned()));
+            // WHEN the station's code starts to use doLamp, THEN its row
+            // says so: the program's uses are found again after a change.
+            assert!(!texts.iter().any(|t| t == "SetDO"));
+            h.call(&openstation_app::api::Call::new("rapid.write").with(
+                "text",
+                "MODULE MainModule\n  PROC main()\n    SetDO doLamp, 1;\n  ENDPROC\nENDMODULE\n",
+            ))
+            .unwrap();
+            h.frames(2);
+            assert!(h.texts().iter().any(|t| t == "SetDO"), "{:#?}", h.texts());
+        }
+    }
+    assert_eq!(layouts[0], layouts[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The I/O tab's buttons run the `io.*` commands: Add signals runs
+/// `io.signal.add` with the typed names and the chosen type (one undo step,
+/// in the Command line); the ticked signals get `io.signal.edit` and
+/// `io.signal.delete`, which a scripted input on them refuses until the
+/// button that adds `rules=true` is pressed. The same for a station and an
+/// opened backup.
+#[test]
+fn io_tab_add_signal_button_runs_io_signal_add() {
+    use openstation_app::api::Call;
+    use openstation_app::i18n::{WorkText as W, tw};
+    use openstation_app::io::RowSource;
+
+    let dir = scratch("io-tab-add");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+        }
+        let rows = |h: &Headless| {
+            let s = &h.app.automation.state;
+            s.io.rows(s.cell.as_ref())
+        };
+        let listed_before = rows(&h).len();
+        h.show_io_tab();
+        h.frames(3);
+
+        // WHEN names are typed into the Add field and Add signals clicked
+        // (the type left at its first choice, DI).
+        let field = h.text_centres(tw(W::IoTabNamesHint));
+        assert_eq!(field.len(), 1, "backup {with_backup}");
+        h.click_at(field[0]);
+        h.type_text("diPart, diClamp");
+        assert!(h.click_text(tw(W::IoTabAddSignals)), "backup {with_backup}");
+
+        // THEN io.signal.add ran with them, in the Command line and as one
+        // undo step, and the signals are the station's rows.
+        let add = Call::new("io.signal.add")
+            .with("names", "diPart,diClamp")
+            .with("type", "di")
+            .masked();
+        assert_eq!(
+            h.console_commands().last(),
+            Some(&add),
+            "backup {with_backup}: {}",
+            h.status()
+        );
+        assert_eq!(
+            h.app.automation.state.journal.undo_label(),
+            Some(add.as_str())
+        );
+        let now = rows(&h);
+        assert_eq!(now.len(), listed_before + 2, "backup {with_backup}");
+        for name in ["diPart", "diClamp"] {
+            let r = now.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(r.source, RowSource::Station);
+            assert_eq!(r.type_label, "DI");
+        }
+        // AND the field is empty again (its hint shows).
+        h.frames(1);
+        assert_eq!(h.text_centres(tw(W::IoTabNamesHint)).len(), 1);
+        // AND in the panel's first width the table's first columns show
+        // without scrolling sideways (the value now among them).
+        {
+            use openstation_app::i18n::{CellText as C, tc};
+            for head in [
+                tc(C::IoSignal),
+                tc(C::IoType),
+                tw(W::IoTabStartsAt),
+                tc(C::IoNow),
+            ] {
+                assert!(!h.text_centres(head).is_empty(), "{head} not shown");
+            }
+        }
+
+        // WHEN both are ticked and a start value is typed (Enter).
+        assert!(h.click_text("diPart"), "backup {with_backup}");
+        assert!(h.click_text("diClamp"), "backup {with_backup}");
+        assert!(h.texts().iter().any(|t| t == "2 selected:"));
+        assert!(h.type_into(Headless::io_field("edit_initial"), "1"));
+        // THEN one io.signal.edit set both.
+        let edit = Call::new("io.signal.edit")
+            .with("names", "diPart,diClamp")
+            .with("initial", "1")
+            .masked();
+        assert_eq!(h.console_commands().last(), Some(&edit));
+        assert!(
+            rows(&h)
+                .iter()
+                .filter(|r| r.name.starts_with("di") && r.source == RowSource::Station)
+                .all(|r| r.initial == 1.0)
+        );
+
+        // WHEN a timed input on diPart is added with the At line's fields.
+        assert!(h.type_into(Headless::io_field("at_t"), "1.5"));
+        assert!(h.type_into(Headless::io_field("at_signal"), "diPart"));
+        assert!(h.type_into(Headless::io_field("at_value"), "0"));
+        let at = Call::new("io.at")
+            .with("t", "1.5")
+            .with("signal", "diPart")
+            .with("value", "0")
+            .masked();
+        assert_eq!(h.console_commands().last(), Some(&at));
+        assert_eq!(h.app.automation.state.io.rules.len(), 1);
+
+        // WHEN the ticked signals are deleted: refused (the input uses
+        // diPart), with the refusal shown and a button to delete it too.
+        assert!(h.click_text(tw(W::IoTabDelete)), "backup {with_backup}");
+        let delete = Call::new("io.signal.delete")
+            .with("names", "diPart,diClamp")
+            .masked();
+        assert_eq!(h.console_commands().last(), Some(&delete));
+        assert_eq!(rows(&h).len(), listed_before + 2);
+        let refusal = h.status().to_owned();
+        assert!(refusal.contains("rules=true"), "{refusal}");
+        assert!(h.texts().contains(&refusal));
+        assert!(
+            h.click_text(tw(W::IoTabDeleteWithRules)),
+            "backup {with_backup}"
+        );
+        let with_rules = Call::new("io.signal.delete")
+            .with("names", "diPart,diClamp")
+            .with("rules", "true")
+            .masked();
+        assert_eq!(h.console_commands().last(), Some(&with_rules));
+        assert_eq!(rows(&h).len(), listed_before);
+        assert!(h.app.automation.state.io.rules.is_empty());
+        // AND the refusal is gone from the tab.
+        h.frames(1);
+        assert!(!h.texts().contains(&refusal));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The reaction line, the automatic answer and the scripted inputs' list
+/// run their commands: `io.react` with the chosen occurrence, `io.answer`
+/// from the check box and the seconds field, `io.rule.delete` for the
+/// ticked inputs. A station's answer starts off, a backup's at 0.5 s.
+#[test]
+fn io_tab_reaction_answer_and_rule_delete_run_their_commands() {
+    use openstation_app::api::Call;
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+
+    let dir = scratch("io-tab-react");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+        } else {
+            h.run("io.signal.add names=doTorch type=do").unwrap();
+            h.run("io.signal.add names=diArcOk type=di").unwrap();
+        }
+        let answer = |h: &Headless| {
+            let s = &h.app.automation.state;
+            match &s.cell {
+                Some(c) => c.response_s,
+                None => s.io.answer_s,
+            }
+        };
+        h.show_io_tab();
+        h.frames(3);
+
+        // WHEN the When line is filled in, "from the n-th time on" chosen
+        // with n = 2, and Add reaction clicked.
+        assert!(h.type_into(Headless::io_field("react_when"), "doTorch"));
+        assert!(h.type_into(Headless::io_field("react_becomes"), "1"));
+        assert!(h.type_into(Headless::io_field("react_after"), "0.2"));
+        assert!(h.type_into(Headless::io_field("react_signal"), "diArcOk"));
+        assert!(h.type_into(Headless::io_field("react_value"), "1"));
+        assert!(h.click_text(tw(W::IoTabEvery)), "backup {with_backup}");
+        h.frames(2);
+        let choice = h.text_centres(tw(W::IoTabFromNth));
+        assert!(!choice.is_empty(), "backup {with_backup}: no choice");
+        h.click_at(*choice.last().unwrap());
+        h.frames(1);
+        assert!(h.type_into(Headless::io_field("react_n"), "2"));
+        assert!(h.click_text(tw(W::IoTabAddReact)), "backup {with_backup}");
+        let react = Call::new("io.react")
+            .with("when", "doTorch")
+            .with("becomes", "1")
+            .with("after", "0.2")
+            .with("signal", "diArcOk")
+            .with("value", "1")
+            .with("from", "2")
+            .masked();
+        assert_eq!(
+            h.console_commands().last(),
+            Some(&react),
+            "backup {with_backup}: {}",
+            h.status()
+        );
+        let rules = h.app.automation.state.io.rules.clone();
+        assert_eq!(rules.len(), 1);
+
+        // WHEN the answer's check box is clicked: a station's goes on at
+        // the field's 0.5 s, a backup's goes off.
+        assert_eq!(answer(&h), if with_backup { Some(0.5) } else { None });
+        assert!(h.click_text(tw(W::IoTabAnswerOn)), "backup {with_backup}");
+        let toggled = if with_backup {
+            Call::new("io.answer").with("off", "true")
+        } else {
+            Call::new("io.answer").with("s", "0.5")
+        };
+        assert_eq!(h.console_commands().last(), Some(&toggled.masked()));
+        assert_eq!(answer(&h), if with_backup { None } else { Some(0.5) });
+        // AND seconds typed into its field (Enter) set it on at that time.
+        h.frames(1);
+        assert!(h.type_into(Headless::io_field("answer"), "0.75"));
+        let typed = Call::new("io.answer").with("s", "0.75").masked();
+        assert_eq!(h.console_commands().last(), Some(&typed));
+        assert_eq!(answer(&h), Some(0.75));
+
+        // WHEN the reaction is ticked in the list and deleted.
+        let row = fill(
+            tw(W::IoTabRuleRow),
+            &[
+                &rules[0].id.to_string(),
+                &openstation_app::io::rule_text(&rules[0]),
+            ],
+        );
+        assert!(h.click_text(&row), "backup {with_backup}: {row}");
+        assert!(h.click_text(tw(W::IoTabDeleteRules)));
+        let delete = Call::new("io.rule.delete")
+            .with("ids", rules[0].id.to_string())
+            .masked();
+        assert_eq!(h.console_commands().last(), Some(&delete));
+        assert!(h.app.automation.state.io.rules.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--demo-menu io` (the verification screenshots' scene) sets the I/O of
+/// the demo station, or of a backup opened at the start, up through the
+/// commands, runs it and shows the I/O tab with the run's trace.
+#[test]
+fn io_demo_scene_sets_up_the_tab_through_the_commands() {
+    use openstation_app::i18n::{WorkText as W, tw};
+
+    let dir = scratch("io-demo");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup {
+            demo_menu: Some("io".to_owned()),
+            open: if with_backup {
+                vec![backup.clone()]
+            } else {
+                Vec::new()
+            },
+            ..Startup::default()
+        });
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        assert_eq!(h.app.automation.state.cell.is_some(), with_backup);
+        wait_for_run(&mut h);
+        h.frames(3);
+        let (commands, row, line): (&[&str], &str, &str) = if with_backup {
+            (
+                &[
+                    "io.signal.add names=diDoorClosed type=di initial=1",
+                    "io.react when=doTorch becomes=1 after=0.2 signal=diArcOk value=1",
+                ],
+                "diDoorClosed",
+                "diArcOk = 1  (rule 1)",
+            )
+        } else {
+            (
+                &[
+                    "io.signal.add names=doGripper type=do",
+                    "io.signal.add names=diPartPresent type=di",
+                    "io.at t=0.5 signal=diPartPresent value=1",
+                    "io.answer s=0.3",
+                ],
+                "doGripper",
+                "0.500 s  diPartPresent = 1  (rule 1)",
+            )
+        };
+        let ran = h.console_commands();
+        for c in commands {
+            assert!(ran.iter().any(|l| l == c), "{c} not in {ran:?}");
+        }
+        let texts = h.texts();
+        assert!(texts.contains(&tw(W::IoTabSignals).to_uppercase()));
+        assert!(texts.iter().any(|t| t == row), "{texts:#?}");
+        assert!(
+            texts.iter().any(|t| t.ends_with(line)),
+            "backup {with_backup}: {line} not in {texts:#?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The automatic answer has one editor, the I/O tab: the Run tab shows it
+/// and leads there, and drawing the Run tab never writes it back (a
+/// backup's Run tab once kept its own copy, which overwrote the I/O tab's
+/// change and its undo). The same for a station and an opened backup.
+#[test]
+fn io_tab_answer_holds_when_the_run_tab_is_shown() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+
+    let dir = scratch("io-tab-answer-run");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+        }
+        let answer = |h: &Headless| {
+            let s = &h.app.automation.state;
+            match &s.cell {
+                Some(c) => c.response_s,
+                None => s.io.answer_s,
+            }
+        };
+        let shown_on = |s: f64| fill(tw(W::IoTabAnswerIs), &[&openstation_app::io::fmt_value(s)]);
+        // GIVEN the Run tab drawn once (a backup's Run tab used to cache
+        // the answer when first drawn).
+        h.show_run_tab();
+        h.frames(3);
+
+        // WHEN 0.75 s is typed into the I/O tab's answer field.
+        h.show_io_tab();
+        h.frames(3);
+        assert!(h.type_into(Headless::io_field("answer"), "0.75"));
+        assert_eq!(answer(&h), Some(0.75), "backup {with_backup}");
+        // AND the Run tab is shown for a few frames.
+        h.show_run_tab();
+        h.frames(5);
+        // THEN the answer holds, and the Run tab says so.
+        assert_eq!(answer(&h), Some(0.75), "backup {with_backup}");
+        assert!(
+            h.texts().contains(&shown_on(0.75)),
+            "backup {with_backup}: {:#?}",
+            h.texts()
+        );
+
+        // WHEN the answer is turned off in the I/O tab and the Run tab shown.
+        h.show_io_tab();
+        h.frames(2);
+        assert!(h.click_text(tw(W::IoTabAnswerOn)), "backup {with_backup}");
+        assert_eq!(answer(&h), None, "backup {with_backup}");
+        h.show_run_tab();
+        h.frames(5);
+        // THEN it stays off.
+        assert_eq!(answer(&h), None, "backup {with_backup}");
+        assert!(
+            h.texts().iter().any(|t| t == tw(W::IoTabAnswerOff)),
+            "backup {with_backup}"
+        );
+
+        // WHEN that is undone with the Run tab shown.
+        h.run("undo").unwrap();
+        h.frames(5);
+        // THEN the undone value holds.
+        assert_eq!(answer(&h), Some(0.75), "backup {with_backup}");
+
+        // WHEN the Run tab's Change in I/O is clicked, THEN the I/O tab
+        // shows, with the answer's card.
+        assert!(
+            h.click_text(tw(W::IoTabAnswerChange)),
+            "backup {with_backup}"
+        );
+        h.frames(2);
+        assert!(
+            h.texts().contains(&tw(W::IoTabAnswerTitle).to_uppercase()),
+            "backup {with_backup}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The ticked signals' line: Change type runs `io.signal.edit type=`, and
+/// when every ticked signal is the station's own analog (or group) signal
+/// the line offers its limits (or its width), each through
+/// `io.signal.edit`. The same for a station and an opened backup.
+#[test]
+fn io_tab_ticked_signals_get_type_limits_and_width() {
+    use openstation_app::api::Call;
+    use openstation_app::i18n::{WorkText as W, tw};
+
+    let dir = scratch("io-tab-limits");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        h.set_right_dock_width(620.0);
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+        }
+        // GIVEN an analog input added without limits.
+        h.run("io.signal.add names=aiPressure type=ai").unwrap();
+        let row = |h: &Headless| {
+            let s = &h.app.automation.state;
+            s.io.rows(s.cell.as_ref())
+                .into_iter()
+                .find(|r| r.name == "aiPressure")
+                .unwrap()
+        };
+        assert_eq!((row(&h).min, row(&h).max), (None, None));
+        h.show_io_tab();
+        h.frames(3);
+        // No limits offered before it is ticked.
+        assert!(!h.type_into(Headless::io_field("edit_min"), "0"));
+
+        // WHEN it is ticked and its limits typed (Enter in each field).
+        assert!(h.click_text("aiPressure"), "backup {with_backup}");
+        assert!(h.type_into(Headless::io_field("edit_min"), "0"));
+        assert!(h.type_into(Headless::io_field("edit_max"), "10"));
+        // THEN io.signal.edit set them.
+        let limits = Call::new("io.signal.edit")
+            .with("names", "aiPressure")
+            .with("min", "0")
+            .with("max", "10")
+            .masked();
+        assert_eq!(
+            h.console_commands().last(),
+            Some(&limits),
+            "backup {with_backup}: {}",
+            h.status()
+        );
+        assert_eq!((row(&h).min, row(&h).max), (Some(0.0), Some(10.0)));
+        // AND no width is offered for an analog signal.
+        assert!(!h.type_into(Headless::io_field("edit_bits"), "8"));
+
+        // WHEN GI is chosen in the line's type choice and Change type
+        // clicked (the line's choice is the DI just left of Change type).
+        let change = h.text_centres(tw(W::IoTabChangeType));
+        assert_eq!(change.len(), 1, "backup {with_backup}");
+        let choice = h
+            .text_centres("DI")
+            .into_iter()
+            .filter(|p| (p.y - change[0].y).abs() < 4.0 && p.x < change[0].x)
+            .max_by(|a, b| a.x.total_cmp(&b.x));
+        let Some(choice) = choice else {
+            panic!("backup {with_backup}: no type choice beside Change type");
+        };
+        h.click_at(choice);
+        h.frames(2);
+        let gi = h.text_centres("GI");
+        assert!(!gi.is_empty(), "backup {with_backup}: no GI choice");
+        h.click_at(*gi.last().unwrap());
+        h.frames(1);
+        assert!(h.click_text(tw(W::IoTabChangeType)), "backup {with_backup}");
+        let retype = Call::new("io.signal.edit")
+            .with("names", "aiPressure")
+            .with("type", "gi")
+            .masked();
+        assert_eq!(
+            h.console_commands().last(),
+            Some(&retype),
+            "backup {with_backup}: {}",
+            h.status()
+        );
+        assert_eq!(row(&h).type_label, "GI", "backup {with_backup}");
+
+        // THEN the line offers a width, not limits; a width typed is set.
+        h.frames(1);
+        assert!(!h.type_into(Headless::io_field("edit_min"), "0"));
+        assert!(h.type_into(Headless::io_field("edit_bits"), "8"));
+        let width = Call::new("io.signal.edit")
+            .with("names", "aiPressure")
+            .with("bits", "8")
+            .masked();
+        assert_eq!(
+            h.console_commands().last(),
+            Some(&width),
+            "backup {with_backup}: {}",
+            h.status()
+        );
+        assert_eq!(row(&h).bits, Some(8), "backup {with_backup}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ticks and a refusal belong to what was open: another station or a
+/// backup opened shows its I/O tab afresh, so its scripted input 1 is not
+/// ticked because the last one's input 1 was.
+#[test]
+fn io_tab_starts_afresh_when_another_source_opens() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+
+    let dir = scratch("io-tab-afresh");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+    h.frames(2);
+    // GIVEN a station whose input 1 and signal diA are ticked, and whose
+    // delete of diA was refused (input 1 uses it).
+    h.run("io.signal.add names=diA type=di").unwrap();
+    h.run("io.at t=1 signal=diA value=1").unwrap();
+    h.show_io_tab();
+    h.frames(3);
+    let rule_row = |h: &Headless| {
+        let r = h.app.automation.state.io.rules[0].clone();
+        fill(
+            tw(W::IoTabRuleRow),
+            &[&r.id.to_string(), &openstation_app::io::rule_text(&r)],
+        )
+    };
+    assert!(h.click_text(&rule_row(&h)));
+    assert!(h.click_text("diA"));
+    assert!(h.click_text(tw(W::IoTabDelete)));
+    let refusal = h.status().to_owned();
+    assert!(h.texts().contains(&refusal), "{refusal}");
+
+    // WHEN a backup is opened and given its own input 1.
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    h.run("io.at t=1 signal=diArcOk value=1").unwrap();
+    assert_eq!(h.app.automation.state.io.rules[0].id, 1);
+    h.show_io_tab();
+    h.frames(3);
+    // THEN the old refusal is gone, and Delete selected inputs does
+    // nothing: nothing is ticked in this backup.
+    assert!(!h.texts().contains(&refusal));
+    assert!(!h.texts().iter().any(|t| t == tw(W::IoTabDeleteWithRules)));
+    assert!(h.click_text(tw(W::IoTabDeleteRules)));
+    assert_eq!(h.app.automation.state.io.rules.len(), 1);
+    // AND ticking it deletes it, as before.
+    assert!(h.click_text(&rule_row(&h)));
+    assert!(h.click_text(tw(W::IoTabDeleteRules)));
+    assert!(h.app.automation.state.io.rules.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The station's signal uses are found again after any change of its
+/// RAPID text, also one that keeps the text's length and makes no undo
+/// step (as typing in the code editor does).
+#[test]
+fn io_tab_finds_uses_again_after_a_same_length_code_edit() {
+    use openstation_app::i18n::{WorkText as W, tw};
+
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+    h.set_right_dock_width(620.0);
+    h.frames(2);
+    // GIVEN a station that lists doLamp, whose code sets it.
+    h.run("io.signal.add names=doLamp type=do").unwrap();
+    let code = "MODULE MainModule\n  PROC main()\n    SetDO doLamp, 1;\n  ENDPROC\nENDMODULE\n";
+    h.call(&openstation_app::api::Call::new("rapid.write").with("text", code))
+        .unwrap();
+    h.show_io_tab();
+    h.frames(3);
+    assert!(h.texts().iter().any(|t| t == "SetDO"), "{:#?}", h.texts());
+    assert!(!h.texts().iter().any(|t| t == "doLmap"));
+    let generation = h.app.automation.state.journal.generation();
+
+    // WHEN the code is changed to set doLmap: the same length, no undo step.
+    let rapid = h.app.automation.state.rapid.as_mut().unwrap();
+    let before = rapid.text.len();
+    rapid.text = rapid.text.replace("doLamp", "doLmap");
+    assert_eq!(rapid.text.len(), before);
+    assert_eq!(h.app.automation.state.journal.generation(), generation);
+    h.frames(2);
+
+    // THEN doLmap shows as a signal the list does not have, and doLamp is
+    // no longer used.
+    let texts = h.texts();
+    assert!(texts.iter().any(|t| t == "doLmap"), "{texts:#?}");
+    assert!(
+        texts.iter().any(|t| t == tw(W::IoTabNotListed)),
+        "{texts:#?}"
+    );
+}
