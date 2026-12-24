@@ -1499,6 +1499,43 @@ mod tests {
     use crate::parser::parse_module;
     use program_ir::text::module_to_text;
 
+    /// The required-parameter lists lowering uses (rev J, decisions.md) and
+    /// the generated RobotWare 6 table (rev AC Syntax blocks) name the same
+    /// parameters in the same order for every instruction lowering knows
+    /// (M5-b1: the palette's forms and lowering must not disagree).
+    #[test]
+    fn move_params_agree_with_lowering() {
+        use super::{
+            MOVE_PARAMS, MOVEABSJ_PARAMS, MOVEC_PARAMS, SIGNAL_PARAMS, WAIT_SIGNAL_PARAMS,
+            WAIT_TIME_PARAMS,
+        };
+        use crate::target::{BuiltinKind, rw6_signature};
+        let lists: [(&[&str], &[&str]); 6] = [
+            (MOVE_PARAMS, &["MoveJ", "MoveL"]),
+            (MOVEC_PARAMS, &["MoveC"]),
+            (MOVEABSJ_PARAMS, &["MoveAbsJ"]),
+            (SIGNAL_PARAMS, &["Set", "Reset", "InvertDO"]),
+            (WAIT_SIGNAL_PARAMS, &["WaitDI", "WaitDO"]),
+            (WAIT_TIME_PARAMS, &["WaitTime"]),
+        ];
+        let mut checked = 0;
+        for (list, names) in lists {
+            for name in names {
+                let sig = rw6_signature(name, BuiltinKind::Instruction)
+                    .unwrap_or_else(|| panic!("{name}: no row"));
+                let required: Vec<&str> = sig
+                    .params
+                    .iter()
+                    .filter(|p| !p.optional)
+                    .map(|p| p.name)
+                    .collect();
+                assert_eq!(required, list, "{name}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 10);
+    }
+
     /// Parse (asserting success), then lower.
     fn lower_src(source: &str) -> LowerOutcome {
         let parsed = parse_module(source);

@@ -57,6 +57,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+pub mod palette;
 mod rw6_catalog;
 mod rw6_signatures;
 
