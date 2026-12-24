@@ -375,7 +375,11 @@ impl OpenStationApp {
     pub(super) fn sync_to_rapid_asked(&mut self) {
         use crate::workflow::RapidStatus;
         let state = &self.automation.state;
-        if state.cell.is_none() && state.rapid_status() == RapidStatus::CodeEdited {
+        // A station that runs its code as written: writing the code again
+        // from the paths would lose what they cannot hold, so it asks too.
+        let runs_code =
+            state.program.runs == crate::program::RunsFrom::Code && state.rapid.is_some();
+        if state.cell.is_none() && (runs_code || state.rapid_status() == RapidStatus::CodeEdited) {
             self.code.sync_ask = Some(SyncAsk::ToRapid);
             return;
         }
@@ -420,6 +424,11 @@ impl OpenStationApp {
             return;
         };
         let text = match ask {
+            SyncAsk::ToRapid
+                if self.automation.state.program.runs == crate::program::RunsFrom::Code =>
+            {
+                tw(W::SyncAskRunsCode)
+            }
             SyncAsk::ToRapid => tw(W::SyncAskCodeEdited),
             SyncAsk::ToStation => tw(W::SyncAskStationChanged),
         };

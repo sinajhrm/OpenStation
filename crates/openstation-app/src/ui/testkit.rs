@@ -73,6 +73,18 @@ pub struct Headless {
     /// Files dropped on the window with the next frame
     /// ([`Headless::drop_files`]).
     drops: Vec<egui::DroppedFileHandle>,
+    /// The widgets the last frame laid out, as a screen reader is told of
+    /// them, when that frame asked for them ([`Headless::checkbox`]).
+    access: Option<egui::accesskit::TreeUpdate>,
+}
+
+/// A check box as the window laid it out ([`Headless::checkbox`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckState {
+    /// It shows a tick.
+    pub ticked: bool,
+    /// It can be clicked (not greyed out).
+    pub enabled: bool,
 }
 
 /// A file dropped by a test: its path, read when egui asks.
@@ -114,6 +126,7 @@ impl Headless {
             size: SIZE,
             events: Vec::new(),
             drops: Vec::new(),
+            access: None,
         }
     }
 
@@ -259,6 +272,31 @@ impl Headless {
         true
     }
 
+    /// The check box labelled exactly `label` as the window lays it out in
+    /// one more frame: whether it is ticked and whether it can be clicked
+    /// (egui's own account of the widget, the one a screen reader gets).
+    /// None when no check box, or more than one, has that label.
+    pub fn checkbox(&mut self, label: &str) -> Option<CheckState> {
+        use egui::accesskit::{Role, Toggled};
+        self.ctx.enable_accesskit();
+        self.frame_with(Vec::new());
+        self.ctx.disable_accesskit();
+        let update = self.access.take()?;
+        let found: Vec<CheckState> = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some(label))
+            .map(|(_, n)| CheckState {
+                ticked: n.toggled() == Some(Toggled::True),
+                enabled: !n.is_disabled(),
+            })
+            .collect();
+        match found[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
     /// The id of the Controller card's RobotWare field (a station's; a
     /// backup's RobotWare is shown, not edited), for
     /// [`Headless::type_into`].
@@ -322,6 +360,7 @@ impl Headless {
         });
         // No painter takes the font and image uploads here.
         out.textures_delta.clear();
+        self.access = out.platform_output.accesskit_update.take();
         self.shapes = out.shapes;
         self.t += FRAME_S;
     }

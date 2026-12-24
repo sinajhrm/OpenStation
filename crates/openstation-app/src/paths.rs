@@ -109,6 +109,36 @@ impl AppState {
         Ok(true)
     }
 
+    /// Choose which text the station's runs and builds use: its RAPID
+    /// code as written, or the text its paths generate
+    /// ([`crate::program::station_source`]). One undo step; the choice it
+    /// already has records nothing. Returns whether it changed. A station
+    /// may choose its code before it has any: a run then says what to do.
+    ///
+    /// # Errors
+    /// A sentence when a backup is open and the paths are asked for: a
+    /// backup always runs its own code.
+    pub fn set_runs_from(&mut self, runs: crate::program::RunsFrom) -> Result<bool, String> {
+        use crate::program::RunsFrom;
+        if self.cell.is_some() {
+            return match runs {
+                RunsFrom::Code => Ok(false),
+                RunsFrom::Paths => Err(tw(W::RunsCodeFromBackupPaths).to_owned()),
+            };
+        }
+        if self.program.runs == runs {
+            return Ok(false);
+        }
+        let before = self.program.clone();
+        self.program.runs = runs;
+        let label = match runs {
+            RunsFrom::Code => tw(W::JournalRunsCode),
+            RunsFrom::Paths => tw(W::JournalRunsPaths),
+        };
+        self.record_program(before, label.to_owned());
+        Ok(true)
+    }
+
     /// A name no station object, target or path uses (case-insensitive,
     /// as RAPID compares names): `base_10`, `base_20`, …
     #[must_use]

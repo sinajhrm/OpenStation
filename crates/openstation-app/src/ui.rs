@@ -1343,6 +1343,11 @@ impl OpenStationApp {
     fn program_rapid_tab(&mut self, ui: &mut egui::Ui) {
         use crate::i18n::{WorkText as W, tw};
         let robotware = self.automation.state.program.robotware.clone();
+        // Which text Simulate runs: through the engine (`program.runs`).
+        let runs_code = self.automation.state.program.runs == program::RunsFrom::Code;
+        if let Some(runs) = programming::runs_code_row(ui, runs_code, false) {
+            let _ = self.run_call(&crate::api::Call::new("program.runs").with("from", runs.word()));
+        }
         let status = self.automation.state.rapid_status();
         programming::rapid_status_line(ui, status);
         let mut sync = false;
@@ -1520,48 +1525,30 @@ impl OpenStationApp {
     fn run_station_simulation(&mut self, check: bool) {
         self.build_failure = None;
         crate::diag::log_run_start("main");
+        // The one station run (`program::run_station`), as `simulate` and
+        // a hosted controller have it: the text the station runs (its
+        // paths' or its code as written), its robot's joints now, its I/O.
+        let cfg = program::RunConfig::default();
         // Verification runs simulate at once (the screenshot shows it).
         if self.smoke != SmokeMode::Off {
-            let result = {
-                let state = &self.automation.state;
-                match state.robot.as_ref() {
-                    Some(robot) => program::simulate_with(
-                        &state.station,
-                        robot,
-                        &state.program,
-                        &program::RunControls {
-                            io: state.io.setup_for_run(None),
-                            ..program::RunControls::default()
-                        },
-                    ),
-                    None => Err(program::SimError::Program(program::ProgramError::NoRobot)),
-                }
-            };
+            let result = program::run_station(
+                &self.automation.state,
+                &cfg,
+                &program::RunControls::default(),
+            );
             self.finish_simulation(result, check);
             return;
         }
-        // The RAPID is written here (quick); building and running it go to
-        // the background with the robot time reached and Cancel.
-        let state = &self.automation.state;
-        let prepared = match state.robot.as_ref() {
-            Some(robot) => program::generate_source(&state.station, Some(robot), &state.program)
-                .map(|source| {
-                    (
-                        robot.model.clone(),
-                        state
-                            .station
-                            .world_pose(robot.base)
-                            .unwrap_or(station_model::scene::Pose::IDENTITY),
-                        robot.joints,
-                        source,
-                        state.program.robotware.clone(),
-                        state.io.setup_for_run(None),
-                    )
-                })
-                .map_err(program::SimError::Program),
-            None => Err(program::SimError::Program(program::ProgramError::NoRobot)),
+        // Made ready here (the text written, quick); building and running it
+        // go to the background with the robot time reached and Cancel.
+        let ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let controls = program::RunControls {
+            stop: Some(std::sync::Arc::clone(&stop)),
+            progress_ms: Some(std::sync::Arc::clone(&ms)),
+            ..program::RunControls::default()
         };
-        let (model, base, joints, source, robotware, io) = match prepared {
+        let prepared = match program::prepare_station_run(&self.automation.state, &cfg, &controls) {
             Ok(p) => p,
             Err(e) => {
                 self.finish_simulation(Err(e), check);
@@ -1573,8 +1560,6 @@ impl OpenStationApp {
             &[&"main"],
         );
         self.spawn_task(label, false, move |progress| {
-            let ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             // The task's Cancel stops the run; its bar shows the robot time.
             let watch = {
                 let (ms, stop, progress) = (
@@ -1595,13 +1580,7 @@ impl OpenStationApp {
                     }
                 })
             };
-            let controls = program::RunControls {
-                stop: Some(std::sync::Arc::clone(&stop)),
-                progress_ms: Some(ms),
-                io,
-            };
-            let result =
-                program::run_source(&model, base, joints, source, &robotware, "main", &controls);
+            let result = prepared.run();
             let cancelled = progress.cancelled();
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = watch.join();

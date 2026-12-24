@@ -559,9 +559,10 @@ fn sc_station() -> AppAutomation {
 /// Run the station's RAPID code with the station's I/O, as the window's
 /// RAPID tab runs it, and keep the run as the last simulation.
 ///
-/// A station's `simulate` runs the code its paths generate; running the
-/// RAPID code itself through `simulate` comes with the code-run stations
-/// of M4-d1a (docs/decisions.md, package M4-a3a).
+/// A station's `simulate` runs the code its paths generate unless the
+/// station is set to run its code (`program.runs from=code`,
+/// docs/decisions.md, package M4-d1a); this helper runs the code as the
+/// RAPID tab's own button does (docs/decisions.md, package M4-a3a).
 fn run_station_code(app: &mut AppAutomation) -> &RunReport {
     let state = &app.state;
     let robot = state.robot.as_ref().unwrap();

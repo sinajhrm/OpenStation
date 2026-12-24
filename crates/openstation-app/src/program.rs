@@ -409,6 +409,45 @@ pub struct Program {
     /// speed in tenths of mm/s (exact, comparable). Declared when a move
     /// uses them; the predefined `vN` need none.
     pub speeds: BTreeMap<String, u32>,
+    /// Which text a run of the station runs: the one its paths generate,
+    /// or its RAPID code as written ([`station_source`]).
+    pub runs: RunsFrom,
+}
+
+/// Which text a station's runs and builds use ([`station_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RunsFrom {
+    /// The text the paths generate ([`generate_source`]): what a station
+    /// has always run.
+    #[default]
+    Paths,
+    /// The station's RAPID code as written (`AppState::rapid`), with
+    /// everything the paths cannot hold: I/O, waits, error handlers,
+    /// interrupts, routines that are not paths.
+    Code,
+}
+
+impl RunsFrom {
+    /// The word `program.runs from=` takes and the station file writes.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Paths => "paths",
+            Self::Code => "code",
+        }
+    }
+
+    /// The value of a word of [`RunsFrom::word`] (any case).
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        if word.eq_ignore_ascii_case("paths") {
+            Some(Self::Paths)
+        } else if word.eq_ignore_ascii_case("code") {
+            Some(Self::Code)
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for Program {
@@ -421,6 +460,7 @@ impl Default for Program {
             paths: Vec::new(),
             confs: BTreeMap::new(),
             speeds: BTreeMap::new(),
+            runs: RunsFrom::Paths,
         }
     }
 }
@@ -581,6 +621,9 @@ pub enum ProgramError {
     RecursiveCall(String),
     /// A speed the program declares cannot be written (why).
     BadSpeed(String),
+    /// The station runs its RAPID code as written ([`RunsFrom::Code`]) and
+    /// has no code.
+    NoCode,
 }
 
 impl std::fmt::Display for ProgramError {
@@ -609,6 +652,12 @@ impl std::fmt::Display for ProgramError {
             Self::UnknownPath(name) => write!(f, "there is no path called '{name}'"),
             Self::BadTool(why) => write!(f, "the robot's tool: {why}"),
             Self::BadSpeed(why) => write!(f, "a speed of the program: {why}"),
+            Self::NoCode => write!(
+                f,
+                "the station runs its RAPID code as written, and it has no code yet — write \
+                 it (rapid.write, or Synchronize to RAPID), or run the paths again \
+                 (program.runs from=paths)"
+            ),
             Self::RecursiveCall(chain) => write!(
                 f,
                 "{chain}: the path would run itself again without end — remove one of \
@@ -734,7 +783,9 @@ impl std::fmt::Display for SimError {
                     .iter()
                     .filter(|d| d.severity == Severity::Error)
                     .count();
-                write!(f, "the generated RAPID does not build ({errors} error(s))")
+                // The generated text, or code as written (a station that
+                // runs its code, the RAPID tab's own run).
+                write!(f, "the program's RAPID does not build ({errors} error(s))")
             }
         }
     }
@@ -1180,6 +1231,34 @@ pub fn build(
     build_source(source, &program.robotware)
 }
 
+/// The RAPID text a station runs and builds: its code as written when it
+/// runs from code ([`RunsFrom::Code`]), else the text its paths generate.
+/// Every station run (the window's, `simulate`, the controller the
+/// `controller.*` commands host) and `program.check` take it from here.
+///
+/// # Errors
+/// [`ProgramError::NoCode`] for a station that runs its code and has none;
+/// otherwise what [`generate_source`] refuses.
+pub fn station_source(state: &crate::state::AppState) -> Result<String, ProgramError> {
+    match state.program.runs {
+        RunsFrom::Code => state
+            .rapid
+            .as_ref()
+            .map(|c| c.text.clone())
+            .ok_or(ProgramError::NoCode),
+        RunsFrom::Paths => generate_source(&state.station, state.robot.as_ref(), &state.program),
+    }
+}
+
+/// Build what the station runs ([`station_source`]) for its RobotWare:
+/// what `program.check` reports on a station.
+///
+/// # Errors
+/// As [`station_source`], and [`ProgramError::BadRobotWare`].
+pub fn build_station(state: &crate::state::AppState) -> Result<BuildResult, ProgramError> {
+    build_source(station_source(state)?, &state.program.robotware)
+}
+
 /// Build RAPID text and run it on the virtual controller (entry `main`),
 /// starting from the robot's current joints.
 ///
@@ -1306,16 +1385,57 @@ pub fn run_options(
     }
 }
 
-/// [`run_options`] for the station of `state`: its robot's base and
-/// joints now, and the station's simulated I/O
-/// ([`crate::io::IoModel::setup_for_run`], whatever `controls.io` holds).
-/// A station without a robot gives the identity base and zero joints;
-/// whoever runs it refuses such a station first.
+/// How a station's program is run: the one configuration of
+/// [`run_station`], and of the controller that hosts the program
+/// ([`crate::vcbuild::station_program`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunConfig {
+    /// The routine to run: `main`, or one of the paths (of a station that
+    /// runs its code, any routine of the code).
+    pub entry: String,
+    /// The speed override in percent, 1 to 100 (a value outside is taken
+    /// as the nearer end).
+    pub speed_pct: u8,
+    /// The trajectory's sampling period (s). The window never changes it:
+    /// it shows the run between samples ([`joints_at`]).
+    pub sample_dt: f64,
+}
+
+impl Default for RunConfig {
+    /// `main` at 100 %, sampled as the engine samples by default.
+    fn default() -> Self {
+        Self {
+            entry: "main".to_owned(),
+            speed_pct: 100,
+            sample_dt: ExecOptions::default().sample_dt,
+        }
+    }
+}
+
+impl RunConfig {
+    /// `entry` at `speed_pct`, sampled as by default.
+    #[must_use]
+    pub fn new(entry: &str, speed_pct: u8) -> Self {
+        Self {
+            entry: entry.to_owned(),
+            speed_pct,
+            ..Self::default()
+        }
+    }
+}
+
+/// The options of a run of the station of `state` with `cfg`: its robot's
+/// base and joints now (every run starts where the robot stands), the
+/// station's simulated I/O ([`crate::io::IoModel::setup_for_run`],
+/// whatever `controls.io` holds), the entry, the override and the sampling
+/// of `cfg`. The one place a station run's options are made: [`run_station`]
+/// and the controller that hosts the program take them from here. A
+/// station without a robot gives the identity base and zero joints; whoever
+/// runs it refuses such a station first.
 #[must_use]
-pub fn station_run_options(
+pub fn station_options(
     state: &crate::state::AppState,
-    entry: &str,
-    speed_pct: u8,
+    cfg: &RunConfig,
     controls: &RunControls,
 ) -> ExecOptions {
     let (base_pose, start_joints) = state
@@ -1331,7 +1451,146 @@ pub fn station_run_options(
         io: state.io.setup_for_run(None),
         ..controls.clone()
     };
-    run_options(base_pose, start_joints, entry, speed_pct, &controls)
+    ExecOptions {
+        sample_dt: cfg.sample_dt,
+        ..run_options(
+            base_pose,
+            start_joints,
+            &cfg.entry,
+            cfg.speed_pct,
+            &controls,
+        )
+    }
+}
+
+/// [`station_options`] for `entry` at `speed_pct`, sampled as by default.
+#[must_use]
+pub fn station_run_options(
+    state: &crate::state::AppState,
+    entry: &str,
+    speed_pct: u8,
+    controls: &RunControls,
+) -> ExecOptions {
+    station_options(state, &RunConfig::new(entry, speed_pct), controls)
+}
+
+/// The routine a station run starts with, as the program spells it:
+/// `main`; for a station that runs its paths, a path by its name (it must
+/// exist, and have moves or calls); for a station that runs its code, the
+/// name as given (the build says when the code has no such routine).
+///
+/// # Errors
+/// [`ProgramError::UnknownPath`], [`ProgramError::NoRows`].
+pub fn station_entry(state: &crate::state::AppState, entry: &str) -> Result<String, ProgramError> {
+    if entry.eq_ignore_ascii_case("main") {
+        return Ok("main".to_owned());
+    }
+    if state.program.runs == RunsFrom::Code {
+        return Ok(entry.to_owned());
+    }
+    let program = &state.program;
+    let Some(i) = program.path_index(entry) else {
+        return Err(ProgramError::UnknownPath(entry.to_owned()));
+    };
+    let path = &program.paths[i];
+    if path.rows.is_empty() && path.calls.is_empty() {
+        return Err(ProgramError::NoRows);
+    }
+    Ok(path.name.clone())
+}
+
+/// A station run made ready on the thread that owns the station
+/// ([`prepare_station_run`]): everything it needs owned, so it runs on
+/// another thread ([`StationRun::run`]).
+#[derive(Debug, Clone)]
+pub struct StationRun {
+    model: kine::model::RobotModel,
+    source: String,
+    robotware: String,
+    options: ExecOptions,
+}
+
+impl StationRun {
+    /// The text it runs ([`station_source`]).
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The options it runs with ([`station_options`]).
+    #[must_use]
+    pub fn options(&self) -> &ExecOptions {
+        &self.options
+    }
+
+    /// Build the text and run it.
+    ///
+    /// # Errors
+    /// [`SimError::Build`] when the text does not build; a run that starts
+    /// and then fails returns `Ok` with the failure inside the report.
+    pub fn run(self) -> Result<Simulation, SimError> {
+        run_with_options(&self.model, self.source, &self.robotware, self.options)
+    }
+}
+
+/// Make a run of the station of `state` ready: its robot, the text it runs
+/// ([`station_source`]), the entry ([`station_entry`]) and the options
+/// ([`station_options`]), with `controls` to watch and stop it.
+///
+/// # Errors
+/// [`SimError::Program`]: no robot, no code to run, no such path, or text
+/// that cannot be generated.
+pub fn prepare_station_run(
+    state: &crate::state::AppState,
+    cfg: &RunConfig,
+    controls: &RunControls,
+) -> Result<StationRun, SimError> {
+    let (model, source, options) = station_run_parts(state, cfg, controls)?;
+    Ok(StationRun {
+        model: model.clone(),
+        source,
+        robotware: state.program.robotware.clone(),
+        options,
+    })
+}
+
+/// What a station run needs, its robot borrowed: shared by
+/// [`prepare_station_run`] and [`run_station`].
+fn station_run_parts<'a>(
+    state: &'a crate::state::AppState,
+    cfg: &RunConfig,
+    controls: &RunControls,
+) -> Result<(&'a kine::model::RobotModel, String, ExecOptions), SimError> {
+    let robot = state
+        .robot
+        .as_ref()
+        .ok_or(SimError::Program(ProgramError::NoRobot))?;
+    let entry = station_entry(state, &cfg.entry).map_err(SimError::Program)?;
+    let source = station_source(state).map_err(SimError::Program)?;
+    let cfg = RunConfig {
+        entry,
+        speed_pct: cfg.speed_pct,
+        sample_dt: cfg.sample_dt,
+    };
+    Ok((&robot.model, source, station_options(state, &cfg, controls)))
+}
+
+/// Run the station of `state`: the one way a station's program is run
+/// (docs/decisions.md, package M4-d1a). `simulate` and the automation
+/// hook, the window's Simulate and its run of one path all end here, and
+/// the controller that hosts the program is built from the same text and
+/// options, so a run gives the same execution log whichever way it is
+/// started.
+///
+/// # Errors
+/// As [`prepare_station_run`] and [`StationRun::run`].
+pub fn run_station(
+    state: &crate::state::AppState,
+    cfg: &RunConfig,
+    controls: &RunControls,
+) -> Result<Simulation, SimError> {
+    let (model, source, options) = station_run_parts(state, cfg, controls)?;
+    run_with_options(model, source, &state.program.robotware, options)
 }
 
 /// Build RAPID text and run it with `opts` as they are (from
@@ -2085,5 +2344,197 @@ mod tests {
             decl.starts_with("CONST robtarget Target_10 := [[50, 50, 0], [0, 1, 0, 0],"),
             "{decl}"
         );
+    }
+
+    /// The demo station with its code written from the paths, then given
+    /// a line the paths cannot hold (a signal set at the start of main).
+    fn demo_with_code() -> AppState {
+        let mut state = demo();
+        state.sync_to_rapid().unwrap();
+        let code = state.rapid.as_mut().unwrap();
+        code.text = code
+            .text
+            .replacen("PROC main()\n", "PROC main()\n        Set doCode;\n", 1);
+        assert!(code.text.contains("Set doCode;"), "{}", code.text);
+        state
+    }
+
+    /// Whether a run set `doCode` to 1 from the program.
+    fn set_do_code(sim: &Simulation) -> bool {
+        sim.report.io_trace.iter().any(|e| {
+            e.name == "doCode"
+                && e.value == 1.0
+                && e.source == virtual_controller::io::IoSource::Program
+        })
+    }
+
+    #[test]
+    fn code_station_runs_its_code_not_its_paths() {
+        let mut state = demo_with_code();
+        // Running its paths (the default), the code's line is not run.
+        assert_eq!(state.program.runs, RunsFrom::Paths);
+        let paths = run_station(&state, &RunConfig::default(), &RunControls::default()).unwrap();
+        assert!(paths.report.error.is_none(), "{:?}", paths.report.error);
+        assert!(!set_do_code(&paths), "{:?}", paths.report.io_trace);
+        assert!(!paths.source.contains("doCode"));
+        // Running its code: the signal the paths cannot hold is set, and
+        // the run's text is the code as written.
+        state.program.runs = RunsFrom::Code;
+        let code = run_station(&state, &RunConfig::default(), &RunControls::default()).unwrap();
+        assert!(code.report.error.is_none(), "{:?}", code.report.error);
+        assert!(set_do_code(&code), "{:?}", code.report.io_trace);
+        assert_eq!(code.source, state.rapid.as_ref().unwrap().text);
+        assert_eq!(station_source(&state).unwrap(), code.source);
+        // The same moves either way: the code was written from the paths.
+        assert_eq!(code.report.final_joints, paths.report.final_joints);
+        // `program.check` builds what runs.
+        let built = build_station(&state).unwrap();
+        assert!(built.is_clean(), "{:?}", built.diagnostics);
+        assert!(built.source.contains("Set doCode;"));
+        // A routine of the code runs by its name, as the paths' do.
+        let one = run_station(
+            &state,
+            &RunConfig::new("Path_10", 100),
+            &RunControls::default(),
+        )
+        .unwrap();
+        assert!(one.report.error.is_none(), "{:?}", one.report.error);
+        assert!(!set_do_code(&one), "only main sets it");
+        // A name the code has not: the run says so.
+        let none = run_station(
+            &state,
+            &RunConfig::new("Nowhere", 100),
+            &RunControls::default(),
+        )
+        .unwrap();
+        let err = none.report.error.expect("no such routine");
+        assert!(err.message.contains("Nowhere"), "{}", err.message);
+    }
+
+    #[test]
+    fn code_station_without_code_is_an_error() {
+        let mut state = demo();
+        state.program.runs = RunsFrom::Code;
+        assert!(state.rapid.is_none());
+        assert_eq!(station_source(&state), Err(ProgramError::NoCode));
+        assert_eq!(build_station(&state).unwrap_err(), ProgramError::NoCode);
+        let Err(SimError::Program(ProgramError::NoCode)) =
+            run_station(&state, &RunConfig::default(), &RunControls::default())
+        else {
+            panic!("a station that runs code it has not must not run");
+        };
+        // The sentence says what to do.
+        let said = ProgramError::NoCode.to_string();
+        assert!(said.contains("rapid.write"), "{said}");
+        assert!(said.contains("program.runs from=paths"), "{said}");
+        // The controller cannot be loaded with it either.
+        let Err(host) = crate::vcbuild::station_program(&state, "main", &RunControls::default())
+        else {
+            panic!("the host must refuse a station without code");
+        };
+        assert!(host.contains("no code yet"), "{host}");
+        // Its paths still run once it runs them again.
+        state.program.runs = RunsFrom::Paths;
+        assert!(run_station(&state, &RunConfig::default(), &RunControls::default()).is_ok());
+    }
+
+    #[test]
+    fn simulate_with_and_the_host_builder_use_the_same_source() {
+        use automation_api::{AutomationHook, SimulationRequest};
+        for runs in [RunsFrom::Code, RunsFrom::Paths] {
+            let mut state = demo_with_code();
+            state.program.runs = runs;
+            let source = station_source(&state).unwrap();
+            // The controller the `controller.*` commands host.
+            let hosted =
+                crate::vcbuild::station_program(&state, "main", &RunControls::default()).unwrap();
+            assert_eq!(hosted.source, source, "{runs:?}");
+            // `simulate` through the automation hook.
+            let mut app = crate::hook::AppAutomation::new(state.scratch());
+            app.simulate(&SimulationRequest {
+                entry: "main".to_owned(),
+                timeout_s: 60.0,
+            })
+            .unwrap();
+            let sim = app.last_sim.as_ref().unwrap();
+            assert_eq!(sim.source, source, "{runs:?}");
+            assert_eq!(set_do_code(sim), runs == RunsFrom::Code);
+            // The same options: the run's own and the host's.
+            let prepared =
+                prepare_station_run(&state, &RunConfig::default(), &RunControls::default())
+                    .unwrap();
+            assert_eq!(prepared.source(), source);
+            let (run, host) = (prepared.options(), &hosted.built.options);
+            assert_eq!(run.entry, host.entry);
+            assert_eq!(run.start_joints, host.start_joints);
+            assert_eq!(run.base_pose, host.base_pose);
+            assert_eq!(run.io, host.io);
+            assert_eq!(run.sample_dt.to_bits(), host.sample_dt.to_bits());
+            assert_eq!(run.speed_override.to_bits(), host.speed_override.to_bits());
+            assert_eq!(run.max_exec_records, host.max_exec_records);
+        }
+    }
+
+    #[test]
+    fn run_station_runs_one_path_as_simulate_path_did() {
+        let state = demo();
+        let robot = state.robot.as_ref().unwrap();
+        let before = simulate_path(&state.station, robot, &state.program, "Path_10").unwrap();
+        let now = run_station(
+            &state,
+            &RunConfig::new("path_10", 100),
+            &RunControls::default(),
+        )
+        .unwrap();
+        assert_eq!(now.source, before.source);
+        assert_eq!(now.report.log, before.report.log);
+        assert_eq!(now.report.final_joints, before.report.final_joints);
+        assert_eq!(
+            now.run().map(|r| r.entry.as_str()),
+            Some("Path_10"),
+            "the path's name as the program spells it"
+        );
+        // An unknown path is refused before anything runs.
+        assert!(matches!(
+            run_station(
+                &state,
+                &RunConfig::new("Nowhere", 100),
+                &RunControls::default()
+            ),
+            Err(SimError::Program(ProgramError::UnknownPath(_)))
+        ));
+        // A path with no moves and no calls is no entry: refused before
+        // anything runs, and the hosted controller refuses it with the
+        // same reason (not as a path it cannot find).
+        let mut state = state;
+        state.program.paths.push(ProgramPath::new("Spare_10"));
+        assert!(matches!(
+            run_station(
+                &state,
+                &RunConfig::new("Spare_10", 100),
+                &RunControls::default()
+            ),
+            Err(SimError::Program(ProgramError::NoRows))
+        ));
+        let Err(host) =
+            crate::vcbuild::station_program(&state, "spare_10", &RunControls::default())
+        else {
+            panic!("the host must refuse a path with no moves as its entry");
+        };
+        assert!(host.contains("cannot run 'spare_10'"), "{host}");
+        assert!(host.contains("no moves"), "{host}");
+        let Err(host) = crate::vcbuild::station_program(&state, "Nowhere", &RunControls::default())
+        else {
+            panic!("the host must refuse a path that is not there");
+        };
+        assert!(host.contains("no path named 'Nowhere'"), "{host}");
+        // The configuration's sampling reaches the run.
+        let coarse = RunConfig {
+            sample_dt: 0.1,
+            ..RunConfig::default()
+        };
+        let prepared = prepare_station_run(&state, &coarse, &RunControls::default()).unwrap();
+        assert_eq!(prepared.options().sample_dt.to_bits(), 0.1_f64.to_bits());
+        assert_eq!(RunConfig::default().sample_dt.to_bits(), 0.02_f64.to_bits());
     }
 }

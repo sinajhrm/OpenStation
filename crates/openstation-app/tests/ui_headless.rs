@@ -654,6 +654,83 @@ fn sc_m2_19_a_rapid_check_for_another_robotware_is_not_shown() {
     );
 }
 
+/// The RAPID tab's row "Runs the RAPID code as written" chooses what a
+/// station runs, through the engine (`program.runs`, one undo step); the
+/// window's Simulate then runs the code as written. With a backup open the
+/// same row is there, on and disabled: a backup always runs its code.
+#[test]
+fn the_rapid_tab_chooses_what_a_station_runs() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    use openstation_app::program::RunsFrom;
+    use openstation_app::ui::testkit::CheckState;
+    let row = tw(W::RunsCodeRow);
+    // GIVEN the demo station's code, written and given a line the paths
+    // cannot hold, on the RAPID tab.
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 1600.0));
+    h.app.automation.state.sync_to_rapid().unwrap();
+    if let Some(code) = h.app.automation.state.rapid.as_mut() {
+        code.text = code
+            .text
+            .replacen("PROC main()\n", "PROC main()\n        Set doCode;\n", 1);
+    }
+    h.show_rapid_tab();
+    h.frames(3);
+    assert_eq!(h.app.automation.state.program.runs, RunsFrom::Paths);
+    let clickable = |ticked| CheckState {
+        ticked,
+        enabled: true,
+    };
+    assert_eq!(h.checkbox(row), Some(clickable(false)));
+    // WHEN the row is clicked.
+    assert!(h.click_text(row), "one row: {:#?}", h.texts());
+    // THEN the station runs its code, by the engine's command, and the row
+    // shows it.
+    assert_eq!(h.app.automation.state.program.runs, RunsFrom::Code);
+    assert_eq!(h.checkbox(row), Some(clickable(true)));
+    assert!(
+        h.console_commands()
+            .iter()
+            .any(|c| c == "program.runs from=code"),
+        "{:?}",
+        h.console_commands()
+    );
+    // AND the window's Simulate runs the code as written.
+    h.run("simulate").unwrap();
+    assert!(h.settle());
+    let sim = h.app.automation.last_sim.as_ref().unwrap();
+    assert!(
+        sim.report.io_trace.iter().any(|e| e.name == "doCode"),
+        "{:?}",
+        sim.report.io_trace
+    );
+    // AND one undo takes the choice back.
+    h.run("undo").unwrap();
+    assert_eq!(h.app.automation.state.program.runs, RunsFrom::Paths);
+
+    // GIVEN a backup open: the same row, on and disabled.
+    let dir = scratch("runs-code-row");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    h.frames(2);
+    h.show_backup_text_tab();
+    h.frames(2);
+    assert!(h.texts().iter().any(|t| t == row), "{:#?}", h.texts());
+    let greyed = CheckState {
+        ticked: true,
+        enabled: false,
+    };
+    assert_eq!(h.checkbox(row), Some(greyed));
+    let commands = h.console_commands().len();
+    // WHEN it is clicked, THEN nothing is run and it stays as it was.
+    h.click_text(row);
+    assert_eq!(h.console_commands().len(), commands);
+    assert_eq!(h.checkbox(row), Some(greyed));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The program of SC-M3-13, shared with the engine scenario.
 #[path = "common/singular_moves.rs"]
 #[allow(dead_code)]

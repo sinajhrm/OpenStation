@@ -556,6 +556,12 @@ fn the_windows_own_branches_refuse_and_log_as_the_engine_does() {
         h.type_line_without_waiting("simulate collisions=maybe");
         assert!(h.status().contains("collisions=maybe"), "{what}");
         h.frames(2);
+        // The same for a run whose program may stop with an error (the
+        // engine's run, as one at another speed): nothing runs.
+        h.type_line_without_waiting("simulate allow_failure=maybe");
+        assert!(h.status().contains("allow_failure=maybe"), "{what}");
+        assert!(h.app.automation.last_sim.is_none(), "{what}: it ran");
+        h.frames(2);
         // `open` with a misspelt argument: the engine's sentence.
         h.type_line_without_waiting("open pth=x");
         assert_eq!(
@@ -585,6 +591,8 @@ fn the_windows_own_branches_refuse_and_log_as_the_engine_does() {
             ("WARN  api: simulate (?) failed", 1),
             ("DEBUG api: simulate (collisions)", 1),
             ("WARN  api: simulate (collisions) failed", 1),
+            ("DEBUG api: simulate (allow_failure)", 1),
+            ("WARN  api: simulate (allow_failure) failed", 1),
             ("DEBUG api: open (?)", 1),
             ("WARN  api: open (?) failed", 1),
             ("DEBUG api: ai.ask (text, ?)", 1),
@@ -604,6 +612,37 @@ fn the_windows_own_branches_refuse_and_log_as_the_engine_does() {
             "{what}: a task was started:\n{}",
             since.join("\n")
         );
+
+        // WHEN a run that writes its execution log is typed: the engine's
+        // run, so the file is there when the call returns, and its log
+        // lines once (a station's collision check follows in the
+        // background, as after every run).
+        let start = mark(&format!("log file {what}"));
+        let log = dir.join(format!("{what}.log"));
+        h.type_line_without_waiting(&format!("simulate log=\"{}\"", log.display()));
+        assert!(
+            h.status().contains("log written to"),
+            "{what}: {}",
+            h.status()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            h.app.automation.last_exec_log_text().unwrap(),
+            "{what}"
+        );
+        assert!(h.settle());
+        let since = lines_since(&start);
+        for (want, n) in [
+            ("DEBUG api: simulate (log)", 1),
+            ("WARN  api: simulate (log) failed", 0),
+        ] {
+            assert_eq!(
+                count_ending(&since, want),
+                n,
+                "{what}: {want:?} in\n{}",
+                since.join("\n")
+            );
+        }
 
         // WHEN a menu's command comes while a backup edit runs, THEN it is
         // refused, and logged as the engine logs a refusal: once each.

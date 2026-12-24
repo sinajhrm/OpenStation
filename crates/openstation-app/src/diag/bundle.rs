@@ -206,30 +206,35 @@ fn open_lines(input: &BundleInput<'_>) -> Vec<String> {
             s.station.targets().len(),
             s.program.paths.len(),
         ));
-        rows.push(
-            match crate::program::build(&s.station, s.robot.as_ref(), &s.program) {
-                Ok(b) => {
-                    let errors = b
-                        .diagnostics
-                        .iter()
-                        .filter(|d| d.severity == Severity::Error)
-                        .count();
-                    format!(
-                        "program: {}, {errors} error(s), {} other note(s)",
-                        if b.is_clean() {
-                            "builds"
-                        } else {
-                            "does not build"
-                        },
-                        b.diagnostics.len() - errors
-                    )
-                }
-                // The reason can name things: only that it failed.
-                Err(_) => "program: cannot be written (no robot, or a path the robot \
-                           cannot take)"
-                    .to_owned(),
-            },
-        );
+        // What the station runs (its paths' text, or its code as written),
+        // as every station run and `program.check` build it.
+        let runs = match s.program.runs {
+            crate::program::RunsFrom::Code => "its RAPID code as written",
+            crate::program::RunsFrom::Paths => "the code its paths generate",
+        };
+        rows.push(match crate::program::build_station(s) {
+            Ok(b) => {
+                let errors = b
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .count();
+                format!(
+                    "program: {}, {errors} error(s), {} other note(s); runs {runs}",
+                    if b.is_clean() {
+                        "builds"
+                    } else {
+                        "does not build"
+                    },
+                    b.diagnostics.len() - errors
+                )
+            }
+            // The reason can name things: only that it failed.
+            Err(_) => format!(
+                "program: cannot be written (no robot, a path the robot cannot take, or no \
+                 code yet); runs {runs}"
+            ),
+        });
         names.push((
             "paths",
             s.program.paths.iter().map(|p| p.name.clone()).collect(),
@@ -550,6 +555,45 @@ mod tests {
             log_lines: 400,
             now_ms: T,
         }
+    }
+
+    /// The program row describes what the station runs: for a station that
+    /// runs its code as written, that code's build (M4-d1a), not the text
+    /// its paths generate.
+    #[test]
+    fn bundle_program_row_is_what_the_station_runs() {
+        let program_row = |app: &AppAutomation| {
+            let text = bundle_text(&input(app, None, false), &Logger::with_caps(10, 1024));
+            text.lines()
+                .find(|l| l.starts_with("program: "))
+                .map(str::to_owned)
+                .unwrap_or_else(|| panic!("no program row in\n{text}"))
+        };
+        let mut app = AppAutomation::new(AppState::demo());
+        app.state.sync_to_rapid().unwrap();
+        {
+            let code = app.state.rapid.as_mut().unwrap();
+            code.text = code
+                .text
+                .replacen("PROC main()\n", "PROC main()\n        ) := ;\n", 1);
+        }
+        // The paths' text builds.
+        let row = program_row(&app);
+        assert!(row.starts_with("program: builds, 0 error(s)"), "{row}");
+        assert!(row.ends_with("runs the code its paths generate"), "{row}");
+        // The code as written does not, and the row says so.
+        run(&mut app, None, "program.runs from=code");
+        let row = program_row(&app);
+        assert!(row.starts_with("program: does not build, "), "{row}");
+        assert!(
+            !row.starts_with("program: does not build, 0 error(s)"),
+            "{row}"
+        );
+        assert!(row.ends_with("runs its RAPID code as written"), "{row}");
+        // With no code yet it cannot be written.
+        app.state.rapid = None;
+        let row = program_row(&app);
+        assert!(row.starts_with("program: cannot be written"), "{row}");
     }
 
     #[test]

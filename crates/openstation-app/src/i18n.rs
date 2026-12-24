@@ -1346,6 +1346,14 @@ work_texts! {
     BadRobotWare => "'{}' is not a RobotWare version this build understands (for example 6.10.01).",
     RobotWareFromBackup => "A backup is open: its RobotWare comes from the backup's index and is not changed here.",
     JournalRobotWare => "RobotWare {} to {}",
+    // Which text a station runs (program.runs).
+    RunsCodeRow => "Runs the RAPID code as written",
+    RunsCodeHint => "On: Simulate, the simulate command and the controller run the code on this tab as written, with its I/O, waits, error handlers and routines that are not paths. Off: they run the code the paths generate.",
+    RunsCodeBackup => "A backup always runs its own code.",
+    RunsCodeFromBackupPaths => "A backup always runs its own code: program.runs chooses what a station runs.",
+    JournalRunsCode => "Run the RAPID code as written",
+    JournalRunsPaths => "Run the paths",
+    SyncAskRunsCode => "The station runs this code as written. Synchronize to RAPID would write it again from the station's paths, and whatever the paths cannot hold (I/O, waits, error handlers, routines that are not paths) would be lost. Which one is right?",
     BadNumber => "A number is not a number (or not finite).",
     StatusNewStation => "New station {} with an {}. Make or import parts (Geometry tab), then program paths.",
     // Tabs.

@@ -91,6 +91,18 @@ pub fn always_asks(spec: &Spec) -> bool {
     spec.kind == CmdKind::File
 }
 
+/// A call that names a file in an argument that takes one ([`Kind::File`])
+/// of a command that is not a [`CmdKind::File`] command (`simulate log=`):
+/// it writes or reads that file, so the user is asked as for a File
+/// command, in every mode. Without such an argument the command keeps its
+/// own rule.
+#[must_use]
+pub fn names_files(spec: &Spec, call: &Call) -> bool {
+    spec.params
+        .iter()
+        .any(|p| p.kind == Kind::File && call.get(p.key).is_some_and(|v| !v.trim().is_empty()))
+}
+
 /// A command an AI client is offered that only reads
 /// ([`CmdKind::Read`]): nothing is different after it, so a caller that
 /// may only read can run it.
@@ -212,6 +224,9 @@ fn tool_of(s: &Spec) -> Value {
     let mut desc = format!("{} (OpenStation command `{}`).", s.summary, s.name);
     if always_asks(s) {
         desc.push_str(" It works with files: the user is always asked first.");
+    } else if s.params.iter().any(|p| p.kind == Kind::File) {
+        // `names_files`: the call that gives such an argument asks.
+        desc.push_str(" Given an argument that names a file, the user is always asked first.");
     } else if tried_on_copy(s) {
         desc.push_str(
             " It changes the station (one undo step): tried on a copy first; in the user's Ask \
@@ -443,7 +458,7 @@ pub fn call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next {
     if !missing.is_empty() {
         return deliver(env, tc, missing);
     }
-    if always_asks(spec) {
+    if always_asks(spec) || names_files(spec, &call) {
         return file_command(app, env, tc, call);
     }
     // Reading, a setting, the robot or a run: nothing to try on a copy.
@@ -1504,6 +1519,73 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_writes_files_asks_ai_clients() {
+        // The commands offered to AI clients that are not File commands but
+        // take a file: `simulate` (its log= and report=) and `perf.orbit`
+        // (its out=). The same rule holds for both.
+        let with_files: Vec<&str> = api::specs()
+            .iter()
+            .filter(|s| {
+                !hidden(s.name)
+                    && s.kind != CmdKind::File
+                    && s.params.iter().any(|p| p.kind == Kind::File)
+            })
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(with_files, ["simulate", "perf.orbit"]);
+        let orbit = tc(&tool_name("perf.orbit"), json!({"out": "orbit.json"}));
+        let auto = Env {
+            mode: PermissionMode::Auto,
+            window: true,
+        };
+        let mut app = AppAutomation::new(AppState::demo());
+        assert!(
+            matches!(
+                call(&mut app, &auto, &orbit),
+                Next::Approve(Approval { files: true, .. })
+            ),
+            "perf.orbit out= asks"
+        );
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            let env = Env { mode, window: true };
+            // A run that writes its log or its report waits for the user,
+            // even in Auto, and nothing runs before.
+            for args in [
+                json!({"log": "runs/a.log"}),
+                json!({"report": "runs/a.json"}),
+            ] {
+                let n = call(&mut app, &env, &tc(&tool_name("simulate"), args));
+                assert!(
+                    matches!(n, Next::Approve(Approval { files: true, .. })),
+                    "{mode:?}: {n:?}"
+                );
+            }
+            assert!(app.last_sim.is_none(), "nothing ran");
+            // A run without files keeps the run's own rule: it runs.
+            let n = call(&mut app, &env, &tc(&tool_name("simulate"), json!({})));
+            assert!(matches!(n, Next::Run { .. }), "{mode:?}: {n:?}");
+        }
+        // Plan reports it only.
+        let plan = Env {
+            mode: PermissionMode::Plan,
+            window: true,
+        };
+        let n = call(
+            &mut app,
+            &plan,
+            &tc(&tool_name("simulate"), json!({"log": "runs/a.log"})),
+        );
+        assert!(matches!(n, Next::Reply(ToolReply::Done(_))), "{n:?}");
+        // The tool's description says so.
+        let desc = tool_of(spec("simulate"))["description"].clone();
+        assert!(
+            desc.as_str()
+                .is_some_and(|d| d.contains("names a file, the user is always asked first")),
+            "{desc}"
+        );
+    }
+
+    #[test]
     fn recent_commands_always_ask() {
         // The recent files' paths can name customers or projects: even in
         // Auto an AI client's call waits for the user, and none of them
@@ -2219,6 +2301,7 @@ mod tests {
             (false, vec![], "display.show-only objects=Plate"),
             (false, vec![], "object.delete objects=Plate"),
             (false, vec![], "program.sync"),
+            (false, vec![], "program.runs from=code"),
             (false, vec![], "scale objects=Plate factor=2"),
             (
                 false,

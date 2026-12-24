@@ -53,6 +53,8 @@ pub struct Snapshot {
     /// cfx]`), by target name: `reach.check apply=true` writes them and the
     /// station file keeps them. A backup's are in its module text.
     confs: BTreeMap<String, [i32; 4]>,
+    /// Which text the station runs (`program.runs`).
+    runs: crate::program::RunsFrom,
 }
 
 /// How an object is displayed, in a form that compares and hashes exactly.
@@ -127,6 +129,7 @@ impl Snapshot {
             ),
             io: crate::io::to_json(s),
             robotware: s.program.robotware.clone(),
+            runs: s.program.runs,
             ..Self::default()
         };
         for o in s.station.objects() {
@@ -254,6 +257,7 @@ impl Snapshot {
         self.main.hash(&mut h);
         self.steps.hash(&mut h);
         self.confs.hash(&mut h);
+        self.runs.hash(&mut h);
         h.finish()
     }
 
@@ -325,6 +329,17 @@ impl Snapshot {
             c.rows.push(format!(
                 "the RobotWare the program is checked for changes ({}, now {})",
                 self.robotware, after.robotware
+            ));
+        }
+        if self.runs != after.runs {
+            let what = |r: crate::program::RunsFrom| match r {
+                crate::program::RunsFrom::Code => "its RAPID code as written",
+                crate::program::RunsFrom::Paths => "the code its paths generate",
+            };
+            c.rows.push(format!(
+                "the station runs {} (was {})",
+                what(after.runs),
+                what(self.runs)
             ));
         }
         if self.main != after.main {

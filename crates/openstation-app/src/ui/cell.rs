@@ -2909,6 +2909,11 @@ impl OpenStationApp {
     }
 
     fn cell_text_tab(&mut self, ui: &mut egui::Ui) {
+        if self.automation.state.cell.is_none() {
+            return;
+        }
+        // The station's row, on and disabled: a backup runs its own code.
+        let _ = super::programming::runs_code_row(ui, true, true);
         let Some(cell) = self.automation.state.cell.as_ref() else {
             return;
         };

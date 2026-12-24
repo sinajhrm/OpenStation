@@ -1796,22 +1796,13 @@ impl OpenStationApp {
         // The run's start, as every other window run logs it (its end is
         // logged where the run is kept).
         crate::diag::log_run_start(&name);
-        let result = {
-            let state = &self.automation.state;
-            match state.robot.as_ref() {
-                Some(robot) => program::simulate_path_with(
-                    &state.station,
-                    robot,
-                    &state.program,
-                    &name,
-                    &program::RunControls {
-                        io: state.io.setup_for_run(None),
-                        ..program::RunControls::default()
-                    },
-                ),
-                None => Err(program::SimError::Program(program::ProgramError::NoRobot)),
-            }
-        };
+        // The one station run, from the path's routine (of the text the
+        // station runs: its paths' or its code as written).
+        let result = program::run_station(
+            &self.automation.state,
+            &program::RunConfig::new(&name, 100),
+            &program::RunControls::default(),
+        );
         match result {
             Ok(sim) => self.accept_simulation(sim, super::fill_run_label(&name)),
             Err(e) => {

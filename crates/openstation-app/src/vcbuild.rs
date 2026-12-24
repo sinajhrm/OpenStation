@@ -5,10 +5,11 @@
 //! The virtual controller takes IR only; this module is where the
 //! application's RAPID build and its run options meet it:
 //!
-//! - a station: the text its paths generate, built for the station's
+//! - a station: the text it runs ([`crate::program::station_source`]: its
+//!   paths' text, or its code as written), built for the station's
 //!   RobotWare, with the options of every station run
-//!   ([`crate::program::station_run_options`]): exactly what `simulate`
-//!   runs;
+//!   ([`crate::program::station_options`]): exactly what `simulate` runs
+//!   ([`crate::program::run_station`]);
 //! - a backup: the task as the cell has built it (nothing is built
 //!   again), with the options of the backup's own runs
 //!   ([`crate::imported::ImportedCell::job_with_io`]) and the lines of each
@@ -131,9 +132,7 @@ pub fn open_source_hash(state: &AppState) -> Option<[u8; 32]> {
                 .map(|m| (m.path.as_str(), m.text.as_str())),
         )),
         None => {
-            let source =
-                program::generate_source(&state.station, state.robot.as_ref(), &state.program)
-                    .ok()?;
+            let source = program::station_source(state).ok()?;
             Some(hash_of(std::iter::once(("", source.as_str()))))
         }
     }
@@ -153,10 +152,11 @@ pub fn open_program(state: &AppState, entry: &str) -> Result<HostedProgram, Stri
     }
 }
 
-/// The station's program for a hosted controller: the text its paths
-/// generate (what `simulate` runs), built for the station's RobotWare,
-/// with [`program::station_run_options`] at 100 %. `entry` is `main` or
-/// one of the paths.
+/// The station's program for a hosted controller: the text the station
+/// runs ([`program::station_source`]: its paths' text, or its code as
+/// written; what `simulate` runs), built for the station's RobotWare, with
+/// [`program::station_options`] at 100 %. `entry` is `main` or one of the
+/// paths ([`program::station_entry`]).
 ///
 /// # Errors
 /// A sentence: the station has no robot, no path has the name, or the
@@ -172,20 +172,19 @@ pub fn station_program(
                 .to_owned(),
         );
     };
-    let entry = if entry.eq_ignore_ascii_case("main") {
-        "main".to_owned()
-    } else {
-        match state.program.path_index(entry) {
-            Some(i) => state.program.paths[i].name.clone(),
-            None => {
-                return Err(format!(
-                    "the station's program has no path named '{entry}': its entry is main, and \
-                     each path is a routine of its own"
-                ));
-            }
+    // The entry, the text and the options as `program::run_station` takes
+    // them, so a hosted run is the run `simulate` makes.
+    let entry = match program::station_entry(state, entry) {
+        Ok(entry) => entry,
+        Err(program::ProgramError::UnknownPath(_)) => {
+            return Err(format!(
+                "the station's program has no path named '{entry}': its entry is main, and \
+                 each path is a routine of its own"
+            ));
         }
+        Err(e) => return Err(format!("the station's program cannot run '{entry}': {e}")),
     };
-    let source = program::generate_source(&state.station, Some(robot), &state.program)
+    let source = program::station_source(state)
         .map_err(|e| format!("the station's program cannot be written as RAPID: {e}"))?;
     let built = program::build_source(source, &state.program.robotware)
         .map_err(|e| format!("the station's program cannot be built: {e}"))?;
@@ -202,7 +201,7 @@ pub fn station_program(
             errors.join("; ")
         ));
     };
-    let options = program::station_run_options(state, &entry, 100, controls);
+    let options = program::station_options(state, &program::RunConfig::new(&entry, 100), controls);
     Ok(HostedProgram {
         built: BuiltProgram {
             module: Arc::new(module),

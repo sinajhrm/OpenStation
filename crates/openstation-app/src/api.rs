@@ -1340,4 +1340,322 @@ mod tests {
             }
         }
     }
+
+    /// A fresh, empty folder of this test's own under the system temp
+    /// folder.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-api-{tag}-{}-{}",
+            std::process::id(),
+            mcp::random_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn engine(app: &mut AppAutomation, call: &Call) -> Result<Outcome, ApiError> {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        run(&mut ctx, call)
+    }
+
+    /// What a run's report file holds, against the run kept in `app`.
+    fn assert_report_is_the_run(app: &AppAutomation, report: &std::path::Path, speed: f64) {
+        use crate::jsonio::Json;
+        let sim = app.last_sim.as_ref().unwrap();
+        let doc = crate::jsonio::parse(&std::fs::read_to_string(report).unwrap()).unwrap();
+        assert_eq!(
+            doc.get("format").and_then(Json::str),
+            Some("openstation-run-report")
+        );
+        assert_eq!(doc.get("entry").and_then(Json::str), Some("main"));
+        assert_eq!(doc.get("speed_pct").and_then(Json::num), Some(speed));
+        // Numbers of the same run, written exactly: equal to the bit.
+        assert_eq!(
+            doc.get("cycle_time_s")
+                .and_then(Json::num)
+                .map(f64::to_bits),
+            Some(sim.report.cycle_time_s.to_bits())
+        );
+        let rad: Vec<f64> = doc
+            .get("final_joints_rad")
+            .and_then(Json::arr)
+            .unwrap()
+            .iter()
+            .filter_map(Json::num)
+            .collect();
+        assert_eq!(rad, sim.report.final_joints.to_vec());
+        let deg: Vec<f64> = doc
+            .get("final_joints_deg")
+            .and_then(Json::arr)
+            .unwrap()
+            .iter()
+            .filter_map(Json::num)
+            .collect();
+        assert_eq!(deg.len(), 6);
+        for (d, r) in deg.iter().zip(sim.report.final_joints) {
+            assert!((d - r.to_degrees()).abs() < 1e-12, "{d} {r}");
+        }
+        let io = doc.get("io").and_then(Json::arr).unwrap();
+        assert_eq!(io.len(), sim.report.io_trace.len());
+        for (row, e) in io.iter().zip(&sim.report.io_trace) {
+            assert_eq!(row.get("signal").and_then(Json::str), Some(e.name.as_str()));
+            assert_eq!(row.get("value").and_then(Json::num), Some(e.value));
+            assert_eq!(
+                row.get("t").and_then(Json::num).map(f64::to_bits),
+                Some(e.t.to_bits())
+            );
+            assert_eq!(
+                row.get("source").and_then(Json::str),
+                Some(crate::io::source_word(e.source).as_str())
+            );
+        }
+        let log = app.last_exec_log_text().unwrap();
+        assert_eq!(
+            doc.get("log_sha256").and_then(Json::str),
+            Some(backup::sha256::hex_digest(log.as_bytes()).as_str())
+        );
+        match &sim.report.error {
+            None => assert_eq!(doc.get("error"), Some(&Json::Null)),
+            Some(e) => assert_eq!(
+                doc.get("error").and_then(Json::str),
+                Some(e.message.as_str())
+            ),
+        }
+    }
+
+    #[test]
+    fn simulate_writes_log_and_report_files() {
+        let dir = scratch("simulate-files");
+        // A folder that does not exist yet is made.
+        let log = dir.join("runs").join("demo.log");
+        let report = dir.join("runs").join("demo.json");
+        let mut app = AppAutomation::new(crate::state::AppState::demo());
+        let said = engine(
+            &mut app,
+            &Call::new("simulate")
+                .with("log", log.display().to_string())
+                .with("report", report.display().to_string()),
+        )
+        .unwrap();
+        assert!(said.message.starts_with("ran main: "), "{}", said.message);
+        assert!(said.message.contains("log written to"), "{}", said.message);
+        assert!(
+            said.message.contains("report written to"),
+            "{}",
+            said.message
+        );
+        // The station's run was checked for collisions as always.
+        assert!(app.collisions.is_some());
+        // The log file is the canonical text of the run, byte for byte.
+        let text = std::fs::read(&log).unwrap();
+        assert_eq!(text, app.last_exec_log_text().unwrap().into_bytes());
+        assert!(!text.is_empty());
+        assert_report_is_the_run(&app, &report, 100.0);
+        // At another speed: the report says it, and the files are new.
+        app.state.robot.as_mut().unwrap().joints = [0.0; 6];
+        engine(
+            &mut app,
+            &Call::parse(&format!(
+                "simulate speed=50 collisions=false report=\"{}\"",
+                report.display()
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_report_is_the_run(&app, &report, 50.0);
+        // Without files nothing is written and the sentence is as before.
+        let said = engine(&mut app, &Call::parse("simulate collisions=false").unwrap()).unwrap();
+        assert!(!said.message.contains("written"), "{}", said.message);
+        // A folder that cannot be made: the command fails and says why, and
+        // its error still says how the run went and what the collision
+        // check found (the check ran and is kept).
+        let blocker = dir.join("a-file");
+        std::fs::write(&blocker, "x").unwrap();
+        let bad = blocker.join("run.log");
+        app.collisions = None;
+        app.state.robot.as_mut().unwrap().joints = [0.0; 6];
+        let err = engine(
+            &mut app,
+            &Call::new("simulate").with("log", bad.display().to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("could not be written"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.starts_with("ran main: "), "{}", err.message);
+        assert!(app.collisions.is_some(), "the run was checked");
+        assert!(err.message.contains("collision"), "{}", err.message);
+        // A bad allow_failure= runs nothing.
+        let runs = app
+            .last_sim
+            .as_ref()
+            .map(crate::program::Simulation::run_id);
+        let err = engine(
+            &mut app,
+            &Call::parse("simulate allow_failure=maybe").unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("allow_failure=maybe"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            app.last_sim
+                .as_ref()
+                .map(crate::program::Simulation::run_id),
+            runs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simulate_writes_files_even_when_the_run_fails() {
+        let dir = scratch("simulate-fails");
+        let log = dir.join("fails.log");
+        let report = dir.join("fails.json");
+        // A station that runs its code, which waits for an input nothing
+        // sets: the run stops there with an error, after its first move.
+        let mut app = AppAutomation::new(crate::state::AppState::demo());
+        app.state.sync_to_rapid().unwrap();
+        {
+            let code = app.state.rapid.as_mut().unwrap();
+            code.text = code
+                .text
+                .replacen("ENDPROC", "    WaitDI diNever, 1;\n    ENDPROC", 1);
+        }
+        engine(&mut app, &Call::parse("program.runs from=code").unwrap()).unwrap();
+        let call = Call::new("simulate")
+            .with("log", log.display().to_string())
+            .with("report", report.display().to_string());
+        let err = engine(&mut app, &call).unwrap_err();
+        assert!(
+            err.message.contains("the program failed"),
+            "{}",
+            err.message
+        );
+        // The run is kept and was checked for collisions (the robot moved
+        // until the error), and both files are written.
+        let sim = app.last_sim.as_ref().unwrap();
+        let stopped = sim.report.error.clone().expect("the run stopped");
+        assert!(sim.report.cycle_time_s > 0.0, "it moved first");
+        assert!(app.collisions.is_some());
+        assert!(err.message.contains("report written to"), "{}", err.message);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            app.last_exec_log_text().unwrap()
+        );
+        assert_report_is_the_run(&app, &report, 100.0);
+        // With allow_failure=true the command succeeds and says how the
+        // program stopped; the files are written again.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(&report).unwrap();
+        app.state.robot.as_mut().unwrap().joints = [0.0; 6];
+        let said = engine(&mut app, &call.clone().with("allow_failure", "true")).unwrap();
+        assert!(
+            said.message
+                .starts_with("ran main: the program stopped with "),
+            "{}",
+            said.message
+        );
+        assert!(said.message.contains(&stopped.message), "{}", said.message);
+        assert!(log.exists() && report.exists());
+        assert_report_is_the_run(&app, &report, 100.0);
+        // Allowed, but a file that cannot be written: the command fails, and
+        // its error still says how the program stopped and what the
+        // collision check found.
+        let blocker = dir.join("a-file");
+        std::fs::write(&blocker, "x").unwrap();
+        app.collisions = None;
+        app.state.robot.as_mut().unwrap().joints = [0.0; 6];
+        let err = engine(
+            &mut app,
+            &Call::new("simulate")
+                .with("allow_failure", "true")
+                .with("log", blocker.join("run.log").display().to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            err.message
+                .starts_with("ran main: the program stopped with "),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("could not be written"),
+            "{}",
+            err.message
+        );
+        assert!(app.collisions.is_some(), "the run was checked");
+        assert!(err.message.contains("collision"), "{}", err.message);
+        // A run that cannot start writes nothing, allowed or not.
+        app.state.rapid = None;
+        std::fs::remove_file(&log).unwrap();
+        let err = engine(&mut app, &call.clone().with("allow_failure", "true")).unwrap_err();
+        assert!(err.message.contains("could not start"), "{}", err.message);
+        assert!(err.message.contains("no code yet"), "{}", err.message);
+        assert!(!log.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn program_runs_is_one_undo_step() {
+        use crate::program::RunsFrom;
+        let mut app = AppAutomation::new(crate::state::AppState::demo());
+        assert_eq!(app.state.program.runs, RunsFrom::Paths);
+        let said = engine(&mut app, &Call::parse("program.runs from=CODE").unwrap()).unwrap();
+        assert!(said.message.contains("no code yet"), "{}", said.message);
+        assert_eq!(app.state.program.runs, RunsFrom::Code);
+        assert_eq!(app.state.journal.undo_len(), 1);
+        assert!(app.state.is_dirty());
+        // The same choice again records nothing.
+        engine(&mut app, &Call::parse("program.runs from=code").unwrap()).unwrap();
+        assert_eq!(app.state.journal.undo_len(), 1);
+        // One undo, one redo.
+        engine(&mut app, &Call::parse("undo").unwrap()).unwrap();
+        assert_eq!(app.state.program.runs, RunsFrom::Paths);
+        assert_eq!(app.state.journal.undo_len(), 0);
+        engine(&mut app, &Call::parse("redo").unwrap()).unwrap();
+        assert_eq!(app.state.program.runs, RunsFrom::Code);
+        // A word that is neither is refused, and changes nothing.
+        let err = engine(&mut app, &Call::parse("program.runs from=tape").unwrap()).unwrap_err();
+        assert!(err.message.contains("from=tape"), "{}", err.message);
+        assert_eq!(app.state.program.runs, RunsFrom::Code);
+        // The kind the plan gives it: an edit, tried on a copy by AI clients.
+        let spec = find("program.runs").unwrap();
+        assert_eq!(spec.kind, CmdKind::Edit);
+        assert!(spec.edits);
+        // An opened backup always runs its code: code changes nothing,
+        // paths is refused.
+        let dir = scratch("runs-backup");
+        let backup = dir.join("Cell");
+        crate::imported::write_sample_backup(&backup).unwrap();
+        let mut cell = AppAutomation::default();
+        engine(
+            &mut cell,
+            &Call::new("open").with("path", backup.display().to_string()),
+        )
+        .unwrap();
+        let steps = cell.state.journal.undo_len();
+        let said = engine(&mut cell, &Call::parse("program.runs from=code").unwrap()).unwrap();
+        assert!(
+            said.message.contains("always runs its own code"),
+            "{}",
+            said.message
+        );
+        let err = engine(&mut cell, &Call::parse("program.runs from=paths").unwrap()).unwrap_err();
+        assert!(
+            err.message.contains("always runs its own code"),
+            "{}",
+            err.message
+        );
+        assert_eq!(cell.state.journal.undo_len(), steps);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -299,6 +299,9 @@ impl AppState {
             confs: self.program.confs.clone(),
             // The speeds the code declares that its taken moves use.
             speeds: std::mem::take(&mut taking.declared),
+            // Which text runs is the user's choice; taking the code into
+            // the station does not change it.
+            runs: self.program.runs,
         };
         program
             .confs

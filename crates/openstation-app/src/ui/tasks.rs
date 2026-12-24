@@ -68,11 +68,14 @@ impl Tasks {
 /// whole program). The station backup commands are not here: the window
 /// runs them in the background with a station or a backup open
 /// ([`OpenStationApp::start_backup_call`]).
-const ON_THE_WINDOW: [&str; 17] = [
+const ON_THE_WINDOW: [&str; 18] = [
     "open",
     "station.new",
     // Never edits a backup (with one open it is refused at once).
     "station.robotware",
+    // Never edits a backup (with one open it changes nothing or is
+    // refused at once: a backup always runs its code).
+    "program.runs",
     "save",
     "import",
     "undo",

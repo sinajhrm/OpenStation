@@ -122,9 +122,16 @@ impl OpenStationApp {
         // An opacity or colour drag still waiting to be written comes
         // first, so the Command line keeps the order things happened in.
         self.finish_display_drag();
-        // The window's own run of a program: `simulate` of main at 100 %.
+        // The window's own run of a program: `simulate` of main at 100 %,
+        // with nothing to write and nothing to answer but the run. A run
+        // that writes its log or report, or whose program may stop with an
+        // error, is the engine's run, as one at another speed is: its files
+        // and its answer are there when the call returns.
         let window_run = |c: &Call| {
             c.get("speed").is_none()
+                && c.get("log").is_none()
+                && c.get("report").is_none()
+                && c.get("allow_failure").is_none()
                 && c.get("entry")
                     .is_none_or(|e| e.eq_ignore_ascii_case("main"))
         };
@@ -165,8 +172,9 @@ impl OpenStationApp {
                 Ok(Some(o)) => Ok(o),
                 Err(e) => Err(e),
             },
-            // (A run at a speed override of its own goes through the
-            // engine: the window's Simulate runs at 100 %.)
+            // (A run at a speed override of its own, or one that writes its
+            // files, goes through the engine: the window's Simulate runs at
+            // 100 % and writes none.)
             "simulate" if window_run(call) => {
                 // The window's own run; a station's run is then checked for
                 // collisions in the background unless `collisions=false`
@@ -184,7 +192,8 @@ impl OpenStationApp {
                     Err(e) => Err(e),
                 }
             }
-            // Any other run of a station (a speed of its own): the engine's
+            // Any other run of a station (a speed of its own, files to
+            // write, a program error allowed): the engine's
             // run without its collision check, which follows in the
             // background as after the window's own runs, never on the
             // window's thread inside the call.

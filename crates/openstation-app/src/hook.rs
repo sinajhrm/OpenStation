@@ -829,14 +829,11 @@ impl AutomationHook for AppAutomation {
                     .collect(),
             });
         }
-        let built = program::build(
-            &self.state.station,
-            self.state.robot.as_ref(),
-            &self.state.program,
-        )
-        .map_err(|e| AutomationError::InvalidState {
-            reason: e.to_string(),
-        })?;
+        // What the station runs: its paths' text, or its code as written.
+        let built =
+            program::build_station(&self.state).map_err(|e| AutomationError::InvalidState {
+                reason: e.to_string(),
+            })?;
         Ok(BuildReport {
             success: built.is_clean(),
             diagnostics: built
@@ -887,22 +884,16 @@ impl AppAutomation {
         };
         let started = std::time::Instant::now();
         crate::diag::log_run_start("main");
-        // The options every station run starts from: a controller that
-        // hosts the station's program is given the same.
-        let opts = program::station_run_options(
+        // The one station run: the window's and a hosted controller's runs
+        // take the same text and options.
+        let sim = program::run_station(
             &self.state,
-            "main",
-            speed_pct,
+            &program::RunConfig::new("main", speed_pct),
             &program::RunControls::default(),
-        );
-        let sim = program::generate_source(&self.state.station, Some(robot), &self.state.program)
-            .map_err(program::SimError::Program)
-            .and_then(|source| {
-                program::run_with_options(&robot.model, source, &self.state.program.robotware, opts)
-            })
-            .map_err(|e| AutomationError::InvalidState {
-                reason: format!("simulation could not start: {e}"),
-            })?;
+        )
+        .map_err(|e| AutomationError::InvalidState {
+            reason: format!("simulation could not start: {e}"),
+        })?;
         let report = &sim.report;
         crate::diag::log_run("main", report);
         let outcome = report.error.clone();

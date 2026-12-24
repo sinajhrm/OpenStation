@@ -60,10 +60,16 @@ pub const FORMAT: &str = "ostation";
 /// when they differ from the defaults; other stations keep their version
 /// and their bytes.
 ///
+/// Version 7 ([`V_RUNS_FROM_CODE`]): the station runs its RAPID code as
+/// written (`program.runs`: `"code"`), not the text its paths generate.
+/// Written only for such a station, so that an older build refuses the
+/// file instead of running the paths; other stations keep their version
+/// and their bytes (docs/decisions.md, package M4-d1a).
+///
 /// A file is written with the lowest version that holds its content; a
 /// later format change adds its own condition above the others in
 /// `save_text` (highest version first).
-pub const VERSION: f64 = V_COLLISION;
+pub const VERSION: f64 = V_RUNS_FROM_CODE;
 /// The version that added path calls, instructions, process tags, given
 /// configurations and the program's own speeds.
 const V4: f64 = 4.0;
@@ -71,8 +77,18 @@ const V4: f64 = 4.0;
 pub const V_ROBOT_MODEL: f64 = 5.0;
 /// The version that added the collision settings.
 pub const V_COLLISION: f64 = 6.0;
+/// The version that added stations that run their code as written.
+pub const V_RUNS_FROM_CODE: f64 = 7.0;
 /// Every version this build reads.
-const READABLE_VERSIONS: [f64; 6] = [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION];
+const READABLE_VERSIONS: [f64; 7] = [
+    1.0,
+    2.0,
+    3.0,
+    V4,
+    V_ROBOT_MODEL,
+    V_COLLISION,
+    V_RUNS_FROM_CODE,
+];
 /// The model string station files have always written for the
 /// IRB 4600-40/2.55 (one of its aliases in the catalog); still written for
 /// it, so its stations keep their bytes.
@@ -434,7 +450,10 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
         || !state.program.confs.is_empty()
         || !state.program.speeds.is_empty();
     let collision = collision_json(state);
-    let version = if collision.is_some() {
+    let runs_code = state.program.runs == crate::program::RunsFrom::Code;
+    let version = if runs_code {
+        V_RUNS_FROM_CODE
+    } else if collision.is_some() {
         V_COLLISION
     } else if other_robot {
         V_ROBOT_MODEL
@@ -485,6 +504,13 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
                     .map(|(n, t)| (n.clone(), Json::Num(f64::from(*t) / 10.0)))
                     .collect(),
             ),
+        ));
+    }
+    // Which text runs: written only for a station that runs its code.
+    if runs_code {
+        program_fields.push((
+            "runs".to_owned(),
+            Json::Str(crate::program::RunsFrom::Code.word().to_owned()),
         ));
     }
     let global_mode = match station.global_mode {
@@ -1074,6 +1100,21 @@ fn load_rest(
                 .program
                 .confs
                 .insert(target, kine::ik::ConfData { cf1, cf4, cf6, cfx });
+        }
+        // Which text runs (version 7); absent: the paths, as always.
+        if let Some(runs) = p.get("runs").filter(|r| !r.is_null()) {
+            state.program.runs = runs
+                .str()
+                .and_then(crate::program::RunsFrom::from_word)
+                .ok_or_else(|| {
+                    schema(format!(
+                        "program.runs is {}: it is \"code\" or \"paths\"",
+                        match runs.str() {
+                            Some(s) => format!("\"{}\"", jsonio::shown(s)),
+                            None => "not a word".to_owned(),
+                        }
+                    ))
+                })?;
         }
     }
     if let Some(rw) = doc.get("robotware").and_then(Json::str) {
@@ -2353,16 +2394,17 @@ mod tests {
     fn loader_accepts_every_listed_version() {
         // A literal list, not READABLE_VERSIONS: dropping an old version
         // from the constant must fail here.
-        for version in [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION] {
+        for version in [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION, 7.0] {
             let text = format!("{{\"format\":\"ostation\",\"version\":{version}}}");
             assert!(load_text(&text).is_ok(), "version {version}");
         }
         assert_eq!(
             READABLE_VERSIONS,
-            [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION]
+            [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION, 7.0]
         );
-        assert_eq!(VERSION, V_COLLISION);
-        let newer = V_COLLISION + 1.0;
+        assert_eq!(V_RUNS_FROM_CODE, 7.0);
+        assert_eq!(VERSION, V_RUNS_FROM_CODE);
+        let newer = V_RUNS_FROM_CODE + 1.0;
         let text = format!("{{\"format\":\"ostation\",\"version\":{newer}}}");
         let Err(err) = load_text(&text) else {
             panic!("a newer version must be refused");
@@ -2370,6 +2412,96 @@ mod tests {
         let err = err.to_string();
         assert!(err.contains(&format!("version {newer}")), "{err}");
         assert!(err.contains("not supported by this build"), "{err}");
+    }
+
+    /// A demo station whose code is written (Synchronize to RAPID) and then
+    /// edited by hand, set to run that code.
+    fn code_station() -> AppState {
+        let mut state = AppState::demo();
+        state.sync_to_rapid().unwrap();
+        if let Some(code) = state.rapid.as_mut() {
+            code.text = code
+                .text
+                .replace("PROC main()", "PROC main()\n    Set doCode;");
+        }
+        state.program.runs = crate::program::RunsFrom::Code;
+        state
+    }
+
+    #[test]
+    fn runs_from_code_round_trips_and_bumps_the_version() {
+        let state = code_station();
+        let text = save_text(&state).unwrap();
+        // The version allocated for it, the highest this build writes.
+        assert_eq!(version_of(&text), V_RUNS_FROM_CODE);
+        let doc = jsonio::parse(&text).unwrap();
+        let program = doc.get("program").unwrap();
+        assert_eq!(program.get("runs").and_then(Json::str), Some("code"));
+        // Loaded: it runs its code, and the code is the edited text.
+        let loaded = load_text(&text).unwrap();
+        assert_eq!(loaded.program.runs, crate::program::RunsFrom::Code);
+        assert_eq!(
+            loaded.rapid.as_ref().map(|c| c.text.as_str()),
+            state.rapid.as_ref().map(|c| c.text.as_str())
+        );
+        assert!(
+            crate::program::station_source(&loaded)
+                .unwrap()
+                .contains("Set doCode;")
+        );
+        // Save, load, save: the same bytes.
+        assert_eq!(save_text(&loaded).unwrap(), text);
+        // It wins over every other content's version (collision settings
+        // here, which alone need 6).
+        let mut both = code_station();
+        both.collision.clearance_mm = 1.0;
+        assert_eq!(version_of(&save_text(&both).unwrap()), V_RUNS_FROM_CODE);
+        // A word other than code or paths is refused with its place named.
+        let bad = text.replacen("\"runs\":\"code\"", "\"runs\":\"tape\"", 1);
+        assert_ne!(bad, text);
+        let Err(err) = load_text(&bad) else {
+            panic!("runs=tape must be refused");
+        };
+        let err = err.to_string();
+        assert!(err.contains("program.runs"), "{err}");
+        assert!(err.contains("\"code\" or \"paths\""), "{err}");
+        // An older build (one that reads up to 6) refuses the file instead
+        // of running the paths: the version is above what it knows.
+        assert!(version_of(&text) > V_COLLISION);
+    }
+
+    #[test]
+    fn paths_stations_keep_their_exact_bytes() {
+        // Stations that run their paths, of every version the content
+        // needs: no `runs` member, the version they had, and the same
+        // bytes after the choice went to code and back.
+        let mut v4 = AppState::demo();
+        let i = v4.add_path();
+        v4.add_call(i, 0, None).unwrap();
+        let (v6, _) = demo_with_a_pair_off();
+        let mut synced = AppState::demo();
+        synced.sync_to_rapid().unwrap();
+        for (mut state, version) in [
+            (AppState::demo(), 3.0),
+            (v4, V4),
+            (station_with(&robots::IRB1200_7_07), V_ROBOT_MODEL),
+            (v6, V_COLLISION),
+            // Code written but the paths run: as before, version 3.
+            (synced, 3.0),
+        ] {
+            assert_eq!(state.program.runs, crate::program::RunsFrom::Paths);
+            let text = save_text(&state).unwrap();
+            assert_eq!(version_of(&text), version, "{text}");
+            assert!(!text.contains("\"runs\""), "{text}");
+            state.program.runs = crate::program::RunsFrom::Code;
+            assert_ne!(save_text(&state).unwrap(), text);
+            state.program.runs = crate::program::RunsFrom::Paths;
+            assert_eq!(save_text(&state).unwrap(), text);
+            // Loaded, it runs its paths, and is written the same again.
+            let loaded = load_text(&text).unwrap();
+            assert_eq!(loaded.program.runs, crate::program::RunsFrom::Paths);
+            assert_eq!(save_text(&loaded).unwrap(), text);
+        }
     }
 
     #[test]
@@ -2700,9 +2832,10 @@ mod tests {
             .push((BodyKey::Link(5), BodyKey::Link(6), true));
         state.collision.clearance_mm = 2.5;
         let text = save_text(&state).unwrap();
-        // The number the format allocates now, not a literal.
-        assert_eq!(version_of(&text), VERSION);
-        assert_eq!(VERSION, V_COLLISION);
+        // The number the format allocated for the section, not a literal
+        // (a later format change, stations that run their code, took a
+        // higher one).
+        assert_eq!(version_of(&text), V_COLLISION);
         let section = jsonio::parse(&text).unwrap();
         let c = section.get("collision").unwrap();
         assert_eq!(c.get("clearance").and_then(Json::num), Some(2.5));

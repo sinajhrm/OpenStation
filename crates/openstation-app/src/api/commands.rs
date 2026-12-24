@@ -34,6 +34,8 @@ const AI_PROVIDER: Param = opt(
     Kind::Text,
     "the provider (default: the default one)",
 );
+/// The words of `program.runs from=` ([`crate::program::RunsFrom::word`]).
+const RUNS_FROM: &[&str] = &["code", "paths"];
 
 /// Every command, in the order `help` lists them.
 ///
@@ -1093,6 +1095,18 @@ pub(super) static SPECS: &[Spec] = &[
         run: program_sync,
     },
     Spec {
+        name: "program.runs",
+        summary: "Choose what a station runs: its RAPID code as written, or the code its paths generate",
+        params: &[req(
+            "from",
+            Kind::Choice(RUNS_FROM),
+            "code (the RAPID as written, with its I/O, waits and handlers) or paths (as generated); a backup always runs its code",
+        )],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: program_runs,
+    },
+    Spec {
         name: "program.check",
         summary: "Build the program and list its diagnostics",
         params: &[],
@@ -1117,10 +1131,27 @@ pub(super) static SPECS: &[Spec] = &[
                 Kind::Integer,
                 "the speed override of this run in percent, 1 to 100 (100)",
             ),
+            opt(
+                "log",
+                Kind::File,
+                "write the run's execution log (its canonical text) to this file, also when the program stops with an error",
+            ),
+            opt(
+                "report",
+                Kind::File,
+                "write a JSON report of the run (final joints, I/O, cycle time, the log's SHA-256, the error) to this file, also when the program stops with an error",
+            ),
+            opt(
+                "allow_failure",
+                Kind::Bool,
+                "a program that stops with an error does not fail the command (default false)",
+            ),
         ],
         edits: false,
         // It runs the program on the virtual controller and keeps the run
-        // for playback; the saved station does not change.
+        // for playback; the saved station does not change. Its `log=` and
+        // `report=` are files: an AI client is asked before it writes them
+        // (`agent::names_files`).
         kind: CmdKind::Controller,
         run: simulate,
     },
@@ -4632,6 +4663,41 @@ fn program_sync(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
     Ok(Outcome::say("the program is written as RAPID"))
 }
 
+/// `program.runs`: which text the station runs and builds, its RAPID code
+/// as written or the text its paths generate (one undo step). With a
+/// backup open only `code` is accepted, and changes nothing.
+fn program_runs(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use crate::program::RunsFrom;
+    let word = a
+        .choice("from", RUNS_FROM)?
+        .ok_or_else(|| ApiError::new("program.runs needs from=code or from=paths"))?;
+    let runs = RunsFrom::from_word(&word)
+        .ok_or_else(|| ApiError::new("program.runs needs from=code or from=paths"))?;
+    let changed = state(ctx).set_runs_from(runs).map_err(ApiError::new)?;
+    let message = match (ctx.app.state.cell.is_some(), runs, changed) {
+        (true, _, _) => crate::i18n::tw(crate::i18n::WorkText::RunsCodeBackup).to_owned(),
+        (false, RunsFrom::Code, true) => {
+            if ctx.app.state.rapid.is_some() {
+                "the station runs its RAPID code as written from now on".to_owned()
+            } else {
+                "the station runs its RAPID code as written from now on; it has no code yet \
+                 (rapid.write, or program.sync to start from the paths)"
+                    .to_owned()
+            }
+        }
+        (false, RunsFrom::Code, false) => {
+            "the station already runs its RAPID code as written".to_owned()
+        }
+        (false, RunsFrom::Paths, true) => {
+            "the station runs the code its paths generate from now on".to_owned()
+        }
+        (false, RunsFrom::Paths, false) => {
+            "the station already runs the code its paths generate".to_owned()
+        }
+    };
+    Ok(Outcome::say(message))
+}
+
 fn program_check(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
     let report = ctx
         .app
@@ -4651,6 +4717,11 @@ fn program_check(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
 fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     // Read before the run, so a bad value runs nothing.
     let collisions = a.flag_or("collisions", true)?;
+    let allow_failure = a.flag_or("allow_failure", false)?;
+    let files = RunFiles {
+        log: a.text("log").map(std::path::PathBuf::from),
+        report: a.text("report").map(std::path::PathBuf::from),
+    };
     let request = automation_api::SimulationRequest {
         entry: a.text("entry").unwrap_or("main").to_owned(),
         timeout_s: 3600.0,
@@ -4661,29 +4732,65 @@ fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         None => 100,
         Some(_) => super::controlcmds::percent(a, "speed")?,
     };
-    let before = ctx
-        .app
-        .last_sim
-        .as_ref()
-        .map(crate::program::Simulation::run_id);
-    let report = match ctx.app.simulate_with(&request, speed) {
+    let run_id = |app: &crate::hook::AppAutomation| {
+        app.last_sim
+            .as_ref()
+            .map(crate::program::Simulation::run_id)
+    };
+    let before = run_id(ctx.app);
+    let result = ctx.app.simulate_with(&request, speed);
+    let kept = run_id(ctx.app);
+    let ran = kept.is_some() && kept != before;
+    // The files first, whether or not the program stopped with an error
+    // (a run that could not start has nothing to write).
+    let written = if ran {
+        files.write(ctx.app, &request.entry, speed)
+    } else {
+        Ok(String::new())
+    };
+    let at_speed = if speed == 100 {
+        String::new()
+    } else {
+        format!(" at {speed} % speed")
+    };
+    let report = match result {
         Ok(report) => report,
         Err(e) => {
             // A run that stopped on a program error is kept, and checked
             // like any other (the robot moved until the error): the error
             // says what the check found (docs/decisions.md, package ENG-3).
-            let kept = ctx
-                .app
-                .last_sim
-                .as_ref()
-                .map(crate::program::Simulation::run_id);
-            let mut message = e.to_string();
-            if kept.is_some() && kept != before {
-                message.push_str(&super::collisioncmds::after_station_run(
+            let checked = if ran {
+                super::collisioncmds::after_station_run(
                     ctx.app,
                     collisions,
                     a.text("collisions").is_some(),
-                ));
+                )
+            } else {
+                String::new()
+            };
+            let stopped = ctx.app.last_sim.as_ref().filter(|_| ran).and_then(|s| {
+                s.report
+                    .error
+                    .as_ref()
+                    .map(|err| (err, s.report.cycle_time_s))
+            });
+            // Asked for: a program that stopped with an error is a run like
+            // another (a failure-injection script goes on).
+            if allow_failure && let Some((err, cycle)) = stopped {
+                let said = format!(
+                    "ran {}{at_speed}: the program stopped with {} after {cycle:.1} s of robot \
+                     time{checked}",
+                    request.entry, err.message
+                );
+                return said_with_files(said, written);
+            }
+            let mut message = format!("{e}{checked}");
+            match written {
+                Ok(wrote) => message.push_str(&wrote),
+                Err(w) => {
+                    message.push_str("; ");
+                    message.push_str(&w.message);
+                }
             }
             return Err(ApiError::new(message));
         }
@@ -4694,17 +4801,152 @@ fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         collisions,
         a.text("collisions").is_some(),
     );
-    Ok(Outcome::say(if speed == 100 {
+    said_with_files(
         format!(
-            "ran {}: {:.1} s of robot time{checked}",
+            "ran {}{at_speed}: {:.1} s of robot time{checked}",
             request.entry, report.cycle_time_s
+        ),
+        written,
+    )
+}
+
+/// `simulate`'s answer for a run that went as asked: its sentence with what
+/// was written; when a file could not be written the command fails, and
+/// its error still says how the run went and what the collision check
+/// found (the check ran and is kept), as a failed run's error does.
+fn said_with_files(said: String, written: Result<String, ApiError>) -> Result<Outcome, ApiError> {
+    match written {
+        Ok(wrote) => Ok(Outcome::say(format!("{said}{wrote}"))),
+        Err(w) => Err(ApiError::new(format!("{said}; {}", w.message))),
+    }
+}
+
+/// The files `simulate` writes of its run (`log=`, `report=`).
+struct RunFiles {
+    log: Option<std::path::PathBuf>,
+    report: Option<std::path::PathBuf>,
+}
+
+impl RunFiles {
+    /// Write the last run's files: the canonical text of its execution log
+    /// ([`crate::hook::AppAutomation::last_exec_log_text`]) and its report.
+    /// Returns what to add to the command's sentence ("" when nothing was
+    /// asked for).
+    fn write(
+        &self,
+        app: &crate::hook::AppAutomation,
+        entry: &str,
+        speed: u8,
+    ) -> Result<String, ApiError> {
+        if self.log.is_none() && self.report.is_none() {
+            return Ok(String::new());
+        }
+        let log = app.last_exec_log_text();
+        let mut said = Vec::new();
+        if let Some(path) = &self.log {
+            let text = log.as_deref().ok_or_else(|| {
+                ApiError::new(
+                    "the run's execution log cannot be written: the text it ran no longer \
+                     builds",
+                )
+            })?;
+            write_run_file(path, text, "log")?;
+            said.push(format!("log written to {}", path.display()));
+        }
+        if let Some(path) = &self.report {
+            let sim = app
+                .last_sim
+                .as_ref()
+                .ok_or_else(|| ApiError::new("there is no run to report on"))?;
+            let text = run_report_json(&sim.report, entry, speed, log.as_deref())?;
+            write_run_file(path, &text, "report")?;
+            said.push(format!("report written to {}", path.display()));
+        }
+        Ok(format!("; {}", said.join(", ")))
+    }
+}
+
+/// Write one of `simulate`'s files, making its folder first.
+fn write_run_file(path: &Path, text: &str, what: &str) -> Result<(), ApiError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            ApiError::new(format!(
+                "the run's {what} could not be written: the folder {} cannot be made ({e})",
+                parent.display()
+            ))
+        })?;
+    }
+    std::fs::write(path, text).map_err(|e| {
+        ApiError::new(format!(
+            "the run's {what} could not be written to {} ({e})",
+            path.display()
+        ))
+    })
+}
+
+/// The JSON report of a run (`simulate report=`): what it was asked for,
+/// its cycle time, its final joints (exact, in rad, and in degrees for
+/// reading), its I/O trace with each change's source, the SHA-256 of its
+/// execution log's canonical text, and its error.
+fn run_report_json(
+    report: &virtual_controller::exec::RunReport,
+    entry: &str,
+    speed: u8,
+    log: Option<&str>,
+) -> Result<String, ApiError> {
+    use crate::jsonio::Json;
+    let joints = |f: fn(f64) -> f64| {
+        Json::Arr(
+            report
+                .final_joints
+                .iter()
+                .map(|j| Json::Num(f(*j)))
+                .collect(),
         )
-    } else {
-        format!(
-            "ran {} at {speed} % speed: {:.1} s of robot time{checked}",
-            request.entry, report.cycle_time_s
-        )
-    }))
+    };
+    let io = report
+        .io_trace
+        .iter()
+        .map(|e| {
+            Json::Obj(vec![
+                ("t".to_owned(), Json::Num(e.t)),
+                ("signal".to_owned(), Json::Str(e.name.clone())),
+                ("value".to_owned(), Json::Num(e.value)),
+                (
+                    "source".to_owned(),
+                    Json::Str(crate::io::source_word(e.source)),
+                ),
+            ])
+        })
+        .collect();
+    let doc = Json::Obj(vec![
+        (
+            "format".to_owned(),
+            Json::Str("openstation-run-report".to_owned()),
+        ),
+        ("version".to_owned(), Json::Num(1.0)),
+        ("entry".to_owned(), Json::Str(entry.to_owned())),
+        ("speed_pct".to_owned(), Json::Num(f64::from(speed))),
+        ("cycle_time_s".to_owned(), Json::Num(report.cycle_time_s)),
+        ("final_joints_rad".to_owned(), joints(|j| j)),
+        ("final_joints_deg".to_owned(), joints(f64::to_degrees)),
+        ("io".to_owned(), Json::Arr(io)),
+        (
+            "log_sha256".to_owned(),
+            log.map_or(Json::Null, |t| {
+                Json::Str(backup::sha256::hex_digest(t.as_bytes()))
+            }),
+        ),
+        (
+            "error".to_owned(),
+            report
+                .error
+                .as_ref()
+                .map_or(Json::Null, |e| Json::Str(e.message.clone())),
+        ),
+    ]);
+    crate::jsonio::write(&doc)
+        .map_err(|e| ApiError::new(format!("the run's report cannot be written as JSON: {e}")))
 }
 
 /// `motion.singularities`: the moves of the last run (station or open

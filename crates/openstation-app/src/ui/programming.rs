@@ -1029,6 +1029,30 @@ pub(super) fn rapid_status_line(ui: &mut egui::Ui, status: RapidStatus) {
     }
 }
 
+/// The row "Runs the RAPID code as written" at the top of the Program
+/// panel's RAPID tab: a station's choice (`program.runs`); with a backup
+/// open the same row, on and disabled (a backup always runs its code), so
+/// the tab looks the same for every source. Returns the choice clicked.
+pub(super) fn runs_code_row(
+    ui: &mut egui::Ui,
+    runs_code: bool,
+    backup: bool,
+) -> Option<crate::program::RunsFrom> {
+    use crate::program::RunsFrom;
+    let mut on = runs_code || backup;
+    let hint = if backup {
+        tw(W::RunsCodeBackup)
+    } else {
+        tw(W::RunsCodeHint)
+    };
+    let clicked = ui
+        .add_enabled(!backup, egui::Checkbox::new(&mut on, tw(W::RunsCodeRow)))
+        .on_hover_text(hint)
+        .on_disabled_hover_text(hint)
+        .changed();
+    (clicked && !backup).then_some(if on { RunsFrom::Code } else { RunsFrom::Paths })
+}
+
 /// A path the user chose with a dialog, shown (not typed); "not chosen"
 /// while empty.
 fn chosen_path(ui: &mut egui::Ui, path: &str) {
