@@ -59,6 +59,7 @@ M3-b2	m3-collision	lib	M	2	done	M3-b1b	Scene, collision matrix, conservative-adv
 M3-b3	m3-collision	app	M	4	done	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.rs rewrite, tool pieces, undo step, backup mode
 M3-b4a	m3-collision	app	M	5	done	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
 M3-b4b	m3-collision	app	M	6	open	M3-b4a,M2-a5	Window: contact highlight, live check, event log, matrix editor, post-run check
+M3-b4c	m3-collision	app	S	7	open	M3-b4b	A station robot without a tool is checked without the 50 mm stub; tests that used the stub on a station mount a tool
 M4-a1	m4-signals-interrupts	lib	M	5	done	M3-c6	Error model, ERR table, retry limit, TPWrite fix and the D3 ADR
 M4-a2a	m4-signals-interrupts	lib	M	8	done	M4-a1,M4-c2,M4-c3	Signal matrix, scripted inputs, outputs, blocked waits and motion on the machine
 M4-a2b	m4-signals-interrupts	lib	S	9	done	M4-a2a	Wait options (MaxTime, TimeFlag, ErrorNumber, TimeOutSignal) and WaitUntil polling
