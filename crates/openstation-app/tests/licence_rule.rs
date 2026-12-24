@@ -644,7 +644,7 @@ fn json_str(v: &Value, key: &str) -> Option<String> {
 /// feature turns it on: its implicit feature (the dependency's name), or a
 /// feature that names it as `dep:<name>` or `<name>/<feature>` without `?`.
 // ASSUMPTION: those three are every way cargo's feature syntax turns an
-// optional dependency on (docs/plan/notes/LIC-1.md); on this tree the
+// optional dependency on (docs/decisions.md, package LIC-1); on this tree the
 // result agrees with `cargo tree`.
 fn dependency_is_active(
     manifest: &Value,
@@ -1471,7 +1471,7 @@ fn load() -> Result<Real, String> {
             )?),
             // ASSUMPTION: offline, a fuzz workspace whose crates were never
             // downloaded cannot be resolved; it is then noted, not failed.
-            // CI runs online and checks it (docs/plan/notes/LIC-1.md).
+            // CI runs online and checks it (docs/decisions.md, package LIC-1).
             Err(e) if offline() => {
                 ci_judged = false;
                 notes.push(format!(
