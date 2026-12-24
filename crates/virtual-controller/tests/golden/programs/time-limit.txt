@@ -1,0 +1,18 @@
+error: virtual time limit exceeded (2 s) (at 120..132)
+cycle_time_s: 2.25
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 8
+trajectory: 4 samples, fingerprint 82435c8cd5209fd7
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 3
+  0.0 to 0.75 (at 100..112)
+  0.75 to 1.5 (at 100..112)
+  1.5 to 2.25 (at 100..112)
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  WaitTime 0.75 s (t=0.750 s)
+  WaitTime 0.75 s (t=1.500 s)
+  WaitTime 0.75 s (t=2.250 s)
+  error: virtual time limit exceeded (2 s)

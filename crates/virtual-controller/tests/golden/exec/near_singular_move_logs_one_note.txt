@@ -1,0 +1,19 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.644711818976694
+final_joints: [-0.4674567668252039, 0.08213603439352246, -0.28518873788118126, 4.549275624749054, 0.0277145656204372, -1.7559022824738042]
+instructions: 2
+trajectory: 84 samples, fingerprint af47d37b66f2de9c
+tcp_trace: 84 samples, fingerprint 3c53c3e054356840
+marks: 2
+  0.0 to 0.8521112668507839 (at 0..0)
+  0.8521112668507839 to 1.644711818976694 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.007423820311545093, 1.272111266850784), shoulder (1298.0448325246455, 0.8521112668507839), elbow (1.1486746413546713, 1.644711818976694)
+io_trace: 0
+log: 5
+  program started: main
+  MoveAbsJ <computed target>: 0.852 s (t=0.852 s)
+  MoveL pB: 0.793 s (t=1.645 s), held back by joint speed +0.36 s
+  note: MoveL pB: near the wrist singularity (axis 5 at 0.4°) at t=1.272 s
+  program ended: cycle time 1.645 s

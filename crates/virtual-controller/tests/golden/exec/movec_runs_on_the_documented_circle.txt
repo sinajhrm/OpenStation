@@ -1,0 +1,19 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.8024554790103338
+final_joints: [0.14548494284768496, -0.04056272961468199, 0.4049584788609075, 0.3900634383664765, -0.391156758998271, -0.3632133682348204]
+instructions: 2
+trajectory: 92 samples, fingerprint 19c25f7c6f27f286
+tcp_trace: 92 samples, fingerprint 3ca163c9b8c4d4f9
+marks: 2
+  0.0 to 0.5124695112882325 (at 0..0)
+  0.5124695112882325 to 1.8024554790103338 (at 0..0)
+closest: 1
+  MoveC <computed target> (at 0..0): wrist (0.3580133821370408, 1.1524695112882326), shoulder (1379.5742096748552, 0.5124695112882325), elbow (1.302770795493033, 1.8024554790103338)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.512 s (t=0.512 s)
+  MoveC <computed target>: 1.290 s (t=1.802 s)
+  program ended: cycle time 1.802 s

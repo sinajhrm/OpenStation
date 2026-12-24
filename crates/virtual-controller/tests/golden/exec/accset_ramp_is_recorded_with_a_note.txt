@@ -1,0 +1,158 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.1006384771867426
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 2
+trajectory: 277 samples, fingerprint 0c179ad9c3635685
+tcp_trace: 277 samples, fingerprint d83e363d5631d4ef
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1006384771867426 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376568893431, 0.8179709729938511), shoulder (1365.0001625956927, 0.8179709729938511), elbow (1.2898571490543311, 0.8179709729938511)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pB: 0.567 s (t=1.101 s)
+  program ended: cycle time 1.101 s
+== run 2 ==
+error: none
+cycle_time_s: 1.1006384771867426
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 4
+trajectory: 277 samples, fingerprint 0c179ad9c3635685
+tcp_trace: 277 samples, fingerprint d83e363d5631d4ef
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1006384771867426 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376568893431, 0.8179709729938511), shoulder (1365.0001625956927, 0.8179709729938511), elbow (1.2898571490543311, 0.8179709729938511)
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  note: AccSet Ramp / FinePointRamp are recorded but not modelled (no jerk limit, A-M3-4)
+  MoveL pB: 0.567 s (t=1.101 s)
+  program ended: cycle time 1.101 s
+== run 3 ==
+error: none
+cycle_time_s: 1.1006384771867426
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 3
+trajectory: 277 samples, fingerprint 0c179ad9c3635685
+tcp_trace: 277 samples, fingerprint d83e363d5631d4ef
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1006384771867426 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376568893431, 0.8179709729938511), shoulder (1365.0001625956927, 0.8179709729938511), elbow (1.2898571490543311, 0.8179709729938511)
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  note: AccSet Ramp / FinePointRamp are recorded but not modelled (no jerk limit, A-M3-4)
+  MoveL pB: 0.567 s (t=1.101 s)
+  program ended: cycle time 1.101 s
+== run 4 ==
+error: none
+cycle_time_s: 1.1006384771867426
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 3
+trajectory: 277 samples, fingerprint 0c179ad9c3635685
+tcp_trace: 277 samples, fingerprint d83e363d5631d4ef
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1006384771867426 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376568893431, 0.8179709729938511), shoulder (1365.0001625956927, 0.8179709729938511), elbow (1.2898571490543311, 0.8179709729938511)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pB: 0.567 s (t=1.101 s)
+  program ended: cycle time 1.101 s
+== run 5 ==
+error: AccSet \\FinePointRamp must be above 0 and at most 100 (percent), got 0 (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: AccSet \\FinePointRamp must be above 0 and at most 100 (percent), got 0
+== run 6 ==
+error: AccSet Ramp: expected a num, got a bool (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: AccSet Ramp: expected a num, got a bool
+== run 7 ==
+error: AccSet takes two numbers, Acc and Ramp (percent), and the optional \\FinePointRamp (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: AccSet takes two numbers, Acc and Ramp (percent), and the optional \\FinePointRamp
+== run 8 ==
+error: AccSet \\FinePointRamp needs a number (write \\FinePointRamp:=<number>) (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: AccSet \\FinePointRamp needs a number (write \\FinePointRamp:=<number>)
+== run 9 ==
+error: AccSet has no argument \\Jerk (it takes only \\FinePointRamp) (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: AccSet has no argument \\Jerk (it takes only \\FinePointRamp)

@@ -1,0 +1,29 @@
+error: more than 4 RETRYs (ERR_EXCRTYMAX): the system error handler stops execution (at 220..232)
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 47
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 19
+  program started: main
+  error 7 handled in main (t=0.000 s)
+  TPWrite: handled=1
+  error 7 handled in main (t=0.000 s)
+  TPWrite: handled=2
+  TPWrite: flaky returned after tries=3
+  error 8 handled in main (t=0.000 s)
+  TPWrite: handled=3
+  error 8 handled in main (t=0.000 s)
+  TPWrite: handled=4
+  error 8 handled in main (t=0.000 s)
+  TPWrite: handled=5
+  error 8 handled in main (t=0.000 s)
+  TPWrite: handled=6
+  error 8 handled in main (t=0.000 s)
+  TPWrite: handled=7
+  error ERR_EXCRTYMAX handled in main (t=0.000 s)
+  TPWrite: handled=8
+  error: more than 4 RETRYs (ERR_EXCRTYMAX): the system error handler stops execution

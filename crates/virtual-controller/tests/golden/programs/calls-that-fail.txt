@@ -1,0 +1,34 @@
+error: none
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 150
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 24
+  program started: main
+  error ERR_DIVZERO handled in Case1 (t=0.000 s)
+  TPWrite: case1 retries the call
+  TPWrite: case1 hits=2
+  error ERR_DIVZERO handled in Case2 (t=0.000 s)
+  TPWrite: case2 retries the assignment
+  TPWrite: case2 x=4
+  error ERR_DIVZERO handled in Case3 (t=0.000 s)
+  TPWrite: case3 caught 1050
+  TPWrite: case3 goes on
+  error 8 handled in Case4 (t=0.000 s)
+  TPWrite: case4 caught 8
+  TPWrite: case4 x=-1
+  error 9 handled in Case5 (t=0.000 s)
+  error 9 handled in Case5 (t=0.000 s)
+  TPWrite: case5 x=3
+  error 10 handled in RaisesThenCalls (t=0.000 s)
+  TPWrite: helper ran inside a handler
+  TPWrite: case6 done
+  TPWrite: case7 x=42
+  TPWrite: case8 acc=210
+  TPWrite: case9 x=3628800
+  TPWrite: done
+  program ended: cycle time 0.000 s

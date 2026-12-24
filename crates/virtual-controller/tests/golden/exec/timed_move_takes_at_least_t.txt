@@ -1,0 +1,254 @@
+== run 1 ==
+error: none
+cycle_time_s: 5.543970972993765
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 2
+trajectory: 1388 samples, fingerprint 0774fe05204c6233
+tcp_trace: 1388 samples, fingerprint b1b1c05c095d6ac1
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 5.543970972993765 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.36383734415078806, 3.0379709729938513), shoulder (1365.0000036630036, 3.0379709729938513), elbow (1.289857008828827, 3.0379709729938513)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pB: 5.010 s (t=5.544 s)
+  program ended: cycle time 5.544 s
+== run 2 ==
+error: none
+cycle_time_s: 11.08794194598753
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 2
+trajectory: 2773 samples, fingerprint f64e6c8777f9c9b1
+tcp_trace: 2773 samples, fingerprint 338ce37b2821964c
+marks: 2
+  0.0 to 1.0679419459877022 (at 0..0)
+  1.0679419459877022 to 11.08794194598753 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.36383734415078806, 6.075941945987703), shoulder (1365.0000036630036, 6.075941945987703), elbow (1.289857008828827, 6.075941945987703)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 1.068 s (t=1.068 s)
+  MoveL pB: 10.020 s (t=11.088 s)
+  program ended: cycle time 11.088 s
+== run 3 ==
+error: none
+cycle_time_s: 30.59397097299558
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, 0.08262679926413252]
+instructions: 2
+trajectory: 7651 samples, fingerprint ebfc1ce62ef1ddf5
+tcp_trace: 7651 samples, fingerprint 0d5d231907cf587d
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 30.59397097299558 (at 0..0)
+closest: 1
+  MoveL <computed target> (at 0..0): wrist (0.36383733774380955, 15.561970972993851), shoulder (1365.000000407, 15.561970972993851), elbow (1.2898570059560726, 15.561970972993851)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL <computed target>: 30.060 s (t=30.594 s)
+  program ended: cycle time 30.594 s
+== run 4 ==
+error: none
+cycle_time_s: 5.543970972994146
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, 0.08262679926413252]
+instructions: 2
+trajectory: 1388 samples, fingerprint d2af5974c3011f44
+tcp_trace: 1388 samples, fingerprint 5baf8801c31c1390
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 5.543970972994146 (at 0..0)
+closest: 1
+  MoveL <computed target> (at 0..0): wrist (0.3638373441507885, 3.0379709729938513), shoulder (1365.0000036630036, 3.0379709729938513), elbow (1.289857008828827, 3.0379709729938513)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL <computed target>: 5.010 s (t=5.544 s)
+  program ended: cycle time 5.544 s
+== run 5 ==
+error: none
+cycle_time_s: 0.933970972993851
+final_joints: [-0.1811425741670779, -0.03306842506454011, 0.3977060182680816, -0.4744570211008714, -0.4053427948899749, 1.2409719763341647]
+instructions: 2
+trajectory: 235 samples, fingerprint 73ce88195a305910
+tcp_trace: 235 samples, fingerprint 8c7ead0f44e1b7e6
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 0.933970972993851 (at 0..0)
+closest: 1
+  MoveL <computed target> (at 0..0): wrist (0.4053427948899744, 0.7459709729938511), shoulder (1387.7049398197, 0.5339709729938511), elbow (1.3100232560858593, 0.5339709729938511)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL <computed target>: 0.400 s (t=0.934 s)
+  program ended: cycle time 0.934 s
+== run 6 ==
+error: none
+cycle_time_s: 4.543970972993848
+final_joints: [-0.1811425741670779, -0.03306842506454011, 0.3977060182680816, -0.4744570211008714, -0.4053427948899749, 1.2409719763341647]
+instructions: 2
+trajectory: 1138 samples, fingerprint ba50add4d7ca668c
+tcp_trace: 1138 samples, fingerprint 45edf530ddb8a022
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 4.543970972993848 (at 0..0)
+closest: 1
+  MoveL <computed target> (at 0..0): wrist (0.4053427948899744, 0.9059709729938511), shoulder (1387.7049398197, 0.5339709729938511), elbow (1.3100232560858593, 0.5339709729938511)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL <computed target>: 4.010 s (t=4.544 s)
+  program ended: cycle time 4.544 s
+== run 7 ==
+error: none
+cycle_time_s: 1.2864958940384161
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -2.6671356324889217, 0.4053427948899744, 2.700620677255627]
+instructions: 2
+trajectory: 66 samples, fingerprint 5b7c20c4c98fe19f
+tcp_trace: 66 samples, fingerprint 82ccadb47289402a
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.2864958940384161 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  note: a MoveJ target's axis-4/axis-6 quadrant could not be matched; the arm configuration (cfx, cf1) is as programmed
+  MoveJ <computed target>: 0.753 s (t=1.286 s)
+  program ended: cycle time 1.286 s
+== run 8 ==
+error: none
+cycle_time_s: 3.533970972993851
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -2.6671356324889217, 0.4053427948899744, 2.700620677255627]
+instructions: 2
+trajectory: 178 samples, fingerprint 4a9747f3f44f42ad
+tcp_trace: 178 samples, fingerprint 96575520a558d3d9
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 3.533970972993851 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  note: a MoveJ target's axis-4/axis-6 quadrant could not be matched; the arm configuration (cfx, cf1) is as programmed
+  MoveJ <computed target>: 3.000 s (t=3.534 s)
+  program ended: cycle time 3.534 s
+== run 9 ==
+error: none
+cycle_time_s: 1.2864958940384161
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -2.6671356324889217, 0.4053427948899744, 2.700620677255627]
+instructions: 2
+trajectory: 66 samples, fingerprint 5b7c20c4c98fe19f
+tcp_trace: 66 samples, fingerprint 82ccadb47289402a
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.2864958940384161 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  note: a MoveJ target's axis-4/axis-6 quadrant could not be matched; the arm configuration (cfx, cf1) is as programmed
+  MoveJ <computed target>: 0.753 s (t=1.286 s)
+  program ended: cycle time 1.286 s
+== run 10 ==
+error: \\T must be a time above 0 s, got 0 (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: \\T must be a time above 0 s, got 0
+== run 11 ==
+error: a move takes \\V or \\T, not both (\\V gives the TCP speed, \\T the time of the whole move) (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: a move takes \\V or \\T, not both (\\V gives the TCP speed, \\T the time of the whole move)
+== run 12 ==
+error: virtual time limit exceeded (600 s): this move is timed to take 1000000000 s (\\T) (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: virtual time limit exceeded (600 s): this move is timed to take 1000000000 s (\\T)
+== run 13 ==
+error: virtual time limit exceeded (600 s): this move is timed to take 1000000000 s (\\T) (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: virtual time limit exceeded (600 s): this move is timed to take 1000000000 s (\\T)
+== run 14 ==
+error: none
+cycle_time_s: 500.53397097299387
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -2.6671356324889217, 0.4053427948899744, 2.700620677255627]
+instructions: 2
+trajectory: 25028 samples, fingerprint dc9cb7338cbb843b
+tcp_trace: 25028 samples, fingerprint 1236da689c30ffe2
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 500.53397097299387 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  note: a MoveJ target's axis-4/axis-6 quadrant could not be matched; the arm configuration (cfx, cf1) is as programmed
+  MoveJ <computed target>: 500.000 s (t=500.534 s)
+  program ended: cycle time 500.534 s

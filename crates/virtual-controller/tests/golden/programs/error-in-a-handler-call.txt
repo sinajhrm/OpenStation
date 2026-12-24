@@ -1,0 +1,14 @@
+error: error 12 inside the error handler of A reached the system error handler (an error in an error handler cannot be recovered) (at 260..272)
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 5
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  error 11 handled in A (t=0.000 s)
+  TPWrite: A handles 11
+  error: error 12 inside the error handler of A reached the system error handler (an error in an error handler cannot be recovered)

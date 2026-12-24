@@ -1,0 +1,19 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.3699999999999997
+final_joints: [-4.310173801754059e-18, -0.05403493181402563, 0.4178722687569607, -3.1415926535897927, 0.36383733694293535, -2.3415926535897937]
+instructions: 2
+trajectory: 70 samples, fingerprint d4002771998b28bf
+tcp_trace: 70 samples, fingerprint 0b9fddc520c34ee5
+marks: 2
+  0.0 to 0.9699999999999999 (at 0..0)
+  0.9699999999999999 to 1.3699999999999997 (at 0..0)
+closest: 1
+  MoveL <computed target> (at 0..0): wrist (0.3638373369429351, 0.9699999999999999), shoulder (1365.0000000000005, 0.9699999999999999), elbow (1.2898570055969802, 0.9699999999999999)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's axis-4/axis-6 quadrant could not be matched; the arm configuration (cfx, cf1) is as programmed
+  MoveJ <computed target>: 0.970 s (t=0.970 s)
+  MoveL <computed target>: 0.400 s (t=1.370 s)
+  program ended: cycle time 1.370 s

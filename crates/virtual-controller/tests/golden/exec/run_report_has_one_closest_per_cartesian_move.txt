@@ -1,0 +1,27 @@
+== run 1 ==
+error: none
+cycle_time_s: 3.105425265145147
+final_joints: [-0.1454849428476849, -0.04056272961468199, 0.4049584788609075, -0.39006343836647694, -0.391156758998271, 0.36321336823482]
+instructions: 5
+trajectory: 779 samples, fingerprint 9cf9f69dc075cd8e
+tcp_trace: 779 samples, fingerprint 38cac45783c9bd03
+marks: 5
+  0.0 to 0.5124695112882325 (at 0..0)
+  0.5124695112882325 to 0.9291393704871885 (at 0..0)
+  0.9291393704871885 to 2.2659174818120755 (at 0..0)
+  2.2659174818120755 to 2.68258734101099 (at 0..0)
+  2.68258734101099 to 3.105425265145147 (at 0..0)
+closest: 3
+  MoveL pa (at 0..0): wrist (0.2511723291001968, 0.9284695112882325), shoulder (1379.5742096748543, 0.7644695112882325), elbow (1.3027707954930339, 0.5124695112882325)
+  MoveC pb (at 0..0): wrist (0.04831599926080443, 1.5964695112882326), shoulder (1365.0000345281417, 1.5964695112882326), elbow (1.435005788126289, 2.2644695112882323)
+  MoveL pc (at 0..0): wrist (0.2517748894474727, 2.2684695112882327), shoulder (1379.5742096748543, 2.2884695112882323), elbow (1.302770795493033, 2.68258734101099)
+io_trace: 0
+log: 8
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ ps: 0.512 s (t=0.512 s)
+  MoveL pa: 0.417 s (t=0.929 s), fly-by
+  MoveC pb: 1.337 s (t=2.266 s), fly-by, held back by joint speed +0.08 s
+  MoveL pc: 0.417 s (t=2.683 s)
+  MoveJ ps: 0.423 s (t=3.105 s)
+  program ended: cycle time 3.105 s

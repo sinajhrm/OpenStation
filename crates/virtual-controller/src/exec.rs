@@ -2,6 +2,12 @@
 //! bodies with motion via `kine`, simulated I/O, deterministic virtual
 //! time, and an execution log.
 //!
+//! This file holds what one instruction does (dispatch, motion, signals,
+//! places, expressions) and what a run reports. The routines around the
+//! instructions (the stack of activations, calls and returns, the error
+//! handler rules, stepping, and the observer's clock) are in
+//! [`crate::machine`]; [`execute`] runs a [`Machine`] to the end.
+//!
 //! Evaluation follows the ADR-008 contract: operands left to right, `AND`
 //! and `OR` short-circuit, `XOR` is strict. Operator algebra is the RAPID
 //! kernel's §3.12 table (3HAC050946-001 rev L p. 63): `+` on strings
@@ -100,17 +106,18 @@ use kine::motion::{self, JointLeg};
 use kine::path::{self, ArcFlags, PathError, PathOptions, Segment};
 use kine::{fk, ik};
 use program_ir::ir::{
-    ArgIr, BinOpIr, Body, Callee, DataIr, ExprIr, Instr, InstrKind, LitIr, ModuleIr, MotionIr,
+    ArgIr, BinOpIr, Callee, DataIr, ExprIr, Instr, InstrKind, LitIr, ModuleIr, MotionIr,
     MotionKind, Name, Optionality, PassMode, Place, Projection, RoutineKindIr, SlotIr, SlotOrigin,
     SlotRef, Span, Storage, TypeRef, UnOpIr,
 };
 use station_model::scene::Pose;
 
 use crate::faults::Fault;
+use crate::machine::{Activation, Machine};
 use crate::motion_settings::{
     AccelError, MotionSettings, PathAccelRecord, SingMode, VelocityRecord,
 };
-use crate::rapid_sys::{self, SysProc};
+use crate::rapid_sys;
 use crate::sysdata;
 use crate::value::{self, Value};
 use std::sync::Arc;
@@ -342,47 +349,32 @@ pub struct RunReport {
     pub error: Option<RunError>,
 }
 
-/// Run `module` on `robot`. Never panics; every failure lands in
-/// [`RunReport::error`].
+/// Run `module` on `robot` from start to end. Never panics; every failure
+/// lands in [`RunReport::error`].
+///
+/// The program and the robot model are copied once for the run (a
+/// [`Machine`] owns what it runs); a caller that already shares them
+/// calls [`execute_shared`].
 #[must_use]
 pub fn execute(module: &ModuleIr, robot: &RobotModel, opts: &ExecOptions) -> RunReport {
-    let mut engine = Engine::new(module, robot, opts);
-    let error = match engine.run() {
-        Ok(()) | Err(Flow::Stop) => None,
-        Err(Flow::Fatal(e)) => Some(e),
-        Err(Flow::Raised { errno, span }) => Some(RunError {
-            message: match errno {
-                Some(n) => format!("unhandled error {}", rapid_sys::error_label_long(n)),
-                None => "unhandled error".to_owned(),
-            },
-            span,
-        }),
-    };
-    let queued = engine.pending.len() + engine.pending_joints.len();
-    if queued > 0 {
-        engine.log.push(format!(
-            "note: {queued} queued move(s) were not executed because the run ended first"
-        ));
-    }
-    if let Some(e) = &error {
-        engine.log.push(format!("error: {}", e.message));
-    } else {
-        engine
-            .log
-            .push(format!("program ended: cycle time {:.3} s", engine.clock));
-    }
-    RunReport {
-        log: engine.log,
-        io_trace: engine.io_trace,
-        cycle_time_s: engine.clock,
-        final_joints: engine.joints,
-        trajectory: engine.trajectory,
-        tcp_trace: engine.tcp_trace,
-        instructions: engine.instructions,
-        marks: engine.marks,
-        closest: engine.closest,
-        error,
-    }
+    execute_shared(
+        Arc::new(module.clone()),
+        Arc::new(robot.clone()),
+        opts.clone(),
+    )
+}
+
+/// [`execute`] for a program and a robot model that are already shared:
+/// nothing is copied.
+#[must_use]
+pub fn execute_shared(
+    module: Arc<ModuleIr>,
+    robot: Arc<RobotModel>,
+    opts: ExecOptions,
+) -> RunReport {
+    let mut machine = Machine::new(module, robot, opts);
+    machine.advance_to_end();
+    machine.into_report()
 }
 
 /// Evaluate every module-level data initializer in declaration order,
@@ -424,7 +416,7 @@ pub fn evaluate_static(
 }
 
 /// Why execution left a routine early.
-enum Flow {
+pub(crate) enum Flow {
     /// A runtime failure; ends the run.
     Fatal(RunError),
     /// A RAPID error looking for a handler up the call chain.
@@ -433,7 +425,7 @@ enum Flow {
     Stop,
 }
 
-fn fatal(message: impl Into<String>, span: Span) -> Flow {
+pub(crate) fn fatal(message: impl Into<String>, span: Span) -> Flow {
     Flow::Fatal(RunError {
         message: message.into(),
         span,
@@ -442,7 +434,7 @@ fn fatal(message: impl Into<String>, span: Span) -> Flow {
 
 /// A fault an error handler can catch: its `ERR_*` number looks for a
 /// handler up the call chain like a `RAISE` does.
-fn raise(fault: Fault, span: Span) -> Flow {
+pub(crate) fn raise(fault: Fault, span: Span) -> Flow {
     Flow::Raised {
         errno: rapid_sys::fault_errno(fault),
         span,
@@ -453,8 +445,8 @@ fn raise(fault: Fault, span: Span) -> Flow {
 /// statement: a conditional jump (the condition of an IF, ELSEIF, WHILE,
 /// FOR or TEST case) or a write to a compiler slot (a FOR counter or
 /// bound, a TEST subject). TRYNEXT cannot simply continue after such an
-/// instruction (see the `Step::TryNext` arm of [`Engine::run_routine`]).
-fn is_compound_head(instrs: &[Instr], pc: usize, slots: &[SlotIr]) -> bool {
+/// instruction (see the `Step::TryNext` arm of [`Engine::step_once`]).
+pub(crate) fn is_compound_head(instrs: &[Instr], pc: usize, slots: &[SlotIr]) -> bool {
     match instrs.get(pc).map(|i| &i.kind) {
         Some(InstrKind::JumpIfNot { .. }) => true,
         Some(InstrKind::Assign { place, .. }) => match place.base {
@@ -519,14 +511,14 @@ pub(crate) fn fmt_value(v: &Value) -> String {
 
 /// One routine invocation's storage. `routine` indexes
 /// [`ModuleIr::routines`] (`usize::MAX` for the module-init pseudo-frame).
-struct Frame {
-    routine: usize,
-    params: Vec<Option<Value>>,
-    slots: Vec<Option<Value>>,
+pub(crate) struct Frame {
+    pub(crate) routine: usize,
+    pub(crate) params: Vec<Option<Value>>,
+    pub(crate) slots: Vec<Option<Value>>,
 }
 
 /// Where a by-reference argument writes back to, resolved in the caller.
-struct WriteBack {
+pub(crate) struct WriteBack {
     param: usize,
     target: PlaceTarget,
     path: Vec<usize>,
@@ -535,16 +527,25 @@ struct WriteBack {
 }
 
 /// A storage cell, relative to one frame.
-enum PlaceTarget {
+pub(crate) enum PlaceTarget {
     ModuleData(usize),
     Param(usize),
     Slot(usize),
 }
 
-/// What an executed instruction asks the routine loop to do next.
-enum Step {
+/// What an executed instruction asks the routine loop
+/// ([`Engine::step_once`]) to do next.
+pub(crate) enum Step {
     Next,
     Jump(usize),
+    /// Enter routine `routine` of the module with its parameters bound;
+    /// when it returns, its by-reference parameters are written back and
+    /// this instruction is complete.
+    Call {
+        routine: usize,
+        params: Vec<Option<Value>>,
+        writebacks: Vec<WriteBack>,
+    },
     Return(Option<Value>),
     Retry,
     TryNext,
@@ -601,7 +602,7 @@ enum JointPace {
 }
 
 /// An optional argument of a system procedure call, as given.
-enum OptValue<'a> {
+pub(crate) enum OptValue<'a> {
     /// `\Name` alone.
     Switch,
     /// `\Name := expression`.
@@ -611,17 +612,20 @@ enum OptValue<'a> {
 }
 
 /// One optional argument that is present in a call.
-struct OptArg<'a> {
-    name: &'a Name,
-    value: OptValue<'a>,
-    span: Span,
+pub(crate) struct OptArg<'a> {
+    pub(crate) name: &'a Name,
+    pub(crate) value: OptValue<'a>,
+    pub(crate) span: Span,
 }
 
 /// The arguments of a system procedure call, split for reading: the
 /// positional ones in order, and the optional ones that are present. A
 /// conditional argument (`\Name ? parameter`) is present exactly when the
 /// calling routine's parameter is.
-fn split_call_args<'a>(args: &'a [ArgIr], frame: &Frame) -> (Vec<&'a ExprIr>, Vec<OptArg<'a>>) {
+pub(crate) fn split_call_args<'a>(
+    args: &'a [ArgIr],
+    frame: &Frame,
+) -> (Vec<&'a ExprIr>, Vec<OptArg<'a>>) {
     let mut positional = Vec::new();
     let mut optional = Vec::new();
     for arg in args {
@@ -651,7 +655,7 @@ fn split_call_args<'a>(args: &'a [ArgIr], frame: &Frame) -> (Vec<&'a ExprIr>, Ve
 
 /// The error for an optional argument a system procedure does not have;
 /// `takes` says what it does have ("only \FinePointRamp").
-fn unknown_option(proc_name: &str, takes: &str, opt: &OptArg<'_>) -> Flow {
+pub(crate) fn unknown_option(proc_name: &str, takes: &str, opt: &OptArg<'_>) -> Flow {
     fatal(
         format!(
             "{proc_name} has no argument \\{} (it takes {takes})",
@@ -685,20 +689,58 @@ fn is_motion_setting(identity: &str) -> bool {
     )
 }
 
-struct Engine<'a> {
-    module: &'a ModuleIr,
-    robot: &'a RobotModel,
-    opts: &'a ExecOptions,
-    module_data: Vec<Option<Value>>,
+/// Whether an instruction plays the motion queue before it runs. Anything
+/// with an observable effect synchronizes with the queued moves first.
+/// Pure logic (assignments, jumps, calls into the module) runs between
+/// zoned moves without breaking the blend: the real controller even runs
+/// it ahead of the motion (A28). The motion settings change what the
+/// next queued move gets; the moves already queued keep theirs (A-M3-5).
+/// A motion instruction decides for itself (see [`Engine::exec_motion`]).
+pub(crate) fn flushes_first(kind: &InstrKind) -> bool {
+    match kind {
+        InstrKind::Assign { .. }
+        | InstrKind::Jump { .. }
+        | InstrKind::JumpIfNot { .. }
+        | InstrKind::Return { .. }
+        | InstrKind::Motion(_)
+        | InstrKind::RetryFailed
+        | InstrKind::SkipFailed
+        | InstrKind::BindInterrupt { .. }
+        | InstrKind::CallProcedure {
+            callee: Callee::Routine(_),
+            ..
+        } => false,
+        InstrKind::CallProcedure {
+            callee: Callee::External(name),
+            ..
+        } => !is_motion_setting(&name.identity),
+        _ => true,
+    }
+}
+
+/// The interpreter's state for one loaded program: its data, the robot's
+/// planned motion, the virtual clock and everything a run reports. The
+/// stack of routine activations is not here: [`crate::machine`] steps
+/// one, and a function called in an expression runs on one of its own.
+///
+/// It shares the program and the robot model and owns its options, so a
+/// [`Machine`] can outlive the caller's borrows and move to another
+/// thread.
+pub(crate) struct Engine {
+    pub(crate) module: Arc<ModuleIr>,
+    pub(crate) robot: Arc<RobotModel>,
+    pub(crate) opts: ExecOptions,
+    pub(crate) module_data: Vec<Option<Value>>,
     signals: HashMap<String, f64>,
-    joints: [f64; 6],
-    clock: f64,
+    pub(crate) joints: [f64; 6],
+    /// The interpreter's time (s): the end of everything planned so far.
+    pub(crate) clock: f64,
     /// Most recent handled error number (RAPID `ERRNO`, kernel §7.1).
-    errno: Option<f64>,
-    log: Vec<String>,
-    io_trace: Vec<IoEvent>,
-    trajectory: Vec<TrajSample>,
-    tcp_trace: Vec<TcpSample>,
+    pub(crate) errno: Option<f64>,
+    pub(crate) log: Vec<String>,
+    pub(crate) io_trace: Vec<IoEvent>,
+    pub(crate) trajectory: Vec<TrajSample>,
+    pub(crate) tcp_trace: Vec<TcpSample>,
     /// Queued zoned cartesian moves, blended into one path on flush.
     pending: Vec<QueuedMove>,
     /// Queued zoned joint moves, planned as one chain on flush. At most
@@ -706,40 +748,60 @@ struct Engine<'a> {
     /// kind plays the queue first.
     pending_joints: Vec<QueuedJoint>,
     /// The motion settings in force; the defaults when a run starts.
-    settings: MotionSettings,
-    instructions: u64,
+    pub(crate) settings: MotionSettings,
+    pub(crate) instructions: u64,
     warned: Vec<String>,
-    marks: Vec<ExecMark>,
+    pub(crate) marks: Vec<ExecMark>,
+    /// The marks of the motion instructions alone, in the order the moves
+    /// start: what a motion pointer reads (the instruction the robot is
+    /// executing, as distinct from the one the interpreter is at).
+    pub(crate) motion_marks: Vec<ExecMark>,
     /// Singularity minima of the executed cartesian moves.
-    closest: Vec<MoveClosest>,
+    pub(crate) closest: Vec<MoveClosest>,
     /// The system retry counter: RETRYs since it was last reset. One per
     /// run, not one per handler ("an internal system counter",
     /// 3HAC050917-001 rev AC p. 620).
-    retries: u32,
+    pub(crate) retries: u32,
     /// The next number `BookErrNo` hands out.
-    next_booked: f64,
+    pub(crate) next_booked: f64,
+    /// Empty stacks kept for the functions that expressions call
+    /// ([`Engine::call_function`]): each call takes one and gives it back.
+    pub(crate) spare_stacks: Vec<Vec<Activation>>,
 }
 
-impl<'a> Engine<'a> {
-    fn new(module: &'a ModuleIr, robot: &'a RobotModel, opts: &'a ExecOptions) -> Self {
+impl Engine {
+    /// An engine for a program the caller keeps: the program, the robot
+    /// model and the options are copied.
+    fn new(module: &ModuleIr, robot: &RobotModel, opts: &ExecOptions) -> Self {
+        Self::shared(
+            Arc::new(module.clone()),
+            Arc::new(robot.clone()),
+            opts.clone(),
+        )
+    }
+
+    /// An engine for a shared program and robot model.
+    pub(crate) fn shared(module: Arc<ModuleIr>, robot: Arc<RobotModel>, opts: ExecOptions) -> Self {
+        let start_joints = opts.start_joints;
+        let start_pos = fk::flange_pose(&robot, &start_joints).translation;
         Self {
             module,
             robot,
             opts,
             module_data: Vec::new(),
             signals: HashMap::new(),
-            joints: opts.start_joints,
+            joints: start_joints,
             clock: 0.0,
             errno: None,
             log: Vec::new(),
             io_trace: Vec::new(),
             trajectory: vec![TrajSample {
                 t: 0.0,
-                joints: opts.start_joints,
+                joints: start_joints,
             }],
             tcp_trace: vec![TcpSample {
                 t: 0.0,
-                pos: fk::flange_pose(robot, &opts.start_joints).translation,
+                pos: start_pos,
             }],
             pending: Vec::new(),
             pending_joints: Vec::new(),
@@ -747,72 +809,17 @@ impl<'a> Engine<'a> {
             instructions: 0,
             warned: Vec::new(),
             marks: Vec::new(),
+            motion_marks: Vec::new(),
             closest: Vec::new(),
             retries: 0,
             next_booked: rapid_sys::FIRST_BOOKED_ERRNO,
+            spare_stacks: Vec::new(),
         }
     }
-}
-impl Engine<'_> {
-    fn run(&mut self) -> Result<(), Flow> {
-        // Initialize module data in declaration order.
-        let module = self.module;
-        self.module_data = vec![None; module.data.len()];
-        for i in 0..module.data.len() {
-            let data = &module.data[i];
-            let v = match &data.init {
-                Some(expr) => Some(self.eval_outside_routine(expr)?),
-                None => self.default_for_data(data),
-            };
-            self.module_data[i] = v;
-        }
-        // Find the entry routine.
-        let entry_identity = self.opts.entry.to_lowercase();
-        let Some(entry) = module
-            .routines
-            .iter()
-            .position(|r| r.name.identity == entry_identity)
-        else {
-            return Err(fatal(
-                format!("no routine named '{}' in the module", self.opts.entry),
-                module.span,
-            ));
-        };
-        let routine = &module.routines[entry];
-        if !matches!(routine.kind, RoutineKindIr::Procedure) {
-            return Err(fatal(
-                format!("'{}' is not a procedure", routine.name.display),
-                routine.span,
-            ));
-        }
-        if routine
-            .params
-            .iter()
-            .any(|p| matches!(p.optionality, Optionality::Required))
-        {
-            return Err(fatal(
-                format!(
-                    "'{}' takes required parameters and cannot be an entry point",
-                    routine.name.display
-                ),
-                routine.span,
-            ));
-        }
-        self.log
-            .push(format!("program started: {}", routine.name.display));
-        // The motion settings are at their defaults when "starting program
-        // execution from the beginning" (3HAC050917-001 rev AC, AccSet
-        // p. 28; the same list for SingArea, p. 734).
-        self.settings.reset();
-        let params = vec![None; routine.params.len()];
-        match self.run_routine(entry, params, 0) {
-            Ok(_) | Err(Flow::Stop) => {
-                // The program ended: the robot finishes any queued path.
-                self.flush_motion()?;
-                Ok(())
-            }
-            Err(other) => Err(other),
-        }
+
+    /// How many moves wait in the look-ahead queues.
+    pub(crate) fn queued_moves(&self) -> usize {
+        self.pending.len() + self.pending_joints.len()
     }
 
     fn warn_once(&mut self, note: &str) {
@@ -822,7 +829,10 @@ impl Engine<'_> {
         }
     }
 
-    fn budget(&mut self, span: Span) -> Result<(), Flow> {
+    /// Count one instruction and check what may end the run before it:
+    /// the stop flag, the instruction budget and the time limit. Also
+    /// publishes the clock for a progress display.
+    pub(crate) fn budget(&mut self, span: Span) -> Result<(), Flow> {
         self.instructions += 1;
         if let Some(stop) = &self.opts.stop
             && stop.load(Ordering::Relaxed)
@@ -858,284 +868,12 @@ impl Engine<'_> {
         Ok(())
     }
 
-    // ---- Routine execution ---------------------------------------------
-
-    /// Run routine `idx`. Returns the function value (None for procedures)
-    /// and the final parameter values (for by-ref write-backs).
-    #[allow(clippy::too_many_lines)]
-    fn run_routine(
+    pub(crate) fn dim_size(
         &mut self,
-        idx: usize,
-        params: Vec<Option<Value>>,
+        dim: &ExprIr,
+        frame: &mut Frame,
         depth: usize,
-    ) -> Result<(Option<Value>, Vec<Option<Value>>), Flow> {
-        let module = self.module;
-        let Some(routine) = module.routines.get(idx) else {
-            return Err(fatal("call to a routine that does not exist", module.span));
-        };
-        if depth > 128 {
-            return Err(fatal(
-                "call depth exceeded 128 — unbounded recursion?",
-                routine.span,
-            ));
-        }
-        let mut frame = Frame {
-            routine: idx,
-            params,
-            slots: vec![None; routine.slots.len()],
-        };
-        // Slot initializers run at routine entry, in declaration order;
-        // slots without one get their type default (compiler temps stay
-        // empty until the lowered code writes them).
-        for i in 0..routine.slots.len() {
-            let slot = &routine.slots[i];
-            let v = match &slot.init {
-                Some(expr) => Some(self.eval(expr, &mut frame, depth)?),
-                None => {
-                    let mut sizes = Vec::new();
-                    let mut sized = true;
-                    for dim in &slot.dims {
-                        match self.dim_size(dim, &mut frame, depth) {
-                            Some(n) => sizes.push(n),
-                            None => {
-                                sized = false;
-                                break;
-                            }
-                        }
-                    }
-                    if sized {
-                        self.default_for_ty(&slot.ty, &sizes)
-                    } else {
-                        None
-                    }
-                }
-            };
-            frame.slots[i] = v;
-        }
-
-        let mut in_handler = false;
-        let mut body: &Body = &routine.body;
-        let mut pc: usize = 0;
-        let mut failed_pc: usize = 0;
-        let mut errno: Option<f64> = None;
-        // The instruction a RETRY runs again: when it completes, the
-        // system retry counter resets.
-        // ASSUMPTION: A-M4-U4 - the counter is one per run and resets when
-        // execution moves past the failed instruction (it completes after
-        // a RETRY, TRYNEXT, a RETURN from the handler) and at
-        // ResetRetryCount; the manual's "reset before trying the next
-        // instruction" read that way (docs/decisions.md).
-        let mut retried_pc: Option<usize> = None;
-        // An error the failed instruction raises without being executed
-        // again (ERR_EXCRTYMAX after too many RETRYs).
-        let mut carried: Option<Flow> = None;
-        let excrtymax = rapid_sys::fault_errno(Fault::RetryLimit);
-
-        loop {
-            let result = if let Some(flow) = carried.take() {
-                Err(flow)
-            } else {
-                if pc >= body.instrs.len() {
-                    if in_handler {
-                        // Kernel §7.1 (3HAC050946-001 rev L p. 98): reaching
-                        // the end of an error handler calls the system error
-                        // handler, which "just reports the error and stops
-                        // the execution".
-                        return Err(fatal(
-                            match errno {
-                                Some(n) => format!(
-                                    "error {} not recovered: the error handler reached its \
-                                     end (system error handler stops execution)",
-                                    rapid_sys::error_label(n)
-                                ),
-                                None => "error not recovered: the error handler reached its \
-                                         end (system error handler stops execution)"
-                                    .to_owned(),
-                            },
-                            routine.span,
-                        ));
-                    }
-                    // End of the main body: procedure return.
-                    return Ok((None, frame.params));
-                }
-                let instr = &body.instrs[pc];
-                self.budget(instr.span)?;
-                let result = self.exec_instr(instr, &mut frame, depth);
-                // The retried instruction completed: execution moves past
-                // it, and the counter starts again (3HAC050917-001 rev AC
-                // p. 620: reset "before trying the next instruction").
-                if result.is_ok() && !in_handler && retried_pc == Some(pc) {
-                    self.retries = 0;
-                    retried_pc = None;
-                }
-                result
-            };
-            let here = body.instrs.get(pc).map_or(routine.span, |i| i.span);
-            match result {
-                Ok(Step::Next) => pc += 1,
-                Ok(Step::Jump(to)) => pc = to,
-                Ok(Step::Return(v)) => {
-                    if in_handler {
-                        // Leaving the handler for the caller: the caller's
-                        // next instruction is tried, so the counter resets.
-                        self.retries = 0;
-                    }
-                    return Ok((v, frame.params));
-                }
-                Ok(Step::Retry) => {
-                    if !in_handler {
-                        return Err(fatal("RETRY outside an error handler", here));
-                    }
-                    // ASSUMPTION: A-M4-U16 - a RETRY after a RAISE in this
-                    // routine runs the RAISE again (the manual says only that
-                    // it "cannot" restart it), so it ends at the retry limit
-                    // (docs/decisions.md).
-                    let failed_span = routine.body.instrs.get(failed_pc).map_or(here, |i| i.span);
-                    if self.retries >= self.opts.max_retries {
-                        // RETRY p. 624: "If the maximum number of retries
-                        // (4 retries) is exceeded then the program execution
-                        // stops with an error message"; the errnum table
-                        // (p. 1667): ERR_EXCRTYMAX "RAISE or TRYNEXT can be
-                        // used to handle this error". The failed instruction
-                        // raises ERR_EXCRTYMAX once; a RETRY while handling
-                        // it stops the run (A-M4-U4).
-                        if errno.is_some() && errno == excrtymax {
-                            return Err(fatal(
-                                format!(
-                                    "more than {} RETRYs ({}): the system error handler stops \
-                                     execution",
-                                    self.opts.max_retries,
-                                    rapid_sys::err_name(Fault::RetryLimit)
-                                ),
-                                here,
-                            ));
-                        }
-                        carried = Some(raise(Fault::RetryLimit, failed_span));
-                    } else {
-                        self.retries += 1;
-                        retried_pc = Some(failed_pc);
-                    }
-                    in_handler = false;
-                    body = &routine.body;
-                    pc = failed_pc;
-                }
-                Ok(Step::TryNext) => {
-                    if !in_handler {
-                        return Err(fatal("TRYNEXT outside an error handler", here));
-                    }
-                    // Lowering turns IF, ELSEIF, WHILE, FOR and TEST into a
-                    // conditional jump followed by the body (and FOR/TEST into
-                    // compiler slots set up first), so the instruction after a
-                    // failed condition is the first of a branch whose
-                    // condition was never true. Where a controller goes then
-                    // is not modelled: the run stops honestly instead of
-                    // taking that branch.
-                    if is_compound_head(&routine.body.instrs, failed_pc, &routine.slots) {
-                        let failed_span =
-                            routine.body.instrs.get(failed_pc).map_or(here, |i| i.span);
-                        return Err(fatal(rapid_sys::TRYNEXT_IN_CONDITION, failed_span));
-                    }
-                    // "The internal system retry counter is reset before
-                    // trying the next instruction (even if this is done by
-                    // the system at TRYNEXT)" (p. 620).
-                    self.retries = 0;
-                    retried_pc = None;
-                    in_handler = false;
-                    body = &routine.body;
-                    pc = failed_pc + 1;
-                }
-                Err(Flow::Raised {
-                    errno: raised,
-                    span,
-                }) => {
-                    if in_handler {
-                        let Some(n) = raised else {
-                            // A RAISE without a number passes the handled
-                            // error on to the caller (kernel §7.1).
-                            return Err(Flow::Raised { errno, span });
-                        };
-                        // Kernel p. 98: "It is not possible to recover from
-                        // or respond to errors that occur within an error
-                        // handler ... Such errors are always propagated to
-                        // the system error handler." Kernel p. 74: "A raise
-                        // statement including an error number must not
-                        // appear in the error handler of a routine."
-                        let coded_raise = matches!(
-                            body.instrs.get(pc).map(|i| &i.kind),
-                            Some(InstrKind::RaiseError { code: Some(_) })
-                        );
-                        let message = if coded_raise && self.raisable(n) {
-                            format!(
-                                "RAISE with an error number ({}) inside the error handler of \
-                                 {}: such a RAISE must not appear in an error handler; the \
-                                 system error handler stops execution",
-                                rapid_sys::error_label(n),
-                                routine.name.display
-                            )
-                        } else if coded_raise {
-                            // The RAISE itself failed (its number is out of
-                            // range, or computing it faulted): `n` is that
-                            // error, not the number the program wrote.
-                            format!(
-                                "a RAISE with an error number inside the error handler of {} \
-                                 failed with error {}; such a RAISE must not appear in an error \
-                                 handler; the system error handler stops execution",
-                                routine.name.display,
-                                rapid_sys::error_label_long(n)
-                            )
-                        } else {
-                            format!(
-                                "error {} inside the error handler of {} reached the system \
-                                 error handler (an error in an error handler cannot be \
-                                 recovered)",
-                                rapid_sys::error_label_long(n),
-                                routine.name.display
-                            )
-                        };
-                        return Err(fatal(message, span));
-                    }
-                    let Some(handler) = &routine.error_handler else {
-                        return Err(Flow::Raised {
-                            errno: raised,
-                            span,
-                        });
-                    };
-                    let mut matches = handler.filter.is_empty();
-                    for f in &handler.filter {
-                        let fv = self
-                            .eval(f, &mut frame, depth)?
-                            .as_num()
-                            .map_err(|e| fatal(e, f.span()))?;
-                        if raised == Some(fv) {
-                            matches = true;
-                        }
-                    }
-                    if !matches {
-                        return Err(Flow::Raised {
-                            errno: raised,
-                            span,
-                        });
-                    }
-                    errno = raised;
-                    // ERRNO holds the most recent error number (kernel §7.1).
-                    self.errno = raised;
-                    self.log.push(format!(
-                        "error {} handled in {} (t={:.3} s)",
-                        raised.map_or_else(|| "(no number)".to_owned(), rapid_sys::error_label),
-                        routine.name.display,
-                        self.clock
-                    ));
-                    failed_pc = pc;
-                    in_handler = true;
-                    body = &handler.body;
-                    pc = 0;
-                }
-                Err(other) => return Err(other),
-            }
-        }
-    }
-
-    fn dim_size(&mut self, dim: &ExprIr, frame: &mut Frame, depth: usize) -> Option<usize> {
+    ) -> Option<usize> {
         let n = self.eval(dim, frame, depth).ok()?.as_num().ok()?;
         if n.fract() != 0.0 || n < 1.0 || n > 1e6 {
             return None;
@@ -1146,33 +884,20 @@ impl Engine<'_> {
 
     // ---- Instruction dispatch ------------------------------------------
 
-    fn exec_instr(&mut self, instr: &Instr, frame: &mut Frame, depth: usize) -> Result<Step, Flow> {
+    /// Run one instruction of the routine `frame` belongs to. The motion
+    /// queue has been played first where the instruction asks for it
+    /// ([`flushes_first`]; the routine loop does that as a step of its
+    /// own). A call into the module is not run here: its arguments are
+    /// bound and the loop is asked to enter the routine ([`Step::Call`]).
+    /// `module` is the engine's program.
+    pub(crate) fn exec_instr(
+        &mut self,
+        module: &ModuleIr,
+        instr: &Instr,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Result<Step, Flow> {
         let span = instr.span;
-        // Anything with an observable effect synchronizes with the motion
-        // queue first. Pure logic (assignments, jumps, calls into the
-        // module) runs between zoned moves without breaking the blend —
-        // the real controller even runs it ahead of the motion (A28).
-        match &instr.kind {
-            InstrKind::Assign { .. }
-            | InstrKind::Jump { .. }
-            | InstrKind::JumpIfNot { .. }
-            | InstrKind::Return { .. }
-            | InstrKind::Motion(_)
-            | InstrKind::RetryFailed
-            | InstrKind::SkipFailed
-            | InstrKind::BindInterrupt { .. }
-            | InstrKind::CallProcedure {
-                callee: Callee::Routine(_),
-                ..
-            } => {}
-            // Motion settings change what the next queued move gets;
-            // the moves already queued keep theirs (A-M3-5).
-            InstrKind::CallProcedure {
-                callee: Callee::External(name),
-                ..
-            } if is_motion_setting(&name.identity) => {}
-            _ => self.flush_motion()?,
-        }
         match &instr.kind {
             InstrKind::Assign { place, value } => {
                 let v = self.eval(value, frame, depth)?;
@@ -1194,17 +919,21 @@ impl Engine<'_> {
                 };
                 Ok(Step::Return(v))
             }
-            InstrKind::CallProcedure { callee, args } => {
-                match callee {
-                    Callee::Routine(idx) => {
-                        self.call_routine(*idx, args, frame, depth, span)?;
-                    }
-                    Callee::External(name) => {
-                        self.call_external_proc(name, args, frame, depth, span)?;
-                    }
+            InstrKind::CallProcedure { callee, args } => match callee {
+                Callee::Routine(idx) => {
+                    let (params, writebacks) =
+                        self.bind_call(module, *idx, args, frame, depth, span)?;
+                    Ok(Step::Call {
+                        routine: *idx,
+                        params,
+                        writebacks,
+                    })
                 }
-                Ok(Step::Next)
-            }
+                Callee::External(name) => {
+                    self.call_external_proc(name, args, frame, depth, span)?;
+                    Ok(Step::Next)
+                }
+            },
             InstrKind::Motion(m) => {
                 self.exec_motion(m, frame, depth, span)?;
                 Ok(Step::Next)
@@ -1371,16 +1100,19 @@ impl Engine<'_> {
 
     // ---- Calls -----------------------------------------------------------
 
-    /// Bind arguments, run a module routine, apply by-ref write-backs.
-    fn call_routine(
+    /// Bind the arguments of a call to routine `idx` of `module` (the
+    /// engine's program) in the caller's frame: the callee's parameter
+    /// values, and where its by-reference parameters write back to when
+    /// it returns ([`Self::write_back`]).
+    pub(crate) fn bind_call(
         &mut self,
+        module: &ModuleIr,
         idx: usize,
         args: &[ArgIr],
         caller: &mut Frame,
         depth: usize,
         span: Span,
-    ) -> Result<Option<Value>, Flow> {
-        let module = self.module;
+    ) -> Result<(Vec<Option<Value>>, Vec<WriteBack>), Flow> {
         let Some(routine) = module.routines.get(idx) else {
             return Err(fatal("call to a routine that does not exist", span));
         };
@@ -1481,7 +1213,19 @@ impl Engine<'_> {
                 params[p_idx] = Some(v);
             }
         }
-        let (result, final_params) = self.run_routine(idx, params, depth + 1)?;
+        Ok((params, writebacks))
+    }
+
+    /// A called routine has returned with the parameter values
+    /// `final_params`: copy its by-reference parameters back into the
+    /// caller's data (A22). `span` is the call.
+    pub(crate) fn write_back(
+        &mut self,
+        writebacks: &[WriteBack],
+        final_params: &[Option<Value>],
+        caller: &mut Frame,
+        span: Span,
+    ) -> Result<(), Flow> {
         for wb in writebacks {
             if let Some(Some(v)) = final_params.get(wb.param) {
                 self.write_resolved(
@@ -1494,102 +1238,17 @@ impl Engine<'_> {
                 )?;
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     /// Whether a program may `RAISE` the number `n`: an integer from 1 to
     /// 90 (kernel p. 74), or a number `BookErrNo` booked in this run
     /// ("It is also possible to book an error number outside the range
     /// 1-90 with the instruction BookErrNo", RAISE p. 580).
-    fn raisable(&self, n: f64) -> bool {
+    pub(crate) fn raisable(&self, n: f64) -> bool {
         n.fract() == 0.0
             && ((rapid_sys::RAISE_MIN..=rapid_sys::RAISE_MAX).contains(&n)
                 || (rapid_sys::FIRST_BOOKED_ERRNO..self.next_booked).contains(&n))
-    }
-
-    /// A RAPID system procedure that `rapid_sys` names.
-    fn call_sys_proc(
-        &mut self,
-        proc: SysProc,
-        args: &[ArgIr],
-        frame: &mut Frame,
-        depth: usize,
-        span: Span,
-    ) -> Result<(), Flow> {
-        match proc {
-            SysProc::TpWrite => {
-                // The string, then the optional argument's value directly
-                // after it (TPWrite p. 884).
-                let (positional, optional) = split_call_args(args, frame);
-                let mut line = String::new();
-                for e in positional {
-                    match self.eval(e, frame, depth)? {
-                        Value::Str(s) => line.push_str(&s),
-                        other => line.push_str(&fmt_value(&other)),
-                    }
-                }
-                for opt in &optional {
-                    let v = match &opt.value {
-                        OptValue::Expr(e) => self.eval(e, frame, depth)?,
-                        OptValue::Passed(v) => v.clone(),
-                        OptValue::Switch => continue,
-                    };
-                    line.push_str(&rapid_sys::tpwrite_option_text(&opt.name.identity, &v));
-                }
-                self.log.push(rapid_sys::tpwrite_log_line(&line));
-                Ok(())
-            }
-            SysProc::Stop => {
-                self.log.push(rapid_sys::STOP_LOG_LINE.to_owned());
-                Err(Flow::Stop)
-            }
-            SysProc::ResetRetryCount => {
-                if !args.is_empty() {
-                    return Err(fatal(rapid_sys::RESET_RETRY_COUNT_NO_ARGUMENTS, span));
-                }
-                self.retries = 0;
-                Ok(())
-            }
-            SysProc::BookErrNo => self.exec_bookerrno(args, frame, depth, span),
-        }
-    }
-
-    /// `BookErrNo ErrorName` (3HAC050917-001 rev AC p. 51): give the
-    /// errnum variable a new error number that `RAISE` accepts. "The new
-    /// error variable must be declared with an initial value of -1".
-    fn exec_bookerrno(
-        &mut self,
-        args: &[ArgIr],
-        frame: &mut Frame,
-        depth: usize,
-        span: Span,
-    ) -> Result<(), Flow> {
-        let (positional, optional) = split_call_args(args, frame);
-        if let Some(opt) = optional.first() {
-            return Err(unknown_option(
-                rapid_sys::BOOKERRNO,
-                "no optional arguments",
-                opt,
-            ));
-        }
-        let [ExprIr::Load { place }] = positional.as_slice() else {
-            return Err(fatal(rapid_sys::BOOKERRNO_ONE_VARIABLE, span));
-        };
-        let current = self
-            .read_place(place, frame, depth)?
-            .as_num()
-            .map_err(|e| fatal(rapid_sys::bookerrno_not_a_number(&e), place.span))?;
-        if current != -1.0 {
-            // ASSUMPTION: A-M4-U1 - the manual states the -1 rule but not
-            // what a controller does otherwise; OpenStation stops the run.
-            return Err(fatal(
-                rapid_sys::bookerrno_not_minus_one(current),
-                place.span,
-            ));
-        }
-        let n = self.next_booked;
-        self.next_booked += 1.0;
-        self.write_place(place, frame, Value::Num(n), depth)
     }
 
     fn call_external_proc(
@@ -1914,11 +1573,11 @@ impl Engine<'_> {
         // The axes the move starts from: the end of the joint move queued
         // before it, if one is waiting.
         let seed = self.joint_queue_end();
-        let Some(current) = ik::conf_data(self.robot, &seed) else {
+        let Some(current) = ik::conf_data(&self.robot, &seed) else {
             // A robot family without configuration numbering: nearest.
-            return Ok(ik::nearest_to_seed(self.robot, flange, &seed)?.map(|s| s.joints));
+            return Ok(ik::nearest_to_seed(&self.robot, flange, &seed)?.map(|s| s.joints));
         };
-        let all = ik::solve_flange_seeded(self.robot, flange, Some(&seed))?;
+        let all = ik::solve_flange_seeded(&self.robot, flange, Some(&seed))?;
         let mut best: Option<(f64, [f64; 6])> = None;
         for sol in &all.solutions {
             if sol.conf.cfx & ARM_BITS != current.cfx & ARM_BITS {
@@ -1950,7 +1609,7 @@ impl Engine<'_> {
         if let Some((_, joints)) = best {
             return Ok(Some(joints));
         }
-        let nearest = ik::nearest_to_seed(self.robot, flange, &seed)?;
+        let nearest = ik::nearest_to_seed(&self.robot, flange, &seed)?;
         if nearest.is_some() {
             self.warn_once(
                 "ConfJ \\Off: no solution of a MoveJ target keeps the arm's current \
@@ -2117,7 +1776,7 @@ impl Engine<'_> {
             Some(t) => JointPace::Timed(t),
             None => JointPace::Chord { v_tcp, v_ori },
         };
-        let target_name = expr_display_name(&m.target, self.module);
+        let target_name = expr_display_name(&m.target, &self.module);
 
         match m.kind {
             MotionKind::JointAbsolute | MotionKind::Joint => {
@@ -2193,7 +1852,7 @@ impl Engine<'_> {
                 let to_tcp = self.motion_tcp_target(&m.target, frame, depth, &wobj)?;
                 let start_tcp = match self.pending.last() {
                     Some(q) => q.end_tcp,
-                    None => path::tcp_pose(self.robot, &self.joints, &tcp_to_flange),
+                    None => path::tcp_pose(&self.robot, &self.joints, &tcp_to_flange),
                 };
                 let zone_mm = if zone.fine { 0.0 } else { zone.pzone_tcp };
                 // The tool turns in the reorientation zone of the point
@@ -2272,7 +1931,7 @@ impl Engine<'_> {
     /// Play every queued move: the robot finishes what it was told to do
     /// before anything with an observable effect happens. At most one of
     /// the two queues holds moves.
-    fn flush_motion(&mut self) -> Result<(), Flow> {
+    pub(crate) fn flush_motion(&mut self) -> Result<(), Flow> {
         self.flush_cartesian()?;
         self.flush_joints()
     }
@@ -2330,7 +1989,7 @@ impl Engine<'_> {
                 cfx: robconf[3].round() as i32,
             };
             let seed = self.joint_queue_end();
-            let sol = ik::solve_with_conf(self.robot, flange, &seed, want)
+            let sol = ik::solve_with_conf(&self.robot, flange, &seed, want)
                 .map_err(|e| fatal(format!("{target_name}: {e}"), span))?;
             let Some((sol, matched)) = sol else {
                 return Err(self.reach_error(flange, target_name, span));
@@ -2387,8 +2046,8 @@ impl Engine<'_> {
     fn joint_move_time(&self, from: &[f64; 6], to: &[f64; 6], pace: JointPace) -> f64 {
         match pace {
             JointPace::Chord { v_tcp, v_ori } => {
-                let from_pose = fk::flange_pose(self.robot, from);
-                let to_pose = fk::flange_pose(self.robot, to);
+                let from_pose = fk::flange_pose(&self.robot, from);
+                let to_pose = fk::flange_pose(&self.robot, to);
                 let dist = (to_pose.translation - from_pose.translation).length();
                 let angle = from_pose.rotation.angle_between(to_pose.rotation);
                 (dist / v_tcp).max(angle / v_ori)
@@ -2412,7 +2071,7 @@ impl Engine<'_> {
         let legs: Vec<JointLeg> = moves.iter().map(|q| q.leg).collect();
         let tframe = moves[0].tframe;
         let chain = motion::plan_joint_chain(
-            self.robot,
+            &self.robot,
             &self.joints,
             &legs,
             tframe.translation,
@@ -2445,7 +2104,7 @@ impl Engine<'_> {
             });
             self.tcp_trace.push(TcpSample {
                 t: start + s.t,
-                pos: fk::flange_pose(self.robot, &s.joints)
+                pos: fk::flange_pose(&self.robot, &s.joints)
                     .compose(tframe)
                     .translation,
             });
@@ -2461,11 +2120,13 @@ impl Engine<'_> {
                 .get(i)
                 .copied()
                 .unwrap_or(chain.duration);
-            self.marks.push(ExecMark {
+            let mark = ExecMark {
                 t_start: start + prev_t,
                 t_end: start + end_t,
                 span: q.span,
-            });
+            };
+            self.marks.push(mark);
+            self.motion_marks.push(mark);
             let mut line = format!(
                 "{} {}: {:.3} s (t={:.3} s)",
                 q.label,
@@ -2497,9 +2158,9 @@ impl Engine<'_> {
         }
         let moves = std::mem::take(&mut self.pending);
         let segments: Vec<Segment> = moves.iter().map(|q| q.seg).collect();
-        let mut opts = PathOptions::new(self.robot, self.opts.sample_dt);
+        let mut opts = PathOptions::new(&self.robot, self.opts.sample_dt);
         opts.tcp_to_flange = moves[0].tcp_to_flange;
-        let plan = path::plan_path(self.robot, self.joints, &segments, &opts).map_err(|e| {
+        let plan = path::plan_path(&self.robot, self.joints, &segments, &opts).map_err(|e| {
             let seg_idx = match e {
                 PathError::PointsTooClose { segment }
                 | PathError::Unreachable { segment, .. }
@@ -2530,11 +2191,13 @@ impl Engine<'_> {
         let mut prev_t = 0.0;
         for (i, q) in moves.iter().enumerate() {
             let end_t = plan.seg_end_times.get(i).copied().unwrap_or(plan.duration);
-            self.marks.push(ExecMark {
+            let mark = ExecMark {
                 t_start: start + prev_t,
                 t_end: start + end_t,
                 span: q.instr_span,
-            });
+            };
+            self.marks.push(mark);
+            self.motion_marks.push(mark);
             // A zone into a following move is a fly-by point only when the
             // planner blended it; one it had to plan as a stop (the path
             // turns straight back there, A-M3-13) is logged as that.
@@ -2621,7 +2284,7 @@ impl Engine<'_> {
             }
             // The posture at the minimum's time words the note.
             let joints = path::joints_at(samples, local_t);
-            let what = singularity_text(self.robot, kind, distance, joints.as_ref());
+            let what = singularity_text(&self.robot, kind, distance, joints.as_ref());
             self.log.push(format!(
                 "note: {} {}: {what} at t={:.3} s",
                 q.label,
@@ -2665,7 +2328,7 @@ impl Engine<'_> {
 
     fn reach_error(&self, flange: &Pose, target: &str, span: Span) -> Flow {
         let p = flange.translation;
-        match ik::solve_flange(self.robot, flange) {
+        match ik::solve_flange(&self.robot, flange) {
             Ok(report) if report.reachable => fatal(
                 format!(
                     "{target}: no configuration within joint limits reaches \
@@ -2711,7 +2374,7 @@ impl Engine<'_> {
         frame: &mut Frame,
         depth: usize,
     ) -> Result<(PlaceTarget, Vec<usize>), Flow> {
-        let module = self.module;
+        let module: &ModuleIr = &self.module;
         let routine = module.routines.get(frame.routine);
         let (target, mut ty): (PlaceTarget, TypeRef) = match &place.base {
             SlotRef::ModuleData(i) => {
@@ -2781,7 +2444,7 @@ impl Engine<'_> {
 
     /// Component position and type within a (possibly aliased) record type.
     fn component_index(&self, ty: &TypeRef, comp: &Name) -> Result<(usize, TypeRef), String> {
-        let module = self.module;
+        let module: &ModuleIr = &self.module;
         let mut name = match ty {
             TypeRef::Named(n) => n.clone(),
             TypeRef::Unknown => {
@@ -2834,7 +2497,7 @@ impl Engine<'_> {
         Err(format!("unknown record type '{name}'"))
     }
 
-    fn read_place(
+    pub(crate) fn read_place(
         &mut self,
         place: &Place,
         frame: &mut Frame,
@@ -2952,7 +2615,9 @@ impl Engine<'_> {
         if let PlaceTarget::ModuleData(i) = target
             && self.module_data.get(*i).is_some_and(Option::is_none)
         {
-            let module = self.module;
+            // The declaration is read while the engine evaluates its
+            // array sizes, so the program is held on its own here.
+            let module = Arc::clone(&self.module);
             let Some(d) = module.data.get(*i) else {
                 return Err(fatal("missing module data", span));
             };
@@ -2972,17 +2637,16 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn write_place(
+    pub(crate) fn write_place(
         &mut self,
         place: &Place,
         frame: &mut Frame,
         value: Value,
         depth: usize,
     ) -> Result<(), Flow> {
-        let module = self.module;
         match &place.base {
             SlotRef::ModuleData(i) => {
-                if let Some(d) = module.data.get(*i)
+                if let Some(d) = self.module.data.get(*i)
                     && d.storage == Storage::Constant
                 {
                     return Err(fatal(
@@ -2992,7 +2656,8 @@ impl Engine<'_> {
                 }
             }
             SlotRef::Slot(i) => {
-                if let Some(s) = module
+                if let Some(s) = self
+                    .module
                     .routines
                     .get(frame.routine)
                     .and_then(|r| r.slots.get(*i))
@@ -3020,7 +2685,8 @@ impl Engine<'_> {
                     // An optional parameter that was not passed cannot be
                     // written either: ERR_NOTPRES, as for a read (the
                     // assignment must not make it present).
-                    let optional = module
+                    let optional = self
+                        .module
                         .routines
                         .get(frame.routine)
                         .and_then(|r| r.params.get(*i))
@@ -3096,7 +2762,7 @@ impl Engine<'_> {
 
     // ---- Defaults --------------------------------------------------------
 
-    fn default_for_data(&mut self, data: &DataIr) -> Option<Value> {
+    pub(crate) fn default_for_data(&mut self, data: &DataIr) -> Option<Value> {
         let mut sizes = Vec::new();
         for dim in &data.dims {
             let mut frame = Frame {
@@ -3110,7 +2776,7 @@ impl Engine<'_> {
         self.default_for_ty(&data.ty, &sizes)
     }
 
-    fn default_for_ty(&self, ty: &TypeRef, dims: &[usize]) -> Option<Value> {
+    pub(crate) fn default_for_ty(&self, ty: &TypeRef, dims: &[usize]) -> Option<Value> {
         if let Some((first, rest)) = dims.split_first() {
             let inner = self.default_for_ty(ty, rest)?;
             return Some(Value::Aggregate(vec![inner; *first]));
@@ -3128,7 +2794,7 @@ impl Engine<'_> {
         if depth > 8 {
             return None;
         }
-        let module = self.module;
+        let module: &ModuleIr = &self.module;
         let mut name = name.to_owned();
         for _ in 0..8 {
             if let Some(alias) = module.aliases.iter().find(|a| a.name.identity == name) {
@@ -3173,7 +2839,7 @@ impl Engine<'_> {
 
     /// Evaluate an expression with no routine frame (module-data
     /// initializers, array dimensions).
-    fn eval_outside_routine(&mut self, e: &ExprIr) -> Result<Value, Flow> {
+    pub(crate) fn eval_outside_routine(&mut self, e: &ExprIr) -> Result<Value, Flow> {
         let mut frame = Frame {
             routine: usize::MAX,
             params: Vec::new(),
@@ -3182,7 +2848,12 @@ impl Engine<'_> {
         self.eval(e, &mut frame, 0)
     }
 
-    fn eval(&mut self, e: &ExprIr, frame: &mut Frame, depth: usize) -> Result<Value, Flow> {
+    pub(crate) fn eval(
+        &mut self,
+        e: &ExprIr,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Result<Value, Flow> {
         match e {
             ExprIr::Lit { value, .. } => Ok(match value {
                 LitIr::Num(n) => Value::Num(*n),
@@ -3220,15 +2891,15 @@ impl Engine<'_> {
             }
             ExprIr::CallFunction { callee, args, span } => match callee {
                 Callee::Routine(idx) => {
-                    let module = self.module;
-                    let is_fn = module
+                    let is_fn = self
+                        .module
                         .routines
                         .get(*idx)
                         .is_some_and(|r| matches!(r.kind, RoutineKindIr::Function(_)));
                     if !is_fn {
                         return Err(fatal("call target is not a function", *span));
                     }
-                    let v = self.call_routine(*idx, args, frame, depth, *span)?;
+                    let v = self.call_function(*idx, args, frame, depth, *span)?;
                     // ASSUMPTION: A-M4-U22 - ERR_FNCNORET is raised at the
                     // call, in the caller, where the missing value is needed
                     // (the manual does not say whose handler sees it).
@@ -3528,11 +3199,169 @@ fn expr_display_name(expr: &ExprIr, module: &ModuleIr) -> String {
     "<computed target>".to_owned()
 }
 
+/// Golden files of run reports, shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/common/golden.rs"]
+mod golden;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use program_ir::ir::{ErrorHandlerIr, ParamIr, RoutineIr, SlotIr, SlotOrigin};
+    use crate::machine::{MachineState, Progress};
+    use program_ir::ir::{Body, ErrorHandlerIr, ParamIr, RoutineIr, SlotIr, SlotOrigin};
+
+    /// Every run of these tests goes through here: this function stands
+    /// in front of the engine's `execute` that `use super::*` brings in.
+    /// The report is pinned by the running test's golden file,
+    /// `tests/golden/exec/<test>.txt` ([`golden::check_unit_run`]), and
+    /// the same program run in steps of one display frame must give the
+    /// same report.
+    fn execute(module: &ModuleIr, robot: &RobotModel, opts: &ExecOptions) -> RunReport {
+        let report = super::execute(module, robot, opts);
+        golden::check_unit_run(&report);
+        // A stop flag is another thread's to set: when the run ends is
+        // then not the program's doing, and it is not repeated.
+        if opts.stop.is_none() {
+            let stepped = run_in_frames(module, robot, opts);
+            golden::assert_same_report(&stepped, &report, "in steps of 16 667 µs");
+        }
+        report
+    }
+
+    /// Run a program with the observer's time advanced in steps of 16 667
+    /// µs (a display frame at 60 Hz). Where the interpreter is far ahead
+    /// (a long move or wait), the steps skip to one frame before its
+    /// clock, so that a wait of hours does not take millions of steps.
+    fn run_in_frames(module: &ModuleIr, robot: &RobotModel, opts: &ExecOptions) -> RunReport {
+        const FRAME_US: u64 = 16_667;
+        let mut machine = Machine::new(
+            Arc::new(module.clone()),
+            Arc::new(robot.clone()),
+            opts.clone(),
+        );
+        let mut t_us = 0;
+        while !matches!(machine.state(), MachineState::Ended { .. }) {
+            machine.advance_to_us(t_us);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ahead_us = (machine.clock_s() * 1e6) as u64;
+            t_us = t_us
+                .saturating_add(FRAME_US)
+                .max(ahead_us.saturating_sub(FRAME_US));
+        }
+        machine.into_report()
+    }
+
+    impl Engine {
+        /// A whole run on a bare engine, for the tests that read the
+        /// engine's state afterwards: the steps a [`Machine`] takes to the
+        /// end of a program, without its report.
+        fn run(&mut self) -> Result<(), Flow> {
+            let module = Arc::clone(&self.module);
+            let mut stack = Vec::new();
+            let ran = self.begin(&module, &mut stack).and_then(|()| {
+                loop {
+                    if let Progress::Finished { .. } = self.step_once(&module, &mut stack)? {
+                        break Ok(());
+                    }
+                }
+            });
+            match ran {
+                // The program ended: the robot finishes any queued path.
+                Ok(()) | Err(Flow::Stop) => self.flush_motion(),
+                Err(other) => Err(other),
+            }
+        }
+    }
+
+    #[test]
+    fn runs_of_these_tests_are_pinned_by_golden_files() {
+        // The golden file of a run is found by the name of the test that
+        // makes it, which is the name the test harness gives the test's
+        // thread. Without that name no run would be compared.
+        assert_eq!(
+            golden::current_test().as_deref(),
+            Some("runs_of_these_tests_are_pinned_by_golden_files")
+        );
+        // A report that differs in one number is told from its golden
+        // text, and the message names the line.
+        let m = module(
+            Vec::new(),
+            vec![procedure(
+                "main",
+                vec![instr(InstrKind::WaitTime {
+                    seconds: lit(0.5),
+                    extras: Vec::new(),
+                })],
+            )],
+        );
+        let report = run(&m);
+        let pinned = golden::report_text(&report);
+        assert!(pinned.contains("cycle_time_s: 0.5\n"), "{pinned}");
+        assert_eq!(golden::golden_difference(&pinned, &pinned), None);
+        let mut later = report.clone();
+        later.cycle_time_s = 0.500_000_000_000_000_1;
+        later.trajectory[1].joints[2] = 1e-300;
+        let difference = golden::golden_difference(&pinned, &golden::report_text(&later))
+            .expect("a changed report differs from its golden text");
+        assert!(
+            difference.starts_with("first difference at line 2:"),
+            "{difference}"
+        );
+        later.cycle_time_s = report.cycle_time_s;
+        let difference = golden::golden_difference(&pinned, &golden::report_text(&later))
+            .expect("one changed sample differs from its golden text");
+        assert!(difference.contains("trajectory: 2 samples"), "{difference}");
+    }
+
+    #[test]
+    fn every_run_of_a_golden_file_is_made_by_its_test() {
+        use std::collections::BTreeMap;
+        // The rule: a test that passed must have made the last run of its
+        // file; a failing test is left to fail on its own; a file without
+        // its test is reported.
+        let outcomes = golden::test_outcomes(
+            "running 4 tests\n\
+             test exec::tests::all_made ... ok\n\
+             test exec::tests::short ... ok\n\
+             test exec::tests::broken ... FAILED\n\
+             test exec::tests::panics - should panic ... ok\n\
+             \n\
+             test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+        assert_eq!(
+            outcomes,
+            BTreeMap::from([
+                ("all_made".to_owned(), true),
+                ("broken".to_owned(), false),
+                ("panics".to_owned(), true),
+                ("short".to_owned(), true),
+            ])
+        );
+        let made = golden::runs_made("all_made 1\nshort 1\nall_made 3\nall_made 2\nbroken 1\n");
+        assert_eq!(made.get("all_made"), Some(&3));
+        let wanted = BTreeMap::from([
+            ("all_made".to_owned(), 3),
+            ("broken".to_owned(), 4),
+            ("gone".to_owned(), 1),
+            ("panics".to_owned(), 0),
+            ("short".to_owned(), 2),
+        ]);
+        assert_eq!(
+            golden::missing_runs(&wanted, &made, &outcomes),
+            [
+                "gone.txt: no test of that name ran (a golden file without its test?)",
+                "short.txt: the test made 1 of the file's 2 run(s); nothing was compared with \
+                 the rest",
+            ]
+        );
+
+        // The tests of this module, run once more and counted.
+        golden::assert_every_golden_run_is_made(
+            "exec::tests::",
+            "every_run_of_a_golden_file_is_made_by_its_test",
+        );
+    }
 
     fn irb4600_40_255() -> RobotModel {
         RobotModel::irb4600_40_255()

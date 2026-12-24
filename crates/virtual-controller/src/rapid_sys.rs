@@ -3,19 +3,26 @@
 //! interrupt instructions are interpreted inside the virtual controller",
 //! decision of record D3).
 //!
-//! The engine's semantics stay neutral (`faults.rs` and `exec.rs`); every
-//! RAPID name added since M4 lives here: the `ERR_*` error constants and
-//! their numbers, the mapping from a neutral [`Fault`] to its constant,
-//! the `dionum` constants `high`/`low`/`edge`, the names of the system
-//! procedures the engine runs (`TPWrite`, `Stop`, `ResetRetryCount`,
-//! `BookErrNo`) and the number format `TPWrite` prints. `sysdata.rs`
-//! keeps the predefined motion data it had before (ADR-006 debt).
+//! The engine's semantics stay neutral (`faults.rs`, `exec.rs` and
+//! `machine.rs`); every RAPID name added since M4 lives here: the `ERR_*`
+//! error constants and their numbers, the mapping from a neutral
+//! [`Fault`] to its constant, the `dionum` constants `high`/`low`/`edge`,
+//! the system procedures the engine runs (`TPWrite`, `Stop`,
+//! `ResetRetryCount`, `BookErrNo`: their names, what they do, their
+//! messages and the number format `TPWrite` prints) and the messages of
+//! the error handler rules that use the keywords `RETRY`, `TRYNEXT` and
+//! `RAISE`. `sysdata.rs` keeps the predefined motion data it had before
+//! (ADR-006 debt).
 //!
 //! Sources: 3HAC050917-001 rev AC (RAPID instructions, functions and data
 //! types, RobotWare 6.16.04; "Instr" below) and 3HAC050946-001 rev L
 //! (RAPID kernel, RobotWare 6.16.03; "Kernel" below).
 
-use crate::exec::{fmt_num, fmt_value};
+use program_ir::ir::{ArgIr, ExprIr, Span};
+
+use crate::exec::{
+    Engine, Flow, Frame, OptValue, fatal, fmt_num, fmt_value, split_call_args, unknown_option,
+};
 use crate::faults::Fault;
 use crate::value::Value;
 
@@ -415,12 +422,152 @@ pub(crate) fn bookerrno_not_minus_one(held: f64) -> String {
     )
 }
 
+impl Engine {
+    /// Run a RAPID system procedure that this module names
+    /// ([`sys_proc`]).
+    pub(crate) fn call_sys_proc(
+        &mut self,
+        proc: SysProc,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        match proc {
+            SysProc::TpWrite => {
+                // The string, then the optional argument's value directly
+                // after it (TPWrite p. 884).
+                let (positional, optional) = split_call_args(args, frame);
+                let mut line = String::new();
+                for e in positional {
+                    match self.eval(e, frame, depth)? {
+                        Value::Str(s) => line.push_str(&s),
+                        other => line.push_str(&fmt_value(&other)),
+                    }
+                }
+                for opt in &optional {
+                    let v = match &opt.value {
+                        OptValue::Expr(e) => self.eval(e, frame, depth)?,
+                        OptValue::Passed(v) => v.clone(),
+                        OptValue::Switch => continue,
+                    };
+                    line.push_str(&tpwrite_option_text(&opt.name.identity, &v));
+                }
+                self.log.push(tpwrite_log_line(&line));
+                Ok(())
+            }
+            SysProc::Stop => {
+                self.log.push(STOP_LOG_LINE.to_owned());
+                Err(Flow::Stop)
+            }
+            SysProc::ResetRetryCount => {
+                if !args.is_empty() {
+                    return Err(fatal(RESET_RETRY_COUNT_NO_ARGUMENTS, span));
+                }
+                self.retries = 0;
+                Ok(())
+            }
+            SysProc::BookErrNo => self.exec_bookerrno(args, frame, depth, span),
+        }
+    }
+
+    /// `BookErrNo ErrorName` (3HAC050917-001 rev AC p. 51): give the
+    /// errnum variable a new error number that `RAISE` accepts. "The new
+    /// error variable must be declared with an initial value of -1".
+    fn exec_bookerrno(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        if let Some(opt) = optional.first() {
+            return Err(unknown_option(BOOKERRNO, "no optional arguments", opt));
+        }
+        let [ExprIr::Load { place }] = positional.as_slice() else {
+            return Err(fatal(BOOKERRNO_ONE_VARIABLE, span));
+        };
+        let current = self
+            .read_place(place, frame, depth)?
+            .as_num()
+            .map_err(|e| fatal(bookerrno_not_a_number(&e), place.span))?;
+        if current != -1.0 {
+            // ASSUMPTION: A-M4-U1 - the manual states the -1 rule but not
+            // what a controller does otherwise; OpenStation stops the run.
+            return Err(fatal(bookerrno_not_minus_one(current), place.span));
+        }
+        let n = self.next_booked;
+        self.next_booked += 1.0;
+        self.write_place(place, frame, Value::Num(n), depth)
+    }
+}
+
 /// TRYNEXT after an error in a lowered condition (or the setup of a FOR or
 /// TEST statement): the next instruction would be the first of the body
 /// whose condition was never evaluated.
 pub(crate) const TRYNEXT_IN_CONDITION: &str = "TRYNEXT after an error in the condition of an \
      IF, WHILE, FOR or TEST statement is not supported yet (the next instruction would run a \
      branch whose condition was never evaluated)";
+
+/// `RETRY` executed where no error is being handled.
+pub(crate) const RETRY_OUTSIDE_HANDLER: &str = "RETRY outside an error handler";
+
+/// `TRYNEXT` executed where no error is being handled.
+pub(crate) const TRYNEXT_OUTSIDE_HANDLER: &str = "TRYNEXT outside an error handler";
+
+/// A `RETRY` while the handler is handling `ERR_EXCRTYMAX`: the run stops
+/// (RETRY, Instr p. 624: "If the maximum number of retries (4 retries) is
+/// exceeded then the program execution stops with an error message").
+pub(crate) fn retry_limit_exceeded(max_retries: u32) -> String {
+    format!(
+        "more than {} RETRYs ({}): the system error handler stops execution",
+        max_retries,
+        err_name(Fault::RetryLimit)
+    )
+}
+
+/// An error handler reached its end while handling error `errno` (Kernel
+/// p. 98: reaching the end of an error handler calls the system error
+/// handler, which "just reports the error and stops the execution").
+pub(crate) fn handler_reached_its_end(errno: Option<f64>) -> String {
+    match errno {
+        Some(n) => format!(
+            "error {} not recovered: the error handler reached its end (system error handler \
+             stops execution)",
+            error_label(n)
+        ),
+        None => "error not recovered: the error handler reached its end (system error handler \
+                 stops execution)"
+            .to_owned(),
+    }
+}
+
+/// A `RAISE` with the error number `n` inside the error handler of
+/// `routine` (Kernel p. 74: "A raise statement including an error number
+/// must not appear in the error handler of a routine.").
+pub(crate) fn coded_raise_in_handler(n: f64, routine: &str) -> String {
+    format!(
+        "RAISE with an error number ({}) inside the error handler of {}: such a RAISE must not \
+         appear in an error handler; the system error handler stops execution",
+        error_label(n),
+        routine
+    )
+}
+
+/// A `RAISE` with an error number inside the error handler of `routine`
+/// that itself failed with error `n` (its number is out of range, or
+/// computing it faulted): `n` is that error, not the number the program
+/// wrote.
+pub(crate) fn failed_coded_raise_in_handler(n: f64, routine: &str) -> String {
+    format!(
+        "a RAISE with an error number inside the error handler of {} failed with error {}; \
+         such a RAISE must not appear in an error handler; the system error handler stops \
+         execution",
+        routine,
+        error_label_long(n)
+    )
+}
 
 /// The text `TPWrite` appends for its optional argument `option` (a
 /// lower-case identity): directly after the string, with no space

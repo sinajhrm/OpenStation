@@ -1,0 +1,30 @@
+== run 1 ==
+error: TRYNEXT after an error in the condition of an IF, WHILE, FOR or TEST statement is not supported yet (the next instruction would run a branch whose condition was never evaluated) (at 0..0)
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 2
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 3
+  program started: main
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error: TRYNEXT after an error in the condition of an IF, WHILE, FOR or TEST statement is not supported yet (the next instruction would run a branch whose condition was never evaluated)
+== run 2 ==
+error: none
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 6
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  TPWrite: then
+  TPWrite: after
+  program ended: cycle time 0.000 s

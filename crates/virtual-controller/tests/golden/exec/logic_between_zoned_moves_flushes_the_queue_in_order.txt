@@ -1,0 +1,25 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.3791497848140146
+final_joints: [0.1454849428476849, -0.04056272961468199, 0.4049584788609075, 0.3900634383664765, -0.391156758998271, -0.3632133682348204]
+instructions: 4
+trajectory: 71 samples, fingerprint c6ffaf8fc18e4a85
+tcp_trace: 71 samples, fingerprint 0130f845637e9994
+marks: 4
+  0.0 to 0.5124695112882325 (at 0..0)
+  0.5124695112882325 to 0.9458096480511233 (at 0..0)
+  0.9458096480511233 to 0.9458096480511233 (at 0..0)
+  0.9458096480511233 to 1.3791497848140146 (at 0..0)
+closest: 2
+  MoveL <computed target> (at 0..0): wrist (0.36383733694293685, 0.9458096480511233), shoulder (1365.0000000000007, 0.9458096480511233), elbow (1.2898570055969785, 0.9458096480511233)
+  MoveL <computed target> (at 0..0): wrist (0.36383733694293685, 0.9458096480511233), shoulder (1365.0000000000007, 0.9458096480511233), elbow (1.2898570055969785, 0.9458096480511233)
+io_trace: 1
+  0.9458096480511233 do_cut = 1.0 (program)
+log: 7
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.512 s (t=0.512 s)
+  MoveL <computed target>: 0.433 s (t=0.946 s)
+  Set do_cut := 1 (t=0.946 s)
+  MoveL <computed target>: 0.433 s (t=1.379 s)
+  program ended: cycle time 1.379 s

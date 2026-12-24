@@ -1,0 +1,72 @@
+== run 1 ==
+error: none
+cycle_time_s: 2.4625445432728723
+final_joints: [0.0, -0.08365004050222646, 0.24880138544641683, -3.141592653589793, 0.16515134494419015, 3.141592653589793]
+instructions: 3
+trajectory: 618 samples, fingerprint d5ac3fe762815ea9
+tcp_trace: 618 samples, fingerprint b6d56b9643de893f
+marks: 3
+  0.0 to 1.0679419459877022 (at 0..0)
+  1.0679419459877022 to 1.9292044065099847 (at 0..0)
+  1.9292044065099847 to 2.4625445432728723 (at 0..0)
+closest: 1
+  MoveL pC (at 0..0): wrist (0.16515134494419037, 2.4625445432728723), shoulder (1364.9999999999993, 2.3812044065099847), elbow (1.2898570055969802, 1.9292044065099847)
+io_trace: 0
+log: 8
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ pA: 1.068 s (t=1.068 s)
+  note: a MoveJ target's axis-4/axis-6 quadrant could not be matched; the arm configuration (cfx, cf1) is as programmed
+  note: a zone between a joint move and a linear or circular move runs as a stop point (OpenStation does not blend mixed corners)
+  MoveJ pB: 0.861 s (t=1.929 s)
+  MoveL pC: 0.533 s (t=2.463 s)
+  program ended: cycle time 2.463 s
+== run 2 ==
+error: none
+cycle_time_s: 2.5712820827505927
+final_joints: [0.0, -0.08365004050222646, 0.24880138544641683, -3.141592653589793, 0.16515134494419015, -3.141592653589793]
+instructions: 3
+trajectory: 645 samples, fingerprint 1bbced8a3e92859f
+tcp_trace: 645 samples, fingerprint eff95d12f8d6c2b9
+marks: 3
+  0.0 to 1.0679419459877022 (at 0..0)
+  1.0679419459877022 to 1.601282082750593 (at 0..0)
+  1.601282082750593 to 2.5712820827505927 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.36383733694293685, 1.601282082750593), shoulder (1365.0000000000007, 1.601282082750593), elbow (1.2898570055969785, 1.601282082750593)
+io_trace: 0
+log: 8
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ pA: 1.068 s (t=1.068 s)
+  note: a zone between a joint move and a linear or circular move runs as a stop point (OpenStation does not blend mixed corners)
+  MoveL pB: 0.533 s (t=1.601 s)
+  note: a MoveJ target's axis-4/axis-6 quadrant could not be matched; the arm configuration (cfx, cf1) is as programmed
+  MoveJ pC: 0.970 s (t=2.571 s)
+  program ended: cycle time 2.571 s
+== run 3 ==
+error: none
+cycle_time_s: 3.104622219513484
+final_joints: [0.18114257416707794, -0.06281469288526509, 0.2292686487391551, -2.3061732134698674, 0.24538802591004988, -3.961860073917908]
+instructions: 4
+trajectory: 779 samples, fingerprint a5d83a35a9d97b70
+tcp_trace: 779 samples, fingerprint a2bd41b3b2df4086
+marks: 4
+  0.0 to 1.0679419459877022 (at 0..0)
+  1.0679419459877022 to 1.601282082750593 (at 0..0)
+  1.601282082750593 to 2.5712820827505927 (at 0..0)
+  2.5712820827505927 to 3.104622219513484 (at 0..0)
+closest: 2
+  MoveL pB (at 0..0): wrist (0.36383733694293685, 1.601282082750593), shoulder (1365.0000000000007, 1.601282082750593), elbow (1.2898570055969785, 1.601282082750593)
+  MoveL pD (at 0..0): wrist (0.16515134494419037, 2.5712820827505927), shoulder (1364.9999999999998, 2.5712820827505927), elbow (1.4589278889075228, 2.5712820827505927)
+io_trace: 0
+log: 9
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  note: a zone between a joint move and a linear or circular move runs as a stop point (OpenStation does not blend mixed corners)
+  MoveJ pA: 1.068 s (t=1.068 s)
+  MoveL pB: 0.533 s (t=1.601 s)
+  note: a MoveJ target's axis-4/axis-6 quadrant could not be matched; the arm configuration (cfx, cf1) is as programmed
+  MoveJ pC: 0.970 s (t=2.571 s)
+  MoveL pD: 0.533 s (t=3.105 s)
+  program ended: cycle time 3.105 s

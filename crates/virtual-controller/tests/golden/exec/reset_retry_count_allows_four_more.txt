@@ -1,0 +1,44 @@
+== run 1 ==
+error: none
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 50
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 11
+  program started: main
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  TPWrite: 8
+  program ended: cycle time 0.000 s
+== run 2 ==
+error: none
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 35
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 11
+  program started: main
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  TPWrite: no reset
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  error ERR_EXCRTYMAX handled in main (t=0.000 s)
+  TPWrite: limit
+  TPWrite: 5
+  program ended: cycle time 0.000 s

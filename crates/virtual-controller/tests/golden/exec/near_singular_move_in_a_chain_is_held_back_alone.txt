@@ -1,0 +1,26 @@
+== run 1 ==
+error: none
+cycle_time_s: 3.4634838963666246
+final_joints: [-0.0485901127366408, -0.061461058921449485, -0.14024825568760635, 4.653302250203701, 0.4373781422765281, -1.9464864628981902]
+instructions: 4
+trajectory: 175 samples, fingerprint b3c1decbe74accb3
+tcp_trace: 175 samples, fingerprint b7fb431c0ba30971
+marks: 4
+  0.0 to 1.399361385665108 (at 0..0)
+  1.399361385665108 to 2.062521626116281 (at 0..0)
+  2.062521626116281 to 2.8003236559174427 (at 0..0)
+  2.8003236559174427 to 3.4634838963666246 (at 0..0)
+closest: 3
+  MoveL pA (at 0..0): wrist (0.042721701412784974, 2.059361385665108), shoulder (1302.2290499708647, 2.059361385665108), elbow (0.8993871349607723, 1.399361385665108)
+  MoveL pB (at 0..0): wrist (0.007426199772946784, 2.459361385665108), shoulder (1305.352096072749, 2.079361385665108), elbow (1.1531907405109596, 2.799361385665108)
+  MoveL pC (at 0..0): wrist (0.03303995775622548, 2.8193613856651076), shoulder (1316.9337120749951, 3.4634838963666246), elbow (1.152829623181539, 2.8193613856651076)
+io_trace: 0
+log: 8
+  program started: main
+  MoveAbsJ <computed target>: 1.399 s (t=1.399 s)
+  MoveL pA: 0.663 s (t=2.063 s), fly-by
+  MoveL pB: 0.738 s (t=2.800 s), fly-by, held back by joint speed +0.48 s
+  note: MoveL pB: near the wrist singularity (axis 5 at 0.4°) at t=2.459 s
+  MoveL pC: 0.663 s (t=3.463 s)
+  note: MoveL pC: near the wrist singularity (axis 5 at 1.9°) at t=2.819 s
+  program ended: cycle time 3.463 s

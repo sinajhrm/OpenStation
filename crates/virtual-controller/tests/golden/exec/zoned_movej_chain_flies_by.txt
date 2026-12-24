@@ -1,0 +1,76 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.549239215084352
+final_joints: [0.3, 0.6000000000000001, -0.5000000000000013, -0.19999999999999987, 0.7000000000000011, 0.8999999999999999]
+instructions: 3
+trajectory: 390 samples, fingerprint 76ba04dd33f1ebbe
+tcp_trace: 390 samples, fingerprint f9bb212318bf2394
+marks: 3
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 0.9570921721373777 (at 0..0)
+  0.9570921721373777 to 1.549239215084352 (at 0..0)
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.556 s (t=0.957 s), fly-by
+  MoveJ p3: 0.592 s (t=1.549 s)
+  program ended: cycle time 1.549 s
+== run 2 ==
+error: none
+cycle_time_s: 1.5884415822940485
+final_joints: [0.3, 0.6000000000000001, -0.5000000000000013, -0.19999999999999987, 0.7000000000000011, 0.8999999999999999]
+instructions: 3
+trajectory: 400 samples, fingerprint 053c97b8080428a8
+tcp_trace: 400 samples, fingerprint c98f0757591e3a3f
+marks: 3
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 0.9717485934103215 (at 0..0)
+  0.9717485934103215 to 1.5884415822940485 (at 0..0)
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.571 s (t=0.972 s)
+  MoveJ p3: 0.617 s (t=1.588 s)
+  program ended: cycle time 1.588 s
+== run 3 ==
+error: none
+cycle_time_s: 6.343085959827162
+final_joints: [0.3, 0.6000000000000001, -0.5000000000000013, -0.19999999999999987, 0.7000000000000011, 0.8999999999999999]
+instructions: 3
+trajectory: 1588 samples, fingerprint 735c748ba57516a1
+tcp_trace: 1588 samples, fingerprint 1734ade128e574b6
+marks: 3
+  0.0 to 2.004461140685302 (at 0..0)
+  2.004461140685302 to 4.49122238953903 (at 0..0)
+  4.49122238953903 to 6.343085959827162 (at 0..0)
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  MoveJ p1: 2.004 s (t=2.004 s)
+  MoveJ p2: 2.487 s (t=4.491 s), fly-by
+  MoveJ p3: 1.852 s (t=6.343 s)
+  program ended: cycle time 6.343 s
+== run 4 ==
+error: none
+cycle_time_s: 6.34308595982716
+final_joints: [0.3, 0.6000000000000001, -0.5000000000000013, -0.19999999999999987, 0.7000000000000011, 0.8999999999999999]
+instructions: 3
+trajectory: 1588 samples, fingerprint 9c6c79ca0ba4194f
+tcp_trace: 1588 samples, fingerprint 631b7709e84a4461
+marks: 3
+  0.0 to 2.004461140685302 (at 0..0)
+  2.004461140685302 to 4.491222389539029 (at 0..0)
+  4.491222389539029 to 6.34308595982716 (at 0..0)
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  MoveJ p1: 2.004 s (t=2.004 s)
+  MoveJ p2: 2.487 s (t=4.491 s)
+  MoveJ p3: 1.852 s (t=6.343 s)
+  program ended: cycle time 6.343 s

@@ -1,0 +1,95 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.549239215084352
+final_joints: [0.3, 0.6000000000000001, -0.5000000000000013, -0.19999999999999987, 0.7000000000000011, 0.8999999999999999]
+instructions: 3
+trajectory: 390 samples, fingerprint 76ba04dd33f1ebbe
+tcp_trace: 390 samples, fingerprint f9bb212318bf2394
+marks: 3
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 0.9570921721373777 (at 0..0)
+  0.9570921721373777 to 1.549239215084352 (at 0..0)
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.556 s (t=0.957 s), fly-by
+  MoveJ p3: 0.592 s (t=1.549 s)
+  program ended: cycle time 1.549 s
+== run 2 ==
+error: none
+cycle_time_s: 1.549239215084352
+final_joints: [0.3, 0.6000000000000001, -0.5000000000000013, -0.19999999999999987, 0.7000000000000011, 0.8999999999999999]
+instructions: 4
+trajectory: 390 samples, fingerprint 76ba04dd33f1ebbe
+tcp_trace: 390 samples, fingerprint f9bb212318bf2394
+marks: 3
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 0.9570921721373777 (at 0..0)
+  0.9570921721373777 to 1.549239215084352 (at 0..0)
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.556 s (t=0.957 s), fly-by
+  MoveJ p3: 0.592 s (t=1.549 s)
+  program ended: cycle time 1.549 s
+== run 3 ==
+error: none
+cycle_time_s: 1.8430479033934095
+final_joints: [0.3, 0.6000000000000001, -0.5000000000000013, -0.19999999999999987, 0.7000000000000011, 0.8999999999999999]
+instructions: 5
+trajectory: 463 samples, fingerprint f6a36e1e3fc332c1
+tcp_trace: 463 samples, fingerprint af15907038394ec0
+marks: 3
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 1.0168640350427518 (at 0..0)
+  1.0168640350427518 to 1.8430479033934095 (at 0..0)
+closest: 0
+io_trace: 0
+log: 5
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.616 s (t=1.017 s), fly-by
+  MoveJ p3: 0.826 s (t=1.843 s)
+  program ended: cycle time 1.843 s
+== run 4 ==
+error: none
+cycle_time_s: 1.5884415822940485
+final_joints: [0.3, 0.6000000000000001, -0.5000000000000013, -0.19999999999999987, 0.7000000000000011, 0.8999999999999999]
+instructions: 4
+trajectory: 400 samples, fingerprint 053c97b8080428a8
+tcp_trace: 400 samples, fingerprint c98f0757591e3a3f
+marks: 4
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 0.9717485934103215 (at 0..0)
+  0.9717485934103215 to 0.9717485934103215 (at 0..0)
+  0.9717485934103215 to 1.5884415822940485 (at 0..0)
+closest: 0
+io_trace: 1
+  0.9717485934103215 do_grip = 1.0 (program)
+log: 6
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.571 s (t=0.972 s)
+  Set do_grip := 1 (t=0.972 s)
+  MoveJ p3: 0.617 s (t=1.588 s)
+  program ended: cycle time 1.588 s
+== run 5 ==
+error: unhandled error ERR_DIVZERO (division by zero) (at 0..0)
+cycle_time_s: 0.4008922281370604
+final_joints: [0.0, 0.3000000000000007, -0.20000000000000107, 0.0, 0.5000000000000007, 0.0]
+instructions: 3
+trajectory: 102 samples, fingerprint 44a9320980979af3
+tcp_trace: 102 samples, fingerprint 3e0563b485fd253c
+marks: 1
+  0.0 to 0.4008922281370604 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  note: 1 queued move(s) were not executed because the run ended first
+  error: unhandled error ERR_DIVZERO (division by zero)

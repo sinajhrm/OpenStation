@@ -1,0 +1,24 @@
+== run 1 ==
+error: none
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 16
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 13
+  program started: main
+  error ERR_ILLRAISE handled in main (t=0.000 s)
+  TPWrite: 1069
+  error ERR_ILLRAISE handled in main (t=0.000 s)
+  TPWrite: 1069
+  error ERR_ILLRAISE handled in main (t=0.000 s)
+  TPWrite: 1069
+  error 1 handled in main (t=0.000 s)
+  TPWrite: 1
+  error 90 handled in main (t=0.000 s)
+  TPWrite: 90
+  TPWrite: end
+  program ended: cycle time 0.000 s

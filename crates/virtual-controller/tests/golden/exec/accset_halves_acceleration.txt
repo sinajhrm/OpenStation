@@ -1,0 +1,72 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.1006384771867426
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 2
+trajectory: 277 samples, fingerprint 0c179ad9c3635685
+tcp_trace: 277 samples, fingerprint d83e363d5631d4ef
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1006384771867426 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376568893431, 0.8179709729938511), shoulder (1365.0001625956927, 0.8179709729938511), elbow (1.2898571490543311, 0.8179709729938511)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pB: 0.567 s (t=1.101 s)
+  program ended: cycle time 1.101 s
+== run 2 ==
+error: none
+cycle_time_s: 1.1673047235154992
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 3
+trajectory: 294 samples, fingerprint f713bff02123960a
+tcp_trace: 294 samples, fingerprint 15de9e0e62f71c8d
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1673047235154992 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376574921671, 0.8499709729938512), shoulder (1365.0001629020455, 0.8499709729938512), elbow (1.2898571493246251, 0.8499709729938512)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pB: 0.633 s (t=1.167 s)
+  program ended: cycle time 1.167 s
+== run 3 ==
+error: none
+cycle_time_s: 0.5496502745895159
+final_joints: [0.0, 0.4363323129985824, -0.4363323129985824, 0.0, 0.5235987755982988, 0.0]
+instructions: 2
+trajectory: 30 samples, fingerprint c5a6b4c16fbdb4c2
+tcp_trace: 30 samples, fingerprint 3ac61282b2202542
+marks: 2
+  0.0 to 0.3806194236438125 (at 0..0)
+  0.3806194236438125 to 0.5496502745895159 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  MoveAbsJ <computed target>: 0.381 s (t=0.381 s)
+  MoveAbsJ <computed target>: 0.169 s (t=0.550 s)
+  program ended: cycle time 0.550 s
+== run 4 ==
+error: none
+cycle_time_s: 0.7186811255352192
+final_joints: [0.0, 0.4363323129985824, -0.4363323129985824, 0.0, 0.5235987755982988, 0.0]
+instructions: 3
+trajectory: 38 samples, fingerprint a3d98a959d446b11
+tcp_trace: 38 samples, fingerprint d7df5f2ab628d1f1
+marks: 2
+  0.0 to 0.3806194236438125 (at 0..0)
+  0.3806194236438125 to 0.7186811255352192 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  MoveAbsJ <computed target>: 0.381 s (t=0.381 s)
+  MoveAbsJ <computed target>: 0.338 s (t=0.719 s)
+  program ended: cycle time 0.719 s

@@ -1,0 +1,142 @@
+== run 1 ==
+error: none
+cycle_time_s: 2.0719648002990487
+final_joints: [-1.1645941321322934e-16, 0.6000000000000005, -0.5000000000000013, 0.9999999999999993, 0.6000000000000003, -0.3999999999999993]
+instructions: 4
+trajectory: 520 samples, fingerprint e0bdbbbf48dcba7b
+tcp_trace: 520 samples, fingerprint d33790e3384a069e
+marks: 4
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 0.9570921721373777 (at 0..0)
+  0.9570921721373777 to 1.5004942823086742 (at 0..0)
+  1.5004942823086742 to 2.0719648002990487 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.556 s (t=0.957 s), fly-by
+  MoveJ p3: 0.543 s (t=1.500 s), fly-by
+  MoveJ p4: 0.571 s (t=2.072 s)
+  program ended: cycle time 2.072 s
+== run 2 ==
+error: none
+cycle_time_s: 5.1404669506846865
+final_joints: [-1.1645941321322934e-16, 0.6000000000000005, -0.5000000000000013, 0.9999999999999993, 0.6000000000000003, -0.3999999999999993]
+instructions: 4
+trajectory: 1287 samples, fingerprint 00595a115d8e48f3
+tcp_trace: 1287 samples, fingerprint fb9a6459f1e30312
+marks: 4
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 1.2458478856388098 (at 0..0)
+  1.2458478856388098 to 4.24584788563881 (at 0..0)
+  4.24584788563881 to 5.1404669506846865 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.845 s (t=1.246 s), fly-by
+  MoveJ p3: 3.000 s (t=4.246 s), fly-by
+  MoveJ p4: 0.895 s (t=5.140 s)
+  program ended: cycle time 5.140 s
+== run 3 ==
+error: none
+cycle_time_s: 4.257046629405584
+final_joints: [-1.1645941321322934e-16, 0.6000000000000005, -0.5000000000000013, 0.9999999999999993, 0.6000000000000003, -0.3999999999999993]
+instructions: 4
+trajectory: 1067 samples, fingerprint 591db2d03f222dc4
+tcp_trace: 1067 samples, fingerprint 53ac7645eb041910
+marks: 4
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 2.900892228137061 (at 0..0)
+  2.900892228137061 to 3.6855761114152106 (at 0..0)
+  3.6855761114152106 to 4.257046629405584 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 2.500 s (t=2.901 s), fly-by
+  MoveJ p3: 0.785 s (t=3.686 s), fly-by
+  MoveJ p4: 0.571 s (t=4.257 s)
+  program ended: cycle time 4.257 s
+== run 4 ==
+error: none
+cycle_time_s: 4.179291527731703
+final_joints: [-1.1645941321322934e-16, 0.6000000000000005, -0.5000000000000013, 0.9999999999999993, 0.6000000000000003, -0.3999999999999993]
+instructions: 4
+trajectory: 1047 samples, fingerprint a0b58c5f3fb1a74f
+tcp_trace: 1047 samples, fingerprint 180ac2cb7aa9a5fe
+marks: 4
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 0.9570921721373777 (at 0..0)
+  0.9570921721373777 to 1.6792915277317022 (at 0..0)
+  1.6792915277317022 to 4.179291527731703 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.556 s (t=0.957 s), fly-by
+  MoveJ p3: 0.722 s (t=1.679 s), fly-by
+  MoveJ p4: 2.500 s (t=4.179 s)
+  program ended: cycle time 4.179 s
+== run 5 ==
+error: none
+cycle_time_s: 2.0719648002990487
+final_joints: [-1.1645941321322934e-16, 0.6000000000000005, -0.5000000000000013, 0.9999999999999993, 0.6000000000000003, -0.3999999999999993]
+instructions: 4
+trajectory: 520 samples, fingerprint e0bdbbbf48dcba7b
+tcp_trace: 520 samples, fingerprint d33790e3384a069e
+marks: 4
+  0.0 to 0.4008922281370604 (at 0..0)
+  0.4008922281370604 to 0.9570921721373777 (at 0..0)
+  0.9570921721373777 to 1.5004942823086742 (at 0..0)
+  1.5004942823086742 to 2.0719648002990487 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  MoveJ p2: 0.556 s (t=0.957 s), fly-by
+  MoveJ p3: 0.543 s (t=1.500 s), fly-by
+  MoveJ p4: 0.571 s (t=2.072 s)
+  program ended: cycle time 2.072 s
+== run 6 ==
+error: none
+cycle_time_s: 10.121163893793279
+final_joints: [-1.1645941321322934e-16, 0.6000000000000005, -0.5000000000000013, 0.9999999999999993, 0.6000000000000003, -0.3999999999999993]
+instructions: 4
+trajectory: 2532 samples, fingerprint 492bc21aed66b433
+tcp_trace: 2532 samples, fingerprint bb4c5e07d98afbd3
+marks: 4
+  0.0 to 0.8017844562741208 (at 0..0)
+  0.8017844562741208 to 2.413841535895195 (at 0..0)
+  2.413841535895195 to 8.413841535895196 (at 0..0)
+  8.413841535895196 to 10.121163893793279 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  MoveJ p1: 0.802 s (t=0.802 s)
+  MoveJ p2: 1.612 s (t=2.414 s), fly-by
+  MoveJ p3: 6.000 s (t=8.414 s), fly-by
+  MoveJ p4: 1.707 s (t=10.121 s)
+  program ended: cycle time 10.121 s
+== run 7 ==
+error: virtual time limit exceeded (600 s): this move is timed to take 250 s (\\T) (at 0..0)
+cycle_time_s: 0.4008922281370604
+final_joints: [0.0, 0.3000000000000007, -0.20000000000000107, 0.0, 0.5000000000000007, 0.0]
+instructions: 4
+trajectory: 22 samples, fingerprint 3b001265b90a0714
+tcp_trace: 22 samples, fingerprint a9cd1fea207d61e8
+marks: 1
+  0.0 to 0.4008922281370604 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  MoveJ p1: 0.401 s (t=0.401 s)
+  note: 2 queued move(s) were not executed because the run ended first
+  error: virtual time limit exceeded (600 s): this move is timed to take 250 s (\\T)

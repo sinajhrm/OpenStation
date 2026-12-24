@@ -1,0 +1,149 @@
+== run 1 ==
+error: none
+cycle_time_s: 2.931732917167099
+final_joints: [0.0, -0.08365004050222646, 0.24880138544641683, 0.0, -0.16515134494419015, 0.0]
+instructions: 3
+trajectory: 735 samples, fingerprint abc0acd73038def4
+tcp_trace: 735 samples, fingerprint a648d7681582d7ab
+marks: 3
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.7328519450804776 (at 0..0)
+  1.7328519450804776 to 2.931732917167099 (at 0..0)
+closest: 2
+  MoveL pVia (at 0..0): wrist (0.35128885945490396, 1.729970972993851), shoulder (1365.1005740969756, 1.729970972993851), elbow (1.2906381403191158, 1.5499709729938511)
+  MoveL pC (at 0..0): wrist (0.16515134494419037, 2.931732917167099), shoulder (1364.999999999999, 1.997970972993851), elbow (1.2997648549105723, 1.733970972993851)
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pVia: 1.199 s (t=1.733 s), fly-by
+  MoveL pC: 1.199 s (t=2.932 s)
+  program ended: cycle time 2.932 s
+== run 2 ==
+error: none
+cycle_time_s: 3.024285757521433
+final_joints: [0.0, -0.08365004050222646, 0.24880138544641683, 0.0, -0.16515134494419015, 0.0]
+instructions: 3
+trajectory: 758 samples, fingerprint 59ec2267f3078dcb
+tcp_trace: 758 samples, fingerprint 41dfe59c7c732983
+marks: 3
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.7791283652576468 (at 0..0)
+  1.7791283652576468 to 3.024285757521433 (at 0..0)
+closest: 2
+  MoveL pVia (at 0..0): wrist (0.36135764712989316, 1.777970972993851), shoulder (1365.004227817732, 1.777970972993851), elbow (1.2898907346386554, 1.741970972993851)
+  MoveL pC (at 0..0): wrist (0.16515134494419037, 3.024285757521433), shoulder (1364.9999999999993, 1.8579709729938512), elbow (1.2920380455094307, 1.781970972993851)
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pVia: 1.245 s (t=1.779 s), fly-by
+  MoveL pC: 1.245 s (t=3.024 s)
+  program ended: cycle time 3.024 s
+== run 3 ==
+error: none
+cycle_time_s: 3.024285757521433
+final_joints: [0.0, -0.08365004050222646, 0.24880138544641683, 0.0, -0.16515134494419015, 0.0]
+instructions: 3
+trajectory: 758 samples, fingerprint 5db5cd2f93fbc06f
+tcp_trace: 758 samples, fingerprint 41dfe59c7c732983
+marks: 3
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.7791283652576468 (at 0..0)
+  1.7791283652576468 to 3.024285757521433 (at 0..0)
+closest: 2
+  MoveL pVia (at 0..0): wrist (0.3613576471298936, 1.777970972993851), shoulder (1365.004227817732, 1.777970972993851), elbow (1.2898907346386554, 1.741970972993851)
+  MoveL pC (at 0..0): wrist (0.16515134494419037, 3.024285757521433), shoulder (1364.9999999999993, 1.8579709729938512), elbow (1.2920380455094307, 1.781970972993851)
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pVia: 1.245 s (t=1.779 s), fly-by
+  MoveL pC: 1.245 s (t=3.024 s)
+  program ended: cycle time 3.024 s
+== run 4 ==
+error: none
+cycle_time_s: 2.931732917167099
+final_joints: [0.0, -0.08365004050222646, 0.24880138544641683, 0.0, -0.16515134494419015, 0.0]
+instructions: 3
+trajectory: 735 samples, fingerprint b1fcd7f4081c20e0
+tcp_trace: 735 samples, fingerprint a648d7681582d7ab
+marks: 3
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.7328519450804776 (at 0..0)
+  1.7328519450804776 to 2.931732917167099 (at 0..0)
+closest: 2
+  MoveL pVia (at 0..0): wrist (0.35128885945490396, 1.729970972993851), shoulder (1365.1005740969756, 1.729970972993851), elbow (1.2906381403191158, 1.5499709729938511)
+  MoveL pC (at 0..0): wrist (0.16515134494419037, 2.931732917167099), shoulder (1364.999999999999, 1.997970972993851), elbow (1.2997648549105723, 1.733970972993851)
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pVia: 1.199 s (t=1.733 s), fly-by
+  MoveL pC: 1.199 s (t=2.932 s)
+  program ended: cycle time 2.932 s
+== run 5 ==
+error: none
+cycle_time_s: 3.060876962226233
+final_joints: [0.0, -0.08365004050222646, 0.24880138544641683, 0.0, -0.16515134494419015, 0.0]
+instructions: 3
+trajectory: 767 samples, fingerprint 1fa0f6089453c831
+tcp_trace: 767 samples, fingerprint 191afd6739a6267d
+marks: 3
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.7974239676100423 (at 0..0)
+  1.7974239676100423 to 3.060876962226233 (at 0..0)
+closest: 2
+  MoveL pVia (at 0..0): wrist (0.36383733694293685, 1.7974239676100423), shoulder (1365.0000000000007, 1.7974239676100423), elbow (1.2898570055969785, 1.7974239676100423)
+  MoveL pC (at 0..0): wrist (0.16515134494419037, 3.060876962226233), shoulder (1364.9999999999993, 1.9334239676100422), elbow (1.2898570055969785, 1.7974239676100423)
+io_trace: 0
+log: 7
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  note: \\Z on a stop point changes nothing: the point stays a stop point (A-M3-14)
+  MoveL pVia: 1.263 s (t=1.797 s)
+  MoveL pC: 1.263 s (t=3.061 s)
+  program ended: cycle time 3.061 s
+== run 6 ==
+error: none
+cycle_time_s: 3.0608769622262235
+final_joints: [0.0, -0.08365004050222646, 0.24880138544641683, 0.0, -0.16515134494419015, 0.0]
+instructions: 3
+trajectory: 767 samples, fingerprint d3474e21eed95892
+tcp_trace: 767 samples, fingerprint d546c871b3a39968
+marks: 3
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.7974239676100423 (at 0..0)
+  1.7974239676100423 to 3.0608769622262235 (at 0..0)
+closest: 2
+  MoveL pVia (at 0..0): wrist (0.3638373427067778, 1.793970972993851), shoulder (1365.0000029291625, 1.793970972993851), elbow (1.2898570081813627, 1.793970972993851)
+  MoveL pC (at 0..0): wrist (0.16515134494419037, 3.0608769622262235), shoulder (1364.999999999999, 2.1419709729938514), elbow (1.2898583449888612, 1.7979709729938511)
+io_trace: 0
+log: 6
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pVia: 1.263 s (t=1.797 s)
+  MoveL pC: 1.263 s (t=3.061 s)
+  program ended: cycle time 3.061 s
+== run 7 ==
+error: \\Z must be a zone radius of 0 mm or more, got -1 (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 135 samples, fingerprint 416c540950310baf
+tcp_trace: 135 samples, fingerprint 5881efa945ba365c
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: \\Z must be a zone radius of 0 mm or more, got -1

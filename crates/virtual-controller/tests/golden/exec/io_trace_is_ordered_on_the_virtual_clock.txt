@@ -1,0 +1,20 @@
+== run 1 ==
+error: none
+cycle_time_s: 0.5
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 4
+trajectory: 2 samples, fingerprint d5d1f1f813376f88
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 2
+  0.0 to 0.0 (at 0..0)
+  0.0 to 0.5 (at 0..0)
+closest: 0
+io_trace: 2
+  0.0 do_weld = 1.0 (program)
+  0.5 do_weld = 0.0 (program)
+log: 5
+  program started: main
+  Set do_weld := 1 (t=0.000 s)
+  WaitTime 0.5 s (t=0.500 s)
+  Set do_weld := 0 (t=0.500 s)
+  program ended: cycle time 0.500 s

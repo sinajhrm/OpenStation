@@ -31,6 +31,18 @@
 //! left of A18), and stationary tools, scripted inputs and interrupts are
 //! "not yet" errors.
 //!
+//! Resumable machine (M4-c2): a run is a [`machine::Machine`], which keeps
+//! the routine activations on an explicit stack and runs one instruction
+//! at a time, as far as an observer's clock allows
+//! ([`machine::Machine::advance_to_us`], integer microseconds). Logic
+//! waits until the robot has finished the moves planned before it; what
+//! a run does never depends on how the observer's time is cut into
+//! steps. [`exec::execute`] runs a machine to the end, with the reports
+//! it gave before (golden files in `tests/golden` pin them). The services
+//! on top of it (stop and resume, steps, moving the program pointer, the
+//! motion pointer, speed override, variable watch, the full execution
+//! log) are not built yet: the machine today only advances.
+//!
 //! Error model (M4-a1): runtime faults the RAPID errnum table names raise
 //! their `ERR_*` error for the error handlers ([`faults::Fault`] is the
 //! neutral list); the `ERR_*` constants with OpenStation's own numbers
@@ -42,6 +54,7 @@
 pub mod exec;
 pub mod faults;
 pub mod inspect;
+pub mod machine;
 pub mod motion_settings;
 mod rapid_sys;
 pub mod sysdata;

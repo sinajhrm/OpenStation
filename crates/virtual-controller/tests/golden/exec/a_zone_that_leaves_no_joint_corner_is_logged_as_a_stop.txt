@@ -1,0 +1,17 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.0743132497328869
+final_joints: [0.3, 0.3, -0.20000000000000004, 0.4000000000000001, 0.8000000000000002, 1.0]
+instructions: 2
+trajectory: 270 samples, fingerprint d2834af00eda8150
+tcp_trace: 270 samples, fingerprint 916fecc4178804a3
+marks: 2
+  0.0 to 0.6753709693314542 (at 0..0)
+  0.6753709693314542 to 1.0743132497328869 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  MoveAbsJ <computed target>: 0.675 s (t=0.675 s), zone run as a stop point
+  MoveAbsJ <computed target>: 0.399 s (t=1.074 s)
+  program ended: cycle time 1.074 s

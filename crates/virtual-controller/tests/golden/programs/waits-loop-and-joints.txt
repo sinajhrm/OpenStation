@@ -1,0 +1,52 @@
+error: none
+cycle_time_s: 4.703597546038457
+final_joints: [0.0, 0.3053984774843581, -0.26933807344864746, 0.0, 0.5639395959642893, 0.0]
+instructions: 34
+trajectory: 323 samples, fingerprint 3be69c9e1338d0ff
+tcp_trace: 318 samples, fingerprint 4953200bda00fb2c
+marks: 13
+  0.0 to 0.388546476433632 (at 100..112)
+  0.388546476433632 to 0.6385464764336319 (at 180..192)
+  0.6385464764336319 to 0.8885464764336319 (at 180..192)
+  0.8885464764336319 to 1.138546476433632 (at 180..192)
+  1.138546476433632 to 1.5638892011457357 (at 280..292)
+  1.5638892011457357 to 2.0650595539484886 (at 300..312)
+  2.0650595539484886 to 2.8058049820637407 (at 320..332)
+  2.8058049820637407 to 3.476877101937325 (at 360..372)
+  3.476877101937325 to 3.903597546038457 (at 380..392)
+  3.903597546038457 to 4.203597546038457 (at 400..412)
+  4.203597546038457 to 4.203597546038457 (at 420..432)
+  4.203597546038457 to 4.703597546038457 (at 440..452)
+  4.703597546038457 to 4.703597546038457 (at 520..532)
+closest: 1
+  MoveL pAbove (at 380..392): wrist (0.5000000000000013, 3.476877101937325), shoulder (1779.7207641104546, 3.886877101937325), elbow (1.1645253057872047, 3.903597546038457)
+io_trace: 6
+  0.6385464764336319 do_blink = 1.0 (program)
+  0.8885464764336319 do_blink = 0.0 (program)
+  1.138546476433632 do_blink = 1.0 (program)
+  4.203597546038457 di_part_ready = 1.0 (simulated)
+  4.203597546038457 do_clamp = 1.0 (program)
+  4.703597546038457 do_clamp = 0.0 (program)
+log: 22
+  program started: main
+  MoveAbsJ jHome: 0.389 s (t=0.389 s)
+  WaitTime 0.25 s (t=0.639 s)
+  Set do_blink := 1 (t=0.639 s)
+  WaitTime 0.25 s (t=0.889 s)
+  Set do_blink := 0 (t=0.889 s)
+  WaitTime 0.25 s (t=1.139 s)
+  Set do_blink := 1 (t=1.139 s)
+  TPWrite: total=6
+  MoveJ p1: 0.425 s (t=1.564 s), fly-by
+  MoveJ p2: 0.501 s (t=2.065 s), fly-by
+  MoveJ p3: 0.741 s (t=2.806 s)
+  note: a zone between a joint move and a linear or circular move runs as a stop point (OpenStation does not blend mixed corners)
+  MoveJ p1: 0.671 s (t=3.477 s)
+  MoveL pAbove: 0.427 s (t=3.904 s)
+  note: waits on inputs are answered by the simulated cell after its response time (A30)
+  WaitSignal di_part_ready = 1: simulated input after 0.3 s (t=4.204 s)
+  Set do_clamp := 1 (t=4.204 s)
+  WaitTime 0.5 s (t=4.704 s)
+  Set do_clamp := 0 (t=4.704 s)
+  EXIT
+  program ended: cycle time 4.704 s

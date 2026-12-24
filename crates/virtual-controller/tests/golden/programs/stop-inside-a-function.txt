@@ -1,0 +1,20 @@
+error: none
+cycle_time_s: 0.9458096480511233
+final_joints: [0.0, -0.05403493181402563, 0.4178722687569625, 0.0, -0.36383733694293685, 0.0]
+instructions: 5
+trajectory: 49 samples, fingerprint 22f3058b73244f6a
+tcp_trace: 49 samples, fingerprint 0999e80911b73196
+marks: 2
+  0.0 to 0.5124695112882325 (at 100..112)
+  0.5124695112882325 to 0.9458096480511233 (at 120..132)
+closest: 1
+  MoveL pB (at 120..132): wrist (0.36383733694293685, 0.9458096480511233), shoulder (1365.0000000000007, 0.9458096480511233), elbow (1.2898570055969785, 0.9458096480511233)
+io_trace: 0
+log: 7
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ pA: 0.512 s (t=0.512 s)
+  MoveL pB: 0.433 s (t=0.946 s)
+  TPWrite: stopping inside a function
+  Stop
+  program ended: cycle time 0.946 s

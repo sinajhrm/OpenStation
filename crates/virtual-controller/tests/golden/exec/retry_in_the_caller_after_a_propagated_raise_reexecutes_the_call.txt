@@ -1,0 +1,17 @@
+== run 1 ==
+error: none
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 11
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  error 56 handled in routine2 (t=0.000 s)
+  error 56 handled in main (t=0.000 s)
+  TPWrite: routine2 done
+  TPWrite: 2
+  program ended: cycle time 0.000 s

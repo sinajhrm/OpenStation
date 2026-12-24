@@ -1,0 +1,51 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.3933560701331271
+final_joints: [0.30000000000000004, 1.6232516265679742, -2.467726758471705, 0.11248470174557847, 1.5353518603968943, 0.2617655367789732]
+instructions: 2
+trajectory: 72 samples, fingerprint 67edf9084ffe591e
+tcp_trace: 72 samples, fingerprint 4955de1adf496ee3
+marks: 2
+  0.0 to 0.40089222813706027 (at 0..0)
+  0.40089222813706027 to 1.3933560701331271 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  MoveAbsJ <computed target>: 0.401 s (t=0.401 s)
+  MoveJ <computed target>: 0.992 s (t=1.393 s)
+  program ended: cycle time 1.393 s
+== run 2 ==
+error: none
+cycle_time_s: 1.04555175160306
+final_joints: [0.30000000000000004, 0.5000000000000004, -0.40000000000000036, 0.19999999999999993, 0.6000000000000002, 0.10000000000000002]
+instructions: 3
+trajectory: 55 samples, fingerprint cee03b18aeec8945
+tcp_trace: 55 samples, fingerprint f2260916d9ae0dfd
+marks: 2
+  0.0 to 0.40089222813706027 (at 0..0)
+  0.40089222813706027 to 1.04555175160306 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  MoveAbsJ <computed target>: 0.401 s (t=0.401 s)
+  MoveJ <computed target>: 0.645 s (t=1.046 s)
+  program ended: cycle time 1.046 s
+== run 3 ==
+error: none
+cycle_time_s: 1.3933560701331271
+final_joints: [0.30000000000000004, 1.6232516265679742, -2.467726758471705, 0.11248470174557847, 1.5353518603968943, 0.2617655367789732]
+instructions: 4
+trajectory: 72 samples, fingerprint 67edf9084ffe591e
+tcp_trace: 72 samples, fingerprint 4955de1adf496ee3
+marks: 2
+  0.0 to 0.40089222813706027 (at 0..0)
+  0.40089222813706027 to 1.3933560701331271 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  MoveAbsJ <computed target>: 0.401 s (t=0.401 s)
+  MoveJ <computed target>: 0.992 s (t=1.393 s)
+  program ended: cycle time 1.393 s

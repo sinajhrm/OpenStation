@@ -1,0 +1,28 @@
+== run 1 ==
+error: none
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 6
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  error ERR_DIVZERO handled in main (t=0.000 s)
+  TPWrite: 0.25
+  program ended: cycle time 0.000 s
+== run 2 ==
+error: unhandled error ERR_DIVZERO (division by zero) (at 0..0)
+cycle_time_s: 0.0
+final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+instructions: 1
+trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+marks: 0
+closest: 0
+io_trace: 0
+log: 2
+  program started: main
+  error: unhandled error ERR_DIVZERO (division by zero)

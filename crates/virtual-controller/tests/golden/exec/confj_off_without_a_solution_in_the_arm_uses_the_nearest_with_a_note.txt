@@ -1,0 +1,43 @@
+== run 1 ==
+error: none
+cycle_time_s: 8.54831679173806
+final_joints: [0.29999999999999993, -4.440892098500626e-16, 0.5235987755982983, 0.19999999999999968, 0.600000000000001, 0.10000000000000028]
+instructions: 5
+trajectory: 430 samples, fingerprint 88456146726def2c
+tcp_trace: 430 samples, fingerprint a5d6bc87db648202
+marks: 4
+  0.0 to 1.7375715257440127 (at 0..0)
+  1.7375715257440127 to 4.007819947742028 (at 0..0)
+  4.007819947742028 to 6.278068369740044 (at 0..0)
+  6.278068369740044 to 8.54831679173806 (at 0..0)
+closest: 0
+io_trace: 0
+log: 7
+  program started: main
+  MoveAbsJ <computed target>: 1.738 s (t=1.738 s)
+  note: ConfJ \\Off: no solution of a MoveJ target keeps the arm's current configuration; the nearest one was used
+  MoveJ <computed target>: 2.270 s (t=4.008 s)
+  MoveAbsJ <computed target>: 2.270 s (t=6.278 s)
+  MoveJ <computed target>: 2.270 s (t=8.548 s)
+  program ended: cycle time 8.548 s
+== run 2 ==
+error: none
+cycle_time_s: 8.54831679173806
+final_joints: [0.29999999999999993, -4.440892098500626e-16, 0.5235987755982983, 0.19999999999999968, 0.600000000000001, 0.10000000000000028]
+instructions: 4
+trajectory: 430 samples, fingerprint 88456146726def2c
+tcp_trace: 430 samples, fingerprint a5d6bc87db648202
+marks: 4
+  0.0 to 1.7375715257440127 (at 0..0)
+  1.7375715257440127 to 4.007819947742028 (at 0..0)
+  4.007819947742028 to 6.278068369740044 (at 0..0)
+  6.278068369740044 to 8.54831679173806 (at 0..0)
+closest: 0
+io_trace: 0
+log: 6
+  program started: main
+  MoveAbsJ <computed target>: 1.738 s (t=1.738 s)
+  MoveJ <computed target>: 2.270 s (t=4.008 s)
+  MoveAbsJ <computed target>: 2.270 s (t=6.278 s)
+  MoveJ <computed target>: 2.270 s (t=8.548 s)
+  program ended: cycle time 8.548 s

@@ -1,0 +1,123 @@
+== run 1 ==
+error: none
+cycle_time_s: 1.1006384771867426
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 2
+trajectory: 277 samples, fingerprint 0c179ad9c3635685
+tcp_trace: 277 samples, fingerprint d83e363d5631d4ef
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1006384771867426 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376568893431, 0.8179709729938511), shoulder (1365.0001625956927, 0.8179709729938511), elbow (1.2898571490543311, 0.8179709729938511)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pB: 0.567 s (t=1.101 s)
+  program ended: cycle time 1.101 s
+== run 2 ==
+error: none
+cycle_time_s: 1.1006384771867426
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 6
+trajectory: 277 samples, fingerprint 0c179ad9c3635685
+tcp_trace: 277 samples, fingerprint d83e363d5631d4ef
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1006384771867426 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376568893431, 0.8179709729938511), shoulder (1365.0001625956927, 0.8179709729938511), elbow (1.2898571490543311, 0.8179709729938511)
+io_trace: 0
+log: 7
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  note: VelSet is recorded but not modelled: speeds run as programmed
+  note: PathAccLim is recorded but not modelled: path acceleration runs at the planning value
+  MoveL pB: 0.567 s (t=1.101 s)
+  program ended: cycle time 1.101 s
+== run 3 ==
+error: none
+cycle_time_s: 1.1006384771867426
+final_joints: [0.18114257416707794, -0.033068425064539664, 0.3977060182680807, 0.4744570211008714, -0.4053427948899744, -0.4409719763341666]
+instructions: 3
+trajectory: 277 samples, fingerprint 0c179ad9c3635685
+tcp_trace: 277 samples, fingerprint d83e363d5631d4ef
+marks: 2
+  0.0 to 0.5339709729938511 (at 0..0)
+  0.5339709729938511 to 1.1006384771867426 (at 0..0)
+closest: 1
+  MoveL pB (at 0..0): wrist (0.3638376568893431, 0.8179709729938511), shoulder (1365.0001625956927, 0.8179709729938511), elbow (1.2898571490543311, 0.8179709729938511)
+io_trace: 0
+log: 5
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  MoveL pB: 0.567 s (t=1.101 s)
+  program ended: cycle time 1.101 s
+== run 4 ==
+error: VelSet Override: expected a num, got a bool (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: VelSet Override: expected a num, got a bool
+== run 5 ==
+error: VelSet takes two numbers, Override (percent) and Max (mm/s) (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: VelSet takes two numbers, Override (percent) and Max (mm/s)
+== run 6 ==
+error: PathAccLim AccLim: expected a bool, got a num (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: PathAccLim AccLim: expected a bool, got a num
+== run 7 ==
+error: PathAccLim \\AccMax: expected a num, got a string (at 0..0)
+cycle_time_s: 0.5339709729938511
+final_joints: [-0.18114257416707794, -0.033068425064539664, 0.3977060182680807, -0.4744570211008714, -0.4053427948899744, 0.4409719763341662]
+instructions: 2
+trajectory: 28 samples, fingerprint 84fb140bdb66d251
+tcp_trace: 28 samples, fingerprint a2ca6788b287e552
+marks: 1
+  0.0 to 0.5339709729938511 (at 0..0)
+closest: 0
+io_trace: 0
+log: 4
+  program started: main
+  note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+  MoveJ <computed target>: 0.534 s (t=0.534 s)
+  error: PathAccLim \\AccMax: expected a num, got a string
