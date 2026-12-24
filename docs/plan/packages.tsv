@@ -44,6 +44,7 @@ M3-c6	m3-tests-motion	lib	L	4	done	M3-c4,M3-c3	Fly-by on joint moves: plan_joint
 M3-a1	m3-tests-motion	lib	S	1	done	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
 M3-a3	m3-tests-motion	lib	S	2	done	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
 M3-c10	m3-tests-motion	lib	M	5	done	M3-a3,M3-c6	Reorientation near a reversal keeps the tool's angular acceleration within the planning value; M3-a3's known-open flag goes
+M3-c11	m3-tests-motion	lib	S	6	open	M3-c8,M3-c10	The time of a singularity minimum that a move holds is the first moment it is reached; the close hold of the golden files compares those times again
 M3-a2	m3-tests-motion	lib	S	6	done	M3-c1,M3-c2,M3-c6,M3-c10	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
 M3-c7	m3-tests-motion	app	S	3	done	M3-c1,M3-c2,M3-c3	Motion E2E scenarios SC-M3-10, SC-M3-11, SC-M3-12 through the app
 M3-c8	m3-tests-motion	app	M	4	done	M3-c4	Singularity reporting in both Run tabs, motion.singularities, SC-M3-13
@@ -69,6 +70,7 @@ M4-c3	m4-services	lib	M	7	done	M4-c2	Canonical execution log with integer-micros
 M4-c4	m4-services	lib	L	12	open	M4-c3,M4-a2a,M4-a2b,M4-b1a,M4-b1b	Machine services: start/stop, steps, PP moves with rollback, override, watch
 M4-c5	m4-services	app	L	15	open	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trait impl, controller host, controller.* engine commands, simulate speed
 M4-c6	m4-services	app	M	16	open	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
+M4-c7	m4-services	lib	S	8	open	M4-c3,M4-a2b,M4-b1b	A deep recursion of functions in expressions ends with its error in every build and on a small stack
 M4-d1a	northstar	app	M	16	open	M4-c5,M3-b4a,M3-b4b,M4-a3a,M4-a3b	Code-run stations and the one station-run entry point (run_station, station_source)
 M4-d1b	northstar	app	M	17	open	M4-d1a,M4-a3a,M4-a3b,M2-a4	North-star files, builders, expectations checker, sim.expect, CLI script
 M4-d2	northstar	app	S	18	open	M4-d1b,M4-a1,M4-a2a,M4-a2b,M4-a3a,M4-a3b,M4-c3,M3-c6	PlasmaCut-01 headless complete: goldens, variants, SC-M4-01 in CI

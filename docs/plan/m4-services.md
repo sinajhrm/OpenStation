@@ -593,6 +593,18 @@ CI runs on Windows, Linux and macOS (N1, N3). What runs where:
 - Docs: USER_GUIDE (Controller tab, Code tab markers, the difference between speed override, pace and playback rate), roadmap, progress, the M4 milestone status line, CHANGELOG.
 - Depends on: M4-c5, M2-a5 (headless harness). Wave: W13, lane A1 after M4-c5 (one structural `ui.rs` package per wave, F5). M4-e1 builds on it (the north-star through the window and the signal panel).
 
+### M4-c7 - a deep recursion of functions ends with its error in every build (S, small crates only; added by the lead 2026-12-24)
+- **What M4-c2 found** (decisions.md, round 5, "Found, not changed"): the call depth limit is 128, and each function call inside an expression nests the interpreter once on the Rust stack. `FUNC num Deeper(num k) RETURN Deeper(k + 1);` takes about 340 KiB of stack for the whole depth in an optimized build and about 2.2 MiB in a debug build (Windows x86-64). The optimized application has room; a debug build on a 2 MiB thread, or any build on a smaller stack, ends the process instead of reporting "call depth exceeded 128". Procedures that call themselves use the machine's own stack and are not affected. A run must never end the process (Definition of Done: no panic on a path a user can trigger).
+- **The job:** the full depth of 128 nested function calls ends with the error message it has today, in a debug and in an optimized build, on a thread whose stack is 512 KiB; a recursion of depth 100 that returns computes its result there.
+- **Approach, in order of preference; measure before choosing and say in the notes what was tried:**
+  1. Continue a deep nest on a stack of its own: when the nesting of function calls inside expressions passes a set depth, the rest of that evaluation runs on a scoped thread (`std::thread::Builder::stack_size` with `spawn_scoped`) whose stack holds the full depth in a debug build, and its result or error comes back to the caller. The limit, the messages, the order of every effect and every number of every run stay as they are; a nest that stays shallow never starts a thread. Measure the stack per level in both builds on this PC, size the stack with a margin of two, and state the figures.
+  2. If borrowing the engine across the scoped thread cannot be made to work without changing the machine's public shape: run expressions without recursion for function calls only (the call is pushed on the machine's stack as a procedure call is). This is a larger change; ask the lead before starting it.
+  3. Not acceptable without asking: a lower limit for nested functions (it changes what programs run).
+- **Must not change:** any report of any run. Proof: the virtual controller's golden files pass in the exact hold on the development PC (lead note L28), and no golden file changes.
+- **Tests:** `deep_function_recursion_ends_with_an_error` and its relatives run on a thread with a 512 KiB stack in both build kinds (`cargo test` and `cargo test --release`) instead of the 16 MiB thread they use today; a returning recursion of depth 100; a recursion that fails at depth 128 inside an error handler; the speed of a shallow function call is unchanged (the `exec_timing` example's lines for `function-with-motion` before and after).
+- **Files:** `crates/virtual-controller/src/exec.rs` (or the module that evaluates function calls), `src/machine.rs`, `tests/machine.rs`.
+- **Depends on:** M4-c3. Serial with every other package that edits `exec.rs` (D2): it runs after M4-a2b and M4-b1b and before or after M4-c4, never beside them.
+
 ## Risks and what stays [UNVERIFIED]
 
 - Regression in the interpreter refactor: mitigated by golden fixtures captured before the change and the chunking tests; any golden difference blocks the merge.
