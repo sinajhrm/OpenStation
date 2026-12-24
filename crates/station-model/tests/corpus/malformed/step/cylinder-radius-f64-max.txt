@@ -1,0 +1,7 @@
+Found by examples/import_fuzz.rs (REL-a3a), seed "plate-halves" with a
+hostile number and two deleted lines: both half-cylinder faces of the hole
+get the radius 1.7976931348623157e308 (the largest f64). The import did not
+end within a minute in a release build.
+
+Fixed as cylinder-radius-1e308.step: such a surface is refused with the
+reason, and the rest of the plate is read.

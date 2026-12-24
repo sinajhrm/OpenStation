@@ -1,0 +1,10 @@
+Found by gltf_hostile_counts_are_handled (REL-a3a): the triangle seed with
+its POSITION accessor's count set to 0. gltf 1.4.1 computes
+offset + stride * (count - 1) + size unchecked (accessor/util.rs):
+"attempt to subtract with overflow" in a debug build. glTF 2.0 requires a
+count of at least 1.
+
+Fixed in station_model::import::check_gltf_document, with the other checks
+the gltf crate's sources showed were needed (relative buffer URIs that do
+not decode to UTF-8 - a panic in every build -, element types, strides,
+offsets and counts past addressable memory, sparse counts).

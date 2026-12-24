@@ -74,22 +74,28 @@ pub enum TarError {
 impl fmt::Display for TarError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Truncated { entry } => {
-                write!(f, "the archive ends in the middle of entry {}", entry + 1)
-            }
+            Self::Truncated { entry } => write!(
+                f,
+                "the tar archive ends in the middle of entry {} (the file is cut short or damaged)",
+                entry + 1
+            ),
             Self::BadChecksum { entry } => write!(
                 f,
                 "entry {} has a wrong header checksum (the archive is damaged or not a tar file)",
                 entry + 1
             ),
-            Self::BadNumber { entry, field } => {
-                write!(f, "entry {} has an unreadable {field} field", entry + 1)
-            }
-            Self::Unsupported { entry, what } => {
-                write!(f, "entry {} is {what}, which is not supported", entry + 1)
-            }
+            Self::BadNumber { entry, field } => write!(
+                f,
+                "tar entry {} has an unreadable {field} field (the archive is damaged or not a tar file)",
+                entry + 1
+            ),
+            Self::Unsupported { entry, what } => write!(
+                f,
+                "tar entry {} is {what}, which is not supported",
+                entry + 1
+            ),
             Self::UnsafePath { path } => {
-                write!(f, "entry path {path:?} points outside the archive root")
+                write!(f, "tar entry path {path:?} points outside the archive root")
             }
             Self::NotInArchive { path } => write!(f, "the archive has no file {path:?}"),
             Self::FieldOverflow { path, field } => write!(

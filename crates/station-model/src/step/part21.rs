@@ -228,6 +228,28 @@ enum Tok {
     Semi,
 }
 
+/// A token as an error message shows it: what the file holds, not how the
+/// parser stores it.
+impl fmt::Display for Tok {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Tok::Keyword(k) => write!(f, "'{k}'"),
+            Tok::Inst(id) => write!(f, "'#{id}'"),
+            Tok::Num(v) => write!(f, "the number {v}"),
+            Tok::Str(_) => f.write_str("a string"),
+            Tok::Enum(e) => write!(f, "'.{e}.'"),
+            Tok::Binary(_) => f.write_str("a binary value"),
+            Tok::Dollar => f.write_str("'$'"),
+            Tok::Star => f.write_str("'*'"),
+            Tok::Open => f.write_str("'('"),
+            Tok::Close => f.write_str("')'"),
+            Tok::Comma => f.write_str("','"),
+            Tok::Equals => f.write_str("'='"),
+            Tok::Semi => f.write_str("';'"),
+        }
+    }
+}
+
 struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
@@ -466,7 +488,7 @@ impl<'a> Parser<'a> {
     fn expect(&mut self, want: &Tok, what: &str) -> Result<(), Part21Error> {
         match self.next()? {
             Some(t) if &t == want => Ok(()),
-            Some(t) => Err(self.lex.err(format!("expected {what}, found {t:?}"))),
+            Some(t) => Err(self.lex.err(format!("expected {what}, found {t}"))),
             None => Err(self
                 .lex
                 .err(format!("expected {what}, found the end of the file"))),
@@ -476,7 +498,7 @@ impl<'a> Parser<'a> {
     fn keyword(&mut self, what: &str) -> Result<String, Part21Error> {
         match self.next()? {
             Some(Tok::Keyword(k)) => Ok(k),
-            Some(t) => Err(self.lex.err(format!("expected {what}, found {t:?}"))),
+            Some(t) => Err(self.lex.err(format!("expected {what}, found {t}"))),
             None => Err(self
                 .lex
                 .err(format!("expected {what}, found the end of the file"))),
@@ -499,7 +521,7 @@ impl<'a> Parser<'a> {
             match self.next()? {
                 Some(Tok::Comma) => {}
                 Some(Tok::Close) => return Ok(out),
-                Some(t) => return Err(self.lex.err(format!("expected ',' or ')', found {t:?}"))),
+                Some(t) => return Err(self.lex.err(format!("expected ',' or ')', found {t}"))),
                 None => return Err(self.lex.err("parameter list is never closed")),
             }
         }
@@ -518,9 +540,7 @@ impl<'a> Parser<'a> {
             Some(Tok::Dollar) => Ok(Param::Unset),
             Some(Tok::Star) => Ok(Param::Derived),
             Some(Tok::Keyword(k)) => Ok(Param::Typed(k, self.param_list(depth + 1)?)),
-            Some(t) => Err(self
-                .lex
-                .err(format!("unexpected {t:?} in a parameter list"))),
+            Some(t) => Err(self.lex.err(format!("unexpected {t} in a parameter list"))),
             None => Err(self.lex.err("the file ends inside a parameter list")),
         }
     }
@@ -585,7 +605,7 @@ impl<'a> Parser<'a> {
                                 Some(t) => {
                                     return Err(self.lex.err(format!(
                                         "expected an entity name in a complex instance, \
-                                         found {t:?}"
+                                         found {t}"
                                     )));
                                 }
                                 None => return Err(self.lex.err("complex instance never closed")),
@@ -604,7 +624,7 @@ impl<'a> Parser<'a> {
                 Some(t) => {
                     return Err(self
                         .lex
-                        .err(format!("expected an instance or ENDSEC, found {t:?}")));
+                        .err(format!("expected an instance or ENDSEC, found {t}")));
                 }
                 None => return Err(self.lex.err("the DATA section is never closed")),
             }

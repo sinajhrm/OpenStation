@@ -1,0 +1,12 @@
+Found by the REL-a3a harness (a hostile number swapped in for the POSITION
+index): the triangle seed with its primitive's POSITION pointing at an
+accessor the file does not have
+(here 4294967295; the file has one accessor). gltf-json 1.4.1's
+primitive_validate_hook indexes root.accessors[...] without a check while
+the document is validated: "index out of bounds", a panic in every build,
+release included.
+
+Fixed in station_model::import::check_position_accessors, which runs on the
+document read without validation (Gltf::from_slice_without_validation)
+before Document::from_json validates it. The refusal names the mesh, the
+primitive, the accessor and how many accessors the file has.

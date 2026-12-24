@@ -1,0 +1,9 @@
+Found by obj_hostile_counts_are_handled (REL-a3a), seed "quad" with two
+hostile numbers: the face corner 3/3/-129 asks for the normal 129 back when
+the file has written one. tobj 4.0.5 turns that into a huge usize and
+computes vn * 3 + 2 unchecked: "attempt to multiply with overflow" in a
+debug build, wrong data in a release build.
+
+Fixed in station_model::import::check_obj_indices: such an index is refused
+before tobj runs, naming the line ("line 11: the index -129 in '3/3/-129'
+reaches back before the first normal (1 so far)").

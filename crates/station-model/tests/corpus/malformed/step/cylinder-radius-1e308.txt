@@ -1,0 +1,9 @@
+Found by examples/import_fuzz.rs (REL-a3a), seed "plate-spline-rims" with
+two hostile numbers: the hole wall's CYLINDRICAL_SURFACE gets the radius
+1e308 (and a vertex an instance name of 4294967295). The import did not end
+within a minute in a release build.
+
+Fixed in station_model::step: an analytic surface whose placement or radius
+reaches past 1e9 mm is refused with the reason ("its surface reaches 1e308
+mm (placement or radius), beyond the 1e9 mm OpenStation reads"), as is a
+CARTESIAN_POINT that far away.

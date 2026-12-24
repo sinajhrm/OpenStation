@@ -176,8 +176,9 @@ impl Records {
     }
 }
 
-/// The entity records after the header.
-fn records(body: &[u8]) -> Result<BTreeMap<usize, Record>, SatError> {
+/// The entity records after the header; `base` is the byte offset of `body`
+/// in the file, so an error can say where.
+fn records(body: &[u8], base: usize) -> Result<BTreeMap<usize, Record>, SatError> {
     let mut r = Records::default();
     let n = body.len();
     let mut i = 0usize;
@@ -198,16 +199,19 @@ fn records(body: &[u8]) -> Result<BTreeMap<usize, Record>, SatError> {
             while j < n && body[j].is_ascii_digit() {
                 j += 1;
             }
+            let at = base.saturating_add(i);
             let len: usize = std::str::from_utf8(&body[i + 1..j])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| SatError::Syntax("a counted string without its length".into()))?;
+                .ok_or_else(|| {
+                    SatError::Syntax(format!("the counted string at byte {at} has no length"))
+                })?;
             let start = j + 1;
             let end = start.saturating_add(len);
             if end > n {
-                return Err(SatError::Syntax(
-                    "a counted string runs past the end".into(),
-                ));
+                return Err(SatError::Syntax(format!(
+                    "the counted string at byte {at} runs past the end of the file"
+                )));
             }
             r.cur.push(Tok::Str(
                 String::from_utf8_lossy(&body[start..end]).into_owned(),
@@ -316,6 +320,23 @@ fn first_word(r: &Record) -> Option<&str> {
     })
 }
 
+/// A token as an error message shows it (`the end of the record` when
+/// there is none).
+fn describe(t: Option<&Tok>) -> String {
+    match t {
+        None => "the end of the record".to_owned(),
+        Some(Tok::Ptr(p)) => format!("the pointer ${p}"),
+        Some(Tok::Num(v)) => format!("the number {v}"),
+        Some(Tok::Word(w)) => format!("'{w}'"),
+        Some(Tok::Str(s)) => format!("the string '{s}'"),
+    }
+}
+
+/// A sense word as an error message shows it.
+fn describe_sense(word: Option<&str>) -> String {
+    word.map_or_else(|| "no sense".to_owned(), |w| format!("the sense '{w}'"))
+}
+
 /// Reads a geometry record's values in order, after its pointers.
 struct Values<'a> {
     t: &'a [Tok],
@@ -340,7 +361,11 @@ impl<'a> Values<'a> {
                 self.i += 1;
                 Ok(*v)
             }
-            other => Err(format!("{}: a number expected, found {other:?}", self.kind)),
+            other => Err(format!(
+                "{}: a number expected, found {}",
+                self.kind,
+                describe(other)
+            )),
         }
     }
 
@@ -354,7 +379,11 @@ impl<'a> Values<'a> {
                 self.i += 1;
                 Ok(w.as_str())
             }
-            other => Err(format!("{}: a word expected, found {other:?}", self.kind)),
+            other => Err(format!(
+                "{}: a word expected, found {}",
+                self.kind,
+                describe(other)
+            )),
         }
     }
 
@@ -592,11 +621,16 @@ impl<'a> Reader<'a> {
             let mut edges = Vec::new();
             let mut apex = None;
             let mut co = first_co;
-            let mut count = 0usize;
+            // A coedge met twice before the chain is back at its first one
+            // means the chain runs in a circle that never closes the loop:
+            // stop at once rather than walk it a million times.
+            let mut visited = HashSet::new();
             loop {
-                count += 1;
-                if count > MAX_CHAIN {
-                    return Err("a loop's coedges do not close".into());
+                if !visited.insert(co) || visited.len() > MAX_CHAIN {
+                    return Err(format!(
+                        "the coedges of loop {lp} do not close (coedge {co} comes back \
+                         before the first, coedge {first_co})"
+                    ));
                 }
                 let (ci, c) = self.rec(co, "coedge")?;
                 let cptrs = last_ptrs(c, 4)?;
@@ -604,7 +638,12 @@ impl<'a> Reader<'a> {
                 let forward = match first_word(c) {
                     Some("forward") => true,
                     Some("reversed") => false,
-                    other => return Err(format!("coedge {ci} has sense {other:?}")),
+                    other => {
+                        return Err(format!(
+                            "coedge {ci} has {} (forward or reversed expected)",
+                            describe_sense(other)
+                        ));
+                    }
                 };
                 let poly = self.edge(edge)?;
                 let eid = u64::try_from(edge).map_err(|_| "a coedge without an edge")?;
@@ -700,7 +739,12 @@ impl<'a> Reader<'a> {
         let sense = match first_word(r) {
             Some("forward") => 1.0,
             Some("reversed") => -1.0,
-            other => return Err(format!("sense {other:?}")),
+            other => {
+                return Err(format!(
+                    "face {fi} has {} (forward or reversed expected)",
+                    describe_sense(other)
+                ));
+            }
         };
         let (surface, sign, mirrored) = self.surface(surf)?;
         let loops = self.loops(first_loop)?;
@@ -788,7 +832,7 @@ pub fn read(bytes: &[u8]) -> Result<CadPart, SatError> {
         notes.push("the file does not state its unit; millimetres assumed".to_owned());
         1.0
     });
-    let recs = records(bytes.get(start..).unwrap_or_default())?;
+    let recs = records(bytes.get(start..).unwrap_or_default(), start)?;
     let bodies: Vec<(usize, &Record)> = recs
         .iter()
         .filter(|(_, r)| r.kind == "body")
@@ -1104,6 +1148,7 @@ mod tests {
             b"-0 body $1 -1 $-1 $2 $-1 $-1 #\n\
               -1 name_attrib-gen-attrib $-1 -1 $-1 $-1 $0 @8 a #b {c} 2 #\n\
               -2 lump $-1 -1 $-1 $-1 $-1 $0 #\nEnd-of-ACIS-data\nbody $-1 #",
+            0,
         )
         .unwrap();
         assert_eq!(recs.len(), 3);
@@ -1111,6 +1156,6 @@ mod tests {
         assert_eq!(recs[&1].toks[6], Tok::Num(2.0));
         assert_eq!(last_ptrs(&recs[&2], 3).unwrap(), vec![-1, -1, 0]);
         assert_eq!(last_ptrs(&recs[&0], 3).unwrap(), vec![2, -1, -1]);
-        assert!(matches!(records(b"$1 2 #"), Err(SatError::Syntax(_))));
+        assert!(matches!(records(b"$1 2 #", 0), Err(SatError::Syntax(_))));
     }
 }

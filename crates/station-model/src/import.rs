@@ -266,7 +266,83 @@ fn read_stl(bytes: &[u8]) -> Result<Mesh, ImportError> {
     Ok(Mesh::new(positions, triangles)?)
 }
 
+/// Refuse an OBJ face (or line) index that cannot point at anything: a
+/// positive index larger than the number of lines (every `v`, `vt` and `vn`
+/// statement takes a line of its own), or a negative (relative) index that
+/// reaches back before the first vertex, texture coordinate or normal
+/// written so far.
+///
+/// tobj 4.0.5 resolves indices as `isize`, turns a relative one into
+/// `count + index` cast to `usize`, and then computes `vt * 2 + 1` and
+/// `vn * 3 + 2` unchecked (`add_vertex`): such an index overflows there, a
+/// panic in a debug build and wrong data in a release build. Every index
+/// refused here points outside its list, so no readable file is refused.
+fn check_obj_indices(bytes: &[u8]) -> Result<(), ImportError> {
+    const KINDS: [&str; 3] = ["vertex", "texture coordinate", "normal"];
+    let lines = bytes.split(|&b| b == b'\n').count();
+    // Statements of each kind so far: tobj resolves relative indices
+    // against these, line by line.
+    let mut counts = [0_u128; 3];
+    for (number, line) in bytes.split(|&b| b == b'\n').enumerate() {
+        let line = String::from_utf8_lossy(line);
+        let mut words = line.split_whitespace();
+        let slot = match words.next() {
+            Some("v") => 0,
+            Some("vt") => 1,
+            Some("vn") => 2,
+            Some("f" | "l") => {
+                check_face_words(words, number + 1, lines, &counts, &KINDS)?;
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(c) = counts.get_mut(slot) {
+            *c += 1;
+        }
+    }
+    Ok(())
+}
+
+/// [`check_obj_indices`] for the words of one `f` or `l` statement.
+fn check_face_words<'a>(
+    words: impl Iterator<Item = &'a str>,
+    line: usize,
+    lines: usize,
+    counts: &[u128; 3],
+    kinds: &[&str; 3],
+) -> Result<(), ImportError> {
+    for word in words {
+        for (slot, part) in word.split('/').enumerate() {
+            // An empty part (`1//3`), a fourth part or a number beyond i128
+            // is refused by tobj itself, without arithmetic.
+            let (Some(&count), Some(kind), Ok(index)) =
+                (counts.get(slot), kinds.get(slot), part.parse::<i128>())
+            else {
+                continue;
+            };
+            let refused = if index < 0 {
+                index.unsigned_abs() > count
+            } else {
+                index.unsigned_abs() > lines as u128
+            };
+            if refused {
+                let why = if index < 0 {
+                    format!("reaches back before the first {kind} ({count} so far)")
+                } else {
+                    format!("is larger than any {kind} list in a file of {lines} lines")
+                };
+                return Err(parse_err(
+                    Format::Obj,
+                    format!("line {line}: the index {part} in '{word}' {why}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_obj(bytes: &[u8]) -> Result<Mesh, ImportError> {
+    check_obj_indices(bytes)?;
     let options = tobj::LoadOptions {
         single_index: true,
         triangulate: true,
@@ -299,8 +375,15 @@ fn read_obj(bytes: &[u8]) -> Result<Mesh, ImportError> {
 /// scene — or from every root node if the file has no scenes — with node
 /// transforms baked in.
 fn read_gltf(bytes: &[u8], base_dir: Option<&Path>) -> Result<(Mesh, usize), ImportError> {
+    check_glb_header(bytes)?;
+    // Read without the crate's validation first: one of its checks indexes
+    // the accessor list unchecked (see `check_position_accessors`).
     let gltf::Gltf { document, blob } =
-        gltf::Gltf::from_slice(bytes).map_err(|e| parse_err(Format::Gltf, e))?;
+        gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| parse_err(Format::Gltf, e))?;
+    let root = document.into_json();
+    check_position_accessors(&root)?;
+    let document = gltf::Document::from_json(root).map_err(|e| parse_err(Format::Gltf, e))?;
+    check_gltf_document(&document)?;
     let buffers =
         gltf::import_buffers(&document, base_dir, blob).map_err(|e| parse_err(Format::Gltf, e))?;
 
@@ -355,6 +438,273 @@ fn read_gltf(bytes: &[u8], base_dir: Option<&Path>) -> Result<(Mesh, usize), Imp
         }
     }
     Ok((out, skipped))
+}
+
+/// Size of a binary glTF (GLB) header: magic, version, total length, each
+/// four bytes (glTF 2.0, "GLB File Format Specification").
+const GLB_HEADER: u32 = 12;
+
+/// Refuse a GLB whose header states a total length shorter than the header.
+///
+/// gltf 1.4.1 subtracts the header size from that length unchecked
+/// (`Glb::from_slice`): a panic in a debug build. Such a file is broken
+/// whatever follows, so nothing readable is refused.
+fn check_glb_header(bytes: &[u8]) -> Result<(), ImportError> {
+    if !bytes.starts_with(b"glTF") {
+        return Ok(());
+    }
+    let Some(field) = bytes.get(8..12).and_then(|b| <[u8; 4]>::try_from(b).ok()) else {
+        // Too short for a header: the gltf crate reports that itself.
+        return Ok(());
+    };
+    let length = u32::from_le_bytes(field);
+    if length < GLB_HEADER {
+        return Err(parse_err(
+            Format::Gltf,
+            format!(
+                "the binary glTF header gives a total length of {length} bytes, \
+                 less than the {GLB_HEADER}-byte header itself (byte 8)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a primitive whose `POSITION` names an accessor the file does not
+/// have.
+///
+/// gltf-json 1.4.1 validates a primitive with
+/// `&root.accessors[pos_accessor_index.value()]` (`primitive_validate_hook`),
+/// an unchecked index: a panic in every build. Such a file is invalid glTF
+/// whatever else it holds.
+fn check_position_accessors(root: &gltf::json::Root) -> Result<(), ImportError> {
+    use gltf::json::mesh::Semantic;
+    use gltf::json::validation::Checked;
+    let accessors = root.accessors.len();
+    for (m, mesh) in root.meshes.iter().enumerate() {
+        for (p, primitive) in mesh.primitives.iter().enumerate() {
+            if let Some(index) = primitive
+                .attributes
+                .get(&Checked::Valid(Semantic::Positions))
+                && index.value() >= accessors
+            {
+                return Err(parse_err(
+                    Format::Gltf,
+                    format!(
+                        "mesh {m}, primitive {p}: its POSITION names accessor {}, \
+                         but the file has {accessors} accessor(s)",
+                        index.value()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse, before any data is read, the glTF documents on which the gltf
+/// 1.4.1 crate would panic or allocate without bound. Each rule refuses only
+/// what the glTF 2.0 specification forbids anyway, except the one marked
+/// ASSUMPTION.
+///
+/// What the crate does that these rules keep away from (its sources read
+/// for REL-a3a): it decodes a relative buffer URI with
+/// `urlencoding::decode(uri).unwrap()` (a panic in every build when the
+/// decoded bytes are not UTF-8); it adds a view's offset and length, and
+/// computes `offset + stride * (count - 1) + size` for an accessor,
+/// unchecked; it `debug_assert`s that an accessor's element size equals the
+/// type read and that the stride is at least that size, and asserts it again
+/// when it slices an element; it reaches `unreachable!()` for indices that
+/// are not unsigned integers; and a sparse accessor without a buffer view
+/// yields `count` elements, which are collected into memory.
+fn check_gltf_document(document: &gltf::Document) -> Result<(), ImportError> {
+    let err = |message: String| Err(parse_err(Format::Gltf, message));
+    for buffer in document.buffers() {
+        if let gltf::buffer::Source::Uri(uri) = buffer.source()
+            && !uri.contains(':')
+            && !percent_decodes_to_utf8(uri)
+        {
+            return err(format!(
+                "buffer {}: its file name '{uri}' does not decode to UTF-8 text",
+                buffer.index()
+            ));
+        }
+    }
+    for view in document.views() {
+        if view.offset().checked_add(view.length()).is_none() {
+            return err(format!(
+                "buffer view {}: its byteOffset {} and byteLength {} add up past any buffer",
+                view.index(),
+                view.offset(),
+                view.length()
+            ));
+        }
+    }
+    let buffer_bytes = document
+        .buffers()
+        .fold(0_usize, |sum, b| sum.saturating_add(b.length()));
+    for mesh in document.meshes() {
+        for primitive in mesh.primitives() {
+            use gltf::mesh::Mode;
+            if !matches!(
+                primitive.mode(),
+                Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan
+            ) {
+                continue;
+            }
+            if let Some(accessor) = primitive.get(&gltf::Semantic::Positions) {
+                check_accessor(&accessor, AccessorUse::Positions, buffer_bytes)
+                    .or_else(|why| err(format!("mesh {}: {why}", mesh.index())))?;
+            }
+            if let Some(accessor) = primitive.indices() {
+                check_accessor(&accessor, AccessorUse::Indices, buffer_bytes)
+                    .or_else(|why| err(format!("mesh {}: {why}", mesh.index())))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What an accessor is read as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessorUse {
+    /// `POSITION`: glTF 2.0 requires VEC3 of FLOAT.
+    Positions,
+    /// `indices`: glTF 2.0 requires SCALAR of UNSIGNED_BYTE, _SHORT or _INT.
+    Indices,
+}
+
+/// [`check_gltf_document`] for one accessor; the reason when it is refused.
+fn check_accessor(
+    accessor: &gltf::Accessor<'_>,
+    used: AccessorUse,
+    buffer_bytes: usize,
+) -> Result<(), String> {
+    use gltf::accessor::{DataType, Dimensions};
+    let index = accessor.index();
+    let (what, fits) = match used {
+        AccessorUse::Positions => (
+            "POSITION accessor",
+            accessor.dimensions() == Dimensions::Vec3 && accessor.data_type() == DataType::F32,
+        ),
+        AccessorUse::Indices => (
+            "index accessor",
+            accessor.dimensions() == Dimensions::Scalar
+                && matches!(
+                    accessor.data_type(),
+                    DataType::U8 | DataType::U16 | DataType::U32
+                ),
+        ),
+    };
+    if !fits {
+        let wanted = match used {
+            AccessorUse::Positions => "VEC3 of FLOAT",
+            AccessorUse::Indices => "SCALAR of unsigned integers",
+        };
+        return Err(format!(
+            "the {what} {index} holds {:?} of {:?}; glTF 2.0 requires {wanted}",
+            accessor.dimensions(),
+            accessor.data_type()
+        ));
+    }
+    let size = accessor.size();
+    let count = accessor.count();
+    if count == 0 {
+        return Err(format!(
+            "the {what} {index} has count 0; glTF 2.0 requires at least 1"
+        ));
+    }
+    if let Some(view) = accessor.view() {
+        check_range(&view, accessor.offset(), count, size)
+            .map_err(|why| format!("the {what} {index} {why}"))?;
+    }
+    if let Some(sparse) = accessor.sparse() {
+        let sparse_count = sparse.count();
+        if sparse_count == 0 {
+            return Err(format!(
+                "the {what} {index} has a sparse count of 0; glTF 2.0 requires at least 1"
+            ));
+        }
+        let indices = sparse.indices();
+        check_range(
+            &indices.view(),
+            indices.offset(),
+            sparse_count,
+            indices.index_type().size(),
+        )
+        .map_err(|why| format!("the sparse indices of the {what} {index} {why}"))?;
+        let values = sparse.values();
+        check_range(&values.view(), values.offset(), sparse_count, size)
+            .map_err(|why| format!("the sparse values of the {what} {index} {why}"))?;
+        // ASSUMPTION (REL-a3a): OpenStation's limit, not a glTF rule. A
+        // sparse accessor without a buffer view is all zeros but for its
+        // sparse values; one with more elements than the file's buffers
+        // could hold tightly packed is refused rather than built in memory.
+        if accessor.view().is_none() && count.saturating_mul(size) > buffer_bytes {
+            return Err(format!(
+                "the {what} {index} has no buffer view and claims {count} elements, \
+                 more than the file's {buffer_bytes} bytes of buffers could hold"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `offset + stride * (count - 1) + size` within addressable memory, with a
+/// stride (the view's, else `size`) of at least `size`; why not otherwise.
+fn check_range(
+    view: &gltf::buffer::View<'_>,
+    offset: usize,
+    count: usize,
+    size: usize,
+) -> Result<(), String> {
+    let stride = view.stride().unwrap_or(size);
+    if stride < size {
+        return Err(format!(
+            "reads {size}-byte elements from buffer view {} whose byteStride is {stride}; \
+             glTF 2.0 requires the stride to be at least the element size",
+            view.index()
+        ));
+    }
+    let end = count
+        .checked_sub(1)
+        .and_then(|n| n.checked_mul(stride))
+        .and_then(|n| n.checked_add(offset))
+        .and_then(|n| n.checked_add(size));
+    if end.is_none() {
+        return Err(format!(
+            "claims {count} elements from byte {offset}, more than any buffer can hold"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `uri` percent-decodes to UTF-8, decoding as the gltf crate's
+/// `urlencoding::decode` does: `%` and two hex digits become that byte,
+/// anything else stays as it is.
+fn percent_decodes_to_utf8(uri: &str) -> bool {
+    if !uri.contains('%') {
+        return true;
+    }
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let bytes = uri.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let pair = (bytes.get(i + 1).copied(), bytes.get(i + 2).copied());
+        if b == b'%'
+            && let (Some(h), Some(l)) = pair
+            && let (Some(h), Some(l)) = (hex(h), hex(l))
+        {
+            // Two hex digits: one byte, below 256 by construction.
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    std::str::from_utf8(&out).is_ok()
 }
 
 /// One primitive as a triangle mesh; `None` for point/line primitives.

@@ -8,5 +8,10 @@ license.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+# OpenStation's own fuzz engine (dev-only workspace crate, std only; decision
+# D12): the malformed-input test and the backup_fuzz example (REL-a3a).
+fuzzkit = { path = "../fuzzkit" }
+
 [lints]
 workspace = true

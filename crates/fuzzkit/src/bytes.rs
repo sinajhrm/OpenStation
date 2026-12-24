@@ -278,6 +278,198 @@ fn swap_ranges(data: &mut Vec<u8>, a: Range<usize>, b: Range<usize>) {
     *data = out;
 }
 
+// ---- Truncations, hostile numbers, deep nesting (REL-a3a) -------------------
+//
+// The generic part of the malformed-input tests: inputs cut short, numbers
+// swapped for the values that break readers, and nesting far deeper than any
+// real file. Which numbers matter and where a count sits in a binary header
+// is format knowledge; it stays in each format's own test.
+
+/// The lengths [`truncations`] cuts an input of `len` bytes to: at most `max`
+/// distinct lengths, each shorter than `len`, in increasing order, spread
+/// evenly from `0` (the empty input) to `len - 1` (the last byte missing).
+///
+/// Every length below `len` when `max >= len`; only `0` when `max` is 1;
+/// none when `len` or `max` is 0.
+pub fn truncation_lengths(len: usize, max: usize) -> Vec<usize> {
+    let n = max.min(len);
+    if n == 0 {
+        return Vec::new();
+    }
+    // k * len / n rises strictly for k < n because n <= len; u128 keeps the
+    // product exact for any usize.
+    let mut out: Vec<usize> = (0..n)
+        .map(|k| ((k as u128 * len as u128) / n as u128) as usize)
+        .collect();
+    if n >= 2
+        && let Some(last) = out.last_mut()
+    {
+        // (n-1)·len/n ≤ len-1 and the one before is smaller still, so the
+        // order and the distinctness survive.
+        *last = len - 1;
+    }
+    out
+}
+
+/// Prefixes of `seed` at the [`truncation_lengths`]: at most `max` inputs
+/// cut short, from the empty input to all but the last byte.
+pub fn truncations(seed: &[u8], max: usize) -> Vec<&[u8]> {
+    truncation_lengths(seed.len(), max)
+        .into_iter()
+        .filter_map(|n| seed.get(..n))
+        .collect()
+}
+
+/// Numbers, written as text, that break readers: zero and one, both signs,
+/// the edges of every integer width (`u8` up to `u64` and one past each),
+/// a value past `u128`, a real too large and too small for `f64` (`1e400`,
+/// `1e-400`), the `f64` extremes, negative zero, the spellings of NaN and
+/// infinity, and malformed numbers (`1e`, `1.2.3`, `--1`, `0x10`).
+pub const HOSTILE_NUMBERS: &[&str] = &[
+    "0",
+    "-0",
+    "1",
+    "-1",
+    "127",
+    "128",
+    "-129",
+    "255",
+    "256",
+    "32767",
+    "32768",
+    "65535",
+    "65536",
+    "2147483647",
+    "2147483648",
+    "-2147483648",
+    "-2147483649",
+    "4294967295",
+    "4294967296",
+    "9223372036854775807",
+    "9223372036854775808",
+    "-9223372036854775808",
+    "-9223372036854775809",
+    "18446744073709551615",
+    "18446744073709551616",
+    "340282366920938463463374607431768211456",
+    "1e400",
+    "-1e400",
+    "1e-400",
+    "1e308",
+    "1.7976931348623157e308",
+    "4.9e-324",
+    "-0.0",
+    "0.5",
+    "-1.5",
+    "NaN",
+    "nan",
+    "inf",
+    "-inf",
+    "Infinity",
+    "1e",
+    "1.2.3",
+    "--1",
+    "0x10",
+];
+
+/// `u32` counts and lengths that break binary readers: zero, one, the
+/// signed edge, and the top of the range.
+pub const HOSTILE_U32: &[u32] = &[0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE, u32::MAX];
+
+/// `f32` values that break geometry readers: NaN, both infinities, the
+/// extremes, the smallest subnormal and negative zero.
+pub const HOSTILE_F32: &[f32] = &[
+    f32::NAN,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::MAX,
+    f32::MIN,
+    f32::MIN_POSITIVE,
+    f32::from_bits(1),
+    -0.0,
+];
+
+/// The byte ranges of the numbers written in `data` as text: an optional
+/// sign, digits with at most the dots they hold, and an optional exponent
+/// (`12`, `-3.5`, `.5`, `2.E+01`, `1e-6`). A number glued to a letter, digit,
+/// `_` or `.` before it is part of a name (`TASK1`, `x2`) and does not count;
+/// one after a sigil does (`#12`, `$7`, `@5`), so instance references and
+/// counts are found as well.
+pub fn number_spans(data: &[u8]) -> Vec<Range<usize>> {
+    let at = |i: usize| data.get(i).copied();
+    let digit = |i: usize| at(i).is_some_and(|b| b.is_ascii_digit());
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let glued =
+            i > 0 && at(i - 1).is_some_and(|p| p.is_ascii_alphanumeric() || p == b'_' || p == b'.');
+        let starts = !glued
+            && match at(i) {
+                Some(b'0'..=b'9') => true,
+                Some(b'.') => digit(i + 1),
+                Some(b'+' | b'-') => digit(i + 1) || (at(i + 1) == Some(b'.') && digit(i + 2)),
+                _ => false,
+            };
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while at(i).is_some_and(|b| b.is_ascii_digit() || b == b'.') {
+            i += 1;
+        }
+        if matches!(at(i), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(at(i + 1), Some(b'+' | b'-')));
+            if digit(i + 1 + sign) {
+                i += 1 + sign;
+                while digit(i) {
+                    i += 1;
+                }
+            }
+        }
+        spans.push(start..i);
+    }
+    spans
+}
+
+/// Replace one number of `data` (see [`number_spans`]) with one of
+/// `numbers`, both chosen at random; afterwards `data` is never longer than
+/// `max_len`. Returns `false`, leaving `data` as it was, when `data` holds no
+/// number or `numbers` is empty.
+pub fn replace_number<N: AsRef<[u8]>>(
+    rng: &mut SplitMix64,
+    data: &mut Vec<u8>,
+    numbers: &[N],
+    max_len: usize,
+) -> bool {
+    let spans = number_spans(data);
+    let (Some(span), Some(number)) = (rng.pick(&spans), rng.pick(numbers)) else {
+        return false;
+    };
+    data.splice(span.clone(), number.as_ref().iter().copied());
+    data.truncate(max_len);
+    true
+}
+
+/// `depth` copies of `open`, then `inner`, then `depth` copies of `close`:
+/// nesting far deeper than any real file (`(((…)))`, `[[[…]]]`).
+pub fn deep_nesting(open: &str, inner: &str, close: &str, depth: usize) -> String {
+    let mut out = String::with_capacity(
+        (open.len() + close.len())
+            .saturating_mul(depth)
+            .saturating_add(inner.len()),
+    );
+    for _ in 0..depth {
+        out.push_str(open);
+    }
+    out.push_str(inner);
+    for _ in 0..depth {
+        out.push_str(close);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -413,5 +605,128 @@ mod tests {
         assert!(!text.contains('\u{FFFD}'));
         // A lone 0xE5 (ISO-8859-1 'å') is not UTF-8.
         assert_eq!(decode_lossy_latin1(b"p\xE5"), "på");
+    }
+
+    #[test]
+    fn truncations_are_prefixes_and_capped() {
+        let seed: Vec<u8> = (0..100).collect();
+        for max in [1_usize, 2, 7, 16, 99, 100, 500] {
+            let cuts = truncations(&seed, max);
+            assert_eq!(cuts.len(), max.min(seed.len()), "max {max}");
+            for cut in &cuts {
+                assert!(cut.len() < seed.len(), "a truncation must be shorter");
+                assert_eq!(*cut, &seed[..cut.len()], "a truncation is a prefix");
+            }
+            // Distinct and increasing, starting with the empty input.
+            assert!(cuts.windows(2).all(|w| w[0].len() < w[1].len()));
+            assert_eq!(cuts[0].len(), 0);
+            if max >= 2 {
+                assert_eq!(cuts.last().unwrap().len(), 99, "the last byte cut");
+            }
+        }
+        // Enough room: every length below the seed's.
+        assert_eq!(truncation_lengths(5, 5), [0, 1, 2, 3, 4]);
+        assert_eq!(truncation_lengths(5, 50), [0, 1, 2, 3, 4]);
+        // Spread evenly, not bunched at the start.
+        assert_eq!(truncation_lengths(1000, 4), [0, 250, 500, 999]);
+        assert!(truncations(b"", 16).is_empty());
+        assert!(truncations(b"abc", 0).is_empty());
+        assert_eq!(truncations(b"abc", 1), [&b""[..]]);
+        // Huge lengths do not overflow.
+        let big = truncation_lengths(usize::MAX, 3);
+        assert_eq!(big, [0, usize::MAX / 3, usize::MAX - 1]);
+    }
+
+    #[test]
+    fn hostile_numbers_cover_the_edges() {
+        let has = |s: &str| HOSTILE_NUMBERS.contains(&s);
+        // Zero, the top of u32, a negative value, NaN and a real past f64.
+        for edge in ["0", "4294967295", "-1", "NaN", "1e400"] {
+            assert!(has(edge), "{edge} missing");
+        }
+        // One past each integer width does not fit it; the edge itself does.
+        assert_eq!("255".parse::<u8>(), Ok(u8::MAX));
+        assert!(has("255") && has("256") && "256".parse::<u8>().is_err());
+        assert!(has("65536") && "65536".parse::<u16>().is_err());
+        assert!(has("4294967296") && "4294967296".parse::<u32>().is_err());
+        assert!(has("2147483648") && "2147483648".parse::<i32>().is_err());
+        assert!(has("-2147483649") && "-2147483649".parse::<i32>().is_err());
+        assert!(has("9223372036854775808") && "9223372036854775808".parse::<i64>().is_err());
+        assert!(has("18446744073709551616") && "18446744073709551616".parse::<u64>().is_err());
+        // Reals beyond f64 read as infinity or zero; NaN reads as NaN.
+        assert_eq!("1e400".parse::<f64>(), Ok(f64::INFINITY));
+        assert_eq!("-1e400".parse::<f64>(), Ok(f64::NEG_INFINITY));
+        assert_eq!("1e-400".parse::<f64>(), Ok(0.0));
+        assert!("NaN".parse::<f64>().unwrap().is_nan());
+        // And some are not numbers at all.
+        for broken in ["1e", "1.2.3", "--1", "0x10"] {
+            assert!(has(broken) && broken.parse::<f64>().is_err(), "{broken}");
+        }
+        // The binary lists hold the edges too.
+        assert!(HOSTILE_U32.contains(&0) && HOSTILE_U32.contains(&u32::MAX));
+        assert!(HOSTILE_F32.iter().any(|v| v.is_nan()));
+        assert!(HOSTILE_F32.contains(&f32::INFINITY));
+        assert!(HOSTILE_F32.contains(&f32::NEG_INFINITY));
+        assert!(HOSTILE_F32.iter().any(|v| v.is_subnormal()));
+    }
+
+    #[test]
+    fn number_spans_find_numbers_not_names() {
+        let text = b"#12=POINT('',(0.,-1.5,2.E+01)); TASK1 x2 $7 1e-6 .5 -.5 a.5";
+        let found: Vec<&str> = number_spans(text)
+            .into_iter()
+            .map(|r| std::str::from_utf8(&text[r]).unwrap())
+            .collect();
+        assert_eq!(
+            found,
+            ["12", "0.", "-1.5", "2.E+01", "7", "1e-6", ".5", "-.5"]
+        );
+        assert!(number_spans(b"").is_empty());
+        assert!(number_spans(b"no numbers - here + . e").is_empty());
+        // An exponent without digits is not part of the number.
+        let text = b"3e+";
+        let spans = number_spans(text);
+        assert_eq!(spans, vec![Range { start: 0, end: 1 }]);
+    }
+
+    #[test]
+    fn replace_number_swaps_exactly_one_number() {
+        let mut rng = SplitMix64::new(13);
+        let seed = b"count 12 of 345 items".to_vec();
+        for _ in 0..200 {
+            let mut d = seed.clone();
+            assert!(replace_number(&mut rng, &mut d, &["X"], 1000));
+            let text = String::from_utf8(d).unwrap();
+            assert!(
+                text == "count X of 345 items" || text == "count 12 of X items",
+                "{text}"
+            );
+        }
+        // Hostile numbers go in whole.
+        let mut d = b"n=1".to_vec();
+        assert!(replace_number(&mut rng, &mut d, &["4294967296"], 1000));
+        assert_eq!(d, b"n=4294967296");
+        // The cap holds.
+        let mut d = b"n=1".to_vec();
+        assert!(replace_number(&mut rng, &mut d, HOSTILE_NUMBERS, 4));
+        assert!(d.len() <= 4);
+        // Nothing to replace, or nothing to replace it with.
+        let mut d = b"none".to_vec();
+        assert!(!replace_number(&mut rng, &mut d, HOSTILE_NUMBERS, 100));
+        assert_eq!(d, b"none");
+        let mut d = b"7".to_vec();
+        let empty: &[&str] = &[];
+        assert!(!replace_number(&mut rng, &mut d, empty, 100));
+        assert_eq!(d, b"7");
+    }
+
+    #[test]
+    fn deep_nesting_is_balanced() {
+        let s = deep_nesting("(", "x", ")", 3);
+        assert_eq!(s, "(((x)))");
+        let deep = deep_nesting("[", "", "]", 10_000);
+        assert_eq!(deep.len(), 20_000);
+        assert!(deep.starts_with("[[[") && deep.ends_with("]]]"));
+        assert_eq!(deep_nesting("(", "x", ")", 0), "x");
     }
 }

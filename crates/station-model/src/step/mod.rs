@@ -64,6 +64,16 @@ const MIN_STEP: f64 = 2.0 * PI / 180.0;
 const MAX_STEP: f64 = 10.0 * PI / 180.0;
 /// Refinement passes per face (each halves the long interior edges).
 const REFINE_PASSES: usize = 12;
+// ASSUMPTION (REL-a3a): OpenStation's number, not a value from a standard.
+/// Refinement stops before one face's triangles pass this many; a face that
+/// needs more is drawn coarser rather than built without bound.
+const MAX_REFINED_TRIANGLES: usize = 1 << 17;
+// ASSUMPTION (REL-a3a): OpenStation's number, not a value from a standard.
+/// A face boundary point farther than this from the origin on any axis (a
+/// thousand kilometres) is refused: no part of a robot cell is that large,
+/// and beyond it the tessellation's squared distances lose all precision
+/// (a hostile 1e308 overflows them to infinity).
+const MAX_COORD_MM: f64 = 1e9;
 // ASSUMPTION (STEP splines, U4 in docs/plan/m2-step.md): the three limits
 // below are OpenStation's numbers for drawing an edge, not values from a
 // standard.
@@ -250,6 +260,33 @@ pub(crate) fn arc_step(r: f64) -> f64 {
 }
 
 impl Surface {
+    /// The largest of an analytic surface's origin coordinates and radii,
+    /// millimetres (NaN when one is NaN); `None` for a parametric surface,
+    /// whose control points the reader has checked already.
+    fn size(&self) -> Option<f64> {
+        let (f, radii): (&Frame, &[f64]) = match self {
+            Surface::Plane(f) => (f, &[]),
+            Surface::Cylinder(f, r) | Surface::Cone(f, r, _) | Surface::Sphere(f, r) => {
+                (f, std::slice::from_ref(r))
+            }
+            Surface::Torus(f, big, _) => (f, std::slice::from_ref(big)),
+            Surface::Param(_) => return None,
+        };
+        let mut size = f.o.abs().max_element();
+        for r in radii {
+            // `max` would drop a NaN; keep it so the caller refuses it.
+            size = if r.is_nan() {
+                f64::NAN
+            } else {
+                size.max(r.abs())
+            };
+        }
+        if f.o.is_nan() {
+            size = f64::NAN;
+        }
+        Some(size)
+    }
+
     /// The period of u and of v: the length of one turn round a direction
     /// that closes on itself, `None` for one that does not.
     fn period(&self) -> (Option<f64>, Option<f64>) {
@@ -1122,7 +1159,18 @@ impl Reader<'_> {
         }
         let c: Vec<f64> = list(r, 1).iter().filter_map(Param::as_num).collect();
         match c.as_slice() {
-            [x, y, z] => Ok(DVec3::new(*x, *y, *z) * self.mm),
+            [x, y, z] => {
+                let p = DVec3::new(*x, *y, *z) * self.mm;
+                let far = p.abs().max_element();
+                if far <= MAX_COORD_MM {
+                    Ok(p)
+                } else {
+                    Err(format!(
+                        "#{id} lies {far:e} mm from the origin, beyond the {MAX_COORD_MM:e} mm \
+                         OpenStation reads"
+                    ))
+                }
+            }
             _ => Err(format!("#{id} is not a 3D point")),
         }
     }
@@ -2574,6 +2622,23 @@ pub(crate) fn tessellate(
     loops: &[FaceLoop],
     tol: f64,
 ) -> Result<FaceMesh, String> {
+    if let Some(far) = loops
+        .iter()
+        .flat_map(|l| &l.points)
+        .map(|p| p.p.abs().max_element())
+        .find(|d| d.is_nan() || *d > MAX_COORD_MM)
+    {
+        return Err(format!(
+            "a boundary point lies {far:e} mm from the origin, beyond the {MAX_COORD_MM:e} mm \
+             OpenStation reads"
+        ));
+    }
+    if let Some(size) = surface.size().filter(|s| s.is_nan() || *s > MAX_COORD_MM) {
+        return Err(format!(
+            "its surface reaches {size:e} mm (placement or radius), beyond the \
+             {MAX_COORD_MM:e} mm OpenStation reads"
+        ));
+    }
     let (pu, pv) = surface.period();
     let mut b = Build::default();
     // Each real (edge) loop, its uv form, and the ring it became.
@@ -2924,6 +2989,13 @@ fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[u
     flip_to_delaunay(b, scale, &mut tris);
     let mut mids: HashMap<[usize; 2], usize> = HashMap::new();
     for _ in 0..REFINE_PASSES {
+        // A pass at most quadruples the triangles: stop before the face
+        // passes its budget (a face whose extent dwarfs its step - a vertex
+        // a hostile file put 1e308 mm away on a cylinder - would otherwise
+        // grow to tens of millions of triangles).
+        if tris.len() > MAX_REFINED_TRIANGLES / 4 {
+            break;
+        }
         let mut changed = false;
         let mut next = Vec::with_capacity(tris.len() * 2);
         for [a, c, d] in tris {
@@ -2944,7 +3016,9 @@ fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[u
                             }
                             continue;
                         }
-                        let i = b.push((b.uv[p] + b.uv[q]) * 0.5, None);
+                        // Halves first: the sum of two huge parameters
+                        // would overflow.
+                        let i = b.push(b.uv[p] * 0.5 + b.uv[q] * 0.5, None);
                         mids.insert(key, i);
                         i
                     }

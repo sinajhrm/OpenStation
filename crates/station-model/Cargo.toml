@@ -16,6 +16,9 @@ tobj = "4.0.5"
 
 [dev-dependencies]
 proptest = "1"
+# OpenStation's own fuzz engine (dev-only workspace crate, std only; decision
+# D12): the malformed-input test and the import_fuzz example (REL-a3a).
+fuzzkit = { path = "../fuzzkit" }
 
 [lints]
 workspace = true

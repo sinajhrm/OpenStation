@@ -1,0 +1,12 @@
+Found by examples/import_fuzz.rs (REL-a3a), seed "plate-numbered" with two
+hostile numbers and a deleted line: the top rim's vertex is moved to
+z = 1e308, which still lies on the hole's cylinder. Tessellating that wall
+summed parameters near 1e308 to infinity, and the Delaunay flips then
+cycled until their budget ran out at every refinement pass: the import did
+not end within ten minutes in a debug build.
+
+Fixed in station_model::step (shared by the SAT reader): a boundary point or
+an analytic surface farther than 1e9 mm from the origin is refused with the
+reason ("a boundary point lies 1e308 mm from the origin, beyond the 1e9 mm
+OpenStation reads"); refinement midpoints are computed without overflow,
+and refinement stops before a face passes 131 072 triangles.

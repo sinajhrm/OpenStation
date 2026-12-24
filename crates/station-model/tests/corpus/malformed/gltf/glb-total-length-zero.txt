@@ -1,0 +1,7 @@
+Found by gltf_hostile_counts_are_handled (REL-a3a): the binary glTF seed
+with its header's total length (byte 8) set to 0. gltf 1.4.1 subtracts the
+12-byte header size from it unchecked in Glb::from_slice: "attempt to
+subtract with overflow" in a debug build.
+
+Fixed in station_model::import::check_glb_header: a total length shorter
+than the header is refused, naming byte 8.
