@@ -935,12 +935,48 @@ pub fn presets() -> Vec<Preset> {
             "Your Google Cloud project in the address in place of my-project (and your location in place of global, if you use another), and a Gemini model your project offers; sign in once with `gcloud auth application-default login`.",
         ),
     ];
+    v.extend(sign_in_presets());
     for p in &mut v {
         if p.provider.is_local() {
             p.provider.compact_tools = true;
         }
     }
     v
+}
+
+/// The ready-made providers that sign in with OAuth in the browser
+/// (decisions.md, package M8-3a5): Sign in with ChatGPT (the address and
+/// the example model of OpenAI's guide for open-source apps, which also
+/// names the button "Continue with ChatGPT") and OpenRouter's sign-in that
+/// ends with a key. Microsoft Entra ID and other OpenID Connect servers are
+/// sign-in kinds for any provider, not presets: their address is the
+/// user's own resource or gateway.
+fn sign_in_presets() -> Vec<Preset> {
+    use crate::oauth::OAuth;
+    vec![
+        // ASSUMPTION: OpenStation counts as an "open-source and locally
+        // hosted" app for Sign in with ChatGPT, and the user's plan is one
+        // the guide names (Plus, Pro); [UNVERIFIED] until a real sign-in
+        // (docs/decisions.md, package M8-3a5).
+        preset(
+            "ChatGPT plan (Sign in with ChatGPT)",
+            "chatgpt",
+            Kind::OpenAiResponses,
+            crate::oauth::profiles::CHATGPT_RESOURCE,
+            "gpt-6.1-sol",
+            Auth::OAuth(Box::new(OAuth::chatgpt())),
+            "Your ChatGPT Plus or Pro plan, no key: Continue with ChatGPT in Preferences, AI providers (or ai.provider.signin id=chatgpt), then pick a model from the list it gives. Not yet tried with a real account.",
+        ),
+        preset(
+            "OpenRouter, sign in",
+            "openrouter-signin",
+            Kind::OpenAiChat,
+            "https://openrouter.ai/api/v1",
+            "openrouter/auto",
+            Auth::OAuth(Box::new(OAuth::openrouter())),
+            "Sign in at openrouter.ai in the browser: OpenRouter gives OpenStation a key, kept like a pasted one (no credit limit and no expiry unless you set them there).",
+        ),
+    ]
 }
 
 /// Why a stream could not be read.
@@ -1081,7 +1117,7 @@ pub fn error_message(body: &[u8]) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1116,6 +1152,125 @@ mod tests {
             KeyPlace::Bearer.header("k"),
             ("Authorization".into(), "Bearer k".into())
         );
+    }
+
+    #[test]
+    fn presets_round_trip_and_urls_parse() {
+        use crate::oauth::{Endpoints, LoopHost, Profile, profiles};
+        let all = presets();
+        let by_id = |id: &str| {
+            all.iter()
+                .find(|x| x.provider.id == id)
+                .unwrap_or_else(|| panic!("no preset {id}"))
+                .provider
+                .clone()
+        };
+        // Every preset, the sign-in ones too: through JSON and text and
+        // back, with an address that parses.
+        for p in &all {
+            let text = p.provider.to_json().to_string();
+            let back: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                Provider::from_json(&back).unwrap(),
+                p.provider,
+                "{}",
+                p.title
+            );
+            assert!(
+                crate::http::Url::parse(&p.provider.base_url).is_ok(),
+                "{}",
+                p.title
+            );
+            // Every sign-in endpoint is an https:// address that parses.
+            if let Auth::OAuth(o) = &p.provider.auth
+                && let Endpoints::Fixed {
+                    authorize,
+                    token,
+                    device,
+                    revoke,
+                    issuer,
+                    jwks,
+                    ..
+                } = &o.endpoints
+            {
+                for url in [
+                    Some(authorize),
+                    Some(token),
+                    device.as_ref(),
+                    revoke.as_ref(),
+                ]
+                .into_iter()
+                .chain([issuer.as_ref(), jwks.as_ref()])
+                .flatten()
+                {
+                    let u = crate::http::Url::parse(url).unwrap();
+                    assert!(u.secure, "{url}");
+                }
+            }
+        }
+        // Sign in with ChatGPT: the OpenAI Responses address, the guide's
+        // endpoints, scopes, resource and callback.
+        let c = by_id("chatgpt");
+        assert_eq!(c.kind, Kind::OpenAiResponses);
+        assert_eq!(c.base_url, "https://api.openai.com/v1");
+        assert_eq!(c.model, "gpt-6.1-sol");
+        let Auth::OAuth(o) = &c.auth else {
+            panic!("chatgpt signs in with OAuth")
+        };
+        assert_eq!(o.profile, Profile::ChatGpt);
+        assert_eq!(o.client_id, "dynamic_agent_client");
+        assert_eq!(
+            o.scopes,
+            [
+                "openid",
+                "profile",
+                "email",
+                "offline_access",
+                "resource.invoke",
+                "chatgpt.tokens.use.direct"
+            ]
+        );
+        assert_eq!(o.resource.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(
+            o.endpoints,
+            Endpoints::Fixed {
+                authorize: "https://auth.openai.com/api/accounts/authorize".to_owned(),
+                token: "https://auth.openai.com/api/accounts/oauth/token".to_owned(),
+                device: None,
+                revoke: Some("https://auth.openai.com/api/accounts/oauth/revoke".to_owned()),
+                issuer: Some("https://auth.openai.com".to_owned()),
+                jwks: Some("https://auth.openai.com/.well-known/jwks.json".to_owned()),
+                iss_param: true,
+            }
+        );
+        assert_eq!(o.redirect.host, LoopHost::Ip4);
+        assert_eq!(o.redirect.path, "/auth/callback");
+        assert_eq!(o.redirect.preferred_port, 1455);
+        assert!(!o.device);
+        assert_eq!(**o, crate::oauth::OAuth::chatgpt());
+        // OpenRouter's sign-in: Chat Completions, a key at the end.
+        let r = by_id("openrouter-signin");
+        assert_eq!(r.kind, Kind::OpenAiChat);
+        assert_eq!(r.base_url, "https://openrouter.ai/api/v1");
+        let Auth::OAuth(o) = &r.auth else {
+            panic!("openrouter-signin signs in with OAuth")
+        };
+        assert_eq!(o.profile, Profile::OpenRouterKey);
+        assert_eq!(o.redirect.host, LoopHost::Localhost);
+        assert_eq!(o.redirect.path, "/callback");
+        assert!(matches!(
+            &o.endpoints,
+            Endpoints::Fixed { authorize, token, .. }
+                if authorize == profiles::OPENROUTER_AUTHORIZE && token == profiles::OPENROUTER_KEYS
+        ));
+        // The pasted-key OpenRouter preset is still the one `openrouter`
+        // names, and it still comes first.
+        assert_eq!(by_id("openrouter").auth, Auth::StoredKey(KeyPlace::Bearer));
+        let first = all
+            .iter()
+            .position(|x| x.provider.id.starts_with("openrouter"))
+            .unwrap();
+        assert_eq!(all[first].provider.id, "openrouter");
     }
 
     #[test]
@@ -1390,7 +1545,9 @@ mod tests {
             ids[10..13],
             ["bedrock-claude", "bedrock-claude-key", "bedrock-converse"]
         );
-        assert_eq!(ids[13..], ["vertex-claude", "vertex-gemini"]);
+        assert_eq!(ids[13..15], ["vertex-claude", "vertex-gemini"]);
+        // The sign-in presets come last (package M8-3a5).
+        assert_eq!(ids[15..], ["chatgpt", "openrouter-signin"]);
         assert_eq!(ids[0], "anthropic");
         let invoke = by_id("bedrock-claude");
         let key = by_id("bedrock-claude-key");

@@ -18,7 +18,10 @@
 //!   `POST /revoke` (RFC 7009: an empty 200); and a minimal chat at
 //!   `POST /v1/chat/completions` and `POST /v1/responses`, which answers
 //!   only `Authorization: Bearer <an access token it handed out and still
-//!   accepts>` and 401 otherwise.
+//!   accepts>` and 401 otherwise; with the same rule, the model list of a
+//!   ChatGPT sign-in at `GET /v1/models`; and OpenRouter's sign-in, which
+//!   ends with a key: its authorization page `GET /auth` and the key
+//!   exchange `POST /api/v1/auth/keys`.
 //!   It checks what a real server checks (RFC 7636 §4.6:
 //!   `BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == code_challenge`;
 //!   RFC 6749 §4.1.3: the same `redirect_uri`; RFC 8252 §8.5: no client
@@ -132,6 +135,9 @@ impl Default for MockConfig {
 /// What the mock's chat answers say.
 pub const MOCK_ANSWER: &str = "Hi from the mock";
 
+/// The one model the mock's model list offers (`GET /v1/models`).
+pub const MOCK_MODEL: &str = "mock-model";
+
 /// The code a user types in a sign-in with a code on the mock server.
 pub const MOCK_USER_CODE: &str = "WDJB-MJHT";
 
@@ -195,6 +201,10 @@ pub enum MockFail {
     RevokeFails,
     /// The chat answers 401 to every token.
     ApiRefuses,
+    /// Its token answers carry a `scope` without the ChatGPT plan scope
+    /// (`chatgpt.tokens.use.direct`), whatever was asked: the user did not
+    /// allow plan use.
+    NoPlanScope,
 }
 
 /// The client id the answer to the browser carries with
@@ -210,7 +220,8 @@ pub struct Seen {
     pub path: String,
     /// The query's names and values.
     pub query: Vec<(String, String)>,
-    /// The names and values of a form body.
+    /// The names and values of a form body, or the text members of a JSON
+    /// object body (OpenRouter's key exchange).
     pub form: Vec<(String, String)>,
     /// The headers, as sent.
     pub headers: Vec<(String, String)>,
@@ -438,18 +449,19 @@ impl Shared {
             return;
         };
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let is_form = head
-            .header("Content-Type")
-            .is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"));
+        let content_type = head.header("Content-Type").unwrap_or_default();
+        let form = if content_type.starts_with("application/x-www-form-urlencoded") {
+            http::parse_query(&String::from_utf8_lossy(&body))
+        } else if content_type.starts_with("application/json") {
+            json_text_members(&body)
+        } else {
+            Vec::new()
+        };
         let seen = Seen {
             method: method.to_owned(),
             path: path.to_owned(),
             query: http::parse_query(query),
-            form: if is_form {
-                http::parse_query(&String::from_utf8_lossy(&body))
-            } else {
-                Vec::new()
-            },
+            form,
             headers: head.headers().to_vec(),
             at: Instant::now(),
         };
@@ -475,8 +487,113 @@ impl Shared {
             ("POST", "/token") => self.token(r),
             ("POST", "/revoke") => self.revoke(r),
             ("POST", "/v1/chat/completions" | "/v1/responses") => self.chat(r),
+            ("GET", "/v1/models") => self.models(r),
+            ("GET", "/auth") => self.openrouter_authorize(r),
+            ("POST", "/api/v1/auth/keys") => self.openrouter_keys(r),
             _ => http1::response(404, &[("Content-Type", "text/plain")], b"not found"),
         }
+    }
+
+    /// The request carries `Authorization: Bearer <an access token handed
+    /// out and still accepted>`.
+    fn bearer_accepted(&self, r: &Seen) -> bool {
+        let bearer = r
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+            .and_then(|(_, v)| v.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        !self.fails(MockFail::ApiRefuses) && lock(&self.access).iter().any(|t| t == bearer)
+    }
+
+    /// `GET /v1/models`: the model list of a ChatGPT sign-in (Sign in with
+    /// ChatGPT: "a `models` array" of entries with `slug`, `display_name`
+    /// and `visibility`), for an accepted access token: [`MOCK_MODEL`],
+    /// listed, and one entry that is not listed.
+    fn models(&self, r: &Seen) -> Vec<u8> {
+        if !self.bearer_accepted(r) {
+            return json_reply(
+                401,
+                &json!({"error": {"message": "The access token is not valid",
+                    "code": "invalid_token"}}),
+            );
+        }
+        json_reply(
+            200,
+            &json!({"models": [
+                {"slug": MOCK_MODEL, "display_name": "Mock", "visibility": "list"},
+                {"slug": "mock-unlisted", "display_name": "Unlisted", "visibility": "hide"},
+            ]}),
+        )
+    }
+
+    /// `GET /auth`: OpenRouter's authorization page (OpenRouter's PKCE
+    /// page): `callback_url` (a loopback `http://` address here),
+    /// `code_challenge` and `code_challenge_method=S256`; the browser is
+    /// sent back with `code` and the `state` it brought.
+    fn openrouter_authorize(&self, r: &Seen) -> Vec<u8> {
+        let refuse =
+            |why: &str| http1::response(400, &[("Content-Type", "text/plain")], why.as_bytes());
+        let p = |name| r.param(name).unwrap_or_default();
+        let callback = p("callback_url");
+        if !Url::parse(callback).is_ok_and(|u| !u.secure && on_this_computer(&u)) {
+            return refuse("callback_url must be a loopback http:// address");
+        }
+        if p("code_challenge_method") != "S256" || p("code_challenge").is_empty() {
+            return refuse("Invalid code_challenge_method");
+        }
+        let code = format!("mock-or-code-{}", random::token(18).unwrap_or_default());
+        lock(&self.grants).insert(
+            code.clone(),
+            Grant {
+                challenge: p("code_challenge").to_owned(),
+                redirect_uri: callback.to_owned(),
+                client_id: String::new(),
+                nonce: None,
+                resource: None,
+                scope: String::new(),
+                used: false,
+            },
+        );
+        let mut back = vec![("code", code.as_str())];
+        if let Some(state) = r.param("state") {
+            back.push(("state", state));
+        }
+        let joiner = if callback.contains('?') { '&' } else { '?' };
+        let location = format!("{callback}{joiner}{}", http::form_urlencode(&back));
+        http1::response(302, &[("Location", &location)], b"")
+    }
+
+    /// `POST /api/v1/auth/keys`: OpenRouter's exchange of a code for a key
+    /// (a JSON body of `code`, `code_verifier` and `code_challenge_method`;
+    /// it "returns `{ key }`"). The page's errors: "400 Invalid
+    /// code_challenge_method", "403 Invalid code or code_verifier" (also
+    /// with [`MockFail::InvalidGrantExchange`]).
+    fn openrouter_keys(&self, r: &Seen) -> Vec<u8> {
+        let refuse = |status: u16, why: &str| {
+            json_reply(status, &json!({"error": {"code": status, "message": why}}))
+        };
+        let p = |name| r.param(name).unwrap_or_default();
+        if p("code_challenge_method") != "S256" {
+            return refuse(400, "Invalid code_challenge_method");
+        }
+        if self.fails(MockFail::InvalidGrantExchange) {
+            return refuse(403, "Invalid code or code_verifier");
+        }
+        let mut grants = lock(&self.grants);
+        let Some(grant) = grants.get_mut(p("code")).filter(|g| !g.used) else {
+            return refuse(403, "Invalid code or code_verifier");
+        };
+        grant.used = true;
+        if b64url_encode(&sha256(p("code_verifier").as_bytes())) != grant.challenge {
+            return refuse(403, "Invalid code or code_verifier");
+        }
+        drop(grants);
+        let key = format!("mock-or-key-{}", random::token(24).unwrap_or_default());
+        // The key works for the mock's chat, as OpenRouter's works for its
+        // API.
+        lock(&self.access).push(key.clone());
+        json_reply(200, &json!({"key": key}))
     }
 
     /// `POST /revoke` (RFC 7009 §2): the refresh token is refused from now
@@ -497,15 +614,7 @@ impl Shared {
     /// The chat: one short answer in the shape of the format asked for,
     /// when the request carries an access token it accepts.
     fn chat(&self, r: &Seen) -> Vec<u8> {
-        let bearer = r
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
-            .and_then(|(_, v)| v.strip_prefix("Bearer "))
-            .unwrap_or_default();
-        let accepted =
-            !self.fails(MockFail::ApiRefuses) && lock(&self.access).iter().any(|t| t == bearer);
-        if !accepted {
+        if !self.bearer_accepted(r) {
             return json_reply(
                 401,
                 &json!({"error": {"message": "The access token is not valid",
@@ -917,11 +1026,29 @@ impl Shared {
             };
             answer["id_token"] = json!(id_token);
         }
-        if self.config.scope_in_response {
+        if self.fails(MockFail::NoPlanScope) {
+            let granted: Vec<&str> = scope
+                .split(' ')
+                .filter(|s| !s.is_empty() && *s != super::profiles::CHATGPT_PLAN_SCOPE)
+                .collect();
+            answer["scope"] = json!(granted.join(" "));
+        } else if self.config.scope_in_response {
             answer["scope"] = json!(scope);
         }
         answer
     }
+}
+
+/// The text members of a JSON object body, as names and values.
+fn json_text_members(body: &[u8]) -> Vec<(String, String)> {
+    let json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    json.as_object()
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// An error answer of a token or device endpoint (RFC 6749 §5.2).

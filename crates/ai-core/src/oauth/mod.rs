@@ -20,6 +20,10 @@
 //! - [`browser`]: opening the sign-in page in the user's browser;
 //! - [`flow`]: the browser sign-in (authorization code with PKCE) and the
 //!   sign-in with a code typed on another device (RFC 8628);
+//! - [`profiles`]: Sign in with ChatGPT, OpenRouter's key, Microsoft Entra
+//!   ID and any OpenID Connect server, each as the provider's page
+//!   describes it (endpoints, scopes, the ChatGPT host id, plan use and
+//!   model list);
 //! - [`mock`]: a sign-in server, a plain transport and a browser stand-in
 //!   on this computer, for tests and verification scenes;
 //! - [`store`]: a sign-in kept in the computer's credential store, in parts
@@ -40,6 +44,7 @@ pub mod jwt;
 pub mod loopback;
 pub mod mock;
 pub mod pkce;
+pub mod profiles;
 pub mod random;
 pub mod request;
 // Crate-private on purpose: see the top of `rsa.rs` (public values only,
@@ -54,6 +59,7 @@ pub use flow::{
     BrowserOpts, Ctx, DeviceOpts, Record, Revoked, SignedIn, Step, device_wait, refresh, revoke,
     sign_in_browser, sign_in_device,
 };
+pub use flow::{Earlier, sign_in_browser_with};
 pub use loopback::{Expect, Loopback, Pages};
 pub use pkce::Pkce;
 pub use token::TokenSet;

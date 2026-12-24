@@ -52,7 +52,7 @@ use super::browser::Opener;
 use super::discovery::{self, Metadata};
 use super::loopback::{Expect, Loopback, Pages};
 use super::token::{self, TokenSet};
-use super::{Endpoints, OAuth, OAuthError, Pkce, Profile, jwt, random, request};
+use super::{Endpoints, OAuth, OAuthError, Pkce, Profile, jwt, profiles, random, request};
 use crate::http::{self, Transport};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,8 +82,8 @@ pub struct Record {
 pub enum SignedIn {
     /// Tokens, with what is known about the account.
     Tokens(Box<Record>),
-    /// An API key (OpenRouter's sign-in ends with one; that profile comes
-    /// with a later package).
+    /// An API key: OpenRouter's sign-in ends with one, kept like a pasted
+    /// key under the provider's id.
     Key(String),
 }
 
@@ -341,8 +341,142 @@ fn deadline_after(started: Instant, wait: Duration) -> Instant {
         .unwrap_or(started)
 }
 
+/// What is known from a provider's earlier sign-ins, for a browser sign-in
+/// that needs it: Sign in with ChatGPT. Every other profile ignores it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Earlier<'a> {
+    /// The record kept from the last sign-in: its issued client id (a later
+    /// sign-in starts from it, without the name hint) and its last identity
+    /// token (sent as `id_token_hint`; there is none after a sign-out).
+    pub record: Option<&'a Record>,
+    /// This computer's host id (`ext_agent_host_id`, see
+    /// [`profiles::host_id`]), which Sign in with ChatGPT needs.
+    pub host_id: Option<&'a str>,
+}
+
 /// Sign in in the browser: authorization code with PKCE, the answer on a
-/// loopback address (see the top of this file).
+/// loopback address (see the top of this file). The same as
+/// [`sign_in_browser_with`] with nothing known from earlier sign-ins, so
+/// Sign in with ChatGPT, which needs the host id, is refused here.
+///
+/// # Errors
+/// As [`sign_in_browser_with`].
+pub fn sign_in_browser(
+    cx: &Ctx,
+    o: &OAuth,
+    opts: &BrowserOpts,
+    on: &mut dyn FnMut(Step),
+) -> Result<SignedIn, OAuthError> {
+    sign_in_browser_with(cx, o, opts, &Earlier::default(), on)
+}
+
+/// What a sign-in with ChatGPT sends beyond plain PKCE, and how its answer
+/// is read (OpenAI's guide for open-source apps):
+/// - a first sign-in starts from `client_id=dynamic_agent_client` with
+///   `agent_name_hint` ("include it only on initial dynamic-registration
+///   requests") and the host id; the answer has to carry the issued
+///   `client_id` ("A successful new registration returns `code`, `state`,
+///   and the issued `client_id`");
+/// - a later one starts from the issued client id, with the same host id
+///   and the last identity token as `id_token_hint` when one is kept; its
+///   answer "may omit `client_id`", and "If the callback supplies a
+///   different client ID, reject the result".
+struct ChatGptAsk<'a> {
+    host_id: &'a str,
+    issued: Option<&'a str>,
+    id_token_hint: Option<&'a str>,
+}
+
+impl<'a> ChatGptAsk<'a> {
+    fn new(earlier: &Earlier<'a>) -> Result<Self, OAuthError> {
+        let host_id = earlier
+            .host_id
+            .map(str::trim)
+            .filter(|h| profiles::is_host_id(h))
+            .ok_or_else(|| {
+                OAuthError::Local(
+                    "Sign in with ChatGPT needs this computer's host id (urn:uuid:..., kept in \
+                     the credential store), and none was given"
+                        .to_owned(),
+                )
+            })?;
+        let issued = earlier
+            .record
+            .and_then(|r| r.client_id.as_deref())
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let id_token_hint = earlier
+            .record
+            .and_then(|r| r.tokens.as_ref())
+            .and_then(|t| t.id_token.as_deref())
+            .filter(|_| issued.is_some());
+        Ok(Self {
+            host_id,
+            issued,
+            id_token_hint,
+        })
+    }
+
+    /// The client id the browser is sent with.
+    fn client_id<'b>(&'b self, o: &'b OAuth) -> &'b str {
+        self.issued.unwrap_or(&o.client_id)
+    }
+
+    /// The parameters added to the authorization address.
+    fn extras(&self) -> Vec<(&'a str, &'a str)> {
+        let mut v = Vec::new();
+        if self.issued.is_none() {
+            v.push(("agent_name_hint", profiles::AGENT_NAME));
+        }
+        v.push(("ext_agent_host_id", self.host_id));
+        if let Some(hint) = self.id_token_hint {
+            v.push(("id_token_hint", hint));
+        }
+        v
+    }
+
+    /// The client id the code is exchanged with, from the browser's answer.
+    fn after(&self, params: &[(String, String)]) -> Result<String, OAuthError> {
+        let back = params
+            .iter()
+            .find(|(k, v)| k == "client_id" && !v.is_empty())
+            .map(|(_, v)| v.as_str());
+        let refused = |why: &str| OAuthError::Server {
+            status: 0,
+            error: None,
+            description: Some(why.to_owned()),
+        };
+        match (self.issued, back) {
+            (None, Some(issued)) => Ok(issued.to_owned()),
+            (None, None) => Err(refused(
+                "the registration is incomplete: the answer from the sign-in page carries no \
+                 client id",
+            )),
+            (Some(saved), Some(back)) if back != saved => Err(refused(
+                "the answer from the sign-in page names another client id than the one this \
+                 computer registered, so it was refused",
+            )),
+            (Some(saved), _) => Ok(saved.to_owned()),
+        }
+    }
+}
+
+/// Sign in in the browser: authorization code with PKCE, the answer on a
+/// loopback address (see the top of this file), with what is known from
+/// earlier sign-ins (`earlier`, which only Sign in with ChatGPT reads).
+///
+/// The profiles' own rules (package M8-3a5):
+/// - Sign in with ChatGPT: see `ChatGptAsk` above; the identity token's
+///   RS256 signature is checked against the server's keys (OpenAI's guide:
+///   "Verify its signature against OpenAI's published JWKS"), its audience
+///   is the issued client id, and the record keeps that id and whether the
+///   plan may be used ([`profiles::plan_usage`]);
+/// - OpenRouter: its own authorization address and key exchange (see
+///   `sign_in_openrouter`), ending with [`SignedIn::Key`];
+/// - Microsoft Entra ID and any other server: plain PKCE; the identity
+///   token's claims are checked, its signature is not (OpenID Connect Core
+///   §3.1.3.7 step 6: "the TLS server validation MAY be used to validate the
+///   issuer in place of checking the token signature").
 ///
 /// `on` hears each [`Step`]; when the browser cannot be opened the step
 /// carries the address and the sign-in keeps waiting, so the user can open
@@ -352,22 +486,30 @@ fn deadline_after(started: Instant, wait: Duration) -> Instant {
 /// Every [`OAuthError`] a step can give: the endpoints, the listener
 /// ([`OAuthError::Local`]), the browser's answer (see [`Loopback::wait`]),
 /// the exchange (see [`token::token_request`]), a token type other than
-/// bearer, a refused identity token. Sign in with ChatGPT and OpenRouter
-/// need rules of their own that come with a later package; for them this
-/// is an [`OAuthError::Local`] that says so.
-pub fn sign_in_browser(
+/// bearer, a refused identity token; for Sign in with ChatGPT also a
+/// missing host id ([`OAuthError::Local`]) and an answer without the issued
+/// client id, or with another one ([`OAuthError::Server`]).
+pub fn sign_in_browser_with(
     cx: &Ctx,
     o: &OAuth,
     opts: &BrowserOpts,
+    earlier: &Earlier,
     on: &mut dyn FnMut(Step),
 ) -> Result<SignedIn, OAuthError> {
     let started = Instant::now();
-    if matches!(o.profile, Profile::ChatGpt | Profile::OpenRouterKey) {
-        return Err(OAuthError::Local(
-            "signing in to this provider in the browser is not built yet".to_owned(),
-        ));
+    if o.profile == Profile::OpenRouterKey {
+        return sign_in_openrouter(cx, o, opts, started, on);
     }
-    let (ends, _) = resolve(cx, o, on)?;
+    let chatgpt = if o.profile == Profile::ChatGpt {
+        Some(ChatGptAsk::new(earlier)?)
+    } else {
+        None
+    };
+    let (ends, meta) = resolve(cx, o, on)?;
+    let jwks = match &o.endpoints {
+        Endpoints::Fixed { jwks, .. } => jwks.clone(),
+        Endpoints::Discover { .. } => meta.and_then(|m| m.jwks_uri),
+    };
     let listener = Loopback::bind(o.redirect.host, o.redirect.preferred_port, &o.redirect.path)?;
     let redirect_uri = listener.redirect_uri();
     let pkce = Pkce::new().map_err(OAuthError::Local)?;
@@ -377,14 +519,25 @@ pub fn sign_in_browser(
     } else {
         None
     };
-    let url = authorize_url(
+    let asked = match &chatgpt {
+        Some(c) => OAuth {
+            client_id: c.client_id(o).to_owned(),
+            ..o.clone()
+        },
+        None => o.clone(),
+    };
+    let mut url = authorize_url(
         &ends.authorize,
-        o,
+        &asked,
         &redirect_uri,
         &pkce,
         &state,
         nonce.as_deref(),
     );
+    if let Some(c) = &chatgpt {
+        url.push('&');
+        url.push_str(&http::form_urlencode(&c.extras()));
+    }
     let failed = opts.opener.open(&url).err();
     on(Step::BrowserOpened {
         url_redacted: http::redact_url(&url),
@@ -409,6 +562,10 @@ pub fn sign_in_browser(
         .find(|(k, _)| k == "code")
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
+    let client_id = match &chatgpt {
+        Some(c) => c.after(&params)?,
+        None => o.client_id.clone(),
+    };
 
     on(Step::Exchanging);
     let now = cx.now.saturating_add(started.elapsed().as_secs());
@@ -416,7 +573,7 @@ pub fn sign_in_browser(
         ("grant_type", "authorization_code"),
         ("code", &code),
         ("redirect_uri", &redirect_uri),
-        ("client_id", &o.client_id),
+        ("client_id", &client_id),
         ("code_verifier", &pkce.verifier),
     ];
     if let Some(resource) = &o.resource {
@@ -424,11 +581,14 @@ pub fn sign_in_browser(
     }
     let tokens = token::token_request(cx.transport, &ends.token, &form, now, cx.cancel)?;
     finish(
+        cx,
         o,
         tokens,
         &Claims {
             issuer: ends.issuer.as_deref(),
+            client_id: &client_id,
             nonce: nonce.as_deref(),
+            jwks: jwks.as_deref(),
             now,
         },
     )
@@ -438,8 +598,14 @@ pub fn sign_in_browser(
 struct Claims<'a> {
     /// The issuer it has to name, when known.
     issuer: Option<&'a str>,
+    /// The audience it has to name: the client id the code was exchanged
+    /// with.
+    client_id: &'a str,
     /// The nonce sent with the sign-in, if one was.
     nonce: Option<&'a str>,
+    /// Where the keys of its signature are published, when known (read
+    /// only for Sign in with ChatGPT).
+    jwks: Option<&'a str>,
     /// The time the tokens arrived (unix seconds).
     now: u64,
 }
@@ -447,17 +613,161 @@ struct Claims<'a> {
 /// The tokens a flow got, checked and turned into a [`Record`]: a bearer
 /// token, and, when `openid` was asked and an identity token came, its
 /// claims checked ([`jwt::check_claims`]) and the account read from it.
-fn finish(o: &OAuth, tokens: TokenSet, want: &Claims) -> Result<SignedIn, OAuthError> {
+///
+/// Sign in with ChatGPT also needs the identity token, and its signature
+/// checked against the server's keys first ([`jwt::verify_signature`]); its
+/// record keeps the issued client id and whether the plan may be used.
+fn finish(cx: &Ctx, o: &OAuth, tokens: TokenSet, want: &Claims) -> Result<SignedIn, OAuthError> {
     check_token_type(&tokens)?;
     let mut record = Record::default();
+    if o.profile == Profile::ChatGpt {
+        let id_token = tokens.id_token.as_deref().ok_or_else(|| {
+            OAuthError::IdToken(
+                "the sign-in gave none, and Sign in with ChatGPT's has to be checked".to_owned(),
+            )
+        })?;
+        let jwks = want.jwks.ok_or_else(|| {
+            OAuthError::IdToken(
+                "no address of the server's signing keys is set, so its signature cannot be \
+                 checked"
+                    .to_owned(),
+            )
+        })?;
+        jwt::verify_signature(cx.transport, jwks, id_token, cx.cancel)?;
+        record.client_id = Some(want.client_id.to_owned());
+        record.plan_usage = Some(profiles::plan_usage(&tokens, &o.scopes));
+    }
     if wants_openid(o)
         && let Some(id_token) = &tokens.id_token
     {
-        let claims = jwt::check_claims(id_token, want.issuer, &o.client_id, want.nonce, want.now)?;
+        let claims =
+            jwt::check_claims(id_token, want.issuer, want.client_id, want.nonce, want.now)?;
         (record.account, record.subject) = account_of(&claims);
     }
     record.tokens = Some(tokens);
     Ok(SignedIn::Tokens(Box::new(record)))
+}
+
+/// The error of OpenRouter's key exchange: OpenRouter's page lists "400
+/// Invalid code_challenge_method", "403 Invalid code or code_verifier" and
+/// "403 Authorization code expired". A 403 means the code cannot be used
+/// any more ([`OAuthError::InvalidGrant`]: sign in again); anything else is
+/// an [`OAuthError::Server`] with the provider's words, cut to one line.
+// ASSUMPTION: the page shows the error texts, not the shape of the error
+// body; the words are read wherever `providers::error_message` finds them
+// (docs/decisions.md, package M8-3a5).
+fn openrouter_error(status: u16, body: &[u8]) -> OAuthError {
+    let words = super::one_line(
+        &crate::providers::error_message(body),
+        super::DESCRIPTION_MAX,
+    );
+    if status == 403 {
+        OAuthError::InvalidGrant(words)
+    } else {
+        OAuthError::Server {
+            status,
+            error: None,
+            description: (!words.is_empty()).then_some(words),
+        }
+    }
+}
+
+/// OpenRouter's sign-in, which ends with an API key (OpenRouter's PKCE
+/// page): the browser sent to the authorization address with
+/// `callback_url` (OpenRouter's name for the redirect address),
+/// `code_challenge`, `code_challenge_method=S256` ("The `code_challenge`
+/// and `code_challenge_method` parameters are required"), `state`
+/// ("Returned unchanged as a `state` query parameter on the callback URL")
+/// and `key_label`; then a JSON `POST` of `code`, `code_verifier` and
+/// `code_challenge_method` to the key address, which "returns `{ key }`".
+/// No client id, no scope, no identity token.
+fn sign_in_openrouter(
+    cx: &Ctx,
+    o: &OAuth,
+    opts: &BrowserOpts,
+    started: Instant,
+    on: &mut dyn FnMut(Step),
+) -> Result<SignedIn, OAuthError> {
+    let Endpoints::Fixed {
+        authorize,
+        token: keys,
+        ..
+    } = &o.endpoints
+    else {
+        return Err(OAuthError::Discovery(
+            "OpenRouter's sign-in takes its two addresses as given, and none are given".to_owned(),
+        ));
+    };
+    for (name, url) in [("authorization address", authorize), ("key address", keys)] {
+        if !discovery::may_carry_secrets(url) {
+            return Err(OAuthError::Discovery(format!(
+                "the {name} is not an https:// address"
+            )));
+        }
+    }
+    let listener = Loopback::bind(o.redirect.host, o.redirect.preferred_port, &o.redirect.path)?;
+    let callback = listener.redirect_uri();
+    let pkce = Pkce::new().map_err(OAuthError::Local)?;
+    let state = random_value()?;
+    let pairs = [
+        ("callback_url", callback.as_str()),
+        ("code_challenge", pkce.challenge.as_str()),
+        ("code_challenge_method", Pkce::METHOD),
+        ("state", state.as_str()),
+        ("key_label", profiles::OPENROUTER_KEY_LABEL),
+    ];
+    let joiner = if authorize.contains('?') { '&' } else { '?' };
+    let url = format!("{authorize}{joiner}{}", http::form_urlencode(&pairs));
+    let failed = opts.opener.open(&url).err();
+    on(Step::BrowserOpened {
+        url_redacted: http::redact_url(&url),
+        url,
+        failed,
+    });
+    // ASSUMPTION: OpenRouter's page says `state` is not returned "if the
+    // user denies access", and does not show that answer; such an answer
+    // is not this sign-in's, so the wait goes on until Cancel or the
+    // deadline (docs/decisions.md, package M8-3a5).
+    let expect = Expect {
+        state,
+        issuer: None,
+        iss_required: false,
+    };
+    let params = listener.wait_with(
+        &expect,
+        opts.pages,
+        deadline_after(started, opts.deadline),
+        cx.cancel,
+        &mut |left_s| on(Step::Waiting { left_s }),
+    )?;
+    drop(listener);
+    let code = params
+        .iter()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+
+    on(Step::Exchanging);
+    let body = serde_json::json!({
+        "code": code,
+        "code_verifier": pkce.verifier,
+        "code_challenge_method": Pkce::METHOD,
+    });
+    let (head, answer) = http::fetch(cx.transport, &request::json(keys, &body), cx.cancel)?;
+    if !(200..300).contains(&head.status) {
+        return Err(openrouter_error(head.status, &answer));
+    }
+    let json: Value = serde_json::from_slice(&answer).unwrap_or(Value::Null);
+    let key = token::text(&json, "key")
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| OAuthError::Server {
+            status: head.status,
+            error: None,
+            description: Some("the answer holds no key".to_owned()),
+        })?;
+    crate::secrets::Redactor::register(key);
+    Ok(SignedIn::Key(key.to_owned()))
 }
 
 /// The grant type of a device-code poll (RFC 8628 §3.4: "Value MUST be set
@@ -817,11 +1127,14 @@ pub fn sign_in_device(
     // asks for one only "If a nonce value was sent"); the issuer, the
     // audience and the expiry are checked as after a browser sign-in.
     finish(
+        cx,
         o,
         tokens,
         &Claims {
             issuer: ends.issuer.as_deref(),
+            client_id: &o.client_id,
             nonce: None,
+            jwks: None,
             now,
         },
     )

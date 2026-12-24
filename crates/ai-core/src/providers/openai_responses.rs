@@ -64,6 +64,59 @@ fn data_url(media_type: &str, data: &str) -> String {
     format!("data:{media_type};base64,{data}")
 }
 
+/// Sign in with ChatGPT: the provider's chats go out with a ChatGPT plan
+/// (OpenAI's guide for open-source apps), which asks for a request shape
+/// of its own (see [`request`]).
+#[must_use]
+pub fn plan_shape(p: &Provider) -> bool {
+    matches!(&p.auth, super::Auth::OAuth(o) if o.profile == crate::oauth::Profile::ChatGpt)
+}
+
+/// Sign in with ChatGPT: the namespace the function tools are grouped in
+/// ("Group function/custom tools in namespaces"; a tools entry `{"type":
+/// "namespace", "name", "description", "tools"}`, OpenAI's function
+/// calling guide) and the one history calls carry.
+pub const CHATGPT_NAMESPACE: &str = "openstation";
+
+/// Sign in with ChatGPT: the request fields that must not be sent. "Omit
+/// `background`, `conversation`, `max_output_tokens`, `max_tool_calls`,
+/// `metadata`, `moderation`, `multi_agent`, `prompt`,
+/// `prompt_cache_retention`, `safety_identifier`, `temperature`,
+/// `top_logprobs`, `top_p`, `truncation`, and `user`", and "Omit
+/// `previous_response_id` over HTTP".
+pub const CHATGPT_OMITTED: [&str; 16] = [
+    "background",
+    "conversation",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "moderation",
+    "multi_agent",
+    "prompt",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "temperature",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+    "previous_response_id",
+];
+
+/// A history `function_call` item in the ChatGPT shape: it names the
+/// namespace its tool was declared in (the `FunctionCall` item's
+/// `namespace`, "The namespace of the function to run"), unless it already
+/// names one.
+fn in_namespace(mut item: Value) -> Value {
+    if item.get("type").and_then(Value::as_str) == Some("function_call")
+        && item.get("namespace").is_none()
+        && let Some(o) = item.as_object_mut()
+    {
+        o.insert("namespace".to_owned(), json!(CHATGPT_NAMESPACE));
+    }
+    item
+}
+
 fn input_items(m: &Message, model: &str, out: &mut Vec<Value>) {
     match m.role {
         Role::User => {
@@ -132,11 +185,24 @@ fn input_items(m: &Message, model: &str, out: &mut Vec<Value>) {
 }
 
 /// The request.
+///
+/// With Sign in with ChatGPT ([`plan_shape`]) the shape OpenAI's guide asks
+/// for: `store: false`, `stream: true` and `instructions` as always ("Set
+/// `store: false` and `stream: true`"; "Use `instructions` or developer
+/// messages"), none of [`CHATGPT_OMITTED`] (so no `max_output_tokens`), the
+/// function tools in one namespace ([`CHATGPT_NAMESPACE`]) and history
+/// calls naming it. No tool search of OpenAI's is ever sent (the guide
+/// lists "Responses `tool_search`" among what is not supported): deferred
+/// tools are left out here for every Responses provider.
 #[must_use]
 pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
+    let plan = plan_shape(p);
     let mut input = Vec::new();
     for m in req.messages {
         input_items(m, req.model, &mut input);
+    }
+    if plan {
+        input = input.into_iter().map(in_namespace).collect();
     }
     let mut body = json!({
         "model": req.model,
@@ -152,9 +218,23 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         // Deferred tools are not sent: OpenAI's own client tool search is
         // not used (brief m8-s2, optional package M8-2a5c); a found tool is
         // named in its tool result as text.
-        body["tools"] = json!(loaded_tools(req.tools)
+        let functions: Vec<Value> = loaded_tools(req.tools)
             .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.schema, "strict": false}))
-            .collect::<Vec<_>>());
+            .collect();
+        body["tools"] = if plan {
+            // ASSUMPTION: the ChatGPT route takes OpenStation's tool schemas
+            // inside one namespace, with `strict: false`; documented in
+            // shape only, [UNVERIFIED] until a live turn (docs/decisions.md,
+            // package M8-3a5).
+            json!([{
+                "type": "namespace",
+                "name": CHATGPT_NAMESPACE,
+                "description": "OpenStation station tools",
+                "tools": functions,
+            }])
+        } else {
+            json!(functions)
+        };
         body["tool_choice"] = json!("auto");
         body["parallel_tool_calls"] = json!(true);
     }
@@ -165,10 +245,59 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         }
         body["reasoning"] = r;
     }
+    if plan && let Some(o) = body.as_object_mut() {
+        for field in CHATGPT_OMITTED {
+            o.remove(field);
+        }
+    }
     HttpRequest::post_json(
         format!("{}/responses", p.base_url.trim_end_matches('/')),
         &body,
     )
+}
+
+/// The errors of a ChatGPT plan (OpenAI's guide for open-source apps), with
+/// what the guide says to do. A usage limit "can arrive as
+/// `response.failed` ... after streaming has begun", so the stream maps
+/// them too (the client's own rules map them when they come as an HTTP
+/// status):
+/// - `subscription_sharing_usage_limit_exceeded`: "Pause new requests ...
+///   and link to ChatGPT settings, Usage" ([`crate::oauth::profiles::CHATGPT_USAGE_URL`]);
+///   not tried again;
+/// - `subscription_sharing_user_not_eligible`: "do not repeat the same
+///   request or loop through OAuth";
+/// - `subscription_sharing_usage_unavailable`: "retry later with bounded
+///   backoff": tried again;
+/// - `subscription_sharing_invalid_user`: the sign-in is not accepted.
+#[must_use]
+pub fn subscription_sharing(code: &str) -> Option<WireError> {
+    let (message, retryable) = match code {
+        "subscription_sharing_usage_limit_exceeded" => (
+            format!(
+                "The ChatGPT plan's usage limit is reached, so new requests are paused: see \
+                 ChatGPT settings, Usage ({})",
+                crate::oauth::profiles::CHATGPT_USAGE_URL
+            ),
+            false,
+        ),
+        "subscription_sharing_user_not_eligible" => (
+            "This ChatGPT account cannot use its plan in OpenStation, and signing in again does \
+             not change that: use an OpenAI API key instead"
+                .to_owned(),
+            false,
+        ),
+        "subscription_sharing_usage_unavailable" => (
+            "ChatGPT plan usage is not available just now: try again later".to_owned(),
+            true,
+        ),
+        "subscription_sharing_invalid_user" => (
+            "The ChatGPT sign-in was not accepted: sign in again (Preferences, AI providers)"
+                .to_owned(),
+            false,
+        ),
+        _ => return None,
+    };
+    Some(WireError { message, retryable })
 }
 
 /// A Responses stream being read.
@@ -297,6 +426,9 @@ impl Decoder for Stream {
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or(code);
+                if let Some(e) = subscription_sharing(code) {
+                    return Err(e);
+                }
                 return Err(WireError {
                     message: msg.to_owned(),
                     retryable: code == "server_error",
@@ -371,6 +503,9 @@ impl Decoder for Stream {
                         }
                     }
                 }
+                // A call may name its `namespace` (Sign in with ChatGPT's
+                // one namespace); tool names are unique, so it is not read
+                // for dispatch, and the item goes back as it came.
                 Some("function_call") => {
                     calls = true;
                     let args = it.get("arguments").and_then(Value::as_str).unwrap_or("{}");
@@ -542,6 +677,38 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
         assert_eq!(t.stop, Stop::MaxTokens);
         assert_eq!(t.message.text(), "Half");
         assert!(Box::new(Stream::new("m")).finish().is_err());
+    }
+
+    #[test]
+    fn chatgpt_plan_errors_in_the_stream_say_what_to_do() {
+        let failed = |code: &str| {
+            let mut s = Stream::new("m");
+            let e = sse::Event {
+                event: "message".into(),
+                data: json!({"type": "response.failed", "response": {"status": "failed",
+                    "error": {"code": code, "message": "server words"}}})
+                .to_string(),
+            };
+            s.on_event(&e, &mut Vec::new()).unwrap_err()
+        };
+        let limit = failed("subscription_sharing_usage_limit_exceeded");
+        assert!(!limit.retryable);
+        assert!(
+            limit
+                .message
+                .ends_with("see ChatGPT settings, Usage (https://chatgpt.com/settings/usage)"),
+            "{}",
+            limit.message
+        );
+        assert!(!failed("subscription_sharing_user_not_eligible").retryable);
+        assert!(failed("subscription_sharing_usage_unavailable").retryable);
+        let invalid = failed("subscription_sharing_invalid_user");
+        assert!(!invalid.retryable);
+        assert!(invalid.message.contains("sign in again"));
+        // Any other code: the provider's words, as before.
+        let other = failed("rate_limit_exceeded");
+        assert_eq!(other.message, "server words");
+        assert_eq!(subscription_sharing("subscription_sharing_someday"), None);
     }
 
     #[test]

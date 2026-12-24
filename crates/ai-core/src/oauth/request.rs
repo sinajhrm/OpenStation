@@ -113,6 +113,7 @@ mod tests {
             "mock.rs",
             "mod.rs",
             "pkce.rs",
+            "profiles.rs",
             "random.rs",
             "request.rs",
             "rsa.rs",

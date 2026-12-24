@@ -349,7 +349,9 @@ impl TokenCache {
     /// transport, the time (unix seconds) and Stop.
     ///
     /// # Errors
-    /// - [`OAuthError::NotSignedIn`] when nobody is signed in;
+    /// - [`OAuthError::NotSignedIn`] when nobody is signed in, or a sign-in
+    ///   with ChatGPT may not use the plan
+    ///   ([`profiles::plan_not_allowed`](super::profiles::plan_not_allowed));
     /// - [`OAuthError::RefreshEnded`] when the server no longer renews the
     ///   sign-in (its tokens are then forgotten, the issued client id and
     ///   the account kept), or the token ran out and nothing can renew it;
@@ -379,6 +381,13 @@ impl TokenCache {
             .as_ref()
             .and_then(|r| r.tokens.clone())
             .ok_or_else(|| not_signed_in(provider_id))?;
+        // Sign in with ChatGPT without the plan scope: the sign-in is kept,
+        // but no chat goes out with it (package M8-3a5).
+        if o.profile == Profile::ChatGpt
+            && slot.rec.as_ref().and_then(|r| r.plan_usage) == Some(false)
+        {
+            return Err(super::profiles::plan_not_allowed(provider_id));
+        }
         if !slot.forced && !needs_refresh(&tokens, cx.now) {
             return Ok(tokens.access_token);
         }

@@ -15,7 +15,10 @@
 //! - step 2: the issuer "MUST exactly match the value of the iss (issuer)
 //!   Claim";
 //! - step 3: "The ID Token MUST be rejected if the ID Token does not list
-//!   the Client as a valid audience";
+//!   the Client as a valid audience, or if it contains additional audiences
+//!   not trusted by the Client" (OpenStation trusts only its own client id);
+//! - step 5: "when an azp (authorized party) Claim is present, the Client
+//!   SHOULD verify that its client_id is the Claim Value";
 //! - step 9: "The current time MUST be before the time represented by the
 //!   exp Claim";
 //! - step 11: "If a nonce value was sent in the Authentication Request, a
@@ -148,6 +151,24 @@ pub fn check_claims(
         };
     if !listed {
         return Err(refused("it is not meant for this application (aud)"));
+    }
+    // Step 3 goes on: "or if it contains additional audiences not trusted
+    // by the Client." OpenStation trusts no audience but its own client id
+    // (no provider's documentation names another), so a list with any other
+    // is refused (lead note L18; docs/decisions.md, package M8-3a5).
+    if let Some(Value::Array(all)) = claims.get("aud")
+        && all.iter().any(|aud| aud.as_str() != Some(client_id))
+    {
+        return Err(refused(
+            "it is meant for other applications as well, which OpenStation does not trust (aud)",
+        ));
+    }
+    // Step 5: "when an azp (authorized party) Claim is present, the Client
+    // SHOULD verify that its client_id is the Claim Value."
+    match claims.get("azp") {
+        None => {}
+        Some(Value::String(azp)) if azp == client_id => {}
+        Some(_) => return Err(refused("it was given to another application (azp)")),
     }
 
     // RFC 7519 §2: a NumericDate is "A JSON numeric value representing the
@@ -573,8 +594,32 @@ mod tests {
                 "{aud}"
             );
         }
-        check(&with("aud", json!(["another-app", CLIENT]))).unwrap();
         check(&with("aud", json!([CLIENT]))).unwrap();
+        check(&with("aud", json!([CLIENT, CLIENT]))).unwrap();
+        // A list that names other applications too: refused (step 3, "or
+        // if it contains additional audiences not trusted by the Client").
+        for aud in [
+            json!(["another-app", CLIENT]),
+            json!([CLIENT, "another-app"]),
+            json!([CLIENT, 7]),
+        ] {
+            assert_eq!(
+                refusal(&with("aud", aud.clone())),
+                "it is meant for other applications as well, which OpenStation does not trust \
+                 (aud)",
+                "{aud}"
+            );
+        }
+
+        // azp: absent, or this application; anything else is refused.
+        check(&with("azp", json!(CLIENT))).unwrap();
+        for azp in [json!("another-app"), json!(""), json!(5), json!([CLIENT])] {
+            assert_eq!(
+                refusal(&with("azp", azp.clone())),
+                "it was given to another application (azp)",
+                "{azp}"
+            );
+        }
 
         // exp: run out by more than the leeway, not a number, or missing;
         // inside the leeway it still passes.
