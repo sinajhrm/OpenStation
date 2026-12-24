@@ -11,6 +11,8 @@ license.workspace = true
 # Apache-2.0) is already in the build through gltf; no async runtime and no
 # MCP SDK (own protocol layer keeps both spec generations on std threads).
 serde_json = "1"
+# Decision D11: SHA-256 and HMAC-SHA-256 for signed request state.
+codec = { path = "../codec" }
 
 [lints]
 workspace = true

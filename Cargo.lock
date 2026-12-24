@@ -143,6 +143,7 @@ dependencies = [
 name = "ai-core"
 version = "0.0.1"
 dependencies = [
+ "codec",
  "serde_json",
  "windows-sys 0.61.2",
 ]
@@ -692,6 +693,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "codec"
+version = "0.0.1"
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -737,6 +742,9 @@ version = "0.0.1"
 [[package]]
 name = "controller-comms"
 version = "0.0.1"
+dependencies = [
+ "codec",
+]
 
 [[package]]
 name = "core-foundation"
@@ -1836,6 +1844,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "mcp"
 version = "0.0.1"
 dependencies = [
+ "codec",
  "serde_json",
 ]
 

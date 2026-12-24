@@ -1,0 +1,16 @@
+[package]
+name = "codec"
+description = "Shared primitives: SHA-256, SHA-1, MD5, HMAC-SHA-256, CRC-32, Adler-32, hex and Base64 (decision D11)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# A workspace-internal building block, never published on its own.
+publish = false
+
+# Standard library only, on purpose (decision D11): every crate that needs a
+# hash or an encoding takes it from here, so this crate may depend on nothing.
+[dependencies]
+
+[lints]
+workspace = true
