@@ -3564,6 +3564,7 @@ dependencies = [
 name = "virtual-controller"
 version = "0.0.1"
 dependencies = [
+ "fuzzkit",
  "glam",
  "kine",
  "program-ir",

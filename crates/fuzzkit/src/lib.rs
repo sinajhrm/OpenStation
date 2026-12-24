@@ -26,11 +26,17 @@
 //!   sentence, never a debug print or a dump of the input.
 //!
 //! This is a blind fuzzer toolkit: nothing here measures code coverage.
+//!
+//! One module is a shared test helper that is not about fuzzing: [`golden`]
+//! holds golden files of the virtual controller's runs, exactly on the
+//! machine that wrote them and closely everywhere else, for every crate of
+//! the workspace that keeps such files.
 
 pub mod bytes;
 pub mod cli;
 pub mod crash;
 pub mod ddmin;
+pub mod golden;
 pub mod guard;
 pub mod libfuzzer;
 pub mod oracle;

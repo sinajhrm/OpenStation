@@ -1,7 +1,7 @@
 # The golden files of this folder were written by a debug build on a
 # machine whose floating-point library has this fingerprint. Only such
 # a machine holds them character for character; every other machine
-# compares numbers within a tolerance. tests/common/golden.rs says how
-# the fingerprint is made and how the files are moved to another
-# machine.
+# compares numbers within a tolerance. crates/fuzzkit/src/golden.rs
+# says how the fingerprint is made and how the files are moved to
+# another machine.
 math: 9569b3b360b887ab

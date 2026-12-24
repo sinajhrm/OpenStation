@@ -21,6 +21,11 @@ glam = "0.34.3"
 # it needs the frontend to turn their text into IR. The engine itself still
 # takes IR only (docs/architecture.md); nothing in `src/` may use this.
 rapid-core = { version = "0.0.1", path = "../rapid-core" }
+# Tests only: the holds of the golden files (`fuzzkit::golden`, dev-only
+# workspace crate, std only), which `tests/common/golden.rs` re-exports
+# beside the report text it keeps. Nothing in `src/` outside its tests may
+# use this (docs/decisions.md, package ENG-2e).
+fuzzkit = { path = "../fuzzkit" }
 
 [lints]
 workspace = true

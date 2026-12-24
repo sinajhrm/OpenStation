@@ -1,6 +1,8 @@
 //! The rules by which a run is held against its golden file
-//! (`tests/common/golden.rs`): character for character on the machine that
-//! wrote the files, within a tolerance on every other machine.
+//! (`fuzzkit::golden`, in `crates/fuzzkit/src/golden.rs`, which this
+//! crate's tests reach as `common::golden`): character for character on
+//! the machine that wrote the files, within a tolerance on every other
+//! machine.
 //!
 //! Run: `cargo test -p virtual-controller --test golden_rules`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -365,7 +367,7 @@ fn fixed_place_formats() -> Vec<(String, u32, String, String)> {
 fn the_engine_rounds_numbers_only_in_the_formats_the_close_hold_knows() {
     // The close hold gives one of the last printed place to a number the
     // engine rounded for a reader, and knows such a number by what stands
-    // around it (`rounding_slack` in tests/common/golden.rs). A new
+    // around it (`rounding_slack` in crates/fuzzkit/src/golden.rs). A new
     // rounded format in the engine would be held too strictly on another
     // machine, or not at all, without anyone deciding it: so every
     // fixed-place format of the engine's code is one of these.
@@ -408,7 +410,7 @@ fn the_engine_rounds_numbers_only_in_the_formats_the_close_hold_knows() {
     assert!(
         unknown.is_empty(),
         "the engine prints a number in a fixed-place format the close hold of the golden files \
-         does not know:\n  {}\nteach `rounding_slack` in tests/common/golden.rs what another \
+         does not know:\n  {}\nteach `rounding_slack` in crates/fuzzkit/src/golden.rs what another \
          machine may round differently there, and add the format to this test",
         unknown.join("\n  ")
     );

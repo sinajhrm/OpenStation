@@ -64,7 +64,7 @@ jobs:
         env:
           # The virtual controller's golden files were written on one machine;
           # every other machine compares numbers within a tolerance
-          # (crates/virtual-controller/tests/common/golden.rs). This file gets
+          # (crates/fuzzkit/src/golden.rs). This file gets
           # one line per compared run: how much of the tolerance it used.
           OPENSTATION_GOLDEN_DEVIATIONS: ${{ github.workspace }}/target/golden-deviations.txt
 
