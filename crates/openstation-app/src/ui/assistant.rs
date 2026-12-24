@@ -257,6 +257,7 @@ impl OpenStationApp {
                     .ok_or_else(|| ApiError::new(tw(W::AssistNoProviderCmd)))?;
                 let (tx, rx) = mpsc::channel();
                 let memory = self.settings.ai.in_memory_only();
+                let env = self.settings.ai.env();
                 let transport = self.assist_transport();
                 let helpers = Arc::clone(&self.assist.helpers);
                 let wake = self.assist_wake();
@@ -264,7 +265,13 @@ impl OpenStationApp {
                 std::thread::Builder::new()
                     .name("openstation-ai-test".to_owned())
                     .spawn(move || {
-                        let _ = tx.send(test_provider(&p, transport.as_ref(), memory, &helpers));
+                        let _ = tx.send(test_provider(
+                            &p,
+                            transport.as_ref(),
+                            memory,
+                            &helpers,
+                            env.as_ref(),
+                        ));
                         wake();
                     })
                     .map_err(|e| ApiError::new(e.to_string()))?;
@@ -1148,6 +1155,9 @@ impl OpenStationApp {
                     ai_core::providers::Auth::Helper { command, .. } => {
                         fill(tw(W::AiPrefKeyHelper), &[command])
                     }
+                    ai_core::providers::Auth::AwsSigV4 { source, region, .. } => {
+                        fill(tw(W::AiPrefAwsSigned), &[&source.id(), region])
+                    }
                 };
                 ui.label(egui::RichText::new(sign_in).small());
                 if matches!(p.auth, ai_core::providers::Auth::StoredKey(_)) {
@@ -1348,11 +1358,13 @@ fn test_provider(
     transport: &dyn Transport,
     memory: bool,
     helpers: &ai_core::secrets::Helpers,
+    env: &dyn ai_core::auth::Env,
 ) -> Result<String, String> {
     let client = ai_core::Client {
         transport,
         secrets: crate::assistant::AiSettings::secrets_for(memory),
         helpers,
+        env,
     };
     let msgs = [ai_core::Message::user("Reply with the single word OK.")];
     let started = std::time::Instant::now();

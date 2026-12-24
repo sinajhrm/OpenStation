@@ -124,6 +124,81 @@ pub enum Auth {
         /// How long a token is reused (s).
         ttl_s: u64,
     },
+    /// Requests signed with AWS Signature Version 4 (Amazon Bedrock and
+    /// the other AWS routes).
+    AwsSigV4 {
+        /// Where the access keys come from.
+        source: AwsSource,
+        /// The AWS region of the endpoint (`us-east-1`); no default (AWS:
+        /// "You must specify this value explicitly").
+        region: String,
+        /// The service name signed for (`bedrock`).
+        service: String,
+    },
+}
+
+/// Where AWS access keys come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AwsSource {
+    /// The environment variables, then the profile named by `AWS_PROFILE`
+    /// (or `default`).
+    Default,
+    /// The environment variables `AWS_ACCESS_KEY_ID`,
+    /// `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
+    Env,
+    /// A profile of the AWS `config` and `credentials` files.
+    Profile(String),
+    /// The AWS CLI (`aws configure export-credentials`) for this profile:
+    /// roles, `aws login` and whatever else the CLI resolves.
+    Cli(String),
+    /// A key pair kept in the OS credential store under the provider's id.
+    Stored,
+    /// A source this version does not know (written by a later version, or
+    /// missing), kept as written so saving the settings again does not lose
+    /// it. Nothing is signed with it: no other source stands in for it, so
+    /// a request is never billed to keys the user did not choose.
+    Unknown(String),
+}
+
+impl AwsSource {
+    /// Its name in settings: `default`, `env`, `profile:<name>`,
+    /// `aws-cli:<name>`, `stored` (an unknown source: the text it was read
+    /// from).
+    #[must_use]
+    pub fn id(&self) -> String {
+        match self {
+            Self::Default => "default".to_owned(),
+            Self::Env => "env".to_owned(),
+            Self::Profile(p) => format!("profile:{p}"),
+            Self::Cli(p) => format!("aws-cli:{p}"),
+            Self::Stored => "stored".to_owned(),
+            Self::Unknown(text) => text.clone(),
+        }
+    }
+
+    /// The source a name means (`None` for a name it is not, or a profile
+    /// without a name; [`Auth`] read from settings keeps such a name as
+    /// [`AwsSource::Unknown`]).
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        let id = id.trim();
+        let named = |rest: &str| {
+            let rest = rest.trim();
+            (!rest.is_empty()).then(|| rest.to_owned())
+        };
+        if let Some(p) = id.strip_prefix("profile:") {
+            return named(p).map(Self::Profile);
+        }
+        if let Some(p) = id.strip_prefix("aws-cli:") {
+            return named(p).map(Self::Cli);
+        }
+        match id {
+            "default" => Some(Self::Default),
+            "env" => Some(Self::Env),
+            "stored" => Some(Self::Stored),
+            _ => None,
+        }
+    }
 }
 
 impl Auth {
@@ -137,12 +212,37 @@ impl Auth {
                 place,
                 ttl_s,
             } => json!({"type": "helper", "place": place.id(), "command": command, "ttl_s": ttl_s}),
+            Self::AwsSigV4 {
+                source,
+                region,
+                service,
+            } => {
+                json!({"type": "aws", "source": source.id(), "region": region, "service": service})
+            }
         }
     }
 
     fn from_json(v: &Value) -> Self {
         let place = KeyPlace::from_id(v.get("place").and_then(Value::as_str).unwrap_or("bearer"));
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
         match v.get("type").and_then(Value::as_str).unwrap_or("none") {
+            // A source OpenStation does not know (written by a later
+            // version, or missing) stays unknown and signs nothing, as an
+            // unknown `type` reads back as `None`: falling back to the
+            // default chain could sign with other keys of the environment.
+            "aws" => Self::AwsSigV4 {
+                source: {
+                    let s = text("source");
+                    AwsSource::from_id(&s).unwrap_or(AwsSource::Unknown(s))
+                },
+                region: text("region"),
+                service: text("service"),
+            },
             "stored" => Self::StoredKey(place),
             "env" => Self::EnvKey(
                 place,
@@ -525,5 +625,62 @@ mod tests {
             KeyPlace::Bearer.header("k"),
             ("Authorization".into(), "Bearer k".into())
         );
+    }
+
+    #[test]
+    fn aws_sign_in_round_trips_in_settings() {
+        let mut p = presets().remove(0).provider;
+        for source in [
+            AwsSource::Default,
+            AwsSource::Env,
+            AwsSource::Profile("dev".to_owned()),
+            AwsSource::Cli("ops".to_owned()),
+            AwsSource::Stored,
+        ] {
+            p.auth = Auth::AwsSigV4 {
+                source: source.clone(),
+                region: "us-east-1".to_owned(),
+                service: "bedrock".to_owned(),
+            };
+            let v = p.to_json();
+            assert_eq!(v["auth"]["type"], "aws");
+            assert_eq!(v["auth"]["source"], source.id());
+            assert_eq!(Provider::from_json(&v).unwrap(), p);
+            assert_eq!(AwsSource::from_id(&source.id()), Some(source));
+        }
+        assert_eq!(
+            Provider::from_json(&p.to_json()).unwrap().auth,
+            Auth::AwsSigV4 {
+                source: AwsSource::Stored,
+                region: "us-east-1".to_owned(),
+                service: "bedrock".to_owned()
+            }
+        );
+        assert_eq!(p.to_json()["auth"]["source"], "stored");
+        assert_eq!(AwsSource::from_id("profile:"), None);
+        assert_eq!(
+            AwsSource::from_id("profile:  dev "),
+            Some(AwsSource::Profile("dev".into()))
+        );
+        assert_eq!(AwsSource::from_id("magic"), None);
+        // An unknown source reads back as unknown (never the default
+        // chain), and is written back as it was.
+        let v = json!({"id": "x", "kind": "anthropic", "base_url": "https://x", "model": "m",
+            "auth": {"type": "aws", "source": "sso:corp", "region": "eu-west-1", "service": "bedrock"}});
+        let read = Provider::from_json(&v).unwrap();
+        assert!(matches!(
+            &read.auth,
+            Auth::AwsSigV4 { source: AwsSource::Unknown(s), region, .. }
+                if s == "sso:corp" && region == "eu-west-1"
+        ));
+        assert_eq!(read.to_json()["auth"]["source"], "sso:corp");
+        assert_eq!(Provider::from_json(&read.to_json()).unwrap(), read);
+        // A missing source is unknown too.
+        let v = json!({"id": "x", "kind": "anthropic", "base_url": "https://x", "model": "m",
+            "auth": {"type": "aws", "region": "eu-west-1", "service": "bedrock"}});
+        assert!(matches!(
+            Provider::from_json(&v).unwrap().auth,
+            Auth::AwsSigV4 { source: AwsSource::Unknown(ref s), .. } if s.is_empty()
+        ));
     }
 }

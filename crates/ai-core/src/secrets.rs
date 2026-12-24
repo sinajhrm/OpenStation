@@ -8,7 +8,7 @@
 //!
 //! Secrets never go into settings, logs, chats or station files.
 
-use crate::providers::{Auth, Provider};
+use crate::auth::CredCache;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -191,9 +191,27 @@ mod windows {
     }
 }
 
-/// Tokens from helper commands, kept while fresh.
-#[derive(Debug, Default)]
-pub struct Helpers(Mutex<HashMap<String, (String, Instant)>>);
+/// The sign-in caches, shared by the chats of a window
+/// (`Session::with_helpers` in the app): tokens from helper commands, kept
+/// while fresh, and cloud credentials with an expiry.
+#[derive(Default)]
+pub struct Helpers {
+    /// Token commands' output and when it was read, by command line.
+    tokens: Mutex<HashMap<String, (String, Instant)>>,
+    /// Cloud credentials (AWS keys, tokens) with their expiry.
+    pub creds: CredCache,
+}
+
+impl std::fmt::Debug for Helpers {
+    /// How much is kept, never what.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tokens = self.tokens.lock().map(|m| m.len()).unwrap_or_default();
+        f.debug_struct("Helpers")
+            .field("tokens", &tokens)
+            .field("creds", &self.creds)
+            .finish()
+    }
+}
 
 impl Helpers {
     /// The token a command prints (cached for `ttl`).
@@ -201,7 +219,7 @@ impl Helpers {
     /// # Errors
     /// The command cannot run, fails, or prints nothing.
     pub fn token(&self, command: &str, ttl: Duration) -> Result<String, String> {
-        if let Ok(map) = self.0.lock()
+        if let Ok(map) = self.tokens.lock()
             && let Some((t, at)) = map.get(command)
             && at.elapsed() < ttl
         {
@@ -228,93 +246,29 @@ impl Helpers {
         if token.is_empty() {
             return Err("the token command printed nothing".to_owned());
         }
-        if let Ok(mut map) = self.0.lock() {
+        if let Ok(mut map) = self.tokens.lock() {
             map.insert(command.to_owned(), (token.clone(), Instant::now()));
         }
         Ok(token)
     }
 
-    /// Forget a command's token (after the provider refused it).
-    pub fn forget(&self, command: &str) {
-        if let Ok(mut map) = self.0.lock() {
-            map.remove(command);
-        }
-    }
-}
-
-/// The sign-in headers of a provider.
-///
-/// # Errors
-/// Why the key or token is not available.
-pub fn headers(
-    p: &Provider,
-    store: &dyn SecretStore,
-    helpers: &Helpers,
-) -> Result<Vec<(String, String)>, String> {
-    match &p.auth {
-        Auth::None => Ok(Vec::new()),
-        Auth::StoredKey(place) => {
-            let key = store
-                .get(&key_name(&p.id))?
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| format!("no key is kept for {} (Preferences, AI)", p.id))?;
-            Ok(vec![place.header(key.trim())])
-        }
-        Auth::EnvKey(place, var) => {
-            let key = std::env::var(var)
-                .ok()
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| format!("the environment variable {var} is not set"))?;
-            Ok(vec![place.header(key.trim())])
-        }
-        Auth::Helper {
-            command,
-            place,
-            ttl_s,
-        } => {
-            let t = helpers.token(command, Duration::from_secs(*ttl_s))?;
-            Ok(vec![place.header(&t)])
-        }
+    /// Forget a command's token (after the provider refused it); `true`
+    /// when one was kept.
+    pub fn forget(&self, command: &str) -> bool {
+        self.tokens
+            .lock()
+            .is_ok_and(|mut map| map.remove(command).is_some())
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(windows)]
     use super::*;
-    use crate::providers::{KeyPlace, presets};
 
-    #[test]
-    fn keys_come_from_where_the_provider_says() {
-        let store = MemoryStore::default();
-        let helpers = Helpers::default();
-        let mut p = presets().remove(0).provider;
-        assert!(headers(&p, &store, &helpers).is_err(), "no key yet");
-        store.set(&key_name(&p.id), "sk-test").unwrap();
-        assert_eq!(
-            headers(&p, &store, &helpers).unwrap(),
-            vec![("x-api-key".to_owned(), "sk-test".to_owned())]
-        );
-        p.auth = Auth::Helper {
-            command: "echo tok123".into(),
-            place: KeyPlace::Bearer,
-            ttl_s: 60,
-        };
-        assert_eq!(
-            headers(&p, &store, &helpers).unwrap(),
-            vec![("Authorization".to_owned(), "Bearer tok123".to_owned())]
-        );
-        p.auth = Auth::EnvKey(KeyPlace::Bearer, "OPENSTATION_TEST_SURELY_UNSET_VAR".into());
-        assert!(
-            headers(&p, &store, &helpers)
-                .unwrap_err()
-                .contains("not set")
-        );
-        p.auth = Auth::None;
-        assert!(headers(&p, &store, &helpers).unwrap().is_empty());
-        store.delete(&key_name("anthropic")).unwrap();
-        assert!(store.get(&key_name("anthropic")).unwrap().is_none());
-    }
+    // The tests of the sign-in headers moved to `auth` with the code
+    // (`auth::tests::keys_come_from_where_the_provider_says`).
 
     /// The real Credential Manager: writes, reads and deletes one test
     /// credential (only when OPENSTATION_TEST_CREDENTIALS=1, so ordinary

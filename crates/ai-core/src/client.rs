@@ -5,11 +5,21 @@
 //! stream — but only before anything was shown (text already on the screen
 //! is not taken back). The wait is the provider's `Retry-After` when it
 //! gives one (at most a minute), else 1, 2, 4, 8 s; Stop ends it at once.
+//!
+//! The order of a request: the wire format builds it with the provider's
+//! own headers ([`providers::request`]), the sign-in step signs it in
+//! ([`auth::apply`]: an AWS signature covers every header, so it comes
+//! last), then it is sent. When the provider refuses the credential (401,
+//! or 403 from AWS, where an expired token answers 403) and the credential
+//! came from a cache that can give a fresh one ([`auth::forget`]), it is
+//! dropped and the request is signed and sent once more, without counting
+//! as a retry; a key the user keeps or sets is never tried again.
 
+use crate::auth::{self, AuthCtx, Env};
 use crate::chat::{ChatRequest, Event, Turn};
 use crate::http::{HttpError, Transport};
-use crate::providers::{self, Provider};
-use crate::secrets::{self, Helpers, SecretStore};
+use crate::providers::{self, Auth, Provider};
+use crate::secrets::{Helpers, SecretStore};
 use crate::sse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -107,11 +117,27 @@ pub struct Client<'a> {
     pub transport: &'a dyn Transport,
     /// Keys.
     pub secrets: &'a dyn SecretStore,
-    /// Token commands.
+    /// Token commands and cached cloud credentials.
     pub helpers: &'a Helpers,
+    /// The environment the sign-in step reads (variables, files, other
+    /// programs): [`auth::SystemEnv`], or [`auth::MapEnv`] in tests and
+    /// verification runs.
+    pub env: &'a dyn Env,
 }
 
 impl Client<'_> {
+    /// What the sign-in step may use, at this moment.
+    fn auth_ctx<'s>(&'s self, cancel: &'s AtomicBool) -> AuthCtx<'s> {
+        AuthCtx {
+            secrets: self.secrets,
+            helpers: self.helpers,
+            transport: self.transport,
+            env: self.env,
+            now: crate::usage::now(),
+            cancel,
+        }
+    }
+
     /// Run one turn: events as they arrive, then the turn.
     ///
     /// # Errors
@@ -124,13 +150,11 @@ impl Client<'_> {
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Turn, TurnError> {
         let mut attempt = 0;
+        let mut signed_in_again = false;
         loop {
-            let auth =
-                secrets::headers(p, self.secrets, self.helpers).map_err(TurnError::SignIn)?;
             let mut http = providers::request(p, req);
-            for (k, v) in auth {
-                http = http.header(&k, &v);
-            }
+            auth::apply(p, &mut http, &self.auth_ctx(cancel))
+                .map_err(|e| TurnError::SignIn(e.to_string()))?;
             let mut decoder = providers::decoder(p);
             let mut parser = sse::Parser::new();
             let mut raw: Vec<u8> = Vec::new();
@@ -215,10 +239,19 @@ impl Client<'_> {
                 }
                 Ok(head) => {
                     let message = providers::error_message(&raw);
-                    if (head.status == 401 || head.status == 403)
-                        && let providers::Auth::Helper { command, .. } = &p.auth
-                    {
-                        self.helpers.forget(command);
+                    let refused = head.status == 401
+                        || (head.status == 403 && matches!(p.auth, Auth::AwsSigV4 { .. }));
+                    // A refused cached credential is always dropped (also
+                    // after the one sign-in again, so it does not outlive
+                    // the failed turn); the request is sent once more only
+                    // the first time.
+                    if refused && auth::forget(p, &self.auth_ctx(cancel)) && !signed_in_again {
+                        signed_in_again = true;
+                        on_event(Event::Notice(format!(
+                            "{message} (HTTP {}); signing in again",
+                            head.status
+                        )));
+                        continue;
                     }
                     let refused_retry = head
                         .header("x-should-retry")
@@ -251,6 +284,7 @@ impl Client<'_> {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::auth::MapEnv;
     use crate::chat::{Message, Stop};
     use crate::http::{HttpHead, HttpRequest};
     use crate::secrets::MemoryStore;
@@ -286,21 +320,26 @@ mod tests {
 
     const OK: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n";
 
-    fn run(script: Vec<Answer>) -> (Result<Turn, TurnError>, Vec<Event>, usize) {
+    /// One turn of `p` against the script: the result, the events and the
+    /// requests sent.
+    fn turn_with(
+        p: &Provider,
+        script: Vec<Answer>,
+        store: &MemoryStore,
+        helpers: &Helpers,
+        env: &dyn Env,
+    ) -> (Result<Turn, TurnError>, Vec<Event>, Vec<HttpRequest>) {
         let t = Script(Mutex::new(script), Mutex::new(Vec::new()));
-        let store = MemoryStore::default();
-        let helpers = Helpers::default();
-        let p = crate::providers::presets().remove(0).provider;
-        store.set(&crate::secrets::key_name(&p.id), "sk").unwrap();
         let c = Client {
             transport: &t,
-            secrets: &store,
-            helpers: &helpers,
+            secrets: store,
+            helpers,
+            env,
         };
         let msgs = [Message::user("hi")];
         let mut events = Vec::new();
         let r = c.turn(
-            &p,
+            p,
             &ChatRequest {
                 model: "claude-opus-5-5",
                 system: "",
@@ -312,15 +351,302 @@ mod tests {
             &AtomicBool::new(false),
             &mut |e| events.push(e),
         );
-        let sent = t.1.lock().unwrap().len();
-        let first = t.1.lock().unwrap()[0].clone();
+        let sent = t.1.lock().unwrap().clone();
+        (r, events, sent)
+    }
+
+    fn run(script: Vec<Answer>) -> (Result<Turn, TurnError>, Vec<Event>, usize) {
+        let store = MemoryStore::default();
+        let p = crate::providers::presets().remove(0).provider;
+        store.set(&crate::secrets::key_name(&p.id), "sk").unwrap();
+        let (r, events, sent) =
+            turn_with(&p, script, &store, &Helpers::default(), &MapEnv::empty());
         assert!(
-            first
+            sent[0]
                 .headers
                 .iter()
                 .any(|(k, v)| k == "x-api-key" && v == "sk")
         );
-        (r, events, sent)
+        (r, events, sent.len())
+    }
+
+    fn header<'r>(r: &'r HttpRequest, name: &str) -> Option<&'r str> {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// A provider signed for AWS with the keys of the environment.
+    fn aws_provider() -> Provider {
+        let mut p = crate::providers::presets().remove(0).provider;
+        p.id = "aws-test".to_owned();
+        p.base_url = "https://bedrock-runtime.us-east-1.amazonaws.com".to_owned();
+        p.auth = Auth::AwsSigV4 {
+            source: crate::providers::AwsSource::Env,
+            region: "us-east-1".to_owned(),
+            service: "bedrock".to_owned(),
+        };
+        p
+    }
+
+    fn aws_env(key_id: &str) -> MapEnv {
+        MapEnv::empty()
+            .with_var("AWS_ACCESS_KEY_ID", key_id)
+            .with_var("AWS_SECRET_ACCESS_KEY", "secret")
+    }
+
+    #[test]
+    fn client_signs_after_custom_headers() {
+        let mut p = aws_provider();
+        p.headers = vec![("X-Gateway-Route".to_owned(), "team-a".to_owned())];
+        let (r, _, sent) = turn_with(
+            &p,
+            vec![(200, Vec::new(), OK.into())],
+            &MemoryStore::default(),
+            &Helpers::default(),
+            &aws_env("AKIDENV"),
+        );
+        r.unwrap();
+        let req = &sent[0];
+        let auth = header(req, "authorization").unwrap();
+        // Every header of the format and the provider is signed, the
+        // custom one included; the signature is the last header added.
+        assert!(
+            auth.contains(
+                "SignedHeaders=anthropic-version;content-type;host;x-amz-date;x-gateway-route,"
+            ),
+            "{auth}"
+        );
+        assert!(
+            auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDENV/"),
+            "{auth}"
+        );
+        assert_eq!(
+            req.headers.last().map(|(k, _)| k.as_str()),
+            Some("Authorization")
+        );
+        // Signing the request as it went out again gives the same signature.
+        let mut again = req.clone();
+        let date = header(req, "x-amz-date").unwrap().to_owned();
+        let unix = crate::timefmt::parse_rfc3339(&format!(
+            "{}-{}-{}T{}:{}:{}Z",
+            &date[0..4],
+            &date[4..6],
+            &date[6..8],
+            &date[9..11],
+            &date[11..13],
+            &date[13..15]
+        ))
+        .unwrap();
+        let creds = auth::sigv4::AwsCredentials {
+            access_key_id: "AKIDENV".to_owned(),
+            secret_access_key: "secret".to_owned(),
+            session_token: None,
+            expires_at: None,
+        };
+        let s = auth::sigv4::sign(
+            &mut again,
+            &creds,
+            "us-east-1",
+            "bedrock",
+            unix,
+            auth::sigv4::SignOptions::default(),
+        )
+        .unwrap();
+        assert!(auth.ends_with(&format!("Signature={}", s.signature)));
+    }
+
+    #[test]
+    fn refused_cached_credentials_are_forgotten_and_tried_once_more() {
+        let p = aws_provider();
+        let helpers = Helpers::default();
+        let store = MemoryStore::default();
+        let env = aws_env("AKIDFRESH");
+        let expired = r#"{"message":"The security token included in the request is expired"}"#;
+        let seed = || {
+            helpers.creds.put(
+                "aws:aws-test:env",
+                auth::Cached {
+                    value: auth::Cred::Aws(auth::sigv4::AwsCredentials {
+                        access_key_id: "AKIDCACHED".to_owned(),
+                        secret_access_key: "old".to_owned(),
+                        session_token: Some("old-token".to_owned()),
+                        expires_at: Some(u64::MAX),
+                    }),
+                    expires_at: Some(u64::MAX),
+                    from_cache_source: true,
+                },
+            );
+        };
+        // AWS answers 403 to the cached keys: they are dropped, and the
+        // request is signed again with fresh ones and sent once more.
+        seed();
+        let (r, events, sent) = turn_with(
+            &p,
+            vec![
+                (403, Vec::new(), expired.into()),
+                (200, Vec::new(), OK.into()),
+            ],
+            &store,
+            &helpers,
+            &env,
+        );
+        assert_eq!(r.unwrap().message.text(), "Hi");
+        assert_eq!(sent.len(), 2);
+        assert!(
+            header(&sent[0], "authorization")
+                .unwrap()
+                .contains("Credential=AKIDCACHED/")
+        );
+        assert_eq!(header(&sent[0], "x-amz-security-token"), Some("old-token"));
+        assert!(
+            header(&sent[1], "authorization")
+                .unwrap()
+                .contains("Credential=AKIDFRESH/")
+        );
+        assert_eq!(header(&sent[1], "x-amz-security-token"), None);
+        assert!(
+            matches!(&events[0], Event::Notice(n) if n.contains("(HTTP 403); signing in again")),
+            "{events:?}"
+        );
+        // Refused again: only once more, then the refusal stands.
+        seed();
+        let (r, _, sent) = turn_with(
+            &p,
+            vec![
+                (403, Vec::new(), expired.into()),
+                (403, Vec::new(), expired.into()),
+                (200, Vec::new(), OK.into()),
+            ],
+            &store,
+            &helpers,
+            &env,
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::Status {
+                code: 403,
+                message: "The security token included in the request is expired".into()
+            }
+        );
+        // A token command: its token is dropped after a 401 and the command
+        // asked again, once; a second 401 stands, and the second token is
+        // dropped too, so it does not outlive the failed turn.
+        let mut helper = crate::providers::presets().remove(0).provider;
+        helper.auth = Auth::Helper {
+            command: "echo tok-from-command".to_owned(),
+            place: crate::providers::KeyPlace::Bearer,
+            ttl_s: 300,
+        };
+        let refused =
+            r#"{"type":"error","error":{"type":"authentication_error","message":"token expired"}}"#;
+        let (r, _, sent) = turn_with(
+            &helper,
+            vec![
+                (401, Vec::new(), refused.into()),
+                (401, Vec::new(), refused.into()),
+                (200, Vec::new(), OK.into()),
+            ],
+            &store,
+            &helpers,
+            &env,
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            header(&sent[1], "authorization"),
+            Some("Bearer tok-from-command")
+        );
+        assert!(matches!(r, Err(TurnError::Status { code: 401, .. })));
+        assert!(
+            !helpers.forget("echo tok-from-command"),
+            "the refused token is not cached"
+        );
+        // A 403 to a token is a refusal of the request, not of the token.
+        let (r, _, sent) = turn_with(
+            &helper,
+            vec![
+                (403, Vec::new(), refused.into()),
+                (200, Vec::new(), OK.into()),
+            ],
+            &store,
+            &helpers,
+            &env,
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(r, Err(TurnError::Status { code: 403, .. })));
+        // Keys read from the environment are not cached: a 403 is not
+        // tried again (asking again would give the same keys).
+        let (r, _, sent) = turn_with(
+            &p,
+            vec![
+                (403, Vec::new(), expired.into()),
+                (200, Vec::new(), OK.into()),
+            ],
+            &store,
+            &helpers,
+            &env,
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(r, Err(TurnError::Status { code: 403, .. })));
+    }
+
+    #[test]
+    fn stored_keys_are_not_retried_after_401() {
+        let store = MemoryStore::default();
+        let p = crate::providers::presets().remove(0).provider;
+        store
+            .set(&crate::secrets::key_name(&p.id), "sk-revoked")
+            .unwrap();
+        let refused = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+        let (r, events, sent) = turn_with(
+            &p,
+            vec![
+                (401, Vec::new(), refused.into()),
+                (200, Vec::new(), OK.into()),
+            ],
+            &store,
+            &Helpers::default(),
+            &MapEnv::empty(),
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(events.is_empty());
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::Status {
+                code: 401,
+                message: "invalid x-api-key".into()
+            }
+        );
+        // A key from the environment: the same.
+        let mut p = p;
+        p.auth = Auth::EnvKey(crate::providers::KeyPlace::XApiKey, "ANY_KEY_VAR".into());
+        let (r, _, sent) = turn_with(
+            &p,
+            vec![
+                (401, Vec::new(), refused.into()),
+                (200, Vec::new(), OK.into()),
+            ],
+            &store,
+            &Helpers::default(),
+            &MapEnv::empty().with_var("ANY_KEY_VAR", "k"),
+        );
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(r, Err(TurnError::Status { code: 401, .. })));
+        // A missing key stops before anything is sent.
+        let (r, _, sent) = turn_with(
+            &p,
+            vec![(200, Vec::new(), OK.into())],
+            &store,
+            &Helpers::default(),
+            &MapEnv::empty(),
+        );
+        assert!(sent.is_empty());
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::SignIn("the environment variable ANY_KEY_VAR is not set".into())
+        );
     }
 
     #[test]

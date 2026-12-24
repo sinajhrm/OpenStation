@@ -633,6 +633,21 @@ impl AiSettings {
         }
     }
 
+    /// The environment the sign-in step reads (variables, the home folder,
+    /// files such as `~/.aws/config`, other programs): an empty one for
+    /// runs that keep everything in memory, so a verification run or a
+    /// test never reads the user's environment or runs their commands;
+    /// this process's own otherwise. The same memory test as
+    /// [`AiSettings::secrets`].
+    #[must_use]
+    pub fn env(&self) -> std::sync::Arc<dyn ai_core::auth::Env> {
+        if self.in_memory_only() {
+            std::sync::Arc::new(ai_core::auth::MapEnv::empty())
+        } else {
+            std::sync::Arc::new(ai_core::auth::SystemEnv)
+        }
+    }
+
     /// Compact when the context is this full.
     #[must_use]
     pub fn compact_share(&self) -> f64 {
@@ -972,6 +987,26 @@ pub fn pictures_in_results(kind: Kind) -> bool {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_memory_runs_sign_in_from_an_empty_environment() {
+        // A verification run reads no variable, no home folder and runs
+        // no program of the user's.
+        let env = AiSettings::in_memory().env();
+        for name in ["PATH", "HOME", "USERPROFILE", "AWS_ACCESS_KEY_ID"] {
+            assert_eq!(env.var(name), None, "{name}");
+        }
+        assert_eq!(env.home(), None);
+        assert!(env.run(&["aws".to_owned()], false).is_err());
+        // Settings kept in a folder use this process's environment.
+        let dir = std::env::temp_dir().join(format!("openstation-env-{}", std::process::id()));
+        let kept = AiSettings::load(Some(dir));
+        assert!(!kept.in_memory_only());
+        assert_eq!(
+            kept.env().var("PATH").is_some(),
+            std::env::var("PATH").is_ok_and(|v| !v.is_empty())
+        );
+    }
 
     #[test]
     fn chats_tools_and_settings() {

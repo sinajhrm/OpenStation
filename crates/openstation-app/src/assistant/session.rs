@@ -11,6 +11,7 @@
 
 use super::{Chat, Shown, apply_summary, record, should_compact, summary_request, window};
 use crate::settings::PermissionMode;
+use ai_core::auth::Env;
 use ai_core::chat::{Event, Message, Part, Role, Turn};
 use ai_core::client::TurnError;
 use ai_core::http::Transport;
@@ -136,6 +137,7 @@ pub struct Session {
     transport: Arc<dyn Transport>,
     secrets: &'static dyn SecretStore,
     helpers: Arc<Helpers>,
+    env: Arc<dyn Env>,
     wake: Wake,
     ledger: Ledger,
     prices: PriceTable,
@@ -185,6 +187,7 @@ impl Session {
             transport,
             secrets: ai.secrets(),
             helpers: Arc::new(Helpers::default()),
+            env: ai.env(),
             wake,
             ledger: ai.ledger(),
             prices: ai.prices(),
@@ -204,6 +207,14 @@ impl Session {
     #[must_use]
     pub fn with_helpers(mut self, helpers: Arc<Helpers>) -> Self {
         self.helpers = helpers;
+        self
+    }
+
+    /// Sign in from this environment (tests give an `ai_core::auth::MapEnv`
+    /// with the files and variables of a scenario).
+    #[must_use]
+    pub fn with_env(mut self, env: Arc<dyn Env>) -> Self {
+        self.env = env;
         self
     }
 
@@ -482,6 +493,7 @@ impl Session {
         let transport = Arc::clone(&self.transport);
         let secrets = self.secrets;
         let helpers = Arc::clone(&self.helpers);
+        let env = Arc::clone(&self.env);
         let wake = Arc::clone(&self.wake);
         let stop = Arc::clone(&cancel);
         let spawned = std::thread::Builder::new()
@@ -491,6 +503,7 @@ impl Session {
                     transport: transport.as_ref(),
                     secrets,
                     helpers: &helpers,
+                    env: env.as_ref(),
                 };
                 let req = ai_core::ChatRequest {
                     model: &p.model,

@@ -196,6 +196,9 @@ pub(super) fn provider_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, 
                     }
                     Auth::EnvKey(_, v) => format!("key from {v}"),
                     Auth::Helper { command, .. } => format!("token from `{command}`"),
+                    Auth::AwsSigV4 { source, region, .. } => {
+                        format!("signed for AWS ({}, region {region})", source.id())
+                    }
                 };
                 format!(
                     "{}{} — {} {} at {} ({key}{})",
@@ -325,12 +328,13 @@ pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
 /// `ai.test`: one tiny request.
 pub(super) fn test(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let id = a.text("provider").map(str::to_owned);
-    let (p, store) = with_ai(ctx, false, |ai| {
+    let (p, store, env) = with_ai(ctx, false, |ai| {
         Ok((
             ai.provider(id.as_deref())
                 .cloned()
                 .ok_or_else(|| ApiError::new("no provider is set up (ai.provider.add)"))?,
             ai.in_memory_only(),
+            ai.env(),
         ))
     })?;
     let secrets_store = AiSettings::secrets_for(store);
@@ -340,6 +344,7 @@ pub(super) fn test(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
         transport: transport.as_ref(),
         secrets: secrets_store,
         helpers: &helpers,
+        env: env.as_ref(),
     };
     let msgs = [ai_core::Message::user("Reply with the single word OK.")];
     let started = std::time::Instant::now();

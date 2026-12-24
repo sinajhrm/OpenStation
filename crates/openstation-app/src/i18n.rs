@@ -2967,6 +2967,7 @@ work_texts! {
     AiPrefNoKey => "no key yet: paste it below",
     AiPrefKeyEnv => "key from the environment variable {}",
     AiPrefKeyHelper => "token from `{}`",
+    AiPrefAwsSigned => "signed for AWS ({}, region {})",
     AiPrefKey => "API key",
     AiPrefKeyTip => "Kept in the system's credential store (Windows Credential Manager), never in the settings, the station files, chats or logs.",
     AiPrefKeySave => "Keep the key",

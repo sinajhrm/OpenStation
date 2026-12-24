@@ -11,6 +11,8 @@
 //! - [`http`] / `winhttp`: HTTPS through Windows' own WinHTTP;
 //! - [`sse`]: Server-Sent Events;
 //! - [`secrets`]: keys in the OS credential store, token commands;
+//! - [`auth`]: the sign-in step on the finished request (keys, tokens, AWS
+//!   Signature Version 4) and the environment it reads;
 //! - [`oauth`]: signing in with OAuth 2.0 (M8 stage 3) — random bytes from
 //!   the system, PKCE, token answers, identity-token claims and the check
 //!   of an identity token's RS256 signature, the browser sign-in with a
@@ -20,6 +22,7 @@
 //! - [`timefmt`]: times as text (RFC 3339, the dates of a signed AWS
 //!   request).
 
+pub mod auth;
 pub mod chat;
 pub mod client;
 pub mod context;
@@ -47,4 +50,4 @@ pub mod winhttp;
 
 pub use chat::{ChatRequest, Effort, Event, Message, Part, Role, Stop, ToolSpec, Turn, Usage};
 pub use client::{Client, TurnError};
-pub use providers::{Auth, KeyPlace, Kind, Preset, Provider};
+pub use providers::{Auth, AwsSource, KeyPlace, Kind, Preset, Provider};
