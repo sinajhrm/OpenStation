@@ -27,6 +27,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # A step that hangs fails here within the hour, not after GitHub's six
+    # (the whole job takes about 15 minutes on each system).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
 
@@ -71,6 +74,10 @@ jobs:
         # --no-fail-fast: one run shows every failing test, not only the
         # first failing crate's.
         run: cargo test --workspace --locked --no-fail-fast
+        # The tests take 4 to 7 minutes; a test that hangs (as the curl test
+        # did in run 51632989365) fails the step after 30, and the log names
+        # it ("has been running for over 60 seconds").
+        timeout-minutes: 30
         env:
           # The virtual controller's golden files were written on one machine;
           # every other machine compares numbers within a tolerance
