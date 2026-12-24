@@ -5,9 +5,11 @@
 //! source units on the way in. Object placement (`f64` poses) lives in
 //! [`crate::scene`].
 
+use crate::bvh::Bvh;
 use glam::Vec3;
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 /// Why a mesh could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,13 +208,40 @@ impl CircleFeature {
 /// An indexed triangle mesh. Invariants (enforced by [`Mesh::new`] and
 /// [`Mesh::with_outline`]): every index is in range and every coordinate
 /// is finite.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// The triangle tree ([`Mesh::bvh`]) is built on first use and shared by
+/// clones; equality and `Debug` ignore it.
+#[derive(Clone, Default)]
 pub struct Mesh {
     positions: Vec<Vec3>,
     triangles: Vec<[u32; 3]>,
     /// The part's real edges (CAD face boundaries), when known; the
     /// edge display modes draw these instead of every triangle edge.
     outline: Option<Vec<[u32; 2]>>,
+    /// The one BVH over the triangles (decision D5), built on first use.
+    /// Reset by the one mutating method, [`Mesh::append_transformed`].
+    bvh: OnceLock<Arc<Bvh>>,
+}
+
+impl PartialEq for Mesh {
+    /// Same geometry: positions, triangles and outline. The BVH cache is
+    /// not compared (a mesh with a built tree equals one without).
+    fn eq(&self, other: &Self) -> bool {
+        self.positions == other.positions
+            && self.triangles == other.triangles
+            && self.outline == other.outline
+    }
+}
+
+impl fmt::Debug for Mesh {
+    /// As a derived `Debug` printed it before the cache existed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mesh")
+            .field("positions", &self.positions)
+            .field("triangles", &self.triangles)
+            .field("outline", &self.outline)
+            .finish()
+    }
 }
 
 impl Mesh {
@@ -243,7 +272,25 @@ impl Mesh {
             positions,
             triangles,
             outline: None,
+            bvh: OnceLock::new(),
         })
+    }
+
+    /// The mesh's triangle tree, built on first use (it blocks while
+    /// another thread builds it) and then shared by every clone. Picking
+    /// and collision checks both use it.
+    #[must_use]
+    pub fn bvh(&self) -> Arc<Bvh> {
+        Arc::clone(
+            self.bvh
+                .get_or_init(|| Arc::new(Bvh::build(&self.positions, &self.triangles))),
+        )
+    }
+
+    /// The triangle tree if it is already built; never blocks or builds.
+    #[must_use]
+    pub fn bvh_if_built(&self) -> Option<&Arc<Bvh>> {
+        self.bvh.get()
     }
 
     /// Attach the part's real edges (vertex-index pairs), replacing any
@@ -432,6 +479,8 @@ impl Mesh {
                 .iter()
                 .map(|t| [t[0] + offset, t[1] + offset, t[2] + offset]),
         );
+        // The triangles changed: a tree built before no longer fits.
+        self.bvh = OnceLock::new();
         Ok(())
     }
 
@@ -490,6 +539,7 @@ impl Mesh {
             positions,
             triangles,
             outline: None,
+            bvh: OnceLock::new(),
         }
     }
 
@@ -520,6 +570,7 @@ impl Mesh {
             positions: c.to_vec(),
             triangles,
             outline: None,
+            bvh: OnceLock::new(),
         }
     }
 }
@@ -684,6 +735,56 @@ mod tests {
             .unwrap();
         assert_eq!(m.display_edges().len(), 4 + 18);
         assert!(m.display_edges().iter().all(|e| e[0] < 12 && e[1] < 12));
+    }
+
+    #[test]
+    fn mesh_equality_ignores_the_bvh_cache() {
+        let built = Mesh::cuboid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0));
+        let tree = built.bvh();
+        assert!(tree.node_count() > 0);
+        let plain = Mesh::new(built.positions().to_vec(), built.triangles().to_vec()).unwrap();
+        assert!(built.bvh_if_built().is_some());
+        assert!(plain.bvh_if_built().is_none());
+        assert_eq!(built, plain);
+        assert_eq!(plain, built);
+        assert_eq!(format!("{built:?}"), format!("{plain:?}"));
+        assert!(!format!("{built:?}").contains("bvh"));
+        // A clone shares the built tree instead of building another.
+        let clone = built.clone();
+        let shared = clone.bvh_if_built().unwrap();
+        assert!(Arc::ptr_eq(shared, &tree));
+        assert!(Arc::ptr_eq(&built.bvh(), &tree));
+        // Different geometry still compares unequal.
+        assert_ne!(built, Mesh::cuboid(Vec3::ZERO, Vec3::ONE));
+    }
+
+    #[test]
+    fn append_transformed_resets_the_bvh() {
+        let mut m = Mesh::cuboid(Vec3::ZERO, Vec3::ONE);
+        let before = m.bvh();
+        let mut found = Vec::new();
+        before.query_aabb([4.5, 0.0, 0.0], [6.5, 1.0, 1.0], &mut found);
+        assert!(found.is_empty());
+        m.append_transformed(
+            &Mesh::cuboid(Vec3::ZERO, Vec3::ONE),
+            glam::Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)),
+        )
+        .unwrap();
+        assert!(m.bvh_if_built().is_none(), "the old tree survived");
+        let after = m.bvh();
+        assert!(!Arc::ptr_eq(&before, &after));
+        after.query_aabb([4.5, 0.0, 0.0], [6.5, 1.0, 1.0], &mut found);
+        found.sort_unstable();
+        assert_eq!(found, (12..24).collect::<Vec<u32>>());
+        // A failed append leaves the mesh, and so its tree, as it was.
+        let bad = glam::Mat4::from_translation(Vec3::new(f32::NAN, 0.0, 0.0));
+        assert!(
+            m.append_transformed(&Mesh::cuboid(Vec3::ZERO, Vec3::ONE), bad)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(m.bvh_if_built().unwrap(), &after));
+        // An empty mesh has an empty tree.
+        assert_eq!(Mesh::default().bvh().node_count(), 0);
     }
 
     #[test]

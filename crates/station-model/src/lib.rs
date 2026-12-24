@@ -26,6 +26,7 @@
 //! shapes generated from a description (not the maker's CAD): convex pieces
 //! per link and their merge into one mesh per link.
 
+pub mod bvh;
 pub mod curves;
 pub mod export;
 pub mod import;
