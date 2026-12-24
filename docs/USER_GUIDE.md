@@ -1,5 +1,10 @@
 # OpenStation User Guide
 
+This guide describes OpenStation 0.0.1 (development builds).
+`openstation-app --version`, or File ▸ About OpenStation, shows the version
+you have: `openstation 0.0.1 (abc1234)` names the commit it was built from
+(`openstation.cmd pack` builds that way); `(dev)` is an everyday build.
+
 > Honest status: OpenStation runs its first full loop. The application
 > opens a live 3D station with an IRB 4600 you can jog, a Program panel
 > whose move rows generate real RAPID, a built-in virtual controller
@@ -658,6 +663,23 @@ the whole check on the optimized program (see "Setting up and running").
 |---|---|
 | `collision.check [what=run\|pose] [clearance=] [tip=] [bodies=]` | Checks the last run (`run`, the default) or the robot where it stands (`pose`) and lists each pair with its contact time, then "N collisions in M positions". `clearance=` (mm) also lists near misses; `tip=` (mm, 5 by default) leaves the tool's last part before the TCP out; `bodies=` keeps only pairs with these bodies. Reads only. |
 | `collision.matrix [a= b= on=] [reset=true] [clearance=]` | Without arguments, lists the pairs that are not checked and why. `a= [b=] on=true\|false` turns every pair between the bodies named on or off; `reset=true` puts every pair back; `clearance=` sets the station's near-miss distance. Each change is one undo step and is saved with the station. |
+| `collision.live [on=]` | The live highlight: `on=true` checks where the robot stands while you jog it or a run plays, and tints and labels bodies in contact; `on=false` stops it; alone it says whether it is on. Kept with your preferences; needs the window (elsewhere use `collision.check what=pose`). |
+| `simulate collisions=false` | Runs a station's program without the collision check that otherwise follows every station run. |
+
+**Simulated I/O** (the same with a station and with a backup open; see
+"Simulated I/O" under "Checking and recording a run"):
+
+| Command | What it does |
+|---|---|
+| `io.signals [problems=true]` | The signal list: type, start value, where each comes from, what uses it, problems. `problems=true` lists only the problems. Reads only. |
+| `io.signal.add names= type= [initial=] [min= max=] [bits=]` | Adds signals (`di`, `do`, `ai`, `ao`, `gi`, `go`). |
+| `io.signal.edit names= [initial=] [type=] [min= max=] [bits=]` | Changes every listed signal (names, `*` patterns, `@all`); a backup's `EIO.cfg` signals take only `initial=`. |
+| `io.signal.delete names= [rules=true]` | Deletes signals; `rules=true` also deletes the scripted inputs that use them. |
+| `io.at t= signal= value=` | A scripted input at a time from the run's start. |
+| `io.react when= becomes= after= signal= value= [nth=] [from=]` | A scripted input that answers an output's change. |
+| `io.rules` / `io.rule.delete ids=` | Lists the scripted inputs with their numbers / deletes them. |
+| `io.answer s=` / `io.answer off=true` | The automatic answer to waits. |
+| `io.trace` / `io.value signal= t=` | The last run's signal changes / a signal's value at a time of the last run. Read only. |
 
 **Developer** (Python extensions; none of these is offered to AI
 applications):
@@ -676,6 +698,8 @@ applications):
 | `diagnostics.save path= names= lines=` | Writes it to a text file (an AI application is always asked first). |
 | `log.level level=` | How much the log keeps (`error`, `warn`, `info`, `debug`, `trace`, `off`). |
 | `log.folder` | Shows the log folder (in the window); names it otherwise. |
+| `crash.list pending=` | The crash reports kept on this computer, newest first (reads only). |
+| `crash.show name=` | One crash report's text (reads only). |
 
 Wherever a command takes `objects=`, an entry can be a name (`*` for any
 run of characters, capitals ignored), `@sel`, `@all`, or `id:<n>`:
@@ -744,6 +768,43 @@ is left: a key OpenStation has never stored cannot be told from other
 text, so one typed as the *value* of an argument that is not secret (as
 a file name, say) is kept like any other value, in the log file on your
 computer and in a bundle saved with `names=true`.
+
+**Which version you have.** `openstation-app --version` prints one line,
+for example `openstation 0.0.1 (abc1234)`; File ▸ About OpenStation, the
+diagnostics bundle and crash reports show the same line. The part in
+brackets is the git commit the program was built from, or `dev` for a
+program built without it (every build the launcher makes for itself;
+`openstation.cmd pack` and `sh openstation.sh pack` build with the
+commit). Give this line when you report a problem.
+
+**Crash reports.** If OpenStation stops because of an internal error, it
+first writes a crash report into the `crashes` folder beside your settings
+(`crash-<time>-<process>.txt`; the ten newest are kept). It holds the
+error's message, where in the program it happened, the version, a
+backtrace and the log's last lines, with keys, tokens and your folders
+left out as in the log. Like the log, it stays on your computer:
+OpenStation never sends it anywhere.
+
+The next time you start OpenStation, a card says when it stopped. **Show
+the report** shows the text, **Save diagnostics…** writes the diagnostics
+bundle (which names the newest report), and **OK** closes the card: it is
+not shown again for that report. When OpenStation also kept a copy of
+unsaved work, the recovery offer is shown below the card.
+
+When only a background task stops on an error (an edit, an import),
+OpenStation goes on, the status bar says so, and a report is written too;
+such reports are listed but never shown as a card.
+
+In the Command line, `crash.list` lists the reports, newest first (with
+`pending=true`, only the stops not seen yet), and `crash.show name=<file>`
+shows one (the file name as `crash.list` shows it). The same two commands
+work in `openstation-app --exec "crash.list"` (and in `--script` files),
+which read the reports beside your settings without changing them; such
+runs write no crash report of their own. A stack overflow or running out
+of memory ends the program without a report.
+
+For support, `openstation-app --crash-test` stops the window on purpose
+on its first frame, to check that a report is written.
 
 ### Other programs: the OpenStation API on this computer
 
@@ -1029,6 +1090,20 @@ computer), so with the four retries a provider that never answers is given
 up only after about five times that wait (about 25 minutes, or 50 on this
 computer); a provider's `timeout_s` in `ai.json` sets another wait per
 attempt, in seconds. The same messages come on every system.
+
+**A provider address that redirects.** OpenStation never follows a
+redirect on a provider's address: following it would send your key to
+wherever the redirect points. If the address answers with a redirect (HTTP
+301, 302, 303, 307 or 308), the assistant stops and says which host the
+redirect points to, for example "the provider's address redirects to
+api.example.com; nothing was sent there; correct the provider's address in
+Preferences (HTTP 302)". Nothing is sent to that host, and the fallback
+models are not asked, because the address is wrong for every model. Check
+the address in Preferences ▸ AI providers (often `http://` where the
+provider wants `https://`, or an old path) and correct it. Downloads that
+carry no secret (the uv download of the managed Python) do follow
+redirects, up to 5, and every host they reach is listed in the network
+activity.
 
 **Chats** lists your earlier chats. Open one to go on with it.
 **AI ▸ Export chat…** saves the open one as Markdown or JSON.
@@ -2045,9 +2120,10 @@ robot, as for every configuration OpenStation writes.
   values as simulated. `ErrWrite` messages appear in the log with their
   number (80001, 80002 with `\W`, 80003 with `\I`); `Break` is noted in the
   log and the run goes on. A station's hook instructions and process
-  templates may use these instructions too. The I/O tab, scripted inputs
-  set up from the window and the `io.*` commands come later; until then
-  nothing new can be set up from the window.
+  templates may use these instructions too. The signals, scripted inputs
+  and the automatic answer are set up in Simulation ▸ I/O or with the
+  `io.*` commands (see "Simulated I/O" under "Checking and recording a
+  run").
 - **Waiting with a time limit.** `WaitDI`, `WaitDO` and `WaitUntil` accept
   `\MaxTime`. When the time runs out, the routine's error handler gets
   `ERR_WAIT_MAXTIME` (use `RETRY` to wait again, `TRYNEXT` to go on); with
@@ -2158,8 +2234,31 @@ robot, as for every configuration OpenStation writes.
   is left beside it after a crash is never deleted by OpenStation; you can
   delete it when you no longer need it.
 - **Station backups: what is in one, and what is not** (`backup.create`,
-  `backup.verify`, `backup.restore`; the Command line, Ctrl+`, scripts
-  and AI clients run them; the File menu entries come later).
+  `backup.verify`, `backup.restore`; the File menu, the Command line,
+  Ctrl+`, scripts and AI clients run them).
+  - **From the File menu** (the same for a station, an opened controller
+    backup and a station file):
+    - **Back up station…** asks where to save the `.osbackup` file and
+      runs `backup.create`.
+    - **Restore station backup…** asks for the backup, then for a folder,
+      and runs `backup.restore`. A new or empty folder is restored into
+      straight away. A folder OpenStation restored before asks first:
+      **Replace** (the folder is replaced in one step; the earlier restore
+      is kept until the new one is complete), **Choose another folder** or
+      **Cancel**. Any other folder with something in it is never replaced:
+      you can only choose another folder or cancel. The restored station
+      opens in place of what is open (unsaved work is asked about first).
+    - **Verify station backup…** asks for a backup and runs
+      `backup.verify`.
+
+    The work runs in the background: the status bar shows its step, a
+    progress bar and **Cancel**. Cancel before anything is written leaves
+    everything as it was; once a restore has written its folder, Cancel
+    keeps the folder and does not open the restored station (open its
+    station file to use it). If you change what is open while a restore
+    runs (move a part, undo, open another file), the restored station is
+    not opened in its place either, so nothing you did is lost; the status
+    bar names its station file. Commands typed while it runs wait for it.
   - `backup.create path=<file>.osbackup` writes one file with everything
     the open station needs to reopen and run the same way. It works for a
     station, a station that links a controller backup, and a controller
@@ -2190,9 +2289,12 @@ robot, as for every configuration OpenStation writes.
     between the RAPID copy in the backup and the code the restored station
     gives are listed.
   - The three commands ask first in every AI mode and take one file or
-    folder each. They wait for their answer, as `open` does: with 100 MB
-    of controller files, creating took about 0.8 s and restoring with
-    opening about 1.6 s in the program the launcher starts.
+    folder each. In the window they run in the background, wherever they
+    come from (the menu, the Command line, the local API, an AI
+    application); in scripts, `--exec` and MCP without a window they wait
+    for their answer, as `open` does. With 100 MB of controller files,
+    creating took about 0.8 s and restoring with opening about 1.6 s in
+    the program the launcher starts.
   - **In a station backup:** the station (parts as triangles with their
     exact edges and circles, objects, targets, paths, program, robot and
     tool, RobotWare target, work frame, kept measurements, and any other
@@ -2365,9 +2467,11 @@ of its motion task (`T_ROB1`).
    plays in about a minute; change it with **Playback ×**); the viewport
    shows the running line of RAPID and the traversed TCP path in orange.
    Waits on inputs that nothing in the program sets (an "arc OK" from a
-   power source, say) are answered after the time you set, as a
-   responding cell would — this is a simulation convention and is
-   labeled so; switch it off to make such a wait stop the run instead.
+   power source, say) are answered after the time set as the automatic
+   answer, as a responding cell would — this is a simulation convention
+   and is labeled so. The Run tab shows the setting on one line;
+   **Change in I/O** opens the I/O tab, the only place it is changed
+   (switch it off there to make such a wait stop the run instead).
    **Closest approaches** lists where the run came nearest to trouble,
    each with a **Go** button that puts the robot at that moment and shows
    the running line: the peak TCP speed overall and in MoveL/MoveC (hold
@@ -2398,14 +2502,16 @@ of its motion task (`T_ROB1`).
    **Where a cycle ends** — the routine runs once first and the measured
    run starts where that one ended, the pose a program running in a loop
    leaves the robot in.
-   The **I/O** tab reads the backup's I/O configuration (`EIO.cfg`) and
-   checks the program against it: a `Set`, `Reset`, `InvertDO`,
-   `WaitDI` or `WaitDO` on a signal the configuration does not have, or
-   on a signal of another type (a `WaitDI` on an output), is listed with
-   its line — **Show** opens it in the RAPID tab. The table lists every
-   signal with its type, device and the instructions that use it
-   (outputs nothing uses say "not used"), and **Now** shows each one's
-   value at the playback time while you play a run.
+   The **I/O** tab lists the backup's signals from its I/O configuration
+   (`EIO.cfg`) with their types, plus any you add, and checks the
+   program against them: a signal instruction (`Set`, `Reset`,
+   `InvertDO`, `SetDO`, `PulseDO`, `SetAO`, `SetGO`, `WaitDI`, `WaitDO`,
+   `ISignalDI`, `ISignalDO`) on a signal the configuration does not have,
+   or on a signal of another type (a `WaitDI` on an output), is listed
+   with its line — **Show** opens it in the RAPID tab. **Now** shows each
+   signal's value at the playback time while you play a run. The same tab
+   sets up scripted inputs and the automatic answer, for a station too:
+   see "Simulated I/O" under "Checking and recording a run".
 6. **Write the backup.** The **Export** tab (File → Write backup… opens
    it) shows where it suggests writing (`<name>-edited`, or
    `<name>-edited.tar` for a `.tar`, next to the original). **Write backup
@@ -2707,7 +2813,8 @@ not built yet).
   a path's name runs that path. **Stop** halts playback.
 - **Event log**: every status message with the time since the app opened;
   warnings stand out. **Clear log** empties it; **I/O** opens the I/O tab
-  of an opened backup (Simulation ribbon).
+  (Simulation ▸ I/O) for a station and for an opened backup. After a
+  station run, each collision its check found is a line of its own here.
 
 ## Checking and recording a run (Simulation tab)
 
@@ -2840,6 +2947,42 @@ not built yet).
     groups and patterns leave such parts out. A body with itself, two
     parts, and the robot's base with a part are never checked, whatever
     the matrix says.
+- **After every run.** When a station's program has run, its collision
+  check follows by itself in the background (the status bar shows
+  "Collision check" with **Cancel**). The Collisions card lists what it
+  found, the Controller tab's event log gets one line per collision, and
+  the status bar says so when there is one. Type `simulate
+  collisions=false` to run without the check. An opened backup's runs are
+  checked when you click **Collisions**. For now a robot without a tool is
+  checked with the thin 50 mm stub on its flange in a station too, so a
+  run of the demo station (which has no tool) reports collisions of the
+  stub with the plate that are not there (a later package, M3-b4c, is
+  planned to check a station robot without a tool without the stub).
+- **Seeing a contact.** Play the run, or click **Show** beside a row of the
+  card: while the moment shown is inside a contact, both bodies are tinted
+  red, a cross marks where they touch and a label names them ("Collision:
+  tTool - Wall"). The red is the "Collisions" colour of View ▸ Lines
+  (Preferences ▸ 3D lines), so it changes with the colour set you choose.
+- **Live highlight.** Tick "Live highlight" in the Collisions card (or type
+  `collision.live on=true`): while you jog the robot or a run plays, where
+  the robot stands is checked in the background and bodies in contact are
+  tinted and labelled the same way. It looks for contacts only (no near
+  misses), with the tool's last 5 mm before the TCP left out, and it writes
+  nothing to the event log. The setting is kept with your preferences;
+  `collision.live` alone says whether it is on.
+- **The collision matrix.** Simulation ▸ Collision matrix (or **Collision
+  matrix** in the card) opens a grid of the robot's base (1), its links,
+  its tool and each part the check holds. A ticked box is a pair the check
+  looks at; untick it to leave the pair out. Hover a box to see why a pair
+  is not checked. Click a body's name (or its number above a column) to
+  turn all of its pairs off, or back on when none is checked. **Reset to
+  defaults** puts every pair back. A body with itself, two parts, and the
+  robot's base with a part are never checked (shown as "-"). Each click is
+  one undo step and is saved with the station; the Command line shows the
+  `collision.matrix` command it ran.
+- **Several bodies at once.** Select several parts (or the robot's links
+  and tool) in a tree, right-click one of them and choose "Collisions:
+  ignore between these" or "Collisions: check between these".
 - **Measure** (D, Geometry ▸ Measure, right-click ▸ Measure): distances,
   chains, angles, holes, points, frames and clearances in any frame and
   unit — see [Measuring](#measuring-d).
@@ -2850,6 +2993,109 @@ not built yet).
   fixture and obstacle — as a binary **STL** or an **OBJ** file, in world
   coordinates and millimetres, for other programs. The meshes are written
   (exact CAD edges are not).
+
+### Simulated I/O
+
+A run on the virtual controller needs to know the cell around the robot:
+which signals exist and how the cell answers the program's outputs.
+OpenStation keeps this with the station (it is saved in the `.ostation`
+file) and every run uses it, in the window and without one.
+
+#### The I/O tab
+
+**Simulation ▸ I/O** (or the Controller tab's **I/O** button) shows the
+simulated I/O of what is open, a station or a backup, in the same layout.
+Each button runs the `io.*` command named below, so it is one undo step and
+appears in the Command line.
+
+- **Signals.** One row per signal: its type, the value it starts with (*set
+  here* when you changed a backup signal's start value), its value at the
+  playback time (*answered* when the automatic answer supplied it), where it
+  comes from (*EIO.cfg* with its device, or *station*), which instructions
+  use it, and *problem* (hover for the sentence). Problems are also listed
+  in full above the table; in a backup, **Show** opens the line that uses
+  the signal in the RAPID tab. In a narrow panel the table scrolls
+  sideways.
+- Tick signals to act on all of them together: **Set start value**
+  (`io.signal.edit initial=`), **Change type** (`io.signal.edit type=`; not
+  for EIO.cfg signals), for the station's own analog signals **Set limits**
+  (`io.signal.edit min= max=`), for its group signals **Set width**
+  (`io.signal.edit bits=`), and **Delete signals** (`io.signal.delete`; not
+  for EIO.cfg signals). When scripted inputs use a signal you delete, the
+  tab says so and offers **Delete with their scripted inputs**
+  (`rules=true`).
+- **Add**: type one or more names (comma-separated), choose the type,
+  optionally the start value (and limits for analog signals, the width for
+  group signals), then **Add signals** or Enter (`io.signal.add`).
+- **Scripted inputs.** The list with their numbers; tick and **Delete
+  selected inputs** (`io.rule.delete`). "At [t] s set [signal] to [v]",
+  then **Add timed input** or Enter (`io.at`). "When [signal] becomes [v],
+  [s] s later set [signal] to [v]", every time, only the n-th time or from
+  the n-th time on, then **Add reaction** (`io.react`). The **…** list
+  beside a signal field fills in a known name.
+- **Automatic answer.** The check box turns it on or off (`io.answer s=` /
+  `io.answer off=true`); type seconds and press Enter or **Apply**. This is
+  the only place it is changed; the Run tab shows it, with **Change in
+  I/O** to come here.
+- **Last run.** Every signal change of the last run in time order, with
+  where it came from, and the trap routines that ran (`io.trace`).
+
+#### The same from the Command line
+
+The commands below work in the Command line, scripts, MCP and the local
+API, the same for a station and an opened backup.
+
+**Signals.** `io.signals` lists them: type, the value each starts with,
+where it comes from, which instructions use it, and any problem.
+`io.signals problems=true` lists only the problems: a signal the program
+uses that is not listed, an instruction on a signal of another type
+(`WaitDI` on an output, for example), or a scripted input the next run
+would refuse (one that sets a signal whose type was changed to an output,
+for example).
+
+- A station's signals are its own list: `io.signal.add names=doTorch,doLamp
+  type=do`, `io.signal.add names=diArcOk type=di initial=0`. Types: `di`,
+  `do`, `ai`, `ao`, `gi`, `go`; analog signals take `min=` and `max=`, group
+  signals `bits=` (1 to 32, default 23). Once a station has a list, it is
+  the whole set: a program that names another signal does not run. A
+  station without a list takes every name as a digital signal starting at
+  0.
+- An opened backup's signals are the ones in its `SYSPAR/EIO.cfg`, with
+  their types. Their type is the backup's; `io.signal.edit names=doBeacon
+  initial=1` sets only the value one starts with in OpenStation's runs
+  (EIO.cfg is not changed). You can add signals to them with
+  `io.signal.add`. A name in neither is taken as a digital signal starting
+  at 0, with a note in the run's log. Because a backup's runs carry its
+  EIO.cfg types, a program that writes an input, or uses a signal of
+  another type than the instruction takes, stops with the virtual
+  controller's error; `io.signals problems=true` names such signals
+  beforehand.
+- `io.signal.edit names=do* initial=0` and `io.signal.delete
+  names=doA,doB` act on every listed signal (names, `*` patterns, `@all`)
+  in one undo step. Deleting a signal a scripted input uses asks for
+  `rules=true`, which deletes those inputs too.
+
+**Scripted inputs** set inputs, never outputs (outputs are the program's):
+
+- `io.at t=2 signal=diReady value=1`: at 2 s from the run's start.
+- `io.react when=doTorch becomes=1 after=0.2 signal=diArcOk value=1`: 0.2 s
+  after doTorch changes to 1. `nth=3` answers only the 3rd time, `from=2`
+  from the 2nd time on: a way to make one attempt fail and test the error
+  handler.
+- `io.rules` lists them with their numbers; `io.rule.delete ids=1,3`
+  removes them.
+
+**Automatic answer.** `io.answer s=0.5` answers a wait on a signal that no
+scripted input sets after 0.5 s (marked as a simulated input in the
+trace); `io.answer off=true` turns it off, and such a wait then ends the
+run. A station has it off by default; a backup has it at 0.5 s.
+
+**The last run.** `io.trace` lists every signal change of the last run in
+time order with where it came from (`program`, `delayed`, `pulse`, `rule
+<n>`, `answer`) and the trap routines that ran; `io.value signal=diArcOk
+t=1.8` gives a signal's value at a time of the run.
+
+Every change above is one undo step and applies from the next run.
 
 ## The reach and configuration check
 
@@ -2945,7 +3191,7 @@ Both launchers take the same commands:
 | `smoke` | start the app, save one screenshot, exit |
 | `doctor` | report what is installed; changes nothing |
 | `perf` | build the optimized app and run the 3D view's performance check with a generated torus of about a million triangles, indexed and unindexed (see below) |
-| `pack` | put everything into `dist/OpenStation-transfer.zip` (`.tar.gz` from `openstation.sh`) for another computer — also done after every successful build of the app; `--offline-sources` adds every Rust library (~470 MB) so it builds without internet |
+| `pack` | build the optimized app, with the git commit in its version line, and put the sources, launchers, docs and that program into `dist/OpenStation-transfer.zip` (`.tar.gz` from `openstation.sh`) for another computer. Close an OpenStation started from the optimized build first; if the build fails, `pack` still writes the archive, with the sources only. After every other successful build the archive is refreshed without building again; its program then names no commit. `--offline-sources` adds every Rust library (~470 MB) so it builds without internet |
 
 **The performance check (`perf`).** `perf` builds the optimized program
 and runs the check twice, with an indexed and an unindexed torus of about a
@@ -3088,7 +3334,10 @@ cargo run -p openstation-app     # Windows: add --target x86_64-pc-windows-msvc
 Opens the OpenStation window on the demo station. Close it from the
 window's close button. Useful flags:
 
-- `--version` — print the version and exit.
+- `--version` — print the version line (`openstation 0.0.1 (dev)`, or
+  the commit for a program `pack` built) and exit.
+- `--crash-test` — stop the window on purpose on its first frame, to
+  check that a crash report is written (see "Getting help: diagnostics").
 - `--smoke` — open the window, render two frames, close automatically, and
   print `smoke: window opened and closed cleanly` (used by CI).
 - `--smoke-shot <file.png>` — like `--smoke`, but save a screenshot of the

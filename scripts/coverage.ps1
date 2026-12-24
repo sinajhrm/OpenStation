@@ -32,7 +32,7 @@
 # every such function was in a registry crate (glam, hashbrown, foldhash,
 # allocator-api2), outside the counted files. To list them, run the
 # llvm-cov report line of this script by hand with -dump. The full story,
-# with the measurement and its sources: docs/plan/notes/REL-a6a.md.
+# with the measurement and its sources: docs/decisions.md, package REL-a6a.
 #
 # House rules for this file (as for scripts\openstation.ps1): ASCII only and
 # no PowerShell 7 syntax.
