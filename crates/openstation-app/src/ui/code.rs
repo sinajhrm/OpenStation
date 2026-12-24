@@ -128,6 +128,20 @@ fn byte_of_char(text: &str, chars: usize) -> usize {
         .map_or(text.len(), |(b, _)| b)
 }
 
+/// The name a RAPID text's `MODULE` line gives, if it starts with one.
+fn module_name(text: &str) -> Option<String> {
+    let mut words = text.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("MODULE") {
+        return None;
+    }
+    let name: String = words
+        .next()?
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
 fn char_of_byte(text: &str, byte: usize) -> usize {
     text.get(..byte.min(text.len()))
         .map_or(0, |t| t.chars().count())
@@ -238,8 +252,26 @@ impl OpenStationApp {
         let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        self.code_load_text(&name, text);
+    }
+
+    /// RAPID text into the editor, as Code ▸ Open module puts a file's
+    /// (`name` says where it came from in the status bar): in a station it
+    /// becomes the program's code, in a backup it replaces the module shown
+    /// until Apply writes it. A text that is a module whose name a backup
+    /// module has opens in that module.
+    pub(super) fn code_load_text(&mut self, name: &str, text: String) {
         if self.automation.state.cell.is_some() {
-            let _ = self.code_modules();
+            let modules = self.code_modules();
+            if let Some(i) = module_name(&text).and_then(|m| {
+                modules.iter().position(|(file, _)| {
+                    file.rsplit_once('.')
+                        .map_or(file.as_str(), |(stem, _)| stem)
+                        .eq_ignore_ascii_case(&m)
+                })
+            }) {
+                self.code.module = i;
+            }
             if let Some(buf) = self.code_text_mut() {
                 *buf = text;
             }

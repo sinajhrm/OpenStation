@@ -43,7 +43,9 @@
 //! - [`clipboard`]: copy, cut, paste and duplicate of station objects,
 //!   targets, paths and moves, within a station and between stations.
 //! - [`osclip`]: the system clipboard (text in and out of other
-//!   programs).
+//!   programs, a picture in for the assistant).
+//! - [`imgsize`]: the kind and size of a picture file from its header
+//!   (PNG, JPEG, GIF, WebP), for pictures sent to the assistant.
 //! - [`reach`]: the reach and configuration check run with each
 //!   simulation, and the configurations the RAPID is written with.
 //! - [`recovery`]: autosave of unsaved work, and recovery of what a run
@@ -101,6 +103,7 @@ pub mod fsutil;
 pub mod holes;
 pub mod hook;
 pub mod i18n;
+pub mod imgsize;
 pub mod imported;
 pub mod io;
 pub mod jobs;

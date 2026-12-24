@@ -133,6 +133,9 @@ struct Asked {
     /// The chat's instructions as the model had got them before: a
     /// declined request takes the instructions it carried back out too.
     instructions_sent: String,
+    /// The pictures that went with the words: a declined request gives
+    /// them back too.
+    pictures: Vec<Part>,
 }
 
 /// A chat going on.
@@ -151,6 +154,9 @@ pub struct Session {
     /// the history again: the panel moves them into the input box to be
     /// rephrased (take them with `Option::take`).
     pub declined: Option<String>,
+    /// The pictures of that declined request, given back with the words
+    /// (the panel attaches them again; take them with `std::mem::take`).
+    pub declined_pictures: Vec<Part>,
     asked: Option<Asked>,
     /// A summary of this chat was declined: no automatic summary is tried
     /// again (the same transcript would most likely be declined again, and
@@ -249,6 +255,7 @@ impl Session {
             live: Live::default(),
             max_turns: MAX_TURNS,
             declined: None,
+            declined_pictures: Vec::new(),
             asked: None,
             summary_declined: false,
             transport,
@@ -498,6 +505,21 @@ impl Session {
     /// # Errors
     /// The chat is still busy.
     pub fn send(&mut self, app: &mut crate::hook::AppAutomation, text: &str) -> Result<(), String> {
+        self.send_with(app, text, Vec::new())
+    }
+
+    /// [`Session::send`] with pictures (each a [`Part::Image`]) going after
+    /// the words, in the same user message.
+    ///
+    /// # Errors
+    /// The chat is still busy, nothing is written, or more pictures than
+    /// one message takes ([`super::pictures::MAX_PICTURES`]).
+    pub fn send_with(
+        &mut self,
+        app: &mut crate::hook::AppAutomation,
+        text: &str,
+        images: Vec<Part>,
+    ) -> Result<(), String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("write something first".to_owned());
@@ -505,6 +527,7 @@ impl Session {
         if self.busy() {
             return Err("the assistant is still working: stop it or wait".to_owned());
         }
+        super::pictures::check_count(images.len())?;
         let body = super::with_mentions(app, text);
         // Where the history stands before the words go in: a declined
         // request is lifted out again (see `take_back`).
@@ -514,7 +537,9 @@ impl Session {
             parts: self.chat.history.last().map_or(0, |m| m.parts.len()),
             shown: self.chat.transcript.len(),
             instructions_sent: self.chat.instructions_sent.clone(),
+            pictures: images.clone(),
         };
+        let shown_images = images.len();
         // The chat's instructions: in the first message, later a change as
         // a note before the words (the system prompt never changes).
         let instructions = self.chat.instructions_for_next();
@@ -531,8 +556,13 @@ impl Session {
             }
             self.push_user(Part::Text(body));
         }
+        // The pictures after the words, in the same message.
+        for picture in images {
+            self.push_user(picture);
+        }
         self.asked = Some(asked);
         self.declined = None;
+        self.declined_pictures.clear();
         self.summary_declined = false;
         // A new request tries the chat's own provider (or the one it stays
         // on after a decline) first again.
@@ -541,7 +571,10 @@ impl Session {
         if self.chat.title.is_empty() {
             self.chat.title = super::short(text, 60);
         }
-        self.chat.transcript.push(Shown::User(text.to_owned()));
+        self.chat.transcript.push(Shown::User {
+            text: text.to_owned(),
+            images: shown_images,
+        });
         self.turns_left = self.max_turns;
         if matches!(self.phase, Phase::Budget(_)) {
             self.phase = Phase::Idle;
@@ -1115,6 +1148,7 @@ impl Session {
         }
         self.chat.excluded.insert(asked.shown);
         self.declined = Some(asked.text);
+        self.declined_pictures = asked.pictures;
         // The instructions (or their change) left with the words: they go
         // again with the next message.
         self.chat.instructions_sent = asked.instructions_sent;

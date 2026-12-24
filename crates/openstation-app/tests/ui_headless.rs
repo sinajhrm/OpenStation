@@ -844,6 +844,98 @@ fn sc_m8_02_each_answer_shows_its_cost_in_the_panel_for_every_source() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SC-M8-02 (M8-2a9): the scripted answer of `--demo-menu assistantmd`
+/// shows as Markdown under tool rows folded to one line, with the demo
+/// station and with the synthetic backup open alike: a click on a tool row
+/// shows it whole and folds it again; "Open in Code tab" on the RAPID block
+/// hands the block to the Code tab's editor.
+#[test]
+fn sc_m8_02_markdown_answers_and_folded_tool_rows_for_every_source() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    let dir = scratch("assistant-markdown");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        // GIVEN the window with either source and the scene's chat answered
+        // (wide enough that the docked Assistant lies beside the 3D view, not
+        // over it: a click on its rows must reach them).
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1800.0, 6000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.start_assistant_demo("assistantmd");
+        let mut frames = 0;
+        h.frames(2);
+        while h.assistant_settling() && frames < 2000 {
+            h.frames(1);
+            frames += 1;
+        }
+        h.frames(3);
+        // THEN the answer is Markdown: its heading alone, bold and code in
+        // the line, list markers, the RAPID block with its buttons.
+        let texts = h.texts();
+        assert!(
+            texts.iter().any(|t| t == "Path_10 is in reach"),
+            "backup open: {with_backup}; {texts:#?}"
+        );
+        assert!(texts.iter().any(|t| t == "•"));
+        assert!(texts.iter().any(|t| t == "1."));
+        assert!(texts.iter().any(|t| t.starts_with("MODULE Path10Check\n")));
+        assert!(!texts.iter().any(|t| t.contains("## ") || t.contains("```")));
+        // AND each tool row is one line until clicked.
+        let row = texts
+            .iter()
+            .find(|t| t.starts_with("+ describe  "))
+            .cloned()
+            .unwrap_or_else(|| panic!("backup open: {with_backup}; no folded row"));
+        assert!(texts.iter().any(|t| t.starts_with("+ reach_check  ")));
+        assert!(!texts.iter().any(|t| t == "name=Path_10"));
+        // The whole width of a row takes the click: click near the panel's
+        // right edge, on the row's line (the start of the line can lie
+        // under the 3D view's own area in this window without a window).
+        let on_row = |h: &Headless, text: &str| {
+            let [c] = h.text_centres(text)[..] else {
+                panic!("{text:?} is not drawn once");
+            };
+            eframe::egui::pos2(1800.0 - 30.0, c.y)
+        };
+        let at = on_row(&h, &row);
+        h.click_at(at);
+        h.frames(2);
+        let texts = h.texts();
+        assert!(texts.iter().any(|t| t == "− describe"), "{texts:#?}");
+        assert!(texts.iter().any(|t| t == "name=Path_10"));
+        let at = on_row(&h, "− describe");
+        h.click_at(at);
+        h.frames(2);
+        let texts = h.texts();
+        assert!(texts.iter().any(|t| t.starts_with("+ describe  ")));
+        assert!(!texts.iter().any(|t| t == "name=Path_10"));
+        // AND "Open in Code tab" puts the block into the Code tab's editor.
+        assert!(
+            h.click_text(tw(W::MdOpenCode)),
+            "backup open: {with_backup}"
+        );
+        h.frames(2);
+        let loaded = if with_backup {
+            fill(tw(W::StatusModuleLoadedBackup), &[tw(W::TabAssistant)])
+        } else {
+            fill(tw(W::StatusModuleLoaded), &[tw(W::TabAssistant)])
+        };
+        assert_eq!(h.status(), loaded, "backup open: {with_backup}");
+        if !with_backup {
+            let rapid = h.run("rapid.read").unwrap();
+            let all = format!("{}\n{}", rapid.message, rapid.rows.join("\n"));
+            assert!(all.contains("MODULE Path10Check"), "{all}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A key typed in the Command line never shows there, with the demo station
 /// and with an opened backup alike: the call is shown masked, and a line
 /// that holds the key elsewhere (a file name that failed) is scrubbed. The

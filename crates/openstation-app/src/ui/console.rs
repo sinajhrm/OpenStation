@@ -81,6 +81,11 @@ impl ConsoleUi {
         }
     }
 
+    /// Commands wait for a background task to finish (they run then).
+    pub(super) fn waiting(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     /// The commands the log shows, oldest first, as run (their text form).
     pub(super) fn commands(&self) -> Vec<String> {
         self.log

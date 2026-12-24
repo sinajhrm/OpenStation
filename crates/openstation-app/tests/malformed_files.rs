@@ -1586,6 +1586,95 @@ fn cell_hostile_counts_are_handled() {
     let _ = std::fs::remove_dir_all(&empty);
 }
 
+// ---- pictures (the assistant's picture headers and the clipboard bitmap, M8-2a9) --
+
+/// Headers of each picture format and a clipboard bitmap, written here.
+fn picture_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let rgba: Vec<u8> = (0..6 * 4).flat_map(|i| [i as u8, 7, 9, 255]).collect();
+    let png = openstation_app::shot::encode_png_small(6, 4, &rgba).unwrap();
+    let mut gif = b"GIF89a".to_vec();
+    gif.extend_from_slice(&[6, 0, 4, 0, 0, 0, 0]);
+    let jpeg = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 4, 0, 6, 1,
+        1, 0x11, 0, 0xFF, 0xD9,
+    ];
+    let webp = |fourcc: &[u8; 4], payload: &[u8]| {
+        let mut b = b"RIFF".to_vec();
+        b.extend_from_slice(&((12 + payload.len()) as u32).to_le_bytes());
+        b.extend_from_slice(b"WEBP");
+        b.extend_from_slice(fourcc);
+        b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        b.extend_from_slice(payload);
+        b
+    };
+    let lossy = webp(b"VP8 ", &[0x10, 2, 0, 0x9D, 1, 0x2A, 6, 0, 4, 0]);
+    let lossless = webp(b"VP8L", &[0x2F, 5, 0xC0, 0, 0]);
+    let extended = webp(b"VP8X", &[0x10, 0, 0, 0, 5, 0, 0, 3, 0, 0]);
+    // A 2 x 2 bitmap of 24 bits, bottom-up, rows padded to 8 bytes.
+    let mut dib = vec![0u8; 40];
+    dib[0] = 40;
+    dib[4] = 2;
+    dib[8] = 2;
+    dib[12] = 1;
+    dib[14] = 24;
+    dib.extend_from_slice(&[1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0]);
+    vec![
+        ("png", png),
+        ("gif", gif),
+        ("jpeg", jpeg),
+        ("webp-lossy", lossy),
+        ("webp-lossless", lossless),
+        ("webp-extended", extended),
+        ("dib", dib),
+    ]
+}
+
+/// A picture header is read or refused with a sentence; a clipboard bitmap
+/// gives exactly its pixels or a sentence.
+fn picture_judge(input: &[u8]) -> Result<(), String> {
+    match openstation_app::imgsize::size_of(input) {
+        Ok((_, w, h)) if w == 0 || h == 0 => Err("a picture of size zero was taken".to_owned()),
+        Ok(_) => Ok(()),
+        Err(e) => fuzzkit::oracle::check_sentence(&e.to_string()),
+    }?;
+    match openstation_app::osclip::rgba_from_dib(input) {
+        Ok((w, h, rgba)) if rgba.len() == w * h * 4 => Ok(()),
+        Ok((w, h, rgba)) => Err(format!(
+            "a {w} x {h} bitmap gave {} bytes of pixels",
+            rgba.len()
+        )),
+        Err(e) => fuzzkit::oracle::check_sentence(&e),
+    }
+}
+
+#[test]
+fn picture_headers_and_clipboard_bitmaps_never_panic() {
+    let mut rng = SplitMix64::new(0x0829_A900);
+    for (name, seed) in picture_seeds() {
+        assert!(picture_judge(&seed).is_ok(), "seed {name}");
+        let mut cases = truncation_cases(name, &seed);
+        cases.extend(mutation_cases(
+            &mut rng,
+            name,
+            &seed,
+            &["\u{ff}", "\0", "IHDR", "VP8X"],
+        ));
+        cases.extend(hostile_cases(&mut rng, name, &seed));
+        for (what, input) in cases {
+            let owned = input.clone();
+            expect_robust("pictures", &what, &input, move || picture_judge(&owned));
+        }
+    }
+    // The seeds read as what they are.
+    let seeds = picture_seeds();
+    for (name, seed) in &seeds[..6] {
+        let (_, w, h) = openstation_app::imgsize::size_of(seed).unwrap();
+        assert_eq!((w, h), (6, 4), "{name}");
+    }
+    let (w, h, _) = openstation_app::osclip::rgba_from_dib(&seeds[6].1).unwrap();
+    assert_eq!((w, h), (2, 2));
+}
+
 // ---- The harness itself ------------------------------------------------------------
 
 #[test]

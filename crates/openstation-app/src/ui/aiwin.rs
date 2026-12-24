@@ -157,6 +157,11 @@ pub(super) struct AiUi {
 }
 
 impl AiUi {
+    /// A picture of the 3D view is waiting for its frames.
+    pub(super) fn capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+
     /// Nothing waiting; Preferences scrolled to AI applications once when
     /// asked.
     pub(super) fn scrolled(scroll_here: bool) -> Self {
@@ -336,7 +341,9 @@ impl OpenStationApp {
         agent::result_of(call, &r, changes)
     }
 
-    fn mcp_capture(&mut self, view: &str, fit: Option<&str>, reply: Sender<ToolReply>) {
+    /// Take a picture of the 3D view (turned to `view`, fitted to `fit`
+    /// first, unless `current`) after a few frames; it comes to `reply`.
+    pub(super) fn mcp_capture(&mut self, view: &str, fit: Option<&str>, reply: Sender<ToolReply>) {
         let ctx = self.egui.clone();
         if let Some(names) = fit {
             // Fit to what was named, whatever kind it is.

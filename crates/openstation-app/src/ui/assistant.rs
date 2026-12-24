@@ -76,6 +76,11 @@ pub(super) enum AiAct {
 /// The id of the input box.
 const INPUT_ID: &str = "openstation_assistant_input";
 
+/// The input box's widget id (window tests type into it).
+pub(super) fn input_field() -> egui::Id {
+    egui::Id::unique(INPUT_ID)
+}
+
 /// The panel's state.
 #[derive(Default)]
 pub(super) struct AssistUi {
@@ -116,6 +121,17 @@ pub(super) struct AssistUi {
     /// The open chat's instructions being edited in the header (none: the
     /// editor is closed).
     instructions: Option<String>,
+    /// Pictures waiting to go with the next message (dropped, chosen,
+    /// pasted, the 3D view); `ai.ask attached=true` sends them.
+    pub(super) attach: Vec<assistant::pictures::Picture>,
+    /// A picture of the 3D view on its way to [`AssistUi::attach`].
+    view_wait: Option<Receiver<ToolReply>>,
+    /// The answers laid out as Markdown, kept between frames.
+    md: super::markdown::MdView,
+    /// The tool rows shown whole (by their place in the transcript), and the
+    /// chat they belong to.
+    open_tools: std::collections::BTreeSet<usize>,
+    tools_chat: String,
 }
 
 /// How often Preferences read the spending again from disk while no chat
@@ -253,6 +269,26 @@ impl OpenStationApp {
                     .get("text")
                     .ok_or_else(|| ApiError::new("ai.ask needs text=…"))?
                     .to_owned();
+                // The pictures: files named by images=, then (attached=true)
+                // those attached in the panel. Nothing is sent when one of
+                // them cannot be.
+                let attached = call.get("attached").is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "true" | "yes" | "on" | "1"
+                    )
+                });
+                let mut pictures = match call.get("images") {
+                    Some(list) => assistant::pictures::from_list(list).map_err(ApiError::new)?,
+                    None => Vec::new(),
+                };
+                if attached {
+                    if self.assist.attach.is_empty() {
+                        return Err(ApiError::new(tw(W::AssistAttachedNone)));
+                    }
+                    pictures.extend(self.assist.attach.iter().cloned());
+                }
+                assistant::pictures::check_count(pictures.len()).map_err(ApiError::new)?;
                 let want = call.get("provider").map(str::to_owned);
                 let fresh = self.assist.session.as_ref().is_none_or(|s| {
                     want.as_deref()
@@ -267,8 +303,17 @@ impl OpenStationApp {
                 };
                 // The limits as set now (the panel may be hidden).
                 s.retune(&self.settings.ai);
-                s.send(&mut self.automation, &text).map_err(ApiError::new)?;
-                Ok(Outcome::say(fill(tw(W::AssistAsked), &[&s.provider.id])))
+                let images = pictures
+                    .iter()
+                    .map(assistant::pictures::Picture::part)
+                    .collect();
+                s.send_with(&mut self.automation, &text, images)
+                    .map_err(ApiError::new)?;
+                let said = fill(tw(W::AssistAsked), &[&s.provider.id]);
+                if attached {
+                    self.assist.attach.clear();
+                }
+                Ok(Outcome::say(said))
             }
             "ai.chat.new" | "ai.new" => {
                 let id = self.assist_new(call.get("provider"))?;
@@ -461,6 +506,11 @@ impl OpenStationApp {
         }
     }
 
+    /// How many answers the panel laid out as Markdown so far.
+    pub(super) fn assistant_markdown_layouts(&self) -> usize {
+        self.assist.md.layouts()
+    }
+
     /// The assistant is still at work and not waiting for the user (a
     /// verification picture waits for it).
     pub(super) fn assistant_settling(&self) -> bool {
@@ -580,18 +630,41 @@ impl OpenStationApp {
             self.assist.tested.push((id, said, ok));
             self.assist.test = None;
         }
-        let (step, declined) = match self.assist.session.as_mut() {
+        self.assist_view_tick();
+        let (step, declined, pictures) = match self.assist.session.as_mut() {
             Some(s) => {
                 let step = s.poll(false, &mut |_| {});
-                (step, s.declined.take())
+                (
+                    step,
+                    s.declined.take(),
+                    std::mem::take(&mut s.declined_pictures),
+                )
             }
             None => return,
         };
         // A declined request comes back to be rephrased: before whatever
-        // was typed in the meantime.
+        // was typed in the meantime, its pictures attached again.
         if let Some(words) = declined {
             give_back(&mut self.assist.input, &words);
             self.assist.focus = true;
+        }
+        let back: Vec<_> = pictures
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let name = fill(tw(W::AssistPictureName), &[&(i + 1).to_string()]);
+                assistant::pictures::Picture::from_part(p, &name)
+            })
+            .collect();
+        let left_out = attach_back(&mut self.assist.attach, back);
+        if left_out > 0 {
+            self.status = fill(
+                tw(W::AssistPicturesNotBack),
+                &[
+                    &left_out.to_string(),
+                    &assistant::pictures::MAX_PICTURES.to_string(),
+                ],
+            );
         }
         match step {
             Step::Tools(calls) => {
@@ -708,8 +781,16 @@ impl OpenStationApp {
             } else {
                 0.0
             };
-        // The footer under the input (spending against the budget).
-        let input_h = input_h + 18.0;
+        // The pictures attached, then the footer under the input (spending
+        // against the budget).
+        let input_h = input_h
+            + 18.0
+            + 24.0
+            + if self.assist.attach.is_empty() {
+                0.0
+            } else {
+                26.0
+            };
         let chat_h = (ui.available_height() - input_h).max(80.0);
         let mut picked: Option<String> = None;
         egui::ScrollArea::vertical()
@@ -1094,7 +1175,22 @@ impl OpenStationApp {
     /// clicked in an empty chat comes back.
     #[allow(clippy::too_many_lines)]
     fn assist_transcript(&mut self, ui: &mut egui::Ui) -> Option<String> {
-        let s = self.assist.session.as_ref()?;
+        let AssistUi {
+            session,
+            md,
+            open_tools,
+            tools_chat,
+            ..
+        } = &mut self.assist;
+        let s = session.as_ref()?;
+        md.begin_frame();
+        // Tool rows shown whole belong to the chat they were opened in.
+        if *tools_chat != s.chat.id {
+            open_tools.clear();
+            tools_chat.clone_from(&s.chat.id);
+        }
+        let mut md_act: Option<super::markdown::MdAct> = None;
+        let mut flip: Option<usize> = None;
         let mut picked = None;
         let mut pin: Option<String> = None;
         let mut toggle: Option<usize> = None;
@@ -1114,7 +1210,7 @@ impl OpenStationApp {
         for (i, item) in s.chat.transcript.iter().enumerate() {
             let left_out = s.chat.excluded.contains(&i);
             let resp = match item {
-                Shown::User(t) => {
+                Shown::User { text: t, images } => {
                     egui::Frame::new()
                         .fill(v.selection.bg_fill.gamma_multiply(0.35))
                         .corner_radius(6.0)
@@ -1122,6 +1218,11 @@ impl OpenStationApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.add(egui::Label::new(t.as_str()).wrap());
+                            if *images > 0 {
+                                ui.label(
+                                    egui::RichText::new(pictures_chip(*images)).small().weak(),
+                                );
+                            }
                         })
                         .response
                 }
@@ -1147,8 +1248,10 @@ impl OpenStationApp {
                                 );
                             });
                         }
-                        if !text.trim().is_empty() {
-                            ui.add(egui::Label::new(text.as_str()).wrap().selectable(true));
+                        if !text.trim().is_empty()
+                            && let Some(a) = md.show(ui, text)
+                        {
+                            md_act = Some(a);
                         }
                         if let Some(m) = meta {
                             meta_line(ui, m);
@@ -1167,35 +1270,49 @@ impl OpenStationApp {
                     } else {
                         v.weak_text_color()
                     };
+                    // One line (its name and the first line of its answer)
+                    // until clicked; then its arguments and whole answer.
+                    let open = open_tools.contains(&i);
                     ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(egui::RichText::new("•").color(v.hyperlink_color));
-                            ui.label(egui::RichText::new(name.as_str()).monospace().strong());
+                        let row = tool_row(
+                            ui,
+                            &tool_row_text(name, result, open),
+                            if result.is_empty() || *failed {
+                                color
+                            } else {
+                                v.text_color()
+                            },
+                        )
+                        .on_hover_text(if open {
+                            tw(W::AssistToolCloseTip)
+                        } else {
+                            tw(W::AssistToolOpenTip)
+                        });
+                        if row.clicked() {
+                            flip = Some(i);
+                        }
+                        if open {
                             ui.label(
                                 egui::RichText::new(args.as_str())
                                     .monospace()
                                     .small()
                                     .weak(),
                             );
-                        });
-                        if result.is_empty() {
-                            ui.label(
-                                egui::RichText::new(tw(W::AssistRunning))
-                                    .small()
-                                    .italics()
-                                    .color(color),
-                            );
-                        } else {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(result.as_str()).small().color(color),
-                                )
-                                .wrap(),
-                            );
+                            if !result.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(result.as_str()).small().color(color),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         }
+                        // The right-click menu goes on the row itself: one
+                        // on the whole group would lie over the row and take
+                        // its clicks.
+                        row
                     })
-                    .response
+                    .inner
                 }
                 Shown::Notice(t) => {
                     ui.label(egui::RichText::new(t.as_str()).small().italics().weak())
@@ -1261,8 +1378,11 @@ impl OpenStationApp {
                         egui::Label::new(egui::RichText::new(tail).small().weak().italics()).wrap(),
                     );
                 }
-                if !live.text.is_empty() {
-                    ui.add(egui::Label::new(live.text.as_str()).wrap());
+                // Text still arriving is laid out again only when more came.
+                if !live.text.is_empty()
+                    && let Some(a) = md.show(ui, &live.text)
+                {
+                    md_act = Some(a);
                 }
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0));
@@ -1314,6 +1434,14 @@ impl OpenStationApp {
                     .small()
                     .color(v.warn_fg_color),
             );
+        }
+        if let Some(i) = flip
+            && !self.assist.open_tools.remove(&i)
+        {
+            self.assist.open_tools.insert(i);
+        }
+        if let Some(a) = md_act {
+            self.assist_md_act(ui.ctx(), a);
         }
         if let Some(p) = pin {
             self.assist_run(Call::new("ai.pin").with("text", &p));
@@ -1377,9 +1505,42 @@ impl OpenStationApp {
                 }
             });
         }
+        // The pictures for the next message: one chip each; a click takes
+        // it out.
+        if !self.assist.attach.is_empty() {
+            let mut drop: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, p) in self.assist.attach.iter().enumerate() {
+                    if ui
+                        .small_button(format!("{} ×", p.label()))
+                        .on_hover_text(tw(W::AssistAttachedTip))
+                        .clicked()
+                    {
+                        drop = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = drop {
+                self.assist.attach.remove(i);
+            }
+        }
         let id = egui::Id::unique(INPUT_ID);
         let focused = ui.memory(|m| m.has_focus(id));
         let mut send = false;
+        // Ctrl+V in the input with a picture and no text on the clipboard
+        // attaches the picture (text pastes as text). Verification runs
+        // never read the user's clipboard.
+        let mut paste_picture = false;
+        if focused
+            && crate::osclip::AVAILABLE
+            && self.smoke == super::SmokeMode::Off
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
+            && crate::osclip::holds_image()
+            && crate::osclip::get_text().is_none_or(|t| t.is_empty())
+        {
+            ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+            paste_picture = true;
+        }
         if focused {
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 send = true;
@@ -1400,6 +1561,7 @@ impl OpenStationApp {
         if std::mem::take(&mut self.assist.focus) {
             edit.request_focus();
         }
+        let (mut add_view, mut add_file) = (false, false);
         ui.horizontal(|ui| {
             if busy {
                 if ui.button(tw(W::AssistStop)).clicked() {
@@ -1416,10 +1578,62 @@ impl OpenStationApp {
             }
             ui.label(egui::RichText::new(tw(W::AssistInputHint)).small().weak());
         });
+        // Pictures for the next message (a row of their own, so the panel
+        // keeps its width).
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .small_button(tw(W::AssistAttachView))
+                .on_hover_text(tw(W::AssistAttachViewTip))
+                .clicked()
+            {
+                add_view = true;
+            }
+            let paste = ui.add_enabled(
+                crate::osclip::AVAILABLE,
+                egui::Button::new(tw(W::AssistPastePicture)).small(),
+            );
+            let paste = if crate::osclip::AVAILABLE {
+                paste.on_hover_text(tw(W::AssistPastePictureTip))
+            } else {
+                paste.on_disabled_hover_text(tw(W::AssistPasteNotHere))
+            };
+            if paste.clicked() {
+                paste_picture = true;
+            }
+            if ui
+                .small_button(tw(W::AssistAddPicture))
+                .on_hover_text(tw(W::AssistAddPictureTip))
+                .clicked()
+            {
+                add_file = true;
+            }
+        });
         self.assist_footer(ui);
+        if paste_picture {
+            self.assist_paste_picture();
+        }
+        if add_view {
+            self.assist_attach_view();
+        }
+        if add_file {
+            self.assist_pick_pictures();
+        }
         if send && !busy && !self.assist.input.trim().is_empty() {
             let text = std::mem::take(&mut self.assist.input);
-            self.assist_run(Call::new("ai.ask").with("text", text.trim()));
+            let mut call = Call::new("ai.ask").with("text", text.trim());
+            // The attached pictures go with it (the Command line shows
+            // attached=true, never the pictures).
+            if !self.assist.attach.is_empty() {
+                call = call.with("attached", true);
+            }
+            let attached = self.assist.attach.len();
+            self.assist_run(call);
+            // Our call is the queue's last: still there, it waits behind a
+            // backup's background edit and is sent when that ends.
+            let queued = self.console.waiting();
+            if words_come_back(attached, self.assist.attach.len(), queued) {
+                give_back(&mut self.assist.input, text.trim());
+            }
             self.assist.focus = true;
         }
     }
@@ -2019,21 +2233,165 @@ impl OpenStationApp {
         p.auth = ai_core::providers::Auth::None;
         self.settings.ai.providers = vec![p.clone()];
         self.settings.ai.default = Some(p.id.clone());
-        self.settings.ai.mode = if which == "assistantauto" {
-            PermissionMode::Auto
-        } else {
+        self.settings.ai.mode = if which == "assistant" {
             PermissionMode::Ask
+        } else {
+            PermissionMode::Auto
         };
-        self.assist.transport = Some(Arc::new(Canned(Mutex::new(demo_script()))));
+        let (script, ask) = if which == "assistantmd" {
+            (
+                markdown_script(),
+                "Check that Path_10 is in reach and write it as RAPID.",
+            )
+        } else {
+            (
+                demo_script(),
+                "Put @Path_10 on the table, 50 mm above its top, then check it.",
+            )
+        };
+        self.assist.transport = Some(Arc::new(Canned(Mutex::new(script))));
         self.focus_dock_panel(super::dock::DockPanel::Assistant);
-        let _ = self.run_call(&Call::new("ai.ask").with(
-            "text",
-            "Put @Path_10 on the table, 50 mm above its top, then check it.",
-        ));
+        let _ = self.run_call(&Call::new("ai.ask").with("text", ask));
     }
 }
 
 impl OpenStationApp {
+    /// Attach a picture for the next message (the status bar says so, or
+    /// why not: too many already).
+    fn assist_attach(&mut self, picture: assistant::pictures::Picture) {
+        if let Err(e) = assistant::pictures::check_count(self.assist.attach.len() + 1) {
+            self.status = e;
+            return;
+        }
+        self.status = fill(tw(W::AssistPictureAdded), &[&picture.label()]);
+        self.assist.attach.push(picture);
+        self.assist.focus = true;
+    }
+
+    /// A picture file dropped on the window (or chosen): read, checked and
+    /// attached for the next message; the Assistant comes to the front.
+    pub(super) fn assist_attach_file(&mut self, path: &std::path::Path) {
+        self.focus_dock_panel(super::dock::DockPanel::Assistant);
+        match assistant::pictures::Picture::from_file(path) {
+            Ok(p) => self.assist_attach(p),
+            Err(e) => self.status = e,
+        }
+    }
+
+    /// Choose picture files to attach (a file dialog; none in verification
+    /// runs).
+    fn assist_pick_pictures(&mut self) {
+        if self.smoke != super::SmokeMode::Off {
+            return;
+        }
+        let picked = rfd::FileDialog::new()
+            .set_title(tw(W::AssistPictureDialog))
+            .add_filter(
+                tw(W::AssistPictureFilter),
+                &["png", "jpg", "jpeg", "gif", "webp"],
+            )
+            .pick_files();
+        for p in picked.unwrap_or_default() {
+            self.assist_attach_file(&p);
+        }
+    }
+
+    /// The picture on the system clipboard, attached (Windows; never in a
+    /// verification run, which leaves the user's clipboard alone).
+    fn assist_paste_picture(&mut self) {
+        if !crate::osclip::AVAILABLE {
+            self.status = tw(W::AssistPasteNotHere).to_owned();
+            return;
+        }
+        if self.smoke != super::SmokeMode::Off {
+            return;
+        }
+        match crate::osclip::get_image() {
+            None => self.status = tw(W::AssistNoClipPicture).to_owned(),
+            Some(Err(e)) => self.status = e,
+            Some(Ok((w, h, rgba))) => {
+                match assistant::pictures::Picture::from_rgba(
+                    tw(W::AssistClipboardName),
+                    w,
+                    h,
+                    &rgba,
+                ) {
+                    Ok(p) => self.assist_attach(p),
+                    Err(e) => self.status = e,
+                }
+            }
+        }
+    }
+
+    /// Ask the window for a picture of the 3D view as it is (the same
+    /// picture the `view` tool takes); it is attached when it comes. Not
+    /// while another picture of the view is waiting for its frames (the
+    /// `view` tool's, an AI application's, this button's): it would take
+    /// that one's place and leave it without an answer.
+    pub(super) fn assist_attach_view(&mut self) {
+        if self.ai.capturing() || self.assist.view_wait.is_some() {
+            self.status = tw(W::AssistViewBusy).to_owned();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.mcp_capture("current", None, tx);
+        self.assist.view_wait = Some(rx);
+        self.status = tw(W::AssistViewTaking).to_owned();
+    }
+
+    /// A picture of the 3D view that came: attached.
+    fn assist_view_tick(&mut self) {
+        let Some(rx) = self.assist.view_wait.as_ref() else {
+            return;
+        };
+        let reply = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                // No answer will come (a tool's picture took this one's
+                // place): said, so the status does not stay on "taking".
+                self.assist.view_wait = None;
+                self.status = fill(tw(W::AssistViewFailed), &[&tw(W::AssistViewLost)]);
+                return;
+            }
+        };
+        self.assist.view_wait = None;
+        let ToolReply::Done(result) = reply else {
+            return;
+        };
+        let picture = assistant::result_parts(&result)
+            .iter()
+            .find_map(|p| assistant::pictures::Picture::from_part(p, tw(W::AssistViewName)));
+        match picture {
+            Some(p) => self.assist_attach(p),
+            None => {
+                let why = assistant::result_parts(&result)
+                    .iter()
+                    .find_map(|p| match p {
+                        ai_core::chat::Part::Text(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                self.status = fill(tw(W::AssistViewFailed), &[&why]);
+            }
+        }
+    }
+
+    /// What a click in an answer asked: copy a code block, or open RAPID in
+    /// the Code tab.
+    fn assist_md_act(&mut self, ctx: &egui::Context, act: super::markdown::MdAct) {
+        match act {
+            super::markdown::MdAct::Copy(text) => {
+                ctx.copy_text(text);
+                self.status = tw(W::MdCopied).to_owned();
+            }
+            super::markdown::MdAct::OpenInCode(text) => {
+                self.ribbon = super::ribbon::RibbonTab::Code;
+                self.code_load_text(tw(W::TabAssistant), text);
+            }
+        }
+    }
+
     /// Verification scene: Preferences at AI providers with two set up
     /// (a key kept for one, the other local), in memory only.
     pub(super) fn assistant_prefs_demo(&mut self) {
@@ -2175,13 +2533,65 @@ fn meta_line(ui: &mut egui::Ui, m: &assistant::TurnMeta) {
 /// What a transcript entry says (Copy, Pin).
 fn shown_text(s: &Shown) -> String {
     match s {
-        Shown::User(t) | Shown::Notice(t) => t.clone(),
+        Shown::User { text: t, .. } | Shown::Notice(t) => t.clone(),
         Shown::Assistant { text, .. } => text.clone(),
         Shown::Tool {
             name, args, result, ..
         } => format!("{name} {args}: {result}"),
         Shown::Compacted { before, after } => format!("compacted {before} -> {after}"),
     }
+}
+
+/// The chip under a message that pictures went with: `[2 pictures]`.
+fn pictures_chip(n: usize) -> String {
+    if n == 1 {
+        tw(W::AssistPictureChip1).to_owned()
+    } else {
+        fill(tw(W::AssistPictureChips), &[&n])
+    }
+}
+
+/// A tool row: one line of small monospace text, cut with `…` at the
+/// panel's width, the whole width clickable and lit while hovered.
+fn tool_row(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
+    let width = ui.available_width().max(40.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        egui::FontId::monospace(egui::TextStyle::Small.resolve(ui.style()).size),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, galley.size().y + 2.0),
+        egui::Sense::click(),
+    );
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    ui.painter()
+        .galley(rect.left_top() + egui::vec2(0.0, 1.0), galley, color);
+    resp
+}
+
+/// A tool row's one line: `+ find  1 match ...` folded (the first line of
+/// its answer, or "running…"), `− find` shown whole.
+fn tool_row_text(name: &str, result: &str, open: bool) -> String {
+    if open {
+        return format!("− {name}");
+    }
+    let first = if result.is_empty() {
+        tw(W::AssistRunning)
+    } else {
+        result.lines().next().unwrap_or_default()
+    };
+    format!("+ {name}  {first}")
 }
 
 /// The `@` word at the end of the input, if one is being typed.
@@ -2216,6 +2626,27 @@ fn complete_mention(input: &mut String, name: &str) {
         input.push_str(name);
         input.push(' ');
     }
+}
+
+/// After Enter with `before` pictures attached and `now` attached after
+/// `ai.ask`: the words come back into the input only when the question ran
+/// and was refused (too many pictures, the assistant busy), its pictures all
+/// still attached. A question `queued` behind a backup's background edit has
+/// not run yet: it is sent, words and pictures, when that edit ends.
+fn words_come_back(before: usize, now: usize, queued: bool) -> bool {
+    before > 0 && now == before && !queued
+}
+
+/// A declined request's pictures attached again after those attached since,
+/// as many as one message takes; how many were left out.
+fn attach_back(
+    attach: &mut Vec<assistant::pictures::Picture>,
+    back: Vec<assistant::pictures::Picture>,
+) -> usize {
+    let room = assistant::pictures::MAX_PICTURES.saturating_sub(attach.len());
+    let left_out = back.len().saturating_sub(room);
+    attach.extend(back.into_iter().take(room));
+    left_out
 }
 
 /// Put a declined request's `words` back in the input box, before
@@ -2347,10 +2778,60 @@ fn demo_script() -> Vec<String> {
     ]
 }
 
+/// The Markdown scene's script (`--demo-menu assistantmd`): two tool calls,
+/// then an answer with a heading, a list, bold, inline code and a RAPID
+/// block.
+fn markdown_script() -> Vec<String> {
+    use mcp::json;
+    vec![
+        canned_turn(
+            "Look the path up, then check its reach.",
+            "",
+            Some(("toolu_1", "describe", json!({"name": "Path_10"}))),
+        ),
+        canned_turn("", "", Some(("toolu_2", "reach_check", json!({})))),
+        canned_turn("", MARKDOWN_ANSWER, None),
+    ]
+}
+
+/// The answer of the Markdown scene.
+const MARKDOWN_ANSWER: &str = "## Path_10 is in reach\n\n\
+Every target of **Path_10** is reachable with the tool `tool0`:\n\n\
+- 4 targets on the plate's top face\n\
+- the robot stays in one configuration\n  \
+- no wrist flip on the way\n\
+1. Simulate to watch it.\n\
+2. Open the RAPID below in the Code tab to check it.\n\n\
+```rapid\nMODULE Path10Check\n  PROC Path_10()\n    MoveJ Target_10, v200, z5, tool0\\WObj:=wobj_plate;\n    \
+MoveL Target_20, v200, z5, tool0\\WObj:=wobj_plate;\n  ENDPROC\nENDMODULE\n```\n";
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// A tool row folds to its name and the first line of its answer.
+    #[test]
+    fn tool_rows_fold_to_one_line() {
+        assert_eq!(
+            tool_row_text("find", "1 match\nbest: fixture Table", false),
+            "+ find  1 match"
+        );
+        assert_eq!(tool_row_text("find", "1 match\nmore", true), "− find");
+        assert_eq!(
+            tool_row_text("align", "", false),
+            format!("+ align  {}", tw(W::AssistRunning))
+        );
+        assert_eq!(pictures_chip(1), "[1 picture]");
+        assert_eq!(pictures_chip(3), "[3 pictures]");
+        // The scene's answer has its RAPID block for the Code tab.
+        let blocks = super::super::markdown::parse(MARKDOWN_ANSWER);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            super::super::markdown::Block::Code { lang, text }
+                if super::super::markdown::opens_in_code_tab(lang, text)
+        )));
+    }
 
     #[test]
     fn mentions_complete_and_tokens_read_short() {
@@ -2445,5 +2926,44 @@ mod tests {
         let mut input = "and check it".to_owned();
         give_back(&mut input, "Put Path_10 on the table.");
         assert_eq!(input, "Put Path_10 on the table.\nand check it");
+    }
+
+    /// After Enter: the words come back only when the question ran and was
+    /// refused; one queued behind a backup's background edit is still to be
+    /// sent, so the input stays empty (else a second Enter sends it twice).
+    #[test]
+    fn a_queued_question_does_not_come_back() {
+        // Ran and refused: the pictures all still attached.
+        assert!(words_come_back(2, 2, false));
+        // Ran and sent: the panel let go of them.
+        assert!(!words_come_back(2, 0, false));
+        // Queued: not run yet, the pictures wait with it.
+        assert!(!words_come_back(2, 2, true));
+        // No pictures: nothing tells a refusal apart here.
+        assert!(!words_come_back(0, 0, false));
+    }
+
+    /// A declined request's pictures come back after those attached since,
+    /// never more than one message takes; the rest are counted.
+    #[test]
+    fn declined_pictures_come_back_within_the_count() {
+        use crate::assistant::pictures::{MAX_PICTURES, Picture};
+        let one = |n: usize| {
+            Picture::from_bytes(&format!("p{n}.png"), &crate::imgsize::samples::png(4, 3)).unwrap()
+        };
+        let mut attach: Vec<Picture> = (0..2).map(one).collect();
+        let back: Vec<Picture> = (10..10 + MAX_PICTURES).map(one).collect();
+        assert_eq!(attach_back(&mut attach, back), 2);
+        assert_eq!(attach.len(), MAX_PICTURES);
+        // The ones attached since stay first.
+        assert_eq!(
+            (attach[0].name.as_str(), attach[1].name.as_str()),
+            ("p0.png", "p1.png")
+        );
+        assert_eq!(attach[2].name, "p10.png");
+        // Room for all: none left out.
+        let mut attach = vec![one(0)];
+        assert_eq!(attach_back(&mut attach, vec![one(1), one(2)]), 0);
+        assert_eq!(attach.len(), 3);
     }
 }

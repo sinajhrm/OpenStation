@@ -446,6 +446,16 @@ pub(super) fn ask(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> 
     let text = a.need("text")?.to_owned();
     let id = a.text("provider").map(str::to_owned);
     let turns = a.count_or("max_turns", 12)?;
+    if a.flag_or("attached", false)? {
+        return Err(ApiError::new(
+            "attached=true sends the pictures attached in the window's Assistant panel; \
+             without the window, name the files with images=",
+        ));
+    }
+    let pictures = match a.text("images") {
+        Some(list) => assistant::pictures::from_list(list).map_err(ApiError::new)?,
+        None => Vec::new(),
+    };
     let ai = match ctx.settings.as_deref() {
         Some(s) => s.ai.clone(),
         None => AiSettings::load(AiSettings::folder()),
@@ -458,11 +468,25 @@ pub(super) fn ask(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> 
     let transport: std::sync::Arc<dyn ai_core::http::Transport> =
         std::sync::Arc::from(ai_core::http::system());
     let mut log = Vec::new();
-    let chat = assistant::ask_headless(ctx.app, &ai, transport, &p, &text, mode, turns, &mut |e| {
-        if let ai_core::Event::Notice(n) = e {
-            log.push(n.clone());
-        }
-    })
+    let images = pictures
+        .iter()
+        .map(assistant::pictures::Picture::part)
+        .collect();
+    let chat = assistant::ask_headless_with(
+        ctx.app,
+        &ai,
+        transport,
+        &p,
+        &text,
+        images,
+        mode,
+        turns,
+        &mut |e| {
+            if let ai_core::Event::Notice(n) = e {
+                log.push(n.clone());
+            }
+        },
+    )
     .map_err(ApiError::new)?;
     let mut rows = log;
     rows.extend(assistant::markdown(&chat).lines().map(str::to_owned));

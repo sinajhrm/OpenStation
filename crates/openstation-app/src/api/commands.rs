@@ -2002,6 +2002,19 @@ pub(super) static SPECS: &[Spec] = &[
                 "the provider (default: the default one)",
             ),
             opt("max_turns", Kind::Integer, "most model turns (default 12)"),
+            // Picture files go with the words (M8-2a9). The list is one
+            // value, the paths separated by `;` (a file name may hold a
+            // comma); each is read and checked against the limits.
+            opt(
+                "images",
+                Kind::File,
+                "picture files to send with it (PNG, JPEG, GIF, WebP; several separated by ;)",
+            ),
+            opt(
+                "attached",
+                Kind::Bool,
+                "in the window: also send the pictures attached in the Assistant panel (dropped, pasted, the 3D view)",
+            ),
         ],
         edits: false,
         // It runs the assistant, whose own tool calls go through the

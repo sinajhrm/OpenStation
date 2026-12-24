@@ -48,6 +48,7 @@ mod io;
 mod keys;
 mod kit;
 mod linesview;
+mod markdown;
 mod measurewin;
 mod movewin;
 mod navigation;
@@ -952,7 +953,9 @@ impl OpenStationApp {
                 app.mcp_demo(m);
             }
             // The assistant at work with a scripted provider (no network).
-            Some(m @ ("assistant" | "assistantauto")) if app.automation.state.cell.is_none() => {
+            Some(m @ ("assistant" | "assistantauto" | "assistantmd"))
+                if app.automation.state.cell.is_none() =>
+            {
                 app.assistant_demo(m);
             }
             Some("aiproviders") => {
@@ -2498,6 +2501,12 @@ impl OpenStationApp {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path().to_path_buf();
+            // A picture goes to the Assistant, for the next message (it is
+            // no part to import).
+            if crate::assistant::pictures::is_picture_path(&path) {
+                self.assist_attach_file(&path);
+                continue;
+            }
             // A station or a backup replaces what is open (asking first
             // when it has unsaved work).
             if crate::state::is_backup_path(&path)

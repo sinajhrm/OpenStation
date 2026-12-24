@@ -455,7 +455,10 @@ impl OpenStationApp {
 /// Opacity slider in Properties dragged with the pointer (one `display.set`
 /// in the Command line when the button comes up). `io`: the Simulation ▸
 /// I/O tab with signals, scripted inputs and a run (station or backup).
-pub const DEMO_MENUS: [&str; 49] = [
+/// `assistantmd`: an answer of the assistant as Markdown (a heading, a
+/// list, a RAPID block with Copy and Open in Code tab) under its tool
+/// rows, folded to one line each.
+pub const DEMO_MENUS: [&str; 50] = [
     "context",
     "recent",
     "hover",
@@ -502,6 +505,7 @@ pub const DEMO_MENUS: [&str; 49] = [
     "aisetup",
     "assistant",
     "assistantauto",
+    "assistantmd",
     "aiproviders",
     "opacity",
     "io",

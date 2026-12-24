@@ -70,6 +70,23 @@ pub struct Headless {
     /// Input events for the next frame ([`Headless::click_at`],
     /// [`Headless::type_text`]).
     events: Vec<egui::Event>,
+    /// Files dropped on the window with the next frame
+    /// ([`Headless::drop_files`]).
+    drops: Vec<egui::DroppedFileHandle>,
+}
+
+/// A file dropped by a test: its path, read when egui asks.
+#[derive(Debug)]
+struct TestDrop(std::path::PathBuf);
+
+impl egui::DroppedFile for TestDrop {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
 }
 
 impl Headless {
@@ -96,7 +113,45 @@ impl Headless {
             shapes: Vec::new(),
             size: SIZE,
             events: Vec::new(),
+            drops: Vec::new(),
         }
+    }
+
+    /// Drop these files on the window, as the system does when the user
+    /// lets go of them over it (one frame).
+    pub fn drop_files(&mut self, paths: &[std::path::PathBuf]) {
+        self.drops = paths
+            .iter()
+            .map(|p| -> egui::DroppedFileHandle { std::sync::Arc::new(TestDrop(p.clone())) })
+            .collect();
+        self.frames(1);
+    }
+
+    /// The id of the Assistant panel's input, for [`Headless::type_into`]
+    /// (Enter there sends, as the user's does).
+    #[must_use]
+    pub fn assistant_input_field() -> egui::Id {
+        super::assistant::input_field()
+    }
+
+    /// The pictures attached in the Assistant panel for the next message:
+    /// each one's label (`name, w x h, size`).
+    #[must_use]
+    pub fn assistant_attached(&self) -> Vec<String> {
+        self.app.assist.attach.iter().map(|p| p.label()).collect()
+    }
+
+    /// The Assistant panel's 3D view button, pressed: a picture of the 3D
+    /// view asked for, attached when it comes (no frame is drawn here).
+    pub fn attach_view_picture(&mut self) {
+        self.app.assist_attach_view();
+    }
+
+    /// How many answers the Assistant panel has laid out as Markdown so far
+    /// (frames that only show what was laid out add none).
+    #[must_use]
+    pub fn assistant_markdown_layouts(&self) -> usize {
+        self.app.assistant_markdown_layouts()
     }
 
     /// The window's size for the next frames: a tall window lays out a
@@ -256,6 +311,7 @@ impl Headless {
             time: Some(self.t),
             predicted_dt: FRAME_S as f32,
             events,
+            dropped_files: std::mem::take(&mut self.drops),
             ..egui::RawInput::default()
         };
         self.app.raw_input_hook(&self.ctx, &mut raw);

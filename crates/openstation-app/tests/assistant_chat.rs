@@ -1525,7 +1525,7 @@ fn a_refused_turn_runs_no_tool_and_leaves_no_trace() {
     // shows no answer and no tool row.
     assert_eq!(
         s.chat.transcript.first(),
-        Some(&assistant::Shown::User(words.to_owned()))
+        Some(&assistant::Shown::user(words))
     );
     assert_eq!(s.chat.transcript.len(), 2, "{:?}", s.chat.transcript);
     let n = last_notice(&s);
@@ -1834,7 +1834,7 @@ fn a_request_declined_right_after_a_summary_comes_back() {
         .chat
         .transcript
         .iter()
-        .position(|x| *x == assistant::Shown::User(words.to_owned()))
+        .position(|x| *x == assistant::Shown::user(words))
         .unwrap();
     assert!(s.chat.excluded.contains(&shown));
     assert!(
@@ -3393,6 +3393,380 @@ fn documented_names_run_the_same_command() {
     for (doc, old) in openstation_app::api::DOCUMENTED_NAMES {
         assert!(at(doc) < at(old), "{doc} before {old}");
     }
+}
+
+// ---- Pictures with a question (M8-2a9) -------------------------------------
+//
+// The pictures are made here (the app's own PNG writer); no assertion message
+// prints a request body or a picture's bytes, only sizes and keys.
+
+/// A small real PNG (`w` x `h`) and its bytes as base64.
+fn test_png(w: usize, h: usize) -> (Vec<u8>, String) {
+    let rgba: Vec<u8> = (0..w * h)
+        .flat_map(|i| [(i % 200) as u8, 90, 140, 255])
+        .collect();
+    let png = openstation_app::shot::encode_png_small(w, h, &rgba).unwrap();
+    let b64 = mcp::b64::encode(&png);
+    (png, b64)
+}
+
+/// The blocks of the last message of a request body, by wire format.
+fn last_blocks(kind: Kind, body: &Value) -> Vec<Value> {
+    let (list, blocks) = match kind {
+        Kind::Anthropic | Kind::OpenAiChat | Kind::BedrockConverse => ("messages", "content"),
+        Kind::OpenAiResponses => ("input", "content"),
+        Kind::Gemini => ("contents", "parts"),
+    };
+    body[list]
+        .as_array()
+        .and_then(|m| m.last())
+        .and_then(|m| m[blocks].as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The picture block each wire format sends for a PNG whose base64 is `b64`
+/// (the shapes the providers' request builders write: Anthropic's base64
+/// source, OpenAI's data URLs, Gemini's inline data, Converse's bytes).
+fn picture_block(kind: Kind, b64: &str) -> Value {
+    let url = format!("data:image/png;base64,{b64}");
+    match kind {
+        Kind::Anthropic => json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": b64}
+        }),
+        Kind::OpenAiResponses => json!({"type": "input_image", "image_url": url}),
+        Kind::OpenAiChat => json!({"type": "image_url", "image_url": {"url": url}}),
+        Kind::Gemini => json!({"inlineData": {"mimeType": "image/png", "data": b64}}),
+        Kind::BedrockConverse => json!({"image": {"format": "png", "source": {"bytes": b64}}}),
+    }
+}
+
+/// The last message of `body` holds the words and, after them, the picture
+/// in the format of `kind`.
+fn check_picture_sent(kind: Kind, body: &Value, words: &str, b64: &str) {
+    let blocks = last_blocks(kind, body);
+    let at_picture = blocks
+        .iter()
+        .position(|b| b.to_string().contains(b64))
+        .unwrap_or_else(|| {
+            panic!(
+                "{kind:?}: no picture in the last message ({} blocks)",
+                blocks.len()
+            )
+        });
+    let keys: Vec<String> = blocks[at_picture]
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    assert!(
+        blocks[at_picture] == picture_block(kind, b64),
+        "{kind:?}: the picture block has the keys {keys:?}"
+    );
+    let at_words = blocks
+        .iter()
+        .position(|b| b.to_string().contains(words))
+        .unwrap_or_else(|| panic!("{kind:?}: the words are not in the picture's message"));
+    assert!(
+        at_words < at_picture,
+        "{kind:?}: the picture comes after the words"
+    );
+}
+
+/// SC-M8-02: a question with a picture sends the picture in the user's
+/// message on every wire format (through the session for the four scripted
+/// ones, through Converse's request builder for Amazon Bedrock); the
+/// transcript counts it; more than ten pictures are refused before anything
+/// is sent.
+#[test]
+fn ask_with_image_sends_an_image_part_in_every_format() {
+    let (png, b64) = test_png(40, 30);
+    let picture = assistant::pictures::Picture::from_bytes("fixture.png", &png).unwrap();
+    let words = "What is in this picture?";
+    let mut history = Vec::new();
+    for kind in SCRIPTED_KINDS {
+        // GIVEN a provider of this kind.
+        let (ai, p) = setup_kind(kind);
+        let t = Scripted::ok(vec![turn_in(kind, "A blue and grey rectangle.", &[])]);
+        let mut app = AppAutomation::new(AppState::demo());
+        let mut s = session(&ai, &p, &t);
+        // WHEN the user asks with the picture.
+        s.send_with(&mut app, words, vec![picture.part()]).unwrap();
+        until_still(&mut s);
+        // THEN the request's user message holds the words, then the picture.
+        let seen = t.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{kind:?}");
+        check_picture_sent(kind, &seen[0], words, &b64);
+        assert_eq!(
+            s.chat.transcript.first(),
+            Some(&assistant::Shown::User {
+                text: words.to_owned(),
+                images: 1
+            }),
+            "{kind:?}"
+        );
+        assert!(assistant::markdown(&s.chat).contains("[1 picture]"));
+        if kind == Kind::Anthropic {
+            // The user's message (the answer came after it).
+            history = s.chat.history[..1].to_vec();
+        }
+    }
+    // Amazon Bedrock (Converse): the same history through its request
+    // builder (a session would need an AWS sign-in).
+    let bedrock = ai_core::providers::presets()
+        .into_iter()
+        .map(|x| x.provider)
+        .find(|x| x.kind == Kind::BedrockConverse)
+        .unwrap();
+    let req = ai_core::providers::request(
+        &bedrock,
+        &ai_core::ChatRequest {
+            model: &bedrock.model,
+            system: "",
+            messages: &history,
+            tools: &[],
+            max_output: 256,
+            effort: None,
+        },
+    );
+    let body: Value = serde_json::from_slice(&req.body).unwrap();
+    check_picture_sent(Kind::BedrockConverse, &body, words, &b64);
+    // Eleven pictures: refused, nothing sent, nothing kept.
+    let (ai, p) = setup();
+    let t = Scripted::ok(vec![]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &p, &t);
+    let many = vec![picture.part(); 11];
+    let e = s.send_with(&mut app, words, many).unwrap_err();
+    assert!(e.starts_with("at most 10 pictures"), "{e}");
+    assert!(s.chat.history.is_empty() && s.chat.transcript.is_empty());
+    assert!(t.seen.lock().unwrap().is_empty());
+    // Without the window, `ai.ask` refuses attached=true and reads images=
+    // only once the assistant is on.
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    let mut run = |line: &str| {
+        let mut ctx = openstation_app::api::Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        openstation_app::api::run(&mut ctx, &openstation_app::api::Call::parse(line).unwrap())
+    };
+    assert!(run("ai.ask text=hi images=\"no such file.png\"").is_err());
+    run("ai.enable").unwrap();
+    let e = run("ai.ask text=hi attached=true").unwrap_err();
+    assert!(e.message.contains("images="), "{}", e.message);
+    let e = run("ai.ask text=hi images=\"no such file.png\"").unwrap_err();
+    assert!(
+        e.message.starts_with("no such file.png: cannot be read"),
+        "{}",
+        e.message
+    );
+}
+
+/// SC-M8-02, in the window: a picture dropped on the window is attached in
+/// the Assistant panel and goes with the next question (Enter in the
+/// input); the Command line shows `attached=true`, never the picture; the
+/// transcript shows "[1 picture]". A picture file named by `ai.ask
+/// images=` goes too; when that question is declined, its picture comes
+/// back attached. A file over the size limit is not attached.
+#[test]
+fn a_dropped_picture_goes_with_the_question() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    use openstation_app::ui::testkit::Headless;
+    let dir = scratch("dropped-picture");
+    let (png, b64) = test_png(40, 30);
+    let path = dir.join("fixture.png");
+    std::fs::write(&path, &png).unwrap();
+    let label = format!(
+        "fixture.png, 40 x 30, {}",
+        assistant::pictures::shown_size(png.len())
+    );
+    // GIVEN the window with a scripted provider and the assistant on.
+    let t = Scripted::ok(vec![
+        turn("A blue and grey rectangle.", None),
+        turn_refused("", None, Some("cyber")),
+    ]);
+    let mut h = window_with(&t, None);
+    h.run("ai.enable").unwrap();
+    h.run("ai.chat.new").unwrap();
+    h.frames(2);
+    // WHEN the picture is dropped on the window.
+    h.drop_files(std::slice::from_ref(&path));
+    h.frames(2);
+    // THEN it waits in the panel for the next message, as a chip.
+    assert_eq!(h.assistant_attached(), std::slice::from_ref(&label));
+    assert!(
+        h.texts().contains(&format!("{label} ×")),
+        "the chip is not drawn"
+    );
+    assert_eq!(h.status(), fill(tw(W::AssistPictureAdded), &[&label]));
+    // WHEN the user types the question and presses Enter.
+    assert!(h.type_into(
+        Headless::assistant_input_field(),
+        "What is in this picture?"
+    ));
+    settle(&mut h);
+    // THEN the request carries the words and the picture, and the panel
+    // let go of it.
+    let seen = t.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    check_picture_sent(Kind::Anthropic, &seen[0], "What is in this picture?", &b64);
+    assert!(h.assistant_attached().is_empty());
+    let commands = h.console_commands();
+    assert!(
+        commands
+            .iter()
+            .any(|c| c == "ai.ask text=\"What is in this picture?\" attached=true"),
+        "{commands:?}"
+    );
+    assert!(commands.iter().all(|c| !c.contains(&b64[..24])));
+    assert!(h.texts().iter().any(|x| x == "[1 picture]"));
+    // WHEN a picture file goes by `ai.ask images=` and the model declines.
+    h.run(&format!(
+        "ai.ask text=\"And this one?\" images=\"{}\"",
+        path.display()
+    ))
+    .unwrap();
+    settle(&mut h);
+    let seen = t.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    check_picture_sent(Kind::Anthropic, &seen[1], "And this one?", &b64);
+    // THEN its picture comes back attached, with the words, to try again.
+    let back = fill(tw(W::AssistPictureName), &["1"]);
+    assert_eq!(
+        h.assistant_attached(),
+        [format!(
+            "{back}, 40 x 30, {}",
+            assistant::pictures::shown_size(png.len())
+        )]
+    );
+    // A file over 3.75 MB is not attached; the status says why.
+    let big = dir.join("big.png");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(assistant::pictures::MAX_BYTES as u64 + 1)
+        .unwrap();
+    h.drop_files(std::slice::from_ref(&big));
+    h.frames(1);
+    assert_eq!(h.assistant_attached().len(), 1);
+    assert!(
+        h.status()
+            .starts_with("big.png: 3750001 bytes is more than the 3750000 bytes"),
+        "{}",
+        h.status()
+    );
+    // Without anything attached, attached=true is refused.
+    let mut h2 = window_with(&Scripted::ok(vec![]), None);
+    h2.run("ai.enable").unwrap();
+    let e = h2.run("ai.ask text=hi attached=true").unwrap_err();
+    assert_eq!(e.message, tw(W::AssistAttachedNone));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-M8-02, in the window: the panel's 3D view button and the `view` tool
+/// share the window's one picture of the 3D view. The button is refused
+/// while the tool's picture waits for its frames (the tool keeps its
+/// answer); a tool's picture that takes the button's place says so in the
+/// status bar instead of leaving it on "taking a picture".
+#[test]
+fn the_view_button_never_takes_a_tool_pictures_place() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    use std::sync::mpsc::TryRecvError;
+    // GIVEN the window, and the `view` tool waiting for its frames.
+    let mut h = window_with(&Scripted::ok(vec![]), None);
+    h.run("ai.enable").unwrap();
+    let tool = h.tool_call("view", mcp::Map::new());
+    // WHEN the user presses the panel's 3D view button.
+    h.attach_view_picture();
+    // THEN it is refused, and the tool's answer is still to come.
+    assert_eq!(h.status(), tw(W::AssistViewBusy));
+    assert!(matches!(tool.try_recv(), Err(TryRecvError::Empty)));
+    // GIVEN the button's picture waiting; WHEN the tool asks for one.
+    let mut h = window_with(&Scripted::ok(vec![]), None);
+    h.run("ai.enable").unwrap();
+    h.attach_view_picture();
+    assert_eq!(h.status(), tw(W::AssistViewTaking));
+    let _tool = h.tool_call("view", mcp::Map::new());
+    h.frames(1);
+    // THEN the status bar says the button's picture will not come.
+    assert_eq!(
+        h.status(),
+        fill(tw(W::AssistViewFailed), &[tw(W::AssistViewLost)])
+    );
+    assert!(h.assistant_attached().is_empty());
+}
+
+/// SC-M8-02, in the window: a 200-line answer is laid out as Markdown once;
+/// the frames after it lay out nothing again. Prints what such a frame of
+/// the whole window costs here (a debug build, the window without a GPU).
+#[test]
+#[allow(clippy::print_stdout)]
+fn a_long_markdown_answer_is_laid_out_once() {
+    // GIVEN an answer of 200 lines: a heading, 120 list items, a 60-line
+    // RAPID block and paragraphs.
+    let mut answer = String::from("# Report of the reach check\n\n");
+    for i in 0..120 {
+        answer.push_str(&format!(
+            "- Target_{i}: in reach, **clear** of the wrist, `z5`\n"
+        ));
+    }
+    answer.push_str("\n```rapid\nMODULE Report\n");
+    for i in 0..56 {
+        answer.push_str(&format!("  MoveL Target_{i}, v200, z5, tool0;\n"));
+    }
+    answer.push_str("ENDMODULE\n```\n\n");
+    for i in 0..12 {
+        answer.push_str(&format!("Paragraph {i} of the summary, one line.\n\n"));
+    }
+    assert!(answer.lines().count() >= 200, "{}", answer.lines().count());
+    let t = Scripted::ok(vec![turn(&answer, None)]);
+    let mut h = window_with(&t, None);
+    h.run("ai.enable").unwrap();
+    h.run("ai.chat.new").unwrap();
+    h.frames(3);
+    // What a frame costs with the panel's chat still empty, to compare.
+    let frames = 60;
+    let started = std::time::Instant::now();
+    h.frames(frames);
+    let empty_frame = started.elapsed() / frames as u32;
+    h.run("ai.ask text=\"Report the reach\"").unwrap();
+    settle(&mut h);
+    // THEN its end is on screen as Markdown: the last paragraph.
+    let texts = h.texts();
+    assert!(
+        texts
+            .iter()
+            .any(|x| x == "Paragraph 11 of the summary, one line.")
+    );
+    // WHEN frames go by with it on screen, nothing is laid out again.
+    let laid = h.assistant_markdown_layouts();
+    assert!(laid >= 1);
+    let started = std::time::Instant::now();
+    h.frames(frames);
+    let per_frame = started.elapsed() / frames as u32;
+    assert_eq!(
+        h.assistant_markdown_layouts(),
+        laid,
+        "frames with the answer on screen laid it out again"
+    );
+    println!(
+        "a window frame with a 200-line answer on screen: {:.2} ms; with the chat empty: {:.2} ms \
+         (means of {frames} frames, no layout)",
+        per_frame.as_secs_f64() * 1000.0,
+        empty_frame.as_secs_f64() * 1000.0
+    );
+    // In a window tall enough for all of it: the heading and the list's
+    // markers are drawn too; a new width lays it out once more, then not
+    // again.
+    h.set_size(eframe::egui::vec2(1280.0, 9000.0));
+    h.frames(3);
+    let texts = h.texts();
+    assert!(texts.iter().any(|x| x == "Report of the reach check"));
+    assert!(texts.iter().filter(|x| *x == "•").count() >= 100);
+    assert!(texts.iter().any(|x| x.starts_with("MODULE Report\n")));
+    let laid = h.assistant_markdown_layouts();
+    h.frames(10);
+    assert_eq!(h.assistant_markdown_layouts(), laid);
 }
 
 /// The rows `ai.fallback provider=<id>` lists.

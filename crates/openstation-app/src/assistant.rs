@@ -28,6 +28,7 @@ use mcp::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+pub mod pictures;
 mod session;
 pub use session::{CLIENT, Live, MAX_TURNS, Phase, Session, Step, Wake, run_tool_headless};
 
@@ -752,7 +753,13 @@ impl TurnMeta {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shown {
     /// The user's message.
-    User(String),
+    User {
+        /// What they wrote.
+        text: String,
+        /// How many pictures went with it (the transcript keeps the count;
+        /// the pictures themselves are in the history only).
+        images: usize,
+    },
     /// The assistant's text (and its thinking summary).
     Assistant {
         /// What it said.
@@ -786,9 +793,24 @@ pub enum Shown {
 }
 
 impl Shown {
+    /// The user's words with no picture.
+    #[must_use]
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User {
+            text: text.into(),
+            images: 0,
+        }
+    }
+
     fn to_json(&self) -> Value {
         match self {
-            Self::User(t) => json!({"user": t}),
+            Self::User { text, images } => {
+                let mut v = json!({ "user": text });
+                if *images > 0 {
+                    v["images"] = json!(images);
+                }
+                v
+            }
             Self::Assistant {
                 text,
                 thinking,
@@ -814,7 +836,14 @@ impl Shown {
     fn from_json(v: &Value) -> Option<Self> {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         if let Some(t) = s("user") {
-            return Some(Self::User(t));
+            return Some(Self::User {
+                text: t,
+                images: v
+                    .get("images")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
+            });
         }
         if let Some(t) = s("assistant") {
             return Some(Self::Assistant {
@@ -1748,7 +1777,9 @@ pub fn summary_request(chat: &Chat, focus: Option<&str>) -> Vec<Message> {
             continue;
         }
         match t {
-            Shown::User(x) => s.push_str(&format!("User: {x}\n")),
+            Shown::User { text, images } => {
+                s.push_str(&format!("User: {text}{}\n", pictures_note(*images)));
+            }
             Shown::Assistant { text, .. } if !text.is_empty() => {
                 s.push_str(&format!("Assistant: {text}\n"))
             }
@@ -1806,8 +1837,8 @@ pub fn last_turns(chat: &Chat, users: usize, max_chars: usize) -> String {
             continue;
         }
         match t {
-            Shown::User(x) => {
-                out.push(format!("User: {}", x.trim()));
+            Shown::User { text, images } => {
+                out.push(format!("User: {}{}", text.trim(), pictures_note(*images)));
                 seen += 1;
                 if seen >= users {
                     break;
@@ -2067,9 +2098,39 @@ pub fn ask_headless(
     max_turns: usize,
     on_event: &mut dyn FnMut(&ai_core::Event),
 ) -> Result<Chat, String> {
+    ask_headless_with(
+        app,
+        ai,
+        transport,
+        p,
+        text,
+        Vec::new(),
+        mode,
+        max_turns,
+        on_event,
+    )
+}
+
+/// [`ask_headless`] with pictures going with the words (`ai.ask images=`;
+/// each a [`Part::Image`], see [`pictures::Picture::part`]).
+///
+/// # Errors
+/// As [`ask_headless`], and more pictures than one message takes.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_headless_with(
+    app: &mut crate::hook::AppAutomation,
+    ai: &AiSettings,
+    transport: std::sync::Arc<dyn ai_core::http::Transport>,
+    p: &Provider,
+    text: &str,
+    images: Vec<Part>,
+    mode: crate::settings::PermissionMode,
+    max_turns: usize,
+    on_event: &mut dyn FnMut(&ai_core::Event),
+) -> Result<Chat, String> {
     let mut s = Session::new(ai, p.clone(), transport, std::sync::Arc::new(|| {}));
     s.max_turns = u32::try_from(max_turns.max(1)).unwrap_or(u32::MAX);
-    s.send(app, text)?;
+    s.send_with(app, text, images)?;
     loop {
         match s.poll(true, on_event) {
             Step::Tools(calls) => {
@@ -2181,7 +2242,9 @@ fn markdown_raw(chat: &Chat) -> String {
     }
     for t in &chat.transcript {
         match t {
-            Shown::User(x) => s.push_str(&format!("**You:** {x}\n\n")),
+            Shown::User { text, images } => {
+                s.push_str(&format!("**You:** {text}{}\n\n", pictures_note(*images)));
+            }
             Shown::Assistant { text, meta, .. } => {
                 if !text.trim().is_empty() {
                     s.push_str(&format!("**Assistant:** {text}\n\n"));
@@ -2207,6 +2270,17 @@ fn markdown_raw(chat: &Chat) -> String {
         }
     }
     s
+}
+
+/// What the summary, the export and the last turns say of the pictures that
+/// went with a message: ` [2 pictures]`, nothing when none did.
+#[must_use]
+pub fn pictures_note(images: usize) -> String {
+    match images {
+        0 => String::new(),
+        1 => " [1 picture]".to_owned(),
+        n => format!(" [{n} pictures]"),
+    }
 }
 
 /// The first message of a chat: the request, and the station as it is.
@@ -2378,7 +2452,7 @@ mod tests {
         chat.history
             .push(Message::user(format!("my key is {planted}")));
         chat.transcript
-            .push(Shown::User(format!("my key is {planted}")));
+            .push(Shown::user(format!("my key is {planted}")));
         chat.transcript.push(Shown::Assistant {
             text: format!("I will not repeat {planted}."),
             thinking: planted.to_owned(),
@@ -2421,8 +2495,7 @@ mod tests {
         assert!(tool_call(COMMAND_TOOL, &json!({"text": "x=1"})).is_err());
         c.history
             .push(first_message("Put Path_10 on the table", "Table — fixture"));
-        c.transcript
-            .push(Shown::User("Put Path_10 on the table".into()));
+        c.transcript.push(Shown::user("Put Path_10 on the table"));
         let mut turn = Turn::new(
             Message {
                 role: Role::Assistant,
