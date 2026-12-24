@@ -123,3 +123,46 @@ pub fn dictionary() -> Vec<String> {
     out.extend(rw6_catalog().map(|entry| entry.name.to_owned()));
     out
 }
+
+/// Where the cargo-fuzz targets' copy of the dictionary lives, relative to
+/// the crate: `fuzz/dict/rapid.dict`.
+pub const LIBFUZZER_DICT: [&str; 3] = ["fuzz", "dict", "rapid.dict"];
+
+/// [`dictionary`] in libFuzzer's dictionary format, for the cargo-fuzz
+/// targets (`-dict=`, M1-a3): comment lines start with `#`, and each entry
+/// is one quoted line, `\\` for a backslash, `\"` for a quote and `\xAB`
+/// for any other byte (https://llvm.org/docs/LibFuzzer.html, section
+/// "Dictionaries"). Entries are the UTF-8 bytes of each token, in the order
+/// of [`dictionary`], each once. `tests/fuzz_smoke.rs` keeps the committed
+/// file equal to this text.
+pub fn libfuzzer_dictionary() -> String {
+    let mut out = String::from(
+        "# libFuzzer dictionary of the cargo-fuzz targets of rapid-core (M1-a3).\n\
+         # Generated from crates/rapid-core/tests/fuzz/dict.rs; do not edit by hand.\n\
+         # Regenerate: OPENSTATION_BLESS=1 cargo test -p rapid-core --test fuzz_smoke \
+         dict_file_matches_the_dictionary\n",
+    );
+    let mut seen = std::collections::HashSet::new();
+    for token in dictionary() {
+        if seen.insert(token.clone()) {
+            out.push_str(&libfuzzer_entry(&token));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// One dictionary entry: `token`'s UTF-8 bytes, quoted and escaped.
+pub fn libfuzzer_entry(token: &str) -> String {
+    let mut out = String::from("\"");
+    for &b in token.as_bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7E => out.push(char::from(b)),
+            _ => out.push_str(&format!("\\x{b:02X}")),
+        }
+    }
+    out.push('"');
+    out
+}

@@ -1,0 +1,6 @@
+# What cargo-fuzz and libFuzzer write. Cargo.lock is kept: it pins this
+# workspace's dependencies for the nightly job.
+/corpus/
+/artifacts/
+/coverage/
+/target/

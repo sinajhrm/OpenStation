@@ -1,0 +1,58 @@
+# cargo-fuzz targets for rapid-core's lexer and parser (M1-a3).
+#
+# Built and run only in nightly CI (.github/workflows/nightly.yml, job
+# `fuzz`): cargo-fuzz needs the nightly compiler and libfuzzer-sys compiles
+# libFuzzer's C++ sources. libfuzzer-sys is licensed
+# "(MIT OR Apache-2.0) AND NCSA"; the user accepted it for fuzz targets that
+# run only in CI (docs/decisions.md, "User decisions on the plan", item 4).
+# This package is never shipped. How to run it: README.md beside this file.
+[package]
+name = "rapid-core-fuzz"
+version = "0.0.0"
+publish = false
+# The edition of rapid-core: the targets include tests/fuzz/oracle.rs, which
+# is written for it.
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rapid-core = { path = ".." }
+# oracle.rs checks lowered IR with program_ir::validate (invariant I5).
+program-ir = { path = "../../program-ir" }
+
+# Its own workspace: the root workspace (members = ["crates/*"]) does not
+# reach this folder, so `cargo build/test/clippy --workspace` and
+# `cargo fmt --all` at the root never touch it, and libfuzzer-sys stays out
+# of the root Cargo.lock. This folder has its own Cargo.lock.
+[workspace]
+members = ["."]
+
+# Line tables in the fuzz build, so a crash's stack trace names files and
+# lines.
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "lex"
+path = "fuzz_targets/lex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false

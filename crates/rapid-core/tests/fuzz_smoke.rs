@@ -11,8 +11,10 @@
     clippy::print_stdout
 )]
 
+mod common;
 mod fuzz;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -242,6 +244,128 @@ fn oracle_accepts_every_corpus_file() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+/// The cargo-fuzz targets `lex` and `parse` check parts of what `roundtrip`
+/// checks (`run_lex`, `run_parse`, `run_one`): on every corpus file and
+/// target the parts agree with the whole, and `run_lex` says "lexes clean"
+/// exactly when the corpus helper does.
+#[test]
+fn oracle_stages_are_parts_of_the_whole() {
+    let t = targets();
+    let mut runs = 0;
+    for seed in seeds::load().unwrap() {
+        for tag in 0..TARGETS {
+            let target = t.get(tag);
+            let clean = oracle::run_lex(&seed.text, target)
+                .unwrap_or_else(|f| panic!("{} lex: {f}", seed.name));
+            assert_eq!(
+                clean,
+                common::lexes_clean(&seed.text, target),
+                "{} (target {tag})",
+                seed.name
+            );
+            let front = oracle::run_parse(&seed.text, target)
+                .unwrap_or_else(|f| panic!("{} parse: {f}", seed.name));
+            let whole = oracle::run_one(&seed.text, target)
+                .unwrap_or_else(|f| panic!("{} round trip: {f}", seed.name));
+            assert_eq!(front, whole, "{} (target {tag})", seed.name);
+            runs += 1;
+        }
+    }
+    assert!(runs >= 330, "only {runs} runs");
+    // A lexical error is reported as such, not as a failure.
+    assert_eq!(oracle::run_lex("x := \"open;\n", None), Ok(false));
+    assert_eq!(oracle::run_lex("x := 1;\n", t.get(1)), Ok(true));
+}
+
+/// The committed dictionary of the cargo-fuzz targets
+/// (`fuzz/dict/rapid.dict`) is the fuzzer's dictionary in libFuzzer's
+/// format; `OPENSTATION_BLESS=1` rewrites it after `dict.rs` changes.
+#[test]
+fn dict_file_matches_the_dictionary() {
+    let path: PathBuf = dict::LIBFUZZER_DICT
+        .iter()
+        .fold(PathBuf::from(env!("CARGO_MANIFEST_DIR")), |p, part| {
+            p.join(part)
+        });
+    common::compare_or_bless(&path, &dict::libfuzzer_dictionary());
+}
+
+/// Read one libFuzzer dictionary line back to its bytes, by the rules of
+/// https://llvm.org/docs/LibFuzzer.html "Dictionaries" (`\\`, `\"`, `\xAB`,
+/// an optional `name=` before the quotes); written apart from
+/// `dict::libfuzzer_entry` so that the test checks it.
+fn read_dict_entry(line: &str) -> Option<Vec<u8>> {
+    let quoted = &line[line.find('"')?..];
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => match bytes.get(i + 1)? {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'x' => {
+                    let hex = inner.get(i + 2..i + 4)?;
+                    out.push(u8::from_str_radix(hex, 16).ok()?);
+                    i += 4;
+                }
+                _ => return None,
+            },
+            // An unescaped quote would end the entry early.
+            b'"' => return None,
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn libfuzzer_entries_read_back() {
+    for (token, want) in [
+        ("MoveL", "\"MoveL\""),
+        ("\"a\"\"b\"", "\"\\\"a\\\"\\\"b\\\"\""),
+        ("\"\\\\\"", "\"\\\"\\\\\\\\\\\"\""),
+        ("\r\n", "\"\\x0D\\x0A\""),
+        ("\0", "\"\\x00\""),
+        ("\u{e9}", "\"\\xC3\\xA9\""),
+        ("\t", "\"\\x09\""),
+        ("~", "\"~\""),
+    ] {
+        assert_eq!(dict::libfuzzer_entry(token), want, "{token:?}");
+    }
+    // Every entry of the generated file reads back to a dictionary token,
+    // each token appears once, and nothing else is in the file.
+    let text = dict::libfuzzer_dictionary();
+    let tokens = dict::dictionary();
+    let mut read = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let bytes = read_dict_entry(line).unwrap_or_else(|| panic!("unreadable line {line:?}"));
+        let token = String::from_utf8(bytes).unwrap();
+        assert!(
+            tokens.contains(&token),
+            "{token:?} is not in the dictionary"
+        );
+        assert!(!read.contains(&token), "{token:?} appears twice");
+        read.push(token);
+    }
+    for token in &tokens {
+        assert!(read.contains(token), "{token:?} is missing from the file");
+    }
 }
 
 #[test]

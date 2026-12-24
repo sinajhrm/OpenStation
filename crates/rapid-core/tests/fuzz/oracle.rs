@@ -29,7 +29,11 @@
 //! the "internal parser failure" diagnostic, which I3 reports.
 //!
 //! This file uses only `rapid-core`, `program-ir` and the standard library,
-//! so a cargo-fuzz target can include it on its own (M1-a3).
+//! so the cargo-fuzz targets in `crates/rapid-core/fuzz/` include it on its
+//! own (M1-a3): `lex` checks [`run_lex`] (I1), `parse` [`run_parse`] (I1 to
+//! I3 and I5), `roundtrip` [`run_one`] (all six). Keep it that way: those
+//! targets are built only in nightly CI, so a new dependency here breaks
+//! them where no local build sees it.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -192,22 +196,73 @@ pub fn target_name(target: Option<&Target>) -> String {
 /// # Errors
 /// The first invariant that does not hold.
 pub fn run_one(text: &str, target: Option<&Target>) -> Result<Novelty, Failure> {
+    let front = front_end(text, target)?;
+    let in_target = |f: Failure| with_target(f, target);
+
+    // I4: the round-trip property.
+    let formatted = format(text, target);
+    round_trip(&formatted, front.lex_clean, &front.parsed, target).map_err(in_target)?;
+
+    // I6: the task merge returns and maps back to the input.
+    check_merge(text).map_err(in_target)?;
+
+    Ok(front.novelty)
+}
+
+/// I1 alone, the lexer (the cargo-fuzz target `lex`): the tokens of `text`
+/// for `target` tile it. Returns whether the text lexes clean.
+///
+/// # Errors
+/// The I1 failure.
+pub fn run_lex(text: &str, target: Option<&Target>) -> Result<bool, Failure> {
+    let tokens = lex_for(text, target);
+    check_tiling(text, &tokens).map_err(|f| with_target(f, target))?;
+    Ok(!tokens.iter().any(|t| matches!(t.kind, TokenKind::Error(_))))
+}
+
+/// I1, I2, I3 and I5, the front end (the cargo-fuzz target `parse`): lex,
+/// parse, check and lower `text` for `target`, without the formatter and the
+/// task merge that [`run_one`] adds.
+///
+/// # Errors
+/// The first invariant that does not hold.
+pub fn run_parse(text: &str, target: Option<&Target>) -> Result<Novelty, Failure> {
+    front_end(text, target).map(|front| front.novelty)
+}
+
+/// What the front end leaves for the round trip.
+struct FrontEnd {
+    novelty: Novelty,
+    lex_clean: bool,
+    parsed: ParseOutcome,
+}
+
+/// `f` with the target named first in its detail.
+fn with_target(mut f: Failure, target: Option<&Target>) -> Failure {
     let for_target = target_name(target);
-    let in_target = |mut f: Failure| {
-        if f.detail.is_empty() {
-            f.detail = format!("target: {for_target}");
-        } else {
-            f.detail = format!("target: {for_target}\n{}", f.detail);
-        }
-        f
-    };
+    if f.detail.is_empty() {
+        f.detail = format!("target: {for_target}");
+    } else {
+        f.detail = format!("target: {for_target}\n{}", f.detail);
+    }
+    f
+}
+
+fn lex_for(text: &str, target: Option<&Target>) -> Vec<Token> {
+    match target {
+        Some(t) => lex_with(text, t.reserved_words()),
+        None => lex(text),
+    }
+}
+
+/// I1, I2, I3 and I5 for [`run_one`] and [`run_parse`].
+fn front_end(text: &str, target: Option<&Target>) -> Result<FrontEnd, Failure> {
+    let for_target = target_name(target);
+    let in_target = |f: Failure| with_target(f, target);
     let mut features = Vec::new();
 
     // I1: the lexer is total and lossless.
-    let tokens = match target {
-        Some(t) => lex_with(text, t.reserved_words()),
-        None => lex(text),
-    };
+    let tokens = lex_for(text, target);
     check_tiling(text, &tokens).map_err(in_target)?;
     let lex_clean = !tokens.iter().any(|t| matches!(t.kind, TokenKind::Error(_)));
     let first_kind = tokens
@@ -261,14 +316,11 @@ pub fn run_one(text: &str, target: Option<&Target>) -> Result<Novelty, Failure> 
     }
     features.push(format!("outcome:{outcome}"));
 
-    // I4: the round-trip property.
-    let formatted = format(text, target);
-    round_trip(&formatted, lex_clean, &parsed, target).map_err(in_target)?;
-
-    // I6: the task merge returns and maps back to the input.
-    check_merge(text).map_err(in_target)?;
-
-    Ok(Novelty { features })
+    Ok(FrontEnd {
+        novelty: Novelty { features },
+        lex_clean,
+        parsed,
+    })
 }
 
 /// I1: `tokens` tile `text`.
@@ -400,10 +452,7 @@ pub fn check_round_trip(
     formatted: &str,
     target: Option<&Target>,
 ) -> Result<(), Failure> {
-    let tokens = match target {
-        Some(t) => lex_with(source, t.reserved_words()),
-        None => lex(source),
-    };
+    let tokens = lex_for(source, target);
     let lex_clean = !tokens.iter().any(|t| matches!(t.kind, TokenKind::Error(_)));
     round_trip(formatted, lex_clean, &parse(source, target), target)
 }
