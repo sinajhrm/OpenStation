@@ -25,9 +25,11 @@
 //! digital I/O with an ordered trace, WaitTime, and motion (MoveAbsJ, MoveJ,
 //! MoveL via `kine`) sampled into a joint trajectory on a deterministic
 //! virtual clock. Predefined system data (vN/zN/fine/tool0/wobj0) comes from
-//! [`sysdata`]. Honest v1 boundaries (logged or hard errors, never silent):
-//! zones run as stop points (A18), no acceleration model (A15), `MoveC`,
-//! stationary tools, scripted inputs and interrupts are "not yet" errors.
+//! [`sysdata`]. Honest v1 boundaries (logged or hard errors, never silent)
+//! are listed in the module comment of [`exec`]: among them, a zone between
+//! a joint move and a linear or circular move runs as a stop point (what is
+//! left of A18), and stationary tools, scripted inputs and interrupts are
+//! "not yet" errors.
 
 pub mod exec;
 pub mod inspect;

@@ -37,8 +37,9 @@
 //! [`ik`]: closed-form inverse kinematics (8 branches), RAPID `confdata`,
 //! singularity reporting, seed-nearest selection with axis-4/6 turns, and
 //! whole-turn shifts for axes whose working range goes beyond ±180°.
-//! [`motion`]: synchronized joint moves and single-line TCP moves with
-//! trapezoidal speed profiles.
+//! [`motion`]: synchronized joint moves, chains of joint moves with fly-by
+//! points rounded in the joints (assumption A-M3-12), and single-line TCP
+//! moves, with trapezoidal speed profiles.
 //! [`path`]: multi-segment TCP paths — lines, MoveC arcs, fly-by corner
 //! zones with their reorientation zones — time-parameterized with
 //! trapezoidal profiles (assumptions A24–A26, A-M3-1 to A-M3-3 and

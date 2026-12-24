@@ -24,6 +24,15 @@
 //! Consecutive zoned cartesian moves are queued and planned as one
 //! blended path; any instruction with an observable effect (I/O, waits,
 //! logs, joint moves, program end) flushes the queue first.
+//! Joint moves have a queue of their own: a `MoveJ` / `MoveAbsJ` with a
+//! zone waits for the next instruction, and when that is another joint
+//! move the two are rounded into each other at the point (the corner
+//! starts where the TCP enters the `pzone_tcp` sphere; its shape in the
+//! joints is OpenStation's model, A-M3-12, see `kine::motion`). A stop
+//! point, a linear or circular move, an instruction with an observable
+//! effect or the end of the program plays the queue. A zone between a
+//! joint move and a linear or circular move is not blended: it runs as a
+//! stop point, and the log says so once.
 //! Where an axis would exceed its speed limit, a corner is tight or the
 //! tool turns sharply, the path slows down on that stretch only; a move
 //! an axis limit held back says so in its log line ("held back by joint
@@ -53,9 +62,12 @@
 //! the zone data (3HAC050917-001 rev AC, MoveL p. 463).
 //!
 //! v1 boundaries, all reported honestly in the log or as errors (see
-//! `docs/decisions.md` A15, A18–A28, A22, A23): zones on *joint* moves
-//! still run as stop points (A18, narrowed); speeddata caps joint moves
-//! via the TCP chord (A20); logic between zoned moves synchronizes with
+//! `docs/decisions.md` A15, A18–A28, A22, A23): a zone between a joint
+//! move and a linear or circular move runs as a stop point (what is left
+//! of A18; zones between two joint moves and between cartesian moves are
+//! blended); speeddata caps joint moves via the TCP chord (A20), so a
+//! zone between two joint moves that the speed data paces changes the
+//! path and not the time; logic between zoned moves synchronizes with
 //! the path instead of prefetching ahead of it (A28); a `MoveJ` goes to
 //! its programmed configuration, but linear and circular moves are not
 //! supervised for theirs (`ConfL` changes nothing); by-reference
@@ -68,7 +80,7 @@ use std::collections::HashMap;
 
 use glam::DVec3;
 use kine::model::RobotModel;
-use kine::motion::JointMove;
+use kine::motion::{self, JointLeg};
 use kine::path::{self, ArcFlags, PathError, PathOptions, Segment};
 use kine::{fk, ik};
 use program_ir::ir::{
@@ -321,10 +333,10 @@ pub fn execute(module: &ModuleIr, robot: &RobotModel, opts: &ExecOptions) -> Run
             span,
         }),
     };
-    if !engine.pending.is_empty() {
+    let queued = engine.pending.len() + engine.pending_joints.len();
+    if queued > 0 {
         engine.log.push(format!(
-            "note: {} queued move(s) were not executed because the run ended first",
-            engine.pending.len()
+            "note: {queued} queued move(s) were not executed because the run ended first"
         ));
     }
     if let Some(e) = &error {
@@ -479,6 +491,26 @@ struct QueuedMove {
     sing: SingMode,
 }
 
+/// A joint move waiting in the joint queue (fly-by between joint moves).
+struct QueuedJoint {
+    /// Where it goes and how: target joints, speed override, acceleration
+    /// setting, zone radius and the least time it is to take.
+    leg: JointLeg,
+    /// "MoveJ" or "MoveAbsJ", for the log.
+    label: &'static str,
+    name: String,
+    /// The whole instruction, for the execution marks.
+    span: Span,
+    /// The tool of this move (the TCP frame in the flange frame). A
+    /// chain must share one: a zone is measured at its TCP.
+    tframe: Pose,
+}
+
+/// The log note for a zone between a joint move and a linear or circular
+/// move.
+const MIXED_CORNER_NOTE: &str = "a zone between a joint move and a linear or circular move runs \
+                                 as a stop point (OpenStation does not blend mixed corners)";
+
 /// What sets the time of a joint move, beyond the axis limits.
 #[derive(Clone, Copy)]
 enum JointPace {
@@ -591,6 +623,10 @@ struct Engine<'a> {
     tcp_trace: Vec<TcpSample>,
     /// Queued zoned cartesian moves, blended into one path on flush.
     pending: Vec<QueuedMove>,
+    /// Queued zoned joint moves, planned as one chain on flush. At most
+    /// one of the two queues holds moves at any time: a move of the other
+    /// kind plays the queue first.
+    pending_joints: Vec<QueuedJoint>,
     /// The motion settings in force; the defaults when a run starts.
     settings: MotionSettings,
     instructions: u64,
@@ -622,6 +658,7 @@ impl<'a> Engine<'a> {
                 pos: fk::flange_pose(robot, &opts.start_joints).translation,
             }],
             pending: Vec::new(),
+            pending_joints: Vec::new(),
             settings: MotionSettings::default(),
             instructions: 0,
             warned: Vec::new(),
@@ -1578,7 +1615,9 @@ impl Engine<'_> {
     // (docs/decisions.md).
     fn solve_keeping_the_arm(&mut self, flange: &Pose) -> Result<Option<[f64; 6]>, ik::IkError> {
         const ARM_BITS: i32 = 0b110;
-        let seed = self.joints;
+        // The axes the move starts from: the end of the joint move queued
+        // before it, if one is waiting.
+        let seed = self.joint_queue_end();
         let Some(current) = ik::conf_data(self.robot, &seed) else {
             // A robot family without configuration numbering: nearest.
             return Ok(ik::nearest_to_seed(self.robot, flange, &seed)?.map(|s| s.joints));
@@ -1745,9 +1784,11 @@ impl Engine<'_> {
         // A timed move takes at least its time, so one that cannot end
         // inside the run's time limit is refused here, before a path that
         // long is planned and sampled (a time of days would otherwise be
-        // sampled in full first and only then run into the limit).
+        // sampled in full first and only then run into the limit). Joint
+        // moves that wait in the queue come before it and take at least
+        // their own times.
         if let Some(t) = timed
-            && self.clock + t > self.opts.max_virtual_s
+            && self.clock + self.queued_joint_time() + t > self.opts.max_virtual_s
         {
             return Err(fatal(
                 format!(
@@ -1783,98 +1824,65 @@ impl Engine<'_> {
         let target_name = expr_display_name(&m.target, self.module);
 
         match m.kind {
-            MotionKind::JointAbsolute => {
-                self.flush_motion()?;
-                let tv = self.eval(&m.target, frame, depth)?;
-                let deg = value::decode_jointtarget(&tv)
-                    .map_err(|e| fatal(format!("target: {e}"), m.target.span()))?;
-                let mut to = [0.0; 6];
-                for (i, d) in deg.iter().enumerate() {
-                    let rad = d.to_radians();
-                    if !self.robot.limits[i].contains(rad) {
-                        return Err(fatal(
-                            format!(
-                                "{target_name}: axis {} at {}° is outside its working range",
-                                i + 1,
-                                fmt_num(*d)
-                            ),
-                            m.target.span(),
-                        ));
-                    }
-                    to[i] = rad;
+            MotionKind::JointAbsolute | MotionKind::Joint => {
+                // A joint move ends a chain of linear and circular moves:
+                // a zone on the last of them is a mixed corner and runs
+                // as a stop point.
+                if self.pending.last().is_some_and(|q| q.seg.zone_mm > 0.0) {
+                    self.warn_once(MIXED_CORNER_NOTE);
                 }
-                if !zone.fine {
-                    self.warn_once("fly-by zones on joint moves run as stop points (A18)");
+                self.flush_cartesian()?;
+                // A chain of joint moves shares one tool (a zone is
+                // measured at its TCP); another tool plays the queue
+                // first, as it does for linear moves.
+                if let Some(last) = self.pending_joints.last()
+                    && !pose_close(&last.tframe, &tool.tframe)
+                {
+                    self.flush_joints()?;
                 }
-                let dur = self.play_joint_move(to, pace, ovr, accel_scale, &tool.tframe, span)?;
-                self.marks.push(ExecMark {
-                    t_start: self.clock - dur,
-                    t_end: self.clock,
-                    span,
-                });
-                self.log.push(format!(
-                    "MoveAbsJ {target_name}: {dur:.3} s (t={:.3} s)",
-                    self.clock
-                ));
-            }
-            MotionKind::Joint => {
-                self.flush_motion()?;
-                let (tcp, robconf) = self.motion_target(&m.target, frame, depth, &wobj)?;
-                let flange = tcp.compose(tool.tframe.inverse());
-                let to = if self.settings.conf_joint {
-                    // A joint move goes to the programmed configuration
-                    // (3HAC050917-001 §3.20); linear and circular moves
-                    // keep the arm's current one along the path.
-                    #[allow(clippy::cast_possible_truncation)]
-                    let want = ik::ConfData {
-                        cf1: robconf[0].round() as i32,
-                        cf4: robconf[1].round() as i32,
-                        cf6: robconf[2].round() as i32,
-                        cfx: robconf[3].round() as i32,
-                    };
-                    let sol = ik::solve_with_conf(self.robot, &flange, &self.joints, want)
-                        .map_err(|e| fatal(format!("{target_name}: {e}"), m.target.span()))?;
-                    let Some((sol, matched)) = sol else {
-                        return Err(self.reach_error(&flange, &target_name, m.target.span()));
-                    };
-                    match matched {
-                        ik::ConfMatch::Exact => {}
-                        ik::ConfMatch::Arm => self.warn_once(
-                            "a MoveJ target's axis-4/axis-6 quadrant could not be matched; \
-                             the arm configuration (cfx, cf1) is as programmed",
-                        ),
-                        ik::ConfMatch::Nearest => self.warn_once(
-                            "a MoveJ target's programmed configuration has no in-limit \
-                             solution in this model; the nearest configuration was used",
-                        ),
-                    }
-                    sol.joints
+                let (to, label) = if matches!(m.kind, MotionKind::JointAbsolute) {
+                    let to = self.jointtarget_joints(&m.target, frame, depth, &target_name)?;
+                    (to, "MoveAbsJ")
                 } else {
-                    // ConfJ \Off: the programmed configuration is not
-                    // used; the arm keeps the one it is in.
-                    let sol = self
-                        .solve_keeping_the_arm(&flange)
-                        .map_err(|e| fatal(format!("{target_name}: {e}"), m.target.span()))?;
-                    let Some(joints) = sol else {
-                        return Err(self.reach_error(&flange, &target_name, m.target.span()));
-                    };
-                    joints
+                    let (tcp, robconf) = self.motion_target(&m.target, frame, depth, &wobj)?;
+                    let flange = tcp.compose(tool.tframe.inverse());
+                    let to =
+                        self.robtarget_joints(&flange, robconf, &target_name, m.target.span())?;
+                    (to, "MoveJ")
                 };
-                if !zone.fine {
-                    self.warn_once("fly-by zones on joint moves run as stop points (A18)");
-                }
-                let dur = self.play_joint_move(to, pace, ovr, accel_scale, &tool.tframe, span)?;
-                self.marks.push(ExecMark {
-                    t_start: self.clock - dur,
-                    t_end: self.clock,
+                // The move starts where the queue ends: at the fly-by
+                // point of the joint move before it, or where the robot
+                // is.
+                let from = self.joint_queue_end();
+                let zone_mm = if zone.fine { 0.0 } else { zone.pzone_tcp };
+                self.pending_joints.push(QueuedJoint {
+                    leg: JointLeg {
+                        to,
+                        speed_scale: ovr,
+                        accel_scale,
+                        zone_mm,
+                        stretch_to: Some(self.joint_move_time(&from, &to, pace)),
+                    },
+                    label,
+                    name: target_name,
                     span,
+                    tframe: tool.tframe,
                 });
-                self.log.push(format!(
-                    "MoveJ {target_name}: {dur:.3} s (t={:.3} s)",
-                    self.clock
-                ));
+                // A stop point plays the queue. A fly-by point waits for
+                // the next instruction: only another joint move can be
+                // blended into it (A-M3-12).
+                if zone_mm <= 0.0 || self.pending_joints.len() >= Self::LOOKAHEAD {
+                    self.flush_joints()?;
+                }
             }
             MotionKind::Linear | MotionKind::Circular => {
+                // A linear or circular move ends a chain of joint moves:
+                // the zone on the last of them is a mixed corner and
+                // runs as a stop point.
+                if !self.pending_joints.is_empty() {
+                    self.warn_once(MIXED_CORNER_NOTE);
+                    self.flush_joints()?;
+                }
                 let tcp_to_flange = tool.tframe.inverse();
                 // A chain shares one tool and one singularity mode;
                 // a change of either flushes first. (Every mode is
@@ -1965,8 +1973,229 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Plan and play every queued cartesian move as one blended path.
+    /// Play every queued move: the robot finishes what it was told to do
+    /// before anything with an observable effect happens. At most one of
+    /// the two queues holds moves.
     fn flush_motion(&mut self) -> Result<(), Flow> {
+        self.flush_cartesian()?;
+        self.flush_joints()
+    }
+
+    /// The joints a `MoveAbsJ` goes to (rad), each inside its working
+    /// range.
+    fn jointtarget_joints(
+        &mut self,
+        target: &ExprIr,
+        frame: &mut Frame,
+        depth: usize,
+        target_name: &str,
+    ) -> Result<[f64; 6], Flow> {
+        let tv = self.eval(target, frame, depth)?;
+        let deg = value::decode_jointtarget(&tv)
+            .map_err(|e| fatal(format!("target: {e}"), target.span()))?;
+        let mut to = [0.0; 6];
+        for (i, d) in deg.iter().enumerate() {
+            let rad = d.to_radians();
+            if !self.robot.limits[i].contains(rad) {
+                return Err(fatal(
+                    format!(
+                        "{target_name}: axis {} at {}° is outside its working range",
+                        i + 1,
+                        fmt_num(*d)
+                    ),
+                    target.span(),
+                ));
+            }
+            to[i] = rad;
+        }
+        Ok(to)
+    }
+
+    /// The joints a `MoveJ` to the flange pose `flange` goes to (rad):
+    /// the programmed configuration `robconf` with `ConfJ \On`, the
+    /// arm's own with `ConfJ \Off`. The axes the solutions are compared
+    /// with are the ones the move starts from ([`Self::joint_queue_end`]).
+    fn robtarget_joints(
+        &mut self,
+        flange: &Pose,
+        robconf: [f64; 4],
+        target_name: &str,
+        span: Span,
+    ) -> Result<[f64; 6], Flow> {
+        if self.settings.conf_joint {
+            // A joint move goes to the programmed configuration
+            // (3HAC050917-001 §3.20); linear and circular moves keep the
+            // arm's current one along the path.
+            #[allow(clippy::cast_possible_truncation)]
+            let want = ik::ConfData {
+                cf1: robconf[0].round() as i32,
+                cf4: robconf[1].round() as i32,
+                cf6: robconf[2].round() as i32,
+                cfx: robconf[3].round() as i32,
+            };
+            let seed = self.joint_queue_end();
+            let sol = ik::solve_with_conf(self.robot, flange, &seed, want)
+                .map_err(|e| fatal(format!("{target_name}: {e}"), span))?;
+            let Some((sol, matched)) = sol else {
+                return Err(self.reach_error(flange, target_name, span));
+            };
+            match matched {
+                ik::ConfMatch::Exact => {}
+                ik::ConfMatch::Arm => self.warn_once(
+                    "a MoveJ target's axis-4/axis-6 quadrant could not be matched; \
+                     the arm configuration (cfx, cf1) is as programmed",
+                ),
+                ik::ConfMatch::Nearest => self.warn_once(
+                    "a MoveJ target's programmed configuration has no in-limit \
+                     solution in this model; the nearest configuration was used",
+                ),
+            }
+            Ok(sol.joints)
+        } else {
+            // ConfJ \Off: the programmed configuration is not used; the
+            // arm keeps the one it is in.
+            let sol = self
+                .solve_keeping_the_arm(flange)
+                .map_err(|e| fatal(format!("{target_name}: {e}"), span))?;
+            let Some(joints) = sol else {
+                return Err(self.reach_error(flange, target_name, span));
+            };
+            Ok(joints)
+        }
+    }
+
+    /// The axes the next joint move starts from: the target of the last
+    /// queued joint move (its fly-by point, which the robot only passes
+    /// near), or where the robot is.
+    fn joint_queue_end(&self) -> [f64; 6] {
+        self.pending_joints.last().map_or(self.joints, |q| q.leg.to)
+    }
+
+    /// The least time the queued joint moves take together (s).
+    fn queued_joint_time(&self) -> f64 {
+        self.pending_joints
+            .iter()
+            .filter_map(|q| q.leg.stretch_to)
+            .sum()
+    }
+
+    /// The least time a joint move from `from` to `to` is to take (s):
+    /// what the speed data asks for over the straight line between its
+    /// end points (A20), or the time given in the instruction (`\T`).
+    /// The axis limits and `AccSet` keep the last word: "If the robot
+    /// cannot keep this speed during the whole movement … the actual
+    /// movement time will be larger than the programmed time"
+    /// (3HAC050917-001 rev AC p. 463). In a chain of zoned joint moves
+    /// the time holds for each move, from the middle of one corner to
+    /// the middle of the next (A-M3-16, `kine::motion`).
+    fn joint_move_time(&self, from: &[f64; 6], to: &[f64; 6], pace: JointPace) -> f64 {
+        match pace {
+            JointPace::Chord { v_tcp, v_ori } => {
+                let from_pose = fk::flange_pose(self.robot, from);
+                let to_pose = fk::flange_pose(self.robot, to);
+                let dist = (to_pose.translation - from_pose.translation).length();
+                let angle = from_pose.rotation.angle_between(to_pose.rotation);
+                (dist / v_tcp).max(angle / v_ori)
+            }
+            JointPace::Timed(t) => t,
+        }
+    }
+
+    /// Plan and play every queued joint move as one chain
+    /// ([`motion::plan_joint_chain`]): synchronized joint moves with
+    /// their trapezoid profiles, axis accelerations scaled by each move's
+    /// acceleration setting (`AccSet`), each taking at least its time
+    /// ([`Self::joint_move_time`]). A fly-by point between two of them is
+    /// rounded (A-M3-12); the last move ends in a stop. One move alone is
+    /// the plain synchronized move.
+    fn flush_joints(&mut self) -> Result<(), Flow> {
+        if self.pending_joints.is_empty() {
+            return Ok(());
+        }
+        let moves = std::mem::take(&mut self.pending_joints);
+        let legs: Vec<JointLeg> = moves.iter().map(|q| q.leg).collect();
+        let tframe = moves[0].tframe;
+        let chain = motion::plan_joint_chain(
+            self.robot,
+            &self.joints,
+            &legs,
+            tframe.translation,
+            self.opts.sample_dt,
+        )
+        .map_err(|e| {
+            // The planner refuses a chain as a whole and does not say for
+            // which move. The move at fault is the first whose own
+            // numbers it cannot take: a least time that is not finite (a
+            // speed so low that the time of the move overflows) or a
+            // target that is not. Where no move stands out, the first one
+            // stands for the chain.
+            let at_fault = moves
+                .iter()
+                .find(|q| {
+                    !(q.leg.to.iter().all(|j| j.is_finite())
+                        && q.leg.stretch_to.is_none_or(f64::is_finite))
+                })
+                .unwrap_or(&moves[0]);
+            fatal(
+                format!("{} {}: {e}", at_fault.label, at_fault.name),
+                at_fault.span,
+            )
+        })?;
+        let start = self.clock;
+        for s in chain.samples.iter().skip(1) {
+            self.trajectory.push(TrajSample {
+                t: start + s.t,
+                joints: s.joints,
+            });
+            self.tcp_trace.push(TcpSample {
+                t: start + s.t,
+                pos: fk::flange_pose(self.robot, &s.joints)
+                    .compose(tframe)
+                    .translation,
+            });
+        }
+        if let Some(last) = moves.last() {
+            self.joints = last.leg.to;
+        }
+        self.clock += chain.duration;
+        let mut prev_t = 0.0;
+        for (i, q) in moves.iter().enumerate() {
+            let end_t = chain
+                .seg_end_times
+                .get(i)
+                .copied()
+                .unwrap_or(chain.duration);
+            self.marks.push(ExecMark {
+                t_start: start + prev_t,
+                t_end: start + end_t,
+                span: q.span,
+            });
+            let mut line = format!(
+                "{} {}: {:.3} s (t={:.3} s)",
+                q.label,
+                q.name,
+                end_t - prev_t,
+                start + end_t
+            );
+            // As for linear moves: a zone into a following joint move is
+            // a fly-by point when the planner rounded it, and is logged
+            // as a stop when it left no corner (the TCP hardly moves on
+            // one of the two moves).
+            let zoned = q.leg.zone_mm > 0.0 && i + 1 < moves.len();
+            let stopped = chain.stop_after.get(i).copied().unwrap_or(true);
+            if zoned && !stopped {
+                line.push_str(", fly-by");
+            } else if zoned {
+                line.push_str(", zone run as a stop point");
+            }
+            self.log.push(line);
+            prev_t = end_t;
+        }
+        Ok(())
+    }
+
+    /// Plan and play every queued cartesian move as one blended path.
+    fn flush_cartesian(&mut self) -> Result<(), Flow> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -2136,63 +2365,6 @@ impl Engine<'_> {
             self.opts.base_pose.inverse().compose(target_world),
             rt.robconf,
         ))
-    }
-
-    /// Plan, sample and play a synchronized joint move with its trapezoid
-    /// profile: axis accelerations scaled by `accel_scale` (AccSet), then
-    /// stretched so the TCP chord respects the programmed speeds (A20)
-    /// or, for a timed move (`\T`), so it takes at least the time given.
-    /// Either way the axis limits keep the last word: "If the robot
-    /// cannot keep this speed during the whole movement … the actual
-    /// movement time will be larger than the programmed time"
-    /// (3HAC050917-001 rev AC p. 463). Returns the duration.
-    fn play_joint_move(
-        &mut self,
-        to: [f64; 6],
-        pace: JointPace,
-        ovr: f64,
-        accel_scale: f64,
-        tframe: &Pose,
-        span: Span,
-    ) -> Result<f64, Flow> {
-        let mv = JointMove::plan_scaled(self.robot, self.joints, to, ovr, accel_scale)
-            .map_err(|e| fatal(format!("joint move: {e}"), span))?;
-        let at_least = match pace {
-            JointPace::Chord { v_tcp, v_ori } => {
-                let from_pose = fk::flange_pose(self.robot, &self.joints);
-                let to_pose = fk::flange_pose(self.robot, &to);
-                let dist = (to_pose.translation - from_pose.translation).length();
-                let angle = from_pose.rotation.angle_between(to_pose.rotation);
-                (dist / v_tcp).max(angle / v_ori)
-            }
-            JointPace::Timed(t) => t,
-        };
-        let mv = mv.stretched_to(at_least);
-        let duration = mv.duration;
-        let start = self.clock;
-        if duration > 0.0 {
-            let steps = (duration / self.opts.sample_dt).ceil().max(1.0);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let steps_n = steps as usize;
-            for k in 1..=steps_n {
-                #[allow(clippy::cast_precision_loss)]
-                let t_local = (k as f64 * self.opts.sample_dt).min(duration);
-                let joints = mv.sample(t_local);
-                self.trajectory.push(TrajSample {
-                    t: start + t_local,
-                    joints,
-                });
-                self.tcp_trace.push(TcpSample {
-                    t: start + t_local,
-                    pos: fk::flange_pose(self.robot, &joints)
-                        .compose(*tframe)
-                        .translation,
-                });
-            }
-        }
-        self.joints = to;
-        self.clock += duration;
-        Ok(duration)
     }
 
     fn reach_error(&self, flange: &Pose, target: &str, span: Span) -> Flow {
@@ -6158,5 +6330,707 @@ mod tests {
         assert_clean(&first);
         assert_eq!(first.cycle_time_s, second.cycle_time_s);
         assert!((last_move_time(&first) - last_move_time(&plain)).abs() < 1e-12);
+    }
+
+    // ---- Fly-by on joint moves -------------------------------------------
+
+    // Four postures. From each to the next the flange travels more than
+    // 300 mm and the wrist axes turn far, so at v1000 the axes, not the
+    // programmed speed, set the time of those moves; and the flange
+    // changes direction at each (axis 1 turns toward the second, axes 2
+    // and 3 toward the third, axis 1 back toward the fourth).
+    const FLY_1: [f64; 6] = [0.0, 0.3, -0.2, 0.0, 0.5, 0.0];
+    const FLY_2: [f64; 6] = [0.3, 0.3, -0.2, 1.4, -0.6, -1.2];
+    const FLY_3: [f64; 6] = [0.3, 0.6, -0.5, -0.2, 0.7, 0.9];
+    const FLY_4: [f64; 6] = [0.0, 0.6, -0.5, 1.0, 0.6, -0.4];
+
+    /// A module-level robtarget named `name`: the flange pose of
+    /// `joints`, with their configuration, so a `MoveJ` to it ends in
+    /// exactly these joints.
+    fn posture_target(name: &str, robot: &RobotModel, joints: &[f64; 6]) -> DataIr {
+        let pose = fk::flange_pose(robot, joints);
+        let conf = ik::conf_data(robot, joints).expect("the posture has a configuration");
+        let mut data = var_num(name, None);
+        data.ty = TypeRef::Named("robtarget".to_owned());
+        data.init = Some(robtarget_conf_expr(pose.translation, pose.rotation, conf));
+        data
+    }
+
+    /// The robtargets `p1` to `p4` at the four postures (module data 0
+    /// to 3).
+    fn fly_targets(robot: &RobotModel) -> Vec<DataIr> {
+        [FLY_1, FLY_2, FLY_3, FLY_4]
+            .iter()
+            .enumerate()
+            .map(|(i, joints)| posture_target(&format!("p{}", i + 1), robot, joints))
+            .collect()
+    }
+
+    /// `MoveJ p<n>, <speed>, <zone>` for module data `n - 1`.
+    fn movej(n: usize, speed: &str, zone: &str) -> Instr {
+        motion(MotionKind::Joint, load(data(n - 1)), speed, zone)
+    }
+
+    /// The closest the flange comes to `point` in a run (mm).
+    fn closest_to(report: &RunReport, robot: &RobotModel, point: DVec3) -> f64 {
+        report
+            .trajectory
+            .iter()
+            .map(|s| (fk::flange_pose(robot, &s.joints).translation - point).length())
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The log line of the move to `target`.
+    #[track_caller]
+    fn move_line<'a>(report: &'a RunReport, label: &str, target: &str) -> &'a str {
+        let prefix = format!("{label} {target}: ");
+        report
+            .log
+            .iter()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no line {prefix:?} in {:#?}", report.log))
+    }
+
+    const MIXED_NOTE: &str = "note: a zone between a joint move and a linear or circular move \
+                              runs as a stop point (OpenStation does not blend mixed corners)";
+
+    #[test]
+    fn zoned_movej_chain_flies_by() {
+        // MoveJ p1, fine; MoveJ p2, z50; MoveJ p3, fine (as in scenario
+        // SC-M3-15), against the same program with a stop point at p2.
+        let robot = irb4600_40_255();
+        let program = |speed: &str, zone: &str| {
+            let body = vec![
+                movej(1, speed, "fine"),
+                movej(2, speed, zone),
+                movej(3, speed, "fine"),
+            ];
+            module(fly_targets(&robot), vec![procedure("main", body)])
+        };
+        let at = |joints: &[f64; 6]| fk::flange_pose(&robot, joints).translation;
+        let p2 = at(&FLY_2);
+        assert!((p2 - at(&FLY_1)).length() > 300.0 && (at(&FLY_3) - p2).length() > 300.0);
+
+        let fly = run_fine(&program("v1000", "z50"));
+        let stop = run_fine(&program("v1000", "fine"));
+        assert_clean(&fly);
+        assert_clean(&stop);
+        // With the zone the point is never attained: the flange cuts the
+        // corner inside the 50 mm zone and stays more than 10 mm off the
+        // point. With a stop point it is attained.
+        let off = closest_to(&fly, &robot, p2);
+        assert!(off > 10.0 && off < 50.0, "closest {off} mm");
+        assert!(closest_to(&stop, &robot, p2) < 1e-6);
+        // Both runs end at p3, in its joints.
+        for report in [&fly, &stop] {
+            assert_joints(&report.final_joints, &FLY_3);
+        }
+        // The log says which it was, and the note of the old stop-point
+        // behaviour is gone.
+        assert!(move_line(&fly, "MoveJ", "p2").ends_with(", fly-by"));
+        assert!(!move_line(&stop, "MoveJ", "p2").contains("fly-by"));
+        assert!(!move_line(&fly, "MoveJ", "p3").contains("fly-by"));
+        for report in [&fly, &stop] {
+            assert_eq!(notes(report, "stop point"), 0, "{:#?}", report.log);
+        }
+        // Three moves, three marks, one after the other; the mark of the
+        // zoned move ends in the middle of its corner, where the robot is
+        // inside the zone and moving.
+        assert_eq!(fly.marks.len(), 3);
+        assert_eq!(fly.marks[1].t_start, fly.marks[0].t_end);
+        assert_eq!(fly.marks[2].t_start, fly.marks[1].t_end);
+        assert!((fly.marks[2].t_end - fly.cycle_time_s).abs() < 1e-12);
+        let i = fly
+            .trajectory
+            .iter()
+            .position(|s| s.t >= fly.marks[1].t_end)
+            .expect("a sample after the corner's middle");
+        let (before, after) = (&fly.trajectory[i - 1], &fly.trajectory[i]);
+        let d = (at(&after.joints) - p2).length();
+        assert!(
+            d > 10.0 && d < 50.0,
+            "{d} mm from p2 at the middle of the corner"
+        );
+        assert!(
+            (at(&after.joints) - at(&before.joints)).length() > 0.1,
+            "at rest"
+        );
+        for w in fly.trajectory.windows(2) {
+            assert!(w[1].t > w[0].t, "time stands still at {}", w[0].t);
+        }
+        // The axes set the time of these moves (between stops each takes
+        // longer than its straight line at 1000 mm/s), so not stopping
+        // saves time.
+        for (n, from, to) in [(2, FLY_1, FLY_2), (3, FLY_2, FLY_3)] {
+            let line = (at(&to) - at(&from)).length() / 1000.0;
+            let took = stop.marks[n - 1].t_end - stop.marks[n - 1].t_start;
+            assert!(
+                took > line + 0.01,
+                "p{n}: {took} s, the line takes {line} s"
+            );
+        }
+        assert!(
+            fly.cycle_time_s < stop.cycle_time_s - 0.005,
+            "{} s flying by, {} s stopping",
+            fly.cycle_time_s,
+            stop.cycle_time_s
+        );
+        // No singularity report for joint moves, zoned or not.
+        assert!(fly.closest.is_empty());
+
+        // At v200 the programmed speed sets the time: each move takes its
+        // straight line over the speed (A20), with a stop point and with
+        // a zone. The zone rounds the corner; the cycle time stays.
+        let fly = run_fine(&program("v200", "z50"));
+        let stop = run_fine(&program("v200", "fine"));
+        assert_clean(&fly);
+        assert_clean(&stop);
+        let off = closest_to(&fly, &robot, p2);
+        assert!(off > 10.0 && off < 50.0, "closest {off} mm");
+        assert!((fly.cycle_time_s - stop.cycle_time_s).abs() < 1e-9);
+        let line = (p2 - at(&FLY_1)).length() / 200.0;
+        for report in [&fly, &stop] {
+            let took = report.marks[1].t_end - report.marks[1].t_start;
+            assert!((took - line).abs() < 1e-9, "{took} s of {line} s");
+        }
+    }
+
+    #[test]
+    fn movej_then_movel_corner_is_a_stop_point_with_a_note() {
+        let robot = irb4600_40_255();
+        let q = line_q();
+        let a = DVec3::new(1500.0, -250.0, 1300.0);
+        let b = DVec3::new(1500.0, 0.0, 1300.0);
+        let c = DVec3::new(1500.0, 0.0, 1550.0);
+        let d = DVec3::new(1500.0, 250.0, 1550.0);
+        let targets = || {
+            vec![
+                named_target("pA", a, q),
+                named_target("pB", b, q),
+                named_target("pC", c, q),
+                named_target("pD", d, q),
+            ]
+        };
+        let to = |kind: MotionKind, n: usize, zone: &str| motion(kind, load(data(n)), "v500", zone);
+        let run_body =
+            |body: Vec<Instr>| run_fine(&module(targets(), vec![procedure("main", body)]));
+        let mixed = |report: &RunReport| report.log.iter().filter(|l| *l == MIXED_NOTE).count();
+
+        // MoveJ pB, z50 and then MoveL: the zone at pB is not blended.
+        // pB is attained, and the log says why once.
+        let report = run_body(vec![
+            to(MotionKind::Joint, 0, "fine"),
+            to(MotionKind::Joint, 1, "z50"),
+            to(MotionKind::Linear, 2, "fine"),
+        ]);
+        assert_clean(&report);
+        assert_eq!(mixed(&report), 1, "{:#?}", report.log);
+        assert!(closest_to(&report, &robot, b) < 1e-6);
+        assert!(!move_line(&report, "MoveJ", "pB").contains("fly-by"));
+        // The robot stands at pB when the MoveJ ends: the sample at the
+        // end of its mark is the stop.
+        let end = report.marks[1].t_end;
+        let at_stop = report
+            .trajectory
+            .iter()
+            .find(|s| s.t == end)
+            .expect("a sample at the stop");
+        let flange = fk::flange_pose(&robot, &at_stop.joints).translation;
+        assert!((flange - b).length() < 1e-6);
+
+        // The other way round: MoveL pB, z50 and then MoveJ.
+        let report = run_body(vec![
+            to(MotionKind::Joint, 0, "fine"),
+            to(MotionKind::Linear, 1, "z50"),
+            to(MotionKind::Joint, 2, "fine"),
+        ]);
+        assert_clean(&report);
+        assert_eq!(mixed(&report), 1, "{:#?}", report.log);
+        assert!(closest_to(&report, &robot, b) < 0.05);
+        assert!(!move_line(&report, "MoveL", "pB").contains("fly-by"));
+
+        // Both kinds of mixed corner in one run: the note comes once.
+        let report = run_body(vec![
+            to(MotionKind::Joint, 0, "z50"),
+            to(MotionKind::Linear, 1, "z50"),
+            to(MotionKind::Joint, 2, "z50"),
+            to(MotionKind::Linear, 3, "fine"),
+        ]);
+        assert_clean(&report);
+        assert_eq!(mixed(&report), 1, "{:#?}", report.log);
+        for point in [a, b, c] {
+            assert!(closest_to(&report, &robot, point) < 0.05);
+        }
+
+        // No mixed corner, no note: stop points between the kinds, a
+        // signal between a zoned MoveJ and a MoveL (the signal makes the
+        // point a stop, A28), and zones between moves of one kind.
+        let report = run_body(vec![
+            to(MotionKind::Joint, 0, "fine"),
+            to(MotionKind::Linear, 1, "fine"),
+            to(MotionKind::Joint, 2, "z50"),
+            instr(InstrKind::SetSignal {
+                signal: load(ext("do_cut")),
+                value: lit(1.0),
+            }),
+            to(MotionKind::Linear, 3, "z50"),
+            to(MotionKind::Linear, 0, "fine"),
+        ]);
+        assert_clean(&report);
+        assert_eq!(mixed(&report), 0, "{:#?}", report.log);
+    }
+
+    #[test]
+    fn timed_movej_in_a_chain_keeps_its_time() {
+        // MoveJ p1, fine; MoveJ p2, z50; MoveJ p3 \T:=3, z50; MoveJ p4,
+        // fine: the timed move lies between two fly-by points and takes
+        // its 3 s, from the middle of one corner to the middle of the
+        // next.
+        let robot = irb4600_40_255();
+        let program = |timed: usize, t: Option<f64>| {
+            let body: Vec<Instr> = (1..=4)
+                .map(|n| {
+                    let zone = if n == 1 || n == 4 { "fine" } else { "z50" };
+                    let extras = match t {
+                        Some(t) if n == timed => vec![opt("T", t)],
+                        _ => Vec::new(),
+                    };
+                    motion_with(MotionKind::Joint, load(data(n - 1)), "v1000", zone, extras)
+                })
+                .collect();
+            module(fly_targets(&robot), vec![procedure("main", body)])
+        };
+        let took =
+            |report: &RunReport, n: usize| report.marks[n - 1].t_end - report.marks[n - 1].t_start;
+
+        let plain = run_fine(&program(3, None));
+        assert_clean(&plain);
+        assert!(took(&plain, 3) < 1.0, "{} s", took(&plain, 3));
+        let timed = run_fine(&program(3, Some(3.0)));
+        assert_clean(&timed);
+        assert!(
+            (took(&timed, 3) - 3.0).abs() < 1e-9,
+            "{} s",
+            took(&timed, 3)
+        );
+        // It is still a chain: both corners are fly-by points.
+        assert!(move_line(&timed, "MoveJ", "p2").ends_with(", fly-by"));
+        assert!(move_line(&timed, "MoveJ", "p3").ends_with(", fly-by"));
+        for (n, joints) in [(2, FLY_2), (3, FLY_3)] {
+            let point = fk::flange_pose(&robot, &joints).translation;
+            let off = closest_to(&timed, &robot, point);
+            assert!(off > 5.0 && off < 50.0, "p{n}: closest {off} mm");
+        }
+        assert_joints(&timed.final_joints, &FLY_4);
+        // Its neighbours pass their corners with it at its pace, and
+        // take longer for that; the first move, between stops, does not
+        // change.
+        assert!((took(&timed, 1) - took(&plain, 1)).abs() < 1e-12);
+        assert!(took(&timed, 2) > took(&plain, 2));
+        assert!(took(&timed, 4) > took(&plain, 4));
+        // A timed move at either end of the chain takes its time too,
+        // the stop included.
+        for n in [2, 4] {
+            let report = run_fine(&program(n, Some(2.5)));
+            assert_clean(&report);
+            assert!(
+                (took(&report, n) - 2.5).abs() < 1e-9,
+                "p{n}: {} s",
+                took(&report, n)
+            );
+        }
+        // A time the axes cannot make changes nothing.
+        let rushed = run_fine(&program(3, Some(0.01)));
+        assert_clean(&rushed);
+        assert_eq!(rushed.cycle_time_s, plain.cycle_time_s);
+        // The run's speed override stretches the time, as for a single
+        // move: at 50 % the 3 s become 6 s.
+        let slow = execute(
+            &program(3, Some(3.0)),
+            &robot,
+            &ExecOptions {
+                sample_dt: 0.004,
+                speed_override: 0.5,
+                ..ExecOptions::default()
+            },
+        );
+        assert_clean(&slow);
+        assert!((took(&slow, 3) - 6.0).abs() < 1e-9, "{} s", took(&slow, 3));
+        // Queued moves count toward the run's time limit: of three zoned
+        // moves timed to 250 s each, the third cannot end inside 600 s.
+        // It is refused before anything of the chain is planned.
+        let timed_to = |n: usize, zone: &str| {
+            motion_with(
+                MotionKind::Joint,
+                load(data(n - 1)),
+                "v1000",
+                zone,
+                vec![opt("T", 250.0)],
+            )
+        };
+        let body = vec![
+            movej(1, "v1000", "fine"),
+            timed_to(2, "z50"),
+            timed_to(3, "z50"),
+            timed_to(4, "fine"),
+        ];
+        let report = run(&module(fly_targets(&robot), vec![procedure("main", body)]));
+        assert_eq!(
+            error_of(&report),
+            "virtual time limit exceeded (600 s): this move is timed to take 250 s (\\T)"
+        );
+        assert_eq!(report.marks.len(), 1, "only the first move ran");
+        assert_logged(
+            &report,
+            "note: 2 queued move(s) were not executed because the run ended first",
+        );
+        assert!(report.cycle_time_s < 10.0, "{} s", report.cycle_time_s);
+    }
+
+    #[test]
+    fn a_joint_move_between_stops_runs_as_before() {
+        // One MoveAbsJ from the start posture to a stop point: the plain
+        // synchronized move, stretched so its straight line respects the
+        // speed data (A20), sample for sample.
+        let robot = irb4600_40_255();
+        let deg = [10.0f64, 15.0, -20.0, 0.0, 30.0, 0.0];
+        let to = deg.map(f64::to_radians);
+        let jt = agg(vec![
+            agg(deg.iter().map(|d| lit(*d)).collect()),
+            agg(vec![lit(9e9); 6]),
+        ]);
+        let program = |zone: &str| {
+            module(
+                Vec::new(),
+                vec![procedure(
+                    "main",
+                    vec![motion(MotionKind::JointAbsolute, jt.clone(), "v100", zone)],
+                )],
+            )
+        };
+        let from_pose = fk::flange_pose(&robot, &[0.0; 6]);
+        let to_pose = fk::flange_pose(&robot, &to);
+        let line = (to_pose.translation - from_pose.translation).length() / 100.0;
+        let turn = from_pose.rotation.angle_between(to_pose.rotation) / 500f64.to_radians();
+        let mv = kine::motion::JointMove::plan_scaled(&robot, [0.0; 6], to, 1.0, 1.0)
+            .unwrap()
+            .stretched_to(line.max(turn));
+        assert!(
+            (mv.duration - line).abs() < 1e-12,
+            "the speed data sets the time"
+        );
+        let dt = ExecOptions::default().sample_dt;
+        let mut expect = vec![TrajSample {
+            t: 0.0,
+            joints: [0.0; 6],
+        }];
+        let steps = (mv.duration / dt).ceil() as usize;
+        for k in 1..=steps {
+            let t = (k as f64 * dt).min(mv.duration);
+            expect.push(TrajSample {
+                t,
+                joints: mv.sample(t),
+            });
+        }
+        let report = run(&program("fine"));
+        assert_clean(&report);
+        assert_eq!(report.trajectory, expect);
+        assert_eq!(report.cycle_time_s, mv.duration);
+        assert_eq!(report.final_joints, to);
+        assert_eq!(report.marks.len(), 1);
+        assert_eq!(
+            (report.marks[0].t_start, report.marks[0].t_end),
+            (0.0, mv.duration)
+        );
+        assert_logged(
+            &report,
+            &format!(
+                "MoveAbsJ <computed target>: {:.3} s (t={:.3} s)",
+                mv.duration, mv.duration
+            ),
+        );
+        assert_eq!(report.tcp_trace.len(), expect.len());
+        // With a zone and nothing after it, the program's end plays the
+        // queued move: the same run.
+        let zoned = run(&program("z50"));
+        assert_clean(&zoned);
+        assert_eq!(zoned.trajectory, expect);
+        assert_eq!(zoned.log, report.log);
+    }
+
+    #[test]
+    fn logic_keeps_a_joint_corner_and_a_signal_stops_it() {
+        let robot = irb4600_40_255();
+        let program = |between: Vec<Instr>| {
+            let mut body = vec![movej(1, "v1000", "fine"), movej(2, "v1000", "z50")];
+            body.extend(between);
+            body.push(movej(3, "v1000", "fine"));
+            let mut data = fly_targets(&robot);
+            data.push(var_num("n", Some(0.0)));
+            module(data, vec![procedure("main", body)])
+        };
+        let p2 = fk::flange_pose(&robot, &FLY_2).translation;
+        let plain = run_fine(&program(Vec::new()));
+        assert_clean(&plain);
+
+        // An assignment and a motion setting between the two moves do
+        // not end the chain (A28, A-M3-5): the corner is still flown.
+        let n_plus_1 = assign(
+            place_of(data(4)),
+            bin(BinOpIr::Add, load(data(4)), lit(1.0)),
+        );
+        let logic = run_fine(&program(vec![n_plus_1.clone()]));
+        assert_clean(&logic);
+        assert_eq!(logic.trajectory, plain.trajectory);
+        let set = run_fine(&program(vec![n_plus_1, accset(50.0, 100.0)]));
+        assert_clean(&set);
+        assert!(move_line(&set, "MoveJ", "p2").ends_with(", fly-by"));
+        assert!(closest_to(&set, &robot, p2) > 10.0);
+        // The setting holds from the move after it: the first two moves
+        // run as before up to the corner, the third takes longer.
+        assert_eq!(set.marks[0], plain.marks[0]);
+        let third = |r: &RunReport| r.marks[2].t_end - r.marks[2].t_start;
+        assert!(third(&set) > third(&plain) + 0.05, "{} s", third(&set));
+
+        // A signal has an observable effect: the queued move is played
+        // first, so the point is a stop point and the signal changes
+        // when the robot is there.
+        let signal = instr(InstrKind::SetSignal {
+            signal: load(ext("do_grip")),
+            value: lit(1.0),
+        });
+        let stopped = run_fine(&program(vec![signal]));
+        assert_clean(&stopped);
+        assert!(!move_line(&stopped, "MoveJ", "p2").contains("fly-by"));
+        assert!(closest_to(&stopped, &robot, p2) < 1e-6);
+        let io = stopped.io_trace.first().expect("the signal");
+        assert_eq!(io.t, stopped.marks[1].t_end);
+        assert_eq!(notes(&stopped, "mixed corners"), 0);
+
+        // A run that ends before a queued joint move is played says so.
+        // (An assignment does not play the queue before it runs; this
+        // one fails.)
+        let division = assign(place_of(data(4)), bin(BinOpIr::IntDiv, lit(1.0), lit(0.0)));
+        let failing = run_fine(&program(vec![division]));
+        assert_eq!(error_of(&failing), "division by zero");
+        assert_logged(
+            &failing,
+            "note: 1 queued move(s) were not executed because the run ended first",
+        );
+        assert_eq!(failing.marks.len(), 1, "only the first move ran");
+    }
+
+    #[test]
+    fn a_queued_joint_move_is_where_the_next_one_starts() {
+        // ConfJ \Off; MoveAbsJ jA, z50; MoveJ pB, fine. With ConfJ \Off
+        // a MoveJ takes the solution nearest the axes it starts from.
+        // When the MoveJ is executed the robot still stands at the start
+        // (the MoveAbsJ waits in the queue), but the move starts from jA,
+        // so the solution near jA is the one to take, not the one near
+        // the start posture (axes 4 and 6 half a turn away).
+        let robot = irb4600_40_255();
+        let j_a: [f64; 6] = [0.3, 0.3, -0.2, 2.5, 0.8, -2.0];
+        let near_a: [f64; 6] = [0.35, 0.32, -0.22, 2.55, 0.85, -1.95];
+        let goal = fk::flange_pose(&robot, &near_a);
+        let conf = ik::conf_data(&robot, &near_a).unwrap();
+        // The other wrist solution of the pose is nearer to the start
+        // posture (all axes at 0).
+        let flipped = [
+            near_a[0],
+            near_a[1],
+            near_a[2],
+            near_a[3] - std::f64::consts::PI,
+            -near_a[4],
+            near_a[5] + std::f64::consts::PI,
+        ];
+        let twin = fk::flange_pose(&robot, &flipped);
+        assert!((twin.translation - goal.translation).length() < 1e-6);
+        assert!(joint_distance(&flipped, &[0.0; 6]) < joint_distance(&near_a, &[0.0; 6]));
+        let jt = agg(vec![
+            agg(j_a.iter().map(|j| lit(j.to_degrees())).collect()),
+            agg(vec![lit(9e9); 6]),
+        ]);
+        let body = vec![
+            setting("ConfJ", vec![switch("Off")]),
+            motion(MotionKind::JointAbsolute, jt, "v1000", "z50"),
+            motion(
+                MotionKind::Joint,
+                robtarget_conf_expr(goal.translation, goal.rotation, conf),
+                "v1000",
+                "fine",
+            ),
+        ];
+        let report = run_fine(&module(Vec::new(), vec![procedure("main", body)]));
+        assert_clean(&report);
+        assert_joints(&report.final_joints, &near_a);
+        assert!(
+            report
+                .log
+                .iter()
+                .any(|l| l.starts_with("MoveAbsJ ") && l.ends_with(", fly-by")),
+            "{:#?}",
+            report.log
+        );
+    }
+
+    #[test]
+    fn another_tool_ends_a_joint_chain() {
+        // A chain of joint moves shares one tool, as a chain of linear
+        // moves does: the zone is measured at its TCP.
+        let robot = irb4600_40_255();
+        let tool = agg(vec![
+            lit_bool(true),
+            agg(vec![
+                agg(vec![lit(0.0), lit(0.0), lit(100.0)]),
+                agg(vec![lit(1.0), lit(0.0), lit(0.0), lit(0.0)]),
+            ]),
+            agg(vec![
+                lit(1.0),
+                agg(vec![lit(0.0), lit(0.0), lit(1.0)]),
+                agg(vec![lit(1.0), lit(0.0), lit(0.0), lit(0.0)]),
+                lit(0.0),
+                lit(0.0),
+                lit(0.0),
+            ]),
+        ]);
+        let with_tool = |n: usize, zone: &str| {
+            instr(InstrKind::Motion(Box::new(MotionIr {
+                kind: MotionKind::Joint,
+                via: None,
+                target: load(data(n - 1)),
+                speed: load(ext("v1000")),
+                zone: load(ext(zone)),
+                tool: Some(tool.clone()),
+                workobject: None,
+                extras: Vec::new(),
+            })))
+        };
+        let run_body = |body: Vec<Instr>| {
+            run_fine(&module(fly_targets(&robot), vec![procedure("main", body)]))
+        };
+        // The same tool on both moves: the corner is flown, more than
+        // 10 mm off the point at that tool's TCP.
+        let same = run_body(vec![
+            movej(1, "v1000", "fine"),
+            with_tool(2, "z50"),
+            with_tool(3, "fine"),
+        ]);
+        assert_clean(&same);
+        assert!(move_line(&same, "MoveJ", "p2").ends_with(", fly-by"));
+        let p2 = fk::flange_pose(&robot, &FLY_2).translation;
+        let tcp_off = same
+            .tcp_trace
+            .iter()
+            .map(|s| (s.pos - p2).length())
+            .fold(f64::INFINITY, f64::min);
+        assert!(tcp_off > 10.0 && tcp_off < 50.0, "closest {tcp_off} mm");
+        // tool0 to p2, the other tool from there: the queue is played
+        // before the second move, so p2 is a stop point. It is no mixed
+        // corner and gets no note.
+        let other = run_body(vec![
+            movej(1, "v1000", "fine"),
+            movej(2, "v1000", "z50"),
+            with_tool(3, "fine"),
+        ]);
+        assert_clean(&other);
+        assert!(!move_line(&other, "MoveJ", "p2").contains("fly-by"));
+        assert!(closest_to(&other, &robot, p2) < 1e-6);
+        assert_eq!(notes(&other, "mixed corners"), 0, "{:#?}", other.log);
+    }
+
+    #[test]
+    fn a_zone_that_leaves_no_joint_corner_is_logged_as_a_stop() {
+        // MoveAbsJ jA, z50; MoveAbsJ jB, fine, where jB only turns axis 6
+        // and the TCP (tool0) lies on that axis: the TCP does not move on
+        // the second move, so the zone has nothing to round.
+        let robot = irb4600_40_255();
+        let posture = |joints: [f64; 6]| {
+            agg(vec![
+                agg(joints.iter().map(|j| lit(j.to_degrees())).collect()),
+                agg(vec![lit(9e9); 6]),
+            ])
+        };
+        let j_a = [0.3, 0.3, -0.2, 0.4, 0.8, 0.0];
+        let mut j_b = j_a;
+        j_b[5] = 1.0;
+        let body = vec![
+            motion(MotionKind::JointAbsolute, posture(j_a), "v1000", "z50"),
+            motion(MotionKind::JointAbsolute, posture(j_b), "v1000", "fine"),
+        ];
+        let report = run_fine(&module(Vec::new(), vec![procedure("main", body)]));
+        assert_clean(&report);
+        let first = report
+            .log
+            .iter()
+            .find(|l| l.starts_with("MoveAbsJ "))
+            .expect("the first move");
+        assert!(first.ends_with(", zone run as a stop point"), "{first}");
+        let stop = fk::flange_pose(&robot, &j_a).translation;
+        assert!(closest_to(&report, &robot, stop) < 1e-6);
+        assert!(
+            report
+                .trajectory
+                .iter()
+                .any(|s| s.t == report.marks[0].t_end && joint_distance(&s.joints, &j_a) < 1e-9),
+            "no sample at the stop"
+        );
+    }
+
+    #[test]
+    fn a_joint_chain_that_cannot_be_planned_names_the_move_at_fault() {
+        // MoveJ p1, v1000, z50; MoveJ p2, <crawl>, fine. The speed data
+        // of the second move is valid (above 0) but so low that the time
+        // of the move is not a finite number, so the chain of the two
+        // cannot be planned. The error names the second move and points
+        // at it, not at the first move of the chain.
+        let robot = irb4600_40_255();
+        let crawl = || agg(vec![lit(1e-310), lit(500.0), lit(5000.0), lit(1000.0)]);
+        let crawling = |n: usize, zone: &str| {
+            instr(InstrKind::Motion(Box::new(MotionIr {
+                kind: MotionKind::Joint,
+                via: None,
+                target: load(data(n - 1)),
+                speed: crawl(),
+                zone: load(ext(zone)),
+                tool: None,
+                workobject: None,
+                extras: Vec::new(),
+            })))
+        };
+        let at = |mut instr: Instr, start: usize| {
+            instr.span = Span::new(start, start + 5);
+            instr
+        };
+        let run_body = |body: Vec<Instr>| {
+            run_fine(&module(fly_targets(&robot), vec![procedure("main", body)]))
+        };
+        let refused = |target: &str| {
+            format!("MoveJ {target}: motion inputs must be finite with positive speeds")
+        };
+
+        let second = run_body(vec![
+            at(movej(1, "v1000", "z50"), 10),
+            at(crawling(2, "fine"), 20),
+        ]);
+        let error = second.error.as_ref().expect("the chain cannot be planned");
+        assert_eq!(error.message, refused("p2"));
+        assert_eq!(error.span, Span::new(20, 25));
+        assert!(second.marks.is_empty(), "no move of the chain ran");
+
+        // The move in the middle of three.
+        let middle = run_body(vec![
+            at(movej(1, "v1000", "z50"), 10),
+            at(crawling(2, "z50"), 20),
+            at(movej(3, "v1000", "fine"), 30),
+        ]);
+        let error = middle.error.as_ref().expect("the chain cannot be planned");
+        assert_eq!(error.message, refused("p2"));
+        assert_eq!(error.span, Span::new(20, 25));
+
+        // And the first move, alone.
+        let first = run_body(vec![at(crawling(1, "fine"), 10)]);
+        let error = first.error.as_ref().expect("the move cannot be planned");
+        assert_eq!(error.message, refused("p1"));
+        assert_eq!(error.span, Span::new(10, 15));
     }
 }

@@ -37,9 +37,11 @@ pub const SPEEDS: [&str; 25] = [
 ];
 
 /// The zones offered by the program panel: `fine` and every `zN` of
-/// 3HAC050917-001 §3.102. On linear and circular moves the virtual
-/// controller blends fly-by zones as corner zones; on joint moves it runs
-/// them as stop points (A18) and says so in the run log.
+/// 3HAC050917-001 §3.102. The virtual controller blends a fly-by zone
+/// between two linear or circular moves as a corner zone and rounds one
+/// between two joint moves in the joints (A-M3-12); a zone between a
+/// joint move and a linear or circular move runs as a stop point, and the
+/// run log says so.
 pub const ZONES: [&str; 15] = [
     "fine", "z0", "z1", "z5", "z10", "z15", "z20", "z30", "z40", "z50", "z60", "z80", "z100",
     "z150", "z200",
