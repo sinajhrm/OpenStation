@@ -1063,13 +1063,19 @@ pub fn export_package(state: &AppState, dest: &Path) -> Result<usize, ArchiveErr
 // backups), not a format rule; see docs/decisions.md, package M7-a1.
 pub const MAX_LOAD_BYTES: u64 = 1 << 30;
 
-/// Load from a file (at most [`MAX_LOAD_BYTES`]).
+/// Load from a file (at most [`MAX_LOAD_BYTES`]). The large meshes' edges
+/// and pick trees start building at once on one background thread
+/// ([`AppState::prewarm_all_in_background`]); the station is usable at
+/// once, and a pick that comes before the build is done waits for the rest
+/// of that mesh's build instead of starting its own.
 ///
 /// # Errors
 /// [`ArchiveError`] with the path on I/O failure or when the file is
 /// larger than the cap.
 pub fn load_file(path: &Path) -> Result<AppState, ArchiveError> {
-    load_file_capped(path, MAX_LOAD_BYTES)
+    let state = load_file_capped(path, MAX_LOAD_BYTES)?;
+    let _ = state.prewarm_all_in_background();
+    Ok(state)
 }
 
 /// [`load_file`] with an explicit cap in bytes. Counts what is really

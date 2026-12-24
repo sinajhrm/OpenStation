@@ -68,36 +68,109 @@ pub struct Snap {
 }
 
 /// Triangle adjacency across shared edges, for [`SnapMode::FaceOrigin`].
-/// Build once per mesh and reuse: construction is linear in triangles.
+/// Build once per mesh and reuse.
+///
+/// Stored as two compressed lists (CSR) from one sort of the
+/// `(edge, triangle)` pairs: the triangles of each edge side by side, and
+/// for each triangle the edges it has. The neighbours of a triangle are the
+/// other triangles on its edges, read from these on demand, so memory stays
+/// linear in the triangles even where many triangles share one edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaceIndex {
-    /// For each triangle, the triangles sharing each of its edges.
-    neighbors: Vec<Vec<u32>>,
+    /// Triangle ids grouped by edge, edges in key order, ids ascending.
+    edge_tris: Vec<u32>,
+    /// Edge `e`'s triangles are `edge_tris[edge_start[e]..edge_start[e + 1]]`.
+    edge_start: Vec<u32>,
+    /// Edge ids of each triangle (one per non-degenerate corner pair).
+    tri_edges: Vec<u32>,
+    /// Triangle `t`'s edges are `tri_edges[tri_start[t]..tri_start[t + 1]]`.
+    tri_start: Vec<u32>,
 }
 
+/// The most triangles a [`FaceIndex`] covers: three pairs each must be
+/// countable in a `u32`. Triangles beyond it have no neighbours (a face
+/// snap there is the hit triangle alone); no real part comes near it.
+const FACE_INDEX_MAX_TRIANGLES: usize = (u32::MAX / 3) as usize;
+
 impl FaceIndex {
-    /// Build the adjacency for a mesh.
+    /// Build the adjacency for a mesh: O(T log T), one sort.
     #[must_use]
     pub fn build(mesh: &Mesh) -> Self {
-        let mut by_edge: HashMap<[u32; 2], Vec<u32>> =
-            HashMap::with_capacity(mesh.triangle_count() * 3 / 2);
-        for (i, &[a, b, c]) in mesh.triangles().iter().enumerate() {
-            let Ok(i) = u32::try_from(i) else { break };
+        let count = mesh.triangle_count().min(FACE_INDEX_MAX_TRIANGLES);
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(count * 3);
+        for (&[a, b, c], i) in mesh.triangles().iter().take(count).zip(0_u32..) {
             for (p, q) in [(a, b), (b, c), (c, a)] {
                 if p != q {
-                    by_edge.entry([p.min(q), p.max(q)]).or_default().push(i);
+                    pairs.push(((u64::from(p.min(q)) << 32) | u64::from(p.max(q)), i));
                 }
             }
         }
-        let mut neighbors = vec![Vec::new(); mesh.triangle_count()];
-        for tris in by_edge.values() {
-            for &t in tris {
-                if let Some(list) = neighbors.get_mut(t as usize) {
-                    list.extend(tris.iter().copied().filter(|&o| o != t));
-                }
+        pairs.sort_unstable();
+        // Every count below is at most 3 × FACE_INDEX_MAX_TRIANGLES.
+        let as_u32 = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let mut edge_tris = Vec::with_capacity(pairs.len());
+        let mut edge_start = Vec::new();
+        // The edge id of every pair, in pair order.
+        let mut edge_of = Vec::with_capacity(pairs.len());
+        let mut last: Option<u64> = None;
+        for &(key, t) in &pairs {
+            if last != Some(key) {
+                edge_start.push(as_u32(edge_tris.len()));
+                last = Some(key);
+            }
+            edge_tris.push(t);
+            edge_of.push(as_u32(edge_start.len().saturating_sub(1)));
+        }
+        edge_start.push(as_u32(edge_tris.len()));
+        // Count each triangle's pairs, then place its edge ids.
+        let mut tri_start = vec![0_u32; count + 1];
+        for &(_, t) in &pairs {
+            if let Some(n) = tri_start.get_mut(t as usize + 1) {
+                *n += 1;
             }
         }
-        Self { neighbors }
+        for i in 1..tri_start.len() {
+            let before = tri_start.get(i - 1).copied().unwrap_or(0);
+            if let Some(n) = tri_start.get_mut(i) {
+                *n += before;
+            }
+        }
+        let mut fill = tri_start.clone();
+        let mut tri_edges = vec![0_u32; pairs.len()];
+        for (&(_, t), &e) in pairs.iter().zip(&edge_of) {
+            if let Some(at) = fill.get_mut(t as usize) {
+                if let Some(slot) = tri_edges.get_mut(*at as usize) {
+                    *slot = e;
+                }
+                *at += 1;
+            }
+        }
+        Self {
+            edge_tris,
+            edge_start,
+            tri_edges,
+            tri_start,
+        }
+    }
+
+    /// The triangles sharing an edge with triangle `t`, once per shared
+    /// edge (a triangle sharing two edges comes twice); none for a triangle
+    /// the index does not cover.
+    pub(crate) fn neighbors(&self, t: usize) -> impl Iterator<Item = u32> + '_ {
+        let range = |starts: &[u32], i: usize| {
+            let lo = starts.get(i).copied().unwrap_or(0) as usize;
+            let hi = starts.get(i + 1).copied().unwrap_or(0) as usize;
+            lo..hi.max(lo)
+        };
+        let edges = self.tri_edges.get(range(&self.tri_start, t)).unwrap_or(&[]);
+        edges.iter().flat_map(move |&e| {
+            self.edge_tris
+                .get(range(&self.edge_start, e as usize))
+                .unwrap_or(&[])
+                .iter()
+                .copied()
+                .filter(move |&o| o as usize != t)
+        })
     }
 }
 
@@ -349,7 +422,7 @@ fn planar_face(mesh: &Mesh, index: &FaceIndex, start: usize) -> Option<Vec<usize
     let mut face = Vec::new();
     while let Some(t) = stack.pop() {
         face.push(t);
-        for &nb in index.neighbors.get(t).map_or(&[][..], Vec::as_slice) {
+        for nb in index.neighbors(t) {
             let nb = nb as usize;
             if seen.get(nb).copied() == Some(false) && coplanar(nb) {
                 if let Some(flag) = seen.get_mut(nb) {
@@ -556,6 +629,81 @@ mod tests {
         assert!(close(r * DVec3::X, DVec3::X));
         assert!(close(r * DVec3::Y, DVec3::NEG_Y));
         assert!(close(snap.pose.translation, snap.point));
+    }
+
+    /// The adjacency as it was built before the compressed lists: a map
+    /// from edge to triangles, then one list per triangle. The oracle for
+    /// the compressed index.
+    fn hashmap_neighbors(mesh: &Mesh) -> Vec<Vec<u32>> {
+        let mut by_edge: HashMap<[u32; 2], Vec<u32>> = HashMap::new();
+        for (i, &[a, b, c]) in mesh.triangles().iter().enumerate() {
+            let i = u32::try_from(i).unwrap();
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                if p != q {
+                    by_edge.entry([p.min(q), p.max(q)]).or_default().push(i);
+                }
+            }
+        }
+        let mut neighbors = vec![Vec::new(); mesh.triangle_count()];
+        for tris in by_edge.values() {
+            for &t in tris {
+                neighbors[t as usize].extend(tris.iter().copied().filter(|&o| o != t));
+            }
+        }
+        neighbors
+    }
+
+    /// Each triangle's neighbours, sorted (the order is not part of the
+    /// contract: the face flood fill sorts what it finds).
+    fn sorted(lists: impl IntoIterator<Item = Vec<u32>>) -> Vec<Vec<u32>> {
+        lists
+            .into_iter()
+            .map(|mut l| {
+                l.sort_unstable();
+                l
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn face_index_csr_equals_the_hashmap_version(
+            vertices in 1_u32..9,
+            raw in proptest::collection::vec((0_u32..9, 0_u32..9, 0_u32..9), 0..80),
+        ) {
+            // Few vertices: edges are shared by many triangles, and some
+            // triangles are degenerate (a repeated corner) or repeated.
+            let positions: Vec<Vec3> = (0..vertices)
+                .map(|i| Vec3::new(i as f32, (i * i) as f32, 0.0))
+                .collect();
+            let triangles: Vec<[u32; 3]> = raw
+                .iter()
+                .map(|&(a, b, c)| [a % vertices, b % vertices, c % vertices])
+                .collect();
+            let mesh = Mesh::new(positions, triangles).unwrap();
+            let index = FaceIndex::build(&mesh);
+            let csr = sorted((0..mesh.triangle_count()).map(|t| index.neighbors(t).collect()));
+            proptest::prop_assert_eq!(csr, sorted(hashmap_neighbors(&mesh)));
+            // Past the last triangle: no neighbours, no panic.
+            proptest::prop_assert_eq!(index.neighbors(mesh.triangle_count()).count(), 0);
+        }
+    }
+
+    #[test]
+    fn face_index_of_a_closed_box_has_three_neighbours_per_triangle() {
+        let mesh = Mesh::cuboid(Vec3::ZERO, Vec3::new(100.0, 60.0, 40.0));
+        let index = FaceIndex::build(&mesh);
+        for t in 0..mesh.triangle_count() {
+            let mut n: Vec<u32> = index.neighbors(t).collect();
+            // Closed and manifold: one other triangle across each edge.
+            assert_eq!(n.len(), 3, "triangle {t}: {n:?}");
+            n.sort_unstable();
+            n.dedup();
+            assert_eq!(n.len(), 3, "triangle {t}");
+            assert!(!n.contains(&(t as u32)));
+        }
+        let empty = FaceIndex::build(&Mesh::default());
+        assert_eq!(empty.neighbors(0).count(), 0);
     }
 
     #[test]

@@ -136,8 +136,9 @@ fn orbit_step_turns_the_camera_and_counts_frames() {
     );
 }
 
-/// Every import is timed (M2-b1): the window's own import records its read
-/// and add phases, and without a renderer it settles as not drawn.
+/// Every import is timed (M2-b1, phases of the reader since M2-b3): the
+/// window's own import records the reader's read, parse, weld and convert
+/// phases and its add phase, and without a renderer it settles as not drawn.
 #[test]
 fn an_import_in_the_window_is_timed_for_perf_report() {
     let dir = scratch("perf-import");
@@ -153,14 +154,20 @@ fn an_import_in_the_window_is_timed_for_perf_report() {
     h.call(&openstation_app::api::Call::new("open").with("path", file.display().to_string()))
         .unwrap();
     assert!(visible(&h, "small_torus"));
-    // THEN the next frame settles the load: read and add timed, no draw
-    // phase and no total without a renderer.
+    // THEN the next frame settles the load: the reader's phases and the add
+    // timed, no draw phase and no total without a renderer.
     h.frames(1);
     let load = h.app.automation.perf.last_import.clone().expect("timed");
     assert_eq!(load.what, "small_torus.glb");
     assert_eq!((load.triangles, load.vertices), (1152, 576));
     let phases: Vec<&str> = load.phases.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(phases, ["read", "add"]);
+    assert_eq!(phases, ["read", "parse", "weld", "convert", "add"]);
+    // An indexed file is not welded; it is read, parsed and converted.
+    let took = |name: &str| load.phases.iter().find(|(n, _)| n == name).map(|p| p.1);
+    assert_eq!(took("weld"), Some(0.0));
+    for name in ["read", "parse", "convert"] {
+        assert!(took(name).is_some_and(|s| s > 0.0), "{name}: {load:?}");
+    }
     assert_eq!(load.total_s, None);
     let report = h.run("perf.report").unwrap();
     let row = report

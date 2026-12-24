@@ -2427,14 +2427,14 @@ impl OpenStationApp {
                 false,
                 move |progress| {
                     progress.set_phase(tr(Text::TaskImportingPhase));
-                    let read = crate::state::read_part(&p);
+                    let (read, reading) = crate::state::read_part_timed(&p);
                     let read_s = started.elapsed().as_secs_f64();
                     Box::new(move |app: &mut OpenStationApp| {
                         let adding = std::time::Instant::now();
                         let result = read.and_then(|r| app.state().add_read_part(&p, r));
                         if let Ok(part) = &result {
                             let add_s = adding.elapsed().as_secs_f64();
-                            app.note_import(&p, started, read_s, add_s, part);
+                            app.note_import(&p, started, read_s, reading, add_s, part);
                         }
                         let ok = result.is_ok();
                         app.report_import(&p.display().to_string(), result);
@@ -2446,13 +2446,13 @@ impl OpenStationApp {
             );
             return true;
         }
-        let read = crate::state::read_part(path);
+        let (read, reading) = crate::state::read_part_timed(path);
         let read_s = started.elapsed().as_secs_f64();
         let adding = std::time::Instant::now();
         let result = read.and_then(|r| self.state().add_read_part(path, r));
         if let Ok(part) = &result {
             let add_s = adding.elapsed().as_secs_f64();
-            self.note_import(path, started, read_s, add_s, part);
+            self.note_import(path, started, read_s, reading, add_s, part);
         }
         let ok = result.is_ok();
         self.report_import(&path.display().to_string(), result);

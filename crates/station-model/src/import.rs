@@ -20,12 +20,29 @@
 //!
 //! Textures and materials are ignored (geometry only). Importers never panic;
 //! every failure is an [`ImportError`].
+//!
+//! **glTF in one transform.** Each glTF primitive is moved by its node's
+//! world matrix and the unit and axis conversion, composed into one matrix,
+//! as it is appended: the vertices are transformed and copied once. Other
+//! formats are converted after reading, as before.
+//!
+//! **Exact weld of unindexed glTF primitives.** A primitive without
+//! `indices` lists three vertices per triangle (glTF 2.0 §3.7.2.1), so
+//! neighbouring triangles would share no vertex. Such a primitive is welded
+//! before its triangles are built: vertices whose three coordinates have
+//! exactly the same bits (after folding -0.0 into +0.0) become one vertex,
+//! which keeps the coordinate of its first occurrence in the file, and the
+//! welded vertices are numbered in order of first occurrence, so a primitive
+//! without repeated positions keeps its vertex order. Nothing is moved or
+//! rounded: positions that differ in any bit stay apart. Indexed primitives
+//! keep the file's vertices as they are.
 
 use crate::mesh::{CircleFeature, Mesh, MeshError};
 use glam::{DQuat, Mat4, Vec3};
 use std::fmt;
 use std::io::Cursor;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 mod reasons;
 
@@ -159,12 +176,45 @@ impl From<MeshError> for ImportError {
     }
 }
 
+/// How long each phase of one import took (plain wall-clock stamps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImportTiming {
+    /// Reading the file's bytes.
+    pub read: Duration,
+    /// The format's reader: parsing, checking and collecting triangles,
+    /// without the weld and the conversion counted below.
+    pub parse: Duration,
+    /// Welding unindexed glTF primitives (zero for every other input).
+    pub weld: Duration,
+    /// Transforming the vertices into the station's units and axes.
+    pub convert: Duration,
+}
+
 /// Import a mesh file, choosing the format from its extension. `options`
 /// defaults to [`ImportOptions::defaults_for`] the detected format.
 ///
 /// # Errors
 /// [`ImportError`] for unreadable, unsupported, malformed or empty files.
 pub fn import_file(path: &Path, options: Option<ImportOptions>) -> Result<Imported, ImportError> {
+    import_file_timed(path, options).0
+}
+
+/// [`import_file`], with how long each phase took. The timing covers the
+/// phases that ran, also when the import failed.
+pub fn import_file_timed(
+    path: &Path,
+    options: Option<ImportOptions>,
+) -> (Result<Imported, ImportError>, ImportTiming) {
+    let mut timing = ImportTiming::default();
+    let result = import_file_into(path, options, &mut timing);
+    (result, timing)
+}
+
+fn import_file_into(
+    path: &Path,
+    options: Option<ImportOptions>,
+    timing: &mut ImportTiming,
+) -> Result<Imported, ImportError> {
     let format = Format::from_path(path).ok_or_else(|| {
         ImportError::UnsupportedFormat(
             path.extension()
@@ -172,12 +222,15 @@ pub fn import_file(path: &Path, options: Option<ImportOptions>) -> Result<Import
                 .unwrap_or_default(),
         )
     })?;
-    let bytes = std::fs::read(path).map_err(|e| ImportError::Io(e.to_string()))?;
-    import_bytes(
+    let started = Instant::now();
+    let bytes = std::fs::read(path).map_err(|e| ImportError::Io(e.to_string()));
+    timing.read = started.elapsed();
+    import_bytes_timed(
         format,
-        &bytes,
+        &bytes?,
         path.parent(),
         options.unwrap_or_else(|| ImportOptions::defaults_for(format)),
+        timing,
     )
 }
 
@@ -192,10 +245,45 @@ pub fn import_bytes(
     base_dir: Option<&Path>,
     options: ImportOptions,
 ) -> Result<Imported, ImportError> {
+    import_bytes_timed(
+        format,
+        bytes,
+        base_dir,
+        options,
+        &mut ImportTiming::default(),
+    )
+}
+
+/// [`import_bytes`], adding the parse, weld and convert phases to `timing`.
+fn import_bytes_timed(
+    format: Format,
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    options: ImportOptions,
+    timing: &mut ImportTiming,
+) -> Result<Imported, ImportError> {
+    let started = Instant::now();
+    let (weld_before, convert_before) = (timing.weld, timing.convert);
+    let result = import_bytes_inner(format, bytes, base_dir, options, timing);
+    // What the reader spent besides the weld and the conversion it did.
+    let inner =
+        timing.weld.saturating_sub(weld_before) + timing.convert.saturating_sub(convert_before);
+    timing.parse += started.elapsed().saturating_sub(inner);
+    result
+}
+
+fn import_bytes_inner(
+    format: Format,
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    options: ImportOptions,
+    timing: &mut ImportTiming,
+) -> Result<Imported, ImportError> {
     let mut circles = Vec::new();
     let mut notes = Vec::new();
     let (raw, skipped) = match format {
-        Format::Gltf => read_gltf(bytes, base_dir)?,
+        // Already in the station's units and axes (one transform).
+        Format::Gltf => read_gltf(bytes, base_dir, options.transform(), timing)?,
         Format::Stl => (read_stl(bytes)?, 0),
         Format::Obj => (read_obj(bytes)?, 0),
         Format::Step => {
@@ -217,8 +305,16 @@ pub fn import_bytes(
     if raw.triangle_count() == 0 {
         return Err(ImportError::NoTriangles);
     }
-    let mut mesh = Mesh::default();
-    mesh.append_transformed(&raw, options.transform())?;
+    let mesh = if format == Format::Gltf {
+        raw
+    } else {
+        let started = Instant::now();
+        let mut mesh = Mesh::default();
+        let converted = mesh.append_transformed(&raw, options.transform());
+        timing.convert += started.elapsed();
+        converted?;
+        mesh
+    };
     // Circles follow the same transform in f64; the defaults (×1, no
     // rotation) leave them bit-exact.
     let scale = f64::from(options.mm_per_unit);
@@ -380,8 +476,14 @@ fn read_obj(bytes: &[u8]) -> Result<Mesh, ImportError> {
 
 /// Read every triangle primitive reachable from the default (or first)
 /// scene — or from every root node if the file has no scenes — with node
-/// transforms baked in.
-fn read_gltf(bytes: &[u8], base_dir: Option<&Path>) -> Result<(Mesh, usize), ImportError> {
+/// transforms baked in, each primitive moved by `convert` (the unit and
+/// axis conversion) composed with its node's world matrix in one step.
+fn read_gltf(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    convert: Mat4,
+    timing: &mut ImportTiming,
+) -> Result<(Mesh, usize), ImportError> {
     check_glb_header(bytes)?;
     // Read without the crate's validation first: one of its checks indexes
     // the accessor list unchecked (see `check_position_accessors`).
@@ -435,9 +537,15 @@ fn read_gltf(bytes: &[u8], base_dir: Option<&Path>) -> Result<(Mesh, usize), Imp
         budget -= 1;
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         if let Some(mesh) = node.mesh() {
+            let to_station = convert * world;
             for primitive in mesh.primitives() {
-                match primitive_triangles(&primitive, &buffers)? {
-                    Some(part) => out.append_transformed(&part, world)?,
+                match primitive_triangles(&primitive, &buffers, &mut timing.weld)? {
+                    Some(part) => {
+                        let started = Instant::now();
+                        let appended = out.append_transformed(&part, to_station);
+                        timing.convert += started.elapsed();
+                        appended?;
+                    }
                     None => skipped += 1,
                 }
             }
@@ -719,10 +827,13 @@ fn percent_decodes_to_utf8(uri: &str) -> bool {
     std::str::from_utf8(&out).is_ok()
 }
 
-/// One primitive as a triangle mesh; `None` for point/line primitives.
+/// One primitive as a triangle mesh; `None` for point/line primitives. A
+/// primitive without indices is welded first ([`weld_exact`]); the time
+/// that takes is added to `weld_time`.
 fn primitive_triangles(
     primitive: &gltf::Primitive<'_>,
     buffers: &[gltf::buffer::Data],
+    weld_time: &mut Duration,
 ) -> Result<Option<Mesh>, ImportError> {
     use gltf::mesh::Mode;
     let mode = primitive.mode();
@@ -737,11 +848,22 @@ fn primitive_triangles(
         return Ok(None);
     };
     let positions: Vec<Vec3> = positions.map(Vec3::from_array).collect();
-    let n =
-        u32::try_from(positions.len()).map_err(|_| MeshError::TooManyVertices(positions.len()))?;
-    let indices: Vec<u32> = match reader.read_indices() {
-        Some(ix) => ix.into_u32().collect(),
-        None => (0..n).collect(),
+    if u32::try_from(positions.len()).is_err() {
+        return Err(MeshError::TooManyVertices(positions.len()).into());
+    }
+    let (positions, indices): (Vec<Vec3>, Vec<u32>) = match reader.read_indices() {
+        Some(ix) => (positions, ix.into_u32().collect()),
+        None => {
+            // Refused here, before the weld renumbers the vertices, so the
+            // error names the vertex as the file counts it.
+            if let Some(vertex) = positions.iter().position(|p| !p.is_finite()) {
+                return Err(MeshError::NonFiniteVertex { vertex }.into());
+            }
+            let started = Instant::now();
+            let welded = weld_exact(&positions);
+            *weld_time += started.elapsed();
+            welded
+        }
     };
     let triangles: Vec<[u32; 3]> = match mode {
         Mode::TriangleStrip => indices
@@ -768,6 +890,62 @@ fn primitive_triangles(
         _ => indices.as_chunks::<3>().0.to_vec(),
     };
     Ok(Some(Mesh::new(positions, triangles)?))
+}
+
+/// Weld the vertices of an unindexed primitive exactly (see the module
+/// docs): the welded positions and, for every input vertex, its index into
+/// them.
+///
+/// Positions are equal when the bits of all three coordinates are equal
+/// after `+ 0.0` (which turns -0.0 into +0.0 and changes nothing else).
+/// Each group keeps the value of its first vertex in the input, and groups
+/// are numbered in order of first occurrence, so input without repeated
+/// positions comes back in the same order. O(n log n): one sort of
+/// `(key, index)`. `positions.len()` must fit a `u32` (the caller checks);
+/// beyond that the rest is left out rather than wrapped.
+fn weld_exact(positions: &[Vec3]) -> (Vec<Vec3>, Vec<u32>) {
+    let key = |p: Vec3| {
+        let p = p + Vec3::ZERO;
+        [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+    };
+    let mut order: Vec<([u32; 3], u32)> = positions
+        .iter()
+        .zip(0..=u32::MAX)
+        .map(|(&p, i)| (key(p), i))
+        .collect();
+    // The index breaks ties, so every group starts with its first vertex.
+    order.sort_unstable();
+    // For every vertex, the first vertex of its group (never after it).
+    let mut first = vec![0_u32; order.len()];
+    let mut group: Option<([u32; 3], u32)> = None;
+    for &(k, i) in &order {
+        let head = match group {
+            Some((gk, head)) if gk == k => head,
+            _ => {
+                group = Some((k, i));
+                i
+            }
+        };
+        if let Some(slot) = first.get_mut(i as usize) {
+            *slot = head;
+        }
+    }
+    // Number the groups as their first vertices come in the input.
+    let mut welded = Vec::new();
+    let mut new_id = vec![0_u32; order.len()];
+    let mut indices = Vec::with_capacity(order.len());
+    for (i, (&head, &p)) in first.iter().zip(positions).enumerate() {
+        if head as usize == i {
+            // At most `u32::MAX` vertices were keyed, so the count fits.
+            let id = u32::try_from(welded.len()).unwrap_or(u32::MAX);
+            welded.push(p);
+            if let Some(slot) = new_id.get_mut(i) {
+                *slot = id;
+            }
+        }
+        indices.push(new_id.get(head as usize).copied().unwrap_or(0));
+    }
+    (welded, indices)
 }
 
 #[cfg(test)]
@@ -1038,6 +1216,269 @@ endsolid t
             matches!(&err, ImportError::Parse { format: Format::Sat, message } if message.contains("STEP")),
             "{err}"
         );
+    }
+
+    /// A glTF with one primitive over `positions` (glTF units), indexed by
+    /// `indices` when given, in an embedded base64 buffer; no node transform.
+    fn one_primitive(positions: &[[f32; 3]], indices: Option<&[u32]>) -> String {
+        let mut buf = Vec::new();
+        for c in positions.iter().flatten() {
+            buf.extend(c.to_le_bytes());
+        }
+        let pos_len = buf.len();
+        for i in indices.unwrap_or(&[]) {
+            buf.extend(i.to_le_bytes());
+        }
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in positions {
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+        let (index_attr, index_view, index_accessor) = match indices {
+            Some(ix) => (
+                r#", "indices": 1"#.to_owned(),
+                format!(
+                    r#", {{"buffer": 0, "byteOffset": {pos_len}, "byteLength": {}}}"#,
+                    4 * ix.len()
+                ),
+                format!(
+                    r#", {{"bufferView": 1, "componentType": 5125, "count": {}, "type": "SCALAR"}}"#,
+                    ix.len()
+                ),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        };
+        format!(
+            r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0]}}],
+  "nodes": [{{"mesh": 0}}],
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}{index_attr}}}]}}],
+  "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{}"}}],
+  "bufferViews": [{{"buffer": 0, "byteLength": {pos_len}}}{index_view}],
+  "accessors": [{{"bufferView": 0, "componentType": 5126, "count": {}, "type": "VEC3",
+                  "min": [{}, {}, {}], "max": [{}, {}, {}]}}{index_accessor}]
+}}"#,
+            buf.len(),
+            base64_encode(&buf),
+            positions.len(),
+            min[0],
+            min[1],
+            min[2],
+            max[0],
+            max[1],
+            max[2],
+        )
+    }
+
+    fn bits(p: Vec3) -> [u32; 3] {
+        p.to_array().map(f32::to_bits)
+    }
+
+    /// Millimetres and Z up already: the station frame is the file's.
+    const AS_IS: ImportOptions = ImportOptions {
+        mm_per_unit: 1.0,
+        y_up: false,
+    };
+
+    #[test]
+    fn gltf_unindexed_is_welded_exactly() {
+        // Two triangles sharing the edge B-C, written unindexed: six vertices.
+        let (a, b, c, d) = (
+            [0.1_f32, 0.2, 0.3],
+            [1.7, 0.2, 0.3],
+            [0.1, 1.3, 0.3],
+            [1.7, 1.3, 0.3],
+        );
+        let json = one_primitive(&[a, b, c, c, b, d], None);
+        let imp = import_bytes(Format::Gltf, json.as_bytes(), None, AS_IS).unwrap();
+        // Four vertices, in order of first occurrence, bit for bit the file's.
+        let got: Vec<[u32; 3]> = imp.mesh.positions().iter().map(|p| bits(*p)).collect();
+        let want: Vec<[u32; 3]> = [a, b, c, d]
+            .iter()
+            .map(|p| bits(Vec3::from_array(*p)))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(imp.mesh.triangles(), [[0, 1, 2], [2, 1, 3]]);
+        // The shared edge is one edge now: 5 edges, not 6.
+        assert_eq!(imp.mesh.unique_edges().len(), 5);
+        // With the glTF defaults (metres, Y up): each welded vertex is its
+        // file value moved by the one conversion matrix, bit for bit.
+        let gltf = ImportOptions::defaults_for(Format::Gltf);
+        let imp = import_bytes(Format::Gltf, json.as_bytes(), None, gltf).unwrap();
+        let got: Vec<[u32; 3]> = imp.mesh.positions().iter().map(|p| bits(*p)).collect();
+        let want: Vec<[u32; 3]> = [a, b, c, d]
+            .iter()
+            .map(|p| bits(gltf.transform().transform_point3(Vec3::from_array(*p))))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(imp.mesh.triangles(), [[0, 1, 2], [2, 1, 3]]);
+    }
+
+    #[test]
+    fn weld_keeps_file_order_without_repeats() {
+        // Not in sorted order: a weld that kept its sort order would fail.
+        let p = [
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(3.0, -2.0, 0.0),
+        ];
+        let (welded, indices) = weld_exact(&p);
+        assert_eq!(welded, p);
+        assert_eq!(indices, [0, 1, 2]);
+        assert_eq!(weld_exact(&[]), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn weld_folds_negative_zero() {
+        let neg = Vec3::new(-0.0, 1.0, 2.0);
+        let pos = Vec3::new(0.0, 1.0, 2.0);
+        // One ulp away is another position, however close.
+        let ulp = Vec3::new(f32::from_bits(1), 1.0, 2.0);
+        let (welded, indices) = weld_exact(&[neg, ulp, pos, ulp]);
+        assert_eq!(indices, [0, 1, 0, 1]);
+        // The group keeps the value of its first vertex: -0.0, as written.
+        assert_eq!(welded.len(), 2);
+        assert_eq!(bits(welded[0]), bits(neg));
+        assert_eq!(bits(welded[1]), bits(ulp));
+    }
+
+    #[test]
+    fn gltf_indexed_keeps_the_files_vertices() {
+        // Vertex 3 repeats vertex 0's position; the file's indices say
+        // which vertex each corner uses, and that is kept.
+        let p = [
+            [0.0_f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let json = one_primitive(&p, Some(&[0, 1, 2, 3, 2, 1]));
+        let imp = import_bytes(Format::Gltf, json.as_bytes(), None, AS_IS).unwrap();
+        assert_eq!(imp.mesh.positions().len(), 4);
+        assert_eq!(imp.mesh.triangles(), [[0, 1, 2], [3, 2, 1]]);
+        // The same corners unindexed are welded: vertex 3 joins vertex 0.
+        let soup = [p[0], p[1], p[2], p[3], p[2], p[1]];
+        let imp = import_bytes(
+            Format::Gltf,
+            one_primitive(&soup, None).as_bytes(),
+            None,
+            AS_IS,
+        )
+        .unwrap();
+        assert_eq!(imp.mesh.positions().len(), 3);
+        assert_eq!(imp.mesh.triangles(), [[0, 1, 2], [0, 2, 1]]);
+    }
+
+    #[test]
+    fn a_non_finite_unindexed_vertex_is_named_as_the_file_counts_it() {
+        // Vertices 3 and 4 repeat 2 and 1, vertex 5 is not finite: after a
+        // weld it would be vertex 3, so the error must come before the weld.
+        let p = [
+            [0.0_f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [f32::NAN, 0.0, 0.0],
+        ];
+        let mut buf = Vec::new();
+        for c in p.iter().flatten() {
+            buf.extend(c.to_le_bytes());
+        }
+        let json = one_primitive(&[[0.0; 3]; 6], None).replacen(
+            &base64_encode(&[0_u8; 72]),
+            &base64_encode(&buf),
+            1,
+        );
+        let err = import_bytes(Format::Gltf, json.as_bytes(), None, AS_IS).unwrap_err();
+        assert_eq!(
+            err,
+            ImportError::Mesh(MeshError::NonFiniteVertex { vertex: 5 })
+        );
+    }
+
+    #[test]
+    fn import_file_timed_reports_every_phase() {
+        let dir =
+            std::env::temp_dir().join(format!("openstation-import-timed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A 1152-triangle torus, unindexed (welded) and indexed (not).
+        let soup = dir.join("soup.glb");
+        let indexed = dir.join("indexed.glb");
+        std::fs::write(&soup, crate::gltf_sample::torus_glb(24, false).unwrap()).unwrap();
+        std::fs::write(&indexed, crate::gltf_sample::torus_glb(24, true).unwrap()).unwrap();
+        let zero = Duration::ZERO;
+        let (result, t) = import_file_timed(&soup, None);
+        let mesh = result.unwrap().mesh;
+        assert_eq!((mesh.triangle_count(), mesh.positions().len()), (1152, 576));
+        assert!(
+            t.read > zero && t.parse > zero && t.weld > zero && t.convert > zero,
+            "{t:?}"
+        );
+        let (result, t) = import_file_timed(&indexed, None);
+        assert_eq!(result.unwrap().mesh.positions().len(), 576);
+        assert!(t.read > zero && t.parse > zero && t.convert > zero, "{t:?}");
+        assert_eq!(t.weld, zero, "an indexed file is not welded");
+        // STL is converted after reading; nothing to weld.
+        let stl = dir.join("two.stl");
+        std::fs::write(&stl, ASCII_STL).unwrap();
+        let (result, t) = import_file_timed(&stl, None);
+        assert_eq!(result.unwrap().mesh.triangle_count(), 2);
+        assert!(t.read > zero && t.parse > zero && t.convert > zero, "{t:?}");
+        assert_eq!(t.weld, zero);
+        // The same result as the untimed call.
+        assert_eq!(
+            import_file(&soup, None).unwrap(),
+            import_file_timed(&soup, None).0.unwrap()
+        );
+        // A file that is not there: the error, and no phase after reading.
+        let (result, t) = import_file_timed(&dir.join("missing.glb"), None);
+        assert!(matches!(result, Err(ImportError::Io(_))));
+        assert_eq!((t.parse, t.weld, t.convert), (zero, zero, zero));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    proptest::proptest! {
+        /// Every vertex maps to a welded vertex with its own bits (-0.0 and
+        /// +0.0 alike), no two welded vertices are equal, and they come in
+        /// order of first occurrence.
+        #[test]
+        fn weld_maps_every_vertex_to_its_own_bits(
+            picks in proptest::collection::vec(0_usize..12, 0..200),
+        ) {
+            // A small pool, so positions repeat; -0.0 and +0.0 both in it.
+            let pool: Vec<Vec3> = (0..12)
+                .map(|i| match i {
+                    0 => Vec3::new(-0.0, 0.0, 1.0),
+                    1 => Vec3::new(0.0, 0.0, 1.0),
+                    i => Vec3::new(i as f32 * 0.1, -(i as f32), 3.0),
+                })
+                .collect();
+            let p: Vec<Vec3> = picks.iter().map(|&i| pool[i]).collect();
+            let (welded, indices) = weld_exact(&p);
+            let folded = |v: Vec3| bits(v + Vec3::ZERO);
+            proptest::prop_assert_eq!(indices.len(), p.len());
+            let mut next = 0_u32;
+            for (v, &i) in p.iter().zip(&indices) {
+                proptest::prop_assert_eq!(folded(welded[i as usize]), folded(*v));
+                // A new id is always the next one: first-occurrence order.
+                proptest::prop_assert!(i <= next);
+                if i == next {
+                    proptest::prop_assert_eq!(bits(welded[i as usize]), bits(*v));
+                    next += 1;
+                }
+            }
+            proptest::prop_assert_eq!(next as usize, welded.len());
+            let mut keys: Vec<[u32; 3]> = welded.iter().map(|v| folded(*v)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            proptest::prop_assert_eq!(keys.len(), welded.len());
+        }
     }
 
     fn base64_encode(data: &[u8]) -> String {

@@ -341,9 +341,11 @@ pub struct LoadResult {
     pub triangles: usize,
     /// Vertices it added.
     pub vertices: usize,
-    /// Its phases in order, s (an import: `read` = read, parse and convert
-    /// on the background thread; `add` = into the station on the window's
-    /// thread; `draw` = until the renderer held it).
+    /// Its phases in order, s (an import: `read`, `parse`, `weld` and
+    /// `convert` = the reader's phases on the background thread; `add` =
+    /// into the station on the window's thread; `draw` = the rest of the
+    /// total, handing the part to the window's thread included, until the
+    /// renderer held it).
     pub phases: Vec<(String, f64)>,
     /// From before the file was read to the first frame after the renderer
     /// held the mesh, s; `None` without a renderer.

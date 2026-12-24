@@ -246,7 +246,10 @@ impl PerfRun {
 pub(super) struct PendingLoad {
     what: String,
     started: Instant,
+    /// From `started` until the file was read and converted, s.
     read_s: f64,
+    /// The reader's phases within that time.
+    reading: station_model::import::ImportTiming,
     add_s: f64,
     /// The window frame it was added in.
     added_frame: u64,
@@ -335,11 +338,14 @@ impl OpenStationApp {
     }
 
     /// An import was added to the station: time it until it is drawn.
+    /// `read_s` is the time until the file was read and converted, and
+    /// `reading` the reader's phases within it.
     pub(super) fn note_import(
         &mut self,
         path: &std::path::Path,
         started: Instant,
         read_s: f64,
+        reading: station_model::import::ImportTiming,
         add_s: f64,
         part: &crate::state::ImportedPart,
     ) {
@@ -356,6 +362,7 @@ impl OpenStationApp {
             ),
             started,
             read_s,
+            reading,
             add_s,
             added_frame: self.frames,
             triangles: part.triangles,
@@ -380,8 +387,20 @@ impl OpenStationApp {
             .resident
             .is_some()
             .then(|| p.started.elapsed().as_secs_f64());
-        let mut phases = vec![("read".to_owned(), p.read_s), ("add".to_owned(), p.add_s)];
+        let r = &p.reading;
+        let mut phases: Vec<(String, f64)> = [
+            ("read", r.read),
+            ("parse", r.parse),
+            ("weld", r.weld),
+            ("convert", r.convert),
+        ]
+        .into_iter()
+        .map(|(n, d)| (n.to_owned(), d.as_secs_f64()))
+        .collect();
+        phases.push(("add".to_owned(), p.add_s));
         if let Some(t) = total {
+            // The rest of the total: handing the read part to the window's
+            // thread, and from the add until the renderer held it.
             phases.push(("draw".to_owned(), (t - p.read_s - p.add_s).max(0.0)));
         }
         let load = LoadResult {

@@ -93,6 +93,14 @@ pub fn read_part(path: &Path) -> Result<import::Imported, ImportError> {
     import::import_file(path, None)
 }
 
+/// [`read_part`], with how long reading, parsing, welding and converting
+/// took (`perf.report` shows them for the window's import).
+pub fn read_part_timed(
+    path: &Path,
+) -> (Result<import::Imported, ImportError>, import::ImportTiming) {
+    import::import_file_timed(path, None)
+}
+
 /// The whole application state below the UI.
 pub struct AppState {
     /// The loaded station.
@@ -461,6 +469,8 @@ impl AppState {
             .station
             .add_object(name.clone(), ObjectKind::Part, pose, Some(mesh))
             .map_err(|e| ImportError::Io(e.to_string()))?;
+        // Drawable at once; its edges and pick tree are built meanwhile.
+        let _ = self.prewarm_in_background(mesh);
         self.journal.record(
             Step::RemoveObject(id),
             te(E::JournalImport).replacen("{}", &name, 1),
@@ -473,6 +483,62 @@ impl AppState {
             circles,
             notes: imported.notes,
         })
+    }
+
+    /// Build a large mesh's display edges and pick tree on a background
+    /// thread, so neither the first pick nor the first edge display waits
+    /// for them on the window's thread. The mesh is shared with the thread,
+    /// not copied; a pick that comes before the build is done waits for it
+    /// (each cache is built once, whoever asks first). `None` (nothing
+    /// started) for an unknown mesh, a mesh at or below
+    /// [`pick::BVH_PICK_MIN_TRIANGLES`] triangles (picked without the tree),
+    /// or when no thread could be started (then the caches are built on
+    /// first use, as before). The handle is for tests; nothing waits on it.
+    pub fn prewarm_in_background(
+        &self,
+        id: station_model::scene::MeshId,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let mesh = self.station.mesh_arc(id)?;
+        if mesh.triangle_count() <= pick::BVH_PICK_MIN_TRIANGLES {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("mesh-prewarm".to_owned())
+            .spawn(move || mesh.prewarm())
+            .ok()
+    }
+
+    /// The large meshes of the station (above
+    /// [`pick::BVH_PICK_MIN_TRIANGLES`] triangles), shared, in id order.
+    fn large_meshes(&self) -> Vec<std::sync::Arc<Mesh>> {
+        // Meshes are stored append-only from id 0 up, so the ids end at the
+        // first one the station does not have.
+        (0..)
+            .map(station_model::scene::MeshId)
+            .map_while(|id| self.station.mesh_arc(id))
+            .filter(|m| m.triangle_count() > pick::BVH_PICK_MIN_TRIANGLES)
+            .collect()
+    }
+
+    /// [`AppState::prewarm_in_background`] for every large mesh of the
+    /// station (after a station file is opened), on ONE background thread
+    /// that builds them in turn, so a station of many parts does not start
+    /// a burst of threads beside the window's first frames. `None` when the
+    /// station has no large mesh or no thread could be started (the caches
+    /// are then built on first use). The handle is for tests.
+    pub fn prewarm_all_in_background(&self) -> Option<std::thread::JoinHandle<()>> {
+        let meshes = self.large_meshes();
+        if meshes.is_empty() {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("mesh-prewarm".to_owned())
+            .spawn(move || {
+                for mesh in meshes {
+                    mesh.prewarm();
+                }
+            })
+            .ok()
     }
 
     /// Place an object (its pose relative to its parent, or the world), as
@@ -1496,6 +1562,109 @@ mod tests {
             .unwrap();
         assert_eq!(state.click_place_target(pixel, size), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Waits (up to a minute) until something has built the mesh's tree.
+    fn tree_gets_built(mesh: &Mesh) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            if mesh.bvh_if_built().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// A generated 20 000-triangle torus (n = 100) written to `dir`.
+    fn torus_file(dir: &Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join("torus.glb");
+        let bytes = station_model::gltf_sample::torus_glb(100, false).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "openstation-state-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+    }
+
+    #[test]
+    fn prewarm_in_background_builds_the_bvh() {
+        let dir = scratch_dir("prewarm");
+        let file = torus_file(&dir);
+        // The unindexed file is welded on the way in: n² vertices.
+        let (read, timing) = read_part_timed(&file);
+        let imported = read.unwrap();
+        assert_eq!(imported.mesh.triangle_count(), 20_000);
+        assert_eq!(imported.mesh.positions().len(), 10_000);
+        assert!(timing.weld > std::time::Duration::ZERO, "{timing:?}");
+        // A mesh stored without the import path has no tree yet; the
+        // background build makes it, shared with the station's copy.
+        let mut state = AppState::demo();
+        let id = state.station.add_mesh(imported.mesh.clone());
+        assert!(state.station.mesh(id).unwrap().bvh_if_built().is_none());
+        let handle = state.prewarm_in_background(id).expect("a thread");
+        handle.join().unwrap();
+        let mesh = state.station.mesh(id).unwrap();
+        assert!(mesh.bvh_if_built().is_some());
+        assert!(std::sync::Arc::ptr_eq(
+            mesh.bvh_if_built().unwrap(),
+            state.station.mesh_arc(id).unwrap().bvh_if_built().unwrap()
+        ));
+        // Small meshes (picked without a tree) and unknown ids: nothing.
+        let plate = state.object_by_name("Plate").unwrap();
+        let plate_mesh = state.station.object(plate).unwrap().mesh.unwrap();
+        assert!(state.prewarm_in_background(plate_mesh).is_none());
+        assert!(
+            state
+                .prewarm_in_background(station_model::scene::MeshId(usize::MAX))
+                .is_none()
+        );
+        // The window's import (read, then add) starts the build by itself:
+        // nothing else here asks for the tree, yet it gets built.
+        let part = state.add_read_part(&file, imported).unwrap();
+        let added = state.station.object(part.id).unwrap().mesh.unwrap();
+        assert!(tree_gets_built(state.station.mesh(added).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn station_load_prewarms_every_large_mesh() {
+        let dir = scratch_dir("prewarm-load");
+        let file = torus_file(&dir);
+        let mut state = AppState::demo();
+        let part = state.import_path(&file).unwrap();
+        let saved = dir.join("with-torus.ostation");
+        crate::archive::save_file(&state, &saved).unwrap();
+        // Opened again: the torus's tree is built without being asked for.
+        let loaded = crate::archive::load_file(&saved).unwrap();
+        let torus = loaded.object_by_name(&part.name).unwrap();
+        let mesh = loaded.station.object(torus).unwrap().mesh.unwrap();
+        assert!(tree_gets_built(loaded.station.mesh(mesh).unwrap()));
+        // Every mesh above the pick threshold is built by ONE thread (the
+        // handle is a single thread's), none other.
+        let mut state = loaded;
+        for _ in 0..3 {
+            state.station.add_mesh(read_part(&file).unwrap().mesh);
+        }
+        let large: Vec<_> = (0..)
+            .map(station_model::scene::MeshId)
+            .map_while(|id| state.station.mesh(id))
+            .filter(|m| m.triangle_count() > pick::BVH_PICK_MIN_TRIANGLES)
+            .collect();
+        assert!(large.len() >= 4);
+        assert!(large.iter().skip(1).all(|m| m.bvh_if_built().is_none()));
+        let handle = state.prewarm_all_in_background().expect("one thread");
+        handle.join().unwrap();
+        assert!(large.iter().all(|m| m.bvh_if_built().is_some()));
+        // A station of small meshes only starts nothing.
+        assert!(AppState::demo().prewarm_all_in_background().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
