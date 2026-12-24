@@ -649,7 +649,7 @@ Order and waves (critic section 5, adjusted for N1): **REL-b5 first, with the us
 - **Files:** `.github/workflows/ci.yml` (extended: action majors, the `check` script step, the smoke shot, the `coverage` job; `bench` kept as M1-a5 wrote it), `nightly.yml` (extended: job `full` added; `stable-fuzz` and `fuzz` kept with REL-a3c's rows), new `release.yml`, `scripts/release-check.py`.
 - **Steps:** per Approach H; after merge, `workflow_dispatch` runs of `nightly.yml` and of `release.yml` (dry run), quoted.
 - **Local validation:** `release-check.py --self-test` with canned CHANGELOG, Cargo.toml and USER_GUIDE text. It must fail on a mismatched tag, a missing dated heading, and a path dependency with a version.
-- **CI:** everything in Approach H.
+- **CI:** everything in Approach H. Also (REL-b1a's request, lead note L42): the release workflow's Windows job runs `cargo test -p openstation-app --release --test windows_imports` on the program it ships, so the shipped program's imports are the ones REL-b1a checks.
 - **Docs:** testing.md (where coverage and fuzz run), quality.md (how the bench gate runs, pointing to M1-a5), progress.
 
 ### REL-b4 - Versioning (S) - builds the app

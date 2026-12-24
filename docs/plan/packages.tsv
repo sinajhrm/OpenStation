@@ -209,6 +209,7 @@ REL-c1	xplat	app	S	0	done		Cross-target clippy for Linux and macOS from the deve
 REL-c2	xplat	lib	M	8	done	M8-3c1,M8-2a6a,M8-3b-4	HTTPS off Windows through the system curl, tested on both transports
 REL-c3a	xplat	lib	M	9	done	REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	Key stores for macOS and Linux in ai-core through security and secret-tool: secrets.rs split, Cached with peek, the child runner
 REL-c3	xplat	app	S	10	done	REL-c3a,REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	App side of the system key store: prime_secrets, peek in Preferences, the shared fake provider, SC-M8-30 through curl
+REL-c3b	xplat	app	M	11	open	REL-c3	Key-store follow-ups: ai.key and ai.provider.remove off the window's thread, sign-ins read past Cached
 REL-c4	xplat	app	S	24	open	M2-b4,M8-6a3,M8-2a9,M8-3c1,M8-3c3,M6-c1a,M6-c1b,M8-4a2-1,M8-4a2-2,REL-c2	Recovery file locks, private api.txt, Windows-only clients hidden, system.info
 REL-c5	xplat	app	M	25	open	REL-c4,M2-b1,M4-e2,M8-3c3,M8-4a4,M8-6a2,REL-b1a,REL-b1b,REL-b4	Launcher parity: sh source guard, xcheck, doctor rows, parity test
 REL-c6	xplat	lib	S	27	open	REL-b3,REL-b5,REL-c2,REL-c3,REL-c4,REL-c5	CI jobs: curl on all systems, sh doctor/smoke, Keychain and Secret Service
