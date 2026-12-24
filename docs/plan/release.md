@@ -539,6 +539,17 @@ Order and waves (critic section 5, adjusted for N1): **REL-b5 first, with the us
 - **CI:** nightly on ubuntu-latest (`fuzz`) and ubuntu-latest plus windows-latest (`stable-fuzz`). [UNVERIFIED] until that quote.
 - **Docs:** decisions.md dependency line for libfuzzer-sys in these workspaces (if approved), progress.
 
+### REL-a3d - import errors without raw dumps (S) - small crates only (added by the lead 2026-12-24)
+- **What the nightly cargo-fuzz job found** (run 51513292585, target `import_stl`, the first run of the station-model targets): for a damaged ASCII STL the import error is `invalid Stl file: invalid facet header: [...]` followed by a debug print of the file's own tokens, escape sequences and brackets included. The other four targets (`import_step`, `import_sat`, `import_obj`, `import_gltf`) and both backup targets ran their 60 s clean. The oracle caught it only because the input happened to hold the text `Str(`; any damaged facet header gives such a dump.
+- **Rule broken:** an error a user reads is a sentence, never a raw dump (docs/conventions.md; REL-a3a's "errors say where").
+- **The job:**
+  1. The STL reader's errors become OpenStation's own sentences: what is wrong (for example "a facet does not start with 'facet normal'", "the file ends inside a facet", "the triangle count in the header does not fit the file's length") and that the file is an STL file. Nothing from a third-party error's text reaches the user unless it is known to be a plain sentence. Look at the OBJ and glTF branches for the same pattern (a third-party error passed through) and treat them alike; REL-a3a put guards in front of those readers, which stay.
+  2. The oracle (the harness's rule for error texts, shared by the tests, the examples and the fuzz targets) refuses escaped dumps in general: a message that holds `\u{`, `\0`, `["` or `", "`, or that is longer than a few hundred characters, is a finding. Run the 60 s stable example again afterwards and fix what the stricter rule finds.
+  3. The crashing input of the run (106 bytes; the lead provides the file) goes under `tests/corpus/malformed/stl/` with a regression test.
+- **Tests:** the regression input; `stl_errors_are_sentences` over the truncation and mutation sets of REL-a3a (no message with a dump, each names STL); the same check for OBJ and glTF; the oracle's own tests for the new refusals.
+- **CI:** the integrator starts the nightly `fuzz` job for station-model by hand and quotes the five targets' lines.
+- **Depends on:** REL-a3a, REL-a3c.
+
 ### REL-a4a - Panic-site census and parser-module lock-down (M) - builds the app
 - **Depends on:** REL-a3a and REL-a3b (the harness proves the fixes); REL-a5 (settings.rs gets its `welcome` line before it is locked, F10).
 - **Files:** the modules listed in Approach C step 2.

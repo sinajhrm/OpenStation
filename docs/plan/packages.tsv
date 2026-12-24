@@ -183,6 +183,7 @@ REL-a7	release	app	M	19	open	REL-a5,M2-a5	Accessibility: focus ring, default key
 REL-a3a	release	lib	M	1	done	M1-a2a	Malformed-input harness: fuzzkit generators, station-model and backup tests, examples
 REL-a3b	release	app	M	2	open	REL-a3a	Malformed-input harness: app, mcp and ai-core parsers
 REL-a3c	release	lib	S	3	open	REL-a3a,M1-a3	cargo-fuzz workspaces for station-model and backup plus nightly rows
+REL-a3d	release	lib	S	4	open	REL-a3a,REL-a3c	Import errors without raw dumps: STL (found by the nightly fuzz job), OBJ and glTF alike; the oracle refuses escaped dumps
 REL-a4a	release	app	M	19	open	REL-a3a,REL-a3b,REL-a5	Panic-site census and lock-down of parser modules
 REL-a4b	release	app	M	25	open	REL-a4a,M8-ev1	Actionable error messages: engine errors, task failures, window errors
 REL-a6a	release	lib	S	27	open	M1-a5,REL-b3	Coverage measurement of kine, virtual-controller, backup
