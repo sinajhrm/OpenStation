@@ -13,6 +13,8 @@ use std::path::Path;
 
 use backup::cfg::{CfgFile, CfgInstance};
 use backup::irc5::{BackInfo, Irc5Backup, decode_text};
+use backup::osbackup;
+use backup::safe_path::Limits;
 use backup::tar::TarArchive;
 
 /// One entry point under test.
@@ -27,11 +29,25 @@ pub enum Target {
     Cfg,
     /// `BackInfo::parse` on the text `decode_text` gives (lenient).
     Backinfo,
+    /// `osbackup::open`, the station backup, which reads the archive with
+    /// `TarArchive::parse_strict` first; then the reads of a verified
+    /// backup.
+    Osbackup,
 }
+
+/// The longest refusal a strict reader may give, in characters: a name
+/// longer than 96 characters is shown by its start and its length.
+pub const MAX_MESSAGE_CHARS: usize = 400;
 
 impl Target {
     /// Every target, in tag order.
-    pub const ALL: [Target; 4] = [Target::Tar, Target::Irc5, Target::Cfg, Target::Backinfo];
+    pub const ALL: [Target; 5] = [
+        Target::Tar,
+        Target::Irc5,
+        Target::Cfg,
+        Target::Backinfo,
+        Target::Osbackup,
+    ];
 
     /// The name used on the command line and in file names.
     pub fn name(self) -> &'static str {
@@ -40,6 +56,7 @@ impl Target {
             Target::Irc5 => "irc5",
             Target::Cfg => "cfg",
             Target::Backinfo => "backinfo",
+            Target::Osbackup => "osbackup",
         }
     }
 
@@ -55,13 +72,16 @@ impl Target {
             Target::Irc5 => "irc5.tar",
             Target::Cfg => "cfg",
             Target::Backinfo => "backinfo",
+            Target::Osbackup => "osbackup",
         }
     }
 
     /// The target of a saved input, by its file name.
     pub fn from_file_name(name: &str) -> Option<Self> {
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".irc5.tar") {
+        if lower.ends_with(".osbackup") {
+            Some(Target::Osbackup)
+        } else if lower.ends_with(".irc5.tar") {
             Some(Target::Irc5)
         } else if lower.ends_with(".tar") {
             Some(Target::Tar)
@@ -81,6 +101,7 @@ impl Target {
             Target::Irc5 => 1,
             Target::Cfg => 2,
             Target::Backinfo => 3,
+            Target::Osbackup => 4,
         }
     }
 
@@ -98,6 +119,7 @@ impl Target {
             ],
             Target::Cfg => vec![("eio", cfg_text().into_bytes())],
             Target::Backinfo => vec![("index", INDEX.as_bytes().to_vec())],
+            Target::Osbackup => vec![("station", station_backup())],
         }
     }
 
@@ -107,6 +129,7 @@ impl Target {
             Target::Tar | Target::Irc5 => TAR_TOKENS,
             Target::Cfg => CFG_TOKENS,
             Target::Backinfo => BACKINFO_TOKENS,
+            Target::Osbackup => OSBACKUP_TOKENS,
         }
     }
 
@@ -138,8 +161,36 @@ impl Target {
                 let _ = BackInfo::parse(&decode_text(input).0);
                 Ok(())
             }
+            Target::Osbackup => match osbackup::open(input.to_vec(), &Limits::DEFAULT) {
+                Ok(verified) => {
+                    let _ = verified.header().station.len();
+                    let bytes: usize = verified.files().values().map(Vec::len).sum();
+                    let _ = (bytes, verified.dirs().len());
+                    Ok(())
+                }
+                Err(e) => check_message(self, &e.to_string()),
+            },
         }
     }
+}
+
+/// A refusal of `TarArchive::parse_strict` names the format, the entry
+/// and the byte offset, in a sentence of at most [`MAX_MESSAGE_CHARS`].
+pub fn check_strict_message(message: &str) -> Result<(), String> {
+    let lower = message.to_ascii_lowercase();
+    if !(lower.contains("tar") && lower.contains("entry") && lower.contains("byte")) {
+        return Err(format!(
+            "a strict tar error that does not name the format, the entry and the byte: \
+             {message:?}"
+        ));
+    }
+    if message.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(format!(
+            "a strict tar error of {} characters: {message:?}",
+            message.chars().count()
+        ));
+    }
+    Ok(())
 }
 
 /// What the app does with an opened backup: every file read, the index's
@@ -180,6 +231,7 @@ pub fn check_message(target: Target, message: &str) -> Result<(), String> {
     let names_format = match target {
         Target::Tar => lower.contains("tar"),
         Target::Irc5 => lower.contains("tar") || lower.contains("backup"),
+        Target::Osbackup => lower.contains("station backup"),
         Target::Cfg | Target::Backinfo => true,
     };
     if !names_format {
@@ -188,7 +240,17 @@ pub fn check_message(target: Target, message: &str) -> Result<(), String> {
             target.name()
         ));
     }
-    let says_where = lower.contains("entry") || lower.contains("fuzz.tar");
+    // The station backup says where with a byte offset.
+    let says_where = match target {
+        Target::Osbackup => lower.contains("byte"),
+        _ => lower.contains("entry") || lower.contains("fuzz.tar"),
+    };
+    if target == Target::Osbackup && message.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(format!(
+            "an osbackup error of {} characters: {message:?}",
+            message.chars().count()
+        ));
+    }
     if !says_where {
         return Err(format!(
             "a {} error that does not say which entry or file: {message:?}",
@@ -288,6 +350,42 @@ pub fn backup_tar(wrapped: bool) -> Vec<u8> {
     backup::tar::build(&borrowed).unwrap_or_default()
 }
 
+/// A synthetic station backup (format 1) in the layout the app writes:
+/// eight members, one file whose length is not a multiple of 512, a
+/// non-ASCII name and an empty folder.
+pub fn station_backup() -> Vec<u8> {
+    let header = osbackup::Header {
+        version: 1,
+        created_by: "OpenStation (seed)".to_owned(),
+        robotware: Some("6.10.01".to_owned()),
+        station: "Cell.ostation".to_owned(),
+    };
+    let mut station = b"{\"format\":\"openstation\",\"objects\":[".to_vec();
+    station.resize(698, b' ');
+    station.extend_from_slice(b"]}");
+    let files: Vec<(String, Vec<u8>)> = vec![
+        ("station/station.json".to_owned(), station),
+        (
+            "rapid/T_ROB1/Cuts.mod".to_owned(),
+            MODULE.as_bytes().to_vec(),
+        ),
+        (
+            "controller/Cell/BACKINFO/backinfo.txt".to_owned(),
+            INDEX.as_bytes().to_vec(),
+        ),
+        (
+            "controller/Cell/HOME/\u{d6}l.txt".to_owned(),
+            b"x\r\n".to_vec(),
+        ),
+        (
+            "settings/simulation.txt".to_owned(),
+            b"entry: main\nspeed_override: 1\n".to_vec(),
+        ),
+    ];
+    let dirs = vec!["controller/Cell/HOME/empty".to_owned()];
+    osbackup::create(&header, &files, &dirs, &Limits::DEFAULT).unwrap_or_default()
+}
+
 /// The byte offsets of the tar headers in `archive`, walking it as a well-
 /// formed archive (for hostile edits of header fields).
 pub fn header_offsets(archive: &[u8]) -> Vec<usize> {
@@ -375,6 +473,41 @@ const TAR_TOKENS: &[&str] = &[
     "5",
     "0",
     "7",
+];
+
+const OSBACKUP_TOKENS: &[&str] = &[
+    "OSBACKUP.txt",
+    "MANIFEST.sha256",
+    "format: ",
+    "openstation-station-backup",
+    "version: ",
+    "version: 2",
+    "created-by: ",
+    "robotware: ",
+    "station: ",
+    ": ",
+    "\n",
+    "  ",
+    "%",
+    "%25",
+    "%C3%96",
+    "%c3",
+    "geometry/",
+    ".json",
+    "/",
+    "../",
+    "./",
+    "CON",
+    ":",
+    "ustar\x0000",
+    "0000644\0",
+    "0000000\0",
+    "15304621247\0",
+    "00000000000\0",
+    "\0 ",
+    "0",
+    "5",
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 ];
 
 const CFG_TOKENS: &[&str] = &[

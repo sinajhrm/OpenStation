@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+# Shared primitives (decision D11): SHA-256 and hex for the station backup
+# format. Workspace crate, standard library only.
+codec = { path = "../codec" }
 
 [dev-dependencies]
 # OpenStation's own fuzz engine (dev-only workspace crate, std only; decision

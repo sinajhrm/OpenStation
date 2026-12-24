@@ -26,9 +26,13 @@ use malformed_inputs::Target;
 /// The cargo-fuzz targets, in the order of `fuzz/Cargo.toml`, and the reader
 /// each one runs. The tar archive and the backup index have no target of
 /// their own: `irc5_from_tar` parses every input as an archive first and
-/// reads the index of every archive that has one.
-const FUZZ_TARGETS: [(&str, Target); 2] =
-    [("irc5_from_tar", Target::Irc5), ("cfg_parse", Target::Cfg)];
+/// reads the index of every archive that has one; `osbackup_open` reads
+/// every input with the strict tar reader first.
+const FUZZ_TARGETS: [(&str, Target); 3] = [
+    ("irc5_from_tar", Target::Irc5),
+    ("cfg_parse", Target::Cfg),
+    ("osbackup_open", Target::Osbackup),
+];
 
 /// The harness token lists a target's dictionary is made of: its own reader's
 /// and those of the readers it reaches inside its input. `irc5_from_tar`
@@ -41,6 +45,7 @@ fn dictionary_sources(target: Target) -> &'static [Target] {
         Target::Tar => &[Target::Tar],
         Target::Cfg => &[Target::Cfg],
         Target::Backinfo => &[Target::Backinfo],
+        Target::Osbackup => &[Target::Osbackup],
     }
 }
 

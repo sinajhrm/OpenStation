@@ -6,7 +6,8 @@ name: Nightly
 #                readers' and the backup readers' (REL-a3a) on Linux.
 #   fuzz         the cargo-fuzz targets, 60 s each, on Linux: rapid-core
 #                (lex, parse, roundtrip; M1-a3), station-model (one per part
-#                format) and backup (irc5_from_tar, cfg_parse; REL-a3c).
+#                format) and backup (irc5_from_tar, cfg_parse; REL-a3c;
+#                osbackup_open, the station backup; M7-a2).
 # Later packages add rows here (REL-b3: the release-mode test run); they
 # extend this file, they do not recreate it.
 #
@@ -183,11 +184,13 @@ jobs:
             timeout: 2
           # irc5_from_tar also covers the tar reader and the backup index
           # (it parses every input as an archive first; its dictionary has
-          # the index's tokens too); cfg_parse the lenient *.cfg reader.
+          # the index's tokens too); cfg_parse the lenient *.cfg reader;
+          # osbackup_open the station backup and the strict tar reader it
+          # reads every input with first.
           # Seeds and dictionaries as above. Both crates' tests/fuzz_files.rs
           # also check that `targets:` here lists their fuzz/Cargo.toml bins.
           - crate: backup
-            targets: irc5_from_tar cfg_parse
+            targets: irc5_from_tar cfg_parse osbackup_open
             seeds: fuzz/seeds/{target}
             seed_files: '*'
             dict: fuzz/dict/{target}.dict

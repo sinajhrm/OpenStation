@@ -4,7 +4,7 @@
 //! cargo run --release -p backup --example backup_fuzz -- --secs 60 --format tar
 //! ```
 //!
-//! `--format tar|irc5|cfg|backinfo` picks one reader (default: all of them
+//! `--format tar|irc5|cfg|backinfo|osbackup` picks one reader (default: all of them
 //! in turn); the other flags are fuzzkit's common ones (`--help`). Inputs
 //! run in child processes of this program (`--worker`), so a panic, an
 //! abort, a stack overflow or a hang is reported, saved under `--out` with a
@@ -44,7 +44,9 @@ fn main() -> ExitCode {
     let opts = match cli::parse(NAME, std::env::args().skip(1)) {
         Ok(Cli::Run(opts)) => opts,
         Ok(Cli::Help(text)) => {
-            println!("{text}\n  --format F       tar, irc5, cfg or backinfo (default: all)");
+            println!(
+                "{text}\n  --format F       tar, irc5, cfg, backinfo or osbackup (default: all)"
+            );
             return ExitCode::SUCCESS;
         }
         Err(e) => {
@@ -80,8 +82,9 @@ fn targets(extra: &[String]) -> Result<Vec<Target>, String> {
         } else {
             return Err(format!("unknown argument '{arg}'"));
         };
-        let target = Target::from_name(&value)
-            .ok_or_else(|| format!("--format must be tar, irc5, cfg or backinfo, got '{value}'"))?;
+        let target = Target::from_name(&value).ok_or_else(|| {
+            format!("--format must be tar, irc5, cfg, backinfo or osbackup, got '{value}'")
+        })?;
         chosen = Some(target);
     }
     Ok(chosen.map_or_else(|| Target::ALL.to_vec(), |t| vec![t]))

@@ -146,14 +146,22 @@ const SHOWN_NAME_CHARS: usize = 96;
 /// 96 characters is shown by its start and its length.
 #[must_use]
 pub fn message(path: &str, problem: &PathProblem) -> String {
-    if path.chars().count() <= SHOWN_NAME_CHARS {
-        return format!("entry {path:?} is not a safe file name here ({problem})");
-    }
-    let start: String = path.chars().take(SHOWN_NAME_CHARS).collect();
     format!(
-        "entry {start:?}... ({} bytes long) is not a safe file name here ({problem})",
-        path.len()
+        "entry {} is not a safe file name here ({problem})",
+        shown(path)
     )
+}
+
+/// A name as an error message shows it: quoted, and when it is longer than
+/// 96 characters, its first 96 characters quoted followed by
+/// `... (<n> bytes long)`.
+#[must_use]
+pub fn shown(name: &str) -> String {
+    if name.chars().count() <= SHOWN_NAME_CHARS {
+        return format!("{name:?}");
+    }
+    let start: String = name.chars().take(SHOWN_NAME_CHARS).collect();
+    format!("{start:?}... ({} bytes long)", name.len())
 }
 
 /// The superscript digits one, two and three of ISO 8859-1, which Windows
@@ -465,6 +473,12 @@ mod tests {
         assert!(
             cut.starts_with(&format!("entry {:?}... (400 bytes long)", "é".repeat(96))),
             "{cut}"
+        );
+        // The same rule on its own, for messages about other names.
+        assert_eq!(shown("a.mod"), "\"a.mod\"");
+        assert_eq!(
+            shown(&"b".repeat(97)),
+            format!("{:?}... (97 bytes long)", "b".repeat(96))
         );
     }
 

@@ -1,7 +1,8 @@
-//! Malformed-input tests for the backup readers (REL-a3a): the tar reader,
-//! the controller-backup reader on top of it (from a `.tar` and from a
-//! folder), `SYSPAR/*.cfg`, `BACKINFO/backinfo.txt`, and the transfer
-//! package's `verify` and `restore`.
+//! Malformed-input tests for the backup readers (REL-a3a): the tar reader
+//! (tolerant and strict), the controller-backup reader on top of it (from a
+//! `.tar` and from a folder), `SYSPAR/*.cfg`, `BACKINFO/backinfo.txt`, the
+//! transfer package's `verify` and `restore`, and the station backup
+//! (`osbackup::open`).
 //!
 //! Every entry point is run on the empty input, on truncations of valid
 //! seeds, on seeded byte and line mutations, on hostile numbers and, where
@@ -23,12 +24,16 @@ use std::time::Duration;
 
 use backup::cfg::CfgFile;
 use backup::irc5::{BackInfo, Irc5Backup, decode_text};
+use backup::osbackup::{self, BackupError};
 use backup::package;
-use backup::tar::{EntryKind, TarArchive, TarError};
+use backup::safe_path::Limits;
+use backup::tar::{EntryKind, StrictError, TarArchive, TarError};
 use fuzzkit::bytes::{self, HOSTILE_NUMBERS};
 use fuzzkit::guard::{Outcome, run_guarded};
 use fuzzkit::rng::SplitMix64;
-use malformed_inputs::{Target, check_message, header_offsets, set_header_field};
+use malformed_inputs::{
+    Target, check_message, check_strict_message, header_offsets, set_header_field,
+};
 
 /// The time one input may take in a debug build.
 const LIMIT: Duration = Duration::from_secs(2);
@@ -125,7 +130,7 @@ fn hostile_header_fields(target: Target) {
     const SIZE: std::ops::Range<usize> = 124..136;
     const NAME: std::ops::Range<usize> = 0..100;
     const TYPEFLAG: std::ops::Range<usize> = 156..157;
-    let seed = Target::Tar.seeds()[0].1.clone();
+    let seed = target.seeds()[0].1.clone();
     let offsets = header_offsets(&seed);
     assert!(offsets.len() >= 8, "the seed has {} entries", offsets.len());
     let values: [(std::ops::Range<usize>, &[u8]); 10] = [
@@ -808,6 +813,132 @@ fn package_errors_say_where() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- osbackup (station backup) and the strict tar reader under it ---------------
+
+#[test]
+fn osbackup_never_panics_on_truncations() {
+    truncations(Target::Osbackup);
+}
+
+#[test]
+fn osbackup_never_panics_on_mutations() {
+    mutations(Target::Osbackup);
+}
+
+#[test]
+fn osbackup_hostile_counts_are_handled() {
+    hostile_numbers(Target::Osbackup);
+    hostile_header_fields(Target::Osbackup);
+    // A 64 MiB zero buffer is not a station backup, said at once.
+    let zeros = vec![0_u8; 64 << 20];
+    expect_robust(Target::Osbackup, "64 MiB of zeros", &zeros);
+    assert!(matches!(
+        osbackup::open(zeros, &Limits::DEFAULT),
+        Err(BackupError::NotABackup { offset: 0, .. })
+    ));
+    // A header that claims an 8 GiB file, in the canonical form with a
+    // correct checksum: cut short, never allocated.
+    let mut huge = Target::Osbackup.seeds()[0].1.clone();
+    let second = header_offsets(&huge)[1];
+    set_header_field(&mut huge, second, 124..136, b"77777777777\0");
+    let err = osbackup::open(huge, &Limits::DEFAULT).unwrap_err();
+    assert_eq!(
+        err,
+        BackupError::Truncated {
+            entry: 1,
+            offset: second
+        }
+    );
+}
+
+/// Every refusal of `parse_strict` names the format, the entry and the byte
+/// offset; a long name is shown by its start and its length.
+#[test]
+fn tar_strict_errors_say_where() {
+    let seed = Target::Osbackup.seeds()[0].1.clone();
+    let strict = |bytes: Vec<u8>| TarArchive::parse_strict(bytes, &Limits::DEFAULT, None);
+    assert!(strict(seed.clone()).is_ok());
+    let mut rng = SplitMix64::new(0x0A3A_B000);
+    let mut inputs: Vec<Vec<u8>> = bytes::truncations(&seed, TRUNCATIONS)
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
+    inputs.extend((0..MUTATIONS).map(|_| mutated(&mut rng, Target::Osbackup, &seed).0));
+    for _ in 0..HOSTILE {
+        let mut input = seed.clone();
+        bytes::replace_number(&mut rng, &mut input, HOSTILE_NUMBERS, seed.len() * 2 + 64);
+        inputs.push(input);
+    }
+    let mut refused = 0;
+    for input in inputs {
+        let len = input.len();
+        let outcome = run_guarded(move || strict(input).err().map(|e| e.to_string()), LIMIT);
+        match outcome {
+            Outcome::Done(Some(message)) => {
+                refused += 1;
+                check_strict_message(&message).unwrap_or_else(|why| panic!("{len} bytes: {why}"));
+            }
+            Outcome::Done(None) => {}
+            other => panic!("parse_strict on {len} bytes: {other:?}"),
+        }
+    }
+    assert!(refused > 0, "no input was refused: the test checks nothing");
+    // A refused name of 193 characters is shown by its start and length.
+    let long = format!("{}/./{}", "n".repeat(100), "m".repeat(90));
+    let archive = backup::tar::build(&[
+        (osbackup::HEADER_FILE, Some(&b"x"[..])),
+        (long.as_str(), Some(&b"y"[..])),
+    ])
+    .unwrap();
+    let err = strict(archive.clone()).unwrap_err();
+    assert!(matches!(err, StrictError::Name { entry: 1, .. }), "{err:?}");
+    let message = err.to_string();
+    check_strict_message(&message).unwrap();
+    assert!(
+        message.contains(&format!("{:?}... (", "n".repeat(96))) && message.contains("bytes long)"),
+        "{message}"
+    );
+    // The same archive through the station backup reader: the same rule.
+    let message = osbackup::open(archive, &Limits::DEFAULT)
+        .unwrap_err()
+        .to_string();
+    check_message(Target::Osbackup, &message).unwrap();
+    assert!(message.contains("bytes long)"), "{message}");
+}
+
+#[test]
+fn osbackup_errors_say_where() {
+    let seed = Target::Osbackup.seeds()[0].1.clone();
+    // One flipped byte in each 97th position, every refusal checked.
+    for at in (0..seed.len()).step_by(97) {
+        let mut input = seed.clone();
+        input[at] ^= 0x01;
+        match osbackup::open(input, &Limits::DEFAULT) {
+            Ok(_) => panic!("byte {at} flipped was accepted"),
+            Err(e) => check_message(Target::Osbackup, &e.to_string())
+                .unwrap_or_else(|why| panic!("byte {at}: {why}")),
+        }
+    }
+    // Every cut is refused with a message that says where.
+    for cut in bytes::truncations(&seed, TRUNCATIONS) {
+        if cut.len() == seed.len() {
+            continue;
+        }
+        Target::Osbackup
+            .run(cut)
+            .unwrap_or_else(|why| panic!("{} bytes: {why}", cut.len()));
+        assert!(osbackup::open(cut.to_vec(), &Limits::DEFAULT).is_err());
+    }
+    // A controller backup is not a station backup, said in those words.
+    let message = osbackup::open(malformed_inputs::backup_tar(false), &Limits::DEFAULT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.starts_with("this file is not an OpenStation station backup"),
+        "{message}"
+    );
+}
+
 // ---- The harness itself ----------------------------------------------------------
 
 #[test]
@@ -851,6 +982,19 @@ fn the_oracle_can_fail() {
     assert!(check_message(Target::Tar, "tar entry 1: Some(x)").is_err());
     assert!(check_message(Target::Tar, "tar entry 1 is broken").is_ok());
     assert!(check_message(Target::Irc5, "fuzz.tar is not a controller backup").is_ok());
+    // The station backup's refusals name it and a byte offset, briefly.
+    assert!(check_message(Target::Osbackup, "the station backup is bad").is_err());
+    assert!(check_message(Target::Osbackup, "tar entry 1 at byte 3 is bad").is_err());
+    let long = format!(
+        "the station backup is damaged at byte 0: {}",
+        "x".repeat(400)
+    );
+    assert!(check_message(Target::Osbackup, &long).is_err());
+    assert!(check_message(Target::Osbackup, "the station backup is damaged at byte 7").is_ok());
+    assert!(check_strict_message("tar entry 2 is bad").is_err());
+    assert!(check_strict_message("the archive is bad at byte 4").is_err());
+    assert!(check_strict_message(&format!("tar entry 1 at byte 0: {}", "y".repeat(400))).is_err());
+    assert!(check_strict_message("tar entry 1's header at byte 0 does not match").is_ok());
     // Folder and package refusals must name the path, the line or the file.
     let dir = Path::new("some/backup");
     assert!(check_folder_message(dir, "something went wrong").is_err());

@@ -31,9 +31,16 @@
 //! (RAPID module in the `RAPID/TASK1/PROGMOD` layout observed in real
 //! IRC5 backups) — which are, per the honesty boundary, OpenStation
 //! packages, **not** RobotWare `.backup` archives, and say so in their
-//! label. The full M7 archive (station + geometry + settings in one
-//! versioned file) comes later.
-
+//! label.
+//!
+//! [`osbackup`] is the station backup format 1 (`.osbackup`): one tar file
+//! with canonical headers, a frozen SHA-256 manifest as its last member,
+//! and one verification path that names the region and byte offset of any
+//! changed byte. What a station backup holds is the app's choice; the
+//! commands that make and restore one come later in M7.
+//!
+//! Hashes come from the shared `codec` crate (decision D11); the older
+//! private [`sha256`] module stays until it is moved there.
 //!
 //! # Controller backups (user decision 2026-12-04, fourth round)
 //!
@@ -47,6 +54,7 @@
 
 pub mod cfg;
 pub mod irc5;
+pub mod osbackup;
 pub mod package;
 pub mod restore;
 pub mod safe_path;

@@ -47,3 +47,10 @@ path = "fuzz_targets/cfg_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "osbackup_open"
+path = "fuzz_targets/osbackup_open.rs"
+test = false
+doc = false
+bench = false
