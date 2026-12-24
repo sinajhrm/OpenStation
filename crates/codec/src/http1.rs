@@ -4,31 +4,51 @@
 //! for the answers of servers on this computer.
 //!
 //! The callers are the Robot Web Services transport, its mock controller
-//! and the WebSocket handshake (`controller-comms`), and the sign-in's
-//! loopback listener and mock sign-in server (`ai-core`). Before this
-//! module each side had a reader of its own, and the two differed in what
-//! they took. Neither took everything the other did, so the one reader here
-//! has two named sets of rules and each caller says which it reads by
-//! ([`Rules`]):
+//! and the WebSocket handshake (`controller-comms`), the sign-in's loopback
+//! listener and mock sign-in server (`ai-core`), and the MCP server on the
+//! loopback address (`mcp`). Before this module each had a reader of its
+//! own, and they differed in what they took. None took everything another
+//! did, so the one reader here has three named sets of rules and each
+//! caller says which it reads by ([`Rules`]):
 //!
-//! | In a head | [`Rules::Strict`] | [`Rules::Loose`] |
-//! |---|---|---|
-//! | a line ends with | CRLF, or a bare LF | CRLF only (a bare LF is part of its line) |
-//! | bytes become text as | ISO Latin-1, any byte | UTF-8, else [`Error::NotText`] |
-//! | an empty start line | handed to the caller as it is | [`Error::NoStartLine`] |
-//! | a field name | token characters, the colon right behind, else [`Error::FieldName`] | anything before the first colon, trimmed |
-//! | a line without a colon | [`Error::NoColon`] | left out |
-//! | a line that starts with a blank | continues the value before it ([`Error::FoldedFirst`] when there is none) | a line like any other |
-//! | a control character in a value | [`Error::ControlCharacter`], except the tab | kept |
-//! | a value is trimmed of | spaces and tabs | every Unicode white space |
-//! | the number of header lines | at most [`Limits::headers`], else [`Error::TooManyFields`] | not counted (the bytes of the head are the only bound) |
-//! | the status line ([`Head::status_line`]) | `HTTP/1.0` or `HTTP/1.1`, three digits, 100 to 599 | `HTTP/1.` and any three characters that read as a number |
-//! | `Content-Length` ([`Head::content_length`]) | every line and list item, digits only, all the same | the first line, a number by Rust's rule |
+//! | In a head | [`Rules::Strict`] | [`Rules::Loose`] | [`Rules::LooseLf`] |
+//! |---|---|---|---|
+//! | a line ends with | CRLF, or a bare LF | CRLF only (a bare LF is part of its line) | a bare LF; every CR right in front of it goes with it |
+//! | bytes become text as | ISO Latin-1, any byte | UTF-8, else [`Error::NotText`] | as loose |
+//! | an empty start line | handed to the caller as it is | [`Error::NoStartLine`] | as loose |
+//! | a field name | token characters, the colon right behind, else [`Error::FieldName`] | anything before the first colon, trimmed | as loose |
+//! | a line without a colon | [`Error::NoColon`] | left out | as loose |
+//! | a line that starts with a blank | continues the value before it ([`Error::FoldedFirst`] when there is none) | a line like any other | as loose |
+//! | a control character in a value | [`Error::ControlCharacter`], except the tab | kept | as loose |
+//! | a value is trimmed of | spaces and tabs | every Unicode white space | as loose |
+//! | the number of header lines | at most [`Limits::headers`], else [`Error::TooManyFields`] | not counted (the bytes of the head are the only bound) | as loose |
+//! | the status line ([`Head::status_line`]) | `HTTP/1.0` or `HTTP/1.1`, three digits, 100 to 599 | `HTTP/1.` and any three characters that read as a number | as loose |
+//! | `Content-Length` ([`Head::content_length`]) | every line and list item, digits only, all the same | the first line, a number by Rust's rule | as loose |
 //!
 //! **A new caller reads by [`Rules::Strict`].** [`Rules::Loose`] is what the
 //! sign-in's listener and its mock server have read by since they were
-//! written; it is kept so that they take exactly what they took, and it is
-//! for peers on this computer only.
+//! written, and [`Rules::LooseLf`] what the MCP server has read by; they are
+//! kept so that those servers take exactly what they took, and they are for
+//! peers on this computer only.
+//!
+//! How each caller reads, beyond the head:
+//!
+//! - The Robot Web Services transport: strict, the framing of [`plan`]
+//!   (chunks, a length, or to the end of the connection), 64 KiB of head,
+//!   100 header lines, 32 MiB of body ([`Limits::default`]).
+//! - The sign-in's servers: loose, a body by its `Content-Length` alone,
+//!   their own byte limits counted between reads.
+//! - The MCP server: by [`Rules::LooseLf`]. It reads the request line on
+//!   its own ([`read_start_line`]; the application reads the first one
+//!   itself, to tell its line protocol from HTTP), then the header lines
+//!   ([`read_header_lines`]): 8 KiB of a request line it reads are free,
+//!   and the rest of that line, the header lines and the empty line share
+//!   64 KiB, as its reader before `codec` counted them; then a body of `Content-Length` bytes, at most 16 MiB
+//!   (none without a length). It refuses a `Transfer-Encoding` other than
+//!   `identity` itself, so it reads no chunked body, whatever
+//!   `Content-Length` is beside it; a second `Content-Length` is not looked
+//!   at. Its answers carry `Connection: keep-alive` or `Connection: close`
+//!   ([`response_with`]).
 //!
 //! What is wrong with the bytes comes back as an [`Error`]: a small list of
 //! findings without sentences. Each crate turns a finding into the message
@@ -48,9 +68,9 @@ pub struct Limits {
     /// ends included.
     pub head_bytes: usize,
     /// The number of header lines. Counted under [`Rules::Strict`] only
-    /// (a head, and the trailer of a chunked body): the loose rules have
-    /// never counted lines, and a head read by them is bounded by
-    /// `head_bytes` alone.
+    /// (a head, and the trailer of a chunked body): the loose rules (both
+    /// sets) have never counted lines, and a head read by them is bounded
+    /// by `head_bytes` alone.
     pub headers: usize,
     /// The body, in bytes.
     pub body_bytes: usize,
@@ -93,6 +113,12 @@ pub enum Rules {
     /// CRLF only and UTF-8 only, and otherwise nothing in a header line is
     /// refused. For peers on this computer; not for a new caller.
     Loose,
+    /// The reading of the MCP server on the loopback address: as
+    /// [`Rules::Loose`], except that a bare LF ends a line and every CR
+    /// right in front of the LF goes with the line end (so a line of CRs
+    /// alone is the empty line that ends a head). For peers on this
+    /// computer; not for a new caller.
+    LooseLf,
 }
 
 /// The part of a message a limit was counted for.
@@ -143,9 +169,11 @@ pub enum Error {
     FoldedFirst,
     /// A header value has a control character other than the tab.
     ControlCharacter,
-    /// The head is not UTF-8 ([`Rules::Loose`] only).
+    /// The head is not UTF-8 ([`Rules::Loose`] and [`Rules::LooseLf`]
+    /// only).
     NotText,
-    /// The start line is empty ([`Rules::Loose`] only).
+    /// The start line is empty ([`Rules::Loose`] and [`Rules::LooseLf`]
+    /// only).
     NoStartLine,
     /// `Content-Length` is not a number.
     LengthNotANumber,
@@ -243,7 +271,7 @@ impl Budget {
 /// far), for a CRLF that arrived in two pieces.
 fn line_end(seen: &[u8], before: Option<u8>, rules: Rules) -> Option<usize> {
     match rules {
-        Rules::Strict => seen.iter().position(|byte| *byte == b'\n'),
+        Rules::Strict | Rules::LooseLf => seen.iter().position(|byte| *byte == b'\n'),
         Rules::Loose => {
             let mut before = before;
             for (at, byte) in seen.iter().enumerate() {
@@ -258,7 +286,9 @@ fn line_end(seen: &[u8], before: Option<u8>, rules: Rules) -> Option<usize> {
 }
 
 /// One line without its end. Never holds more than the budget allows, and
-/// takes nothing from the reader past the line's end.
+/// takes nothing from the reader past the line's end. A read interrupted
+/// by a signal ([`std::io::ErrorKind::Interrupted`]) is tried again, as
+/// std's own `read_line` does.
 fn read_line<R: BufRead>(
     reader: &mut R,
     budget: &mut Budget,
@@ -266,7 +296,11 @@ fn read_line<R: BufRead>(
 ) -> Result<Vec<u8>, Error> {
     let mut line = Vec::new();
     loop {
-        let seen = reader.fill_buf().map_err(Error::Io)?;
+        let seen = match reader.fill_buf() {
+            Ok(seen) => seen,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        };
         if seen.is_empty() {
             return Err(Error::Closed);
         }
@@ -282,8 +316,17 @@ fn read_line<R: BufRead>(
         }
     }
     line.pop();
-    if line.last() == Some(&b'\r') {
-        line.pop();
+    match rules {
+        Rules::Strict | Rules::Loose => {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        Rules::LooseLf => {
+            while line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
     }
     Ok(line)
 }
@@ -393,9 +436,9 @@ impl Head {
     ///
     /// - [`Rules::Strict`]: `HTTP/1.0` or `HTTP/1.1`, one space, three
     ///   digits, then the end or a space; a status from 100 to 599.
-    /// - [`Rules::Loose`]: a first word that starts with `HTTP/1.`, one
-    ///   space, a second word of three characters that reads as a number by
-    ///   Rust's rule (`+12` is 12); no range.
+    /// - [`Rules::Loose`] and [`Rules::LooseLf`]: a first word that starts
+    ///   with `HTTP/1.`, one space, a second word of three characters that
+    ///   reads as a number by Rust's rule (`+12` is 12); no range.
     #[must_use]
     pub fn status_line(&self, rules: Rules) -> Option<StatusLine> {
         match rules {
@@ -419,7 +462,7 @@ impl Head {
                     .contains(&status)
                     .then_some(StatusLine { status, http11 })
             }
-            Rules::Loose => {
+            Rules::Loose | Rules::LooseLf => {
                 let mut parts = self.start.splitn(3, ' ');
                 let version = parts.next()?;
                 if !version.starts_with("HTTP/1.") {
@@ -443,9 +486,10 @@ impl Head {
     /// - [`Rules::Strict`]: every `Content-Length` line and every item of
     ///   its comma list is looked at. The first must be digits alone (at
     ///   most 19) and the others must be the same text.
-    /// - [`Rules::Loose`]: the first `Content-Length` line alone, with
-    ///   white space trimmed, as a number by Rust's rule (a leading `+`
-    ///   passes). Later lines are not looked at.
+    /// - [`Rules::Loose`] and [`Rules::LooseLf`]: the first
+    ///   `Content-Length` line alone, with white space trimmed, as a number
+    ///   by Rust's rule (a leading `+` passes). Later lines are not looked
+    ///   at.
     ///
     /// # Errors
     ///
@@ -467,7 +511,7 @@ impl Head {
                 }
                 Ok(Some(value))
             }
-            Rules::Loose => match self.header("Content-Length") {
+            Rules::Loose | Rules::LooseLf => match self.header("Content-Length") {
                 None => Ok(None),
                 Some(text) => text
                     .trim()
@@ -491,30 +535,78 @@ impl Head {
 /// table at the top of this module.
 ///
 /// [`Error::TooManyFields`] (with [`Part::Head`]) over `limits.headers`
-/// comes under [`Rules::Strict`] only. Under [`Rules::Loose`]
-/// `limits.headers` is not looked at, because the loose rules have never
-/// counted lines: such a head may hold as many header lines as fit in
+/// comes under [`Rules::Strict`] only. Under the loose rules (both sets)
+/// `limits.headers` is not looked at, because they have never counted
+/// lines: such a head may hold as many header lines as fit in
 /// `limits.head_bytes`.
 pub fn read_head<R: BufRead>(reader: &mut R, limits: &Limits, rules: Rules) -> Result<Head, Error> {
     let mut budget = Budget::new(limits.head_bytes, Part::Head);
-    let line = read_line(reader, &mut budget, rules)?;
-    let start = match rules {
-        Rules::Strict => latin1(&line),
-        Rules::Loose => {
-            let text = std::str::from_utf8(&line).map_err(|_| Error::NotText)?;
-            if text.is_empty() {
-                return Err(Error::NoStartLine);
-            }
-            text.to_owned()
-        }
-    };
+    let start = start_line(reader, &mut budget, rules)?;
     let headers = read_fields(reader, &mut budget, limits.headers, rules)?;
     Ok(Head { start, headers })
 }
 
+/// Reads the start line of a message alone, for a caller that reads the
+/// header lines next with [`read_header_lines`]. The line, its end
+/// included, may have `limits.head_bytes` bytes; nothing behind its end is
+/// taken from the reader.
+///
+/// # Errors
+///
+/// As [`read_head`] for its first line: [`Error::Closed`], [`Error::Io`],
+/// [`Error::TooLong`] (with [`Part::Head`]), and under the loose rules
+/// [`Error::NotText`] and [`Error::NoStartLine`].
+pub fn read_start_line<R: BufRead>(
+    reader: &mut R,
+    limits: &Limits,
+    rules: Rules,
+) -> Result<String, Error> {
+    let mut budget = Budget::new(limits.head_bytes, Part::Head);
+    start_line(reader, &mut budget, rules)
+}
+
+/// Reads the header lines of a message up to its empty line, for a caller
+/// that has read the start line already: the MCP server's host reads the
+/// first line of a connection itself, to tell its line protocol from HTTP.
+/// The header lines, the empty line included, may have `limits.head_bytes`
+/// bytes (the start line is not counted); nothing behind the empty line is
+/// taken from the reader.
+///
+/// # Errors
+///
+/// As [`read_head`] for the lines behind the start line.
+pub fn read_header_lines<R: BufRead>(
+    reader: &mut R,
+    limits: &Limits,
+    rules: Rules,
+) -> Result<Vec<(String, String)>, Error> {
+    let mut budget = Budget::new(limits.head_bytes, Part::Head);
+    read_fields(reader, &mut budget, limits.headers, rules)
+}
+
+/// The start line, as text by the rules.
+fn start_line<R: BufRead>(
+    reader: &mut R,
+    budget: &mut Budget,
+    rules: Rules,
+) -> Result<String, Error> {
+    let line = read_line(reader, budget, rules)?;
+    match rules {
+        Rules::Strict => Ok(latin1(&line)),
+        Rules::Loose | Rules::LooseLf => {
+            let text = std::str::from_utf8(&line).map_err(|_| Error::NotText)?;
+            if text.is_empty() {
+                return Err(Error::NoStartLine);
+            }
+            Ok(text.to_owned())
+        }
+    }
+}
+
 /// Where the head of a message ends in `bytes`: the index just behind its
 /// empty line, or `None` when the empty line has not arrived. Under
-/// [`Rules::Loose`] that is just behind the first `\r\n\r\n`.
+/// [`Rules::Loose`] that is just behind the first `\r\n\r\n`; under
+/// [`Rules::LooseLf`] a line of CRs alone is an empty line.
 ///
 /// For a caller that gathers bytes itself, from a socket that does not
 /// wait: it looks here after each read, and gives the bytes up to the index
@@ -526,7 +618,11 @@ pub fn head_end(bytes: &[u8], rules: Rules) -> Option<usize> {
     loop {
         let rest = bytes.get(at..)?;
         let end = line_end(rest, None, rules)?;
-        let empty = matches!(rest.get(..end)?, [] | [b'\r']);
+        let line = rest.get(..end)?;
+        let empty = match rules {
+            Rules::Strict | Rules::Loose => matches!(line, [] | [b'\r']),
+            Rules::LooseLf => line.iter().all(|byte| *byte == b'\r'),
+        };
         at += end + 1;
         if empty && !first {
             return Some(at);
@@ -562,7 +658,7 @@ fn read_fields<R: BufRead>(
         }
         match rules {
             Rules::Strict => strict_field(&line, &mut fields, most, budget.part)?,
-            Rules::Loose => {
+            Rules::Loose | Rules::LooseLf => {
                 let text = std::str::from_utf8(&line).map_err(|_| Error::NotText)?;
                 if let Some((name, value)) = text.split_once(':') {
                     fields.push((name.trim().to_owned(), value.trim().to_owned()));
@@ -850,6 +946,8 @@ pub fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Content Too Large",
         415 => "Unsupported Media Type",
         426 => "Upgrade Required",
         500 => "Internal Server Error",
@@ -880,6 +978,36 @@ pub fn is_bodiless(status: u16) -> bool {
 /// first.
 #[must_use]
 pub fn response(status: u16, headers: &[(&str, &str)], body: &[u8], close: bool) -> Vec<u8> {
+    let connection = if close {
+        Connection::Close
+    } else {
+        Connection::Unsaid
+    };
+    response_with(status, headers, body, connection)
+}
+
+/// What an answer says about its connection, in a `Connection` line
+/// behind its `Content-Length`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    /// No `Connection` line.
+    Unsaid,
+    /// `Connection: close`.
+    Close,
+    /// `Connection: keep-alive` (the MCP server's answers have always said
+    /// it when the connection stays).
+    KeepAlive,
+}
+
+/// As [`response`], with the `Connection` line chosen: none,
+/// `Connection: close` or `Connection: keep-alive`.
+#[must_use]
+pub fn response_with(
+    status: u16,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    connection: Connection,
+) -> Vec<u8> {
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     for (name, value) in headers {
         head.push_str(name);
@@ -891,8 +1019,10 @@ pub fn response(status: u16, headers: &[(&str, &str)], body: &[u8], close: bool)
     if !bodiless {
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
-    if close {
-        head.push_str("Connection: close\r\n");
+    match connection {
+        Connection::Unsaid => {}
+        Connection::Close => head.push_str("Connection: close\r\n"),
+        Connection::KeepAlive => head.push_str("Connection: keep-alive\r\n"),
     }
     head.push_str("\r\n");
     let mut out = head.into_bytes();
@@ -2189,6 +2319,57 @@ mod tests {
         ));
     }
 
+    /// A read interrupted by a signal is tried again, as std's `read_line`
+    /// does, in every line: the start line, the header lines, a chunk-size
+    /// line and a trailer, by all three rule sets.
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        /// Hands out one byte per read, with an interruption before each.
+        struct Interrupting<'a> {
+            bytes: &'a [u8],
+            interrupt: bool,
+        }
+        impl Read for Interrupting<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let Some((first, rest)) = self.bytes.split_first() else {
+                    return Ok(0);
+                };
+                buf[0] = *first;
+                self.bytes = rest;
+                Ok(1)
+            }
+        }
+        let interrupting = |bytes| {
+            BufReader::new(Interrupting {
+                bytes,
+                interrupt: false,
+            })
+        };
+        let raw = b"POST /mcp HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\
+                    2;x=y\r\n{}\r\n0\r\nT: 1\r\n\r\nnext";
+        for rules in [Rules::Strict, Rules::Loose, Rules::LooseLf] {
+            let mut reader = interrupting(raw);
+            let head = read_head(&mut reader, &Limits::default(), rules).unwrap();
+            assert_eq!(head.start, "POST /mcp HTTP/1.1", "{rules:?}");
+            assert_eq!(head.header("host"), Some("a"), "{rules:?}");
+            let body = read_body(&mut reader, Framing::Chunked, &Limits::default()).unwrap();
+            assert_eq!(body, b"{}", "{rules:?}");
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, b"next", "{rules:?}");
+            // The start line and the header lines read alone.
+            let mut reader = interrupting(raw);
+            let start = read_start_line(&mut reader, &Limits::default(), rules).unwrap();
+            assert_eq!(start, "POST /mcp HTTP/1.1", "{rules:?}");
+            let headers = read_header_lines(&mut reader, &Limits::default(), rules).unwrap();
+            assert_eq!(headers.len(), 2, "{rules:?}");
+        }
+    }
+
     /// Row 23. An answer as it is written: the status line with its
     /// phrase, the headers in order, the length, `Connection: close` when
     /// asked for, the body; no length and no body for 1xx and 204.
@@ -2279,6 +2460,436 @@ mod tests {
         ] {
             assert_eq!(reason(status), phrase, "{status}");
         }
+    }
+
+    // ---- The MCP server's rules (`LooseLf`), one test per cell ------------
+
+    const ALL: [Rules; 3] = [Rules::Strict, Rules::Loose, Rules::LooseLf];
+
+    fn loose_lf(bytes: &[u8]) -> Result<Head, Error> {
+        parse_head(bytes, Rules::LooseLf)
+    }
+
+    /// Line ends: a bare LF ends a line, CRLF too, and every CR right in
+    /// front of the LF goes with it; a line of CRs alone is the empty line.
+    #[test]
+    fn loose_lf_lines_end_with_lf_and_the_crs_in_front_of_it() {
+        for wire in [
+            &b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\nbody"[..],
+            b"GET / HTTP/1.1\nHost: a\nX: 1\n\nbody",
+            b"GET / HTTP/1.1\nHost: a\r\nX: 1\n\r\nbody",
+        ] {
+            let head = loose_lf(wire).unwrap();
+            assert_eq!(head.start, "GET / HTTP/1.1");
+            assert_eq!(fields(&head), [("Host", "a"), ("X", "1")]);
+        }
+        // Several CRs in front of the LF: all go with the line end, and a
+        // line of CRs alone ends the head.
+        let wire: &[u8] = b"GET / HTTP/1.1\r\r\nA: 1\r\r\r\n\r\r\nrest";
+        let head = loose_lf(wire).unwrap();
+        assert_eq!(head.start, "GET / HTTP/1.1");
+        assert_eq!(fields(&head), [("A", "1")]);
+        assert_eq!(head_end(wire, Rules::LooseLf), Some(wire.len() - 4));
+        // The strict rules take one CR with the LF, so "\r\r\n" is no
+        // empty line to them.
+        let crs: &[u8] = b"GET / HTTP/1.1\nA: 1\n\r\r\nrest";
+        assert_eq!(fields(&loose_lf(crs).unwrap()), [("A", "1")]);
+        assert!(matches!(strict(crs), Err(Error::NoColon)));
+        // A CR that is not in front of the LF stays in its line.
+        let head = loose_lf(b"GET /\r/ HTTP/1.1\nA: one\rtwo\r\n\r\n").unwrap();
+        assert_eq!(head.start, "GET /\r/ HTTP/1.1");
+        assert_eq!(head.header("A"), Some("one\rtwo"));
+        // The loose rules would not end a line at a bare LF.
+        assert!(matches!(
+            loose(b"GET / HTTP/1.1\nA: 1\n\n"),
+            Err(Error::Closed)
+        ));
+    }
+
+    /// Bytes become text as UTF-8, or the head is refused.
+    #[test]
+    fn loose_lf_reads_utf8_alone() {
+        assert!(matches!(
+            loose_lf(b"HTTP/1.1 200 \xd6K\r\n\r\n"),
+            Err(Error::NotText)
+        ));
+        assert!(matches!(
+            loose_lf(b"GET / HTTP/1.1\nX: \xff\n\n"),
+            Err(Error::NotText)
+        ));
+        let utf8 = "GET /caf\u{e9} HTTP/1.1\nX-Name: Bj\u{f6}rn \u{2603}\n\n";
+        let head = loose_lf(utf8.as_bytes()).unwrap();
+        assert_eq!(head.start, "GET /caf\u{e9} HTTP/1.1");
+        assert_eq!(head.header("X-Name"), Some("Bj\u{f6}rn \u{2603}"));
+    }
+
+    /// An empty start line is refused, and CRs alone make it empty.
+    #[test]
+    fn loose_lf_refuses_an_empty_start_line() {
+        for wire in [&b"\r\n\r\n"[..], b"\n\n", b"\r\r\n\r\n", b"\nHost: a\n\n"] {
+            assert!(
+                matches!(loose_lf(wire), Err(Error::NoStartLine)),
+                "{wire:?}"
+            );
+        }
+        // Blanks are no empty line: the caller sees them.
+        assert_eq!(loose_lf(b" \r\n\r\n").unwrap().start, " ");
+    }
+
+    /// Field names, lines without a colon, folded lines, control
+    /// characters, trimming and repeated names: as the loose rules, line
+    /// for line.
+    #[test]
+    fn loose_lf_reads_header_lines_as_the_loose_rules() {
+        let wire = "GET / HTTP/1.1\r\n\
+                    X-a_b.c~!#$%&'*+^`|9: v\r\n\
+                    Bad Name : 1\r\n\
+                    : 2\r\n\
+                    N\u{e4}me: 3\r\n\
+                    no colon here\r\n\
+                    X-Folded: one\r\n\ttwo\r\n  B: three\r\n\
+                    C: b\u{0}c\u{1b}d\u{7f}\tf\r\n\
+                    D: \u{a0} e \t\r\n\
+                    \tX-A \u{b}:  g \r\n\
+                    Host: [::1]:80\r\n\
+                    www-authenticate: one\r\nWWW-Authenticate: two\r\n\
+                    \r\n";
+        let want = [
+            ("X-a_b.c~!#$%&'*+^`|9", "v"),
+            ("Bad Name", "1"),
+            ("", "2"),
+            ("N\u{e4}me", "3"),
+            ("X-Folded", "one"),
+            ("B", "three"),
+            ("C", "b\u{0}c\u{1b}d\u{7f}\tf"),
+            ("D", "e"),
+            ("X-A", "g"),
+            ("Host", "[::1]:80"),
+            ("www-authenticate", "one"),
+            ("WWW-Authenticate", "two"),
+        ];
+        let head = loose_lf(wire.as_bytes()).unwrap();
+        assert_eq!(fields(&head), want);
+        assert_eq!(head.header("WWW-AUTHENTICATE"), Some("one"));
+        assert_eq!(head, loose(wire.as_bytes()).unwrap());
+        // The same lines ended by bare LF read the same.
+        let lf = wire.replace("\r\n", "\n");
+        assert_eq!(fields(&loose_lf(lf.as_bytes()).unwrap()), want);
+        // A folded first line is a line like any other.
+        assert!(
+            loose_lf(b"GET / HTTP/1.1\n folded first\n\n")
+                .unwrap()
+                .headers
+                .is_empty()
+        );
+    }
+
+    /// Header lines are not counted.
+    #[test]
+    fn loose_lf_counts_no_header_lines() {
+        let limits = Limits {
+            headers: 3,
+            ..Limits::default()
+        };
+        let four: &[u8] = b"GET / HTTP/1.1\nA: 1\nB: 2\nC: 3\nD: 4\n\n";
+        let head = read_head(&mut &four[..], &limits, Rules::LooseLf).unwrap();
+        assert_eq!(head.headers.len(), 4);
+        let lines = read_header_lines(&mut &four[15..], &limits, Rules::LooseLf).unwrap();
+        assert_eq!(lines.len(), 4);
+        assert!(matches!(
+            read_head(&mut &four[..], &limits, Rules::Strict),
+            Err(Error::TooManyFields { .. })
+        ));
+    }
+
+    /// The status line and `Content-Length`: as the loose rules.
+    #[test]
+    fn loose_lf_reads_status_lines_and_lengths_as_the_loose_rules() {
+        for start in [
+            "HTTP/1.1 200 OK",
+            "HTTP/1.0 404 Not Found",
+            "HTTP/1.1 099 Low",
+            "HTTP/1.1 999",
+            "HTTP/1.1 +12 Plus",
+            "HTTP/1.9 200 OK",
+            "HTTP/1. 200 OK",
+            "HTTP/1.1 20 OK",
+            "HTTP/2 200",
+            "GET / HTTP/1.1",
+            "",
+        ] {
+            let head = head_with(start);
+            assert_eq!(
+                head.status_line(Rules::LooseLf),
+                head.status_line(Rules::Loose),
+                "{start:?}"
+            );
+        }
+        assert_eq!(
+            head_with("HTTP/1.1 +12 Plus").status_line(Rules::LooseLf),
+            Some(StatusLine {
+                status: 12,
+                http11: true
+            })
+        );
+        let length = |headers: &[(&str, &str)]| head_of(headers).content_length(Rules::LooseLf);
+        assert!(matches!(length(&[]), Ok(None)));
+        assert!(matches!(length(&[("content-length", " +5 ")]), Ok(Some(5))));
+        assert!(matches!(
+            length(&[("Content-Length", "1"), ("Content-Length", "2")]),
+            Ok(Some(1))
+        ));
+        for bad in ["", "x", "-1", "1 2", "2, 2", "18446744073709551616"] {
+            assert!(
+                matches!(
+                    length(&[("Content-Length", bad)]),
+                    Err(Error::LengthNotANumber)
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The head's bytes: read at the limit, refused one byte over, by the
+    /// bytes that came (a bare LF is one byte, extra CRs count).
+    #[test]
+    fn loose_lf_head_limit_holds_to_the_byte() {
+        let wire: &[u8] = b"GET / HTTP/1.1\nA: 1\r\r\n\n";
+        let at = |limit: usize| Limits {
+            head_bytes: limit,
+            ..Limits::default()
+        };
+        assert!(read_head(&mut &wire[..], &at(wire.len()), Rules::LooseLf).is_ok());
+        assert!(matches!(
+            read_head(&mut &wire[..], &at(wire.len() - 1), Rules::LooseLf),
+            Err(Error::TooLong {
+                part: Part::Head,
+                ..
+            })
+        ));
+    }
+
+    /// The start line alone: its own limit, nothing taken behind it, and
+    /// the refusals of the first line of a head.
+    #[test]
+    fn a_start_line_is_read_alone_with_its_own_limit() {
+        let at = |limit: usize| Limits {
+            head_bytes: limit,
+            ..Limits::default()
+        };
+        let line = "POST /mcp HTTP/1.1\r\n";
+        let wire = format!("{line}Host: a\r\n\r\n");
+        for rules in ALL {
+            let mut reader = wire.as_bytes();
+            let start = read_start_line(&mut reader, &at(line.len()), rules).unwrap();
+            assert_eq!(start, "POST /mcp HTTP/1.1", "{rules:?}");
+            assert_eq!(reader, b"Host: a\r\n\r\n", "{rules:?}");
+            assert!(
+                matches!(
+                    read_start_line(&mut wire.as_bytes(), &at(line.len() - 1), rules),
+                    Err(Error::TooLong {
+                        part: Part::Head,
+                        ..
+                    })
+                ),
+                "{rules:?}"
+            );
+            for cut in 0..line.len() {
+                assert!(
+                    matches!(
+                        read_start_line(&mut &line.as_bytes()[..cut], &Limits::default(), rules),
+                        Err(Error::Closed)
+                    ),
+                    "cut at {cut} {rules:?}"
+                );
+            }
+        }
+        let limits = Limits::default();
+        let first = |wire: &[u8], rules: Rules| read_start_line(&mut &wire[..], &limits, rules);
+        assert_eq!(
+            first(b"POST /mcp HTTP/1.1\r\r\nX", Rules::LooseLf).unwrap(),
+            "POST /mcp HTTP/1.1"
+        );
+        assert_eq!(
+            first(b"POST /mcp HTTP/1.1\nX", Rules::Strict).unwrap(),
+            "POST /mcp HTTP/1.1"
+        );
+        assert!(matches!(
+            first(b"POST /mcp HTTP/1.1\nX", Rules::Loose),
+            Err(Error::Closed)
+        ));
+        assert!(matches!(
+            first(b"\r\r\n", Rules::LooseLf),
+            Err(Error::NoStartLine)
+        ));
+        assert!(matches!(
+            first(b"P\xffST /\n", Rules::LooseLf),
+            Err(Error::NotText)
+        ));
+        assert_eq!(first(b"\r\n", Rules::Strict).unwrap(), "");
+    }
+
+    /// The header lines alone: the start line is not counted, the limit
+    /// holds to the byte, and nothing behind the empty line is taken.
+    #[test]
+    fn header_lines_are_read_alone_with_their_own_limit() {
+        let lines: &[u8] = b"Host: a\r\nX: 1\n\r\r\n";
+        let at = |limit: usize| Limits {
+            head_bytes: limit,
+            ..Limits::default()
+        };
+        let mut wire = lines.to_vec();
+        wire.extend_from_slice(b"BODY");
+        let mut reader = &wire[..];
+        let read = read_header_lines(&mut reader, &at(lines.len()), Rules::LooseLf).unwrap();
+        assert_eq!(
+            read,
+            [
+                ("Host".to_owned(), "a".to_owned()),
+                ("X".to_owned(), "1".to_owned())
+            ]
+        );
+        assert_eq!(reader, b"BODY");
+        assert!(matches!(
+            read_header_lines(&mut &wire[..], &at(lines.len() - 1), Rules::LooseLf),
+            Err(Error::TooLong {
+                part: Part::Head,
+                ..
+            })
+        ));
+        for cut in 0..lines.len() {
+            assert!(
+                matches!(
+                    read_header_lines(&mut &lines[..cut], &Limits::default(), Rules::LooseLf),
+                    Err(Error::Closed)
+                ),
+                "cut at {cut}"
+            );
+        }
+        // No header lines at all: the empty line alone.
+        assert!(
+            read_header_lines(&mut &b"\r\n"[..], &Limits::default(), Rules::LooseLf)
+                .unwrap()
+                .is_empty()
+        );
+        // By the other rules, what read_head reads behind its start line.
+        for rules in ALL {
+            let head = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n";
+            let whole = parse_head(head, rules).unwrap();
+            let alone = read_header_lines(&mut &head[16..], &Limits::default(), rules).unwrap();
+            assert_eq!(alone, whole.headers, "{rules:?}");
+        }
+    }
+
+    /// A head by the MCP server's rules reads the same wherever the network
+    /// cuts it, through `read_head` and through the start line and header
+    /// lines read one after the other; nothing behind it is taken.
+    #[test]
+    fn a_loose_lf_head_split_at_every_byte_reads_the_same() {
+        let mut wires: Vec<&[u8]> = HEADS.to_vec();
+        wires.push(b"POST /mcp HTTP/1.1\nHost: a\r\r\nContent-Length: 2\n\r\r\n");
+        for wire in wires {
+            let want = loose_lf(wire).unwrap();
+            let mut both = wire.to_vec();
+            both.extend_from_slice(b"BODY and more");
+            let check = |pieces: Vec<&[u8]>, what: &str| {
+                let mut reader = Pieces::of(pieces.clone());
+                let head = read_head(&mut reader, &Limits::default(), Rules::LooseLf)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(head, want, "{what}");
+                let mut rest = Vec::new();
+                reader.read_to_end(&mut rest).unwrap();
+                assert_eq!(rest, b"BODY and more", "{what}");
+
+                let mut reader = Pieces::of(pieces);
+                let start = read_start_line(&mut reader, &Limits::default(), Rules::LooseLf)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let headers = read_header_lines(&mut reader, &Limits::default(), Rules::LooseLf)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(Head { start, headers }, want, "{what}");
+                let mut rest = Vec::new();
+                reader.read_to_end(&mut rest).unwrap();
+                assert_eq!(rest, b"BODY and more", "{what}");
+            };
+            for cut in 0..=both.len() {
+                check(vec![&both[..cut], &both[cut..]], &format!("cut at {cut}"));
+            }
+            check(both.chunks(1).collect(), "one byte at a time");
+        }
+    }
+
+    /// A head cut short is `Closed`, and `head_end` stands where the reader
+    /// stops, by every rule set.
+    #[test]
+    fn a_loose_lf_head_cut_short_is_closed_and_head_end_agrees() {
+        let mut wires: Vec<&[u8]> = HEADS.to_vec();
+        wires.push(b"POST /mcp HTTP/1.1\nHost: a\r\r\n\r\r\n");
+        for wire in wires {
+            for cut in 0..wire.len() {
+                assert!(
+                    matches!(
+                        read_head(&mut &wire[..cut], &Limits::default(), Rules::LooseLf),
+                        Err(Error::Closed)
+                    ),
+                    "cut at {cut}"
+                );
+                assert_eq!(head_end(&wire[..cut], Rules::LooseLf), None, "cut at {cut}");
+            }
+            assert_eq!(head_end(wire, Rules::LooseLf), Some(wire.len()));
+        }
+        let samples: [&[u8]; 10] = [
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody",
+            b"\r\n\r\n",
+            b"\n\n",
+            b"a\n\nrest",
+            b"a\r\n\nrest",
+            b"a\r\n\r\r\n\r\nrest",
+            b"a\r\r\n\r\r\r\nrest",
+            b"a\nb\r\r\r",
+            b"",
+            b"\r\n",
+        ];
+        for bytes in samples {
+            for rules in ALL {
+                assert_eq!(
+                    head_end(bytes, rules),
+                    lines_stop_at(bytes, rules),
+                    "{bytes:?} {rules:?}"
+                );
+            }
+        }
+        assert_eq!(head_end(b"a\r\n\r\r\n\r\nrest", Rules::LooseLf), Some(6));
+        assert_eq!(head_end(b"a\r\n\r\r\n\r\nrest", Rules::Strict), Some(8));
+    }
+
+    /// The `Connection` line an answer says, and the phrases of 411 and
+    /// 413 (RFC 9110 sections 15.5.12 and 15.5.14).
+    #[test]
+    fn answers_say_keep_alive_close_or_nothing() {
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        let headers = [("Content-Type", "application/json")];
+        assert_eq!(
+            text(response_with(200, &headers, b"{}", Connection::KeepAlive)),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\
+             Connection: keep-alive\r\n\r\n{}"
+        );
+        assert_eq!(
+            text(response_with(202, &[], b"", Connection::Close)),
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        for (connection, close) in [(Connection::Close, true), (Connection::Unsaid, false)] {
+            assert_eq!(
+                response_with(404, &headers, b"x", connection),
+                response(404, &headers, b"x", close)
+            );
+        }
+        // No length and no body for 204, whatever the connection.
+        assert_eq!(
+            text(response_with(204, &[], b"x", Connection::KeepAlive)),
+            "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n"
+        );
+        assert_eq!(reason(411), "Length Required");
+        assert_eq!(reason(413), "Content Too Large");
     }
 
     /// `{:?}` of a head shows no value and no target, and an error says

@@ -16,17 +16,39 @@
 //! - Notifications and responses get 202. `GET` and `DELETE` get 405: no
 //!   stream from the server (questions to a 2025 client over HTTP are not
 //!   carried; the application asks in its window or as text instead).
+//!
+//! Requests are read and answers written by `codec::http1`, by its rule set
+//! [`Rules::LooseLf`]: the rules this server has always read by (a bare LF
+//! or CRLF ends a line, UTF-8, any header name, lines without a colon left
+//! out), so that it takes exactly what it took. The body comes by
+//! `Content-Length` alone. The table in `codec::http1` puts these rules
+//! beside the others; docs/decisions.md, package ENG-2d, has the full
+//! story.
 
 use crate::rpc::{self, Incoming};
 use crate::session::{Handler, NoPeer, Session};
 use crate::{MODERN, code, meta};
+use codec::http1::{self, Connection, Framing, Limits, Rules};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::sync::Mutex;
 
-/// Longest header block read (bytes).
+/// The rules requests are read by.
+const RULES: Rules = Rules::LooseLf;
+/// Longest header block read (bytes): the header lines and the empty line
+/// behind them, and the part of a request line read here over
+/// [`REQUEST_LINE_FREE`].
 const MAX_HEAD: usize = 64 * 1024;
+/// The bytes of a request line read here that the head's limit does not
+/// count. The reader before `codec::http1` read the request line in a piece
+/// of at most 8 KiB and took the rest of a longer line as header lines,
+/// counted in [`MAX_HEAD`] with them; the limits keep exactly that bound.
+const REQUEST_LINE_FREE: usize = 8 * 1024;
+/// Longest request line read here (bytes, its line end included), when the
+/// caller has not read it already: 8 KiB, and the rest within the head with
+/// room for its empty line (2 bytes).
+const MAX_REQUEST_LINE: usize = REQUEST_LINE_FREE + MAX_HEAD - 2;
 /// Longest body read (bytes).
 const MAX_BODY: usize = 16 * 1024 * 1024;
 /// 2025 sessions kept at most.
@@ -101,41 +123,30 @@ impl HttpResponse {
         self
     }
 
-    /// Write it.
+    /// Write it: the status line, the headers in their order,
+    /// `Content-Length`, then `Connection: keep-alive` or
+    /// `Connection: close` (`codec::http1::response_with`).
     ///
     /// # Errors
     /// Writing failed.
     pub fn write_to<W: Write>(&self, w: &mut W, keep_alive: bool) -> std::io::Result<()> {
-        let mut head = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
-        for (k, v) in &self.headers {
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
-        head.push_str(if keep_alive {
-            "Connection: keep-alive\r\n\r\n"
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let connection = if keep_alive {
+            Connection::KeepAlive
         } else {
-            "Connection: close\r\n\r\n"
-        });
-        w.write_all(head.as_bytes())?;
-        w.write_all(&self.body)?;
+            Connection::Close
+        };
+        w.write_all(&http1::response_with(
+            self.status,
+            &headers,
+            &self.body,
+            connection,
+        ))?;
         w.flush()
-    }
-}
-
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        202 => "Accepted",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        411 => "Length Required",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        503 => "Service Unavailable",
-        _ => "Status",
     }
 }
 
@@ -158,45 +169,47 @@ pub fn read_request<R: BufRead>(
     reader: &mut R,
     first: Option<String>,
 ) -> std::io::Result<Option<HttpRequest>> {
-    let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_owned());
+    // The bytes of the request line the head's limit counts.
+    let mut line_over = 0;
     let line = match first {
         Some(l) => l,
         None => {
-            let mut l = String::new();
-            if reader.by_ref().take(8192).read_line(&mut l)? == 0 {
+            if at_end(reader)? {
                 return Ok(None);
             }
-            l
+            let limits = Limits {
+                head_bytes: MAX_REQUEST_LINE,
+                ..Limits::default()
+            };
+            let mut counted = Counted {
+                inner: &mut *reader,
+                taken: 0,
+            };
+            let line =
+                http1::read_start_line(&mut counted, &limits, RULES).map_err(head_refusal)?;
+            line_over = counted.taken.saturating_sub(REQUEST_LINE_FREE);
+            line
         }
     };
+    // The method and the target are the first two words; the rest of the
+    // line is not looked at (as before the move to `codec::http1`, whose
+    // `Head::request_line` wants exactly three).
     let mut words = line.trim_end().split(' ');
     let (Some(method), Some(target)) = (words.next(), words.next()) else {
         return Err(bad("not an HTTP request line"));
     };
-    let mut headers = Vec::new();
-    let mut size = 0;
-    loop {
-        let mut h = String::new();
-        let n = reader.by_ref().take(8192).read_line(&mut h)?;
-        size += n;
-        if n == 0 || size > MAX_HEAD {
-            return Err(bad("the headers do not end"));
-        }
-        let h = h.trim_end_matches(['\r', '\n']);
-        if h.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = h.split_once(':') {
-            headers.push((k.trim().to_owned(), v.trim().to_owned()));
-        }
-    }
-    let mut req = HttpRequest {
-        method: method.to_owned(),
-        target: target.to_owned(),
-        headers,
-        body: Vec::new(),
+    let limits = Limits {
+        head_bytes: MAX_HEAD.saturating_sub(line_over),
+        headers: Limits::default().headers,
+        body_bytes: MAX_BODY,
     };
-    if req
+    let head = http1::Head {
+        start: String::new(),
+        headers: http1::read_header_lines(reader, &limits, RULES).map_err(head_refusal)?,
+    };
+    // A transfer coding is refused whatever `Content-Length` says beside
+    // it: this server reads no chunked body.
+    if head
         .header("transfer-encoding")
         .is_some_and(|t| !t.eq_ignore_ascii_case("identity"))
     {
@@ -204,18 +217,89 @@ pub fn read_request<R: BufRead>(
             "chunked request bodies are not read; send Content-Length",
         ));
     }
-    let len = req
-        .header("content-length")
-        .map(|v| v.parse::<usize>().map_err(|_| bad("a bad Content-Length")))
-        .transpose()?
+    let len = head
+        .content_length(RULES)
+        .map_err(|_| bad("a bad Content-Length"))?
         .unwrap_or(0);
-    if len > MAX_BODY {
-        return Err(bad("the body is larger than 16 MB"));
+    let body = http1::read_body(reader, Framing::Length(len), &limits).map_err(body_refusal)?;
+    Ok(Some(HttpRequest {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        headers: head.headers,
+        body,
+    }))
+}
+
+/// The connection has ended: no byte waits. A read interrupted by a signal
+/// is tried again, as std's `read_line`, which this reader used before,
+/// does.
+fn at_end<R: BufRead>(reader: &mut R) -> io::Result<bool> {
+    loop {
+        match reader.fill_buf() {
+            Ok(seen) => return Ok(seen.is_empty()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
-    req.body = body;
-    Ok(Some(req))
+}
+
+/// A reader that counts the bytes taken from it.
+struct Counted<'a, R> {
+    inner: &'a mut R,
+    taken: usize,
+}
+
+impl<R: BufRead> io::Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.taken = self.taken.saturating_add(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Counted<'_, R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.taken = self.taken.saturating_add(amount);
+        self.inner.consume(amount);
+    }
+}
+
+/// A refusal with its sentence.
+fn bad(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why.to_owned())
+}
+
+/// What `codec::http1` found in a request line or the header lines, as the
+/// sentence this reader has always answered with (the application sends
+/// it back in a 400 answer).
+fn head_refusal(error: http1::Error) -> io::Error {
+    match error {
+        http1::Error::Io(e) => e,
+        // The words of std's `read_line`, which this reader used before.
+        http1::Error::NotText => bad("stream did not contain valid UTF-8"),
+        http1::Error::NoStartLine => bad("not an HTTP request line"),
+        // The connection ended inside the head, or the head is too long.
+        // Nothing else comes from a head read by the loose rules, which
+        // refuse nothing more in a line.
+        _ => bad("the headers do not end"),
+    }
+}
+
+/// What `codec::http1` found while it read a body of `Content-Length`
+/// bytes, as the sentence this reader has always answered with.
+fn body_refusal(error: http1::Error) -> io::Error {
+    match error {
+        http1::Error::Io(e) => e,
+        http1::Error::BodyTooLarge { .. } => bad("the body is larger than 16 MB"),
+        // The connection ended inside the body (nothing else comes from a
+        // body read by its length): the words of std's `read_exact`, which
+        // this reader used before.
+        _ => io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"),
+    }
 }
 
 /// An `Origin` of this computer's own pages.
@@ -641,5 +725,427 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(text.contains("Content-Length: 7\r\n"));
         assert!(text.ends_with("{\"a\":1}"));
+    }
+
+    // ---- What the reader takes, pinned before it moved to `codec` ------------
+    //
+    // These tests were written against the reader of this file as it was
+    // before it moved to `codec::http1` (docs/decisions.md, package ENG-2d),
+    // passed there, and pass unchanged after the move.
+
+    fn read_raw(raw: &[u8], first: Option<&str>) -> std::io::Result<Option<HttpRequest>> {
+        let mut reader = std::io::BufReader::new(raw);
+        read_request(&mut reader, first.map(str::to_owned))
+    }
+
+    fn read_ok(raw: &[u8]) -> HttpRequest {
+        read_raw(raw, None).unwrap().unwrap()
+    }
+
+    fn refusal(raw: &[u8]) -> String {
+        match read_raw(raw, None) {
+            Err(e) => e.to_string(),
+            Ok(r) => panic!("read, not refused: {r:?}"),
+        }
+    }
+
+    fn fields(req: &HttpRequest) -> Vec<(&str, &str)> {
+        req.headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    /// A head of exactly `total` bytes of header lines (the empty line
+    /// included; the request line is not counted), in lines shorter than
+    /// 8 KiB.
+    fn header_bytes(total: usize) -> String {
+        let mut text = String::new();
+        let mut left = total - 2;
+        while left > 0 {
+            // "X: " + filler + CRLF; never leave less than a whole line.
+            let line = if left > 8000 {
+                4000.min(left - 1000)
+            } else {
+                left
+            };
+            text.push_str("X: ");
+            text.push_str(&"a".repeat(line - 5));
+            text.push_str("\r\n");
+            left -= line;
+        }
+        text.push_str("\r\n");
+        assert_eq!(text.len(), total);
+        text
+    }
+
+    #[test]
+    fn request_lines_and_line_ends_are_read_as_pinned() {
+        // CRLF, a bare LF, and every CR in front of the LF go with the end
+        // of the line; a line of CRs alone is the empty line.
+        let req = read_ok(b"POST /mcp HTTP/1.1\nHost: a\r\nX: 1\r\r\n\r\r\nrest");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, "/mcp");
+        assert_eq!(fields(&req), [("Host", "a"), ("X", "1")]);
+        assert!(req.body.is_empty());
+        // The method and the target are the first two words; the rest of
+        // the line is not looked at.
+        let req = read_ok(b"PUT /x?q=1 HTTP/1.1 extra\r\n\r\n");
+        assert_eq!(
+            (req.method.as_str(), req.target.as_str()),
+            ("PUT", "/x?q=1")
+        );
+        let req = read_ok(b"FOO /mcp\r\n\r\n");
+        assert_eq!((req.method.as_str(), req.target.as_str()), ("FOO", "/mcp"));
+        let req = read_ok(b"POST /mcp HTTP/1.1  \t\r\n\r\n");
+        assert_eq!(req.target, "/mcp");
+        // A request line handed in by the caller (the app reads the first
+        // line itself to tell its line protocol from HTTP).
+        let req = read_raw(b"Host: b\r\n\r\n", Some("POST /mcp/ HTTP/1.1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (req.method.as_str(), req.target.as_str()),
+            ("POST", "/mcp/")
+        );
+        assert_eq!(fields(&req), [("Host", "b")]);
+        // The end of the connection before a request: no request.
+        assert!(read_raw(b"", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn header_lines_are_read_as_pinned() {
+        let raw = "POST /mcp HTTP/1.1\r\n\
+                   X-Name: Bj\u{f6}rn\r\n\
+                   Bad Name : 1\r\n\
+                   : 2\r\n\
+                   no colon here\r\n\
+                   A: one\r\n two\r\n  B: three\r\n\
+                   C: b\u{1}c\td\r\n\
+                   D: \u{a0}e\u{a0}\r\n\
+                   E: [::1]:80\r\n\
+                   \r\n";
+        let req = read_ok(raw.as_bytes());
+        assert_eq!(
+            fields(&req),
+            [
+                ("X-Name", "Bj\u{f6}rn"),
+                ("Bad Name", "1"),
+                ("", "2"),
+                ("A", "one"),
+                ("B", "three"),
+                ("C", "b\u{1}c\td"),
+                ("D", "e"),
+                ("E", "[::1]:80"),
+            ]
+        );
+        // Header lines are not counted.
+        let mut many = "POST /mcp HTTP/1.1\r\n".to_owned();
+        for n in 0..300 {
+            many.push_str(&format!("X-{n}: {n}\r\n"));
+        }
+        many.push_str("\r\n");
+        assert_eq!(read_ok(many.as_bytes()).headers.len(), 300);
+    }
+
+    #[test]
+    fn bodies_are_read_as_pinned() {
+        // The first Content-Length, as Rust reads a number; the reader
+        // stops behind the body, so a kept connection reads on.
+        let raw: &[u8] = b"POST /mcp HTTP/1.1\r\nContent-Length: +2\r\ncontent-length: 9\r\n\r\n{}\
+                           POST /mcp HTTP/1.1\r\nTransfer-Encoding: IDENTITY\r\nContent-Length:  3 \r\n\r\nabc\
+                           GET /mcp HTTP/1.1\r\n\r\n";
+        let mut reader = std::io::BufReader::new(raw);
+        let one = read_request(&mut reader, None).unwrap().unwrap();
+        assert_eq!(one.body, b"{}");
+        let two = read_request(&mut reader, None).unwrap().unwrap();
+        assert_eq!(two.body, b"abc");
+        let three = read_request(&mut reader, None).unwrap().unwrap();
+        assert_eq!(three.method, "GET");
+        assert!(three.body.is_empty(), "no Content-Length: no body");
+        assert!(read_request(&mut reader, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn refusals_keep_their_messages() {
+        assert_eq!(
+            refusal(b"POST /mcp HTTP/1.1\r\nX: \xff\r\n\r\n"),
+            "stream did not contain valid UTF-8"
+        );
+        assert_eq!(
+            refusal(b"POST /\xffmcp HTTP/1.1\r\n\r\n"),
+            "stream did not contain valid UTF-8"
+        );
+        for raw in [&b"\r\nHost: a\r\n\r\n"[..], b"POST\r\n\r\n", b"   \r\n\r\n"] {
+            assert_eq!(refusal(raw), "not an HTTP request line", "{raw:?}");
+        }
+        for coding in ["chunked", "gzip", "identity, chunked"] {
+            let raw = format!(
+                "POST /mcp HTTP/1.1\r\nTransfer-Encoding: {coding}\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            assert_eq!(
+                refusal(raw.as_bytes()),
+                "chunked request bodies are not read; send Content-Length",
+                "{coding}"
+            );
+        }
+        for length in ["x", "-1", "1 2", ""] {
+            let raw = format!("POST /mcp HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+            assert_eq!(
+                refusal(raw.as_bytes()),
+                "a bad Content-Length",
+                "{length:?}"
+            );
+        }
+        assert_eq!(
+            refusal(b"POST /mcp HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n{}"),
+            "the body is larger than 16 MB"
+        );
+        // At the limit the length is taken, and a body that stops short
+        // is refused.
+        assert_eq!(
+            refusal(b"POST /mcp HTTP/1.1\r\nContent-Length: 16777216\r\n\r\n{}"),
+            "failed to fill whole buffer"
+        );
+        for raw in [
+            &b"POST /mcp HTTP/1.1\r\nHost: a\r\n"[..],
+            b"POST /mcp HTTP/1.1\r\n",
+            b"POST /mcp HTTP/1.1",
+            b"POST /mcp HTTP/1.1\r\nHost: a",
+        ] {
+            assert_eq!(refusal(raw), "the headers do not end", "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_head_limit_holds_to_the_byte() {
+        let at = |total: usize| format!("POST /mcp HTTP/1.1\r\n{}", header_bytes(total));
+        assert!(read_ok(at(MAX_HEAD).as_bytes()).headers.len() > 8);
+        assert_eq!(
+            refusal(at(MAX_HEAD + 1).as_bytes()),
+            "the headers do not end"
+        );
+        // The request line is not counted in the head's bytes.
+        let long_target = format!(
+            "POST /mcp?{} HTTP/1.1\r\n{}",
+            "q".repeat(5000),
+            header_bytes(MAX_HEAD)
+        );
+        assert_eq!(read_ok(long_target.as_bytes()).target.len(), 5005);
+    }
+
+    // ---- Pinned at the review of ENG-2d; they pass on the old reader too ----
+
+    /// The bound of the old reader, to the byte: a request line read here
+    /// has 8 KiB that the head does not count, and the rest of it counts in
+    /// the head's 64 KiB with the header lines and the empty line. So it
+    /// may have 8 KiB + 64 KiB - 2 bytes, its line end included, when only
+    /// the empty line follows. This test passes on the old reader too (run
+    /// there for the review of ENG-2d): the first two words of a longer
+    /// line are what that reader saw, so only the method is compared.
+    #[test]
+    fn a_request_line_read_here_holds_the_old_bound_to_the_byte() {
+        let line = |total: usize| {
+            let filler = "q".repeat(total - "POST /mcp? HTTP/1.1\r\n".len());
+            format!("POST /mcp?{filler} HTTP/1.1\r\n")
+        };
+        assert_eq!(MAX_REQUEST_LINE, 8 * 1024 + 64 * 1024 - 2);
+        let at = format!("{}\r\n", line(MAX_REQUEST_LINE));
+        assert_eq!(at.len(), MAX_REQUEST_LINE + 2);
+        assert_eq!(read_ok(at.as_bytes()).method, "POST");
+        assert_eq!(
+            refusal(format!("{}\r\n", line(MAX_REQUEST_LINE + 1)).as_bytes()),
+            "the headers do not end"
+        );
+        // A line of 8 KiB + 20 000 bytes leaves 64 KiB - 20 000 bytes for
+        // the header lines and the empty line; one byte more is refused.
+        let long = 8 * 1024 + 20_000;
+        let room = MAX_HEAD - 20_000;
+        let req = read_ok(format!("{}{}", line(long), header_bytes(room)).as_bytes());
+        assert_eq!(req.method, "POST");
+        assert_eq!(
+            req.headers.iter().filter(|(k, _)| k == "X").count(),
+            req.headers.len()
+        );
+        assert!(req.headers.len() > 8);
+        assert_eq!(
+            refusal(format!("{}{}", line(long), header_bytes(room + 1)).as_bytes()),
+            "the headers do not end"
+        );
+        // A line of 8 KiB, its end included, takes nothing from the head; a
+        // longer one takes its bytes over 8 KiB. (Three over: the old
+        // reader's second piece was then "1\r\n"; with one over it was the
+        // lone LF, which that reader took for the empty line.)
+        let req = read_ok(format!("{}{}", line(8 * 1024), header_bytes(MAX_HEAD)).as_bytes());
+        assert_eq!(req.method, "POST");
+        assert_eq!(
+            refusal(format!("{}{}", line(8 * 1024 + 3), header_bytes(MAX_HEAD)).as_bytes()),
+            "the headers do not end"
+        );
+        let req =
+            read_ok(format!("{}{}", line(8 * 1024 + 3), header_bytes(MAX_HEAD - 3)).as_bytes());
+        assert_eq!(req.method, "POST");
+    }
+
+    /// A line the caller read itself is not measured here, and the head
+    /// keeps its whole 64 KiB.
+    #[test]
+    fn a_request_line_handed_in_is_not_measured() {
+        let given = format!("POST /mcp?{} HTTP/1.1", "q".repeat(200_000));
+        let req = read_raw(b"\r\n", Some(&given)).unwrap().unwrap();
+        assert_eq!(req.target.len(), 200_005);
+        let req = read_raw(header_bytes(MAX_HEAD).as_bytes(), Some(&given))
+            .unwrap()
+            .unwrap();
+        assert!(req.headers.len() > 8);
+        assert_eq!(
+            read_raw(header_bytes(MAX_HEAD + 1).as_bytes(), Some(&given))
+                .unwrap_err()
+                .to_string(),
+            "the headers do not end"
+        );
+    }
+
+    /// A read interrupted by a signal is tried again, in the request line,
+    /// the header lines and the body, as std's readers did in the old
+    /// reader.
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        struct Interrupting<'a> {
+            bytes: &'a [u8],
+            interrupt: bool,
+        }
+        impl io::Read for Interrupting<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let Some((first, rest)) = self.bytes.split_first() else {
+                    return Ok(0);
+                };
+                buf[0] = *first;
+                self.bytes = rest;
+                Ok(1)
+            }
+        }
+        let raw = b"POST /mcp HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n{}";
+        let mut reader = io::BufReader::new(Interrupting {
+            bytes: raw,
+            interrupt: false,
+        });
+        let req = read_request(&mut reader, None).unwrap().unwrap();
+        assert_eq!((req.method.as_str(), req.target.as_str()), ("POST", "/mcp"));
+        assert_eq!(fields(&req), [("Host", "a"), ("Content-Length", "2")]);
+        assert_eq!(req.body, b"{}");
+        assert!(read_request(&mut reader, None).unwrap().is_none());
+    }
+
+    // ---- What reads differently since the move (docs/decisions.md, ENG-2d) --
+
+    /// A line over 8 KiB is read whole. The old reader cut it into 8 KiB
+    /// pieces and read each piece as a line of its own, so the value was
+    /// cut short and its rest became a header of its own or was dropped.
+    #[test]
+    fn a_line_over_8_kib_is_read_whole() {
+        let value = format!("{}:{}", "v".repeat(9000), "w".repeat(9000));
+        let raw = format!("POST /mcp HTTP/1.1\r\nX-Long: {value}\r\nHost: a\r\n\r\n");
+        let req = read_ok(raw.as_bytes());
+        assert_eq!(fields(&req), [("X-Long", value.as_str()), ("Host", "a")]);
+        // A request line over 8 KiB on a kept connection: the whole target.
+        let target = format!("/mcp?{}", "q".repeat(20_000));
+        let raw = format!("POST {target} HTTP/1.1\r\nHost: a\r\n\r\n");
+        let req = read_ok(raw.as_bytes());
+        assert_eq!(req.target, target);
+        assert_eq!(fields(&req), [("Host", "a")]);
+    }
+
+    /// A head whose last line is a lone CR and then the end of the
+    /// connection, without the LF, is refused now; the old reader took the
+    /// CR for the empty line. No client sends it: "A sender MUST NOT
+    /// generate a bare CR (a CR character not immediately followed by LF)
+    /// within any protocol elements other than the content." (RFC 9112
+    /// section 2.2).
+    #[test]
+    fn a_head_that_ends_in_a_lone_cr_is_refused() {
+        assert_eq!(
+            refusal(b"POST /mcp HTTP/1.1\r\nContent-Length: 0\r\n\r"),
+            "the headers do not end"
+        );
+        // With its LF it is the empty line, as before.
+        assert!(
+            read_ok(b"POST /mcp HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+                .body
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn answers_are_written_byte_for_byte() {
+        let written = |r: &HttpResponse, keep: bool| {
+            let mut out = Vec::new();
+            r.write_to(&mut out, keep).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            written(&HttpResponse::json(200, &json!({"a": 1})), false),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\
+             Connection: close\r\n\r\n{\"a\":1}"
+        );
+        assert_eq!(
+            written(&HttpResponse::json(200, &json!({"a": 1})), true),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\
+             Connection: keep-alive\r\n\r\n{\"a\":1}"
+        );
+        // Every status the server and the app send, without a body.
+        for (status, phrase) in [
+            (200, "OK"),
+            (202, "Accepted"),
+            (400, "Bad Request"),
+            (401, "Unauthorized"),
+            (403, "Forbidden"),
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (415, "Unsupported Media Type"),
+            (503, "Service Unavailable"),
+        ] {
+            assert_eq!(
+                written(&HttpResponse::empty(status), true),
+                format!(
+                    "HTTP/1.1 {status} {phrase}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                )
+            );
+        }
+        // The endpoint's own answers, headers in their order.
+        let ep = Endpoint::new("k");
+        let ok = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        let mut g = post(&[], &ok);
+        g.method = "GET".into();
+        assert_eq!(
+            written(&ep.handle(&g, &mut One), false),
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let mut r = post(&[], &ok);
+        r.headers[0].1 = "Bearer wrong".into();
+        let denied = ep.handle(&r, &mut One);
+        let body = String::from_utf8(denied.body.clone()).unwrap();
+        assert_eq!(
+            written(&denied, true),
+            format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
+                 WWW-Authenticate: Bearer realm=\"OpenStation\"\r\nContent-Length: {}\r\n\
+                 Connection: keep-alive\r\n\r\n{body}",
+                body.len()
+            )
+        );
+        let n = post(
+            &[],
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        );
+        assert_eq!(
+            written(&ep.handle(&n, &mut One), true),
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+        );
     }
 }
