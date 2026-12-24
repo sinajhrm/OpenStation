@@ -7,12 +7,15 @@
 //! stop in the middle of a tool round, going on past a budget, Compact,
 //! and an earlier chat resumed. A declined turn runs no tool and is not
 //! kept; a tool call from before a server-side fallback handover is not
-//! run either.
+//! run either. Two tool calls in one turn run and go back in their order on
+//! every wire format (Anthropic, OpenAI Responses, OpenAI Chat Completions,
+//! Gemini).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ai_core::chat::{Part, Role};
 use ai_core::http::{HttpError, HttpHead, HttpRequest, Transport};
+use ai_core::providers::Kind;
 use mcp::{Value, json};
 use openstation_app::assistant::{self, AiSettings, Phase, Session, Step};
 use openstation_app::hook::AppAutomation;
@@ -188,6 +191,161 @@ fn turn_fallback_partway(before: &str, tool: (&str, &str, Value), to: &str, afte
     s.push_str(&text_block(3, after));
     s.push_str(&stream_end(&json!({"stop_reason": "end_turn"})));
     s
+}
+
+// The OpenAI and Gemini streams below are built from the documented event
+// and chunk shapes (the fixtures in crates/ai-core/tests/fixtures name the
+// pages); none of the providers shows a stream with two calls, so these are
+// constructed, not captured streams.
+
+/// An OpenAI Responses stream: optional text, then each call as its own
+/// output item, then `response.completed` holding every item.
+fn turn_responses(text: &str, calls: &[(&str, &str, Value)]) -> String {
+    let mut s = format!(
+        "data: {}\n\n",
+        json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress", "output": [], "usage": null}})
+    );
+    let mut items = Vec::new();
+    if !text.is_empty() {
+        let item = json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]});
+        s.push_str(&format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": text}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        ));
+        items.push(item);
+    }
+    for (id, name, input) in calls {
+        let at = items.len();
+        let fc = format!("fc_{id}");
+        let args = input.to_string();
+        s.push_str(&format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type": "response.output_item.added", "output_index": at,
+                "item": {"type": "function_call", "id": fc, "call_id": id, "name": name, "arguments": "", "status": "in_progress"}}),
+            json!({"type": "response.function_call_arguments.delta", "item_id": fc, "output_index": at, "delta": args}),
+        ));
+        let item = json!({"type": "function_call", "id": fc, "call_id": id, "name": name, "arguments": args, "status": "completed"});
+        s.push_str(&format!(
+            "data: {}\n\n",
+            json!({"type": "response.output_item.done", "output_index": at, "item": item})
+        ));
+        items.push(item);
+    }
+    s.push_str(&format!(
+        "data: {}\n\n",
+        json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": items,
+            "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 40, "total_tokens": 1040}}})
+    ));
+    s
+}
+
+/// An OpenAI Chat Completions stream: optional text, then the calls'
+/// pieces joined by `index`, the finish reason and the usage chunk.
+fn turn_chat(text: &str, calls: &[(&str, &str, Value)]) -> String {
+    let chunk = |delta: Value, finish: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+        )
+    };
+    let mut s = chunk(json!({"role": "assistant", "content": text}), Value::Null);
+    for (i, (id, name, _)) in calls.iter().enumerate() {
+        s.push_str(&chunk(
+            json!({"tool_calls": [{"index": i, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]}),
+            Value::Null,
+        ));
+    }
+    for (i, (_, _, input)) in calls.iter().enumerate() {
+        s.push_str(&chunk(
+            json!({"tool_calls": [{"index": i, "function": {"arguments": input.to_string()}}]}),
+            Value::Null,
+        ));
+    }
+    let finish = if calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
+    s.push_str(&chunk(json!({}), json!(finish)));
+    s.push_str(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"object": "chat.completion.chunk", "choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 40, "total_tokens": 1040}})
+    ));
+    s
+}
+
+/// A Gemini stream: optional text, then the calls as `functionCall` parts
+/// without ids, a thought signature on the first call only.
+fn turn_gemini(text: &str, calls: &[(&str, &str, Value)]) -> String {
+    let mut parts = Vec::new();
+    if !text.is_empty() {
+        parts.push(json!({"text": text}));
+    }
+    for (k, (_, name, input)) in calls.iter().enumerate() {
+        let mut part = json!({"functionCall": {"name": name, "args": input}});
+        if k == 0 {
+            part["thoughtSignature"] = json!("U2lnbmF0dXJlX0E=");
+        }
+        parts.push(part);
+    }
+    format!(
+        "data: {}\n\n",
+        json!({"candidates": [{"content": {"parts": parts, "role": "model"}, "finishReason": "STOP", "index": 0}],
+            "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 40, "totalTokenCount": 1040},
+            "modelVersion": "gemini-helium"})
+    )
+}
+
+/// A turn in the wire format of `kind`.
+fn turn_in(kind: Kind, text: &str, calls: &[(&str, &str, Value)]) -> String {
+    match kind {
+        Kind::Anthropic => {
+            let mut s = stream_start("claude-opus-5-5");
+            let mut i = 0;
+            if !text.is_empty() {
+                s.push_str(&text_block(i, text));
+                i += 1;
+            }
+            for (id, name, input) in calls {
+                s.push_str(&tool_block(i, id, name, input));
+                i += 1;
+            }
+            let stop = if calls.is_empty() {
+                "end_turn"
+            } else {
+                "tool_use"
+            };
+            s.push_str(&stream_end(&json!({ "stop_reason": stop })));
+            s
+        }
+        Kind::OpenAiResponses => turn_responses(text, calls),
+        Kind::OpenAiChat => turn_chat(text, calls),
+        Kind::Gemini => turn_gemini(text, calls),
+    }
+}
+
+/// A provider of this wire format (its preset) at a local address that is
+/// never reached, with a key and the full tool set.
+fn setup_kind(kind: Kind) -> (AiSettings, ai_core::Provider) {
+    let mut ai = AiSettings::in_memory();
+    let mut p = ai_core::providers::presets()
+        .into_iter()
+        .map(|x| x.provider)
+        .find(|x| x.kind == kind)
+        .unwrap();
+    p.base_url = if kind == Kind::Anthropic {
+        "http://127.0.0.1:9".into()
+    } else {
+        "http://127.0.0.1:9/v1".into()
+    };
+    p.compact_tools = false;
+    ai.providers.push(p.clone());
+    ai.secrets()
+        .set(&ai_core::secrets::key_name(&p.id), "sk-test")
+        .unwrap();
+    (ai, p)
 }
 
 fn setup() -> (AiSettings, ai_core::Provider) {
@@ -759,6 +917,188 @@ fn parallel_tool_calls_come_back_together_in_their_order() {
             .contains("Path_10")
     );
 }
+
+/// The results the second request of a two-call round carries, read in the
+/// provider's own form: (call id, result text), in the order sent.
+fn results_sent(kind: Kind, body: &Value) -> Vec<(String, String)> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    match kind {
+        Kind::Anthropic => body["messages"][2]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "tool_result")
+            .map(|b| (s(&b["tool_use_id"]), s(&b["content"][0]["text"])))
+            .collect(),
+        Kind::OpenAiResponses => body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["type"] == "function_call_output")
+            .map(|i| (s(&i["call_id"]), s(&i["output"][0]["text"])))
+            .collect(),
+        Kind::OpenAiChat => body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| (s(&m["tool_call_id"]), s(&m["content"])))
+            .collect(),
+        // Gemini answers by name: the ids are OpenStation's own.
+        Kind::Gemini => body["contents"][2]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let r = &p["functionResponse"];
+                (s(&r["name"]), s(&r["response"]["result"]))
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn parallel_calls_from_every_wire_format_come_back_in_order() {
+    let calls = [
+        ("call_a", "find", json!({"text": "the table"})),
+        ("call_b", "describe", json!({"name": "Path_10"})),
+    ];
+    for kind in Kind::ALL {
+        // GIVEN a provider of this kind whose first answer calls two tools.
+        let (ai, p) = setup_kind(kind);
+        let t = Scripted::ok(vec![
+            turn_in(kind, "Looking both up.", &calls),
+            turn_in(kind, "Both looked up.", &[]),
+        ]);
+        let mut app = AppAutomation::new(AppState::demo());
+        let mut s = session(&ai, &p, &t);
+        // WHEN the user asks.
+        s.send(&mut app, "Find the table and describe Path_10.")
+            .unwrap();
+        let Step::Tools(handed) = until_still(&mut s) else {
+            panic!("{kind:?}: tools expected")
+        };
+        // THEN both tools are handed out, in the model's order ...
+        assert_eq!(
+            handed
+                .iter()
+                .map(|(i, c)| (*i, c.name.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "find"), (1, "describe")],
+            "{kind:?}"
+        );
+        // ... run (answers arriving in the other order) ...
+        let mut rs: Vec<_> = handed
+            .iter()
+            .map(|(i, tc)| {
+                (
+                    *i,
+                    assistant::run_tool_headless(&mut app, PermissionMode::Plan, tc),
+                )
+            })
+            .collect();
+        rs.reverse();
+        for (i, r) in rs {
+            s.give(i, r);
+        }
+        assert!(matches!(until_still(&mut s), Step::Finished), "{kind:?}");
+        let tools: Vec<&str> = s
+            .chat
+            .transcript
+            .iter()
+            .filter_map(|x| match x {
+                assistant::Shown::Tool { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, ["find", "describe"], "{kind:?}");
+        // ... and their results are kept in one message, in call order.
+        let ids: Vec<String> = s.chat.history[1]
+            .tool_calls()
+            .map(|(id, _, _)| id.to_owned())
+            .collect();
+        assert_eq!(ids.len(), 2, "{kind:?}");
+        let kept: Vec<&str> = s.chat.history[2]
+            .parts
+            .iter()
+            .filter_map(|x| match x {
+                Part::ToolResult { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept, [ids[0].as_str(), ids[1].as_str()], "{kind:?}");
+        assert!(
+            matches!(s.chat.transcript.last(), Some(assistant::Shown::Assistant { text, .. }) if text == "Both looked up."),
+            "{kind:?}: {:?}",
+            s.chat.transcript.last()
+        );
+        // The next request carries them in the provider's own form.
+        let seen = t.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{kind:?}");
+        let sent = results_sent(kind, &seen[1]);
+        let keys: Vec<&str> = sent.iter().map(|(k, _)| k.as_str()).collect();
+        let want: [&str; 2] = if kind == Kind::Gemini {
+            ["find", "describe"]
+        } else {
+            ["call_a", "call_b"]
+        };
+        assert_eq!(keys, want, "{kind:?}: {sent:?}");
+        assert!(
+            sent[1].1.contains("Path_10"),
+            "{kind:?}: the describe result: {sent:?}"
+        );
+        match kind {
+            Kind::OpenAiResponses => {
+                let shape: Vec<&str> = seen[1]["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["type"].as_str().or_else(|| i["role"].as_str()).unwrap())
+                    .collect();
+                assert_eq!(
+                    shape,
+                    [
+                        "user",
+                        "message",
+                        "function_call",
+                        "function_call",
+                        "function_call_output",
+                        "function_call_output"
+                    ],
+                    "the turn's items as they came, then the results"
+                );
+            }
+            Kind::OpenAiChat => {
+                let m = seen[1]["messages"].as_array().unwrap();
+                let roles: Vec<&str> = m.iter().map(|x| x["role"].as_str().unwrap()).collect();
+                assert_eq!(roles, ["system", "user", "assistant", "tool", "tool"]);
+                assert_eq!(m[2]["tool_calls"][0]["id"], "call_a");
+                assert_eq!(m[2]["tool_calls"][1]["id"], "call_b");
+            }
+            Kind::Gemini => {
+                let c = seen[1]["contents"].as_array().unwrap();
+                assert_eq!(c.len(), 3, "question, the model's turn, the two answers");
+                let parts = c[1]["parts"].as_array().unwrap();
+                assert_eq!(parts[1]["thoughtSignature"], "U2lnbmF0dXJlX0E=");
+                assert!(parts[2].get("thoughtSignature").is_none());
+            }
+            Kind::Anthropic => {
+                let m = &seen[1]["messages"][1]["content"];
+                assert_eq!(m[1]["id"], "call_a");
+                assert_eq!(m[2]["id"], "call_b");
+            }
+        }
+        let url = t.urls.lock().unwrap()[1].clone();
+        let tail = match kind {
+            Kind::Anthropic => "/v1/messages",
+            Kind::OpenAiResponses => "/v1/responses",
+            Kind::OpenAiChat => "/v1/chat/completions",
+            Kind::Gemini => ":streamGenerateContent?alt=sse",
+        };
+        assert!(url.ends_with(tail), "{kind:?}: {url}");
+    }
+}
+
 /// Answers forever: a summary when asked for one (no tools), else a tool
 /// call per turn until `rounds`, then the answer.
 struct Endless {

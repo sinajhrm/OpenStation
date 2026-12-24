@@ -1,0 +1,30 @@
+: OpenAI Chat Completions: one turn calling two tools at once, the pieces of
+: the two calls interleaved and joined by `index`.
+: Constructed from documented chunk fields, not a captured stream (brief
+: M8-2a1, A3: OpenAI shows no stream with two calls). Fields from the
+: streaming reference, read 2026-12-23:
+: https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events.md
+: (choices[].delta.tool_calls[] with index, id, function.name,
+: function.arguments; usage only in the last chunk when
+: stream_options.include_usage is set, prompt_tokens_details.cached_tokens).
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"find","arguments":""}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"describe","arguments":""}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"text\":"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"name\":"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"the table\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"Path_10\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}
+
+data: {"id":"chatcmpl-par","object":"chat.completion.chunk","created":1766448000,"model":"gpt-6.2-sol","choices":[],"usage":{"prompt_tokens":900,"completion_tokens":30,"total_tokens":930,"prompt_tokens_details":{"cached_tokens":500}}}
+
+data: [DONE]
+

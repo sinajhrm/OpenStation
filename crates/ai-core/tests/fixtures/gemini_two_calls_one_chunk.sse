@@ -1,0 +1,13 @@
+: Google Gemini (generateContent, streamed): one turn calling two functions
+: at once, both parts in one chunk. Only the first functionCall part carries
+: a thought signature: "the first function call part returned by the model
+: response will have a thought signature." and "Subsequent functionCall parts
+: in the same response will not contain a signature." (thought signatures
+: page, read 2026-12-23:
+: https://aistudio.google.com/docs/thought-signatures?generate-content=true).
+: Part shapes as that page shows them; the signature is a placeholder.
+: Constructed, not a captured stream (brief M8-2a1, A4: whether the two
+: parts come in one chunk or two is not documented; both are tested).
+
+data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"find","args":{"text":"the table"}},"thoughtSignature":"U2lnbmF0dXJlX0E="},{"functionCall":{"name":"describe","args":{"name":"Path_10"}}}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":700,"cachedContentTokenCount":300,"candidatesTokenCount":25,"totalTokenCount":725},"modelVersion":"gemini-helium"}
+

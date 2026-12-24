@@ -1,0 +1,19 @@
+: A Chat Completions compatible server that writes its tool calls in the
+: shape of Ollama's own API: the `index` inside `function`, the arguments as
+: a JSON object, no `id`, one call per chunk.
+: Constructed, not a captured stream (brief M8-2a1, fact 13). The call shape
+: is the one Ollama's tool-calling page shows, read 2026-12-23:
+: https://docs.ollama.com/capabilities/tool-calling
+: {"type": "function", "function": {"index": 0, "name": "get_temperature",
+:  "arguments": {"city": "New York"}}}
+: placed in Chat Completions chunks; whether a compatible endpoint sends it
+: so is not documented (A5).
+
+data: {"id":"chatcmpl-oll","object":"chat.completion.chunk","model":"qwen3","choices":[{"index":0,"delta":{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"index":0,"name":"find","arguments":{"text":"the table"}}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-oll","object":"chat.completion.chunk","model":"qwen3","choices":[{"index":0,"delta":{"tool_calls":[{"type":"function","function":{"index":1,"name":"describe","arguments":{"name":"Path_10"}}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-oll","object":"chat.completion.chunk","model":"qwen3","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+

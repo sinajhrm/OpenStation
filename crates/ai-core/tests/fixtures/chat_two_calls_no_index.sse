@@ -1,0 +1,18 @@
+: A Chat Completions compatible server that sends each whole tool call in its
+: own chunk, each with its own `id` and without `index`.
+: Constructed, not a captured stream (brief M8-2a1, A5: whether Ollama's or
+: LM Studio's compatible endpoints ever leave out `index` is not documented;
+: the decoder guards against it). Chunk fields as in OpenAI's streaming
+: reference, read 2026-12-23:
+: https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events.md
+
+data: {"id":"chatcmpl-noidx","object":"chat.completion.chunk","model":"qwen3","choices":[{"index":0,"delta":{"role":"assistant","content":"","tool_calls":[{"id":"call_a","type":"function","function":{"name":"find","arguments":"{\"text\":\"the table\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-noidx","object":"chat.completion.chunk","model":"qwen3","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_b","type":"function","function":{"name":"describe","arguments":"{\"name\":\"Path_10\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-noidx","object":"chat.completion.chunk","model":"qwen3","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-noidx","object":"chat.completion.chunk","model":"qwen3","choices":[],"usage":{"prompt_tokens":400,"completion_tokens":20,"total_tokens":420}}
+
+data: [DONE]
+

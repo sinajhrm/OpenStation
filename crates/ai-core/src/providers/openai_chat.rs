@@ -6,7 +6,9 @@
 //! - `stream_options: {include_usage: true}`: a last chunk with empty
 //!   `choices` carries the usage (`prompt_tokens` includes the cached ones);
 //! - tool calls arrive in `delta.tool_calls` pieces, joined by `index`
-//!   (a server sending the arguments whole is read too);
+//!   (a server sending the arguments whole is read too; so is an `index`
+//!   inside `function`, whole calls in separate chunks without `index`, and
+//!   a full name repeated in every piece: see `Stream::call_for`);
 //! - a tool message takes text only: a result's pictures follow in a user
 //!   message;
 //! - `max_completion_tokens` for OpenAI itself, `max_tokens` for the other
@@ -171,6 +173,69 @@ impl Stream {
             any: false,
         }
     }
+
+    /// The call a `delta.tool_calls[pos]` piece belongs to, opened when it
+    /// starts a new one.
+    ///
+    /// Its place is the `index` beside it (OpenAI's chunks), else the
+    /// `index` inside `function` (the call shape of Ollama's own API), else
+    /// its position in this chunk's array. A piece with an `id` joins the
+    /// call at that place with the same id, wherever it is; a piece with a
+    /// new `id` starts a new call there: a server that sends each whole call
+    /// in its own chunk without `index` would otherwise merge them all into
+    /// the first. A piece without an id joins the last call at its place.
+    /// Calls at one place keep the order they arrived in.
+    // ASSUMPTION: servers that leave out `index` send one call per chunk
+    // and give each its own `id` (brief M8-2a1, A5: not documented for
+    // Ollama's or LM Studio's compatible endpoints; a defensive guard).
+    fn call_for(&mut self, c: &Value, pos: usize) -> Option<&mut Call> {
+        let index = c
+            .get("index")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                c.get("function")
+                    .and_then(|f| f.get("index"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(pos as u64);
+        let id = c
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        // A piece with an id joins the call at its place that has that id,
+        // even when another call opened there since (interleaved pieces);
+        // else the last call at the place when that one has no id yet.
+        let last = || {
+            self.calls
+                .iter()
+                .rposition(|(i, _)| *i == index)
+                .filter(|&k| {
+                    id.is_none()
+                        || self
+                            .calls
+                            .get(k)
+                            .is_some_and(|(_, call)| call.id.is_empty())
+                })
+        };
+        let open = id
+            .and_then(|id| {
+                self.calls
+                    .iter()
+                    .rposition(|(i, call)| *i == index && call.id == id)
+            })
+            .or_else(last);
+        let at = open.unwrap_or_else(|| {
+            self.calls.push((index, Call::default()));
+            self.calls.len() - 1
+        });
+        let call = &mut self.calls.get_mut(at)?.1;
+        if let Some(id) = id
+            && call.id.is_empty()
+        {
+            id.clone_into(&mut call.id);
+        }
+        Some(call)
+    }
 }
 
 impl Decoder for Stream {
@@ -238,19 +303,24 @@ impl Decoder for Stream {
             .flatten()
             .enumerate()
         {
-            let index = c.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
-            if !self.calls.iter().any(|(i, _)| *i == index) {
-                self.calls.push((index, Call::default()));
-            }
-            let Some((_, call)) = self.calls.iter_mut().find(|(i, _)| *i == index) else {
+            let Some(call) = self.call_for(c, pos) else {
                 continue;
             };
-            if let Some(id) = c.get("id").and_then(Value::as_str) {
-                id.clone_into(&mut call.id);
-            }
             if let Some(f) = c.get("function") {
-                if let Some(n) = f.get("name").and_then(Value::as_str) {
-                    call.name.push_str(n);
+                if let Some(n) = f
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                {
+                    // ASSUMPTION: a piece equal to the whole name so far is
+                    // a server repeating the full name in every chunk, not
+                    // a name made of one word twice (brief M8-2a1, G4;
+                    // OpenAI's reference shows no repeated names).
+                    if call.name.is_empty() {
+                        n.clone_into(&mut call.name);
+                    } else if call.name != n {
+                        call.name.push_str(n);
+                    }
                 }
                 match f.get("arguments") {
                     Some(Value::String(a)) => call.args.push_str(a),
@@ -430,6 +500,33 @@ data: [DONE]\n\n";
         assert_eq!(m[3]["tool_call_id"], "call_9");
         assert_eq!(m[4]["content"][1]["type"], "image_url");
         assert!(b.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn interleaved_pieces_without_index_join_their_call_by_id() {
+        // No `index`, the id repeated in every piece, two calls interleaved
+        // one piece per chunk: all three pieces land at place 0.
+        let stream = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"text\\\":\"}}]},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"describe\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"arguments\":\"\\\"the table\\\"}\"}}]},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+data: [DONE]\n\n";
+        let mut p = sse::Parser::new();
+        let mut s: Box<dyn Decoder> = Box::new(Stream::new("qwen3"));
+        let mut out = Vec::new();
+        for e in p.feed(stream.as_bytes()) {
+            s.on_event(&e, &mut out).unwrap();
+        }
+        let t = s.finish().unwrap();
+        assert_eq!(t.stop, Stop::ToolUse);
+        let calls: Vec<_> = t.message.tool_calls().collect();
+        assert_eq!(calls.len(), 2, "no extra call: {calls:?}");
+        assert_eq!(calls[0].0, "call_a");
+        assert_eq!(calls[0].1, "find");
+        assert_eq!(calls[0].2, &json!({"text": "the table"}));
+        assert_eq!(calls[1].0, "call_b");
+        assert_eq!(calls[1].1, "describe");
+        assert_eq!(calls[1].2, &json!({}));
     }
 
     #[test]

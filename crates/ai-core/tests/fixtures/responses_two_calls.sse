@@ -1,0 +1,34 @@
+: OpenAI Responses: one turn calling two tools at once (parallel tool calls).
+: Constructed from documented event shapes, not a captured stream (brief
+: M8-2a1, A3: OpenAI shows no stream with two calls). Event names and fields
+: from the function-calling guide, read 2026-12-23:
+: https://developers.openai.com/api/docs/guides/function-calling.md
+: (response.output_item.added, response.function_call_arguments.delta with
+: item_id, response.function_call_arguments.done, response.output_item.done
+: keyed by output_index), usage as in the API reference (input_tokens with
+: input_tokens_details.cached_tokens).
+
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_par","status":"in_progress","output":[],"usage":null}}
+
+data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"find","arguments":"","status":"in_progress"}}
+
+data: {"type":"response.function_call_arguments.delta","sequence_number":2,"item_id":"fc_a","output_index":0,"delta":"{\"text\":"}
+
+data: {"type":"response.function_call_arguments.delta","sequence_number":3,"item_id":"fc_a","output_index":0,"delta":"\"the table\"}"}
+
+data: {"type":"response.function_call_arguments.done","sequence_number":4,"item_id":"fc_a","output_index":0,"arguments":"{\"text\":\"the table\"}"}
+
+data: {"type":"response.output_item.done","sequence_number":5,"output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"find","arguments":"{\"text\":\"the table\"}","status":"completed"}}
+
+data: {"type":"response.output_item.added","sequence_number":6,"output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"describe","arguments":"","status":"in_progress"}}
+
+data: {"type":"response.function_call_arguments.delta","sequence_number":7,"item_id":"fc_b","output_index":1,"delta":"{\"name\":"}
+
+data: {"type":"response.function_call_arguments.delta","sequence_number":8,"item_id":"fc_b","output_index":1,"delta":"\"Path_10\"}"}
+
+data: {"type":"response.function_call_arguments.done","sequence_number":9,"item_id":"fc_b","output_index":1,"arguments":"{\"name\":\"Path_10\"}"}
+
+data: {"type":"response.output_item.done","sequence_number":10,"output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"describe","arguments":"{\"name\":\"Path_10\"}","status":"completed"}}
+
+data: {"type":"response.completed","sequence_number":11,"response":{"id":"resp_par","status":"completed","output":[{"type":"function_call","id":"fc_a","call_id":"call_a","name":"find","arguments":"{\"text\":\"the table\"}","status":"completed"},{"type":"function_call","id":"fc_b","call_id":"call_b","name":"describe","arguments":"{\"name\":\"Path_10\"}","status":"completed"}],"usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":800},"output_tokens":60,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":1260}}}
+
