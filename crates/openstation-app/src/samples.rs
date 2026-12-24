@@ -459,3 +459,181 @@ fn import_plate(b: &mut Builder) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
+
+// ---- The bundled samples (File > Open sample, `sample.open`) ----------------
+//
+// PlasmaCut-01 ships inside the program: the committed station file, read
+// at build time, so an installed copy needs no repository folder and no
+// download. It opens as an untitled station (no file path), so nothing is
+// written until the user saves, and Save asks where. A test keeps the file
+// equal to what `plasmacut_01()` builds (docs/decisions.md, package REL-a5).
+
+/// PlasmaCut-01's station file, as committed (`station.ostation`: meshes
+/// inline, so it needs no other file).
+pub const PLASMACUT_01: &str = include_str!("../../../e2e/northstar/plasmacut-01/station.ostation");
+
+/// The names `sample.open name=` takes, in the order `help` lists them.
+pub const SAMPLE_NAMES: [&str; 3] = ["plasmacut-01", "demo", "cell"];
+
+/// A sample OpenStation carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleId {
+    /// The north-star demo PlasmaCut-01: robot, table, plate, signals and
+    /// the cutting program, run as written.
+    PlasmaCut01,
+    /// The small built-in demo station the window starts with.
+    Demo,
+    /// The synthetic controller backup (File > Open sample cell).
+    Cell,
+}
+
+impl SampleId {
+    /// The sample of a `sample.open name=` word (case ignored).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "plasmacut-01" => Some(Self::PlasmaCut01),
+            "demo" => Some(Self::Demo),
+            "cell" => Some(Self::Cell),
+            _ => None,
+        }
+    }
+
+    /// Its `sample.open name=` word.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PlasmaCut01 => "plasmacut-01",
+            Self::Demo => "demo",
+            Self::Cell => "cell",
+        }
+    }
+}
+
+/// The folder the synthetic sample backup is written to before it opens:
+/// `OpenStation/sample-cell` under the system's temporary folder (never a
+/// folder of the user's).
+#[must_use]
+pub fn sample_cell_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("OpenStation").join("sample-cell")
+}
+
+/// Open a sample as a station without a file path: PlasmaCut-01 from the
+/// file inside the program, the demo station, or the sample backup (written
+/// to [`sample_cell_dir`] once, then opened from there).
+///
+/// # Errors
+/// Why the sample could not be read or written, as a sentence.
+pub fn open_sample(id: SampleId) -> Result<AppState, String> {
+    let mut state = match id {
+        SampleId::PlasmaCut01 => crate::archive::load_text(PLASMACUT_01).map_err(|e| {
+            format!("the sample PlasmaCut-01 inside this program cannot be read: {e}")
+        })?,
+        SampleId::Demo => AppState::demo(),
+        SampleId::Cell => {
+            let dir = sample_cell_dir();
+            write_sample_cell(&dir)?;
+            let cell = crate::imported::ImportedCell::open(&dir).map_err(|e| {
+                format!("the sample cell in {} cannot be opened: {e}", dir.display())
+            })?;
+            AppState::from_backup(cell)
+        }
+    };
+    state.station_path = None;
+    state.mark_saved();
+    Ok(state)
+}
+
+/// Write the sample backup into `dir` unless it is there: into a folder of
+/// its own beside it first, then renamed, so that another OpenStation (or
+/// test) opening the sample at the same moment never reads half of it.
+fn write_sample_cell(dir: &std::path::Path) -> Result<(), String> {
+    if dir.exists() {
+        return Ok(());
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fresh = dir.with_file_name(format!("sample-cell-{}-{n}.part", std::process::id()));
+    let _ = std::fs::remove_dir_all(&fresh);
+    if let Err(e) = crate::imported::write_sample_backup(&fresh) {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return Err(format!(
+            "the sample cell cannot be written to {}: {e}",
+            fresh.display()
+        ));
+    }
+    match std::fs::rename(&fresh, dir) {
+        Ok(()) => Ok(()),
+        // Another one was faster: its copy is the same.
+        Err(_) if dir.exists() => {
+            let _ = std::fs::remove_dir_all(&fresh);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&fresh);
+            Err(format!(
+                "the sample cell cannot be put in {}: {e}",
+                dir.display()
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::api::{self, Call, Ctx};
+    use crate::hook::AppAutomation;
+
+    /// The file inside the program is one this build reads, its station is
+    /// PlasmaCut-01 as the builder makes it (the robot, the table, the
+    /// plate, the signals, the program run as written), and its program
+    /// builds with no error.
+    #[test]
+    fn embedded_sample_loads_and_builds_clean() {
+        let state = open_sample(SampleId::PlasmaCut01).unwrap();
+        assert_eq!(state.station_path, None);
+        assert!(!state.is_dirty());
+        assert_eq!(state.station_name.as_deref(), Some("PlasmaCut-01"));
+        assert_eq!(
+            state.robot.as_ref().map(|r| r.description.id),
+            Some("irb4600-40-2.55")
+        );
+        for part in [PLASMA_PLATE, CUT_TABLE] {
+            assert!(state.object_by_name(part).is_ok(), "{part}");
+        }
+        let signals: Vec<&str> = state.io.signals.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            signals.contains(&"doTorchOn") && signals.contains(&"diArcOk"),
+            "{signals:?}"
+        );
+        let mut app = AppAutomation::new(state);
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: None,
+        };
+        let checked = api::run(&mut ctx, &Call::new("program.check")).unwrap();
+        assert!(
+            checked.message.starts_with("builds"),
+            "{}: {:?}",
+            checked.message,
+            checked.rows
+        );
+    }
+
+    /// Every name `sample.open` lists is a sample, and only those.
+    #[test]
+    fn sample_names_and_ids_agree() {
+        for name in SAMPLE_NAMES {
+            let id = SampleId::from_name(name).unwrap();
+            assert_eq!(id.name(), name);
+        }
+        assert_eq!(
+            SampleId::from_name("PlasmaCut-01"),
+            Some(SampleId::PlasmaCut01)
+        );
+        assert_eq!(SampleId::from_name("nope"), None);
+    }
+}

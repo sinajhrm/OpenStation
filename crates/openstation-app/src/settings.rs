@@ -320,6 +320,11 @@ pub struct Settings {
     /// Folders and environment in place of the user's for this run
     /// (tests); never saved.
     ext_sandbox: Option<crate::ext::Sandbox>,
+    // ---- The first run (REL-a5).
+    /// The welcome card shows when the window starts (`welcome show=`). On
+    /// by default; it goes off after the first run of the sample or when
+    /// the user unticks "Show this at start".
+    welcome: bool,
 }
 
 impl Default for Settings {
@@ -353,6 +358,7 @@ impl Default for Settings {
             editor: String::new(),
             ext_disabled: Vec::new(),
             ext_sandbox: None,
+            welcome: true,
         }
     }
 }
@@ -515,6 +521,8 @@ impl Settings {
                     }
                 }
                 "collision_live" => out.collision_live = value == "on",
+                // The first run (REL-a5): anything but `off` keeps it on.
+                "welcome" => out.welcome = value != "off",
                 _ if out.strokes.read_line(name, value) => {}
                 _ if out.measure_units.read_line(name, value) => {}
                 _ => {
@@ -578,6 +586,9 @@ impl Settings {
         }
         let live = if self.collision_live { "on" } else { "off" };
         text.push_str(&format!("collision_live = {live}\n"));
+        // The first run (REL-a5).
+        let welcome = if self.welcome { "on" } else { "off" };
+        text.push_str(&format!("welcome = {welcome}\n"));
         for (id, keys) in &self.keys {
             text.push_str(&format!("key.{id} = {keys}\n"));
         }
@@ -1027,6 +1038,24 @@ impl Settings {
     }
 }
 
+/// The first run (REL-a5).
+impl Settings {
+    /// Whether the welcome card shows when the window starts.
+    #[must_use]
+    pub fn welcome(&self) -> bool {
+        self.welcome
+    }
+
+    /// Show the welcome card at start, or not.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_welcome(&mut self, on: bool) -> Result<(), String> {
+        self.welcome = on;
+        self.save()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1362,5 +1391,32 @@ mod tests {
         if let Some(p) = default_store() {
             assert_eq!(p.file_name().unwrap(), "settings.txt");
         }
+    }
+
+    /// The welcome card's line (REL-a5): on by default and for a file
+    /// without it, off kept between runs, on again when switched back.
+    #[test]
+    fn welcome_setting_round_trips() {
+        assert!(Settings::in_memory().welcome());
+        assert!(Settings::parse("theme = dark\n").welcome());
+        assert!(!Settings::parse("welcome = off\n").welcome());
+        // Only `off` switches it off: a hand-edited word keeps it on.
+        assert!(Settings::parse("welcome = maybe\n").welcome());
+        let dir = scratch("welcome");
+        let store = dir.join("settings.txt");
+        let mut s = Settings::load(store.clone());
+        assert!(s.to_text().lines().any(|l| l == "welcome = on"));
+        s.set_welcome(false).unwrap();
+        let again = Settings::load(store.clone());
+        assert!(!again.welcome());
+        assert!(again.to_text().lines().any(|l| l == "welcome = off"));
+        assert!(!Settings::parse(&again.to_text()).welcome());
+        s.set_welcome(true).unwrap();
+        assert!(Settings::load(store).welcome());
+        // In memory: switched, nothing written.
+        let mut m = Settings::in_memory();
+        m.set_welcome(false).unwrap();
+        assert!(!m.welcome() && !m.kept_on_disk());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

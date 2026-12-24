@@ -61,6 +61,10 @@ impl OpenStationApp {
                 |n| n.to_string_lossy().into_owned(),
             );
         }
+        // A bundled sample not saved yet: "PlasmaCut-01 (sample)" (REL-a5).
+        if let Some(title) = self.sample_title() {
+            return title;
+        }
         if let Some(name) = &state.station_name {
             return name.clone();
         }
@@ -176,7 +180,14 @@ impl OpenStationApp {
                 // A failure is in the status bar.
                 self.open_any(&path);
             }
-            Pending::Call(call) => self.run_calls(vec![call]),
+            Pending::Call(call) => {
+                // The answer goes with a `sample.open` that has to wait in
+                // the queue (behind a background task): it does not ask
+                // again when it runs (REL-a5).
+                self.sample_open_answered(&call);
+                self.run_calls(vec![call]);
+                self.forget_stale_sample_answer();
+            }
         }
         self.leave_ok = false;
     }

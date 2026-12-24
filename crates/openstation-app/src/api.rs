@@ -56,6 +56,8 @@ mod agentcmds;
 pub use agentcmds::row as agent_row;
 // The user's hooks (M8-5b2).
 mod hookcmds;
+// The bundled samples and the welcome card (REL-a5).
+mod samplecmds;
 
 pub(crate) use backupcmds::{
     Ending as BackupEnding, OpenMark, finish as backup_finish, plan as backup_plan,
@@ -1244,6 +1246,8 @@ mod tests {
                 "open",
                 "import",
                 "recent.open",
+                // A bundled sample replaces the station (REL-a5).
+                "sample.open",
                 "backup.restore"
             ],
             "the File commands that also change the station (edits: true)"

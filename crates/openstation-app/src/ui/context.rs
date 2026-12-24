@@ -469,7 +469,10 @@ impl OpenStationApp {
 /// `aihooks`: two hooks in memory (a blocking program check before every
 /// export, `measure.list` after every run), a run of the station, the
 /// Command line with the hook's line, Preferences open at Hooks.
-pub const DEMO_MENUS: [&str; 55] = [
+/// `welcome`: the welcome card as a first start shows it (a verification
+/// run shows it only for this). `sample`: PlasmaCut-01 opened as File >
+/// Open sample station opens it, before `--demo-sim` runs it.
+pub const DEMO_MENUS: [&str; 57] = [
     "context",
     "recent",
     "hover",
@@ -525,6 +528,9 @@ pub const DEMO_MENUS: [&str; 55] = [
     "aiskills",
     "aiagents",
     "aihooks",
+    // The first run (REL-a5).
+    "welcome",
+    "sample",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays

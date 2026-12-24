@@ -107,6 +107,9 @@ pub(super) const ALL: &[Command] = &[
     Command::About,
     Command::SaveDiagnostics,
     Command::OpenLogFolder,
+    // The first run (REL-a5).
+    Command::OpenSampleStation,
+    Command::Welcome,
 ];
 
 impl Command {
@@ -197,6 +200,8 @@ impl Command {
             Self::About => "help.about",
             Self::SaveDiagnostics => "help.save_diagnostics",
             Self::OpenLogFolder => "help.log_folder",
+            Self::OpenSampleStation => "file.open_sample_station",
+            Self::Welcome => "help.welcome",
         }
     }
 }
@@ -279,6 +284,8 @@ pub(super) fn defaults() -> Vec<(Command, K)> {
         (Command::PlayPause, K::new(n, Key::Space)),
         (Command::Rewind, K::new(M::SHIFT, Key::F5)),
         (Command::Shortcuts, K::new(n, Key::F1)),
+        // The first run (REL-a5).
+        (Command::OpenSampleStation, K::new(cs, Key::F1)),
     ]
 }
 
@@ -626,6 +633,7 @@ fn sections() -> Vec<(&'static str, Vec<Command>)> {
                 Command::NewStation,
                 Command::Open,
                 Command::OpenBackupFolder,
+                Command::OpenSampleStation,
                 Command::ImportPart,
                 Command::ExportGeometry,
                 Command::Save,
@@ -688,6 +696,7 @@ fn sections() -> Vec<(&'static str, Vec<Command>)> {
         (
             te(E::MenuHelp),
             vec![
+                Command::Welcome,
                 Command::Shortcuts,
                 Command::SaveDiagnostics,
                 Command::OpenLogFolder,

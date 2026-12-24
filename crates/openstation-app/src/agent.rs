@@ -160,6 +160,8 @@ fn destructive(command: &str) -> bool {
         || matches!(
             command,
             "open" | "recent.open" | "station.new" | "backup.restore"
+            // A bundled sample in place of what is open (REL-a5).
+            | "sample.open"
         )
 }
 
@@ -1474,7 +1476,7 @@ mod tests {
     /// The commands that asked in every mode when that was a list of names
     /// in this file, before commands declared a kind. A package that adds
     /// a File command adds its name here.
-    const FILE_COMMANDS: [&str; 28] = [
+    const FILE_COMMANDS: [&str; 29] = [
         "open",
         "save",
         "import",
@@ -1506,6 +1508,8 @@ mod tests {
         "dev.source.delete",
         "dev.source.abort-merge",
         "dev.source.exec",
+        // It replaces the station with a bundled sample (REL-a5).
+        "sample.open",
     ];
 
     fn spec(name: &str) -> &'static Spec {

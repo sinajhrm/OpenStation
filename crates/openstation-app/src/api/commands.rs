@@ -245,6 +245,32 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::File,
         run: super::recentcmds::clear,
     },
+    // ---- The bundled samples and the welcome card (REL-a5)
+    Spec {
+        name: "sample.open",
+        summary: "Open a sample OpenStation carries, as a station not saved anywhere (Save asks where)",
+        params: &[opt(
+            "name",
+            Kind::Choice(&crate::samples::SAMPLE_NAMES),
+            "plasmacut-01 (the cutting demo: robot, table, plate, signals, program; the default), demo (the start station) or cell (a synthetic controller backup)",
+        )],
+        // It replaces the station, as `open` does.
+        edits: true,
+        kind: CmdKind::File,
+        run: super::samplecmds::open,
+    },
+    Spec {
+        name: "welcome",
+        summary: "Show the welcome card when OpenStation starts, or not; in the window it opens or closes now",
+        params: &[req(
+            "show",
+            Kind::Bool,
+            "true shows it at start (until the sample's first run in the window), false not",
+        )],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::samplecmds::welcome,
+    },
     Spec {
         name: "export.backup",
         summary: "Write the opened backup with its edited modules (folder or .tar)",

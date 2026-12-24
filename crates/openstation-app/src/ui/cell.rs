@@ -1025,17 +1025,13 @@ impl OpenStationApp {
         }
     }
 
-    /// Write the synthetic sample backup (once) and open it (not listed
-    /// under Open recent: File ▸ Open sample cell is always there).
+    /// Open the synthetic sample backup through the engine
+    /// (`sample.open name=cell`: written to the temporary folder once; not
+    /// listed under Open recent, File ▸ Open sample cell is always there).
     pub(super) fn open_sample_cell(&mut self) {
-        let dir = std::env::temp_dir().join("OpenStation").join("sample-cell");
-        if !dir.exists()
-            && let Err(e) = imported::write_sample_backup(&dir)
-        {
-            self.status = fill(tc(C::StatusSampleFailed), &[&dir.display(), &e]);
-            return;
-        }
-        self.load_backup(&dir);
+        self.run_calls(vec![
+            crate::api::Call::new("sample.open").with("name", "cell"),
+        ]);
     }
 
     /// Leave the cell and return to the demo station.

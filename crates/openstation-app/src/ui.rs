@@ -77,6 +77,8 @@ mod tasks;
 pub mod testkit;
 mod tree;
 mod treesel;
+// The first run: the welcome card and the sample's hint (REL-a5).
+mod welcome;
 mod work;
 
 pub use context::DEMO_MENUS;
@@ -455,6 +457,8 @@ pub struct OpenStationApp {
     crash_test: bool,
     /// Preferences, Automation, Hooks (M8-5b2).
     hooks_ui: hooks::HooksUi,
+    /// The welcome card, the sample's hint strip and title (REL-a5).
+    welcome: welcome::WelcomeUi,
 }
 
 /// How the app starts: the command-line flags (`main.rs` documents them).
@@ -766,6 +770,7 @@ impl OpenStationApp {
             crash: crashcard::CrashUi::default(),
             crash_test,
             hooks_ui: hooks::HooksUi::default(),
+            welcome: welcome::WelcomeUi::default(),
         };
         if app.smoke == SmokeMode::PerfCheck {
             app.perf_check = Some(perfrun::PerfCheck::new(perf_check.unwrap_or_default()));
@@ -796,6 +801,17 @@ impl OpenStationApp {
             } else {
                 app.load_station_file(path);
             }
+        }
+        // The first run (REL-a5): the welcome card at a start that opened
+        // nothing (a verification run only for `--demo-menu welcome`);
+        // `--demo-menu sample` opens PlasmaCut-01 as File > Open sample
+        // station does, before `--demo-sim` runs it.
+        let demo_welcome = demo_menu.as_deref() == Some("welcome");
+        if demo_welcome || (open.is_empty() && !sample_cell) {
+            app.welcome_at_start(demo_welcome);
+        }
+        if demo_menu.as_deref() == Some("sample") {
+            app.run_command(&cc.egui_ctx, shell::Command::OpenSampleStation);
         }
         app.show_shortcuts = shortcuts;
         app.demo_drag = demo_drag.then(handles::DemoDrag::default);
@@ -1115,6 +1131,9 @@ impl OpenStationApp {
         self.sent_meshes = 0;
         self.reset_meshes = true;
         self.rapid_check = None;
+        // Another station: no sample's hint or title (`sample.open` sets
+        // them again after this).
+        self.forget_sample();
     }
 
     // ---- Station archive (save / load / transfer package) ---------------
@@ -2713,6 +2732,8 @@ impl eframe::App for OpenStationApp {
                         .inner_margin(egui::Margin::symmetric(8, 4)),
                 )
                 .show(ui, |ui| self.ribbon_body(ui));
+            // Under the ribbon: the sample's hint, while there is one.
+            self.welcome_hint_panel(ui);
         }
         let code_mode = self.ribbon == ribbon::RibbonTab::Code;
         {
@@ -2759,6 +2780,8 @@ impl eframe::App for OpenStationApp {
             self.sync_ask_window(&ctx);
             self.guard_windows(&ctx);
             self.crash_windows(&ctx);
+            // The welcome card waits for the cards above.
+            self.welcome_window(&ctx);
             self.mcp_cards(&ctx);
         }
         self.mcp_capture_tick(&ctx);

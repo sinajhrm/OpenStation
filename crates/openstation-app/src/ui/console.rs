@@ -108,6 +108,11 @@ impl ConsoleUi {
         !self.queue.is_empty()
     }
 
+    /// This call waits in the queue (REL-a5: an answered `sample.open`).
+    pub(super) fn queued(&self, call: &Call) -> bool {
+        self.queue.contains(call)
+    }
+
     /// The commands the log shows, oldest first, as run (their text form).
     pub(super) fn commands(&self) -> Vec<String> {
         self.log
@@ -166,6 +171,22 @@ impl OpenStationApp {
                     .is_none_or(|e| e.eq_ignore_ascii_case("main"))
         };
         let name = call.name.to_ascii_lowercase();
+        // A bundled sample replaces what is open, as `open` does: unsaved
+        // work is asked about first, and the call runs (through the engine,
+        // which writes its log lines) after the answer. A call the engine
+        // refuses is refused at once, without the question; a call whose
+        // question was answered (it may have waited in the queue) does not
+        // ask again (REL-a5).
+        if name == "sample.open"
+            && api::check_call(call).is_ok()
+            && !self.take_sample_answer(call)
+            && self.ask_first(super::guard::Pending::Call(call.clone()))
+        {
+            self.status = tw(W::WelcomeAsks).to_owned();
+            let result = Ok(Outcome::say(self.status.clone()));
+            self.console.record(call, &result);
+            return result;
+        }
         // The branches that run a command's parts here and not through the
         // engine's `run`: the engine's refusals come first (an unknown
         // argument, a missing value) and its log lines are written here,
@@ -293,6 +314,13 @@ impl OpenStationApp {
                 if o.reloaded {
                     self.reset_after_load();
                     self.cell_ui = super::cell::CellUi::default();
+                }
+                // The first run (REL-a5): a sample opened, the welcome
+                // card's preference set.
+                if call.name.eq_ignore_ascii_case("sample.open") {
+                    self.after_sample_open(call);
+                } else if call.name.eq_ignore_ascii_case("welcome") {
+                    self.after_welcome_call(call);
                 }
                 if !o.message.is_empty() {
                     self.status.clone_from(&o.message);
@@ -429,6 +457,8 @@ impl OpenStationApp {
                 self.console.push(Line::Said(said));
             } else if let Some(Err(_)) = self.run_call_maybe_background(&call) {
                 self.console.queue.clear();
+                // An answered `sample.open` dropped with the rest (REL-a5).
+                self.forget_stale_sample_answer();
             }
         }
     }
@@ -605,6 +635,8 @@ impl OpenStationApp {
     /// after it are dropped.
     pub(super) fn console_failed(&mut self) {
         self.console.queue.clear();
+        // An answered `sample.open` dropped with the rest (REL-a5).
+        self.forget_stale_sample_answer();
     }
 
     /// What a window run found (the perf orbit): a sentence and its rows in

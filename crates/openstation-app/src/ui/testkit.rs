@@ -1120,4 +1120,41 @@ impl Headless {
             crate::diag::crash::crash_test("a background task")
         });
     }
+
+    // ---- The first run (REL-a5)
+
+    /// Press and release a key with these modifiers, as the keyboard does
+    /// (a shortcut such as F5 runs its command), then one frame more.
+    pub fn press_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        let event = |pressed: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        self.frame_with(vec![event(true)]);
+        self.frame_with(vec![event(false)]);
+        self.frames(1);
+    }
+
+    /// The welcome card is up (it may wait behind a card that comes first).
+    #[must_use]
+    pub fn welcome_card_open(&self) -> bool {
+        self.app.welcome.open
+    }
+
+    /// The preference "show the welcome card at start" as this window
+    /// keeps it (in memory).
+    #[must_use]
+    pub fn welcome_at_start(&self) -> bool {
+        self.app.settings.welcome()
+    }
+
+    /// The window's name of what is open, as its title bar shows it
+    /// without the unsaved mark ("PlasmaCut-01 (sample)").
+    #[must_use]
+    pub fn document_name(&self) -> String {
+        self.app.document_name()
+    }
 }

@@ -95,6 +95,20 @@ enum Act {
 
 /// A large button: icon above, label below.
 fn big(ui: &mut egui::Ui, icon: Icon, label: &str, tip: &str, enabled: bool, on: bool) -> bool {
+    big_marked(ui, icon, label, tip, enabled, on, false)
+}
+
+/// [`big`], outlined in the accent colour when `marked` (the Run button
+/// while the sample waits for its first run, REL-a5).
+fn big_marked(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    tip: &str,
+    enabled: bool,
+    on: bool,
+    marked: bool,
+) -> bool {
     let size = egui::vec2(64.0, 70.0);
     let sense = if enabled {
         egui::Sense::click()
@@ -128,6 +142,14 @@ fn big(ui: &mut egui::Ui, icon: Icon, label: &str, tip: &str, enabled: bool, on:
     );
     let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 36.0);
     painter.galley(pos, galley, fg);
+    if marked {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            7.0,
+            egui::Stroke::new(2.0, v.hyperlink_color),
+            egui::StrokeKind::Inside,
+        );
+    }
     let resp = resp.on_hover_text(tip);
     enabled && resp.clicked()
 }
@@ -557,13 +579,14 @@ impl OpenStationApp {
                                 // check reach and configurations. The same
                                 // buttons with a backup open (its edits are
                                 // written into its RAPID as they are made).
-                                if big(
+                                if big_marked(
                                     ui,
                                     Icon::Play,
                                     tw(W::BtnRun),
                                     &tip(Command::Simulate, te(E::RunHint)),
                                     !self.cell_ui.is_running(),
                                     false,
+                                    self.simulate_outlined(),
                                 ) {
                                     go(Act::Cmd(Command::Simulate));
                                 }
@@ -802,13 +825,14 @@ impl OpenStationApp {
                         RibbonTab::Simulation => {
                             let has_run = self.automation.last_sim.is_some();
                             group(ui, tw(W::GroupRun), |ui| {
-                                if big(
+                                if big_marked(
                                     ui,
                                     Icon::Play,
                                     tw(W::BtnRun),
                                     &tip(Command::Simulate, te(E::RunHint)),
                                     !self.cell_ui.is_running(),
                                     false,
+                                    self.simulate_outlined(),
                                 ) {
                                     go(Act::Cmd(Command::Simulate));
                                 }

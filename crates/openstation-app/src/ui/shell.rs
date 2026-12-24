@@ -98,6 +98,11 @@ pub(super) enum Command {
     SaveDiagnostics,
     /// Show the log folder in the file manager (`log.folder`).
     OpenLogFolder,
+    /// File > Open sample station: PlasmaCut-01, not saved anywhere
+    /// (`sample.open`).
+    OpenSampleStation,
+    /// Help > Welcome: the welcome card (the preference unchanged).
+    Welcome,
 }
 
 /// The shortcut text of a command, for menus and tooltips.
@@ -166,10 +171,10 @@ impl OpenStationApp {
     pub(super) fn run_command(&mut self, ctx: &egui::Context, cmd: Command) {
         let cell_mode = self.automation.state.cell.is_some();
         // These replace what is open: unsaved work is asked about first.
-        if matches!(
-            cmd,
-            Command::NewStation | Command::OpenSample | Command::CloseBackup
-        ) && self.ask_first(super::guard::Pending::Run(cmd))
+        // (File > Open sample cell and Open sample station are `sample.open`,
+        // which asks once in `run_call`: REL-a5.)
+        if matches!(cmd, Command::NewStation | Command::CloseBackup)
+            && self.ask_first(super::guard::Pending::Run(cmd))
         {
             return;
         }
@@ -202,6 +207,12 @@ impl OpenStationApp {
             }
             Command::OpenPath => self.open_path_window = true,
             Command::OpenSample => self.open_sample_cell(),
+            // Through the engine; unsaved work is asked about there
+            // (`run_call`), as for a typed `sample.open`.
+            Command::OpenSampleStation => self.run_calls(vec![
+                crate::api::Call::new("sample.open").with("name", "plasmacut-01"),
+            ]),
+            Command::Welcome => self.show_welcome(),
             Command::ImportPart => {
                 if let Some(paths) = rfd::FileDialog::new()
                     .set_title(te(E::DialogImport))
@@ -300,7 +311,9 @@ impl OpenStationApp {
             Command::Duplicate => self.duplicate_selection(),
             Command::SelectAll => self.select_all_moves(),
             Command::Escape => {
-                if self.marquee.take().is_some() {
+                if self.close_welcome() {
+                    // The welcome card goes first (REL-a5).
+                } else if self.marquee.take().is_some() {
                     self.status = te(E::StatusDragCancelled).to_owned();
                 } else if self.automation.state.transforming() {
                     self.automation.state.cancel_transform();
@@ -1076,6 +1089,7 @@ impl OpenStationApp {
         let mut ribbon_change: Option<super::ribbon::RibbonTab> = None;
         let mut open_recent: Option<usize> = None;
         let mut clear_recent = false;
+        let mut open_demo_sample = false;
         let mut global_display: Option<Option<station_model::scene::DisplayMode>> = None;
         let mut recent_rect = None;
         let mut file_rect = None;
@@ -1125,7 +1139,21 @@ impl OpenStationApp {
                     true,
                 );
                 item(ui, &mut cmd, Command::OpenPath, te(E::MenuOpenPath), true);
-                item(ui, &mut cmd, Command::OpenSample, tc(C::OpenSample), true);
+                // The samples OpenStation carries, one row with its
+                // submenu (`sample.open`; REL-a5).
+                ui.menu_button(tw(W::MenuOpenSample), |ui| {
+                    item(
+                        ui,
+                        &mut cmd,
+                        Command::OpenSampleStation,
+                        tw(W::MenuSamplePlasma),
+                        true,
+                    );
+                    if ui.button(tw(W::MenuSampleDemo)).clicked() {
+                        open_demo_sample = true;
+                    }
+                    item(ui, &mut cmd, Command::OpenSample, tc(C::OpenSample), true);
+                });
                 ui.separator();
                 item(ui, &mut cmd, Command::ImportPart, te(E::MenuImport), true);
                 item(
@@ -1207,6 +1235,7 @@ impl OpenStationApp {
                     tw(W::MenuPreferences),
                     true,
                 );
+                item(ui, &mut cmd, Command::Welcome, tw(W::MenuWelcome), true);
                 item(ui, &mut cmd, Command::Shortcuts, te(E::MenuShortcuts), true);
                 item(ui, &mut cmd, Command::About, te(E::MenuAbout), true);
                 // Help for support: the bundle and the log folder.
@@ -1450,6 +1479,11 @@ impl OpenStationApp {
         }
         if clear_recent {
             let _ = self.run_call(&crate::api::Call::new("recent.clear"));
+        }
+        if open_demo_sample {
+            self.run_calls(vec![
+                crate::api::Call::new("sample.open").with("name", "demo"),
+            ]);
         }
     }
 
@@ -1731,6 +1765,8 @@ pub(super) fn command_label(cmd: Command) -> String {
         Command::ToggleAssistant => tw(W::AssistToggle).to_owned(),
         Command::SaveDiagnostics => tw(W::MenuSaveDiagnostics).to_owned(),
         Command::OpenLogFolder => tw(W::MenuOpenLogFolder).to_owned(),
+        Command::OpenSampleStation => tw(W::MenuOpenSampleStation).to_owned(),
+        Command::Welcome => tw(W::MenuWelcome).to_owned(),
     }
 }
 
