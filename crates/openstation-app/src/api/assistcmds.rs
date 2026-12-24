@@ -244,6 +244,8 @@ pub(super) fn provider_remove(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome
             return Err(ApiError::new(format!("there is no provider {id}")));
         }
         let _ = ai.secrets().delete(&secrets::key_name(&id));
+        let had_budget = ai.budgets.of(&id).is_some();
+        ai.budgets.set(&id, ai_core::usage::Budget::default());
         if ai
             .default
             .as_deref()
@@ -251,7 +253,11 @@ pub(super) fn provider_remove(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome
         {
             ai.default = ai.providers.first().map(|p| p.id.clone());
         }
-        Ok(Outcome::say(format!("provider {id} and its key removed")))
+        Ok(Outcome::say(if had_budget {
+            format!("provider {id}, its key and its spending limits removed")
+        } else {
+            format!("provider {id} and its key removed")
+        }))
     })
 }
 
@@ -521,15 +527,29 @@ pub(super) fn usage(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
         if let Some(p) = &path {
             std::fs::write(p, ledger.csv()).map_err(|e| ApiError::new(format!("{p}: {e}")))?;
         }
-        let state = ai.budget.check(&ledger, "", now);
-        let mut rows = vec![
-            format!("turns kept: {}", ledger.entries().len()),
-            match state {
-                ai_core::usage::BudgetState::Fine => "within the budget".to_owned(),
-                ai_core::usage::BudgetState::Warn(s) => format!("near the budget: {s}"),
-                ai_core::usage::BudgetState::Over(s) => format!("over the budget: {s}"),
-            },
-        ];
+        let said = |state: ai_core::usage::BudgetState| match state {
+            ai_core::usage::BudgetState::Fine => "within the budget".to_owned(),
+            ai_core::usage::BudgetState::Warn(s) => format!("near the budget: {s}"),
+            ai_core::usage::BudgetState::Over(s) => format!("over the budget: {s}"),
+        };
+        let mut rows = vec![format!("turns kept: {}", ledger.entries().len())];
+        match only {
+            // The total and that provider's own limits, the worse of them.
+            Some(p) => rows.push(said(ai.budgets.check(&ledger, "", p, now))),
+            // The total, then each provider that has limits of its own.
+            None => {
+                rows.push(said(ai.budgets.total.check(&ledger, "", now)));
+                for (id, b) in &ai.budgets.per_provider {
+                    // The words of a reached limit name the provider.
+                    rows.push(match b.check_scope(&ledger, "", Some(id), now) {
+                        ai_core::usage::BudgetState::Fine => {
+                            format!("{id}: within its own budget")
+                        }
+                        s => said(s),
+                    });
+                }
+            }
+        }
         if month.unpriced > 0 {
             rows.push(format!(
                 "{} turn(s) this month without a price (ai.prices)",
@@ -587,8 +607,32 @@ pub(super) fn budget(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiErro
     let (cu, du, mu) = (f("chat_usd")?, f("day_usd")?, f("month_usd")?);
     let (ct, dt, mt) = (f("chat_tokens")?, f("day_tokens")?, f("month_tokens")?);
     let at = a.num("compact_at")?;
+    let provider = a.text("provider").map(str::to_owned);
+    let clear = a.flag_or("clear", false)?;
     with_ai(ctx, true, |ai| {
-        let b = &mut ai.budget;
+        // Which limits: a provider's own (by its id as set up), else the
+        // total for all providers together.
+        let scope = match &provider {
+            Some(p) => Some(
+                ai.provider(Some(p))
+                    .ok_or_else(|| {
+                        ApiError::new(format!(
+                            "there is no provider {p} (ai.provider.list shows them)"
+                        ))
+                    })?
+                    .id
+                    .clone(),
+            ),
+            None => None,
+        };
+        let mut b = if clear {
+            ai_core::usage::Budget::default()
+        } else {
+            match &scope {
+                Some(id) => ai.budgets.of(id).copied().unwrap_or_default(),
+                None => ai.budgets.total,
+            }
+        };
         if let Some(v) = cu {
             b.chat_usd = v;
         }
@@ -610,32 +654,53 @@ pub(super) fn budget(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiErro
         if let Some(v) = at {
             ai.compact_at = Some((if v > 1.0 { v / 100.0 } else { v }).clamp(0.3, 0.98));
         }
+        match &scope {
+            Some(id) => ai.budgets.set(id, b),
+            None => ai.budgets.total = b,
+        }
         let money = |v: Option<f64>| v.map_or_else(|| "none".to_owned(), |x| format!("${x:.2}"));
         let tokens = |v: Option<u64>| v.map_or_else(|| "none".to_owned(), |x| x.to_string());
-        let b = &ai.budget;
+        let whose = scope.as_deref().map_or_else(
+            || "all providers together".to_owned(),
+            |id| format!("{id} alone"),
+        );
+        let mut rows = vec![
+            format!(
+                "per chat: {}, {} tokens",
+                money(b.chat_usd),
+                tokens(b.chat_tokens)
+            ),
+            format!(
+                "per day: {}, {} tokens",
+                money(b.day_usd),
+                tokens(b.day_tokens)
+            ),
+            format!(
+                "per month: {}, {} tokens",
+                money(b.month_usd),
+                tokens(b.month_tokens)
+            ),
+        ];
+        if scope.is_none() {
+            let own: Vec<&str> = ai.budgets.per_provider.keys().map(String::as_str).collect();
+            if !own.is_empty() {
+                rows.push(format!(
+                    "with limits of their own: {} (ai.budget provider=<id>)",
+                    own.join(", ")
+                ));
+            }
+        }
+        rows.push(format!(
+            "compact at {:.0} % of the context",
+            ai.compact_at.unwrap_or(0.8) * 100.0
+        ));
         Ok(Outcome {
-            message: "budget set (warn at 80 %, ask at 100 %)".to_owned(),
-            rows: vec![
-                format!(
-                    "per chat: {}, {} tokens",
-                    money(b.chat_usd),
-                    tokens(b.chat_tokens)
-                ),
-                format!(
-                    "per day: {}, {} tokens",
-                    money(b.day_usd),
-                    tokens(b.day_tokens)
-                ),
-                format!(
-                    "per month: {}, {} tokens",
-                    money(b.month_usd),
-                    tokens(b.month_tokens)
-                ),
-                format!(
-                    "compact at {:.0} % of the context",
-                    ai.compact_at.unwrap_or(0.8) * 100.0
-                ),
-            ],
+            message: if b.is_empty() {
+                format!("no spending limits for {whose}")
+            } else {
+                format!("budget for {whose} set (warn at 80 %, ask at 100 %)")
+            },
+            rows,
             reloaded: false,
         })
     })

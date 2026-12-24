@@ -20,7 +20,7 @@
 
 use ai_core::chat::{Message, Part, Role, ToolSpec, Turn};
 use ai_core::providers::{Kind, Provider};
-use ai_core::usage::{Budget, Ledger, PriceTable};
+use ai_core::usage::{Budgets, Ledger, PriceTable};
 use mcp::{Value, json};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -784,8 +784,9 @@ pub struct AiSettings {
     pub providers: Vec<Provider>,
     /// The one used for new chats.
     pub default: Option<String>,
-    /// Spending limits.
-    pub budget: Budget,
+    /// Spending limits: for all providers together and each provider's
+    /// own.
+    pub budgets: Budgets,
     /// Compact when the context is this full (0–1; default 0.8).
     pub compact_at: Option<f64>,
     /// What the assistant may change without asking (default Ask).
@@ -816,20 +817,43 @@ impl AiSettings {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_else(|| json!({}));
         Self {
+            where_: path,
+            ..Self::from_json(&v)
+        }
+    }
+
+    /// The settings as `ai.json` holds them (no secrets, no place).
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "providers": self.providers.iter().map(Provider::to_json).collect::<Vec<_>>(),
+            "default": self.default,
+            "budget": self.budgets.total.to_json(),
+            "budgets": self.budgets.per_provider_json(),
+            "compact_at": self.compact_at,
+            "mode": self.mode.id(),
+        })
+    }
+
+    /// From `ai.json`'s text, kept in memory (missing fields take their
+    /// defaults, so older files load).
+    #[must_use]
+    pub fn from_json(v: &Value) -> Self {
+        Self {
             providers: v
                 .get("providers")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Provider::from_json).collect())
                 .unwrap_or_default(),
             default: v.get("default").and_then(Value::as_str).map(str::to_owned),
-            budget: v.get("budget").map(Budget::from_json).unwrap_or_default(),
+            budgets: Budgets::from_json(v.get("budget"), v.get("budgets")),
             compact_at: v.get("compact_at").and_then(Value::as_f64),
             mode: v
                 .get("mode")
                 .and_then(Value::as_str)
                 .and_then(crate::settings::PermissionMode::from_id)
                 .unwrap_or_default(),
-            where_: path,
+            where_: None,
         }
     }
 
@@ -844,13 +868,11 @@ impl AiSettings {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        let v = json!({
-            "providers": self.providers.iter().map(Provider::to_json).collect::<Vec<_>>(),
-            "default": self.default, "budget": self.budget.to_json(), "compact_at": self.compact_at,
-            "mode": self.mode.id(),
-        });
-        std::fs::write(p, serde_json::to_string_pretty(&v).unwrap_or_default())
-            .map_err(|e| e.to_string())
+        std::fs::write(
+            p,
+            serde_json::to_string_pretty(&self.to_json()).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// The provider of an id, or the default (or the first).
@@ -1754,5 +1776,47 @@ mod tests {
         assert_eq!(all["anthropic"], (102, l(3990)));
         assert_eq!(all["openai"], (101, l(5)));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The total and each provider's own limits survive `ai.json`'s text
+    /// (no folder, no key), and a file from before per-provider limits
+    /// still loads its total.
+    #[test]
+    fn budgets_round_trip_in_ai_json() {
+        let mut ai = AiSettings::in_memory();
+        ai.providers
+            .push(ai_core::providers::presets().remove(0).provider);
+        ai.budgets.total.month_usd = Some(30.0);
+        ai.budgets.set(
+            "anthropic",
+            ai_core::usage::Budget {
+                day_usd: Some(5.0),
+                chat_tokens: Some(200_000),
+                ..Default::default()
+            },
+        );
+        ai.budgets.set(
+            "openai",
+            ai_core::usage::Budget {
+                month_tokens: Some(1_000_000),
+                ..Default::default()
+            },
+        );
+        let text = serde_json::to_string_pretty(&ai.to_json()).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["budget"]["month_usd"], 30.0, "the total keeps its key");
+        assert_eq!(v["budgets"]["anthropic"]["day_usd"], 5.0);
+        assert_eq!(v["budgets"]["openai"]["month_tokens"], 1_000_000);
+        let back = AiSettings::from_json(&v);
+        assert_eq!(back, ai);
+        assert_eq!(
+            back.budgets.of("Anthropic").unwrap().chat_tokens,
+            Some(200_000)
+        );
+        // An older file: one "budget", no "budgets".
+        let old = AiSettings::from_json(&json!({"budget": {"day_usd": 2.0}, "compact_at": 0.7}));
+        assert_eq!(old.budgets.total.day_usd, Some(2.0));
+        assert!(old.budgets.per_provider.is_empty());
+        assert_eq!(old.compact_at, Some(0.7));
     }
 }

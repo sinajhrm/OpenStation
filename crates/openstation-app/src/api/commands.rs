@@ -1771,8 +1771,14 @@ pub(super) static SPECS: &[Spec] = &[
     },
     Spec {
         name: "ai.budget",
-        summary: "Spending limits per chat, day and month (0 removes one); compact_at: when to compact",
+        summary: "Spending limits per chat, day and month, for all providers together or for one (provider=); 0 removes one, clear=true all of the scope's; compact_at: when to compact",
         params: &[
+            opt(
+                "provider",
+                Kind::Text,
+                "this provider's own limits (counting its spending only); without it the total",
+            ),
+            opt("clear", Kind::Bool, "remove every limit of the scope first"),
             opt("chat_usd", Kind::Number, "dollars per chat"),
             opt("day_usd", Kind::Number, "dollars per day"),
             opt("month_usd", Kind::Number, "dollars per month"),

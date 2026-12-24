@@ -275,6 +275,16 @@ impl Headless {
         self.app.assistant_demo(which);
     }
 
+    /// Open Preferences scrolled to AI providers, as the ribbon's
+    /// Providers button does, with the budget block showing the limits of
+    /// `scope` (a provider's id; none: all providers together), as its
+    /// combo box picks them.
+    pub fn show_ai_preferences(&mut self, scope: Option<&str>) {
+        self.app.show_preferences = true;
+        self.app.assist.scroll_prefs = true;
+        self.app.set_budget_scope(scope);
+    }
+
     /// The assistant is still at work and not waiting for the user.
     #[must_use]
     pub fn assistant_settling(&self) -> bool {

@@ -492,7 +492,7 @@ fn plan_proposes_and_a_budget_stops() {
     assert!(align.contains("Plan mode: not applied"), "{align}");
     // A chat budget of 1 000 tokens: the first turn spends 1 040, so the
     // second is never sent.
-    ai.budget.chat_tokens = Some(1_000);
+    ai.budgets.total.chat_tokens = Some(1_000);
     let t2 = Scripted::ok(script());
     let err = assistant::ask_headless(
         &mut app,
@@ -682,7 +682,7 @@ fn a_stop_in_a_tool_round_closes_it_and_the_chat_goes_on() {
 #[test]
 fn a_reached_budget_waits_for_go_on() {
     let (mut ai, p) = setup();
-    ai.budget.chat_tokens = Some(1_000);
+    ai.budgets.total.chat_tokens = Some(1_000);
     let t = Scripted::ok(script());
     let mut app = AppAutomation::new(AppState::demo());
     let mut s = session(&ai, &p, &t);
@@ -707,6 +707,130 @@ fn a_reached_budget_waits_for_go_on() {
         "it goes on when the user says so"
     );
     assert_eq!(t.seen.lock().unwrap().len(), 2);
+}
+
+/// A ledger holding one earlier turn of `provider` today, costing `usd`.
+fn spent_today(provider: &str, usd: f64) -> ai_core::usage::Ledger {
+    let mut l = ai_core::usage::Ledger::load(None);
+    l.record(ai_core::usage::Entry {
+        at: ai_core::usage::now(),
+        provider: provider.to_owned(),
+        model: "claude-opus-5-5".to_owned(),
+        chat: "an earlier chat".to_owned(),
+        usage: ai_core::Usage {
+            input: 2_000,
+            output: 100,
+            ..Default::default()
+        },
+        cost: Some(usd),
+    })
+    .unwrap();
+    l
+}
+
+#[test]
+fn a_provider_budget_waits_for_go_on() {
+    use openstation_app::api::{self, Call, Ctx};
+    // GIVEN Anthropic and OpenAI set up, and a day limit of $0.01 for
+    // Anthropic alone, set through the engine as Preferences does.
+    let (ai, anthropic) = setup();
+    let (_, openai) = setup_kind(Kind::OpenAiResponses);
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = ai;
+    settings.ai.providers.push(openai.clone());
+    let mut app = AppAutomation::new(AppState::demo());
+    fn run(
+        app: &mut AppAutomation,
+        settings: &mut openstation_app::settings::Settings,
+        line: &str,
+    ) -> Result<api::Outcome, api::ApiError> {
+        let mut ctx = Ctx {
+            app,
+            settings: Some(settings),
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap())
+    }
+    let set = run(
+        &mut app,
+        &mut settings,
+        &format!("ai.budget provider={} day_usd=0.01", anthropic.id),
+    )
+    .unwrap();
+    assert!(set.message.contains(&anthropic.id), "{}", set.message);
+    assert_eq!(
+        settings.ai.budgets.of(&anthropic.id).unwrap().day_usd,
+        Some(0.01)
+    );
+    assert!(
+        settings.ai.budgets.total.is_empty(),
+        "the total is untouched"
+    );
+    let e = run(
+        &mut app,
+        &mut settings,
+        "ai.budget provider=nobody day_usd=1",
+    )
+    .unwrap_err();
+    assert!(
+        e.message.contains("there is no provider nobody"),
+        "{}",
+        e.message
+    );
+    // AND Anthropic already spent $0.02 today.
+    let t = Scripted::ok(script());
+    let mut s = session(&settings.ai, &anthropic, &t).with_ledger(spent_today(&anthropic.id, 0.02));
+    // WHEN the user asks.
+    s.send(&mut app, "Put Path_10 on the table.").unwrap();
+    // THEN nothing is sent, and the chat waits, naming the provider's day
+    // (the preset's id is "anthropic").
+    assert_eq!(anthropic.id, "anthropic");
+    let Phase::Budget(why) = s.phase.clone() else {
+        panic!("{:?}", s.phase)
+    };
+    assert_eq!(
+        why,
+        format!("{} today: $0.02 of $0.01", anthropic.id),
+        "the provider's own limit, by name"
+    );
+    assert!(matches!(s.poll(false, &mut |_| {}), Step::Budget(_)));
+    assert!(t.seen.lock().unwrap().is_empty(), "nothing sent past it");
+    assert!(
+        matches!(s.chat.transcript.last(), Some(assistant::Shown::Notice(n)) if n.contains(why.as_str())),
+        "{:?}",
+        s.chat.transcript.last()
+    );
+    // AND OpenAI, with the same spending on record, still answers: its
+    // turns are measured against the total only (none set).
+    let o = Scripted::ok(vec![turn_in(Kind::OpenAiResponses, "Hello.", &[])]);
+    let mut other =
+        session(&settings.ai, &openai, &o).with_ledger(spent_today(&anthropic.id, 0.02));
+    other.send(&mut app, "Say hello.").unwrap();
+    assert!(matches!(until_still(&mut other), Step::Finished));
+    assert_eq!(o.seen.lock().unwrap().len(), 1);
+    assert!(o.urls.lock().unwrap()[0].ends_with("/responses"));
+    // AND a total limit counts every provider's spending: Anthropic's $0.02
+    // against a total of $0.01 stops OpenAI too, with the total's words.
+    run(&mut app, &mut settings, "ai.budget day_usd=0.01").unwrap();
+    other.retune(&settings.ai);
+    assert_eq!(
+        other.budget_state(),
+        ai_core::usage::BudgetState::Over("today: $0.02 of $0.01".to_owned())
+    );
+    // WHEN the user clears Anthropic's limits (and the total), THEN the
+    // first chat is within its budget again and goes on.
+    run(
+        &mut app,
+        &mut settings,
+        &format!("ai.budget provider={} clear=true", anthropic.id),
+    )
+    .unwrap();
+    run(&mut app, &mut settings, "ai.budget clear=true").unwrap();
+    assert!(settings.ai.budgets.of(&anthropic.id).is_none());
+    s.retune(&settings.ai);
+    assert_eq!(s.budget_state(), ai_core::usage::BudgetState::Fine);
+    s.go_on();
+    assert!(matches!(until_still(&mut s), Step::Tools(_)));
+    assert_eq!(t.seen.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -821,7 +945,38 @@ fn the_ai_commands_set_up_providers_keys_modes_and_budgets() {
             e.message
         );
     }
-    run("ai.provider.remove id=claude-cmd").unwrap();
+    // A provider with limits of its own gets a row of its own in ai.usage
+    // (no provider= given), beside the total's.
+    run("ai.budget provider=claude-cmd day_usd=3").unwrap();
+    let usage = run("ai.usage days=0").unwrap();
+    assert!(
+        usage.rows.iter().any(|r| r == "within the budget"),
+        "the total's row: {:?}",
+        usage.rows
+    );
+    assert!(
+        usage
+            .rows
+            .iter()
+            .any(|r| r == "claude-cmd: within its own budget"),
+        "the provider's own row: {:?}",
+        usage.rows
+    );
+    // Removing the provider removes its own limits too, and says so.
+    let removed = run("ai.provider.remove id=claude-cmd").unwrap();
+    assert!(
+        removed.message.contains("its spending limits removed"),
+        "{}",
+        removed.message
+    );
+    assert!(
+        run("ai.usage days=0")
+            .unwrap()
+            .rows
+            .iter()
+            .all(|r| !r.starts_with("claude-cmd")),
+        "no row for a removed provider's limits"
+    );
     assert!(
         run("ai.provider.list")
             .unwrap()
@@ -831,8 +986,12 @@ fn the_ai_commands_set_up_providers_keys_modes_and_budgets() {
     );
     // What was set.
     assert_eq!(settings.ai.mode, PermissionMode::Auto);
-    assert_eq!(settings.ai.budget.day_usd, Some(5.0));
-    assert_eq!(settings.ai.budget.chat_tokens, Some(200_000));
+    assert_eq!(settings.ai.budgets.total.day_usd, Some(5.0));
+    assert_eq!(settings.ai.budgets.total.chat_tokens, Some(200_000));
+    assert!(
+        settings.ai.budgets.of("claude-cmd").is_none(),
+        "a removed provider's own limits go too"
+    );
     assert!((settings.ai.compact_share() - 0.7).abs() < 1e-9);
     assert_eq!(
         settings.ai.default.as_deref(),

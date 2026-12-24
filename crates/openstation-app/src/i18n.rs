@@ -2985,7 +2985,7 @@ work_texts! {
     AiPrefPreset => "Add a provider",
     AiPrefAdd => "Add",
     AiPrefBudget => "Budget",
-    AiPrefBudgetTip => "Warns at 80 %, asks before going on at 100 % (0: no limit). Tokens too: ai.budget chat_tokens=… day_tokens=…",
+    AiPrefBudgetTip => "Warns at 80 %, asks before going on at 100 % (0: no limit).",
     AiPrefPerChat => "per chat",
     AiPrefPerDay => "per day",
     AiPrefPerMonth => "per month",
@@ -3086,6 +3086,19 @@ work_texts! {
     BaseSeveralRobots => "MOC.cfg defines {} robots ({}); the robot base is taken from the first (assumption A-moc).",
     BaseMovedBy => "The robot base is moved by {}; OpenStation places it where MOC.cfg puts it and does not follow the unit.",
     BaseUnread => "MOC.cfg has base-frame settings OpenStation does not read ({}); world positions shown may be offset.",
+    // Budgets per provider (M8-2a3): Preferences' scope, limits and bars;
+    // the line under the assistant's input.
+    AiPrefBudgetAll => "All providers",
+    AiPrefBudgetOwn => "{} (own limits)",
+    AiPrefBudgetScopeTip => "Whose limits: all providers together, or one provider's own (counting only what it spent). A request must stay within both.",
+    AiPrefBudgetNone => "No limit set for this choice.",
+    AiPrefBudgetBarTip => "{}% of the limit used",
+    AiPrefTokensSuffix => " tokens",
+    AssistFooter => "{} · {}",
+    AssistFooterToday => "Today {}",
+    AssistFooterTodayOf => "{} today {}",
+    AssistFooterChat => "this chat {}",
+    AssistFooterTip => "Spending against your limits: a warning at 80 %, a question before going on at 100 %. Set them in Preferences > AI providers (ai.budget).",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

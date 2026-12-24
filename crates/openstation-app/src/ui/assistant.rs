@@ -88,6 +88,47 @@ pub(super) struct AssistUi {
     transport: Option<Arc<dyn Transport>>,
     /// Preferences scrolled to AI providers once.
     pub(super) scroll_prefs: bool,
+    /// Preferences: whose budget is shown (none: all providers together).
+    budget_scope: Option<String>,
+    /// The spending read from disk for the budget bars while no chat is
+    /// open, and when (read again every few seconds).
+    prefs_ledger: Option<(std::time::Instant, ai_core::usage::Ledger)>,
+}
+
+/// How often Preferences read the spending again from disk while no chat
+/// is open (a chat keeps its own, up to date).
+const LEDGER_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The day's limit of a budget with what is used of it: dollars when
+/// set, else tokens.
+fn day_gauge(gauges: &[ai_core::usage::Gauge]) -> Option<ai_core::usage::Gauge> {
+    let day = |money: bool| {
+        gauges
+            .iter()
+            .find(|g| g.period == ai_core::usage::Period::Day && g.money == money)
+            .copied()
+    };
+    day(true).or_else(|| day(false))
+}
+
+/// A thin bar: the share used, coloured from 80 % (warn) and at 100 %
+/// (error).
+fn share_bar(ui: &mut egui::Ui, share: f64, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
+    let v = ui.visuals();
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 3.0, v.extreme_bg_color);
+    let color = if share >= 1.0 {
+        v.error_fg_color
+    } else if share >= 0.8 {
+        v.warn_fg_color
+    } else {
+        v.selection.bg_fill
+    };
+    let mut used = rect;
+    used.set_width(rect.width() * share.clamp(0.0, 1.0) as f32);
+    p.rect_filled(used, 3.0, color);
+    resp
 }
 
 impl OpenStationApp {
@@ -154,6 +195,8 @@ impl OpenStationApp {
                 let Some(s) = self.assist.session.as_mut() else {
                     return Err(ApiError::new(tw(W::AssistNoProviderCmd)));
                 };
+                // The limits as set now (the panel may be hidden).
+                s.retune(&self.settings.ai);
                 s.send(&mut self.automation, &text).map_err(ApiError::new)?;
                 Ok(Outcome::say(fill(tw(W::AssistAsked), &[&s.provider.id])))
             }
@@ -167,6 +210,9 @@ impl OpenStationApp {
                 Ok(Outcome::say(tw(W::AssistStopped)))
             }
             "ai.continue" => {
+                if let Some(s) = self.assist.session.as_mut() {
+                    s.retune(&self.settings.ai);
+                }
                 let s = self.open_session()?;
                 s.go_on();
                 Ok(Outcome::say(tw(W::AssistGoingOn)))
@@ -496,6 +542,11 @@ impl OpenStationApp {
             ui.label(e.message);
             return;
         }
+        // Limits changed elsewhere (the Command line's `ai.budget`) count
+        // for the open chat at once.
+        if let Some(s) = self.assist.session.as_mut() {
+            s.retune(&self.settings.ai);
+        }
         self.assist_header(ui);
         ui.separator();
         if self.assist.chats.is_some() {
@@ -514,6 +565,8 @@ impl OpenStationApp {
             } else {
                 0.0
             };
+        // The footer under the input (spending against the budget).
+        let input_h = input_h + 18.0;
         let chat_h = (ui.available_height() - input_h).max(80.0);
         let mut picked: Option<String> = None;
         egui::ScrollArea::vertical()
@@ -1110,10 +1163,230 @@ impl OpenStationApp {
             }
             ui.label(egui::RichText::new(tw(W::AssistInputHint)).small().weak());
         });
+        self.assist_footer(ui);
         if send && !busy && !self.assist.input.trim().is_empty() {
             let text = std::mem::take(&mut self.assist.input);
             self.assist_run(Call::new("ai.ask").with("text", text.trim()));
             self.assist.focus = true;
+        }
+    }
+
+    /// Under the input: what today cost against the day's limit (the
+    /// chat's provider's own when it has one, else the total) and what
+    /// this chat cost, coloured from 80 % of any limit.
+    fn assist_footer(&self, ui: &mut egui::Ui) {
+        let Some(s) = self.assist.session.as_ref() else {
+            return;
+        };
+        let now = ai_core::usage::now();
+        let ledger = s.ledger();
+        let chat = s.chat.id.as_str();
+        let id = s.provider.id.as_str();
+        let budgets = &self.settings.ai.budgets;
+        let own = budgets
+            .of(id)
+            .and_then(|b| day_gauge(&b.gauges(ledger, chat, Some(id), now)));
+        let today = match own {
+            Some(g) => fill(tw(W::AssistFooterTodayOf), &[&id, &g.amounts()]),
+            None => match day_gauge(&budgets.total.gauges(ledger, chat, None, now)) {
+                Some(g) => fill(tw(W::AssistFooterToday), &[&g.amounts()]),
+                None => {
+                    let (_, d, _) = ledger.totals_for(chat, None, now);
+                    let spent = if d.usd == 0.0 && d.tokens > 0 {
+                        fill(tw(W::AssistTokens), &[&short_tokens(d.tokens)])
+                    } else {
+                        format!("${:.2}", d.usd)
+                    };
+                    fill(tw(W::AssistFooterToday), &[&spent])
+                }
+            },
+        };
+        let this_chat = if s.chat.cost == 0.0 && s.chat.usage.total() > 0 {
+            fill(tw(W::AssistTokens), &[&short_tokens(s.chat.usage.total())])
+        } else {
+            format!("${:.2}", s.chat.cost)
+        };
+        let text = fill(
+            tw(W::AssistFooter),
+            &[&today, &fill(tw(W::AssistFooterChat), &[&this_chat])],
+        );
+        let v = ui.visuals();
+        let rich = egui::RichText::new(text).small();
+        let rich = match s.budget_state() {
+            ai_core::usage::BudgetState::Fine => rich.weak(),
+            ai_core::usage::BudgetState::Warn(_) => rich.color(v.warn_fg_color),
+            ai_core::usage::BudgetState::Over(_) => rich.color(v.error_fg_color),
+        };
+        ui.label(rich).on_hover_text(tw(W::AssistFooterTip));
+    }
+
+    /// The spending the budget bars measure: the open chat's (up to
+    /// date), else the ledger on disk read again every few seconds.
+    fn prefs_ledger(&mut self) -> &ai_core::usage::Ledger {
+        if let Some(s) = self.assist.session.as_ref() {
+            return s.ledger();
+        }
+        if self
+            .assist
+            .prefs_ledger
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() >= LEDGER_REFRESH)
+        {
+            self.assist.prefs_ledger = None;
+        }
+        let ai = &self.settings.ai;
+        &self
+            .assist
+            .prefs_ledger
+            .get_or_insert_with(|| (std::time::Instant::now(), ai.ledger()))
+            .1
+    }
+
+    /// Show the limits of `scope` in Preferences' budget block (a
+    /// provider's id; none: all providers together), as its combo does.
+    pub(super) fn set_budget_scope(&mut self, scope: Option<&str>) {
+        self.assist.budget_scope = scope.map(str::to_owned);
+    }
+
+    /// Preferences' budget block: whose limits (all providers together or
+    /// one provider's own), the six limits of that scope, and a bar per
+    /// limit set (used of the limit). Changes as `ai.budget` calls.
+    fn budget_prefs(&mut self, ui: &mut egui::Ui, calls: &mut Vec<Call>) {
+        let ids: Vec<String> = self
+            .settings
+            .ai
+            .providers
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        if self
+            .assist
+            .budget_scope
+            .as_ref()
+            .is_some_and(|s| !ids.iter().any(|i| i.eq_ignore_ascii_case(s)))
+        {
+            self.assist.budget_scope = None;
+        }
+        let scope = self.assist.budget_scope.clone();
+        let all = tw(W::AiPrefBudgetAll);
+        // A provider with limits of its own says so.
+        let budgets = &self.settings.ai.budgets;
+        let label = |id: &str| {
+            if budgets.of(id).is_some() {
+                fill(tw(W::AiPrefBudgetOwn), &[&id])
+            } else {
+                id.to_owned()
+            }
+        };
+        let shown = scope.as_deref().map_or_else(|| all.to_owned(), label);
+        let mut picked = scope.clone();
+        ui.horizontal(|ui| {
+            ui.label(tw(W::AiPrefBudget));
+            egui::ComboBox::from_id_salt("ai_budget_scope")
+                .selected_text(shown)
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut picked, None, all);
+                    for id in &ids {
+                        ui.selectable_value(&mut picked, Some(id.clone()), label(id));
+                    }
+                })
+                .response
+                .on_hover_text(tw(W::AiPrefBudgetScopeTip));
+        });
+        // The pick shows from the next frame on (a view choice, no setting).
+        self.assist.budget_scope = picked;
+        let b = match &scope {
+            Some(id) => self.settings.ai.budgets.of(id).copied().unwrap_or_default(),
+            None => self.settings.ai.budgets.total,
+        };
+        let call = |key: &str, value: String| {
+            let c = Call::new("ai.budget").with(key, value);
+            match &scope {
+                Some(id) => c.with("provider", id),
+                None => c,
+            }
+        };
+        ui.horizontal(|ui| {
+            for (key, label, value) in [
+                ("chat_usd", tw(W::AiPrefPerChat), b.chat_usd),
+                ("day_usd", tw(W::AiPrefPerDay), b.day_usd),
+                ("month_usd", tw(W::AiPrefPerMonth), b.month_usd),
+            ] {
+                let mut x = value.unwrap_or(0.0);
+                let r = ui
+                    .add(
+                        super::kit::num(&mut x)
+                            .prefix("$")
+                            .range(0.0..=100_000.0)
+                            // A saved limit above the drag range (set by
+                            // ai.budget) is shown as it is, never lowered.
+                            .clamp_existing_to_range(false)
+                            .speed(0.5),
+                    )
+                    .on_hover_text(tw(W::AiPrefBudgetTip));
+                ui.label(egui::RichText::new(label).small());
+                if r.changed() {
+                    calls.push(call(key, format!("{x}")));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            for (key, label, value) in [
+                ("chat_tokens", tw(W::AiPrefPerChat), b.chat_tokens),
+                ("day_tokens", tw(W::AiPrefPerDay), b.day_tokens),
+                ("month_tokens", tw(W::AiPrefPerMonth), b.month_tokens),
+            ] {
+                let mut x = value.unwrap_or(0);
+                let r = ui
+                    .add(
+                        super::kit::num(&mut x)
+                            .suffix(tw(W::AiPrefTokensSuffix))
+                            .range(0..=1_000_000_000_u64)
+                            .clamp_existing_to_range(false)
+                            .speed(1_000.0),
+                    )
+                    .on_hover_text(tw(W::AiPrefBudgetTip));
+                ui.label(egui::RichText::new(label).small());
+                if r.changed() {
+                    calls.push(call(key, format!("{x}")));
+                }
+            }
+        });
+        // A bar per limit set: what is used of it now.
+        let chat = self
+            .assist
+            .session
+            .as_ref()
+            .map(|s| s.chat.id.clone())
+            .unwrap_or_default();
+        let now = ai_core::usage::now();
+        let gauges = b.gauges(self.prefs_ledger(), &chat, scope.as_deref(), now);
+        if gauges.is_empty() {
+            ui.label(egui::RichText::new(tw(W::AiPrefBudgetNone)).small().weak());
+        }
+        for g in gauges {
+            ui.horizontal(|ui| {
+                let what = match g.period {
+                    ai_core::usage::Period::Chat => tw(W::AiPrefPerChat),
+                    ai_core::usage::Period::Day => tw(W::AiPrefPerDay),
+                    ai_core::usage::Period::Month => tw(W::AiPrefPerMonth),
+                };
+                // A fixed column, left-aligned, so the bars line up.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(70.0, 14.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(70.0);
+                        ui.label(egui::RichText::new(what).small());
+                    },
+                );
+                share_bar(ui, g.share(), 140.0).on_hover_text(fill(
+                    tw(W::AiPrefBudgetBarTip),
+                    &[&format!("{:.0}", g.share() * 100.0)],
+                ));
+                ui.label(egui::RichText::new(g.amounts()).small());
+            });
         }
     }
 
@@ -1259,30 +1532,8 @@ impl OpenStationApp {
         if let Some(p) = presets.get(self.assist.preset.min(presets.len().saturating_sub(1))) {
             ui.label(egui::RichText::new(p.note).small().weak());
         }
-        // The budget.
-        let b = self.settings.ai.budget;
-        ui.horizontal(|ui| {
-            ui.label(tw(W::AiPrefBudget));
-            for (key, label, value) in [
-                ("chat_usd", tw(W::AiPrefPerChat), b.chat_usd),
-                ("day_usd", tw(W::AiPrefPerDay), b.day_usd),
-                ("month_usd", tw(W::AiPrefPerMonth), b.month_usd),
-            ] {
-                let mut x = value.unwrap_or(0.0);
-                let r = ui
-                    .add(
-                        super::kit::num(&mut x)
-                            .prefix("$")
-                            .range(0.0..=100_000.0)
-                            .speed(0.5),
-                    )
-                    .on_hover_text(tw(W::AiPrefBudgetTip));
-                ui.label(egui::RichText::new(label).small());
-                if r.changed() {
-                    calls.push(Call::new("ai.budget").with(key, format!("{x}")));
-                }
-            }
-        });
+        // The budget: whose, its limits, what is used of them.
+        self.budget_prefs(ui, &mut calls);
         let mut at = self.settings.ai.compact_share() * 100.0;
         ui.horizontal(|ui| {
             ui.label(tw(W::AiPrefCompactAt));
@@ -1364,10 +1615,22 @@ impl OpenStationApp {
                     .with("key", "sk-demo-not-a-key"),
             ]);
             self.assist.tested.push((
-                p,
+                p.clone(),
                 fill(tw(W::AiPrefTested), &[&"anthropic", &412, &"OK"]),
                 true,
             ));
+            // Limits for all providers and the first one's own, shown with
+            // the scope combo on that provider and a bar per limit.
+            self.run_calls(vec![
+                Call::new("ai.budget")
+                    .with("day_usd", "5")
+                    .with("month_usd", "50"),
+                Call::new("ai.budget")
+                    .with("provider", &p)
+                    .with("day_usd", "1")
+                    .with("month_tokens", "2000000"),
+            ]);
+            self.set_budget_scope(Some(&p));
         }
         self.assist.scroll_prefs = true;
     }

@@ -730,3 +730,149 @@ fn sc_m8_02_each_answer_shows_its_cost_in_the_panel_for_every_source() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-M8-02 in the window, with the demo station and with an opened
+/// backup: the line under the assistant's input shows today's spending
+/// against the day's limit (the chat's provider's own when it has one,
+/// else the total) and the chat's cost; Preferences shows the budget of
+/// the scope picked and a bar per limit.
+#[test]
+fn sc_m8_02_budget_footer_and_bars_for_every_source() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    // What the scripted demo chat costs: four answers of 21.4k in, 18.2k
+    // cached and 180 out on claude-opus-5-5, priced from the dated table.
+    let one = ai_core::usage::PriceTable::default()
+        .lookup("claude-opus-5-5")
+        .unwrap()
+        .price
+        .unwrap()
+        .cost(&ai_core::Usage {
+            input: 21_400,
+            cache_read: 18_200,
+            cache_write: 0,
+            output: 180,
+        });
+    let spent = format!("${:.2}", 4.0 * one);
+    let dir = scratch("assistant-budget");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        // GIVEN the window with the demo station or the synthetic backup
+        // open, and the scripted assistant's chat answered to the end.
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 6000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.start_assistant_demo("assistantauto");
+        let mut frames = 0;
+        h.frames(2);
+        while h.assistant_settling() && frames < 2000 {
+            h.frames(1);
+            frames += 1;
+        }
+        // No limit yet: today's spending and the chat's.
+        h.frames(2);
+        let plain = fill(
+            tw(W::AssistFooter),
+            &[
+                &fill(tw(W::AssistFooterToday), &[&spent]),
+                &fill(tw(W::AssistFooterChat), &[&spent]),
+            ],
+        );
+        assert!(
+            h.texts().contains(&plain),
+            "backup open: {with_backup}; {plain:?} not in {:#?}",
+            h.texts()
+        );
+        // WHEN a total day limit is set, THEN the line measures against it.
+        h.run("ai.budget day_usd=5").unwrap();
+        h.frames(2);
+        let total = fill(
+            tw(W::AssistFooter),
+            &[
+                &fill(tw(W::AssistFooterToday), &[&format!("{spent} of $5.00")]),
+                &fill(tw(W::AssistFooterChat), &[&spent]),
+            ],
+        );
+        assert!(
+            h.texts().contains(&total),
+            "{total:?} not in {:#?}",
+            h.texts()
+        );
+        // WHEN the chat's provider has a day limit of its own, THEN that one
+        // is shown, by the provider's id.
+        h.run("ai.budget provider=demo day_usd=2 month_tokens=1000000")
+            .unwrap();
+        h.frames(2);
+        let own = fill(
+            tw(W::AssistFooter),
+            &[
+                &fill(
+                    tw(W::AssistFooterTodayOf),
+                    &["demo", &format!("{spent} of $2.00")],
+                ),
+                &fill(tw(W::AssistFooterChat), &[&spent]),
+            ],
+        );
+        assert!(h.texts().contains(&own), "{own:?} not in {:#?}", h.texts());
+        // AND Preferences shows the provider's limits with a bar each: the
+        // day's dollars and the month's tokens.
+        h.show_ai_preferences(Some("demo"));
+        h.frames(4);
+        let texts = h.texts();
+        let combo = fill(tw(W::AiPrefBudgetOwn), &["demo"]);
+        assert!(texts.contains(&combo), "{combo:?} not in {texts:#?}");
+        assert!(
+            texts.contains(&format!("{spent} of $2.00")),
+            "the day's bar: {texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.ends_with("of 1000000 tokens")),
+            "the month's bar: {texts:#?}"
+        );
+        // AND for all providers together: the total's one limit.
+        h.show_ai_preferences(None);
+        h.frames(4);
+        let texts = h.texts();
+        assert!(
+            texts.iter().any(|t| t == tw(W::AiPrefBudgetAll)),
+            "{texts:#?}"
+        );
+        assert!(
+            texts.contains(&format!("{spent} of $5.00")),
+            "the total's bar: {texts:#?}"
+        );
+        assert!(!texts.iter().any(|t| t.ends_with("of 1000000 tokens")));
+        // AND limits above what the fields drag to stay as set: showing
+        // Preferences for either scope changes nothing by itself.
+        h.run("ai.budget day_usd=250000").unwrap();
+        h.run("ai.budget provider=demo month_tokens=2000000000")
+            .unwrap();
+        for scope in [None, Some("demo"), None] {
+            h.show_ai_preferences(scope);
+            h.frames(4);
+        }
+        let total = h.run("ai.budget").unwrap();
+        assert!(
+            total
+                .rows
+                .iter()
+                .any(|r| r == "per day: $250000.00, none tokens"),
+            "the total's day limit: {:?}",
+            total.rows
+        );
+        let own = h.run("ai.budget provider=demo").unwrap();
+        assert!(
+            own.rows
+                .iter()
+                .any(|r| r == "per month: none, 2000000000 tokens"),
+            "demo's month limit: {:?}",
+            own.rows
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

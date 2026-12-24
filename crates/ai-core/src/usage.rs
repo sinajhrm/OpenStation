@@ -10,9 +10,13 @@
 //! - [`Budget`]: limits per chat, day and month, in dollars and tokens;
 //!   warn at 80 %, stop at 100 % (the user decides to go on). Days and
 //!   months are UTC.
+//! - [`Budgets`]: the limits for all providers together and each
+//!   provider's own; the next request is measured against both, and the
+//!   one nearer its limit decides.
 
 use crate::chat::Usage;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Prices in US dollars per million tokens.
@@ -548,49 +552,247 @@ impl Budget {
         }
     }
 
-    /// Where `chat` stands at `at`.
+    /// No limit set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.gauges_of(Totals::default(), Totals::default(), Totals::default())
+            .is_empty()
+    }
+
+    /// Where `chat` stands at `at` (all providers together).
     #[must_use]
     pub fn check(&self, ledger: &Ledger, chat: &str, at: u64) -> BudgetState {
-        let (c, d, m) = ledger.totals(chat, at);
-        let mut worst = BudgetState::Fine;
-        let mut look = |name: &str, used: f64, limit: Option<f64>, unit: &str| {
-            let Some(l) = limit.filter(|l| *l > 0.0) else {
-                return;
-            };
-            let share = used / l;
-            let say = if unit == "$" {
-                format!("{name}: ${used:.2} of ${l:.2}")
-            } else {
-                format!("{name}: {used:.0} of {l:.0} tokens")
-            };
-            if share >= 1.0 {
-                worst = BudgetState::Over(say);
-            } else if share >= 0.8 && !matches!(worst, BudgetState::Over(_)) {
-                worst = BudgetState::Warn(say);
+        self.check_scope(ledger, chat, None, at)
+    }
+
+    /// Where `chat` stands at `at`, counting only `provider`'s spending
+    /// when it is named (then the words begin with its id: "anthropic
+    /// today: $4.10 of $5.00"). The limit nearest to its end decides.
+    #[must_use]
+    pub fn check_scope(
+        &self,
+        ledger: &Ledger,
+        chat: &str,
+        provider: Option<&str>,
+        at: u64,
+    ) -> BudgetState {
+        state_of(&self.gauges(ledger, chat, provider, at), provider)
+    }
+
+    /// Each limit set, with what is used of it: the chat's, the day's and
+    /// the month's spending at `at` (only `provider`'s when it is named),
+    /// money before tokens.
+    #[must_use]
+    pub fn gauges(
+        &self,
+        ledger: &Ledger,
+        chat: &str,
+        provider: Option<&str>,
+        at: u64,
+    ) -> Vec<Gauge> {
+        let (c, d, m) = ledger.totals_for(chat, provider, at);
+        self.gauges_of(c, d, m)
+    }
+
+    fn gauges_of(&self, c: Totals, d: Totals, m: Totals) -> Vec<Gauge> {
+        let money = [
+            (Period::Chat, c.usd, self.chat_usd),
+            (Period::Day, d.usd, self.day_usd),
+            (Period::Month, m.usd, self.month_usd),
+        ];
+        let tokens = [
+            (Period::Chat, c.tokens, self.chat_tokens),
+            (Period::Day, d.tokens, self.day_tokens),
+            (Period::Month, m.tokens, self.month_tokens),
+        ];
+        let mut out = Vec::new();
+        for (period, used, limit) in money {
+            if let Some(limit) = limit.filter(|l| *l > 0.0) {
+                out.push(Gauge {
+                    period,
+                    money: true,
+                    used,
+                    limit,
+                });
             }
+        }
+        for (period, used, limit) in tokens {
+            if let Some(limit) = limit.filter(|l| *l > 0) {
+                out.push(Gauge {
+                    period,
+                    money: false,
+                    used: used as f64,
+                    limit: limit as f64,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// The span a limit covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Period {
+    /// One chat.
+    Chat,
+    /// One day (UTC).
+    Day,
+    /// One month (UTC).
+    Month,
+}
+
+impl Period {
+    /// As the budget's words say it: "this chat", "today", "this month".
+    #[must_use]
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Chat => "this chat",
+            Self::Day => "today",
+            Self::Month => "this month",
+        }
+    }
+}
+
+/// One limit and what is used of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gauge {
+    /// The span it covers.
+    pub period: Period,
+    /// Dollars (else tokens).
+    pub money: bool,
+    /// Used so far.
+    pub used: f64,
+    /// The limit (more than 0).
+    pub limit: f64,
+}
+
+impl Gauge {
+    /// How much of the limit is used (1 = all of it).
+    #[must_use]
+    pub fn share(&self) -> f64 {
+        self.used / self.limit
+    }
+
+    /// "$4.10 of $5.00" or "41000 of 50000 tokens".
+    #[must_use]
+    pub fn amounts(&self) -> String {
+        if self.money {
+            format!("${:.2} of ${:.2}", self.used, self.limit)
+        } else {
+            format!("{:.0} of {:.0} tokens", self.used, self.limit)
+        }
+    }
+
+    /// "today: $4.10 of $5.00", with the provider's id before it when the
+    /// limit is that provider's ("anthropic today: …").
+    #[must_use]
+    pub fn words(&self, provider: Option<&str>) -> String {
+        let scope = provider.map_or_else(String::new, |p| format!("{p} "));
+        format!("{scope}{}: {}", self.period.words(), self.amounts())
+    }
+}
+
+/// Where these gauges stand: the one nearest to (or furthest past) its
+/// limit decides.
+fn state_of(gauges: &[Gauge], provider: Option<&str>) -> BudgetState {
+    let Some(worst) = gauges.iter().max_by(|a, b| a.share().total_cmp(&b.share())) else {
+        return BudgetState::Fine;
+    };
+    let share = worst.share();
+    if share >= 1.0 {
+        BudgetState::Over(worst.words(provider))
+    } else if share >= 0.8 {
+        BudgetState::Warn(worst.words(provider))
+    } else {
+        BudgetState::Fine
+    }
+}
+
+/// The limits for all providers together and each provider's own
+/// (`ai.json`: `"budget"` and `"budgets": {"<provider id>": {…}}`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Budgets {
+    /// All providers together.
+    pub total: Budget,
+    /// Each provider's own limits, by its id (a provider without limits
+    /// has no entry).
+    pub per_provider: BTreeMap<String, Budget>,
+}
+
+impl Budgets {
+    /// The own limits of `provider` (ids ignore case).
+    #[must_use]
+    pub fn of(&self, provider: &str) -> Option<&Budget> {
+        self.per_provider
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(provider))
+            .map(|(_, b)| b)
+    }
+
+    /// Set the own limits of `provider` (no limit left: its entry goes).
+    pub fn set(&mut self, provider: &str, budget: Budget) {
+        self.per_provider
+            .retain(|id, _| !id.eq_ignore_ascii_case(provider));
+        if !budget.is_empty() {
+            self.per_provider.insert(provider.to_owned(), budget);
+        }
+    }
+
+    /// Where the next request of `chat` to `provider` stands at `at`: the
+    /// worse of the total limits (all providers' spending) and the
+    /// provider's own (its spending only); between two of the same kind,
+    /// the one nearer its end. The words name the scope: "today: …" for
+    /// the total, "anthropic today: …" for the provider's own.
+    #[must_use]
+    pub fn check(&self, ledger: &Ledger, chat: &str, provider: &str, at: u64) -> BudgetState {
+        let mut gauges: Vec<(Gauge, Option<&str>)> = self
+            .total
+            .gauges(ledger, chat, None, at)
+            .into_iter()
+            .map(|g| (g, None))
+            .collect();
+        if let Some(own) = self.of(provider) {
+            gauges.extend(
+                own.gauges(ledger, chat, Some(provider), at)
+                    .into_iter()
+                    .map(|g| (g, Some(provider))),
+            );
+        }
+        // The state only grows with the share used, so the gauge with the
+        // largest share is the worst.
+        gauges
+            .into_iter()
+            .max_by(|a, b| a.0.share().total_cmp(&b.0.share()))
+            .map_or(BudgetState::Fine, |(g, scope)| state_of(&[g], scope))
+    }
+
+    /// The per-provider part as JSON (the total is saved as `"budget"`).
+    #[must_use]
+    pub fn per_provider_json(&self) -> Value {
+        Value::Object(
+            self.per_provider
+                .iter()
+                .filter(|(_, b)| !b.is_empty())
+                .map(|(id, b)| (id.clone(), b.to_json()))
+                .collect(),
+        )
+    }
+
+    /// From the total (`"budget"`) and the per-provider part
+    /// (`"budgets"`); either may be missing (older files have no
+    /// `"budgets"`).
+    #[must_use]
+    pub fn from_json(total: Option<&Value>, per_provider: Option<&Value>) -> Self {
+        let mut b = Self {
+            total: total.map(Budget::from_json).unwrap_or_default(),
+            per_provider: BTreeMap::new(),
         };
-        look("this chat", c.usd, self.chat_usd, "$");
-        look("today", d.usd, self.day_usd, "$");
-        look("this month", m.usd, self.month_usd, "$");
-        look(
-            "this chat",
-            c.tokens as f64,
-            self.chat_tokens.map(|x| x as f64),
-            "tokens",
-        );
-        look(
-            "today",
-            d.tokens as f64,
-            self.day_tokens.map(|x| x as f64),
-            "tokens",
-        );
-        look(
-            "this month",
-            m.tokens as f64,
-            self.month_tokens.map(|x| x as f64),
-            "tokens",
-        );
-        worst
+        if let Some(map) = per_provider.and_then(Value::as_object) {
+            for (id, v) in map {
+                b.set(id, Budget::from_json(v));
+            }
+        }
+        b
     }
 }
 
@@ -718,5 +920,177 @@ mod tests {
         assert!((d.usd - 0.25).abs() < 1e-12);
         assert_eq!((c.unpriced, c.tokens), (1, 30));
         assert_eq!(l.totals_for("c", None, day), l.totals("c", day));
+    }
+
+    /// A ledger of today's turns (`at` is in the day): each provider with
+    /// its cost and tokens.
+    fn spent(at: u64, turns: &[(&str, f64, u64)]) -> Ledger {
+        let mut l = Ledger::load(None);
+        for (i, (provider, cost, tokens)) in turns.iter().enumerate() {
+            l.record(Entry {
+                at: at + i as u64,
+                provider: (*provider).into(),
+                model: "m".into(),
+                chat: "c1".into(),
+                usage: Usage {
+                    input: *tokens,
+                    ..Usage::default()
+                },
+                cost: Some(*cost),
+            })
+            .unwrap();
+        }
+        l
+    }
+
+    #[test]
+    fn provider_budget_stops_only_that_provider() {
+        let at = 20_808 * 86_400 + 3600;
+        // Anthropic spent $1.20 today, OpenAI $3.00.
+        let l = spent(
+            at,
+            &[
+                ("anthropic", 0.70, 10),
+                ("openai", 3.0, 10),
+                ("anthropic", 0.50, 10),
+            ],
+        );
+        let mut b = Budgets::default();
+        b.set(
+            "anthropic",
+            Budget {
+                day_usd: Some(1.0),
+                ..Budget::default()
+            },
+        );
+        b.set(
+            "OpenAI",
+            Budget {
+                day_usd: Some(10.0),
+                ..Budget::default()
+            },
+        );
+        // Anthropic is over its own day limit, counted on its turns only.
+        assert_eq!(
+            b.check(&l, "c1", "anthropic", at + 10),
+            BudgetState::Over("anthropic today: $1.20 of $1.00".to_owned())
+        );
+        // OpenAI's $3.00 is under its $10.00; Anthropic's turns do not
+        // count against it (the gauge holds OpenAI's own $3.00).
+        assert_eq!(b.check(&l, "c1", "openai", at + 10), BudgetState::Fine);
+        assert_eq!(
+            b.of("openai")
+                .unwrap()
+                .check_scope(&l, "c1", Some("openai"), at + 10),
+            BudgetState::Fine
+        );
+        let g = b
+            .of("openai")
+            .unwrap()
+            .gauges(&l, "c1", Some("openai"), at + 10);
+        assert_eq!(g.len(), 1);
+        assert!((g[0].used - 3.0).abs() < 1e-12, "{g:?}");
+        // A provider without limits of its own: only the total counts
+        // (none set here).
+        assert_eq!(b.check(&l, "c1", "gemini", at + 10), BudgetState::Fine);
+        // Yesterday's spending does not count today.
+        assert_eq!(
+            b.check(&l, "c1", "anthropic", at + 86_400),
+            BudgetState::Fine
+        );
+        // Setting no limit removes the provider's entry.
+        b.set("ANTHROPIC", Budget::default());
+        assert!(b.of("anthropic").is_none());
+        assert_eq!(b.per_provider.len(), 1);
+    }
+
+    #[test]
+    fn total_and_provider_worst_wins() {
+        let at = 20_808 * 86_400 + 3600;
+        let l = spent(at, &[("anthropic", 0.90, 900), ("openai", 3.0, 100)]);
+        // Total: $3.90 of $4.00 today (near); anthropic: $0.90 of $0.50
+        // (over): the provider's limit decides.
+        let mut b = Budgets {
+            total: Budget {
+                day_usd: Some(4.0),
+                ..Budget::default()
+            },
+            per_provider: BTreeMap::new(),
+        };
+        b.set(
+            "anthropic",
+            Budget {
+                day_usd: Some(0.5),
+                ..Budget::default()
+            },
+        );
+        assert_eq!(
+            b.check(&l, "c1", "anthropic", at + 5),
+            BudgetState::Over("anthropic today: $0.90 of $0.50".to_owned())
+        );
+        // Total over ($3.90 of $3.00), the provider only near (900 of
+        // 1000 tokens): the total decides, with its own words.
+        b.total.day_usd = Some(3.0);
+        b.set(
+            "anthropic",
+            Budget {
+                day_tokens: Some(1_000),
+                ..Budget::default()
+            },
+        );
+        assert_eq!(
+            b.check(&l, "c1", "anthropic", at + 5),
+            BudgetState::Over("today: $3.90 of $3.00".to_owned())
+        );
+        // Both near: the one nearer its end (the total at 97.5 % beats the
+        // provider's 90 %).
+        b.total.day_usd = Some(4.0);
+        assert_eq!(
+            b.check(&l, "c1", "anthropic", at + 5),
+            BudgetState::Warn("today: $3.90 of $4.00".to_owned())
+        );
+        b.total.day_usd = Some(4.5);
+        assert_eq!(
+            b.check(&l, "c1", "anthropic", at + 5),
+            BudgetState::Warn("anthropic today: 900 of 1000 tokens".to_owned())
+        );
+        // Both well under.
+        b.total.day_usd = Some(100.0);
+        b.set(
+            "anthropic",
+            Budget {
+                day_tokens: Some(100_000),
+                ..Budget::default()
+            },
+        );
+        assert_eq!(b.check(&l, "c1", "anthropic", at + 5), BudgetState::Fine);
+    }
+
+    #[test]
+    fn budgets_json_keeps_each_provider_and_reads_old_files() {
+        let mut b = Budgets {
+            total: Budget {
+                month_usd: Some(20.0),
+                ..Budget::default()
+            },
+            per_provider: BTreeMap::new(),
+        };
+        b.set(
+            "anthropic",
+            Budget {
+                day_usd: Some(5.0),
+                chat_tokens: Some(200_000),
+                ..Budget::default()
+            },
+        );
+        let again = Budgets::from_json(Some(&b.total.to_json()), Some(&b.per_provider_json()));
+        assert_eq!(again, b);
+        // A file from before per-provider budgets: the total only.
+        let old = Budgets::from_json(Some(&json!({"day_usd": 2.0})), None);
+        assert_eq!(old.total.day_usd, Some(2.0));
+        assert!(old.per_provider.is_empty());
+        // An entry with no limit in it is not kept.
+        let empty = Budgets::from_json(None, Some(&json!({"openai": {"day_usd": 0}})));
+        assert!(empty.per_provider.is_empty() && empty.total.is_empty());
     }
 }

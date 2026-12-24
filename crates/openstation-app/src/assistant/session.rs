@@ -20,7 +20,7 @@ use ai_core::client::TurnError;
 use ai_core::http::Transport;
 use ai_core::providers::Provider;
 use ai_core::secrets::{Helpers, SecretStore};
-use ai_core::usage::{Budget, BudgetState, Ledger, PriceTable};
+use ai_core::usage::{BudgetState, Budgets, Ledger, PriceTable};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,7 +148,7 @@ pub struct Session {
     wake: Wake,
     ledger: Ledger,
     prices: PriceTable,
-    budget: Budget,
+    budgets: Budgets,
     compact_at: f64,
     chats_dir: Option<PathBuf>,
     meter: ai_core::context::Meter,
@@ -202,7 +202,7 @@ impl Session {
             wake,
             ledger: ai.ledger(),
             prices: ai.prices(),
-            budget: ai.budget,
+            budgets: ai.budgets.clone(),
             compact_at: ai.compact_share(),
             chats_dir: ai.chats_dir(),
             meter: ai_core::context::Meter::default(),
@@ -247,9 +247,25 @@ impl Session {
         )
     }
 
-    /// The budget and the settings changed in the window.
+    /// Spend from this ledger (tests and verification scenes give one
+    /// that holds earlier turns; the session records into it).
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: Ledger) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// The spending this session measures its budgets against.
+    #[must_use]
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The budgets and the settings changed (Preferences, `ai.budget`).
     pub fn retune(&mut self, ai: &super::AiSettings) {
-        self.budget = ai.budget;
+        if self.budgets != ai.budgets {
+            self.budgets.clone_from(&ai.budgets);
+        }
         self.compact_at = ai.compact_share();
     }
 
@@ -266,11 +282,18 @@ impl Session {
         )
     }
 
-    /// Where spending stands against the budget for this chat.
+    /// Where spending stands for this chat's next request: the limits for
+    /// all providers together and those of the provider that serves it,
+    /// the worse of the two (its words name the scope: "anthropic today:
+    /// …" when the provider's own limit decides).
     #[must_use]
     pub fn budget_state(&self) -> BudgetState {
-        self.budget
-            .check(&self.ledger, &self.chat.id, ai_core::usage::now())
+        self.budgets.check(
+            &self.ledger,
+            &self.chat.id,
+            &self.provider.id,
+            ai_core::usage::now(),
+        )
     }
 
     /// The user writes: `@` mentions are described, the station comes
