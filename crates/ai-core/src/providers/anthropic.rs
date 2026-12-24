@@ -33,10 +33,55 @@ use serde_json::{Map, Value, json};
 /// The API version sent.
 pub const VERSION: &str = "2026-10-21";
 
+/// The `anthropic_version` of an InvokeModel body on Amazon Bedrock (AWS's
+/// adaptive-thinking page shows it with Claude Opus 5.5).
+pub const BEDROCK_VERSION: &str = "bedrock-2023-05-31";
+
+/// The older `anthropic_version` Google Cloud takes in the body ("Set it to
+/// `vertex-2023-10-16` or to API version `2026-10-21`", Anthropic's page on
+/// Claude models on Google Cloud).
+pub const VERTEX_VERSION: &str = "vertex-2023-10-16";
+
+/// Where an Anthropic body goes, with the changes each place documents.
+/// Derived from the provider's [`super::Route`] ([`Surface::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// Anthropic's Messages API, or a server that speaks it (Claude in
+    /// Microsoft Foundry, a gateway): `{base}/v1/messages`.
+    Direct,
+    /// Amazon Bedrock InvokeModelWithResponseStream:
+    /// `{base}/model/{id}/invoke-with-response-stream`, no `model` and no
+    /// `stream` in the body, `anthropic_version` and the betas in the body,
+    /// cache breakpoints on blocks, answered in the AWS event stream.
+    BedrockInvoke,
+    /// Google Cloud (Google managed) `{base}/models/{id}:streamRawPredict`:
+    /// no `model` in the body, `anthropic_version` in the body, no
+    /// `anthropic-version` header, answered in Server-Sent Events.
+    VertexRaw,
+}
+
+impl Surface {
+    /// Where this provider's requests go: its route when it speaks the
+    /// Anthropic format, else [`Surface::Direct`].
+    #[must_use]
+    pub fn of(p: &Provider) -> Self {
+        if p.kind != super::Kind::Anthropic {
+            return Self::Direct;
+        }
+        match p.route {
+            super::Route::Standard => Self::Direct,
+            super::Route::BedrockInvoke => Self::BedrockInvoke,
+            super::Route::VertexRawPredict => Self::VertexRaw,
+        }
+    }
+}
+
 /// The model takes adaptive thinking and effort (Claude 4.6 and later).
+/// A cloud's id (`global.anthropic.claude-opus-5-5`, `claude-…@date`) is
+/// read for the model it names ([`super::base_model`]).
 #[must_use]
 pub fn adaptive(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
+    let m = super::base_model(model);
     [
         "claude-fable",
         "claude-mythos",
@@ -77,19 +122,24 @@ const FALLBACK_MODELS: [&str; 10] = [
     "claude-sonnet-5-5",
 ];
 
-/// The model takes server-side refusal fallbacks (`fallbacks: "default"`).
+/// The model takes server-side refusal fallbacks (`fallbacks: "default"`),
+/// read for the model a cloud's id names ([`super::base_model`]).
 fn fallbacks(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
+    let m = super::base_model(model);
     FALLBACK_MODELS.contains(&m.as_str())
 }
 
 /// A request of this provider for this model carries server-side refusal
 /// fallbacks (`fallbacks: "default"`): Anthropic's own API, a model that
 /// takes them. The client-side chain does not repeat what the server
-/// already tried.
+/// already tried. Never on a cloud route (Bedrock and Google Cloud list
+/// server-side fallback as not supported).
 #[must_use]
 pub fn server_fallbacks(p: &Provider, model: &str) -> bool {
-    p.kind == super::Kind::Anthropic && p.base_url.contains("api.anthropic.com") && fallbacks(model)
+    Surface::of(p) == Surface::Direct
+        && p.kind == super::Kind::Anthropic
+        && p.base_url.contains("api.anthropic.com")
+        && fallbacks(model)
 }
 
 fn block_type(block: &Value) -> Option<&str> {
@@ -234,14 +284,15 @@ fn message(m: &Message, fallback_blocks: bool) -> Value {
     }
 }
 
-/// The request.
+/// The request, shaped for where it goes ([`Surface::of`]).
 #[must_use]
 pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
+    let surface = Surface::of(p);
     // ASSUMPTION: only Anthropic's own API is known to take the
     // server-side fallback beta; whether a gateway speaking this wire
     // format does is not documented (decisions.md, M8-2a0, brief A12), so
     // elsewhere neither `fallbacks` nor `fallback` blocks are sent.
-    let own_api = p.base_url.contains("api.anthropic.com");
+    let own_api = surface == Surface::Direct && p.base_url.contains("api.anthropic.com");
     // Refusal fallbacks: Anthropic's own API, on the models that take them.
     let fallback = server_fallbacks(p, req.model);
     // The beta also goes with every request whose history holds a
@@ -281,15 +332,149 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
     if fallback {
         body["fallbacks"] = json!("default");
     }
-    let mut r = HttpRequest::post_json(
-        format!("{}/v1/messages", p.base_url.trim_end_matches('/')),
-        &body,
-    )
-    .header("anthropic-version", VERSION);
-    if beta {
-        r = r.header("anthropic-beta", FALLBACK_BETA);
+    let base = p.base_url.trim_end_matches('/');
+    match surface {
+        Surface::Direct => {
+            let mut r = HttpRequest::post_json(format!("{base}/v1/messages"), &body)
+                .header("anthropic-version", VERSION);
+            if beta {
+                r = r.header("anthropic-beta", FALLBACK_BETA);
+            }
+            r
+        }
+        Surface::BedrockInvoke => {
+            bedrock_body(&mut body, p, beta);
+            // ASSUMPTION: A-c1 of the M8 stage 3 brief: Bedrock's documented
+            // bodies carry neither `model` nor `stream`, and whether a
+            // `stream` field is refused is not stated, so neither is sent
+            // (docs/decisions.md, package M8-3b-4).
+            HttpRequest::post_json(
+                format!(
+                    "{base}/model/{}/invoke-with-response-stream",
+                    super::label(req.model)
+                ),
+                &body,
+            )
+            .header("Accept", "application/vnd.amazon.eventstream")
+        }
+        Surface::VertexRaw => {
+            if let Some(o) = body.as_object_mut() {
+                // "The endpoint URL names the model. In a cURL request,
+                // leave `model` out of the body."
+                o.remove("model");
+                // ASSUMPTION: A-c14 of the M8 stage 3 brief: the documented
+                // bodies (rawPredict) carry no `stream`; it is kept for
+                // `:streamRawPredict`, as the Messages body has it. The
+                // top-level `cache_control` stays (A-c2: automatic caching
+                // is not in Google Cloud's "not supported" list).
+                o.insert(
+                    "anthropic_version".to_owned(),
+                    json!(vertex_version(req.model)),
+                );
+            }
+            // ASSUMPTION: Google Cloud reads a percent-encoded model id
+            // (`claude-haiku-4-5%4020251001`) as the raw one; the brief
+            // labels Google model ids like AWS's, and Google's pages show
+            // the `@` raw (docs/decisions.md, package M8-3b-4).
+            HttpRequest::post_json(
+                format!("{base}/models/{}:streamRawPredict", super::label(req.model)),
+                &body,
+            )
+        }
     }
-    r
+}
+
+/// Turn a Messages body into Amazon Bedrock's InvokeModel body (Anthropic's
+/// Bedrock page and AWS's InvokeModel pages, read for the M8 stage 3
+/// brief): no `model` and no `stream`; `"anthropic_version":
+/// "bedrock-2023-05-31"`; betas in an `anthropic_beta` array ("InvokeModel
+/// reads betas from the `anthropic_beta` array in the request body, not
+/// from a header"), the fallback beta when the request carries one and
+/// those of an `anthropic-beta` header the user set; and the cache marked
+/// on blocks in place of the top-level `cache_control` ("Automatic prompt
+/// caching (the top-level `cache_control` field; use explicit cache
+/// breakpoints instead)" is listed as not supported).
+fn bedrock_body(body: &mut Value, p: &Provider, fallback_beta: bool) {
+    let mut betas: Vec<String> = Vec::new();
+    if fallback_beta {
+        betas.push(FALLBACK_BETA.to_owned());
+    }
+    for (k, v) in &p.headers {
+        if k.trim().eq_ignore_ascii_case("anthropic-beta") {
+            for b in v.split(',').map(str::trim).filter(|b| !b.is_empty()) {
+                if !betas.iter().any(|x| x == b) {
+                    betas.push(b.to_owned());
+                }
+            }
+        }
+    }
+    let Some(o) = body.as_object_mut() else {
+        return;
+    };
+    o.remove("model");
+    o.remove("stream");
+    o.remove("cache_control");
+    o.insert("anthropic_version".to_owned(), json!(BEDROCK_VERSION));
+    if !betas.is_empty() {
+        o.insert("anthropic_beta".to_owned(), json!(betas));
+    }
+    cache_breakpoints(body);
+}
+
+/// Explicit cache breakpoints in place of the top-level `cache_control`:
+/// on the last system block, the last tool, and the last block of each of
+/// the last two user messages (four, the most a request may hold). The
+/// second user breakpoint keeps an earlier cache write reachable when a
+/// tool round adds more blocks than the cache looks back over.
+// ASSUMPTION: A-c2 of the M8 stage 3 brief: explicit breakpoints on
+// bedrock-runtime, as Anthropic's page says, although AWS's caching page
+// shows the top-level field working there (docs/decisions.md, package
+// M8-3b-4).
+fn cache_breakpoints(body: &mut Value) {
+    let mark = || json!({"type": "ephemeral"});
+    for field in ["system", "tools"] {
+        if let Some(last) = body
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .and_then(|a| a.last_mut())
+            .and_then(Value::as_object_mut)
+        {
+            last.insert("cache_control".to_owned(), mark());
+        }
+    }
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for m in messages
+        .iter_mut()
+        .rev()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(|m| m.get_mut("content").and_then(Value::as_array_mut))
+        .filter(|c| !c.is_empty())
+        .take(2)
+    {
+        if let Some(last) = m.last_mut().and_then(Value::as_object_mut) {
+            last.insert("cache_control".to_owned(), mark());
+        }
+    }
+}
+
+/// The `anthropic_version` of a Google Cloud body.
+// ASSUMPTION: A-c10 of the M8 stage 3 brief: Google Cloud takes
+// `2026-10-21` or `vertex-2023-10-16` without saying which models take
+// which; `2026-10-21` goes to the models that take adaptive thinking from
+// Claude 4.7 on, the older version to the rest (docs/decisions.md, package
+// M8-3b-4).
+fn vertex_version(model: &str) -> &'static str {
+    let base = super::base_model(model);
+    if adaptive(&base)
+        && !base.starts_with("claude-opus-4-6")
+        && !base.starts_with("claude-sonnet-4-6")
+    {
+        VERSION
+    } else {
+        VERTEX_VERSION
+    }
 }
 
 /// A content block being streamed.
@@ -809,6 +994,141 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test]
+    fn bedrock_invoke_chunks_decode_like_the_anthropic_stream() {
+        use crate::eventstream::{self, Value as H};
+        // The documented stream read directly ...
+        let mut p = sse::Parser::new();
+        let events = p.feed(STREAM.as_bytes());
+        let mut direct: Box<dyn Decoder> = Box::new(Stream::new("claude-opus-5-5"));
+        let mut direct_out = Vec::new();
+        for e in &events {
+            direct.on_event(e, &mut direct_out).unwrap();
+        }
+        let direct = direct.finish().unwrap();
+        // ... and the same events as InvokeModel sends them: each one, in
+        // base64, as the `bytes` of a `chunk` event of an AWS event stream.
+        let mut wire = Vec::new();
+        for e in &events {
+            let payload = json!({"bytes": crate::crypto::b64_encode(e.data.as_bytes())});
+            wire.extend(
+                eventstream::encode(
+                    &[
+                        (":message-type", H::Str("event".into())),
+                        (":event-type", H::Str("chunk".into())),
+                        (":content-type", H::Str("application/json".into())),
+                    ],
+                    payload.to_string().as_bytes(),
+                )
+                .unwrap(),
+            );
+        }
+        let mut parser = eventstream::Parser::new();
+        let mut d: Box<dyn Decoder> =
+            Box::new(super::super::bedrock::InvokeStream::new("claude-opus-5-5"));
+        let mut out = Vec::new();
+        for piece in wire.chunks(3) {
+            for m in parser.feed(piece).unwrap() {
+                d.on_event(&eventstream::to_sse(&m), &mut out).unwrap();
+            }
+        }
+        parser.finish().unwrap();
+        let turn = d.finish().unwrap();
+        assert_eq!(out, direct_out);
+        assert_eq!(turn, direct);
+        assert_eq!(turn.stop, Stop::ToolUse);
+        assert_eq!(
+            turn.message.native.as_ref().unwrap().value[0]["signature"],
+            "sig123"
+        );
+        // An error event inside a chunk is the Anthropic stream's error.
+        let err = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
+        let chunk = sse::Event {
+            event: "chunk".into(),
+            data: json!({"bytes": crate::crypto::b64_encode(err.to_string().as_bytes())})
+                .to_string(),
+        };
+        let e = super::super::bedrock::InvokeStream::new("m")
+            .on_event(&chunk, &mut Vec::new())
+            .unwrap_err();
+        assert!(e.retryable);
+        assert_eq!(e.message, "Overloaded");
+    }
+
+    #[test]
+    fn vertex_raw_body_names_the_model_in_the_address() {
+        let mut p = provider();
+        p.route = super::super::Route::VertexRawPredict;
+        p.base_url = "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/anthropic".into();
+        let (body, headers, url) = {
+            let r = request(
+                &p,
+                &ChatRequest {
+                    model: "claude-opus-5-5",
+                    system: "sys",
+                    messages: &[Message::user("q")],
+                    tools: &[],
+                    max_output: 100,
+                    effort: None,
+                },
+            );
+            (
+                serde_json::from_slice::<Value>(&r.body).unwrap(),
+                r.headers,
+                r.url,
+            )
+        };
+        assert_eq!(
+            url,
+            "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
+        );
+        assert!(body.get("model").is_none());
+        assert_eq!(body["anthropic_version"], VERSION);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["cache_control"]["type"], "ephemeral");
+        assert!(body.get("fallbacks").is_none());
+        assert!(
+            !headers
+                .iter()
+                .any(|(k, _)| k == "anthropic-version" || k == "anthropic-beta")
+        );
+        // Older models take the older version; an `@date` id is labelled.
+        for (model, version, tail) in [
+            (
+                "claude-sonnet-4-6",
+                VERTEX_VERSION,
+                "/models/claude-sonnet-4-6:streamRawPredict",
+            ),
+            (
+                "claude-haiku-4-5@20251001",
+                VERTEX_VERSION,
+                "/models/claude-haiku-4-5%4020251001:streamRawPredict",
+            ),
+            (
+                "claude-opus-4-7",
+                VERSION,
+                "/models/claude-opus-4-7:streamRawPredict",
+            ),
+        ] {
+            let r = request(
+                &p,
+                &ChatRequest {
+                    model,
+                    system: "",
+                    messages: &[Message::user("q")],
+                    tools: &[],
+                    max_output: 100,
+                    effort: None,
+                },
+            );
+            let b: Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(b["anthropic_version"], version, "{model}");
+            assert!(r.url.ends_with(tail), "{model}: {}", r.url);
+        }
+        // Its answer is Server-Sent Events, read by the Anthropic decoder.
+        assert_eq!(super::super::framing(&p), crate::client::Framing::Sse);
+    }
+
+    #[test]
     fn errors_in_the_stream_say_whether_to_retry() {
         let mut s = Stream::new("m");
         let e = sse::Event {
@@ -1181,6 +1501,54 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         assert!(body.get("fallbacks").is_none());
         assert_eq!(types(&body["messages"][1]["content"]), ["text", "text"]);
         assert_eq!(body["messages"][1]["content"][1]["text"], " answer.");
+    }
+
+    #[test]
+    fn cloud_routes_never_carry_server_fallbacks() {
+        // The route alone decides: a Bedrock or Google Cloud route behind an
+        // address that names api.anthropic.com (a gateway, say) still sends
+        // neither `fallbacks` nor the beta, both of which the clouds list as
+        // not supported, and leaves the `fallback` block out of the turn.
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                text(0, "The first"),
+                fallback(1, "claude-opus-5-5", "claude-sonnet-5-6"),
+                text(2, " answer."),
+                end(&json!({"stop_reason": "end_turn"})),
+            ],
+        );
+        let history = vec![
+            Message::user("q"),
+            turn.message.clone(),
+            Message::user("and then?"),
+        ];
+        let plain = vec![Message::user("q")];
+        for route in [
+            super::super::Route::BedrockInvoke,
+            super::super::Route::VertexRawPredict,
+        ] {
+            let mut p = provider();
+            p.route = route;
+            p.base_url = "https://api.anthropic.com/cloud-gateway".into();
+            for model in ["claude-opus-5-5", "global.anthropic.claude-opus-5-5"] {
+                assert!(fallbacks(model), "{model} takes fallbacks on the API");
+                assert!(!server_fallbacks(&p, model), "{route:?} {model}");
+                for msgs in [&plain, &history] {
+                    let (body, headers) = ask(&p, model, msgs);
+                    assert!(body.get("fallbacks").is_none(), "{route:?} {model}");
+                    assert!(body.get("anthropic_beta").is_none(), "{route:?} {model}");
+                    assert_eq!(beta(&headers), None, "{route:?} {model}");
+                }
+                let (body, _) = ask(&p, model, &history);
+                assert_eq!(
+                    types(&body["messages"][1]["content"]),
+                    ["text", "text"],
+                    "{route:?} {model}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -305,6 +305,22 @@ fn turn_gemini(text: &str, calls: &[(&str, &str, Value)]) -> String {
     )
 }
 
+/// The wire formats these tests script: server-sent events from a provider
+/// with a key. Bedrock Converse arrives as an AWS event stream and is signed
+/// for AWS; its turns and its parallel tool calls are tested in ai-core
+/// (`providers::bedrock`), not through a scripted provider here.
+const SCRIPTED_KINDS: [Kind; 4] = [
+    Kind::Anthropic,
+    Kind::OpenAiResponses,
+    Kind::OpenAiChat,
+    Kind::Gemini,
+];
+
+/// For the arm of a wire format these tests do not script.
+fn not_scripted_here(kind: Kind) -> ! {
+    panic!("{kind:?} is not scripted in these tests (see SCRIPTED_KINDS)")
+}
+
 /// A turn in the wire format of `kind`.
 fn turn_in(kind: Kind, text: &str, calls: &[(&str, &str, Value)]) -> String {
     match kind {
@@ -330,6 +346,7 @@ fn turn_in(kind: Kind, text: &str, calls: &[(&str, &str, Value)]) -> String {
         Kind::OpenAiResponses => turn_responses(text, calls),
         Kind::OpenAiChat => turn_chat(text, calls),
         Kind::Gemini => turn_gemini(text, calls),
+        Kind::BedrockConverse => not_scripted_here(kind),
     }
 }
 
@@ -1120,6 +1137,7 @@ fn results_sent(kind: Kind, body: &Value) -> Vec<(String, String)> {
                 (s(&r["name"]), s(&r["response"]["result"]))
             })
             .collect(),
+        Kind::BedrockConverse => not_scripted_here(kind),
     }
 }
 
@@ -1129,7 +1147,7 @@ fn parallel_calls_from_every_wire_format_come_back_in_order() {
         ("call_a", "find", json!({"text": "the table"})),
         ("call_b", "describe", json!({"name": "Path_10"})),
     ];
-    for kind in Kind::ALL {
+    for kind in SCRIPTED_KINDS {
         // GIVEN a provider of this kind whose first answer calls two tools.
         let (ai, p) = setup_kind(kind);
         let t = Scripted::ok(vec![
@@ -1253,6 +1271,7 @@ fn parallel_calls_from_every_wire_format_come_back_in_order() {
                 assert_eq!(m[1]["id"], "call_a");
                 assert_eq!(m[2]["id"], "call_b");
             }
+            Kind::BedrockConverse => not_scripted_here(kind),
         }
         let url = t.urls.lock().unwrap()[1].clone();
         let tail = match kind {
@@ -1260,6 +1279,7 @@ fn parallel_calls_from_every_wire_format_come_back_in_order() {
             Kind::OpenAiResponses => "/v1/responses",
             Kind::OpenAiChat => "/v1/chat/completions",
             Kind::Gemini => ":streamGenerateContent?alt=sse",
+            Kind::BedrockConverse => not_scripted_here(kind),
         };
         assert!(url.ends_with(tail), "{kind:?}: {url}");
     }

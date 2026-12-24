@@ -1283,11 +1283,17 @@ mod tests {
                     .iter()
                     .any(|e| matches!(e, Event::Text(s) if s == "Hi"))
             );
-            // Every provider so far streams Server-Sent Events.
+            // Amazon Bedrock's presets answer in the event stream, every
+            // other one in Server-Sent Events.
             for preset in crate::providers::presets() {
+                let bedrock = preset.provider.id.starts_with("bedrock-");
                 assert_eq!(
                     crate::providers::framing(&preset.provider),
-                    Framing::Sse,
+                    if bedrock {
+                        Framing::EventStream
+                    } else {
+                        Framing::Sse
+                    },
                     "{}",
                     preset.title
                 );

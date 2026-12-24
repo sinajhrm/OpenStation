@@ -5,8 +5,12 @@
 //! llama.cpp, vLLM, OpenRouter, LiteLLM, Mistral, xAI, DeepSeek and Groq
 //! speak) and Google Gemini. Each turns a [`ChatRequest`] into an HTTP
 //! request and the streamed answer back into [`Event`]s and a [`Turn`].
+//! A fifth, Amazon Bedrock's Converse ([`bedrock`]), reaches every model on
+//! Bedrock; Claude on Bedrock and on Google Cloud takes the Anthropic body
+//! on another [`Route`].
 
 pub mod anthropic;
+pub mod bedrock;
 pub mod gemini;
 pub mod openai_chat;
 pub mod openai_responses;
@@ -28,15 +32,19 @@ pub enum Kind {
     OpenAiChat,
     /// Google Gemini (`:streamGenerateContent`).
     Gemini,
+    /// Amazon Bedrock Converse (`/model/{id}/converse-stream`), answered
+    /// in the AWS binary event stream; every model on Bedrock.
+    BedrockConverse,
 }
 
 impl Kind {
     /// Every format.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Anthropic,
         Self::OpenAiResponses,
         Self::OpenAiChat,
         Self::Gemini,
+        Self::BedrockConverse,
     ];
 
     /// Its name in settings.
@@ -47,6 +55,7 @@ impl Kind {
             Self::OpenAiResponses => "openai-responses",
             Self::OpenAiChat => "openai-chat",
             Self::Gemini => "gemini",
+            Self::BedrockConverse => "bedrock-converse",
         }
     }
 
@@ -57,6 +66,111 @@ impl Kind {
             .into_iter()
             .find(|k| k.id().eq_ignore_ascii_case(id.trim()))
     }
+}
+
+/// How a wire format reaches its model. Only the Anthropic format has more
+/// than one way (the body Anthropic documents for each cloud, see
+/// [`anthropic::Surface`]); every other format takes its own path whatever
+/// the route says. The route is stored with the provider, never guessed
+/// from the address: a company gateway or a private endpoint has a host
+/// name of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Route {
+    /// The format's own path on the base address (also Claude in Microsoft
+    /// Foundry, Azure OpenAI and Gemini on Google Cloud).
+    #[default]
+    Standard,
+    /// Claude on Amazon Bedrock: the Anthropic body to
+    /// `{base}/model/{id}/invoke-with-response-stream`, answered in the AWS
+    /// binary event stream.
+    BedrockInvoke,
+    /// Claude on Google Cloud (Google managed): the Anthropic body to
+    /// `{base}/models/{id}:streamRawPredict`, answered in Server-Sent
+    /// Events.
+    VertexRawPredict,
+}
+
+impl Route {
+    /// Every route.
+    pub const ALL: [Self; 3] = [Self::Standard, Self::BedrockInvoke, Self::VertexRawPredict];
+
+    /// Its name in settings.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::BedrockInvoke => "bedrock-invoke",
+            Self::VertexRawPredict => "vertex",
+        }
+    }
+
+    /// The route a name means.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|r| r.id().eq_ignore_ascii_case(id.trim()))
+    }
+}
+
+/// The prefixes of an Amazon Bedrock inference profile id: "a prefix, a
+/// period, and the base model ID" (Anthropic's Bedrock page; `global.`,
+/// `us.`, `eu.`, `jp.`, `au.` in its model table, `apac.` and `us-gov.` as
+/// the brief lists them).
+const REGION_PREFIXES: [&str; 7] = ["global.", "us.", "eu.", "jp.", "au.", "apac.", "us-gov."];
+
+/// The model a cloud's model id names, as Anthropic's own API spells it, so
+/// that the thinking fields, the server-side fallback list and the price
+/// table can be read for it. Lower case, with these taken off in this
+/// order: an ARN up to its last `/` (`arn:aws:bedrock:…:inference-profile/`
+/// or `…:foundation-model/`), one inference-profile region prefix
+/// (`global.`, `us.`, …), `anthropic.`, a trailing `-v1:0` or `-v1`, and a
+/// Google Cloud version `@yyyymmdd`. A date written with a hyphen stays.
+///
+/// `global.anthropic.claude-opus-5-5` and `claude-opus-5-5@20260101` are
+/// `claude-opus-5-5`; `us.anthropic.claude-haiku-4-5-20251001-v1:0` is
+/// `claude-haiku-4-5-20251001`. A name that is none of these comes back
+/// lower-cased only (a Foundry deployment's own name tells nothing).
+#[must_use]
+pub fn base_model(id: &str) -> String {
+    let mut m = id.trim().to_ascii_lowercase();
+    if m.starts_with("arn:")
+        && let Some(i) = m.rfind('/')
+    {
+        m = m[i + 1..].to_owned();
+    }
+    if let Some(rest) = REGION_PREFIXES.iter().find_map(|p| m.strip_prefix(p)) {
+        m = rest.to_owned();
+    }
+    if let Some(rest) = m.strip_prefix("anthropic.") {
+        m = rest.to_owned();
+    }
+    for suffix in ["-v1:0", "-v1"] {
+        if let Some(rest) = m.strip_suffix(suffix) {
+            m = rest.to_owned();
+            break;
+        }
+    }
+    if let Some((name, date)) = m.split_once('@')
+        && date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+    {
+        m = name.to_owned();
+    }
+    m
+}
+
+/// A path segment made from a model id, as an AWS or Google URI label is
+/// sent: every byte outside RFC 3986's unreserved characters (`A`-`Z`,
+/// `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~`) as `%XX` in upper-case hex (Smithy
+/// HTTP bindings: "Characters not defined as unreserved by RFC 3986 section
+/// 2.3 MUST be percent-encoded"). `…-v1:0` goes as `…-v1%3A0`, an ARN's `/`
+/// as `%2F`. Every model id in a Bedrock or Google address goes through
+/// here: the request is signed as it is written, and a raw character that
+/// the HTTP library escaped after the signature would break it.
+#[must_use]
+pub(crate) fn label(s: &str) -> String {
+    crate::auth::sigv4::uri_encode(s.as_bytes(), false)
 }
 
 /// Where a key goes in a request.
@@ -474,6 +588,9 @@ pub struct Provider {
     /// The models tried, in order, when this one cannot answer (at most
     /// [`MAX_FALLBACKS`]; empty: none).
     pub fallbacks: Vec<FallbackTarget>,
+    /// How the wire format reaches the model (the Anthropic format on
+    /// Amazon Bedrock or Google Cloud; [`Route::Standard`] otherwise).
+    pub route: Route,
 }
 
 impl Provider {
@@ -484,10 +601,12 @@ impl Provider {
         crate::http::Url::parse(&self.base_url).is_ok_and(|u| u.is_local())
     }
 
-    /// As JSON (no secrets: keys live in the OS store).
+    /// As JSON (no secrets: keys live in the OS store). `route` is written
+    /// only when it is not [`Route::Standard`], so the settings of every
+    /// other provider read as before.
     #[must_use]
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "id": self.id,
             "kind": self.kind.id(),
             "base_url": self.base_url,
@@ -499,13 +618,25 @@ impl Provider {
             "context_window": self.context_window,
             "compact_tools": self.compact_tools,
             "fallbacks": self.fallbacks.iter().map(FallbackTarget::to_json).collect::<Vec<_>>(),
-        })
+        });
+        if self.route != Route::Standard {
+            v["route"] = json!(self.route.id());
+        }
+        v
     }
 
-    /// A provider saved with [`Provider::to_json`].
+    /// A provider saved with [`Provider::to_json`]. A missing `route` is
+    /// [`Route::Standard`] (files written before routes existed); a route
+    /// this version does not know makes the provider unreadable, as an
+    /// unknown `kind` does: sending its body down another route would only
+    /// fail at the provider.
     #[must_use]
     pub fn from_json(v: &Value) -> Option<Self> {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        let route = match v.get("route") {
+            None | Some(Value::Null) => Route::Standard,
+            Some(r) => Route::from_id(r.as_str()?)?,
+        };
         Some(Self {
             id: s("id")?,
             kind: Kind::from_id(&s("kind")?)?,
@@ -548,6 +679,7 @@ impl Provider {
                         .collect()
                 })
                 .unwrap_or_default(),
+            route,
         })
     }
 }
@@ -586,8 +718,26 @@ fn preset(
             context_window: None,
             compact_tools: false,
             fallbacks: Vec::new(),
+            route: Route::Standard,
         },
         note,
+    }
+}
+
+/// A preset whose provider takes `route`.
+fn on_route(route: Route, mut p: Preset) -> Preset {
+    p.provider.route = route;
+    p
+}
+
+/// AWS Signature Version 4 for Amazon Bedrock (signing name `bedrock`, the
+/// `signingName` of botocore's `bedrock-runtime` service description) with
+/// the keys of the environment or the default profile.
+fn aws_default(region: &str) -> Auth {
+    Auth::AwsSigV4 {
+        source: AwsSource::Default,
+        region: region.to_owned(),
+        service: "bedrock".to_owned(),
     }
 }
 
@@ -694,6 +844,44 @@ pub fn presets() -> Vec<Preset> {
             Auth::StoredKey(KeyPlace::XApiKey),
             "Your resource's name in the address in place of my-resource, and the Claude deployment's name as the model; a key of the resource, or the Azure CLI's sign-in (az login).",
         ),
+        // Amazon Bedrock (decisions.md, M8 stage 3, package M8-3b-4). The
+        // addresses and the sign-in hold an example region, `us-east-1`,
+        // which the user replaces (`bedrock::runtime_base_url` builds the
+        // address). The model ids are the ones Anthropic's and AWS's pages
+        // show; the user may type any other.
+        on_route(
+            Route::BedrockInvoke,
+            preset(
+                "Claude on Amazon Bedrock (AWS sign-in)",
+                "bedrock-claude",
+                Kind::Anthropic,
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+                "global.anthropic.claude-opus-5-5",
+                aws_default("us-east-1"),
+                "Your AWS region in place of us-east-1, in the address and in the sign-in; the AWS keys come from the environment or the AWS profile (AWS_PROFILE, else default). Pass the inference profile id as the model (global.anthropic..., us.anthropic...).",
+            ),
+        ),
+        on_route(
+            Route::BedrockInvoke,
+            preset(
+                "Claude on Amazon Bedrock, API key",
+                "bedrock-claude-key",
+                Kind::Anthropic,
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+                "global.anthropic.claude-opus-5-5",
+                Auth::StoredKey(KeyPlace::Bearer),
+                "Your AWS region in the address in place of us-east-1, and an Amazon Bedrock API key (or the sign-in env:AWS_BEARER_TOKEN_BEDROCK for the key in that variable).",
+            ),
+        ),
+        preset(
+            "Amazon Bedrock, any model (Converse)",
+            "bedrock-converse",
+            Kind::BedrockConverse,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            "us.anthropic.claude-sonnet-4-6",
+            aws_default("us-east-1"),
+            "Your AWS region in place of us-east-1, in the address and in the sign-in, and any Bedrock model id or inference profile; the AWS keys come from the environment or the AWS profile (AWS_PROFILE, else default).",
+        ),
     ];
     for p in &mut v {
         if p.provider.is_local() {
@@ -743,8 +931,15 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         Kind::OpenAiResponses => openai_responses::request(p, req),
         Kind::OpenAiChat => openai_chat::request(p, req),
         Kind::Gemini => gemini::request(p, req),
+        Kind::BedrockConverse => bedrock::request(p, req),
     };
+    // InvokeModel reads betas from the body, not from a header (Anthropic's
+    // Bedrock page): `anthropic::request` has put them there.
+    let betas_in_body = anthropic::Surface::of(p) == anthropic::Surface::BedrockInvoke;
     for (k, v) in &p.headers {
+        if betas_in_body && k.trim().eq_ignore_ascii_case("anthropic-beta") {
+            continue;
+        }
         r = r.header(k, v);
     }
     r
@@ -754,21 +949,32 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
 #[must_use]
 pub fn decoder(p: &Provider) -> Box<dyn Decoder> {
     match p.kind {
-        Kind::Anthropic => Box::new(anthropic::Stream::new(&p.model)),
+        Kind::Anthropic => match anthropic::Surface::of(p) {
+            anthropic::Surface::BedrockInvoke => Box::new(bedrock::InvokeStream::new(&p.model)),
+            anthropic::Surface::Direct | anthropic::Surface::VertexRaw => {
+                Box::new(anthropic::Stream::new(&p.model))
+            }
+        },
         Kind::OpenAiResponses => Box::new(openai_responses::Stream::new(&p.model)),
         Kind::OpenAiChat => Box::new(openai_chat::Stream::new(&p.model)),
         Kind::Gemini => Box::new(gemini::Stream::new(&p.model)),
+        Kind::BedrockConverse => Box::new(bedrock::ConverseStream::new(&p.model)),
     }
 }
 
-/// How this provider frames its streamed answers. Every wire format so far
-/// streams Server-Sent Events. Amazon Bedrock's routes, when they come,
-/// answer in the AWS binary event stream and choose
-/// [`crate::client::Framing::EventStream`] here (docs/decisions.md,
-/// package M8-3b-3).
+/// How this provider frames its streamed answers: Amazon Bedrock's routes
+/// (Converse, and Claude through InvokeModel) answer in the AWS binary
+/// event stream ("For streaming, the content type in the response is
+/// always set to `application/vnd.amazon.eventstream`", AWS's
+/// InvokeModelWithResponseStream reference); every other format and route
+/// streams Server-Sent Events.
 #[must_use]
 pub fn framing(p: &Provider) -> crate::client::Framing {
     match p.kind {
+        Kind::BedrockConverse => crate::client::Framing::EventStream,
+        Kind::Anthropic if anthropic::Surface::of(p) == anthropic::Surface::BedrockInvoke => {
+            crate::client::Framing::EventStream
+        }
         Kind::Anthropic | Kind::OpenAiResponses | Kind::OpenAiChat | Kind::Gemini => {
             crate::client::Framing::Sse
         }
@@ -1028,6 +1234,158 @@ mod tests {
             Provider::from_json(&v).unwrap().auth,
             Auth::OAuth(ref o) if o.profile == Profile::Entra { tenant: "common".to_owned() }
         ));
+    }
+
+    #[test]
+    fn base_model_strips_prefixes() {
+        for (id, base) in [
+            ("global.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+            ("us.anthropic.claude-sonnet-4-6", "claude-sonnet-4-6"),
+            ("eu.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+            ("jp.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+            ("au.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+            ("apac.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+            ("us-gov.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+            ("anthropic.claude-opus-5-6", "claude-opus-5-6"),
+            ("anthropic.claude-opus-4-6-v1", "claude-opus-4-6"),
+            (
+                "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "claude-haiku-4-5-20251001",
+            ),
+            (
+                "arn:aws:bedrock:us-east-1:111122223333:inference-profile/us.anthropic.claude-opus-5-6",
+                "claude-opus-5-6",
+            ),
+            (
+                "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0",
+                "claude-haiku-4-5-20251001",
+            ),
+            ("claude-haiku-4-5@20251001", "claude-haiku-4-5"),
+            // The hyphen-dated form, Anthropic's own ids and anything else
+            // stay as they are (lower case).
+            ("claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"),
+            ("Claude-Opus-5-5", "claude-opus-5-5"),
+            ("my-deployment", "my-deployment"),
+            ("us.amazon.nova-pro-v1:0", "amazon.nova-pro"),
+            ("openrouter/auto", "openrouter/auto"),
+            ("model@latest", "model@latest"),
+        ] {
+            assert_eq!(base_model(id), base, "{id}");
+        }
+    }
+
+    #[test]
+    fn model_ids_with_colons_and_arns_are_labelled() {
+        assert_eq!(
+            label("anthropic.claude-haiku-4-5-20251001-v1:0"),
+            "anthropic.claude-haiku-4-5-20251001-v1%3A0"
+        );
+        assert_eq!(
+            label(
+                "arn:aws:bedrock:us-east-1:111122223333:inference-profile/us.anthropic.claude-opus-5-6"
+            ),
+            "arn%3Aaws%3Abedrock%3Aus-east-1%3A111122223333%3Ainference-profile%2Fus.anthropic.claude-opus-5-6"
+        );
+        assert_eq!(label("a b~c_d.e-f"), "a%20b~c_d.e-f");
+        assert_eq!(
+            label("claude-haiku-4-5@20251001"),
+            "claude-haiku-4-5%4020251001"
+        );
+        // Every byte of a non-ASCII character, in upper-case hex.
+        assert_eq!(label("\u{1234}"), "%E1%88%B4");
+        // In the address a Converse request goes to.
+        let mut p = presets()
+            .into_iter()
+            .find(|x| x.provider.id == "bedrock-converse")
+            .unwrap()
+            .provider;
+        p.model = "us.anthropic.claude-haiku-4-5-20251001-v1:0".into();
+        let r = request(
+            &p,
+            &ChatRequest {
+                model: &p.model,
+                system: "",
+                messages: &[],
+                tools: &[],
+                max_output: 1,
+                effort: None,
+            },
+        );
+        assert!(
+            r.url
+                .ends_with("/model/us.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse-stream"),
+            "{}",
+            r.url
+        );
+        assert!(crate::http::Url::parse(&r.url).is_ok());
+    }
+
+    #[test]
+    fn routes_round_trip_and_pick_the_framing_and_decoder() {
+        use crate::client::Framing;
+        let all = presets();
+        let by_id = |id: &str| {
+            all.iter()
+                .find(|x| x.provider.id == id)
+                .unwrap()
+                .provider
+                .clone()
+        };
+        // The new presets come after the ten that were there, in order.
+        let ids: Vec<&str> = all.iter().map(|x| x.provider.id.as_str()).collect();
+        assert_eq!(
+            ids[10..],
+            ["bedrock-claude", "bedrock-claude-key", "bedrock-converse"]
+        );
+        assert_eq!(ids[0], "anthropic");
+        let invoke = by_id("bedrock-claude");
+        let key = by_id("bedrock-claude-key");
+        let converse = by_id("bedrock-converse");
+        assert_eq!(invoke.route, Route::BedrockInvoke);
+        assert_eq!(key.route, Route::BedrockInvoke);
+        assert_eq!(key.auth, Auth::StoredKey(KeyPlace::Bearer));
+        assert_eq!(converse.route, Route::Standard);
+        assert_eq!(framing(&invoke), Framing::EventStream);
+        assert_eq!(framing(&converse), Framing::EventStream);
+        assert_eq!(framing(&by_id("anthropic")), Framing::Sse);
+        assert_eq!(framing(&by_id("foundry-claude")), Framing::Sse);
+        // A route on another format changes nothing.
+        let mut chat = by_id("openrouter");
+        chat.route = Route::BedrockInvoke;
+        assert_eq!(framing(&chat), Framing::Sse);
+        assert_eq!(anthropic::Surface::of(&chat), anthropic::Surface::Direct);
+        // Saved: the route only when it is not the standard one.
+        let v = invoke.to_json();
+        assert_eq!(v["route"], "bedrock-invoke");
+        assert_eq!(Provider::from_json(&v).unwrap(), invoke);
+        assert!(converse.to_json().get("route").is_none());
+        assert_eq!(converse.to_json()["kind"], "bedrock-converse");
+        assert_eq!(Provider::from_json(&converse.to_json()).unwrap(), converse);
+        let mut vertex = by_id("anthropic");
+        vertex.route = Route::VertexRawPredict;
+        assert_eq!(vertex.to_json()["route"], "vertex");
+        assert_eq!(Provider::from_json(&vertex.to_json()).unwrap(), vertex);
+        // Files written before routes existed: standard. A route this
+        // version does not know: unreadable, like an unknown kind.
+        let mut old = invoke.to_json();
+        old.as_object_mut().unwrap().remove("route");
+        assert_eq!(Provider::from_json(&old).unwrap().route, Route::Standard);
+        let mut later = invoke.to_json();
+        later["route"] = json!("someday");
+        assert!(Provider::from_json(&later).is_none());
+        later["route"] = json!(3);
+        assert!(Provider::from_json(&later).is_none());
+        assert_eq!(
+            Kind::from_id("Bedrock-Converse"),
+            Some(Kind::BedrockConverse)
+        );
+        assert_eq!(Route::from_id(" Vertex "), Some(Route::VertexRawPredict));
+        for r in Route::ALL {
+            assert_eq!(Route::from_id(r.id()), Some(r));
+        }
+        for k in Kind::ALL {
+            assert_eq!(Kind::from_id(k.id()), Some(k));
+        }
     }
 
     #[test]

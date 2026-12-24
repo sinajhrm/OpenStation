@@ -251,6 +251,15 @@ impl PriceTable {
                     .iter()
                     .find(|e| lower.rsplit('/').next() == Some(e.id.as_str()))
             })
+            .or_else(|| {
+                // A cloud's id for the model (Amazon Bedrock's
+                // `global.anthropic.claude-opus-5-5`, Google Cloud's
+                // `…@date`).
+                let base = crate::providers::base_model(&lower);
+                self.entries
+                    .iter()
+                    .find(|e| e.id.eq_ignore_ascii_case(&base))
+            })
             .cloned()
     }
 
@@ -821,6 +830,16 @@ mod tests {
         );
         assert!((mine.lookup("claude-opus-5-5").unwrap().price.unwrap().input - 3.0).abs() < 1e-12);
         assert_eq!(mine.lookup("local-llm").unwrap().context, 32_768);
+        // A cloud's id finds the model it names.
+        for cloud in [
+            "global.anthropic.claude-opus-5-5",
+            "us.anthropic.claude-opus-5-5",
+            "arn:aws:bedrock:us-east-1:111122223333:inference-profile/eu.anthropic.claude-opus-5-5",
+            "claude-opus-5-5@20260101",
+        ] {
+            assert_eq!(t.lookup(cloud).unwrap().id, "claude-opus-5-5", "{cloud}");
+        }
+        assert!(t.lookup("us.amazon.nova-pro-v1:0").is_none());
         // 2026-12-21 is day 20808 since 1970.
         assert_eq!(month_of(20_808), (2026, 12));
         assert_eq!(month_of(0), (1970, 1));

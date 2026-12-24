@@ -154,6 +154,56 @@ fn stop_ends_a_stream() {
     assert!(matches!(e, HttpError::Io(_)), "{e:?}");
 }
 
+/// A signed AWS request is signed over the path as written (a model id's
+/// `:` as `%3A`), so the server must receive that path byte for byte:
+/// WinHTTP escapes no `%` by default ("By default, all unsafe characters
+/// except the percent symbol are converted to an escape sequence",
+/// `WinHttpOpenRequest`). The host line carries the port, which the
+/// signature covers too. A server on this computer; no internet needed.
+#[test]
+fn encoded_path_reaches_the_server_unchanged() {
+    let (port, h) = serve(200, vec!["ok"], Duration::ZERO);
+    let p = ai_core::Provider {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "a.b-v1:0".into(),
+        ..ai_core::providers::presets()
+            .into_iter()
+            .find(|x| x.provider.id == "bedrock-converse")
+            .unwrap()
+            .provider
+    };
+    let req = ai_core::providers::request(
+        &p,
+        &ai_core::ChatRequest {
+            model: &p.model,
+            system: "",
+            messages: &[ai_core::Message::user("q")],
+            tools: &[],
+            max_output: 1,
+            effort: None,
+        },
+    );
+    assert!(
+        req.url.ends_with("/model/a.b-v1%3A0/converse-stream"),
+        "{}",
+        req.url
+    );
+    let head = ai_core::http::system()
+        .send(&req, &mut |_| true, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(head.status, 200);
+    let seen = h.join().unwrap();
+    assert!(
+        seen.starts_with("POST /model/a.b-v1%3A0/converse-stream HTTP/1.1\r\n"),
+        "{seen}"
+    );
+    let host = seen
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("host:"))
+        .unwrap();
+    assert_eq!(host[5..].trim(), format!("127.0.0.1:{port}"));
+}
+
 /// HTTPS through the system (certificates, proxy): one request with no
 /// key and no data to a provider's public API, which must refuse it with
 /// 401. Only with OPENSTATION_TEST_NETWORK=1 (ordinary runs stay offline).

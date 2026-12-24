@@ -110,7 +110,8 @@ pub(super) fn provider_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, A
         }
         None => {
             let kind = Kind::from_id(a.need("kind")?).ok_or_else(|| {
-                ApiError::new("kind= is anthropic, openai-responses, openai-chat or gemini")
+                let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
+                ApiError::new(format!("kind= is one of: {}", kinds.join(", ")))
             })?;
             Provider {
                 id: a.need("id")?.to_owned(),
@@ -124,6 +125,9 @@ pub(super) fn provider_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, A
                 context_window: None,
                 compact_tools: false,
                 fallbacks: Vec::new(),
+                // A provider added by kind speaks to the kind's own
+                // address; the cloud routes come with their presets.
+                route: ai_core::providers::Route::Standard,
             }
         }
     };

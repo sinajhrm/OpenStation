@@ -165,6 +165,9 @@ pub fn rate_limits(kind: providers::Kind, head: &crate::http::HttpHead) -> Optio
         // ASSUMPTION: A6 of docs/plan/m8-s2.md (Gemini documents no
         // rate-limit headers on the pages read).
         providers::Kind::Gemini => return None,
+        // ASSUMPTION: AWS's Converse pages read for the M8 stage 3 brief
+        // name no rate-limit headers (docs/decisions.md, package M8-3b-4).
+        providers::Kind::BedrockConverse => return None,
     };
     (found != RateLimits::default()).then_some(found)
 }
@@ -2454,6 +2457,137 @@ mod tests {
         );
         assert_eq!(reason, None);
         assert_eq!(sent, 1);
+    }
+
+    /// Claude on Amazon Bedrock with an API key: the first provider whose
+    /// answers arrive as an event stream.
+    fn bedrock(store: &MemoryStore) -> Provider {
+        let p = crate::providers::presets()
+            .into_iter()
+            .map(|p| p.provider)
+            .find(|p| p.id == "bedrock-claude-key")
+            .unwrap();
+        store
+            .set(&crate::secrets::key_name(&p.id), "bedrock-key")
+            .unwrap();
+        p
+    }
+
+    /// The answer "Hi" as Bedrock streams it for Claude: each event of the
+    /// Anthropic stream as base64 in a `chunk` message.
+    fn hi_from_bedrock() -> Vec<Vec<u8>> {
+        use crate::eventstream::{Value, encode};
+        [
+            r#"{"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]
+        .iter()
+        .map(|event| {
+            let payload =
+                serde_json::json!({"bytes": crate::crypto::b64_encode(event.as_bytes())});
+            encode(
+                &[
+                    (":message-type", Value::Str("event".into())),
+                    (":event-type", Value::Str("chunk".into())),
+                    (":content-type", Value::Str("application/json".into())),
+                ],
+                payload.to_string().as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect()
+    }
+
+    /// One chained turn against binary answers: the result, the events
+    /// and how many requests were sent.
+    fn chain_of_bytes(
+        chain: &[Provider],
+        answers: Vec<(u16, Vec<u8>)>,
+        store: &MemoryStore,
+    ) -> (Result<Turn, TurnError>, Vec<Event>, usize) {
+        let t = Binary(Mutex::new(answers), Mutex::new(0));
+        let helpers = Helpers::default();
+        let c = Client {
+            transport: &t,
+            secrets: store,
+            helpers: &helpers,
+            env: &MapEnv::empty(),
+        };
+        let msgs = [Message::user("hi")];
+        let mut events = Vec::new();
+        let r = c.turn_chain(
+            chain,
+            &ChatRequest {
+                model: chain.first().map_or("", |p| p.model.as_str()),
+                system: "",
+                messages: &msgs,
+                tools: &[],
+                max_output: 100,
+                effort: None,
+            },
+            &AtomicBool::new(false),
+            &mut |e| events.push(e),
+        );
+        let sent = *t.1.lock().unwrap();
+        (r, events, sent)
+    }
+
+    #[test]
+    fn an_event_stream_entry_of_a_chain_falls_back_only_before_any_word() {
+        no_backoff();
+        let store = MemoryStore::default();
+        let primary = bedrock(&store);
+        assert_eq!(providers::framing(&primary), Framing::EventStream);
+        let fallback = anthropic(&store);
+        assert_eq!(providers::framing(&fallback), Framing::Sse);
+        let whole = || hi_from_bedrock().concat();
+        let sse = || OK.as_bytes().to_vec();
+        // The primary answers whole: read as an event stream, no switch.
+        let (r, events, sent) = chain_of_bytes(
+            &[primary.clone(), fallback.clone()],
+            vec![(200, whole())],
+            &store,
+        );
+        assert_eq!(r.unwrap().message.text(), "Hi");
+        assert_eq!(sent, 1);
+        assert!(switches(&events).is_empty(), "{events:?}");
+        // Its stream is damaged at the first message, on the first try and
+        // every retry: nothing was shown, so the next entry is asked, and
+        // that one is read as server-sent events.
+        let mut damaged = whole();
+        damaged[20] ^= 0x10;
+        let mut answers = vec![(200, damaged); 5];
+        answers.push((200, sse()));
+        let (r, events, sent) =
+            chain_of_bytes(&[primary.clone(), fallback.clone()], answers, &store);
+        assert_eq!(r.unwrap().message.text(), "Hi");
+        assert_eq!(sent, 6);
+        let switched = switches(&events);
+        assert_eq!(switched.len(), 1, "{events:?}");
+        assert!(
+            switched[0].0.starts_with("bedrock-claude-key/"),
+            "{switched:?}"
+        );
+        assert!(switched[0].1.starts_with("anthropic/"), "{switched:?}");
+        // Cut off after "Hi" was shown: the turn ends there, and the next
+        // entry is not asked.
+        let parts = hi_from_bedrock();
+        let mut cut = parts[..3].concat();
+        cut.extend(&parts[3][..20]);
+        let (r, events, sent) =
+            chain_of_bytes(&[primary, fallback], vec![(200, cut), (200, sse())], &store);
+        assert!(matches!(r, Err(TurnError::Stream(_))), "{r:?}");
+        assert_eq!(sent, 1);
+        assert!(switches(&events).is_empty(), "{events:?}");
+        let shown = events
+            .iter()
+            .filter(|e| matches!(e, Event::Text(s) if s == "Hi"))
+            .count();
+        assert_eq!(shown, 1, "{events:?}");
     }
 
     #[test]
