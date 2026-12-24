@@ -299,6 +299,20 @@ Ids keep the plan's prefix. Rules shared by every package:
 - Without approval: the same test reads them from a git-ignored `e2e/external/` folder and returns early with a printed reason when absent (no `#[ignore]`). In CI the folder is absent, so the check never runs there. A test that returns early passes silently in the summary line: when the files are absent, progress.md must say the NIST check did not run ([UNVERIFIED]), never quote it as passing; quote the printed "ran on N files" line when it did run.
 - Test `nist_parts_import_without_skips`: no skipped faces, no `forced` notes, every closed shell's mesh watertight, positive volume, `mm_per_unit == 25.4` for ctc_05. Quote face counts and timings (debug and release, local) in progress.md. This is the evidence A35 asks for ("a part exported by a commercial CAD system ... imports watertight, outward"); the "holes at the CAD's coordinates" half needs the drawing PDF values and stays open unless a hole position is read off the NIST PDF and asserted.
 
+### M2-c8 - round faces are refined to the tolerance, not beyond (M; station-model; builds_app no; depends M2-c7; added by the lead 2026-12-23)
+
+- **What M2-c7 found on the real exporter files and did not fix:** torus faces come out far finer than the chord tolerance asks. In `ftc_11` one ring-torus fillet (major radius 30 mm, minor 1.5 mm) becomes 65 842 triangles and takes 4.5 s in a debug build, the other (17.5 / 1.5) 42 050; the four other faces of the part together are 386 triangles. In `ctc_05` the largest torus faces have 12 604 triangles each. A part with a few fillets would import slowly and draw slowly, against the M2 performance box.
+- **Suspected cause (not confirmed; measure first):** a torus face bounded by two loops round the axis is unrolled along a cut line. The two copies of that line are boundary edges, which the refinement never splits, yet they are longer in v than the torus's v step, so the edges next to them split again on each of the refinement passes.
+- **The job:** find the cause by measurement (per pass: how many edges split, and where in the parameter plane), then make the refinement of a face that is unrolled along a cut line stop when the chord tolerance and the normal-deviation rule are met. Look at every surface kind that can be closed in a direction (cylinder, cone, sphere, torus, closed B-spline), not only the torus.
+- **Must hold:**
+  - meshes stay watertight: the two copies of a cut line still match vertex for vertex;
+  - the surface is still followed within the tolerance: for the new samples, the distance from triangle centroids and edge midpoints to the true surface is asserted, not assumed;
+  - every existing sample's triangle count is listed before and after; a count that changes for a face that was not over-refined is explained or the change is taken back.
+- **Tests:** a synthetic part with ring-torus fillets of the two NIST sizes (written by the project's own writer, so it runs in CI): triangle count within a stated factor of what a uniform grid at the tolerance needs, deviation within the tolerance, watertight; the same for a closed cylinder band and a sphere zone. The NIST check run locally with the files present, quoting triangles per torus face and the read time before and after (debug and release).
+- **Target:** `ftc_11` reads in under 0.5 s in a debug build on the development PC (other builds may be running: say so), and no torus face of either NIST file has more than a few thousand triangles.
+- **Files:** `crates/station-model/src/step/` (the tessellator and its refinement), `step/sample.rs` (the fillet sample), the tests beside them.
+- **Docs:** changelog (import speed and triangle counts of filleted parts), decisions (the cause and the rule), progress (the before and after numbers).
+
 ### M2-c4 - surfaces of revolution and linear extrusion (S; station-model; builds_app no; depends M2-c3; **optional, last in the lane (D25)**: no public file seen uses them, Fact 30; leaving it out leaves the scope line met)
 
 - Size: about 450 new lines.

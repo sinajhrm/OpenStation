@@ -30,6 +30,7 @@ M2-c2	m2-step	lib	S	1	done	M2-c1	B-spline, polyline and surface-curve edges
 M2-c3	m2-step	lib	L	2	done	M2-c1,M2-c2	B-spline faces in the tessellator
 M2-c5	m2-step	lib	L	3	open	M2-c1,M2-c3	Assembly placements read and applied in station-model
 M2-c7	m2-step	lib	S	4	open	M2-c3,M2-c5	Public NIST exporter files as regression evidence
+M2-c8	m2-step	lib	M	5	open	M2-c7	Round faces are refined to the tolerance, not beyond: torus fillets stop becoming tens of thousands of triangles
 M2-c4	m2-step	lib	S	5	optional	M2-c3,M2-c7	Optional: surfaces of revolution and linear extrusion
 M2-c6	m2-step	app	M	5	open	M2-c3,M2-c5,M2-b3	Station parts per leaf, import as= and import.check, SC-M2-22/23
 M2-d1	m2-robots	lib	S	0	done		Robot catalog in station-model, RobotModel::from_description, IK beyond +-180 degrees
