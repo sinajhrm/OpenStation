@@ -1137,3 +1137,140 @@ fn sc_m8_03_preferences_add_fallback_rows_by_pointer() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-M2-18, the window half: `playback.play` run as the window runs it
+/// (with the window's settings) lets the frame clock advance the run, the
+/// robot following frame by frame; pause holds it; at the end it stops. The
+/// same for a station's run and for an opened backup's.
+#[test]
+fn playback_play_advances_in_the_window() {
+    use openstation_app::program::joints_at;
+
+    let dir = scratch("playback-window");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        // GIVEN a run made as the window makes it: a station's at once, a
+        // backup's on a thread the frames collect.
+        h.run("simulate").unwrap();
+        for _ in 0..600 {
+            if h.app.automation.last_sim.is_some() {
+                break;
+            }
+            h.frames(1);
+        }
+        let sim = h.app.automation.last_sim.clone().unwrap();
+        let cycle = sim.report.cycle_time_s;
+        assert!(cycle > 1.0, "backup {with_backup}: cycle {cycle}");
+        // WHEN rewound: frames go by and nothing advances.
+        h.run("playback.rewind").unwrap();
+        h.frames(5);
+        assert_eq!(h.app.automation.playback.t, 0.0);
+        assert!(!h.app.automation.playback.playing);
+
+        // WHEN played: each of 30 frames advances it by egui's frame time
+        // (1/60 s, which egui keeps as an f32) at rate 1, and the robot has
+        // the run's joints of the time shown.
+        h.run("playback.play rate=1").unwrap();
+        assert!(h.app.automation.playback.playing);
+        h.frames(30);
+        let t = h.app.automation.playback.t;
+        let frame_s = f64::from(1.0_f32 / 60.0);
+        assert!(
+            (t - 30.0 * frame_s).abs() < 1e-9,
+            "backup {with_backup}: t = {t}"
+        );
+        let want = joints_at(&sim.report.trajectory, t).unwrap();
+        let shown = h.app.automation.state.robot.as_ref().unwrap().joints;
+        for (s, w) in shown.iter().zip(&want) {
+            assert!(
+                (s - w).abs() < 1e-12,
+                "backup {with_backup}: {shown:?} != {want:?}"
+            );
+        }
+        // The status bar answers as the command did.
+        assert!(
+            h.status().starts_with("showing the last run at 0.00 s of"),
+            "{}",
+            h.status()
+        );
+
+        // WHEN paused: it holds.
+        h.run("playback.pause").unwrap();
+        h.frames(10);
+        assert_eq!(h.app.automation.playback.t, t);
+        // WHEN played fast: it reaches the end and stops there.
+        h.run(&format!("playback.play rate={}", cycle * 10.0))
+            .unwrap();
+        h.frames(10);
+        assert_eq!(h.app.automation.playback.t, cycle);
+        assert!(!h.app.automation.playback.playing);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-M2-18 with an opened backup: the playback commands (Play/Pause,
+/// Space, the slider, Rewind, the Go buttons) change nothing, so RAPID
+/// typed in the backup's text tab but not applied is still there after
+/// them.
+#[test]
+fn playback_keeps_rapid_typed_but_not_applied() {
+    let dir = scratch("playback-keeps-text");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    // GIVEN a backup's run, collected by the frames.
+    h.run("simulate").unwrap();
+    for _ in 0..600 {
+        if h.app.automation.last_sim.is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    let cycle = h
+        .app
+        .automation
+        .last_sim
+        .as_ref()
+        .unwrap()
+        .report
+        .cycle_time_s;
+    // AND the text tab's module with a line typed into it, not applied.
+    h.show_backup_text_tab();
+    h.frames(2);
+    let module = h.backup_text_buf().clone();
+    let cell = h.app.automation.state.cell.as_ref().unwrap();
+    assert!(cell.modules.iter().any(|m| m.text == module), "{module}");
+    let typed = format!("{module}! typed, not applied\n");
+    h.backup_text_buf().clone_from(&typed);
+    h.frames(1);
+
+    // WHEN the playback commands run as the window runs them.
+    h.show_run_tab();
+    h.frames(1);
+    for line in [
+        "playback.play rate=1".to_owned(),
+        "playback.pause".to_owned(),
+        format!("playback.seek t={}", cycle / 2.0),
+        "playback.rewind".to_owned(),
+    ] {
+        h.run(&line).unwrap();
+        h.frames(1);
+    }
+
+    // THEN the text tab still holds what was typed.
+    h.show_backup_text_tab();
+    h.frames(2);
+    assert_eq!(*h.backup_text_buf(), typed);
+    let _ = std::fs::remove_dir_all(&dir);
+}

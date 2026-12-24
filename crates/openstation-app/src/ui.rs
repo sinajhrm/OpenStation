@@ -222,10 +222,6 @@ pub struct OpenStationApp {
     /// Target picked in the jog panel's "Move to" combo: also the station
     /// target being edited, highlighted in 3D.
     jog_target: Option<TargetId>,
-    /// Playback position in the last simulation's trajectory (virtual s).
-    play_t: f64,
-    /// Whether playback is advancing each frame.
-    playing: bool,
     /// The last failed build, kept so its diagnostics stay visible.
     build_failure: Option<program::BuildResult>,
     /// Tell the renderer to drop resident meshes (a new station loaded).
@@ -237,8 +233,6 @@ pub struct OpenStationApp {
     /// once the station's target RobotWare changes it is dropped, so the tab
     /// never says "builds clean" for a version it was not checked against.
     rapid_check: Option<(String, program::BuildResult)>,
-    /// Playback speed: virtual seconds per wall-clock second.
-    play_rate: f64,
     /// Color the TCP trace by speed (blue slow → red fast) instead of
     /// traversed/ahead orange.
     trace_by_speed: bool,
@@ -584,13 +578,10 @@ impl OpenStationApp {
             fit_selection: false,
             sent_meshes: 0,
             jog_target: None,
-            play_t: 0.0,
-            playing: false,
             build_failure: None,
             reset_meshes: false,
             program_tab: ProgramTab::default(),
             rapid_check: None,
-            play_rate: 1.0,
             trace_by_speed: speed_colors,
             cell_ui: cell::CellUi::default(),
             focus: Focus::None,
@@ -733,9 +724,9 @@ impl OpenStationApp {
             } else {
                 app.run_simulation();
             }
-            app.playing = false;
+            app.automation.playback.playing = false;
             if let Some(sim) = &app.automation.last_sim {
-                app.play_t = sim.report.cycle_time_s.max(0.0) * frac.clamp(0.0, 1.0);
+                app.automation.playback.t = sim.report.cycle_time_s.max(0.0) * frac.clamp(0.0, 1.0);
             }
             app.apply_playback();
         }
@@ -986,9 +977,9 @@ impl OpenStationApp {
         self.forget_runs();
         self.build_failure = None;
         self.jog_target = None;
-        self.playing = false;
-        self.play_t = 0.0;
-        self.play_rate = 1.0;
+        self.automation.playback.playing = false;
+        self.automation.playback.t = 0.0;
+        self.automation.playback.rate = 1.0;
         self.fitted = false;
         self.sent_meshes = 0;
         self.reset_meshes = true;
@@ -1234,30 +1225,12 @@ impl OpenStationApp {
             show_source(ui, &failed.source, "prog_fail_src");
             return;
         }
-        let mut scrubbed = false;
+        let mut play_act = simman::PlayRowAct::Nothing;
         if let Some(sim) = &self.automation.last_sim {
             let dur = sim.report.cycle_time_s.max(0.0);
             ui.separator();
             ui.monospace(tr(Text::ProgramCycleTime).replacen("{}", &format!("{dur:.2}"), 1));
-            ui.horizontal(|ui| {
-                let label = if self.playing {
-                    tr(Text::ProgramPause)
-                } else {
-                    tr(Text::ProgramPlay)
-                };
-                if ui.button(label).clicked() {
-                    if !self.playing && self.play_t >= dur {
-                        self.play_t = 0.0;
-                    }
-                    self.playing = !self.playing;
-                }
-                let resp = ui.add(
-                    crate::ui::kit::slider(&mut self.play_t, 0.0..=dur.max(1e-9)).show_value(false),
-                );
-                if resp.changed() {
-                    scrubbed = true;
-                }
-            });
+            play_act = simman::play_row(ui, &mut self.automation.playback, dur);
             if !sim.diagnostics.is_empty() {
                 show_diagnostics(ui, &sim.diagnostics, "prog_diags");
             }
@@ -1278,10 +1251,7 @@ impl OpenStationApp {
                 });
             show_source(ui, &sim.source, "prog_src");
         }
-        if scrubbed {
-            self.playing = false;
-            self.apply_playback();
-        }
+        self.do_play_row(play_act);
     }
 
     /// The RAPID text editor (the RAPID tab): edit module text directly,
@@ -1561,28 +1531,22 @@ impl OpenStationApp {
             }
             Some(e) => tr(Text::StatusSimRunFailed).replacen("{}", &e.message, 1),
         };
-        let rate = self.play_rate;
+        let rate = self.automation.playback.rate;
         self.install_run(label, sim, None, rate, true);
     }
 
-    /// Drive the robot to the trajectory sample at `play_t`.
+    /// Drive the robot to the run's joints at the playback time, as
+    /// `playback.seek` does (without a run, or a run with no motion, the
+    /// robot stays where it is).
     fn apply_playback(&mut self) {
-        let automation = &mut self.automation;
-        let Some(sim) = &automation.last_sim else {
-            return;
-        };
-        let Some(joints) = program::joints_at(&sim.report.trajectory, self.play_t) else {
-            return;
-        };
-        let state = &mut automation.state;
-        if let Some(robot) = &mut state.robot {
-            robot.set_joints(&mut state.station, joints);
-        }
+        let t = self.automation.playback.t;
+        let _ = self.automation.seek(t);
     }
 
     /// Advance playback once per frame while playing.
     fn tick_playback(&mut self, ctx: &egui::Context) {
-        if !self.playing {
+        let playback = &mut self.automation.playback;
+        if !playback.playing {
             return;
         }
         let Some(dur) = self
@@ -1591,13 +1555,13 @@ impl OpenStationApp {
             .as_ref()
             .map(|s| s.report.cycle_time_s)
         else {
-            self.playing = false;
+            playback.playing = false;
             return;
         };
-        self.play_t += f64::from(ctx.input(|i| i.stable_dt)) * self.play_rate;
-        if self.play_t >= dur {
-            self.play_t = dur;
-            self.playing = false;
+        playback.t += f64::from(ctx.input(|i| i.stable_dt)) * playback.rate;
+        if playback.t >= dur {
+            playback.t = dur;
+            playback.playing = false;
         }
         self.apply_playback();
         self.follow_pointer();
@@ -2196,7 +2160,7 @@ impl OpenStationApp {
 
         // An imported cell: work objects, paths and targets (cached), then
         // the move under the program pointer and the tool on the flange.
-        let play_t = self.play_t;
+        let play_t = self.automation.playback.t;
         cell::push_cell_lines(&mut self.cell_ui, state, &mut lines);
         let pointer_t = self.automation.last_sim.as_ref().map(|_| play_t);
         cell::push_cell_live(state, pointer_t, &mut lines);

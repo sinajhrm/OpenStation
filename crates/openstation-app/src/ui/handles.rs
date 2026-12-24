@@ -204,7 +204,7 @@ impl OpenStationApp {
                 if let Some(now) = response.interact_pointer_pos() {
                     state.drag_transform(px(rect, now), size, steps);
                 }
-                self.playing = false;
+                self.automation.playback.playing = false;
                 return true;
             }
         }

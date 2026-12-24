@@ -764,6 +764,19 @@ impl CellUi {
         self.move_fields_for = None;
     }
 
+    /// After a command that changes nothing (`playback.*`, `select`,
+    /// views): the selection is kept valid, and RAPID typed in the text tab
+    /// or speed and zone typed in the move form but not applied stay (they
+    /// are reloaded when the backup's revision moves, as after an edit).
+    pub(super) fn after_command(&mut self, build: &CellBuild) {
+        self.validate(build);
+    }
+
+    /// The RAPID tab's buffer, for the window harness.
+    pub(super) fn text_buf_mut(&mut self) -> &mut String {
+        &mut self.text_buf
+    }
+
     /// A routine is selected (or a target or move of one), so it can be
     /// auto-configured.
     pub(super) fn has_routine(&self) -> bool {
@@ -2335,7 +2348,7 @@ impl OpenStationApp {
             .as_ref()
             .map(|s| s.report.io_trace.as_slice())
             .unwrap_or_default();
-        let play_t = self.play_t;
+        let play_t = self.automation.playback.t;
         ui.separator();
         ui.label(egui::RichText::new(tc(C::IoNowHint)).small().weak());
         egui::ScrollArea::vertical()
@@ -2428,7 +2441,10 @@ impl OpenStationApp {
     #[allow(clippy::too_many_lines)]
     fn cell_run_tab(&mut self, ui: &mut egui::Ui) {
         let AppAutomation {
-            state, last_sim, ..
+            state,
+            last_sim,
+            playback,
+            ..
         } = &mut self.automation;
         let Some(cell) = state.cell.as_mut() else {
             return;
@@ -2436,7 +2452,7 @@ impl OpenStationApp {
         let cu = &mut self.cell_ui;
         let mut start = false;
         let mut preflight = false;
-        let mut scrubbed = false;
+        let mut play_act = super::simman::PlayRowAct::Nothing;
         let mut jump: Option<f64> = None;
         let mut warm_again = false;
 
@@ -2562,39 +2578,23 @@ impl OpenStationApp {
 
             // Playback with the program pointer.
             let dur = st.cycle_s.max(0.0);
-            ui.horizontal(|ui| {
-                let label = if self.playing {
-                    tr(Text::ProgramPause)
-                } else {
-                    tr(Text::ProgramPlay)
-                };
-                if ui.button(label).clicked() {
-                    if !self.playing && self.play_t >= dur {
-                        self.play_t = 0.0;
-                    }
-                    self.playing = !self.playing;
-                }
-                let resp = ui.add(
-                    crate::ui::kit::slider(&mut self.play_t, 0.0..=dur.max(1e-9)).show_value(false),
-                );
-                scrubbed = resp.changed();
-            });
+            play_act = super::simman::play_row(ui, playback, dur);
             ui.horizontal(|ui| {
                 ui.label(tc(C::PlaybackRate));
                 egui::ComboBox::from_id_salt("cell_rate")
-                    .selected_text(format!("{}", self.play_rate))
+                    .selected_text(format!("{}", playback.rate))
                     .width(60.0)
                     .show_ui(ui, |ui| {
                         for r in RATES {
-                            ui.selectable_value(&mut self.play_rate, r, format!("{r}"));
+                            ui.selectable_value(&mut playback.rate, r, format!("{r}"));
                         }
                     });
                 ui.monospace(fill(
                     tc(C::OverlayRun),
-                    &[&format!("{:.1}", self.play_t), &format!("{dur:.1}")],
+                    &[&format!("{:.1}", playback.t), &format!("{dur:.1}")],
                 ));
             });
-            if let Some(mark) = ins.mark_at(self.play_t)
+            if let Some(mark) = ins.mark_at(playback.t)
                 && let Some(at) = mark.at
             {
                 ui.add(
@@ -2745,14 +2745,13 @@ impl OpenStationApp {
             self.check_reach();
             self.make_run_check();
         }
+        // A Go button of the closest approaches: that moment, as the slider
+        // gives it.
         if let Some(t) = jump {
-            self.play_t = t;
-            scrubbed = true;
+            self.automation.playback.t = t;
+            play_act = super::simman::PlayRowAct::Scrub { done: true };
         }
-        if scrubbed {
-            self.playing = false;
-            self.apply_playback();
-        }
+        self.do_play_row(play_act);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4143,7 +4142,7 @@ impl OpenStationApp {
                     if let Some(robot) = robot.as_mut() {
                         robot.set_joints(station, joints);
                     }
-                    self.playing = false;
+                    self.automation.playback.playing = false;
                     let how = tc(match how {
                         ConfMatch::Exact => C::HowExact,
                         ConfMatch::Arm => C::HowArm,
@@ -4165,7 +4164,7 @@ impl OpenStationApp {
             if let Some(robot) = robot.as_mut() {
                 robot.set_joints(station, joints);
             }
-            self.playing = false;
+            self.automation.playback.playing = false;
             let name = cell
                 .build
                 .targets
@@ -4453,7 +4452,7 @@ impl OpenStationApp {
 
     /// While playing, keep the routine of the program pointer selected.
     pub(super) fn follow_pointer(&mut self) {
-        if !self.cell_ui.follow || !self.playing {
+        if !self.cell_ui.follow || !self.automation.playback.playing {
             return;
         }
         let Some(cell) = self.automation.state.cell.as_ref() else {
@@ -4462,7 +4461,7 @@ impl OpenStationApp {
         if let Some(routine) = cell
             .insights
             .as_ref()
-            .and_then(|i| i.mark_at(self.play_t))
+            .and_then(|i| i.mark_at(self.automation.playback.t))
             .and_then(|m| m.routine)
             && self.cell_ui.sel.routine != Some(routine)
         {
@@ -4600,11 +4599,11 @@ impl OpenStationApp {
                 let mut s = fill(
                     tc(C::OverlayRun),
                     &[
-                        &format!("{:.1}", self.play_t),
+                        &format!("{:.1}", self.automation.playback.t),
                         &format!("{:.1}", sim.report.cycle_time_s),
                     ],
                 );
-                if let Some(mark) = ins.mark_at(self.play_t)
+                if let Some(mark) = ins.mark_at(self.automation.playback.t)
                     && let Some(at) = mark.at
                 {
                     let code: String = cell.line_text(at).chars().take(OVERLAY_CHARS).collect();

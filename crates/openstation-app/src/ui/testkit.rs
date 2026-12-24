@@ -126,6 +126,19 @@ impl Headless {
         self.app.show_properties = true;
     }
 
+    /// Show an opened backup's Program ▸ RAPID tab, as a click on the tab
+    /// does: the module shown before, its buffer as it was left.
+    pub fn show_backup_text_tab(&mut self) {
+        self.app.cell_ui.tab = super::cell::CellTab::Text;
+        self.app.show_properties = true;
+    }
+
+    /// What an opened backup's RAPID tab holds now, typed but not applied
+    /// included.
+    pub fn backup_text_buf(&mut self) -> &mut String {
+        self.app.cell_ui.text_buf_mut()
+    }
+
     /// Click, with the primary button, the middle of the one text the last
     /// frame drew that reads exactly `text` (a button's caption), as a user
     /// does: move there, press, release. Returns false, clicking nothing,

@@ -354,24 +354,11 @@ impl OpenStationApp {
                     self.run_simulation();
                 }
             }
-            Command::PlayPause => {
-                if let Some(dur) = self
-                    .automation
-                    .last_sim
-                    .as_ref()
-                    .map(|s| s.report.cycle_time_s.max(0.0))
-                {
-                    if !self.playing && self.play_t >= dur {
-                        self.play_t = 0.0;
-                    }
-                    self.playing = !self.playing;
-                }
-            }
-            Command::Rewind => {
-                self.playing = false;
-                self.play_t = 0.0;
-                self.apply_playback();
-            }
+            // Through the engine: `playback.play` / `playback.pause` /
+            // `playback.rewind` (the shortcut ids stay `sim.play` and
+            // `sim.rewind`, which users may have rebound).
+            Command::PlayPause => self.toggle_play(),
+            Command::Rewind => self.rewind_playback(),
             Command::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
             Command::About => self.show_about = true,
             Command::Preferences => self.show_preferences = !self.show_preferences,

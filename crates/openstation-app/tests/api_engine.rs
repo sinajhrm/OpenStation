@@ -1458,3 +1458,216 @@ fn perf_commands_have_their_kinds() {
         assert!(!spec(n).edits, "{n}");
     }
 }
+
+// ---- Viewport playback of the last run (M2-a8)
+
+const PLAYBACK: [&str; 4] = [
+    "playback.seek t=1",
+    "playback.play",
+    "playback.pause",
+    "playback.rewind",
+];
+
+/// Run a command as the window does: with the user's settings.
+fn in_window(app: &mut AppAutomation, line: &str) -> Result<api::Outcome, String> {
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    let mut ctx = Ctx {
+        app,
+        settings: Some(&mut settings),
+    };
+    api::run(&mut ctx, &Call::parse(line).unwrap()).map_err(|e| e.message)
+}
+
+/// The robot's joints now (radians).
+fn robot_joints(app: &AppAutomation) -> [f64; 6] {
+    app.state.robot.as_ref().unwrap().joints
+}
+
+fn assert_joints(got: [f64; 6], want: [f64; 6], what: &str) {
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert!((g - w).abs() < 1e-12, "{what}: axis {} {g} != {w}", i + 1);
+    }
+}
+
+/// The demo station, its program simulated through the engine.
+fn simulated_demo() -> AppAutomation {
+    let mut app = AppAutomation::new(AppState::demo());
+    run(&mut app, "simulate");
+    assert!(app.last_sim.as_ref().unwrap().report.trajectory.len() > 2);
+    app
+}
+
+#[test]
+fn playback_commands_refuse_without_a_run() {
+    use openstation_app::hook::PLAYBACK_NO_RUN;
+    let dir = scratch("playback-no-run");
+    write_sample_backup(&dir.join("Cell")).unwrap();
+    // The demo station, then the synthetic backup: neither has run.
+    let mut app = AppAutomation::new(AppState::demo());
+    for backup in [false, true] {
+        if backup {
+            run(
+                &mut app,
+                &format!("open path=\"{}\"", dir.join("Cell").display()),
+            );
+            assert!(app.state.cell.is_some());
+        }
+        let joints = robot_joints(&app);
+        for line in PLAYBACK {
+            // Without a window and in the window alike: "simulate first".
+            assert_eq!(fails(&mut app, line), PLAYBACK_NO_RUN, "{line}");
+            assert_eq!(in_window(&mut app, line).unwrap_err(), PLAYBACK_NO_RUN);
+        }
+        assert!(PLAYBACK_NO_RUN.contains("simulate first"));
+        // Nothing moved, nothing plays.
+        assert_eq!(robot_joints(&app), joints);
+        assert!(!app.playback.playing);
+    }
+    // A view of the run: a setting, not an undo step.
+    for line in PLAYBACK {
+        let name = line.split_whitespace().next().unwrap();
+        let spec = api::find(name).unwrap();
+        assert_eq!(spec.kind, api::CmdKind::Setting, "{name}");
+        assert!(!spec.edits, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn playback_play_refuses_headless_and_names_seek() {
+    let mut app = simulated_demo();
+    let cycle = app.last_sim.as_ref().unwrap().report.cycle_time_s;
+    // A run here ends with the robot at its end, shown paused there.
+    assert_eq!(app.playback.t, cycle);
+    assert!(!app.playback.playing);
+    // Without a window nothing would advance it: refused, naming the
+    // command that works here.
+    let said = fails(&mut app, "playback.play");
+    assert!(said.contains("use playback.seek"), "{said}");
+    assert!(!app.playback.playing);
+    // In the window: from the start (it was at the end), playing, at the
+    // rate given, which stays for later plays.
+    let out = in_window(&mut app, "playback.play rate=2").unwrap();
+    assert!(app.playback.playing);
+    assert_eq!(app.playback.t, 0.0);
+    assert_eq!(app.playback.rate, 2.0);
+    assert!(out.message.contains("playing at 2x"), "{}", out.message);
+    // Pause answers where it is.
+    let out = in_window(&mut app, "playback.pause").unwrap();
+    assert!(!app.playback.playing);
+    assert_eq!(
+        out.message,
+        format!("paused the last run at 0.00 s of {cycle:.2} s, paused")
+    );
+    // Play again from the middle carries on from there.
+    run(&mut app, "playback.seek at=0.5");
+    in_window(&mut app, "playback.play").unwrap();
+    assert!(app.playback.playing);
+    assert!((app.playback.t - cycle / 2.0).abs() < 1e-12);
+    assert_eq!(app.playback.rate, 2.0);
+    // A speed that is not one is refused and changes nothing.
+    for bad in ["rate=0", "rate=-1", "rate=1/0"] {
+        let e = in_window(&mut app, &format!("playback.play {bad}")).unwrap_err();
+        assert!(e.contains("rate="), "{bad}: {e}");
+        assert_eq!(app.playback.rate, 2.0);
+    }
+}
+
+#[test]
+fn playback_rewind_puts_the_robot_at_the_first_sample() {
+    for backup in [false, true] {
+        let dir = scratch("playback-rewind");
+        let mut app = if backup {
+            write_sample_backup(&dir.join("Cell")).unwrap();
+            let mut app = AppAutomation::default();
+            run(
+                &mut app,
+                &format!("open path=\"{}\"", dir.join("Cell").display()),
+            );
+            run(&mut app, "simulate entry=main");
+            app
+        } else {
+            simulated_demo()
+        };
+        let trajectory = app.last_sim.as_ref().unwrap().report.trajectory.clone();
+        let (first, last) = (trajectory[0].joints, trajectory.last().unwrap().joints);
+        assert!(
+            first.iter().zip(&last).any(|(a, b)| (a - b).abs() > 1e-3),
+            "the run must move the robot for this test to mean anything"
+        );
+        // The run left the robot at its end; it plays in the window.
+        assert_joints(robot_joints(&app), last, "after the run");
+        in_window(&mut app, "playback.play").unwrap();
+        run(&mut app, "playback.seek at=0.7");
+        in_window(&mut app, "playback.play").unwrap();
+        assert!(app.playback.playing);
+        // WHEN rewound: the first sample, paused, at time 0.
+        let out = run(&mut app, "playback.rewind");
+        assert_joints(robot_joints(&app), first, "after rewind");
+        assert!(!app.playback.playing);
+        assert_eq!(app.playback.t, 0.0);
+        let deg: Vec<String> = first
+            .iter()
+            .map(|j| format!("{:.3}", j.to_degrees()))
+            .collect();
+        assert_eq!(out.rows, [format!("joints (deg): {}", deg.join(", "))]);
+        // Nothing to undo: a view of the run.
+        assert_eq!(app.state.journal.undo_len(), 0, "backup {backup}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn playback_seek_pauses() {
+    use openstation_app::program::joints_at;
+    let mut app = simulated_demo();
+    let trajectory = app.last_sim.as_ref().unwrap().report.trajectory.clone();
+    let cycle = app.last_sim.as_ref().unwrap().report.cycle_time_s;
+    in_window(&mut app, "playback.play").unwrap();
+    assert!(app.playback.playing);
+    // WHEN a moment is shown: playback pauses there and the robot has the
+    // run's joints of that moment (between samples, interpolated).
+    let half = cycle / 2.0;
+    let out = run(&mut app, &format!("playback.seek t={half}"));
+    assert!(!app.playback.playing);
+    assert_eq!(app.playback.t, half);
+    assert_joints(
+        robot_joints(&app),
+        joints_at(&trajectory, half).unwrap(),
+        "t=half",
+    );
+    assert_eq!(
+        out.message,
+        format!("showing the last run at {half:.2} s of {cycle:.2} s, paused")
+    );
+    // at= is a fraction of the run; t= outside it is clamped to its ends.
+    run(&mut app, "playback.seek at=0.25");
+    assert_eq!(app.playback.t, cycle * 0.25);
+    run(&mut app, "playback.seek t=-5");
+    assert_eq!(app.playback.t, 0.0);
+    assert_joints(robot_joints(&app), trajectory[0].joints, "t=-5");
+    run(&mut app, &format!("playback.seek t={cycle}+100"));
+    assert_eq!(app.playback.t, cycle);
+    assert_joints(
+        robot_joints(&app),
+        trajectory.last().unwrap().joints,
+        "past the end",
+    );
+    // Exactly one of t= and at=; at= within 0..1. Refusals move nothing.
+    let before = robot_joints(&app);
+    for (line, said) in [
+        ("playback.seek", "needs t="),
+        ("playback.seek t=1 at=0.5", "not both"),
+        (
+            "playback.seek at=1.5",
+            "at=1.5 is not a fraction of the run",
+        ),
+        ("playback.seek at=-0.1", "is not a fraction of the run"),
+        ("playback.seek t=abc", "t=abc is not a number"),
+    ] {
+        let e = fails(&mut app, line);
+        assert!(e.contains(said), "{line}: {e}");
+    }
+    assert_eq!(robot_joints(&app), before);
+    assert_eq!(app.playback.t, cycle);
+}

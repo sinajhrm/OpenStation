@@ -28,6 +28,7 @@ mod displaycmds;
 mod inspect;
 mod measuring;
 mod perfcmds;
+mod playbackcmds;
 mod recentcmds;
 mod refs;
 mod renaming;
@@ -828,6 +829,9 @@ mod tests {
             {
                 CmdKind::Read
             } else if n.starts_with("settings.")
+                // A view of the last run: the shown robot moves, nothing
+                // is saved or undone.
+                || n.starts_with("playback.")
                 || matches!(
                     n,
                     "select"

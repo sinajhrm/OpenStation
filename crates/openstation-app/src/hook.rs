@@ -67,7 +67,38 @@ pub struct AppAutomation {
     /// What this run of OpenStation measured (`perf.report`): the last
     /// import, station load, pick and orbit.
     pub perf: crate::perf::PerfResults,
+    /// Where the 3D view shows the last run (`playback.*`, the Run panels'
+    /// Play button and slider): the window's frame clock advances it while
+    /// it plays; without a window only [`AppAutomation::seek`] moves it.
+    pub playback: Playback,
 }
+
+/// The viewport's playback of the last run: the same for a station's run
+/// and for an opened backup's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Playback {
+    /// The time shown, s of robot time from the run's start.
+    pub t: f64,
+    /// The window advances `t` every frame.
+    pub playing: bool,
+    /// Robot seconds per wall-clock second while playing.
+    pub rate: f64,
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Self {
+            t: 0.0,
+            playing: false,
+            rate: 1.0,
+        }
+    }
+}
+
+/// The sentence every `playback.*` command and [`AppAutomation::seek`]
+/// answers when there is no run to show.
+pub const PLAYBACK_NO_RUN: &str =
+    "there is no run to play back — simulate first (simulate, or Simulate in the window)";
 
 impl AppAutomation {
     /// Wrap existing state (the UI constructs the demo station first). The
@@ -83,6 +114,7 @@ impl AppAutomation {
             recent: crate::recent::RecentFiles::in_memory(),
             perf_request: None,
             perf: crate::perf::PerfResults::default(),
+            playback: Playback::default(),
         }
     }
 
@@ -104,6 +136,8 @@ impl AppAutomation {
     ///   reads or writes the user's Open recent;
     /// - `perf_request`, `perf`: none and empty: a trial never turns the
     ///   window, and has measured nothing.
+    /// - `playback`: stopped at the start: with no run there is nothing to
+    ///   play back.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -115,7 +149,63 @@ impl AppAutomation {
             recent: crate::recent::RecentFiles::in_memory(),
             perf_request: None,
             perf: crate::perf::PerfResults::default(),
+            playback: Playback::default(),
         }
+    }
+
+    /// The length of the last run, s of robot time.
+    ///
+    /// # Errors
+    /// [`PLAYBACK_NO_RUN`] when nothing has run (or the run was dropped).
+    pub fn playback_cycle_s(&self) -> std::result::Result<f64, String> {
+        self.last_sim
+            .as_ref()
+            .map(|s| s.report.cycle_time_s.max(0.0))
+            .ok_or_else(|| PLAYBACK_NO_RUN.to_owned())
+    }
+
+    /// Show the last run at `t` (s of robot time, clamped to the run): the
+    /// robot takes the joints the run had then (interpolated between
+    /// samples, [`program::joints_at`]). Playing or paused stays as it was;
+    /// the `playback.*` commands, the Run panels' slider and every Go
+    /// button of the window end here.
+    ///
+    /// # Errors
+    /// [`PLAYBACK_NO_RUN`] without a run; a sentence when `t` is not a
+    /// number or the run has no motion recorded.
+    pub fn seek(&mut self, t: f64) -> std::result::Result<[f64; 6], String> {
+        let cycle = self.playback_cycle_s()?;
+        if t.is_nan() {
+            return Err("the time to show is not a number".to_owned());
+        }
+        let t = t.clamp(0.0, cycle);
+        let joints = self
+            .last_sim
+            .as_ref()
+            .and_then(|s| program::joints_at(&s.report.trajectory, t))
+            .ok_or_else(|| "the last run recorded no motion to show".to_owned())?;
+        self.playback.t = t;
+        if let Some(robot) = &mut self.state.robot {
+            robot.set_joints(&mut self.state.station, joints);
+        }
+        Ok(joints)
+    }
+
+    /// Paused at the start, as when nothing has run yet (another station or
+    /// backup was opened); the rate the user chose stays.
+    pub(crate) fn rewind_playback_state(&mut self) {
+        self.playback.t = 0.0;
+        self.playback.playing = false;
+    }
+
+    /// A run just ended here (not in the window): the robot stands where it
+    /// ended, so playback shows the run's end, paused.
+    fn playback_at_end(&mut self) {
+        self.playback.playing = false;
+        self.playback.t = self
+            .last_sim
+            .as_ref()
+            .map_or(0.0, |s| s.report.cycle_time_s.max(0.0));
     }
 }
 
@@ -313,6 +403,7 @@ impl AppAutomation {
             Vec::new(),
             report,
         ));
+        self.playback_at_end();
         if let Some(err) = outcome {
             return Err(AutomationError::InvalidState {
                 reason: format!("the program failed: {}", err.message),
@@ -464,6 +555,7 @@ impl AutomationHook for AppAutomation {
                     reason: e.to_string(),
                 })?;
             self.last_sim = None;
+            self.rewind_playback_state();
             return Ok(());
         }
         let mut state =
@@ -474,6 +566,7 @@ impl AutomationHook for AppAutomation {
         state.station_path = Some(path.to_path_buf());
         self.state = state;
         self.last_sim = None;
+        self.rewind_playback_state();
         Ok(())
     }
 
@@ -692,6 +785,7 @@ impl AutomationHook for AppAutomation {
             robot.set_joints(&mut self.state.station, report.final_joints);
         }
         self.last_sim = Some(sim);
+        self.playback_at_end();
         if let Some(err) = outcome {
             return Err(AutomationError::InvalidState {
                 reason: format!("the program failed: {}", err.message),
@@ -1478,6 +1572,48 @@ mod tests {
         assert!(copy.perf_request.is_none());
         assert_eq!(copy.perf, crate::perf::PerfResults::default());
         assert!(app.perf_request.is_some() && app.perf.last_pick.is_some());
+    }
+
+    #[test]
+    fn trial_copy_has_playback_stopped_and_a_run_shows_its_end() {
+        let mut app = AppAutomation::new(AppState::demo());
+        // A run through the hook leaves the robot at its end: playback
+        // shows the end, paused.
+        let report = app
+            .simulate(&SimulationRequest {
+                entry: "main".to_owned(),
+                timeout_s: 30.0,
+            })
+            .unwrap();
+        assert_eq!(app.playback.t, report.cycle_time_s);
+        assert!(!app.playback.playing);
+        app.playback = Playback {
+            t: 1.5,
+            playing: true,
+            rate: 4.0,
+        };
+        // The copy has no run, so nothing to play.
+        let mut copy = app.trial_copy();
+        assert_eq!(copy.playback, Playback::default());
+        assert_eq!(copy.seek(0.0).unwrap_err(), PLAYBACK_NO_RUN);
+        assert_eq!(app.playback.rate, 4.0);
+        // Another station loaded: paused at the start, the rate kept.
+        let dir =
+            std::env::temp_dir().join(format!("openstation-hook-playback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("demo.ostation");
+        crate::archive::save_file(&AppState::demo(), &file).unwrap();
+        app.load_station(&file).unwrap();
+        assert_eq!(
+            app.playback,
+            Playback {
+                t: 0.0,
+                playing: false,
+                rate: 4.0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

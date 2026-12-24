@@ -154,8 +154,16 @@ impl OpenStationApp {
                 if !o.message.is_empty() {
                     self.status.clone_from(&o.message);
                 }
+                // Only a command that may change something reloads the
+                // backup's typed fields: playback, selection and views keep
+                // RAPID typed but not applied (unknown names, the window's
+                // own, are taken as changes).
                 if let Some(cell) = self.automation.state.cell.as_ref() {
-                    self.cell_ui.after_edit(&cell.build);
+                    if api::find(&call.name).is_none_or(|s| s.edits) {
+                        self.cell_ui.after_edit(&cell.build);
+                    } else {
+                        self.cell_ui.after_command(&cell.build);
+                    }
                 }
                 if call.name.starts_with("select") {
                     self.focus_from_selection();

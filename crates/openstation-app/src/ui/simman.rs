@@ -14,7 +14,9 @@
 use super::OpenStationApp;
 use super::kit;
 use super::shell::fill;
-use crate::i18n::{WorkText as W, tw};
+use crate::api::Call;
+use crate::hook::Playback;
+use crate::i18n::{Text, WorkText as W, tr, tw};
 use crate::imported::RunInsights;
 use crate::program::Simulation;
 use crate::render::geometry::{self, LineVertex};
@@ -69,6 +71,45 @@ impl SimManager {
         self.next_id += 1;
         self.next_id
     }
+}
+
+/// What a Run panel's playback row (Play/Pause and the slider) asked for in
+/// this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlayRowAct {
+    Nothing,
+    /// Play or Pause was clicked.
+    Toggle,
+    /// The slider moved to `playback.t`; `done` once it is let go (or it
+    /// was clicked or moved by a key).
+    Scrub {
+        done: bool,
+    },
+}
+
+/// The playback row of a Run panel, the same for a station's run and an
+/// opened backup's: Play/Pause and the slider over the run's `dur` seconds.
+/// The slider writes `playback.t`; what follows is
+/// [`OpenStationApp::do_play_row`]'s.
+pub(super) fn play_row(ui: &mut egui::Ui, playback: &mut Playback, dur: f64) -> PlayRowAct {
+    let mut act = PlayRowAct::Nothing;
+    ui.horizontal(|ui| {
+        let label = if playback.playing {
+            tr(Text::ProgramPause)
+        } else {
+            tr(Text::ProgramPlay)
+        };
+        if ui.button(label).clicked() {
+            act = PlayRowAct::Toggle;
+        }
+        let resp = ui.add(kit::slider(&mut playback.t, 0.0..=dur.max(1e-9)).show_value(false));
+        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            act = PlayRowAct::Scrub { done: true };
+        } else if resp.changed() {
+            act = PlayRowAct::Scrub { done: false };
+        }
+    });
+    act
 }
 
 /// One drawn piece of a run's trace: from, to (world), the fastest speed
@@ -229,7 +270,7 @@ impl OpenStationApp {
         TraceLook {
             mode: self.settings.trace(),
             fade_s: self.settings.trace_fade_s(),
-            play_t: self.play_t,
+            play_t: self.automation.playback.t,
             from_t: self.sims.from_t,
             by_speed: self.trace_by_speed,
             fade_to,
@@ -265,7 +306,7 @@ impl OpenStationApp {
             return;
         };
         let (segments, _) = trace_segments(&self.automation.state, sim);
-        let (from, to) = (self.sims.from_t, self.play_t);
+        let (from, to) = (self.sims.from_t, self.automation.playback.t);
         self.sims.kept.extend(
             segments
                 .iter()
@@ -297,15 +338,15 @@ impl OpenStationApp {
                     label,
                     sim,
                     insights,
-                    play_t: self.play_t,
-                    rate: self.play_rate,
+                    play_t: self.automation.playback.t,
+                    rate: self.automation.playback.rate,
                     fresh,
                 },
             );
             self.sims.parked.truncate(MAX_PARKED);
         }
         self.automation.last_sim = None;
-        self.playing = false;
+        self.automation.playback.playing = false;
     }
 
     /// A finished run: it plays now (the one playing is put aside), or —
@@ -319,7 +360,7 @@ impl OpenStationApp {
         take_over: bool,
     ) {
         let id = self.sims.new_id();
-        if !take_over && self.playing && self.automation.last_sim.is_some() {
+        if !take_over && self.automation.playback.playing && self.automation.last_sim.is_some() {
             self.sims.parked.insert(
                 0,
                 ParkedRun {
@@ -340,10 +381,10 @@ impl OpenStationApp {
         if let (Some(cell), Some(ins)) = (self.automation.state.cell.as_mut(), insights) {
             cell.record_run(ins);
         }
-        self.play_t = 0.0;
-        self.play_rate = rate;
+        self.automation.playback.t = 0.0;
+        self.automation.playback.rate = rate;
         self.sims.from_t = 0.0;
-        self.playing = sim.report.trajectory.len() > 1;
+        self.automation.playback.playing = sim.report.trajectory.len() > 1;
         self.automation.last_sim = Some(sim);
         self.sims.active = Some((id, label));
     }
@@ -359,10 +400,10 @@ impl OpenStationApp {
             cell.record_run(ins);
         }
         let end = run.sim.report.cycle_time_s;
-        self.play_t = if run.play_t >= end { 0.0 } else { run.play_t };
-        self.play_rate = run.rate;
+        self.automation.playback.t = if run.play_t >= end { 0.0 } else { run.play_t };
+        self.automation.playback.rate = run.rate;
         self.sims.from_t = 0.0;
-        self.playing = run.sim.report.trajectory.len() > 1;
+        self.automation.playback.playing = run.sim.report.trajectory.len() > 1;
         self.automation.last_sim = Some(run.sim);
         self.sims.active = Some((run.id, run.label.clone()));
         self.apply_playback();
@@ -375,7 +416,7 @@ impl OpenStationApp {
         self.keep_travelled_trace();
         self.automation.last_sim = None;
         self.sims.active = None;
-        self.playing = false;
+        self.automation.playback.playing = false;
     }
 
     /// Everything forgotten (another station or backup was opened).
@@ -388,27 +429,49 @@ impl OpenStationApp {
         };
     }
 
-    /// Pause or resume the playing run.
+    /// Pause or resume the playing run, through the engine
+    /// (`playback.pause` / `playback.play`, which starts again from the
+    /// beginning at the end): Play/Pause, the Run panels' button and the
+    /// Simulations card. Without a run the status bar says to simulate.
     pub(super) fn toggle_play(&mut self) {
-        let Some(end) = self
-            .automation
-            .last_sim
-            .as_ref()
-            .map(|s| s.report.cycle_time_s)
-        else {
-            return;
+        let name = if self.automation.playback.playing {
+            "playback.pause"
+        } else {
+            "playback.play"
         };
-        if !self.playing && self.play_t >= end {
-            self.play_t = 0.0;
+        let _ = self.run_call(&Call::new(name));
+    }
+
+    /// Rewind (the shortcut): `playback.rewind`, paused at the run's start.
+    pub(super) fn rewind_playback(&mut self) {
+        let _ = self.run_call(&Call::new("playback.rewind"));
+    }
+
+    /// What a Run panel's playback row asked for ([`play_row`]).
+    pub(super) fn do_play_row(&mut self, act: PlayRowAct) {
+        match act {
+            PlayRowAct::Nothing => {}
+            PlayRowAct::Toggle => self.toggle_play(),
+            // While the slider is dragged the robot follows it at once (the
+            // same seek the command makes); where it is let go is one
+            // `playback.seek`, so the Command line shows one line per scrub.
+            PlayRowAct::Scrub { done: false } => {
+                self.automation.playback.playing = false;
+                self.apply_playback();
+            }
+            PlayRowAct::Scrub { done: true } => {
+                let t = self.automation.playback.t;
+                let call = Call::new("playback.seek").with("t", format!("{t}"));
+                let _ = self.run_call(&call);
+            }
         }
-        self.playing = !self.playing;
     }
 
     /// Stop the playing run: paused, back at its start.
     pub(super) fn stop_active(&mut self) {
         self.keep_travelled_trace();
-        self.playing = false;
-        self.play_t = 0.0;
+        self.automation.playback.playing = false;
+        self.automation.playback.t = 0.0;
         self.sims.from_t = 0.0;
         self.apply_playback();
     }
@@ -445,7 +508,7 @@ impl OpenStationApp {
         self.sims.kept.clear();
         self.sims.from_t = match self.settings.trace() {
             TraceMode::Stay => f64::INFINITY,
-            TraceMode::Fade | TraceMode::UntilCleared => self.play_t,
+            TraceMode::Fade | TraceMode::UntilCleared => self.automation.playback.t,
         };
         self.status = tw(W::StatusTraceCleared).to_owned();
     }
@@ -475,8 +538,8 @@ impl OpenStationApp {
             .last_sim
             .as_ref()
             .map(|s| (s.report.cycle_time_s, s.report.error.is_some()));
-        let playing = self.playing;
-        let play_t = self.play_t;
+        let playing = self.automation.playback.playing;
+        let play_t = self.automation.playback.t;
         let mode = self.settings.trace();
         let mut fade = self.settings.trace_fade_s();
         kit::card(ui, tw(W::SimManagerTitle), |ui| {
@@ -680,7 +743,7 @@ impl OpenStationApp {
             Act::Stop => self.stop_active(),
             Act::StopAll => self.stop_all(),
             Act::PauseAll => {
-                self.playing = false;
+                self.automation.playback.playing = false;
                 self.status = tw(W::StatusSimPausedAll).to_owned();
             }
             Act::Resume => self.toggle_play(),
@@ -727,9 +790,9 @@ impl OpenStationApp {
             .as_ref()
             .map(|s| s.report.cycle_time_s)
         {
-            self.play_t = end * 0.6;
+            self.automation.playback.t = end * 0.6;
         }
-        self.playing = false;
+        self.automation.playback.playing = false;
         self.apply_playback();
         self.station_tab = super::StationTab::Simulation;
         self.show_properties = true;

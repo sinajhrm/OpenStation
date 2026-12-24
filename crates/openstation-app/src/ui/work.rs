@@ -177,7 +177,7 @@ impl OpenStationApp {
             } else {
                 self.station_tab = StationTab::Simulation;
                 self.run_simulation();
-                self.playing = false;
+                self.automation.playback.playing = false;
             }
             return;
         }
@@ -202,9 +202,9 @@ impl OpenStationApp {
             self.create_edge_path_now();
             let i = self.work.selected_path;
             self.run_path_simulation(i);
-            self.playing = false;
+            self.automation.playback.playing = false;
             if let Some(sim) = &self.automation.last_sim {
-                self.play_t = sim.report.cycle_time_s.max(0.0) * 0.55;
+                self.automation.playback.t = sim.report.cycle_time_s.max(0.0) * 0.55;
             }
             self.apply_playback();
             self.set_tool(Tool::Select);

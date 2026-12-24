@@ -5301,3 +5301,101 @@ fn sc_m7_22_robot_base_from_moc_cfg() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Joint values in degrees, as the facade reports them.
+fn degrees(joints: &[f64; 6]) -> Vec<f64> {
+    joints.iter().map(|j| j.to_degrees()).collect()
+}
+
+fn assert_shown(app: &dyn AutomationHook, want_deg: &[f64], what: &str) {
+    let shown = joints_deg(app, "IRB4600");
+    assert_eq!(shown.len(), 6, "{what}");
+    for (i, (s, w)) in shown.iter().zip(want_deg).enumerate() {
+        assert!(
+            (s - w).abs() < 1e-9,
+            "{what}: axis {} shows {s}, want {w}",
+            i + 1
+        );
+    }
+}
+
+/// SC-M2-18: playback places the robot along the last run, for a station's
+/// run and for an opened backup's alike (one window for every source). The
+/// window advancing a played run frame by frame is
+/// `tests/ui_headless.rs::playback_play_advances_in_the_window`.
+#[test]
+fn sc_m2_18_playback_puts_the_robot_where_the_run_was() {
+    use openstation_app::hook::PLAYBACK_NO_RUN;
+    use openstation_app::imported::write_sample_backup;
+    use openstation_app::program::joints_at;
+
+    let dir = scratch("sc-m2-18");
+    let backup = dir.join("Cell");
+    write_sample_backup(&backup).unwrap();
+    for source in ["station", "backup"] {
+        // GIVEN the demo station or the synthetic backup, not run yet:
+        // every playback command is refused, naming simulate.
+        let mut app = if source == "backup" {
+            let mut app = AppAutomation::default();
+            app.load_station(&backup).unwrap();
+            app
+        } else {
+            AppAutomation::new(AppState::demo())
+        };
+        for line in [
+            "playback.seek at=0",
+            "playback.play",
+            "playback.pause",
+            "playback.rewind",
+        ] {
+            assert_eq!(engine(&mut app, line).unwrap_err(), PLAYBACK_NO_RUN);
+        }
+
+        // GIVEN it simulated once through the hook.
+        let report = simulate_main(&mut app);
+        let (robot, final_joints) = &report.final_joints[0];
+        assert_eq!(robot.0, "IRB4600", "{source}");
+        let trajectory = app.last_sim.as_ref().unwrap().report.trajectory.clone();
+        let cycle = report.cycle_time_s;
+        assert!(trajectory.len() > 2 && cycle > 0.0, "{source}");
+        let first = degrees(&trajectory[0].joints);
+        assert!(
+            first
+                .iter()
+                .zip(&final_joints.0)
+                .any(|(a, b)| (a - b).abs() > 0.1),
+            "{source}: the run must move the robot"
+        );
+
+        // WHEN playback.seek at=0: the trajectory's first sample.
+        engine(&mut app, "playback.seek at=0").unwrap();
+        assert_shown(&app, &first, &format!("{source} at=0"));
+        // at=1: the report's final joints.
+        engine(&mut app, "playback.seek at=1").unwrap();
+        assert_shown(&app, &final_joints.0, &format!("{source} at=1"));
+        // t = half the cycle: the run's joints then, between samples.
+        let half = cycle / 2.0;
+        engine(&mut app, &format!("playback.seek t={half}")).unwrap();
+        let want = degrees(&joints_at(&trajectory, half).unwrap());
+        assert_shown(&app, &want, &format!("{source} t=half"));
+        assert!(!app.playback.playing);
+        // t=-5: clamped to the first sample.
+        engine(&mut app, "playback.seek t=-5").unwrap();
+        assert_shown(&app, &first, &format!("{source} t=-5"));
+
+        // playback.seek t=half then rewind: the first sample, paused.
+        engine(&mut app, &format!("playback.seek t={half}")).unwrap();
+        app.playback.playing = true;
+        engine(&mut app, "playback.rewind").unwrap();
+        assert_shown(&app, &first, &format!("{source} rewind"));
+        assert!(!app.playback.playing);
+        assert_eq!(app.playback.t, 0.0);
+
+        // Headless play is refused and names playback.seek; nothing moves.
+        let e = engine(&mut app, "playback.play").unwrap_err();
+        assert!(e.contains("playback.seek"), "{source}: {e}");
+        assert!(!app.playback.playing);
+        assert_shown(&app, &first, &format!("{source} after headless play"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

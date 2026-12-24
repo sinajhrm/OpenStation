@@ -38,10 +38,10 @@ impl OpenStationApp {
             &sim.report.closest,
             |_, _| {},
         );
+        // A Go button: that moment, as the slider gives it (`playback.seek`).
         if let Some(t) = jump {
-            self.playing = false;
-            self.play_t = t;
-            self.apply_playback();
+            self.automation.playback.t = t;
+            self.do_play_row(super::simman::PlayRowAct::Scrub { done: true });
         }
     }
 }

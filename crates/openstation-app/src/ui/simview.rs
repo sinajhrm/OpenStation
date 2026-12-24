@@ -96,8 +96,8 @@ impl OpenStationApp {
                         });
                     }
                     if let Some(t) = go {
-                        self.playing = false;
-                        self.play_t = t;
+                        self.automation.playback.playing = false;
+                        self.automation.playback.t = t;
                         self.apply_playback();
                     }
                 }

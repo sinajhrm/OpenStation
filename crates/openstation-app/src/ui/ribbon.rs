@@ -822,7 +822,7 @@ impl OpenStationApp {
                                 ) {
                                     go(Act::Cmd(Command::SimulatePath));
                                 }
-                                let (icon, label) = if self.playing {
+                                let (icon, label) = if self.automation.playback.playing {
                                     (Icon::Pause, tr(Text::ProgramPause))
                                 } else {
                                     (Icon::Play, tr(Text::ProgramPlay))
@@ -1803,5 +1803,5 @@ fn accent_swatch(ui: &mut egui::Ui, accent: crate::settings::Accent, on: bool) -
 }
 
 fn has_run_or_running(app: &OpenStationApp) -> bool {
-    app.playing || app.cell_ui.is_running()
+    app.automation.playback.playing || app.cell_ui.is_running()
 }

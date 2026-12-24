@@ -961,6 +961,56 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Controller,
         run: simulate,
     },
+    // The viewport playback of the last run (station or backup). A view of
+    // the run: the shown robot moves as with the Run panels' slider; not
+    // an undo step, not saved.
+    Spec {
+        name: "playback.seek",
+        summary: "Show the last run at one moment (the robot where it was then) and pause",
+        params: &[
+            opt(
+                "t",
+                Kind::Number,
+                "seconds from the run's start (clamped to the run)",
+            ),
+            opt(
+                "at",
+                Kind::Number,
+                "a fraction of the run, 0 (start) to 1 (end); instead of t",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::playbackcmds::seek,
+    },
+    Spec {
+        name: "playback.play",
+        summary: "Play the last run in the 3D view, from the start when at the end (window only)",
+        params: &[opt(
+            "rate",
+            Kind::Number,
+            "robot seconds per second, above 0 (1 is real time; kept for later plays)",
+        )],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::playbackcmds::play,
+    },
+    Spec {
+        name: "playback.pause",
+        summary: "Pause the playback of the last run where it is",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::playbackcmds::pause,
+    },
+    Spec {
+        name: "playback.rewind",
+        summary: "Stop the playback and show the last run's start",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::playbackcmds::rewind,
+    },
     Spec {
         name: "motion.singularities",
         summary: "List the linear and circular moves of the last run that came near a singularity",
@@ -2154,6 +2204,7 @@ fn station_new(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let fresh = AppState::new_station(&spec)?;
     ctx.app.state = fresh;
     ctx.app.last_sim = None;
+    ctx.app.rewind_playback_state();
     Ok(Outcome {
         message: format!(
             "new station {} with an {}",

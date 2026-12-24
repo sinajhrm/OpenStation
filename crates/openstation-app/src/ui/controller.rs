@@ -140,7 +140,7 @@ impl OpenStationApp {
         match act {
             VcAct::Restart => {
                 self.drop_active_run();
-                self.play_t = 0.0;
+                self.automation.playback.t = 0.0;
                 self.vc.pp = "main".to_owned();
                 self.vc.motors_on = true;
                 self.status = tw(W::VcRestarted).to_owned();
@@ -148,7 +148,7 @@ impl OpenStationApp {
             VcAct::Motors => {
                 self.vc.motors_on = !self.vc.motors_on;
                 if !self.vc.motors_on {
-                    self.playing = false;
+                    self.automation.playback.playing = false;
                 }
                 self.status = if self.vc.motors_on {
                     tw(W::VcMotorsOn).to_owned()
@@ -167,7 +167,7 @@ impl OpenStationApp {
             }
             VcAct::Start => self.vc_start(),
             VcAct::Stop => {
-                self.playing = false;
+                self.automation.playback.playing = false;
                 self.status = tw(W::VcStopped).to_owned();
             }
             VcAct::PpToMain => {
@@ -295,7 +295,7 @@ impl OpenStationApp {
                 .as_ref()
                 .map_or_else(String::new, |r| crate::modeling::robot_name(r.description)),
         };
-        let running = self.playing || self.cell_ui.is_running();
+        let running = self.automation.playback.playing || self.cell_ui.is_running();
         // A backup's RobotWare is the one its index names: shown, not
         // edited. A station's is a field that runs `station.robotware`.
         let backup = state.cell.is_some();
@@ -446,7 +446,7 @@ impl OpenStationApp {
                     self.vc_start();
                 }
                 if ui.button(tw(W::BtnStop)).clicked() {
-                    self.playing = false;
+                    self.automation.playback.playing = false;
                     self.status = tw(W::VcStopped).to_owned();
                 }
             });
