@@ -348,8 +348,20 @@ enum OnReturn {
     /// A trap routine the system started in response to an interrupt, on
     /// top of the activation it interrupted (which keeps its own program
     /// counter and its wait). Its return goes back to the point of the
-    /// interrupt; `run` is its entry in the report's trap list.
-    Trap { run: usize },
+    /// interrupt; `run` is its entry in the report's trap list, and
+    /// `resume` the routine and source range the execution log gave its
+    /// records when the interrupt came (the wait or the move it
+    /// interrupted, or the statement that ran last): the records of
+    /// events after the return belong there again.
+    Trap { run: usize, resume: Resume },
+}
+
+/// The place in the execution log of what a trap routine interrupted: a
+/// routine (an index into `ModuleIr::routines`) and a source range.
+#[derive(Clone, Copy, Debug)]
+struct Resume {
+    routine: Option<u32>,
+    span: Span,
 }
 
 /// What one step of a stack did.
@@ -491,7 +503,7 @@ impl Engine {
     /// system error handler (Kernel p. 98), which ends the run.
     fn pass_up(&mut self, stack: &mut Vec<Activation>, flow: Flow) -> Result<Progress, Flow> {
         if let Some(done) = stack.pop()
-            && let OnReturn::Trap { run } = done.on_return
+            && let OnReturn::Trap { run, .. } = done.on_return
         {
             let trap = self.trap_ended(run);
             return Err(match flow {
@@ -572,6 +584,12 @@ impl Engine {
         self.interrupts.intno = Some(intno);
         self.interrupts.in_trap += 1;
         self.interrupts.motion_at_trap = self.motion_until;
+        // Where the log's records are now: they go back there when the
+        // trap routine returns.
+        let resume = Resume {
+            routine: self.at.routine,
+            span: self.at.span,
+        };
         let run = self.traps.len();
         self.traps.push(TrapRun {
             intno,
@@ -590,7 +608,13 @@ impl Engine {
         );
         // The depth limit counts a trap routine like a call.
         let depth = stack.last().map_or(0, |a| a.depth + 1);
-        match self.enter_routine(module, trap, Vec::new(), depth, OnReturn::Trap { run }) {
+        match self.enter_routine(
+            module,
+            trap,
+            Vec::new(),
+            depth,
+            OnReturn::Trap { run, resume },
+        ) {
             Ok(act) => {
                 stack.push(act);
                 Ok(true)
@@ -1194,13 +1218,22 @@ impl Engine {
             // its next poll instant). The moves the trap routine queued
             // were played, and the robot has finished them, before its
             // return (`returns_from_trap`): the return is at the clock.
-            OnReturn::Trap { run } => {
+            OnReturn::Trap { run, resume } => {
                 let trap = self.trap_ended(run);
                 self.at.t = Some(self.clock);
                 self.record(
                     LogKind::Interrupt,
                     rapid_sys::trap_returned_line(&trap, self.clock),
                 );
+                // What happens from now on until the interrupted routine
+                // moves on (the input of a scripted rule, the end of a
+                // pulse, while it still waits or the robot still moves)
+                // belongs to the place the trap routine interrupted, not
+                // to the trap routine. Only the place: the time the
+                // context holds stays as it was (docs/decisions.md,
+                // package M4-c8).
+                self.at.routine = resume.routine;
+                self.at.span = resume.span;
                 Ok(Progress::Ran)
             }
         }
@@ -1720,7 +1753,7 @@ impl Engine {
                 // Instr p. 581: "If the RAISE instruction is present in a
                 // trap routine, the error is dealt with by the system's
                 // error handler" (its own error handler is not asked).
-                if let OnReturn::Trap { run } = act.on_return
+                if let OnReturn::Trap { run, .. } = act.on_return
                     && !act.in_handler
                     && matches!(
                         body.instrs.get(act.pc).map(|i| &i.kind),

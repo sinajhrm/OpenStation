@@ -15,19 +15,19 @@
 0.250000 15 exec trTick TimerTraps:19:9
 0.250000 16 io trTick TimerTraps:19:9 Set doTick := 1 (pulse of 0.05 s, t=0.250 s)
 0.250000 17 interrupt trTick TimerTraps:17:5 TRAP trTick returned (t=0.250 s)
-0.300000 18 io trTick TimerTraps:17:5 Set doTick := 0 (pulse end, t=0.300 s)
+0.300000 18 io main TimerTraps:12:9 Set doTick := 0 (pulse end, t=0.300 s)
 0.500000 19 interrupt trTick TimerTraps:17:5 TRAP trTick for interrupt 1 (t=0.500 s)
 0.500000 20 exec trTick TimerTraps:18:9
 0.500000 21 exec trTick TimerTraps:19:9
 0.500000 22 io trTick TimerTraps:19:9 Set doTick := 1 (pulse of 0.05 s, t=0.500 s)
 0.500000 23 interrupt trTick TimerTraps:17:5 TRAP trTick returned (t=0.500 s)
-0.550000 24 io trTick TimerTraps:17:5 Set doTick := 0 (pulse end, t=0.550 s)
+0.550000 24 io main TimerTraps:12:9 Set doTick := 0 (pulse end, t=0.550 s)
 0.750000 25 interrupt trTick TimerTraps:17:5 TRAP trTick for interrupt 1 (t=0.750 s)
 0.750000 26 exec trTick TimerTraps:18:9
 0.750000 27 exec trTick TimerTraps:19:9
 0.750000 28 io trTick TimerTraps:19:9 Set doTick := 1 (pulse of 0.05 s, t=0.750 s)
 0.750000 29 interrupt trTick TimerTraps:17:5 TRAP trTick returned (t=0.750 s)
-0.800000 30 io trTick TimerTraps:17:5 Set doTick := 0 (pulse end, t=0.800 s)
+0.800000 30 io main TimerTraps:12:9 Set doTick := 0 (pulse end, t=0.800 s)
 0.900000 31 wait main TimerTraps:12:9 WaitTime 0.9 s (t=0.900 s)
 0.900000 32 exec main TimerTraps:13:9
 0.900000 33 exec main TimerTraps:14:9

@@ -50,7 +50,7 @@
 3.219174 50 exec trSensor PickPlace01:60:13
 3.219174 51 print trSensor PickPlace01:60:13 TPWrite: Unexpected sensor signal, count 1
 3.219174 52 interrupt trSensor PickPlace01:57:5 TRAP trSensor returned (t=3.219 s)
-3.319174 53 io trSensor PickPlace01:57:5 Input diPartPresent := 0 (rule 4, t=3.319 s)
+3.319174 53 io Place PickPlace01:35:9 Input diPartPresent := 0 (rule 4, t=3.319 s)
 3.990596 54 exec Place PickPlace01:36:9
 3.990596 55 io Place PickPlace01:36:9 Set doGripper := 0 (t=3.991 s)
 3.990596 56 exec Place PickPlace01:37:9

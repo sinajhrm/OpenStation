@@ -668,6 +668,114 @@ fn trap_records_during_a_motion_keep_execution_order_at_their_own_times() {
     }
 }
 
+/// The index of routine `name` in `m`, as the execution log names it.
+fn routine_index(m: &ModuleIr, name: &str) -> Option<u32> {
+    let i = m.routines.iter().position(|r| r.name.display == name)?;
+    u32::try_from(i).ok()
+}
+
+/// The execution log's record whose text starts with `start`.
+#[track_caller]
+fn record_of<'r>(report: &'r RunReport, start: &str) -> &'r virtual_controller::execlog::LogRecord {
+    report
+        .exec_log
+        .records()
+        .iter()
+        .find(|r| r.text.starts_with(start))
+        .unwrap_or_else(|| panic!("no record {start:?} in {:#?}", report.log))
+}
+
+#[test]
+fn events_after_a_trap_returns_belong_to_the_interrupted_wait() {
+    // Kernel p. 117: after a trap routine "The execution continues at the
+    // point of the interrupt." An event that comes after the return while
+    // main still waits (a scripted input, the end of a pulse the trap
+    // routine started) is main's, at its WaitTime, not the trap routine's
+    // (docs/decisions.md, package M4-c8).
+    let m = program(
+        "VAR intnum irEye;",
+        "  CONNECT irEye WITH trEye;\n  ISignalDI diEye, 1, irEye;\n  WaitTime 2;\n  TPWrite \
+         \"done\";",
+        "TRAP trEye\n  PulseDO \\PLength:=0.1, doLamp;\n  TPWrite \"trap\";\nENDTRAP",
+    );
+    let report = run(&m, inputs(&[(0.5, "diEye", 1.0), (0.8, "diEye", 0.0)]));
+    assert_clean(&report);
+    assert_eq!(traps(&report), [(1, 0.5, 0.5)]);
+    let main = routine_index(&m, "main");
+    let trap = routine_index(&m, "trEye");
+    assert!(main.is_some() && trap.is_some() && main != trap);
+    // The place of the wait: its own record, and the input that started
+    // the trap routine, written while main waited.
+    let wait = record_of(&report, "WaitTime 2 s");
+    let first = record_of(&report, "Input diEye := 1 (rule 1");
+    assert_eq!((wait.routine, first.routine), (main, main));
+    assert_eq!(first.span, wait.span);
+    // The trap routine's own records stay its own.
+    let print = record_of(&report, "TPWrite: trap");
+    let back = record_of(&report, "TRAP trEye returned");
+    assert_eq!((print.routine, back.routine), (trap, trap));
+    assert_ne!(print.span, wait.span);
+    // After the return: the end of the pulse (0.6 s) and the next input
+    // (0.8 s) are main's, at the wait, and keep their times and order.
+    let pulse_end = record_of(&report, "Set doLamp := 0 (pulse end");
+    let second = record_of(&report, "Input diEye := 0 (rule 2");
+    for (record, t_us) in [(pulse_end, 600_000), (second, 800_000)] {
+        assert_eq!(
+            (record.routine, record.span, record.t_us),
+            (main, wait.span, t_us),
+            "{:?}",
+            record.text
+        );
+    }
+    let at = |text: &str| position(&report, text);
+    assert!(
+        at("TRAP trEye returned (t=0.500 s)") < at("Set doLamp := 0 (pulse end, t=0.600 s)")
+            && at("Set doLamp := 0 (pulse end, t=0.600 s)")
+                < at("Input diEye := 0 (rule 2, t=0.800 s)")
+            && at("Input diEye := 0 (rule 2, t=0.800 s)") < at("WaitTime 2 s (t=2.000 s)")
+    );
+}
+
+#[test]
+fn events_after_a_trap_returns_belong_to_the_interrupted_move() {
+    // The same during a move: the input that comes after the trap routine
+    // returned, while the robot is still on its path, is main's, at the
+    // move the trap routine interrupted (docs/decisions.md, package M4-c8).
+    let rest = "TRAP trEye\n  SetDO doLamp, 1;\nENDTRAP";
+    let body = "  MoveAbsJ jA, v1000, fine, tool0;\n  CONNECT irEye WITH trEye;\n  ISignalDI \
+                diEye, 1, irEye;\n  MoveAbsJ jB, v500, fine, tool0;\n  Set doDone;";
+    let decls = format!("{JOINTS}\nVAR intnum irEye;");
+    let m = program(&decls, body, rest);
+    let plain = run(&m, IoSetup::default());
+    assert_clean(&plain);
+    let (m0, m1) = (plain.marks[1].t_start, plain.marks[1].t_end);
+    let mid = f64::midpoint(m0, m1);
+    let off = mid + 0.05;
+    assert!(
+        m0 < mid && off < m1,
+        "both inputs inside the move: {m0}..{m1}"
+    );
+    let report = run(&m, inputs(&[(mid, "diEye", 1.0), (off, "diEye", 0.0)]));
+    assert_clean(&report);
+    assert_eq!(traps(&report), [(1, mid, mid)]);
+    let main = routine_index(&m, "main");
+    let trap = routine_index(&m, "trEye");
+    let moved = record_of(&report, "MoveAbsJ jB");
+    let first = record_of(&report, "Input diEye := 1 (rule 1");
+    assert_eq!((moved.routine, first.routine), (main, main));
+    assert_eq!(first.span, moved.span);
+    let back = record_of(&report, "TRAP trEye returned");
+    assert_eq!(back.routine, trap);
+    let second = record_of(&report, "Input diEye := 0 (rule 2");
+    assert_eq!(
+        (second.routine, second.span, second.t_us),
+        (main, moved.span, micros_of(off))
+    );
+    // The robot and the cycle time do not notice.
+    assert!(report.trajectory == plain.trajectory);
+    assert_eq!(report.cycle_time_s, plain.cycle_time_s);
+}
+
 #[test]
 fn trap_waiting_past_the_motion_end_keeps_the_clock_monotonic() {
     let rest = "TRAP trEye\n  WaitTime 1.5;\nENDTRAP";

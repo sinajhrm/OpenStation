@@ -14,7 +14,7 @@
 1.500000 14 exec trEye SensorTrap:23:9
 1.500000 15 print trEye SensorTrap:23:9 TPWrite: eye 1
 1.500000 16 interrupt trEye SensorTrap:20:5 TRAP trEye returned (t=1.500 s)
-1.550000 17 io trEye SensorTrap:20:5 Input diPhotoEye := 0 (rule 2, t=1.550 s)
+1.550000 17 io main SensorTrap:16:9 Input diPhotoEye := 0 (rule 2, t=1.550 s)
 3.782945 18 exec main SensorTrap:17:9
 3.782945 19 exec main SensorTrap:18:9
 3.782945 20 print main SensorTrap:18:9 TPWrite: traps 1
