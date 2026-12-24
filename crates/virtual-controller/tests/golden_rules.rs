@@ -7,9 +7,13 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use common::golden::{
-    CLOSE_ABS, CLOSE_REL, Hold, close_difference, closeness, decide_hold, golden_difference,
-    math_fingerprint, report_text,
+    CLOSE_ABS, CLOSE_REL, Hold, close_difference, closeness, decide_hold, deviation_line,
+    difference_under, golden_difference, math_fingerprint, may_bless, missing_runs, report_text,
+    test_outcomes,
 };
 use glam::DVec3;
 use virtual_controller::exec::{RunReport, TcpSample, TrajSample};
@@ -135,6 +139,23 @@ fn a_trace_agrees_by_its_length_and_its_summary_not_its_fingerprint() {
         "trajectory: 196 samples, fingerprint 7e3fb90963ab34c0",
         "tcp_trace: 196 samples, fingerprint 7e3fb90963ab34c0",
     );
+    // One sample apart is the limit, and the two lengths are what is
+    // noted for it.
+    let (label, one_apart) = closeness(
+        "tcp_trace: 196 samples, fingerprint 7e3fb90963ab34c0\n",
+        "tcp_trace: 197 samples, fingerprint b4a008bd0226c9d3\n",
+    )
+    .widest
+    .expect("the lengths differ");
+    assert_eq!(label, "tcp_trace: 196 samples, ");
+    assert_eq!(
+        (
+            one_apart.used.to_bits(),
+            one_apart.want.to_bits(),
+            one_apart.got.to_bits()
+        ),
+        (1.0_f64.to_bits(), 196.0_f64.to_bits(), 197.0_f64.to_bits())
+    );
     // The summary under it is held like every other number.
     differs(
         "  highest: [1580.0, 60.0, 2908.644109753149]",
@@ -150,48 +171,372 @@ fn a_trace_agrees_by_its_length_and_its_summary_not_its_fingerprint() {
     );
 }
 
-#[test]
-fn a_rounded_number_of_the_log_may_differ_by_one_of_its_last_place() {
+/// A golden log of one line against another machine's.
+fn log_lines_differ(want: &str, got: &str) -> Option<String> {
     let log = |line: &str| format!("error: none\nmarks: 0\nlog: 1\n  {line}\n");
-    let close = |want: &str, got: &str| close_difference(&log(want), &log(got));
+    close_difference(&log(want), &log(got))
+}
+
+#[test]
+fn a_number_the_engine_rounded_may_differ_by_one_of_its_last_place() {
     // 0.495 s is "+0.49 s" on one machine and "+0.50 s" on the next.
     assert_eq!(
-        close(
+        log_lines_differ(
             "MoveL pX: 0.770 s (t=2.622 s), held back by joint speed +0.49 s",
             "MoveL pX: 0.770 s (t=2.622 s), held back by joint speed +0.50 s"
         ),
         None
     );
+    // An angle of a singularity note, one place.
     assert_eq!(
-        close(
+        log_lines_differ(
             "note: MoveL pX: near the wrist singularity (axis 5 at -0.3°)",
             "note: MoveL pX: near the wrist singularity (axis 5 at -0.4°)"
         ),
         None
     );
+    assert_eq!(
+        log_lines_differ(
+            "note: MoveL pX: near the elbow singularity (arm nearly stretched, 0.4° from straight)",
+            "note: MoveL pX: near the elbow singularity (arm nearly stretched, 0.5° from straight)"
+        ),
+        None
+    );
+    // A position, one place each.
+    assert_eq!(
+        log_lines_differ(
+            "MoveL p1: target (0.4, -0.1, 0.5) mm is out of reach",
+            "MoveL p1: target (0.5, 0.0, 0.4) mm is out of reach"
+        ),
+        None
+    );
+    // A distance in whole millimetres.
+    assert_eq!(
+        log_lines_differ(
+            "note: MoveL pX: near the shoulder singularity (wrist centre 30 mm from axis 1) at \
+             t=2.236 s",
+            "note: MoveL pX: near the shoulder singularity (wrist centre 31 mm from axis 1) at \
+             t=2.237 s"
+        ),
+        None
+    );
+    // A time with three places needs no more than every number gets.
+    assert_eq!(
+        log_lines_differ("MoveL pX: 0.770 s", "MoveL pX: 0.771 s"),
+        None
+    );
+
     // Two of the last place is more than rounding.
-    let message = close(
+    let message = log_lines_differ(
         "note: MoveL pX: near the wrist singularity (axis 5 at -0.3°)",
         "note: MoveL pX: near the wrist singularity (axis 5 at -0.6°)",
     )
     .expect("0.3° more is not rounding");
     assert!(message.contains("line 4"), "{message}");
-    // Outside the log a number is printed in full, and its last place
-    // means nothing: 0.49 and 0.50 differ by more than 2 ms and 0.1 %.
-    assert!(
-        close_difference(
-            "error: none\n  0.49 to 1.5 (at 0..4)\n",
-            "error: none\n  0.50 to 1.5 (at 0..4)\n"
-        )
-        .is_some()
-    );
+    for (want, got) in [
+        (
+            "held back by joint speed +0.49 s",
+            "held back by joint speed +0.52 s",
+        ),
+        (
+            "target (0.4, -0.1, 0.5) mm is out of reach",
+            "target (0.7, -0.1, 0.5) mm is out of reach",
+        ),
+        (
+            "(wrist centre 30 mm from axis 1)",
+            "(wrist centre 32 mm from axis 1)",
+        ),
+        ("MoveL pX: 0.770 s", "MoveL pX: 0.775 s"),
+    ] {
+        assert!(log_lines_differ(want, got).is_some(), "{want} / {got}");
+    }
     // The error line is text the run printed, as the log is.
     assert_eq!(
         close_difference(
-            "error: MoveL p1: 2734.4 mm is out of reach (at 0..4)\n",
-            "error: MoveL p1: 2734.5 mm is out of reach (at 0..4)\n"
+            "error: MoveL p1: the wrist centre is 0.4° past its limit (at 0..4)\n",
+            "error: MoveL p1: the wrist centre is 0.5° past its limit (at 0..4)\n"
         ),
         None
+    );
+    // Outside the text the run printed a number is written in full, and
+    // its last place means nothing: 0.49 and 0.50 differ by more than 2 ms
+    // and 0.1 %, also with a plus sign and a unit behind them.
+    assert!(
+        close_difference(
+            "error: none\n  +0.49 s to 1.5 (at 0..4)\n",
+            "error: none\n  +0.50 s to 1.5 (at 0..4)\n"
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn a_number_printed_in_full_is_held_in_the_log_as_everywhere() {
+    // What a program printed, the length of a wait and a signal's value
+    // are written in full (`fmt_num`), not rounded: no machine turns 0.5
+    // into 0.6, and the close hold must not either.
+    for (want, got) in [
+        ("TPWrite: x=0.5", "TPWrite: x=0.6"),
+        ("TPWrite: 0.25", "TPWrite: 0.26"),
+        ("TPWrite: 2.5", "TPWrite: 2.6"),
+        ("TPWrite: 0.05", "TPWrite: 0.06"),
+        ("WaitTime 0.5 s (t=0.500 s)", "WaitTime 0.6 s (t=0.500 s)"),
+        // Two places and a unit, but no plus sign: not the held-back time.
+        ("WaitTime 0.25 s (t=0.250 s)", "WaitTime 0.26 s (t=0.250 s)"),
+        ("Set ao1 := 0.5 (t=0.000 s)", "Set ao1 := 0.6 (t=0.000 s)"),
+        // Whole numbers that are not the one rounded distance.
+        ("zone 30 mm", "zone 31 mm"),
+        (
+            "wrist centre 30 mm past the stop",
+            "wrist centre 31 mm past the stop",
+        ),
+        // One place, but neither an angle nor a position.
+        ("gain 0.4 (set)", "gain 0.5 (set)"),
+        ("(0.4, -0.1) gain", "(0.5, -0.1) gain"),
+    ] {
+        assert!(
+            log_lines_differ(want, got).is_some(),
+            "`{want}` and `{got}` must differ"
+        );
+    }
+    let message = close_difference(
+        "error: \\V must be a TCP speed above 0 mm/s, got 0.5 (at 0..4)\n",
+        "error: \\V must be a TCP speed above 0 mm/s, got 0.6 (at 0..4)\n",
+    )
+    .expect("another speed");
+    assert!(message.contains("0.5 and 0.6 differ by"), "{message}");
+    // Within the tolerance they agree, as everywhere.
+    assert_eq!(log_lines_differ("TPWrite: 0.25", "TPWrite: 0.2501"), None);
+}
+
+/// The fixed-place formats in the code of the engine (not its tests), as
+/// (file and line, digits after the point, text before the opening brace,
+/// text after the closing brace).
+fn fixed_place_formats() -> Vec<(String, u32, String, String)> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = Vec::new();
+    let mut files: Vec<_> = std::fs::read_dir(&src)
+        .unwrap_or_else(|e| panic!("{}: {e}", src.display()))
+        .map(|entry| entry.expect("a file of src").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    for path in files {
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        for (n, line) in text.lines().enumerate() {
+            // The tests of a file follow its code.
+            if line.trim() == "#[cfg(test)]" {
+                break;
+            }
+            let mut rest = line;
+            let mut at = 0;
+            while let Some(open) = rest.find('{') {
+                let Some(len) = rest[open..].find('}') else {
+                    break;
+                };
+                let inside = &rest[open + 1..open + len];
+                let spec = inside.rsplit_once(':').map_or("", |(_, spec)| spec);
+                if let Some((flags, places)) = spec.split_once('.')
+                    && flags.chars().all(|c| "<^>+-#0123456789".contains(c))
+                    && let Ok(places) = places.parse::<u32>()
+                {
+                    let before: String = line[..at + open].chars().rev().take(16).collect();
+                    let before: String = before.chars().rev().collect();
+                    let after: String = rest[open + len + 1..].chars().take(16).collect();
+                    found.push((format!("{name}:{}", n + 1), places, before, after));
+                }
+                at += open + len + 1;
+                rest = &rest[open + len + 1..];
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_engine_rounds_numbers_only_in_the_formats_the_close_hold_knows() {
+    // The close hold gives one of the last printed place to a number the
+    // engine rounded for a reader, and knows such a number by what stands
+    // around it (`rounding_slack` in tests/common/golden.rs). A new
+    // rounded format in the engine would be held too strictly on another
+    // machine, or not at all, without anyone deciding it: so every
+    // fixed-place format of the engine's code is one of these.
+    let known = |places: u32, before: &str, after: &str| match places {
+        // `1.852 s`: a time; one of its last place is within the tolerance.
+        3 => after.starts_with(" s"),
+        // `+0.50 s`: how long a move was held back.
+        2 => before.ends_with('+') && after.starts_with(" s"),
+        // `12.3°`, the magnitude of the wrist note (its `°` follows where
+        // the note is put together), and `(x, y, z) mm`.
+        1 => {
+            after.starts_with('°')
+                || after.starts_with("\")")
+                || after.starts_with(", {")
+                || after.starts_with(") mm")
+        }
+        // `wrist centre 30 mm from axis 1`, and a whole number printed as
+        // one (`fmt_num`, `fmt_rapid_num`: the value is whole already).
+        0 => {
+            (before.ends_with("wrist centre ") && after.starts_with(" mm from axis 1"))
+                || after.starts_with("\")")
+                || after.starts_with("\", ")
+        }
+        _ => false,
+    };
+    let formats = fixed_place_formats();
+    // The scan sees the formats it is about (were it blind, it would pass
+    // with nothing checked).
+    for places in [0, 1, 2, 3] {
+        assert!(
+            formats.iter().any(|(_, p, ..)| *p == places),
+            "no format with {places} place(s) found in the engine: {formats:#?}"
+        );
+    }
+    let unknown: Vec<String> = formats
+        .iter()
+        .filter(|(_, places, before, after)| !known(*places, before, after))
+        .map(|(at, places, before, after)| format!("{at}: `{before}{{:.{places}}}{after}`"))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "the engine prints a number in a fixed-place format the close hold of the golden files \
+         does not know:\n  {}\nteach `rounding_slack` in tests/common/golden.rs what another \
+         machine may round differently there, and add the format to this test",
+        unknown.join("\n  ")
+    );
+}
+
+#[test]
+fn only_the_machine_that_wrote_the_files_may_bless_in_a_debug_build() {
+    let (wrote, other) = (0x1111_u64, 0x2222_u64);
+    // The machine that wrote the files, in a debug build: yes, and the
+    // record stays.
+    assert_eq!(may_bless(true, Some(wrote), wrote), Ok(false));
+    // The first machine to write any: yes, and it is recorded.
+    assert_eq!(may_bless(true, None, wrote), Ok(true));
+    // Another machine: no, and the message names both.
+    let why = may_bless(true, Some(wrote), other).expect_err("another machine");
+    assert!(
+        why.contains("0000000000001111") && why.contains("0000000000002222"),
+        "{why}"
+    );
+    // An optimized build: no, wherever.
+    for recorded in [Some(wrote), Some(other), None] {
+        let why = may_bless(false, recorded, wrote).expect_err("an optimized build");
+        assert!(why.contains("debug builds"), "{why}");
+    }
+}
+
+#[test]
+fn the_exact_hold_sees_a_last_bit_and_the_close_hold_does_not() {
+    let want = "error: none\ncycle_time_s: 1.1006384771867426\ninstructions: 2\n";
+    let last_bit = "error: none\ncycle_time_s: 1.1006384771867428\ninstructions: 2\n";
+    let message = difference_under(Hold::Exact, want, last_bit).expect("a last bit is seen");
+    assert!(
+        message.starts_with("first difference at line 2:"),
+        "{message}"
+    );
+    assert_eq!(difference_under(Hold::Close, want, last_bit), None);
+    // The same text passes both; a millisecond more fails both.
+    assert_eq!(difference_under(Hold::Exact, want, want), None);
+    assert_eq!(difference_under(Hold::Close, want, want), None);
+    let slower = "error: none\ncycle_time_s: 1.11\ninstructions: 2\n";
+    assert!(difference_under(Hold::Exact, want, slower).is_some());
+    let message = difference_under(Hold::Close, want, slower).expect("9 ms slower");
+    assert!(message.starts_with("1 line(s) differ"), "{message}");
+}
+
+#[test]
+fn a_line_of_the_deviations_file_is_what_the_ci_step_reads() {
+    // The CI step sorts the file by its first field as a number and
+    // counts the lines whose third tab-separated field is `same`.
+    let want = "error: none\ncycle_time_s: 3.105425265145147\ninstructions: 2\n";
+    assert_eq!(
+        deviation_line("exec/a_run#1", want, want),
+        "0.000e0\texec/a_run#1\tsame\n"
+    );
+    let line = deviation_line(
+        "exec/a_run#1",
+        want,
+        "error: none\ncycle_time_s: 3.105424999470314\ninstructions: 2\n",
+    );
+    let fields: Vec<&str> = line
+        .strip_suffix('\n')
+        .expect("a whole line")
+        .split('\t')
+        .collect();
+    assert_eq!(fields.len(), 5, "{line:?}");
+    let used: f64 = fields[0].parse().expect("the share of the tolerance");
+    assert!(used > 4e-5 && used < 6e-5, "{line:?}");
+    assert_eq!(
+        fields[1..],
+        [
+            "exec/a_run#1",
+            "cycle_time_s: 3.10542526",
+            "3.105425265145147",
+            "3.105424999470314"
+        ]
+    );
+    // Only fingerprints differ: no number to name.
+    assert_eq!(
+        deviation_line(
+            "programs/p",
+            "trajectory: 2 samples, fingerprint 99e359fd15213b13\n",
+            "trajectory: 2 samples, fingerprint ef0bf4306aebf95d\n"
+        ),
+        "0.000e0\tprograms/p\tfingerprints only\n"
+    );
+    // Beyond the tolerance: sorted to the top.
+    let line = deviation_line("exec/a_run#2", want, "error: none\ncycle_time_s: 4.0\n");
+    assert_eq!(
+        line,
+        "9.999e0\texec/a_run#2\t2 line(s) beyond the tolerance\n"
+    );
+    let first: f64 = line
+        .split('\t')
+        .next()
+        .unwrap_or("")
+        .parse()
+        .expect("a number");
+    assert!(first > 1.0);
+}
+
+#[test]
+fn a_test_left_out_does_not_count_as_having_run() {
+    let outcomes = test_outcomes(
+        "running 4 tests\n\
+         test exec::tests::made ... ok\n\
+         test exec::tests::left_out ... ignored\n\
+         test exec::tests::left_out_with_a_reason ... ignored, waits for a fix\n\
+         test exec::tests::broken ... FAILED\n",
+    );
+    assert_eq!(
+        outcomes,
+        BTreeMap::from([("broken".to_owned(), false), ("made".to_owned(), true)])
+    );
+    // A golden file whose test was left out pins nothing: it is reported,
+    // like a file without its test. A failing test is not (it fails on
+    // its own).
+    let wanted = BTreeMap::from([
+        ("broken".to_owned(), 2),
+        ("left_out".to_owned(), 3),
+        ("left_out_with_a_reason".to_owned(), 1),
+        ("made".to_owned(), 1),
+    ]);
+    let made = BTreeMap::from([("made".to_owned(), 1)]);
+    let problems = missing_runs(&wanted, &made, &outcomes);
+    assert_eq!(problems.len(), 2, "{problems:#?}");
+    assert!(
+        problems[0].starts_with("left_out.txt: no test of that name ran"),
+        "{problems:#?}"
+    );
+    assert!(
+        problems[1].starts_with("left_out_with_a_reason.txt: no test of that name ran"),
+        "{problems:#?}"
     );
 }
 

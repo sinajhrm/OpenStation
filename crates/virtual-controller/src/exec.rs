@@ -4020,7 +4020,8 @@ mod tests {
         assert_eq!(
             golden::missing_runs(&wanted, &made, &outcomes),
             [
-                "gone.txt: no test of that name ran (a golden file without its test?)",
+                "gone.txt: no test of that name ran (a test left out with #[ignore], or a golden \
+                 file without its test?)",
                 "short.txt: the test made 1 of the file's 2 run(s); nothing was compared with \
                  the rest",
             ]
