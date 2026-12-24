@@ -163,7 +163,7 @@ pub(super) static SPECS: &[Spec] = &[
     },
     Spec {
         name: "import",
-        summary: "Import a part (STEP, SAT, STL, OBJ)",
+        summary: "Import a part (STEP, SAT, STL, OBJ, glTF)",
         params: &[req("path", Kind::File, "the file")],
         edits: true,
         kind: CmdKind::File,
@@ -2000,9 +2000,14 @@ fn save(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
 
 fn import(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let path = Path::new(a.need("path")?);
-    let part = state(ctx)
-        .import_path(path)
-        .map_err(|e| ApiError::new(e.to_string()))?;
+    // The same sentence as the window's import: it names the file, then
+    // says what is wrong with it.
+    let part = state(ctx).import_path(path).map_err(|e| {
+        ApiError::new(crate::i18n::fill(
+            crate::i18n::tr(crate::i18n::Text::StatusImportFailed),
+            &[&path.display().to_string(), &e.to_string()],
+        ))
+    })?;
     Ok(Outcome::say(format!(
         "imported {} ({} triangles, {} exact circles)",
         part.name, part.triangles, part.circles

@@ -440,6 +440,167 @@ fn sc_m2_13_display_modes_toggle_and_three_snaps_give_exact_poses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A committed, hand-written mesh sample in `e2e/samples/`.
+fn mesh_sample(file: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../e2e/samples")
+        .join(file)
+}
+
+#[test]
+fn sc_m2_14_mesh_parts_import_in_millimetres_z_up() {
+    use automation_api::DisplayStyle;
+    use glam::{DVec3, Vec3};
+    use openstation_app::api::{self, ApiError, Call, Ctx, Outcome};
+
+    let engine = |app: &mut AppAutomation, call: Call| -> Result<Outcome, ApiError> {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        api::run(&mut ctx, &call)
+    };
+
+    // GIVEN the demo station.
+    let mut app = AppAutomation::new(AppState::demo());
+    let names_at_first = entity_names(&app);
+    let table_at_first = display_of(&app, "Table");
+
+    // WHEN each sample is imported through the engine (the command the
+    // File menu's Import, drag-drop and every client run): one part and
+    // one undo step each, named after the file.
+    let samples = [
+        ("cube_stl.stl", "cube_stl", 12),
+        ("cube_obj.obj", "cube_obj", 12),
+        ("tri_gltf.gltf", "tri_gltf", 1),
+    ];
+    for (file, part, triangles) in samples {
+        let steps = app.state.journal.undo_len();
+        let out = engine(
+            &mut app,
+            Call::new("import").with("path", mesh_sample(file).display()),
+        )
+        .unwrap_or_else(|e| panic!("{file}: {}", e.message));
+        assert_eq!(
+            out.message,
+            format!("imported {part} ({triangles} triangles, 0 exact circles)"),
+            "{file}"
+        );
+        assert_eq!(app.state.journal.undo_len(), steps + 1, "{file}");
+    }
+
+    // THEN the hook lists the three parts, beside everything that was
+    // there; each sits at the identity, so its mesh is in world millimetres.
+    let names = entity_names(&app);
+    assert_eq!(names.len(), names_at_first.len() + 3, "{names:?}");
+    for (_, part, _) in samples {
+        assert!(names.iter().any(|n| n == part), "{part} in {names:?}");
+        let ProbeValue::Pose(pose) = app
+            .probe(&Probe::EntityPose(EntityId(part.to_owned())))
+            .unwrap()
+        else {
+            panic!("EntityPose answered with the wrong variant");
+        };
+        assert_eq!(pose.translation_mm, [0.0; 3], "{part}");
+        assert_eq!(pose.rotation_wxyz, [1.0, 0.0, 0.0, 0.0], "{part}");
+    }
+
+    // AND the STL and OBJ cubes are 0..100 mm on each axis: neither format
+    // carries units or an up axis, so they are read as millimetres, Z up,
+    // and nothing is scaled (station_model::import defaults). The corners
+    // are whole numbers, exact in f32: compared bit for bit.
+    for part in ["cube_stl", "cube_obj"] {
+        let id = app.state.object_by_name(part).unwrap();
+        let bounds = app.state.station.world_bounds(id).unwrap();
+        assert_eq!(bounds.min, Vec3::ZERO, "{part}");
+        assert_eq!(bounds.max, Vec3::splat(100.0), "{part}");
+    }
+
+    // AND the glTF triangle is in millimetres with Z up (glTF 2.0, 3.4:
+    // metres, +Y up, +Z forward): its vertices (0,0,0), (1,0,0), (0,0,-1)
+    // under a node lifted 1 m along glTF +Y land at (0,0,1000),
+    // (1000,0,1000) and (0,1000,1000) mm. The scale by 1000 and the
+    // rotation are f32 arithmetic: within 1e-3 mm.
+    let id = app.state.object_by_name("tri_gltf").unwrap();
+    let mesh_id = app.state.station.object(id).unwrap().mesh.unwrap();
+    let positions: Vec<DVec3> = app
+        .state
+        .station
+        .mesh(mesh_id)
+        .unwrap()
+        .positions()
+        .iter()
+        .map(|p| p.as_dvec3())
+        .collect();
+    assert_eq!(positions.len(), 3, "{positions:?}");
+    for expected in [
+        DVec3::new(0.0, 0.0, 1000.0),
+        DVec3::new(1000.0, 0.0, 1000.0),
+        DVec3::new(0.0, 1000.0, 1000.0),
+    ] {
+        assert!(
+            positions.iter().any(|p| (*p - expected).length() < 1e-3),
+            "{expected} in {positions:?}"
+        );
+    }
+
+    // AND each part is drawn Shaded until one display.set turns all three
+    // to Wireframe in one undo step; the table is not touched.
+    for (_, part, _) in samples {
+        let report = display_of(&app, part);
+        assert_eq!(report.own_mode, DisplayStyle::Shaded, "{part}");
+        assert_eq!(report.effective_mode, DisplayStyle::Shaded, "{part}");
+        assert!(report.drawn.fill && !report.drawn.edges, "{part}");
+    }
+    let steps = app.state.journal.undo_len();
+    engine(
+        &mut app,
+        Call::parse("display.set objects=cube_stl,cube_obj,tri_gltf mode=wireframe").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+    for (_, part, _) in samples {
+        let report = display_of(&app, part);
+        assert_eq!(report.own_mode, DisplayStyle::Wireframe, "{part}");
+        assert_eq!(report.effective_mode, DisplayStyle::Wireframe, "{part}");
+        assert!(!report.drawn.fill && report.drawn.edges, "{part}");
+    }
+    assert_eq!(display_of(&app, "Table"), table_at_first);
+
+    // AND a bad file is refused with a sentence that names it and says what
+    // is wrong; nothing is added and nothing goes on the undo list.
+    let dir = scratch("sc-m2-14");
+    let broken = dir.join("broken_part.stl");
+    std::fs::write(&broken, b"garbage").unwrap();
+    // A file name may hold "{}": it stays in the name, and the reason
+    // still goes after "failed:".
+    let braces = dir.join("broken{}_part.stl");
+    std::fs::write(&braces, b"garbage").unwrap();
+    let missing = dir.join("missing_part.obj");
+    let names = entity_names(&app);
+    let steps = app.state.journal.undo_len();
+    for (path, why) in [
+        (&broken, "invalid Stl file"),
+        (&braces, "invalid Stl file"),
+        (&missing, "cannot read the file"),
+    ] {
+        let err = engine(&mut app, Call::new("import").with("path", path.display()))
+            .err()
+            .unwrap_or_else(|| panic!("{} was imported", path.display()));
+        let shown = path.display().to_string();
+        assert!(
+            err.message
+                .starts_with(&format!("Import of {shown} failed: ")),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains(why), "{}", err.message);
+        assert_eq!(entity_names(&app), names);
+        assert_eq!(app.state.journal.undo_len(), steps);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn sample_sat_plate() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/samples/plasma-plate.sat")
 }

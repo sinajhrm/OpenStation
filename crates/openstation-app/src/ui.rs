@@ -2381,9 +2381,8 @@ impl OpenStationApp {
                 self.status = format_imported_status(&part);
             }
             Err(e) => {
-                self.status = tr(Text::StatusImportFailed)
-                    .replacen("{}", what, 1)
-                    .replacen("{}", &e.to_string(), 1);
+                self.status =
+                    crate::i18n::fill(tr(Text::StatusImportFailed), &[what, &e.to_string()]);
             }
         }
     }

@@ -1,0 +1,18 @@
+# A 100 mm cube from (0,0,0) to (100,100,100), written by hand for the
+# SC-M2-14 mesh import scenario. Faces wind counter-clockwise seen from
+# outside the cube.
+o cube_obj
+v 0 0 0
+v 100 0 0
+v 100 100 0
+v 0 100 0
+v 0 0 100
+v 100 0 100
+v 100 100 100
+v 0 100 100
+f 1 4 3 2
+f 5 6 7 8
+f 1 2 6 5
+f 4 8 7 3
+f 1 5 8 4
+f 2 3 7 6

@@ -3012,9 +3012,46 @@ work_texts! {
     PlaceRayBackup => "A backup is open: a new target there belongs to a routine. Use target.snap with path=<routine> to add it as a move.",
     NoCircleOn => "{} has no exact circles (hole rims) to take a centre from: choose another snap mode, or a part with exact CAD circles.",
 }
+
+/// Fills the `{}` slots of a template in one pass, in order. A value that
+/// itself contains `{}` (a file name may) is copied as it is and never
+/// taken for a later slot. Slots without a value stay `{}`; values
+/// without a slot are left out.
+pub fn fill(template: &str, args: &[&str]) -> String {
+    let extra: usize = args.iter().map(|a| a.len()).sum();
+    let mut out = String::with_capacity(template.len() + extra);
+    let mut rest = template;
+    let mut values = args.iter();
+    while let Some(at) = rest.find("{}") {
+        out.push_str(&rest[..at]);
+        match values.next() {
+            Some(v) => out.push_str(v),
+            None => out.push_str("{}"),
+        }
+        rest = &rest[at + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value with `{}` in it (a file named `a{}.stl`) stays in its own
+    /// slot; the next value still goes in the next slot.
+    #[test]
+    fn fill_keeps_braces_inside_a_value() {
+        assert_eq!(
+            fill(
+                tr(Text::StatusImportFailed),
+                &["parts/a{}.stl", "invalid Stl file"]
+            ),
+            "Import of parts/a{}.stl failed: invalid Stl file"
+        );
+        assert_eq!(fill("{} and {}", &["x"]), "x and {}");
+        assert_eq!(fill("no slot", &["x"]), "no slot");
+    }
 
     /// Every character the interface texts use has a glyph in the fonts
     /// egui bundles (proportional; the move and call rows are monospace),
