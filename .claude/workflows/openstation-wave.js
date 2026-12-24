@@ -8,6 +8,12 @@ export const meta = {
   ],
 }
 
+// args: { wave, today, scratch, main, tracks: [{ name, kind: 'lib'|'app', jobs, lane, target, branch,
+//   packages: [{ id, brief, size, title, note, model ('fable' only for the hard ones; Opus otherwise),
+//     resume (uncommitted work of an interrupted author is in the checkout),
+//     built (the author's result object: skip the author), review (a review's result: skip the review),
+//     fixResume (uncommitted work of an interrupted fixer is in the checkout),
+//     rereviewMajors (review again after fixing major findings, not only blockers) }] }] }
 const A = args || {}
 const TRACKS = A.tracks || []
 const SCRATCH = A.scratch
@@ -207,22 +213,25 @@ const results = await parallel(TRACKS.map(t => async () => {
       log(`${p.id}: not built; the rest of lane ${t.name} is skipped`)
       break
     }
-    let review = null
-    try {
-      review = await agent(reviewPrompt(t, p, impl), { label: `review ${p.id}`, phase: 'Review', model: 'opus', effort: 'high', schema: REVIEW_SCHEMA })
-    } catch (e) {
-      review = null
+    let review = p.review || null
+    if (!review) {
+      try {
+        review = await agent(reviewPrompt(t, p, impl), { label: `review ${p.id}`, phase: 'Review', model: 'opus', effort: 'high', schema: REVIEW_SCHEMA })
+      } catch (e) {
+        review = null
+      }
     }
     let fix = null
     let review2 = null
     const needsFix = review && (review.verdict === 'fix-needed' || (review.findings || []).length > 0 || (review.brief_steps_missing || []).length > 0)
     if (needsFix) {
       try {
-        fix = await agent(fixPrompt(t, p, impl, review), { label: `fix ${p.id}`, phase: 'Fix', model: coder, effort: 'high', schema: FIX_SCHEMA })
+        const resumeNote = p.fixResume ? `\n\nINTERRUPTED FIX WORK IS IN THIS CHECKOUT. An earlier agent was cut off (the account's usage limit) while fixing exactly these findings. Its uncommitted changes are here on top of the package's commit: run git status --short and git diff and read them all first (new files show as untracked: read them too). Its reasoning is lost and NOTHING it wrote was built or tested. Keep what is right, complete what is missing, correct what is wrong, and verify everything as step 3 says before you amend the commit. Say in your report, finding by finding, what the interrupted work had done and what you changed.`  : ''
+        fix = await agent(fixPrompt(t, p, impl, review) + resumeNote, { label: `fix ${p.id}`, phase: 'Fix', model: coder, effort: p.size === 'L' ? 'xhigh' : 'high', schema: FIX_SCHEMA })
       } catch (e) {
         fix = null
       }
-      const hadBlocker = (review.findings || []).some(f => f.severity === 'blocker')
+      const hadBlocker = (review.findings || []).some(f => f.severity === 'blocker' || (p.rereviewMajors && f.severity === 'major'))
       if (fix && hadBlocker) {
         const impl2 = { ...impl, head_sha: fix.head_sha || impl.head_sha }
         try {
