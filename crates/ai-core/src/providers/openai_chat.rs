@@ -391,8 +391,8 @@ impl Decoder for Stream {
             native: None,
         };
         let value = json!(message.to_json());
-        Ok(Turn {
-            message: Message {
+        Ok(Turn::new(
+            Message {
                 native: Some(Native {
                     kind: super::Kind::OpenAiChat,
                     model: self.model,
@@ -400,9 +400,9 @@ impl Decoder for Stream {
                 }),
                 ..message
             },
-            usage: self.usage,
+            self.usage,
             stop,
-        })
+        ))
     }
 }
 

@@ -143,6 +143,269 @@ pub fn result_parts(r: &mcp::ToolResult) -> Vec<Part> {
         .collect()
 }
 
+/// Tokens in a few characters: `410`, `3.2k`, `1.25M`.
+#[must_use]
+pub fn short_tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1_000.0),
+        _ => format!("{:.2}M", n as f64 / 1_000_000.0),
+    }
+}
+
+/// One model's attempt at an answer, as the transcript keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetaAttempt {
+    /// The provider.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// Its tokens.
+    pub usage: ai_core::Usage,
+    /// What it cost (`None`: the model has no price).
+    pub cost: Option<f64>,
+    /// How it ended.
+    pub outcome: ai_core::AttemptOutcome,
+}
+
+/// The words of an answer's meta line, as templates with `{}` slots: the
+/// panel takes them from `i18n.rs`, the Markdown export uses
+/// [`MetaWords::EXPORT`].
+#[derive(Debug, Clone, Copy)]
+pub struct MetaWords<'a> {
+    /// Input (with cache writes), cache reads, output: `{} in, {} cached,
+    /// {} out`.
+    pub tokens: &'a str,
+    /// The model that declined: `fallback from {}: declined`.
+    pub fallback: &'a str,
+    /// One attempt: model, how it ended, input, output, then the cost part
+    /// (`, $0.0021` or nothing): `{} {} ({} in, {} out{})`.
+    pub attempt: &'a str,
+    /// How an attempt ended: answered, declined, failed.
+    pub answered: &'a str,
+    /// See `answered`.
+    pub refused: &'a str,
+    /// See `answered`.
+    pub failed: &'a str,
+}
+
+impl MetaWords<'static> {
+    /// The words of the Markdown export (the outcome words are the ids a
+    /// saved chat keeps).
+    pub const EXPORT: Self = Self {
+        tokens: "{} in, {} cached, {} out",
+        fallback: "fallback from {}: declined",
+        attempt: "{} {} ({} in, {} out{})",
+        answered: "answered",
+        refused: "refused",
+        failed: "failed",
+    };
+}
+
+/// What an answer used and cost, shown under it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnMeta {
+    /// The provider that answered.
+    pub provider: String,
+    /// The model that answered.
+    pub model: String,
+    /// Every token billed for it (all attempts).
+    pub usage: ai_core::Usage,
+    /// What it cost (`None` when an attempt's model has no price).
+    pub cost: Option<f64>,
+    /// When another model answered in place of the one asked after it
+    /// declined: the model that declined.
+    pub fallback_from: Option<String>,
+    /// How long it took (ms).
+    pub ms: u64,
+    /// The attempts, when more than one model ran.
+    pub attempts: Vec<MetaAttempt>,
+}
+
+fn usage_json(u: &ai_core::Usage) -> Value {
+    json!([u.input, u.cache_read, u.cache_write, u.output])
+}
+
+fn usage_from_json(v: Option<&Value>) -> ai_core::Usage {
+    let a = v.and_then(Value::as_array);
+    let n = |i: usize| {
+        a.and_then(|a| a.get(i))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    ai_core::Usage {
+        input: n(0),
+        cache_read: n(1),
+        cache_write: n(2),
+        output: n(3),
+    }
+}
+
+impl TurnMeta {
+    /// The meta of a finished turn: `cost` what it cost ([`record_turn`]),
+    /// `costs` its billed attempts' costs in order ([`attempt_costs`]),
+    /// `ms` how long it took.
+    #[must_use]
+    pub fn of(turn: &Turn, cost: Option<f64>, costs: &[Option<f64>], ms: u64) -> Self {
+        let billed = billed_attempts(turn);
+        let attempts: Vec<MetaAttempt> = billed
+            .iter()
+            .enumerate()
+            .map(|(i, a)| MetaAttempt {
+                provider: a.provider.clone(),
+                model: a.model.clone(),
+                usage: a.usage,
+                cost: costs.get(i).copied().flatten(),
+                outcome: a.outcome,
+            })
+            .collect();
+        // A model that declined and handed over to another (Anthropic's
+        // server-side fallback runs only on safety declines).
+        let fallback_from = billed
+            .iter()
+            .find(|a| a.outcome == ai_core::AttemptOutcome::Refused && a.model != turn.served.model)
+            .map(|a| a.model.clone());
+        Self {
+            provider: turn.served.provider.clone(),
+            model: turn.served.model.clone(),
+            usage: turn.billed(),
+            cost,
+            fallback_from,
+            ms,
+            attempts: if attempts.len() > 1 {
+                attempts
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// The line under the answer in the Markdown export: `3.2k in, 18.4k
+    /// cached, 410 out, $0.0061, claude-opus-5-5` (input written to the
+    /// cache counts as input; the cost is left out when unknown). The panel
+    /// writes it with its own words ([`TurnMeta::line_in`]).
+    #[must_use]
+    pub fn line(&self) -> String {
+        self.line_in(&MetaWords::EXPORT)
+    }
+
+    /// The line under the answer in `words`.
+    #[must_use]
+    pub fn line_in(&self, words: &MetaWords<'_>) -> String {
+        let u = &self.usage;
+        let mut s = crate::i18n::fill(
+            words.tokens,
+            &[
+                &short_tokens(u.input + u.cache_write),
+                &short_tokens(u.cache_read),
+                &short_tokens(u.output),
+            ],
+        );
+        if let Some(c) = self.cost {
+            s.push_str(&format!(", ${c:.4}"));
+        }
+        if !self.model.is_empty() {
+            s.push_str(", ");
+            s.push_str(&self.model);
+        }
+        if let Some(f) = &self.fallback_from {
+            s.push_str(" (");
+            s.push_str(&crate::i18n::fill(words.fallback, &[f]));
+            s.push(')');
+        }
+        s
+    }
+
+    /// Each attempt in a few words, as the Markdown export would write it:
+    /// `claude-opus-5-5 refused (535 in, 0 out, $0.0021)`.
+    #[must_use]
+    pub fn attempts_text(&self) -> String {
+        self.attempts_text_in(&MetaWords::EXPORT)
+    }
+
+    /// Each attempt in a few words, in `words`.
+    #[must_use]
+    pub fn attempts_text_in(&self, words: &MetaWords<'_>) -> String {
+        self.attempts
+            .iter()
+            .map(|a| {
+                let cost = a.cost.map(|c| format!(", ${c:.4}")).unwrap_or_default();
+                let outcome = match a.outcome {
+                    ai_core::AttemptOutcome::Answered => words.answered,
+                    ai_core::AttemptOutcome::Refused => words.refused,
+                    ai_core::AttemptOutcome::Failed => words.failed,
+                };
+                crate::i18n::fill(
+                    words.attempt,
+                    &[
+                        &a.model,
+                        outcome,
+                        &short_tokens(a.usage.total_input()),
+                        &short_tokens(a.usage.output),
+                        &cost,
+                    ],
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn to_json(&self) -> Value {
+        let mut v = json!({
+            "provider": self.provider, "model": self.model, "usage": usage_json(&self.usage),
+            "cost": self.cost, "ms": self.ms,
+        });
+        if let Some(f) = &self.fallback_from {
+            v["fallback_from"] = json!(f);
+        }
+        if !self.attempts.is_empty() {
+            v["attempts"] = Value::Array(
+                self.attempts
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "provider": a.provider, "model": a.model, "usage": usage_json(&a.usage),
+                            "cost": a.cost, "outcome": a.outcome.id(),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        v
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        Some(Self {
+            provider: s(v, "provider").unwrap_or_default(),
+            model: s(v, "model").unwrap_or_default(),
+            usage: usage_from_json(v.get("usage")),
+            cost: v.get("cost").and_then(Value::as_f64),
+            fallback_from: s(v, "fallback_from"),
+            ms: v.get("ms").and_then(Value::as_u64).unwrap_or(0),
+            attempts: v
+                .get("attempts")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| {
+                            Some(MetaAttempt {
+                                provider: s(x, "provider").unwrap_or_default(),
+                                model: s(x, "model")?,
+                                usage: usage_from_json(x.get("usage")),
+                                cost: x.get("cost").and_then(Value::as_f64),
+                                outcome: ai_core::AttemptOutcome::from_id(
+                                    x.get("outcome").and_then(Value::as_str)?,
+                                )?,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+}
+
 /// What the user sees of a chat.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shown {
@@ -154,6 +417,9 @@ pub enum Shown {
         text: String,
         /// Its thinking summary.
         thinking: String,
+        /// What the answer used and cost (none in chats saved before
+        /// OpenStation kept it, and for text kept after a stop).
+        meta: Option<TurnMeta>,
     },
     /// A tool call and its answer.
     Tool {
@@ -181,7 +447,17 @@ impl Shown {
     fn to_json(&self) -> Value {
         match self {
             Self::User(t) => json!({"user": t}),
-            Self::Assistant { text, thinking } => json!({"assistant": text, "thinking": thinking}),
+            Self::Assistant {
+                text,
+                thinking,
+                meta,
+            } => {
+                let mut v = json!({"assistant": text, "thinking": thinking});
+                if let Some(m) = meta {
+                    v["meta"] = m.to_json();
+                }
+                v
+            }
             Self::Tool {
                 name,
                 args,
@@ -202,6 +478,7 @@ impl Shown {
             return Some(Self::Assistant {
                 text: t,
                 thinking: s("thinking").unwrap_or_default(),
+                meta: v.get("meta").and_then(TurnMeta::from_json),
             });
         }
         if let Some(n) = s("tool") {
@@ -357,8 +634,11 @@ impl Chat {
         })
     }
 
-    /// Take a finished turn: into the history and the transcript.
-    pub fn take_turn(&mut self, turn: &Turn, cost: Option<f64>) {
+    /// Take a finished turn: into the history and the transcript, with
+    /// what it used and cost under its answer (an answer of tool calls
+    /// only shows that line alone). The chat's tokens count every
+    /// attempt.
+    pub fn take_turn(&mut self, turn: &Turn, meta: Option<TurnMeta>) {
         let thinking: String = turn
             .message
             .parts
@@ -370,8 +650,13 @@ impl Chat {
             .collect::<Vec<_>>()
             .join("\n");
         let text = turn.message.text();
-        if !text.is_empty() || !thinking.is_empty() {
-            self.transcript.push(Shown::Assistant { text, thinking });
+        let cost = meta.as_ref().and_then(|m| m.cost);
+        if !text.is_empty() || !thinking.is_empty() || meta.is_some() {
+            self.transcript.push(Shown::Assistant {
+                text,
+                thinking,
+                meta,
+            });
         }
         for (_, name, input) in turn.message.tool_calls() {
             self.transcript.push(Shown::Tool {
@@ -382,7 +667,7 @@ impl Chat {
             });
         }
         self.history.push(turn.message.clone());
-        self.usage = self.usage.plus(turn.usage);
+        self.usage = self.usage.plus(turn.billed());
         self.cost += cost.unwrap_or(0.0);
     }
 
@@ -596,6 +881,15 @@ impl AiSettings {
         )
     }
 
+    /// Where the providers' last reported rate limits are kept
+    /// (`ai-limits.json`; none in memory).
+    #[must_use]
+    pub fn limits_path(&self) -> Option<PathBuf> {
+        self.where_
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("ai-limits.json")))
+    }
+
     /// The price table: the catalog with the user's `prices.json`.
     #[must_use]
     pub fn prices(&self) -> PriceTable {
@@ -770,28 +1064,171 @@ pub fn last_turns(chat: &Chat, users: usize, max_chars: usize) -> String {
     }
 }
 
-/// Record a turn's spending: its cost, when the model is priced.
-pub fn record(
+fn limits_json(l: &ai_core::RateLimits) -> Value {
+    let one = |x: &Option<ai_core::Limit>| {
+        x.as_ref().map_or(
+            Value::Null,
+            |x| json!({"limit": x.limit, "remaining": x.remaining, "reset": x.reset}),
+        )
+    };
+    json!({
+        "requests": one(&l.requests), "tokens": one(&l.tokens),
+        "input": one(&l.input), "output": one(&l.output),
+    })
+}
+
+fn limits_from_json(v: &Value) -> ai_core::RateLimits {
+    let one = |k: &str| {
+        let x = v.get(k)?;
+        Some(ai_core::Limit {
+            limit: x.get("limit")?.as_u64()?,
+            remaining: x.get("remaining")?.as_u64()?,
+            reset: x
+                .get("reset")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        })
+    };
+    ai_core::RateLimits {
+        requests: one("requests"),
+        tokens: one("tokens"),
+        input: one("input"),
+        output: one("output"),
+    }
+}
+
+/// The providers' last reported rate limits kept at `path`: per provider
+/// id, when they came (s since 1970) and the limits. Empty when there is
+/// no file.
+#[must_use]
+pub fn load_limits(
+    path: Option<&std::path::Path>,
+) -> std::collections::BTreeMap<String, (u64, ai_core::RateLimits)> {
+    let v: Value = path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}));
+    v.as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(id, x)| {
+                    (
+                        id.clone(),
+                        (
+                            x.get("at").and_then(Value::as_u64).unwrap_or(0),
+                            limits_from_json(x),
+                        ),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Keep `provider`'s last reported rate limits at `path` (the others
+/// stay).
+///
+/// # Errors
+/// The file cannot be written.
+pub fn save_limits(
+    path: &std::path::Path,
+    provider: &str,
+    at: u64,
+    limits: &ai_core::RateLimits,
+) -> Result<(), String> {
+    let mut all = load_limits(Some(path));
+    all.insert(provider.to_owned(), (at, limits.clone()));
+    let v: serde_json::Map<String, Value> = all
+        .iter()
+        .map(|(id, (at, l))| {
+            let mut x = limits_json(l);
+            x["at"] = json!(at);
+            (id.clone(), x)
+        })
+        .collect();
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(
+        path,
+        serde_json::to_string_pretty(&Value::Object(v)).unwrap_or_default(),
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The attempts a turn is billed for: its own, or (a turn nobody settled)
+/// one at the served model with the turn's tokens.
+#[must_use]
+pub fn billed_attempts(turn: &Turn) -> Vec<ai_core::Attempt> {
+    if turn.attempts.is_empty() {
+        vec![ai_core::Attempt {
+            provider: turn.served.provider.clone(),
+            model: turn.served.model.clone(),
+            usage: turn.usage,
+            outcome: if matches!(turn.stop, ai_core::Stop::Refusal { .. }) {
+                ai_core::AttemptOutcome::Refused
+            } else {
+                ai_core::AttemptOutcome::Answered
+            },
+        }]
+    } else {
+        turn.attempts.clone()
+    }
+}
+
+/// What each billed attempt of a turn cost, in order, each at its own
+/// model's prices ("Each attempt is billed at its own model's prices",
+/// Anthropic's server-side fallback page); `None` for a model without a
+/// price.
+#[must_use]
+pub fn attempt_costs(prices: &PriceTable, turn: &Turn) -> Vec<Option<f64>> {
+    billed_attempts(turn)
+        .iter()
+        .map(|a| {
+            prices
+                .lookup(&a.model)
+                .and_then(|m| m.price)
+                .map(|pr| pr.cost(&a.usage))
+        })
+        .collect()
+}
+
+/// Record a turn's spending: one ledger entry per attempt that used
+/// tokens, each priced at its own model (at least one entry, so a turn
+/// without reported tokens still counts). The sum of the costs; `None`
+/// when an attempt that used tokens has no price.
+pub fn record_turn(
     ledger: &mut Ledger,
     prices: &PriceTable,
-    p: &Provider,
     chat: &str,
-    model: &str,
-    usage: ai_core::Usage,
+    turn: &Turn,
 ) -> Option<f64> {
-    let cost = prices
-        .lookup(model)
-        .and_then(|m| m.price)
-        .map(|pr| pr.cost(&usage));
-    let _ = ledger.record(ai_core::usage::Entry {
-        at: ai_core::usage::now(),
-        provider: p.id.clone(),
-        model: model.to_owned(),
-        chat: chat.to_owned(),
-        usage,
-        cost,
-    });
-    cost
+    let attempts = billed_attempts(turn);
+    let costs = attempt_costs(prices, turn);
+    let at = ai_core::usage::now();
+    let used: Vec<usize> = (0..attempts.len())
+        .filter(|i| attempts[*i].usage.total() > 0)
+        .collect();
+    let written = if used.is_empty() {
+        vec![attempts.len() - 1]
+    } else {
+        used
+    };
+    let mut total = Some(0.0);
+    for i in written {
+        let (a, cost) = (&attempts[i], costs[i]);
+        let _ = ledger.record(ai_core::usage::Entry {
+            at,
+            provider: a.provider.clone(),
+            model: a.model.clone(),
+            chat: chat.to_owned(),
+            usage: a.usage,
+            cost,
+        });
+        total = total.zip(cost).map(|(t, c)| t + c);
+    }
+    total
 }
 
 /// The overview of the station (the first message's facts).
@@ -934,7 +1371,14 @@ pub fn markdown(chat: &Chat) -> String {
     for t in &chat.transcript {
         match t {
             Shown::User(x) => s.push_str(&format!("**You:** {x}\n\n")),
-            Shown::Assistant { text, .. } => s.push_str(&format!("**Assistant:** {text}\n\n")),
+            Shown::Assistant { text, meta, .. } => {
+                if !text.trim().is_empty() {
+                    s.push_str(&format!("**Assistant:** {text}\n\n"));
+                }
+                if let Some(m) = meta {
+                    s.push_str(&format!("_{}_\n\n", m.line()));
+                }
+            }
             Shown::Tool {
                 name,
                 args,
@@ -1028,8 +1472,8 @@ mod tests {
             .push(first_message("Put Path_10 on the table", "Table — fixture"));
         c.transcript
             .push(Shown::User("Put Path_10 on the table".into()));
-        let turn = Turn {
-            message: Message {
+        let mut turn = Turn::new(
+            Message {
                 role: Role::Assistant,
                 parts: vec![
                     Part::Thinking("look".into()),
@@ -1042,14 +1486,17 @@ mod tests {
                 ],
                 native: None,
             },
-            usage: ai_core::Usage {
+            ai_core::Usage {
                 input: 100,
                 output: 20,
                 ..Default::default()
             },
-            stop: ai_core::Stop::ToolUse,
-        };
-        c.take_turn(&turn, Some(0.01));
+            ai_core::Stop::ToolUse,
+        );
+        turn.settle(&p.id, &p.model);
+        let costs = attempt_costs(&PriceTable::default(), &turn);
+        let meta = TurnMeta::of(&turn, Some(0.01), &costs, 1200);
+        c.take_turn(&turn, Some(meta));
         assert!(c.waiting_for_tools());
         c.take_results(vec![(
             "t1".into(),
@@ -1071,5 +1518,241 @@ mod tests {
         s.providers.push(p.clone());
         assert_eq!(s.provider(None).unwrap().id, p.id);
         assert!(s.save().is_ok());
+    }
+
+    /// A turn a server-side fallback model answered: the first model
+    /// declined after reading 535 tokens, the second answered.
+    fn fallback_turn() -> Turn {
+        let mut t = Turn::new(
+            Message {
+                role: Role::Assistant,
+                parts: vec![Part::Text("Here it is.".into())],
+                native: Some(ai_core::chat::Native {
+                    kind: Kind::Anthropic,
+                    model: "claude-sonnet-5-6".into(),
+                    value: json!([]),
+                }),
+            },
+            ai_core::Usage {
+                input: 412,
+                output: 264,
+                ..Default::default()
+            },
+            ai_core::Stop::EndTurn,
+        );
+        let attempt = |model: &str, input, output, outcome| ai_core::Attempt {
+            provider: String::new(),
+            model: model.into(),
+            usage: ai_core::Usage {
+                input,
+                output,
+                ..Default::default()
+            },
+            outcome,
+        };
+        t.attempts = vec![
+            attempt("claude-opus-5-5", 535, 0, ai_core::AttemptOutcome::Refused),
+            attempt(
+                "claude-sonnet-5-6",
+                412,
+                264,
+                ai_core::AttemptOutcome::Answered,
+            ),
+        ];
+        t.settle("anthropic", "claude-opus-5-5");
+        t
+    }
+
+    #[test]
+    fn ledger_prices_each_attempt_at_its_model() {
+        let turn = fallback_turn();
+        let prices = PriceTable::default();
+        let mut ledger = Ledger::load(None);
+        let cost = record_turn(&mut ledger, &prices, "chat-1", &turn).unwrap();
+        // Opus 5.5 at $4 / MTok input; Sonnet 5.6 at $2 in, $10 out.
+        let opus = 535.0 * 4.0 / 1e6;
+        let sonnet = 412.0 * 2.0 / 1e6 + 264.0 * 10.0 / 1e6;
+        let e = ledger.entries();
+        assert_eq!(e.len(), 2);
+        assert_eq!(
+            (
+                e[0].model.as_str(),
+                e[0].provider.as_str(),
+                e[0].usage.input
+            ),
+            ("claude-opus-5-5", "anthropic", 535)
+        );
+        assert!((e[0].cost.unwrap() - opus).abs() < 1e-12);
+        assert_eq!(e[1].model, "claude-sonnet-5-6");
+        assert!((e[1].cost.unwrap() - sonnet).abs() < 1e-12);
+        assert!((cost - (opus + sonnet)).abs() < 1e-12);
+        assert!(e.iter().all(|x| x.chat == "chat-1"));
+        // The answer's line names the model that answered and the one
+        // that declined; the hover lists both attempts.
+        let costs = attempt_costs(&prices, &turn);
+        let meta = TurnMeta::of(&turn, Some(cost), &costs, 2300);
+        assert_eq!(
+            meta.line(),
+            format!(
+                "947 in, 0 cached, 264 out, ${:.4}, claude-sonnet-5-6 (fallback from \
+                 claude-opus-5-5: declined)",
+                opus + sonnet
+            )
+        );
+        assert_eq!(meta.attempts.len(), 2);
+        assert!(
+            meta.attempts_text()
+                .starts_with("claude-opus-5-5 refused (535 in, 0 out")
+        );
+        // The export's outcome words are the ids a saved chat keeps; the
+        // panel's words come from elsewhere and fill every part of the line.
+        let e = MetaWords::EXPORT;
+        for o in [
+            ai_core::AttemptOutcome::Answered,
+            ai_core::AttemptOutcome::Refused,
+            ai_core::AttemptOutcome::Failed,
+        ] {
+            let word = match o {
+                ai_core::AttemptOutcome::Answered => e.answered,
+                ai_core::AttemptOutcome::Refused => e.refused,
+                ai_core::AttemptOutcome::Failed => e.failed,
+            };
+            assert_eq!(word, o.id());
+        }
+        let other = MetaWords {
+            tokens: "E {} C {} A {}",
+            fallback: "von {}",
+            attempt: "[{}|{}|{}|{}{}]",
+            answered: "ok",
+            refused: "nein",
+            failed: "kaputt",
+        };
+        assert_eq!(
+            meta.line_in(&other),
+            format!(
+                "E 947 C 0 A 264, ${:.4}, claude-sonnet-5-6 (von claude-opus-5-5)",
+                opus + sonnet
+            )
+        );
+        assert_eq!(
+            meta.attempts_text_in(&other),
+            format!(
+                "[claude-opus-5-5|nein|535|0, ${opus:.4}]; [claude-sonnet-5-6|ok|412|264, ${sonnet:.4}]"
+            )
+        );
+        // An attempt without tokens is not written; a model without a
+        // price makes the turn's cost unknown.
+        let mut free = fallback_turn();
+        free.attempts[0].usage = ai_core::Usage::default();
+        free.attempts[1].model = "some-local-model".into();
+        let mut ledger = Ledger::load(None);
+        assert_eq!(record_turn(&mut ledger, &prices, "c", &free), None);
+        assert_eq!(ledger.entries().len(), 1);
+        assert_eq!(ledger.entries()[0].cost, None);
+        // A turn without reported tokens still counts as one turn.
+        let mut silent = Turn::new(
+            Message::assistant("ok"),
+            ai_core::Usage::default(),
+            ai_core::Stop::EndTurn,
+        );
+        silent.settle("local", "llama");
+        let mut ledger = Ledger::load(None);
+        let _ = record_turn(&mut ledger, &prices, "c", &silent);
+        assert_eq!(ledger.entries().len(), 1);
+        assert_eq!(ledger.entries()[0].model, "llama");
+    }
+
+    #[test]
+    fn old_chats_without_meta_still_load() {
+        // A chat saved before answers carried their cost.
+        let old = json!({
+            "id": "chat-1", "provider": "anthropic", "title": "t",
+            "transcript": [
+                {"user": "hi"},
+                {"assistant": "Hello.", "thinking": ""},
+                {"notice": "stopped"}
+            ],
+            "history": [], "usage": [1, 2, 3, 4], "cost": 0.5,
+        });
+        let c = Chat::from_json(&old).unwrap();
+        assert_eq!(
+            c.transcript[1],
+            Shown::Assistant {
+                text: "Hello.".into(),
+                thinking: String::new(),
+                meta: None
+            }
+        );
+        assert!(!markdown(&c).contains("_0 in"));
+        // A chat with meta round-trips it, attempts and all, and its
+        // Markdown export has the line in italics.
+        let turn = fallback_turn();
+        let prices = PriceTable::default();
+        let costs = attempt_costs(&prices, &turn);
+        let meta = TurnMeta::of(&turn, Some(0.004), &costs, 900);
+        let mut c = c;
+        c.take_turn(&turn, Some(meta.clone()));
+        let back = Chat::from_json(&c.to_json()).unwrap();
+        assert_eq!(back, c);
+        assert!(
+            matches!(back.transcript.last(), Some(Shown::Assistant { meta: Some(m), .. }) if *m == meta)
+        );
+        assert!(markdown(&back).contains(&format!("_{}_", meta.line())));
+        // The chat counts every attempt's tokens.
+        assert_eq!(back.usage.input, 1 + 535 + 412);
+        // A turn of tool calls only still shows its line.
+        let mut tools_only = Turn::new(
+            Message {
+                role: Role::Assistant,
+                parts: vec![Part::ToolCall {
+                    id: "t1".into(),
+                    name: "find".into(),
+                    input: json!({}),
+                }],
+                native: None,
+            },
+            ai_core::Usage {
+                input: 10,
+                output: 2,
+                ..Default::default()
+            },
+            ai_core::Stop::ToolUse,
+        );
+        tools_only.settle("anthropic", "claude-opus-5-5");
+        let n = back.transcript.len();
+        let mut c = back;
+        let m = TurnMeta::of(&tools_only, None, &[None], 10);
+        c.take_turn(&tools_only, Some(m));
+        assert!(
+            matches!(&c.transcript[n], Shown::Assistant { text, meta: Some(_), .. } if text.is_empty())
+        );
+        assert!(matches!(&c.transcript[n + 1], Shown::Tool { .. }));
+    }
+
+    #[test]
+    fn rate_limits_are_kept_per_provider() {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-limits-{}-{}",
+            std::process::id(),
+            mcp::random_hex()
+        ));
+        let path = dir.join("ai-limits.json");
+        assert!(load_limits(Some(&path)).is_empty());
+        let l = |remaining| ai_core::RateLimits {
+            requests: Some(ai_core::Limit {
+                limit: 4000,
+                remaining,
+                reset: "2026-12-23T10:03:10Z".into(),
+            }),
+            ..Default::default()
+        };
+        save_limits(&path, "anthropic", 100, &l(3999)).unwrap();
+        save_limits(&path, "openai", 101, &l(5)).unwrap();
+        save_limits(&path, "anthropic", 102, &l(3990)).unwrap();
+        let all = load_limits(Some(&path));
+        assert_eq!(all.len(), 2);
+        assert_eq!(all["anthropic"], (102, l(3990)));
+        assert_eq!(all["openai"], (101, l(5)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -9,7 +9,10 @@
 //! ([`Session::poll`] with `block = false`, the worker waking it when news
 //! arrives), scripts wait.
 
-use super::{Chat, Shown, apply_summary, record, should_compact, summary_request, window};
+use super::{
+    Chat, Shown, TurnMeta, apply_summary, attempt_costs, record_turn, should_compact,
+    summary_request, window,
+};
 use crate::settings::PermissionMode;
 use ai_core::auth::Env;
 use ai_core::chat::{Event, Message, Part, Role, Turn};
@@ -18,6 +21,7 @@ use ai_core::http::Transport;
 use ai_core::providers::Provider;
 use ai_core::secrets::{Helpers, SecretStore};
 use ai_core::usage::{Budget, BudgetState, Ledger, PriceTable};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -34,7 +38,8 @@ pub const CLIENT: &str = "OpenStation assistant";
 
 enum Msg {
     Event(Event),
-    Done(Result<Turn, TurnError>),
+    /// The turn's end (boxed: a turn is much larger than an event).
+    Done(Box<Result<Turn, TurnError>>),
 }
 
 /// What the worker does.
@@ -52,6 +57,8 @@ struct Work {
     job: Job,
     /// The request's estimate (calibrates the meter).
     estimate: u64,
+    /// When the request started (the answer's time).
+    started: std::time::Instant,
 }
 
 /// What the chat is doing.
@@ -151,6 +158,10 @@ pub struct Session {
     given: Vec<bool>,
     turns_left: u32,
     budget_ok: bool,
+    /// The rate limits each provider reported at its last answer.
+    limits: BTreeMap<String, ai_core::RateLimits>,
+    /// Where they are kept for `ai.usage` (none in memory).
+    limits_path: Option<PathBuf>,
 }
 
 impl Session {
@@ -200,7 +211,16 @@ impl Session {
             given: Vec::new(),
             turns_left: MAX_TURNS,
             budget_ok: false,
+            limits: BTreeMap::new(),
+            limits_path: ai.limits_path(),
         }
+    }
+
+    /// The rate limits `provider` reported at its last answer in this
+    /// session.
+    #[must_use]
+    pub fn limits(&self, provider: &str) -> Option<&ai_core::RateLimits> {
+        self.limits.get(provider)
     }
 
     /// Share token commands' cache with other chats.
@@ -393,7 +413,7 @@ impl Session {
                     let Some(work) = self.work.take() else {
                         return Step::Nothing;
                     };
-                    return self.done(work, r);
+                    return self.done(work, *r);
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     return if progress {
@@ -435,9 +455,11 @@ impl Session {
         let text = std::mem::take(&mut self.live.text);
         let thinking = std::mem::take(&mut self.live.thinking);
         if !text.trim().is_empty() || !thinking.trim().is_empty() {
-            self.chat
-                .transcript
-                .push(Shown::Assistant { text, thinking });
+            self.chat.transcript.push(Shown::Assistant {
+                text,
+                thinking,
+                meta: None,
+            });
         }
     }
 
@@ -517,7 +539,7 @@ impl Session {
                     let _ = tx.send(Msg::Event(e));
                     wake();
                 });
-                let _ = tx.send(Msg::Done(r));
+                let _ = tx.send(Msg::Done(Box::new(r)));
                 wake();
             });
         if let Err(e) = spawned {
@@ -531,6 +553,7 @@ impl Session {
             cancel,
             job,
             estimate,
+            started: std::time::Instant::now(),
         });
         self.phase = match job {
             Job::Turn => Phase::Answering,
@@ -589,23 +612,23 @@ impl Session {
                 return Step::Failed(m);
             }
         };
-        let model = turn
-            .message
-            .native
-            .as_ref()
-            .map_or_else(|| self.provider.model.clone(), |n| n.model.clone());
-        let cost = record(
-            &mut self.ledger,
-            &self.prices,
-            &self.provider,
-            &self.chat.id,
-            &model,
-            turn.usage,
-        );
+        let mut turn = turn;
+        // A turn the client did not settle (it always does) still names
+        // who answered.
+        if turn.served.provider.is_empty() {
+            turn.settle(&self.provider.id, &self.provider.model);
+        }
+        // Each attempt is billed at its own model's prices.
+        let costs = attempt_costs(&self.prices, &turn);
+        let cost = record_turn(&mut self.ledger, &self.prices, &self.chat.id, &turn);
+        let ms = u64::try_from(work.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let meta = TurnMeta::of(&turn, cost, &costs, ms);
+        self.keep_limits(&turn);
+        // The meter is calibrated by the request that answered.
         self.meter
             .calibrate(work.estimate, turn.usage.total_input());
         if let Job::Summary(then_turn) = work.job {
-            self.chat.usage = self.chat.usage.plus(turn.usage);
+            self.chat.usage = self.chat.usage.plus(turn.billed());
             self.chat.cost += cost.unwrap_or(0.0);
             self.live = Live::default();
             if let ai_core::Stop::Refusal { category, .. } = &turn.stop {
@@ -652,7 +675,7 @@ impl Session {
             return self.refused(&turn, category.as_deref(), cost);
         }
         self.asked = None;
-        self.chat.take_turn(&turn, cost);
+        self.chat.take_turn(&turn, Some(meta));
         let calls: Vec<(String, String, mcp::Value)> = turn
             .message
             .tool_calls()
@@ -703,7 +726,7 @@ impl Session {
     /// refusals reference, read 2026-12-23). The same holds for every
     /// provider's refusal.
     fn refused(&mut self, turn: &Turn, category: Option<&str>, cost: Option<f64>) -> Step {
-        self.chat.usage = self.chat.usage.plus(turn.usage);
+        self.chat.usage = self.chat.usage.plus(turn.billed());
         self.chat.cost += cost.unwrap_or(0.0);
         let taken_back = self.take_back();
         self.chat
@@ -716,6 +739,23 @@ impl Session {
         self.phase = Phase::Idle;
         self.save();
         Step::Finished
+    }
+
+    /// Keep the rate limits a turn reported: for the header and, beside
+    /// the settings, for `ai.usage` (a failed write only loses that file).
+    fn keep_limits(&mut self, turn: &Turn) {
+        let Some(l) = &turn.limits else {
+            return;
+        };
+        let provider = if turn.served.provider.is_empty() {
+            self.provider.id.clone()
+        } else {
+            turn.served.provider.clone()
+        };
+        if let Some(path) = &self.limits_path {
+            let _ = super::save_limits(path, &provider, ai_core::usage::now(), l);
+        }
+        self.limits.insert(provider, l.clone());
     }
 
     /// Lift the user's declined request out of the history ("Remove the

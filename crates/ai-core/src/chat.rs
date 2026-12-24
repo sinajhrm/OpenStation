@@ -360,15 +360,217 @@ pub enum Event {
     Notice(String),
 }
 
+/// Who answered a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Served {
+    /// The provider's id (set by [`crate::Client::turn`]).
+    pub provider: String,
+    /// The model that wrote the answer.
+    pub model: String,
+}
+
+/// How one attempt of a turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// It wrote the answer.
+    Answered,
+    /// It declined (a server-side fallback model took over, or the turn
+    /// ended declined).
+    Refused,
+    /// It failed.
+    Failed,
+}
+
+impl AttemptOutcome {
+    /// The word in saved chats.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The outcome a word names.
+    #[must_use]
+    pub fn from_id(s: &str) -> Option<Self> {
+        [Self::Answered, Self::Refused, Self::Failed]
+            .into_iter()
+            .find(|o| o.id() == s)
+    }
+}
+
+/// One model's attempt at a turn, billed at that model's prices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    /// The provider's id.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// Its tokens.
+    pub usage: Usage,
+    /// How it ended.
+    pub outcome: AttemptOutcome,
+}
+
+/// One rate limit as the provider reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limit {
+    /// The limit.
+    pub limit: u64,
+    /// What is left of it.
+    pub remaining: u64,
+    /// When it fills again, as sent (RFC 3339 from Anthropic, `6m0s` from
+    /// OpenAI; empty when not sent). Shown only: never used to schedule a
+    /// retry.
+    pub reset: String,
+}
+
+/// The rate limits a provider's answer reported.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RateLimits {
+    /// Requests.
+    pub requests: Option<Limit>,
+    /// Tokens (input and output together).
+    pub tokens: Option<Limit>,
+    /// Input tokens.
+    pub input: Option<Limit>,
+    /// Output tokens.
+    pub output: Option<Limit>,
+}
+
+impl RateLimits {
+    /// Each limit reported, with its name.
+    #[must_use]
+    pub fn named(&self) -> Vec<(&'static str, &Limit)> {
+        [
+            ("requests", &self.requests),
+            ("tokens", &self.tokens),
+            ("input tokens", &self.input),
+            ("output tokens", &self.output),
+        ]
+        .into_iter()
+        .filter_map(|(n, l)| l.as_ref().map(|l| (n, l)))
+        .collect()
+    }
+
+    /// The limits as one line: `requests 3990 of 4000, input tokens
+    /// 1990000 of 2000000, resets 2026-12-23T10:03:10Z` (the first reset
+    /// sent).
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let named = self.named();
+        let mut s = named
+            .iter()
+            .map(|(n, l)| format!("{n} {} of {}", l.remaining, l.limit))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some((_, l)) = named.iter().find(|(_, l)| !l.reset.is_empty()) {
+            s.push_str(&format!(", resets {}", l.reset));
+        }
+        s
+    }
+
+    /// The limits that ran out (nothing left), with when they fill again:
+    /// `input tokens (resets 2026-12-23T10:03:10Z)`.
+    #[must_use]
+    pub fn ran_out(&self) -> Vec<String> {
+        self.named()
+            .into_iter()
+            .filter(|(_, l)| l.remaining == 0)
+            .map(|(n, l)| {
+                if l.reset.is_empty() {
+                    n.to_owned()
+                } else {
+                    format!("{n} (resets {})", l.reset)
+                }
+            })
+            .collect()
+    }
+}
+
 /// A finished turn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
     /// The assistant's message.
     pub message: Message,
-    /// The tokens.
+    /// The tokens of the attempt that wrote the message.
     pub usage: Usage,
     /// Why it stopped.
     pub stop: Stop,
+    /// Who answered.
+    pub served: Served,
+    /// Every model's attempt, each billed at its own prices (one, unless a
+    /// server-side fallback model took over).
+    pub attempts: Vec<Attempt>,
+    /// The rate limits the answer reported.
+    pub limits: Option<RateLimits>,
+}
+
+impl Turn {
+    /// A turn of `message`: the served model is the one its native form
+    /// names; the provider, the attempts and the limits come later
+    /// ([`Turn::settle`]).
+    #[must_use]
+    pub fn new(message: Message, usage: Usage, stop: Stop) -> Self {
+        let model = message
+            .native
+            .as_ref()
+            .map(|n| n.model.clone())
+            .unwrap_or_default();
+        Self {
+            message,
+            usage,
+            stop,
+            served: Served {
+                provider: String::new(),
+                model,
+            },
+            attempts: Vec::new(),
+            limits: None,
+        }
+    }
+
+    /// Name the provider that answered (and the model asked for, when the
+    /// answer named none); a turn without attempts gets one: the answering
+    /// attempt with the turn's own tokens.
+    pub fn settle(&mut self, provider: &str, asked_model: &str) {
+        self.served.provider = provider.to_owned();
+        if self.served.model.is_empty() {
+            self.served.model = asked_model.to_owned();
+        }
+        if self.attempts.is_empty() {
+            self.attempts.push(Attempt {
+                provider: provider.to_owned(),
+                model: self.served.model.clone(),
+                usage: self.usage,
+                outcome: if matches!(self.stop, Stop::Refusal { .. }) {
+                    AttemptOutcome::Refused
+                } else {
+                    AttemptOutcome::Answered
+                },
+            });
+        }
+        for a in &mut self.attempts {
+            if a.provider.is_empty() {
+                a.provider = provider.to_owned();
+            }
+        }
+    }
+
+    /// Every token billed: the attempts together (the turn's own tokens
+    /// when it has none).
+    #[must_use]
+    pub fn billed(&self) -> Usage {
+        if self.attempts.is_empty() {
+            self.usage
+        } else {
+            self.attempts
+                .iter()
+                .fold(Usage::default(), |s, a| s.plus(a.usage))
+        }
+    }
 }
 
 #[cfg(test)]

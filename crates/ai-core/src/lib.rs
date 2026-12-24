@@ -48,6 +48,9 @@ pub mod usage;
 #[cfg(windows)]
 pub mod winhttp;
 
-pub use chat::{ChatRequest, Effort, Event, Message, Part, Role, Stop, ToolSpec, Turn, Usage};
+pub use chat::{
+    Attempt, AttemptOutcome, ChatRequest, Effort, Event, Limit, Message, Part, RateLimits, Role,
+    Served, Stop, ToolSpec, Turn, Usage,
+};
 pub use client::{Client, TurnError};
 pub use providers::{Auth, AwsSource, KeyPlace, Kind, Preset, Provider};

@@ -403,3 +403,62 @@ fn a_station_that_does_not_load_is_refused_by_the_window_as_headless() {
     assert!(api::run(&mut ctx, &Call::parse("recent.open n=1").unwrap()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The Assistant panel's lines under each answer, with the demo station
+/// and with an opened backup: the scripted provider's four turns, each
+/// "21.4k in, 18.2k cached, 180 out" by claude-opus-5-5, priced from the
+/// dated table.
+#[test]
+fn sc_m8_02_each_answer_shows_its_cost_in_the_panel_for_every_source() {
+    let price = ai_core::usage::PriceTable::default()
+        .lookup("claude-opus-5-5")
+        .unwrap()
+        .price
+        .unwrap();
+    let cost = price.cost(&ai_core::Usage {
+        input: 21_400,
+        cache_read: 18_200,
+        cache_write: 0,
+        output: 180,
+    });
+    let line = format!("21.4k in, 18.2k cached, 180 out, ${cost:.4}, claude-opus-5-5");
+    let dir = scratch("assistant-meta");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        // GIVEN the window, tall enough to lay the chat out whole, with the
+        // demo station or the synthetic backup open.
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 6000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        // WHEN the scripted assistant answers in Auto, to the end.
+        h.start_assistant_demo("assistantauto");
+        let mut frames = 0;
+        h.frames(2);
+        while h.assistant_settling() && frames < 2000 {
+            h.frames(1);
+            frames += 1;
+        }
+        h.frames(3);
+        // THEN every answer has its line under it.
+        let texts = h.texts();
+        let shown = texts.iter().filter(|t| **t == line).count();
+        assert_eq!(
+            shown, 4,
+            "backup open: {with_backup}; {line:?} not 4 times in {texts:#?}"
+        );
+        // AND a note is pinned, but an empty one (a tool-only answer's
+        // entry has no text) is refused, not added to the chat's pins.
+        h.run("ai.pin text=keep").unwrap();
+        for empty in ["ai.pin text=\"\"", "ai.pin text=\"   \""] {
+            let e = h.run(empty).unwrap_err();
+            assert!(e.message.contains("ai.pin needs text="), "{empty}: {e:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

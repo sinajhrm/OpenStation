@@ -1,6 +1,7 @@
 //! Times as text, always in UTC: RFC 3339 (`2015-08-30T12:36:00Z`, the
-//! form sign-in files and token answers carry their expiry in), the two
-//! date forms a signed AWS request carries, and the day count behind them.
+//! form sign-in files and token answers carry their expiry in), HTTP-dates
+//! (RFC 9110 §5.6.7, the date form of `Retry-After`), the two date forms a
+//! signed AWS request carries, and the day count behind them.
 //!
 //! A time here is whole seconds since 1970-01-01T00:00:00Z, the same count
 //! as [`crate::usage::now`]. Leap seconds are not counted, as in every
@@ -152,6 +153,163 @@ pub fn parse_rfc3339(text: &str) -> Option<u64> {
     let days = days_from_civil(i32::try_from(year).ok()?, month, day)?;
     let local_s = days * 86_400 + i64::from(hour * 3600 + minute * 60 + second);
     u64::try_from(local_s - offset_s).ok()
+}
+
+/// The short day names of an HTTP-date (RFC 9110 §5.6.7 `day-name`).
+const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// The long day names of the obsolete RFC 850 form (`day-name-l`).
+const LONG_DAY_NAMES: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+/// The month names of an HTTP-date (`month`).
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The month (1..=12) whose name is the three bytes at `at`.
+fn month_at(t: &[u8], at: usize) -> Option<u32> {
+    let name = t.get(at..at.checked_add(3)?)?;
+    MONTH_NAMES
+        .iter()
+        .position(|m| m.as_bytes() == name)
+        .and_then(|i| u32::try_from(i + 1).ok())
+}
+
+/// `HH:MM:SS` at `at` (`time-of-day`; a second of 60 is a leap second, as
+/// in [`parse_rfc3339`]): seconds into the day.
+fn time_of_day_at(t: &[u8], at: usize) -> Option<u32> {
+    let (hour, minute, second) = (
+        digits(t, at, 2)?,
+        digits(t, at + 3, 2)?,
+        digits(t, at + 6, 2)?,
+    );
+    let colons = byte(t, at + 2)? == b':' && byte(t, at + 5)? == b':';
+    (colons && hour <= 23 && minute <= 59 && second <= 60)
+        .then_some(hour * 3600 + minute * 60 + second)
+}
+
+/// Seconds since 1970 of a date and a time of day; `None` before 1970 or
+/// for a date that does not exist.
+fn unix_of(year: i64, month: u32, day: u32, second_of_day: u32) -> Option<u64> {
+    let days = days_from_civil(i32::try_from(year).ok()?, month, day)?;
+    u64::try_from(days * 86_400 + i64::from(second_of_day)).ok()
+}
+
+/// The time an HTTP-date names (the form of `Retry-After`, RFC 9110
+/// §5.6.7), in seconds since 1970; `None` when the text is not one. See
+/// [`parse_http_date_at`]; the obsolete two-digit years are read against
+/// the clock of this computer.
+#[must_use]
+pub fn parse_http_date(text: &str) -> Option<u64> {
+    parse_http_date_at(text, crate::usage::now())
+}
+
+/// The time an HTTP-date names, in seconds since 1970, with `now` (seconds
+/// since 1970) for the two-digit years of the obsolete RFC 850 form.
+///
+/// RFC 9110 §5.6.7: "A recipient that parses a timestamp value in an HTTP
+/// field MUST accept all three HTTP-date formats", and "HTTP-date is case
+/// sensitive". The three, exactly as its grammar writes them (always GMT):
+/// - `IMF-fixdate = day-name "," SP date1 SP time-of-day SP GMT`, as in
+///   `Sun, 06 Nov 1994 08:49:37 GMT` (what senders must write);
+/// - `rfc850-date = day-name-l "," SP date2 SP time-of-day SP GMT` with
+///   `date2 = day "-" month "-" 2DIGIT`: `Sunday, 06-Nov-94 08:49:37 GMT`;
+///   a two-digit year that "appears to be more than 50 years in the future"
+///   is read as the most recent past year with the same last two digits;
+/// - `asctime-date = day-name SP date3 SP time-of-day SP year` with
+///   `date3 = month SP ( 2DIGIT / ( SP 1DIGIT ))`: `Sun Nov  6 08:49:37
+///   1994`.
+///
+/// The day name must be one of the grammar's but is not checked against
+/// the date.
+#[must_use]
+pub fn parse_http_date_at(text: &str, now: u64) -> Option<u64> {
+    let t = text.as_bytes();
+    imf_fixdate(t)
+        .or_else(|| rfc850_date(t, now))
+        .or_else(|| asctime_date(t))
+}
+
+/// The three bytes at the start are a short day name.
+fn starts_with_day_name(t: &[u8]) -> bool {
+    t.get(0..3)
+        .is_some_and(|name| DAY_NAMES.iter().any(|d| d.as_bytes() == name))
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn imf_fixdate(t: &[u8]) -> Option<u64> {
+    if t.len() != 29 || !starts_with_day_name(t) {
+        return None;
+    }
+    let shape = t.get(3..5)? == b", "
+        && byte(t, 7)? == b' '
+        && byte(t, 11)? == b' '
+        && byte(t, 16)? == b' '
+        && t.get(25..29)? == b" GMT";
+    if !shape {
+        return None;
+    }
+    let day = digits(t, 5, 2)?;
+    let month = month_at(t, 8)?;
+    let year = digits(t, 12, 4)?;
+    unix_of(i64::from(year), month, day, time_of_day_at(t, 17)?)
+}
+
+/// `Sunday, 06-Nov-94 08:49:37 GMT`.
+fn rfc850_date(t: &[u8], now: u64) -> Option<u64> {
+    let name = LONG_DAY_NAMES
+        .iter()
+        .find(|d| t.starts_with(d.as_bytes()))?
+        .len();
+    let rest = t.get(name..)?;
+    if rest.len() != 24 {
+        return None;
+    }
+    let shape = rest.get(0..2)? == b", "
+        && byte(rest, 4)? == b'-'
+        && byte(rest, 8)? == b'-'
+        && byte(rest, 11)? == b' '
+        && rest.get(20..24)? == b" GMT";
+    if !shape {
+        return None;
+    }
+    let day = digits(rest, 2, 2)?;
+    let month = month_at(rest, 5)?;
+    let two = i64::from(digits(rest, 9, 2)?);
+    let this_year = civil_from_days(i64::try_from(now / DAY_S).unwrap_or(i64::MAX)).0;
+    let mut year = this_year - this_year.rem_euclid(100) + two;
+    if year > this_year + 50 {
+        year -= 100;
+    }
+    unix_of(year, month, day, time_of_day_at(rest, 12)?)
+}
+
+/// `Sun Nov  6 08:49:37 1994`.
+fn asctime_date(t: &[u8]) -> Option<u64> {
+    if t.len() != 24 || !starts_with_day_name(t) {
+        return None;
+    }
+    let shape =
+        byte(t, 3)? == b' ' && byte(t, 7)? == b' ' && byte(t, 10)? == b' ' && byte(t, 19)? == b' ';
+    if !shape {
+        return None;
+    }
+    let month = month_at(t, 4)?;
+    let day = if byte(t, 8)? == b' ' {
+        digits(t, 9, 1)?
+    } else {
+        digits(t, 8, 2)?
+    };
+    let year = digits(t, 20, 4)?;
+    unix_of(i64::from(year), month, day, time_of_day_at(t, 11)?)
 }
 
 /// The time as RFC 3339 text in UTC with whole seconds:
@@ -308,6 +466,76 @@ mod tests {
             assert_eq!(text.len(), 20, "{text}");
             assert_eq!(parse_rfc3339(&text), Some(t), "{text}");
             t += 35_017;
+        }
+    }
+
+    #[test]
+    fn http_dates_in_all_three_forms() {
+        // RFC 9110 §5.6.7's example in its three forms.
+        let now = parse_rfc3339("2026-12-23T10:00:00Z").unwrap();
+        let t = 784_111_777;
+        assert_eq!(parse_rfc3339("1994-11-06T08:49:37Z"), Some(t));
+        assert_eq!(
+            parse_http_date_at("Sun, 06 Nov 1994 08:49:37 GMT", now),
+            Some(t)
+        );
+        assert_eq!(
+            parse_http_date_at("Sunday, 06-Nov-94 08:49:37 GMT", now),
+            Some(t)
+        );
+        assert_eq!(parse_http_date_at("Sun Nov  6 08:49:37 1994", now), Some(t));
+        assert_eq!(
+            parse_http_date_at("Sun Nov 16 08:49:37 1994", now),
+            Some(t + 10 * 86_400)
+        );
+        // Every second written as an IMF-fixdate reads back (the day name
+        // from the day count: 1970-01-01 was a Thursday).
+        let mut s = 0u64;
+        while s < 4_200_000_000 {
+            let (y, mo, d, h, mi, se) = utc_parts(s);
+            let wd = DAY_NAMES[usize::try_from((s / DAY_S + 3) % 7).unwrap()];
+            let text = format!(
+                "{wd}, {d:02} {} {y:04} {h:02}:{mi:02}:{se:02} GMT",
+                MONTH_NAMES[mo as usize - 1]
+            );
+            assert_eq!(parse_http_date_at(&text, now), Some(s), "{text}");
+            s += 35_017;
+        }
+        // Two-digit years: at most 50 years ahead of now, else a century
+        // back.
+        assert_eq!(
+            parse_http_date_at("Monday, 01-Jan-76 00:00:00 GMT", now),
+            parse_rfc3339("2076-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            parse_http_date_at("Friday, 01-Jan-77 00:00:00 GMT", now),
+            parse_rfc3339("1977-01-01T00:00:00Z")
+        );
+        // Not HTTP-dates: other zones, lowercase names (the grammar is case
+        // sensitive), missing or extra parts, impossible dates and times,
+        // seconds, RFC 3339.
+        for bad in [
+            "",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 06 Nov 1994 08:49:37 gmt",
+            "sun, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 nov 1994 08:49:37 GMT",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT ",
+            " Sun, 06 Nov 1994 08:49:37 GMT",
+            "Xyz, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 31 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 24:00:00 GMT",
+            "Sun, 06 Nov 1994 08:60:00 GMT",
+            "Sun, 06 Nov 1969 08:49:37 GMT",
+            "Sunday, 06-Nov-1994 08:49:37 GMT",
+            "Sun Nov 6 08:49:37 1994",
+            "Sun Nov  6 08:49:37 1994 GMT",
+            "120",
+            "1994-11-06T08:49:37Z",
+        ] {
+            assert_eq!(parse_http_date_at(bad, now), None, "{bad:?}");
         }
     }
 

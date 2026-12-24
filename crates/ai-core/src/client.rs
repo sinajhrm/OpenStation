@@ -16,7 +16,7 @@
 //! as a retry; a key the user keeps or sets is never tried again.
 
 use crate::auth::{self, AuthCtx, Env};
-use crate::chat::{ChatRequest, Event, Turn};
+use crate::chat::{ChatRequest, Event, Limit, RateLimits, Turn};
 use crate::http::{HttpError, Transport};
 use crate::providers::{self, Auth, Provider};
 use crate::secrets::{Helpers, SecretStore};
@@ -63,11 +63,88 @@ pub fn retryable(code: u16) -> bool {
     matches!(code, 408 | 409 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
-/// The wait a `Retry-After` header asks for (seconds; a date is ignored).
+/// The wait a `Retry-After` header asks for, at most a minute: seconds, or
+/// an HTTP-date read against this computer's clock.
 #[must_use]
 pub fn retry_after(value: Option<&str>) -> Option<Duration> {
-    let s = value?.trim().parse::<f64>().ok()?;
-    (s.is_finite() && s >= 0.0).then(|| Duration::from_secs_f64(s.min(60.0)))
+    retry_after_at(value, crate::usage::now())
+}
+
+/// The wait a `Retry-After` header asks for at `now` (seconds since 1970),
+/// at most a minute. OpenAI: "prefer a valid `retry-after-ms` in
+/// milliseconds, then `Retry-After` in seconds or as an HTTP date" (rate
+/// limits guide, read 2026-12-23). A date at or before now, and anything
+/// else, is `None` (the caller backs off by itself).
+#[must_use]
+pub fn retry_after_at(value: Option<&str>, now: u64) -> Option<Duration> {
+    let v = value?.trim();
+    if let Ok(s) = v.parse::<f64>() {
+        return (s.is_finite() && s >= 0.0).then(|| Duration::from_secs_f64(s.min(60.0)));
+    }
+    let at = crate::timefmt::parse_http_date_at(v, now)?;
+    // ASSUMPTION: a date at or before now is read as this computer's clock
+    // running ahead of the server's (no page read says what a past date
+    // asks for), so it asks for nothing and the caller's own backoff
+    // applies; retrying at once would send every retry back to back.
+    (at > now).then(|| Duration::from_secs((at - now).min(60)))
+}
+
+/// The rate limits an answer's headers report, per wire format: Anthropic
+/// `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-
+/// {limit,remaining,reset}` (resets in RFC 3339; Anthropic's rate limits
+/// page), OpenAI and servers that copy it (both of its formats)
+/// `x-ratelimit-{limit,remaining,reset}-{requests,tokens}` (OpenAI's rate
+/// limits guide); Gemini documents none. `None` when none came. A limit is
+/// read only when both its limit and what remains are whole numbers.
+#[must_use]
+pub fn rate_limits(kind: providers::Kind, head: &crate::http::HttpHead) -> Option<RateLimits> {
+    let num = |name: &str| head.header(name).and_then(|v| v.trim().parse::<u64>().ok());
+    let limit = |l: String, r: String, reset: String| {
+        Some(Limit {
+            limit: num(&l)?,
+            remaining: num(&r)?,
+            reset: head
+                .header(&reset)
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default(),
+        })
+    };
+    let found = match kind {
+        providers::Kind::Anthropic => {
+            let a = |what: &str| {
+                limit(
+                    format!("anthropic-ratelimit-{what}-limit"),
+                    format!("anthropic-ratelimit-{what}-remaining"),
+                    format!("anthropic-ratelimit-{what}-reset"),
+                )
+            };
+            RateLimits {
+                requests: a("requests"),
+                tokens: a("tokens"),
+                input: a("input-tokens"),
+                output: a("output-tokens"),
+            }
+        }
+        providers::Kind::OpenAiResponses | providers::Kind::OpenAiChat => {
+            let o = |what: &str| {
+                limit(
+                    format!("x-ratelimit-limit-{what}"),
+                    format!("x-ratelimit-remaining-{what}"),
+                    format!("x-ratelimit-reset-{what}"),
+                )
+            };
+            RateLimits {
+                requests: o("requests"),
+                tokens: o("tokens"),
+                input: None,
+                output: None,
+            }
+        }
+        // ASSUMPTION: A6 of docs/plan/m8-s2.md (Gemini documents no
+        // rate-limit headers on the pages read).
+        providers::Kind::Gemini => return None,
+    };
+    (found != RateLimits::default()).then_some(found)
 }
 
 /// The wait an answer asks for: OpenAI's `Retry-After-Ms` first, then
@@ -226,7 +303,11 @@ impl Client<'_> {
                         }
                     }
                     match decoder.finish() {
-                        Ok(t) => return Ok(t),
+                        Ok(mut t) => {
+                            t.settle(&p.id, req.model);
+                            t.limits = rate_limits(p.kind, &head);
+                            return Ok(t);
+                        }
                         Err(e) if e.retryable && can_retry => {
                             on_event(Event::Notice(format!("{}; trying again", e.message)));
                             attempt += 1;
@@ -238,7 +319,17 @@ impl Client<'_> {
                     }
                 }
                 Ok(head) => {
-                    let message = providers::error_message(&raw);
+                    let mut message = providers::error_message(&raw);
+                    // A rate limit says which limit ran out, when the
+                    // headers tell.
+                    if head.status == 429 {
+                        let out = rate_limits(p.kind, &head)
+                            .map(|l| l.ran_out())
+                            .unwrap_or_default();
+                        if !out.is_empty() {
+                            message.push_str(&format!("; used up: {}", out.join(", ")));
+                        }
+                    }
                     let refused = head.status == 401
                         || (head.status == 403 && matches!(p.auth, Auth::AwsSigV4 { .. }));
                     // A refused cached credential is always dropped (also
@@ -677,7 +768,213 @@ mod tests {
             }
         );
         assert_eq!(retry_after(Some("2.5")), Some(Duration::from_millis(2500)));
-        assert_eq!(retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
         assert!(retryable(529) && !retryable(400));
+    }
+
+    #[test]
+    fn retry_after_http_date_is_honoured() {
+        let now = crate::timefmt::parse_rfc3339("2026-12-23T10:00:00Z").unwrap();
+        let at = |v: &str| retry_after_at(Some(v), now);
+        // A date 5 s after now: a 5 s wait, in each HTTP-date form.
+        assert_eq!(
+            at("Wed, 23 Dec 2026 10:00:05 GMT"),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            at("Wednesday, 23-Dec-26 10:00:05 GMT"),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(at("Wed Dec 23 10:00:05 2026"), Some(Duration::from_secs(5)));
+        // Capped at a minute like seconds.
+        assert_eq!(
+            at("Wed, 23 Dec 2026 11:00:00 GMT"),
+            Some(Duration::from_secs(60))
+        );
+        // A date at or before now (this clock ahead of the server's): no
+        // wait asked, so the caller's backoff applies instead of 0 s.
+        assert_eq!(at("Wed, 23 Dec 2026 09:59:00 GMT"), None);
+        assert_eq!(at("Wed, 23 Dec 2026 10:00:00 GMT"), None);
+        assert_eq!(at("120"), Some(Duration::from_secs(60)));
+        assert_eq!(at(" 3 "), Some(Duration::from_secs(3)));
+        // Garbage, negative seconds, nothing: no wait asked.
+        for bad in ["soon", "-1", "NaN", "Wed, 23 Dec 2026 10:00:05", ""] {
+            assert_eq!(at(bad), None, "{bad:?}");
+        }
+        assert_eq!(retry_after_at(None, now), None);
+    }
+
+    #[test]
+    fn past_retry_after_date_leaves_the_backoff() {
+        // A date long gone by this computer's clock asks for no wait, so
+        // the retry uses the 1/2/4/8 s backoff (`wait_asked(..).unwrap_or
+        // (backoff)`), not an immediate resend; a millisecond header still
+        // wins over it.
+        let past = "Mon, 01 Jan 1990 00:00:00 GMT";
+        assert_eq!(wait_asked(&head(&[("retry-after", past)])), None);
+        assert_eq!(
+            wait_asked(&head(&[("retry-after", past), ("retry-after-ms", "1500")])),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            wait_asked(&head(&[("retry-after", "4")])),
+            Some(Duration::from_secs(4))
+        );
+    }
+
+    fn head(headers: &[(&str, &str)]) -> HttpHead {
+        HttpHead {
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn rate_limit_headers_are_read_per_kind() {
+        use crate::providers::Kind;
+        let limit = |limit, remaining, reset: &str| {
+            Some(Limit {
+                limit,
+                remaining,
+                reset: reset.to_owned(),
+            })
+        };
+        // Anthropic's names (resets in RFC 3339).
+        let anthropic = head(&[
+            ("anthropic-ratelimit-requests-limit", "4000"),
+            ("anthropic-ratelimit-requests-remaining", "3990"),
+            ("anthropic-ratelimit-requests-reset", "2026-12-23T10:03:10Z"),
+            ("anthropic-ratelimit-tokens-limit", "2400000"),
+            ("anthropic-ratelimit-tokens-remaining", "2380000"),
+            ("anthropic-ratelimit-tokens-reset", "2026-12-23T10:03:11Z"),
+            ("anthropic-ratelimit-input-tokens-limit", "2000000"),
+            ("anthropic-ratelimit-input-tokens-remaining", "1990000"),
+            (
+                "anthropic-ratelimit-input-tokens-reset",
+                "2026-12-23T10:03:12Z",
+            ),
+            ("anthropic-ratelimit-output-tokens-limit", "400000"),
+            ("anthropic-ratelimit-output-tokens-remaining", "0"),
+            (
+                "anthropic-ratelimit-output-tokens-reset",
+                "2026-12-23T10:03:13Z",
+            ),
+        ]);
+        let a = rate_limits(Kind::Anthropic, &anthropic).unwrap();
+        assert_eq!(
+            a,
+            RateLimits {
+                requests: limit(4000, 3990, "2026-12-23T10:03:10Z"),
+                tokens: limit(2_400_000, 2_380_000, "2026-12-23T10:03:11Z"),
+                input: limit(2_000_000, 1_990_000, "2026-12-23T10:03:12Z"),
+                output: limit(400_000, 0, "2026-12-23T10:03:13Z"),
+            }
+        );
+        assert_eq!(
+            a.describe(),
+            "requests 3990 of 4000, tokens 2380000 of 2400000, input tokens 1990000 of \
+             2000000, output tokens 0 of 400000, resets 2026-12-23T10:03:10Z"
+        );
+        assert_eq!(a.ran_out(), ["output tokens (resets 2026-12-23T10:03:13Z)"]);
+        // The other format's names are not read for Anthropic.
+        let openai = head(&[
+            ("x-ratelimit-limit-requests", "60"),
+            ("x-ratelimit-remaining-requests", "59"),
+            ("x-ratelimit-reset-requests", "1s"),
+            ("x-ratelimit-limit-tokens", "150000"),
+            ("x-ratelimit-remaining-tokens", "149984"),
+            ("x-ratelimit-reset-tokens", "6m0s"),
+        ]);
+        assert_eq!(rate_limits(Kind::Anthropic, &openai), None);
+        // OpenAI's names, for both of its formats (resets as sent).
+        let want = RateLimits {
+            requests: limit(60, 59, "1s"),
+            tokens: limit(150_000, 149_984, "6m0s"),
+            input: None,
+            output: None,
+        };
+        assert_eq!(
+            rate_limits(Kind::OpenAiResponses, &openai),
+            Some(want.clone())
+        );
+        assert_eq!(rate_limits(Kind::OpenAiChat, &openai), Some(want));
+        assert_eq!(rate_limits(Kind::OpenAiChat, &anthropic), None);
+        // Gemini documents none: nothing, whatever comes.
+        assert_eq!(rate_limits(Kind::Gemini, &openai), None);
+        assert_eq!(rate_limits(Kind::Gemini, &anthropic), None);
+        // A limit needs both numbers; the reset may be missing.
+        let partial = head(&[
+            ("x-ratelimit-limit-requests", "60"),
+            ("x-ratelimit-remaining-tokens", "5"),
+            ("x-ratelimit-limit-tokens", "lots"),
+        ]);
+        assert_eq!(rate_limits(Kind::OpenAiChat, &partial), None);
+        let no_reset = head(&[
+            ("x-ratelimit-limit-requests", "60"),
+            ("x-ratelimit-remaining-requests", "0"),
+        ]);
+        let l = rate_limits(Kind::OpenAiChat, &no_reset).unwrap();
+        assert_eq!(l.requests, limit(60, 0, ""));
+        assert_eq!(l.ran_out(), ["requests"]);
+        assert_eq!(l.describe(), "requests 0 of 60");
+    }
+
+    #[test]
+    fn turns_carry_their_provider_limits_and_429s_say_what_ran_out() {
+        let limits = vec![
+            (
+                "anthropic-ratelimit-requests-limit".to_owned(),
+                "4000".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-requests-remaining".to_owned(),
+                "3999".to_owned(),
+            ),
+        ];
+        let (r, _, _) = run(vec![(200, limits, OK.into())]);
+        let t = r.unwrap();
+        assert_eq!(t.served.provider, "anthropic");
+        assert_eq!(t.served.model, "claude-opus-5-5");
+        assert_eq!(t.attempts.len(), 1);
+        assert_eq!(t.attempts[0].provider, "anthropic");
+        assert_eq!(t.attempts[0].usage, t.usage);
+        assert_eq!(
+            t.limits.unwrap().requests.map(|l| (l.limit, l.remaining)),
+            Some((4000, 3999))
+        );
+        // A 429 whose headers show input tokens used up says so, in the
+        // retry notice and in the error that ends the turn.
+        let out = vec![
+            ("retry-after-ms".to_owned(), "0".to_owned()),
+            (
+                "anthropic-ratelimit-input-tokens-limit".to_owned(),
+                "2000000".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-input-tokens-remaining".to_owned(),
+                "0".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-input-tokens-reset".to_owned(),
+                "2026-12-23T10:03:10Z".to_owned(),
+            ),
+        ];
+        let body =
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#;
+        let (r, events, sent) = run(vec![(429, out.clone(), body.into()); 5]);
+        assert_eq!(sent, 5);
+        assert!(
+            matches!(&events[0], Event::Notice(n) if n.contains("used up: input tokens (resets 2026-12-23T10:03:10Z)")),
+            "{events:?}"
+        );
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::Status {
+                code: 429,
+                message: "Rate limited; used up: input tokens (resets 2026-12-23T10:03:10Z)".into()
+            }
+        );
     }
 }

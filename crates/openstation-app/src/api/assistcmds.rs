@@ -483,42 +483,93 @@ pub(super) fn chat_delete(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, Ap
     })
 }
 
+/// The most days `ai.usage days=` lists (the ledger keeps 400).
+const MAX_USAGE_DAYS: usize = 400;
+
+/// A day number as `2026-12-23` (UTC).
+fn day_text(day: u64) -> String {
+    let (y, m, d) = ai_core::timefmt::civil_from_days(i64::try_from(day).unwrap_or(i64::MAX));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// `ai.usage`.
 pub(super) fn usage(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let path = a.text("path").map(str::to_owned);
+    let days = a.count_or("days", 7)?;
+    if days > MAX_USAGE_DAYS {
+        return Err(ApiError::new(format!(
+            "days={days} is more than the ledger keeps: give at most {MAX_USAGE_DAYS}"
+        )));
+    }
+    let provider = a.text("provider").map(str::to_owned);
     with_ai(ctx, false, |ai| {
+        if let Some(p) = &provider
+            && ai.provider(Some(p)).is_none()
+        {
+            return Err(ApiError::new(format!(
+                "there is no provider {p} (ai.provider.list shows them)"
+            )));
+        }
         let ledger = ai.ledger();
         let now = ai_core::usage::now();
-        let (_, day, month) = ledger.totals("", now);
+        let only = provider.as_deref();
+        let (_, day, month) = ledger.totals_for("", only, now);
         if let Some(p) = &path {
             std::fs::write(p, ledger.csv()).map_err(|e| ApiError::new(format!("{p}: {e}")))?;
         }
         let state = ai.budget.check(&ledger, "", now);
+        let mut rows = vec![
+            format!("turns kept: {}", ledger.entries().len()),
+            match state {
+                ai_core::usage::BudgetState::Fine => "within the budget".to_owned(),
+                ai_core::usage::BudgetState::Warn(s) => format!("near the budget: {s}"),
+                ai_core::usage::BudgetState::Over(s) => format!("over the budget: {s}"),
+            },
+        ];
+        if month.unpriced > 0 {
+            rows.push(format!(
+                "{} turn(s) this month without a price (ai.prices)",
+                month.unpriced
+            ));
+        }
+        if days > 0 {
+            let per_day = ledger.per_day(now, days as u64, only);
+            if per_day.is_empty() {
+                rows.push(format!("no spending in the last {days} day(s)"));
+            }
+            for (d, t) in per_day {
+                let mut r = format!("{}: {} tokens, ${:.4}", day_text(d), t.tokens, t.usd);
+                if t.unpriced > 0 {
+                    r.push_str(&format!(" ({} turn(s) without a price)", t.unpriced));
+                }
+                rows.push(r);
+            }
+        }
+        // Each provider's last reported rate limits (shown, never used to
+        // schedule a retry).
+        for (id, (at, l)) in assistant::load_limits(ai.limits_path().as_deref()) {
+            if only.is_some_and(|p| !p.eq_ignore_ascii_case(&id)) {
+                continue;
+            }
+            rows.push(format!(
+                "{id}: {} (reported {})",
+                l.describe(),
+                ai_core::timefmt::format_rfc3339(at)
+            ));
+        }
+        if let Some(p) = &path {
+            rows.push(format!("CSV written to {p}"));
+        }
         Ok(Outcome {
             message: format!(
-                "today {} tokens, ${:.2}; this month {} tokens, ${:.2}",
-                day.tokens, day.usd, month.tokens, month.usd
+                "{}today {} tokens, ${:.2}; this month {} tokens, ${:.2}",
+                only.map_or_else(String::new, |p| format!("{p}: ")),
+                day.tokens,
+                day.usd,
+                month.tokens,
+                month.usd
             ),
-            rows: vec![
-                format!("turns kept: {}", ledger.entries().len()),
-                match state {
-                    ai_core::usage::BudgetState::Fine => "within the budget".to_owned(),
-                    ai_core::usage::BudgetState::Warn(s) => format!("near the budget: {s}"),
-                    ai_core::usage::BudgetState::Over(s) => format!("over the budget: {s}"),
-                },
-                if month.unpriced > 0 {
-                    format!(
-                        "{} turn(s) this month without a price (ai.prices)",
-                        month.unpriced
-                    )
-                } else {
-                    String::new()
-                },
-                path.map_or_else(String::new, |p| format!("CSV written to {p}")),
-            ]
-            .into_iter()
-            .filter(|r| !r.is_empty())
-            .collect(),
+            rows,
             reloaded: false,
         })
     })

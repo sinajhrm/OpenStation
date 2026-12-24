@@ -1674,8 +1674,20 @@ pub(super) static SPECS: &[Spec] = &[
     },
     Spec {
         name: "ai.usage",
-        summary: "Tokens and money spent today and this month (path= writes every turn as CSV)",
-        params: &[opt("path", Kind::File, "a .csv file")],
+        summary: "Tokens and money spent today, this month and per day, and each provider's last rate limits (path= writes every turn as CSV)",
+        params: &[
+            opt("path", Kind::File, "a .csv file"),
+            opt(
+                "days",
+                Kind::Integer,
+                "per-day rows for the last n days (default 7, at most 400)",
+            ),
+            opt(
+                "provider",
+                Kind::Text,
+                "only this provider's spending and limits",
+            ),
+        ],
         edits: false,
         // It reports, but path= writes a file: not `Read`.
         kind: CmdKind::Setting,

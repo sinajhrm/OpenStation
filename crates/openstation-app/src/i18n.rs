@@ -3043,6 +3043,22 @@ work_texts! {
     RayNoDirection => "The direction ({}) has no length, or a value that is not a number: give one such as 0,0,-1 (straight down).",
     PlaceRayBackup => "A backup is open: a new target there belongs to a routine. Use target.snap with path=<routine> to add it as a move.",
     NoCircleOn => "{} has no exact circles (hole rims) to take a centre from: choose another snap mode, or a part with exact CAD circles.",
+    // The assistant's cost per message and the provider's rate limits
+    // (M8-2a2).
+    AssistLimitsTip => "Rate limits of {} at its last answer: {}",
+    AssistMetaCacheWrites => "{} input tokens written to the cache",
+    AssistMetaAttempts => "Attempts: {}",
+    AssistMetaUnpriced => "cost unknown (no price for this model: ai.prices)",
+    AssistMetaTime => "{} s",
+    // The line under an answer (assistant::MetaWords): input, cache reads,
+    // output; the model that declined; one attempt (model, how it ended,
+    // input, output, cost part) and how an attempt ended.
+    AssistMetaTokens => "{} in, {} cached, {} out",
+    AssistMetaFallback => "fallback from {}: declined",
+    AssistMetaAttempt => "{} {} ({} in, {} out{})",
+    AssistMetaAnswered => "answered",
+    AssistMetaRefused => "declined",
+    AssistMetaFailed => "failed",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

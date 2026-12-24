@@ -80,7 +80,27 @@ fn anthropic(input: f64, cache_read: f64, output: f64) -> Option<Price> {
 pub fn catalog() -> Vec<ModelInfo> {
     const ANTHROPIC: &str =
         "Anthropic models and pricing, read 2026-12-21 (Anthropic's model table cached 2026-11-03)";
+    // Claude Opus 5.6 "$4 / MTok | $5 / MTok | $8 / MTok | $0.20 / MTok |
+    // $20 / MTok" and Sonnet 5.6 "$2 / MTok | $2.50 / MTok | $4 / MTok |
+    // $0.10 / MTok | $10 / MTok" (base input, 5-minute cache writes, 1-hour
+    // cache writes, cache hits, output: the 5-minute write is the 1.25x of
+    // `anthropic`); 1M context, 128K output (models overview).
+    const ANTHROPIC_5_6: &str = "Anthropic pricing and models overview, read 2026-12-23";
     let mut v = vec![
+        m(
+            "claude-opus-5-6",
+            1_000_000,
+            128_000,
+            anthropic(4.0, 0.20, 20.0),
+            ANTHROPIC_5_6,
+        ),
+        m(
+            "claude-sonnet-5-6",
+            1_000_000,
+            128_000,
+            anthropic(2.0, 0.10, 10.0),
+            ANTHROPIC_5_6,
+        ),
         m(
             "claude-opus-5-5",
             1_000_000,
@@ -391,9 +411,25 @@ impl Ledger {
     /// Spending of one chat, one day and one month (of `at`).
     #[must_use]
     pub fn totals(&self, chat: &str, at: u64) -> (Totals, Totals, Totals) {
+        self.totals_for(chat, None, at)
+    }
+
+    /// Spending of one chat, one day and one month (of `at`), of one
+    /// provider only when `provider` names it.
+    #[must_use]
+    pub fn totals_for(
+        &self,
+        chat: &str,
+        provider: Option<&str>,
+        at: u64,
+    ) -> (Totals, Totals, Totals) {
         let (day, month) = (day_of(at), month_of(day_of(at)));
         let (mut c, mut d, mut m) = (Totals::default(), Totals::default(), Totals::default());
-        for e in &self.entries {
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| provider.is_none_or(|p| e.provider.eq_ignore_ascii_case(p)))
+        {
             if e.chat == chat {
                 c.add(e);
             }
@@ -406,6 +442,27 @@ impl Ledger {
             }
         }
         (c, d, m)
+    }
+
+    /// Spending per day (UTC) of the `days` days up to the day of `at`,
+    /// oldest first, only days with spending (of one provider when
+    /// `provider` names it): the day number and its totals.
+    #[must_use]
+    pub fn per_day(&self, at: u64, days: u64, provider: Option<&str>) -> Vec<(u64, Totals)> {
+        let last = day_of(at);
+        let first = last.saturating_sub(days.saturating_sub(1));
+        let mut by_day = std::collections::BTreeMap::<u64, Totals>::new();
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| provider.is_none_or(|p| e.provider.eq_ignore_ascii_case(p)))
+        {
+            let d = day_of(e.at);
+            if days > 0 && (first..=last).contains(&d) {
+                by_day.entry(d).or_default().add(e);
+            }
+        }
+        by_day.into_iter().collect()
     }
 
     /// Every turn as CSV (UTC dates).
@@ -597,5 +654,69 @@ mod tests {
         assert_eq!(again.entries().len(), 4);
         assert!(again.csv().lines().count() == 5);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_5_6_models_are_priced_as_anthropic_lists_them() {
+        let t = PriceTable::default();
+        for (id, input, read, write, output) in [
+            ("claude-opus-5-6", 4.0, 0.20, 5.0, 20.0),
+            ("claude-sonnet-5-6", 2.0, 0.10, 2.50, 10.0),
+        ] {
+            let m = t.lookup(id).unwrap();
+            let p = m.price.unwrap();
+            assert!((p.input - input).abs() < 1e-12, "{id}");
+            assert!((p.cache_read - read).abs() < 1e-12, "{id}");
+            assert!((p.cache_write - write).abs() < 1e-12, "{id}");
+            assert!((p.output - output).abs() < 1e-12, "{id}");
+            assert_eq!((m.context, m.max_output), (1_000_000, 128_000), "{id}");
+            assert!(m.source.contains("read 2026-12-23"), "{id}");
+        }
+    }
+
+    #[test]
+    fn per_day_and_per_provider_totals() {
+        let mut l = Ledger::load(None);
+        let day = 20_808 * 86_400;
+        let one = Usage {
+            input: 10,
+            output: 5,
+            ..Usage::default()
+        };
+        for (at, provider, cost) in [
+            (day - 2 * 86_400, "anthropic", Some(1.0)),
+            (day - 86_400 + 5, "openai", None),
+            (day + 1, "anthropic", Some(0.5)),
+            (day + 2, "openai", Some(0.25)),
+            (day - 30 * 86_400, "anthropic", Some(9.0)),
+        ] {
+            l.record(Entry {
+                at,
+                provider: provider.into(),
+                model: "m".into(),
+                chat: "c".into(),
+                usage: one,
+                cost,
+            })
+            .unwrap();
+        }
+        let days = l.per_day(day + 100, 7, None);
+        assert_eq!(
+            days.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+            [20_806, 20_807, 20_808]
+        );
+        assert!((days[2].1.usd - 0.75).abs() < 1e-12);
+        assert_eq!(days[1].1.unpriced, 1);
+        assert_eq!(days[2].1.tokens, 30);
+        let anthropic = l.per_day(day + 100, 7, Some("Anthropic"));
+        assert_eq!(anthropic.len(), 2);
+        assert!((anthropic[1].1.usd - 0.5).abs() < 1e-12);
+        assert_eq!(l.per_day(day, 1, None).len(), 1);
+        assert!(l.per_day(day, 0, None).is_empty());
+        assert_eq!(l.per_day(day, 31, None).len(), 4);
+        let (c, d, _) = l.totals_for("c", Some("openai"), day);
+        assert!((d.usd - 0.25).abs() < 1e-12);
+        assert_eq!((c.unpriced, c.tokens), (1, 30));
+        assert_eq!(l.totals_for("c", None, day), l.totals("c", day));
     }
 }

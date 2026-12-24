@@ -332,8 +332,8 @@ impl Decoder for Stream {
             Some(o) => Stop::Other(o.to_owned()),
         };
         let value = json!({"role": "model", "parts": self.parts.into_iter().map(Value::Object).collect::<Vec<_>>()});
-        Ok(Turn {
-            message: Message {
+        Ok(Turn::new(
+            Message {
                 role: Role::Assistant,
                 parts,
                 native: Some(Native {
@@ -342,9 +342,9 @@ impl Decoder for Stream {
                     value,
                 }),
             },
-            usage: self.usage,
+            self.usage,
             stop,
-        })
+        ))
     }
 }
 

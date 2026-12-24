@@ -20,7 +20,7 @@ use super::OpenStationApp;
 use super::shell::fill;
 use crate::agent::{self, Env};
 use crate::api::{ApiError, Call, Outcome};
-use crate::assistant::{self, Phase, Session, Shown, Step};
+use crate::assistant::{self, Phase, Session, Shown, Step, short_tokens};
 use crate::i18n::{WorkText as W, tw};
 use crate::settings::PermissionMode;
 use ai_core::http::Transport;
@@ -172,10 +172,13 @@ impl OpenStationApp {
                 Ok(Outcome::say(tw(W::AssistGoingOn)))
             }
             "ai.pin" => {
+                // An empty note (a tool-only answer has no text) is not
+                // pinned: every later summary would carry it.
                 let text = call
                     .get("text")
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
                     .ok_or_else(|| ApiError::new("ai.pin needs text=…"))?
-                    .trim()
                     .to_owned();
                 let s = self.open_session()?;
                 s.chat.pins.push(text);
@@ -554,6 +557,11 @@ impl OpenStationApp {
         };
         let current = s.provider.id.clone();
         let model = s.provider.model.clone();
+        let mut provider_tip = fill(tw(W::AssistProviderTip), &[&model]);
+        if let Some(l) = s.limits(&current) {
+            provider_tip.push('\n');
+            provider_tip.push_str(&fill(tw(W::AssistLimitsTip), &[&current, &l.describe()]));
+        }
         let empty = s.chat.history.is_empty();
         let busy = s.busy();
         let mut calls: Vec<Call> = Vec::new();
@@ -572,7 +580,7 @@ impl OpenStationApp {
                     }
                 })
                 .response
-                .on_hover_text(fill(tw(W::AssistProviderTip), &[&model]));
+                .on_hover_text(provider_tip);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(!empty || busy, egui::Button::new("+"))
@@ -811,7 +819,11 @@ impl OpenStationApp {
                         })
                         .response
                 }
-                Shown::Assistant { text, thinking } => {
+                Shown::Assistant {
+                    text,
+                    thinking,
+                    meta,
+                } => {
                     ui.vertical(|ui| {
                         if !thinking.trim().is_empty() {
                             egui::CollapsingHeader::new(
@@ -831,6 +843,9 @@ impl OpenStationApp {
                         }
                         if !text.trim().is_empty() {
                             ui.add(egui::Label::new(text.as_str()).wrap().selectable(true));
+                        }
+                        if let Some(m) = meta {
+                            meta_line(ui, m);
                         }
                     })
                     .response
@@ -899,13 +914,16 @@ impl OpenStationApp {
             }
             let text = shown_text(item);
             resp.context_menu(|ui| {
-                if ui.button(tw(W::AssistCopy)).clicked() {
-                    ui.ctx().copy_text(text.clone());
-                    ui.close();
-                }
-                if ui.button(tw(W::AssistPin)).clicked() {
-                    pin = Some(assistant::short(&text, 600));
-                    ui.close();
+                // A tool-only answer has no text: nothing to copy or pin.
+                if !text.trim().is_empty() {
+                    if ui.button(tw(W::AssistCopy)).clicked() {
+                        ui.ctx().copy_text(text.clone());
+                        ui.close();
+                    }
+                    if ui.button(tw(W::AssistPin)).clicked() {
+                        pin = Some(assistant::short(&text, 600));
+                        ui.close();
+                    }
                 }
                 let label = if left_out {
                     tw(W::AssistInclude)
@@ -1410,13 +1428,41 @@ fn safe_file_name(title: &str, id: &str) -> String {
     if s.is_empty() { id.to_owned() } else { s }
 }
 
-/// A token count, short: 950, 12.3k, 1.05M.
-fn short_tokens(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1_000.0),
-        _ => format!("{:.2}M", n as f64 / 1_000_000.0),
+/// The words of the line under an answer, from the interface texts.
+fn meta_words() -> assistant::MetaWords<'static> {
+    assistant::MetaWords {
+        tokens: tw(W::AssistMetaTokens),
+        fallback: tw(W::AssistMetaFallback),
+        attempt: tw(W::AssistMetaAttempt),
+        answered: tw(W::AssistMetaAnswered),
+        refused: tw(W::AssistMetaRefused),
+        failed: tw(W::AssistMetaFailed),
     }
+}
+
+/// The small line under an answer: tokens, cost, model; the cache writes,
+/// the time and each attempt on hover.
+fn meta_line(ui: &mut egui::Ui, m: &assistant::TurnMeta) {
+    let words = meta_words();
+    let mut tip = vec![fill(
+        tw(W::AssistMetaCacheWrites),
+        &[&short_tokens(m.usage.cache_write)],
+    )];
+    if m.cost.is_none() {
+        tip.push(tw(W::AssistMetaUnpriced).to_owned());
+    }
+    tip.push(fill(
+        tw(W::AssistMetaTime),
+        &[&format!("{:.1}", m.ms as f64 / 1000.0)],
+    ));
+    if !m.attempts.is_empty() {
+        tip.push(fill(
+            tw(W::AssistMetaAttempts),
+            &[&m.attempts_text_in(&words)],
+        ));
+    }
+    ui.add(egui::Label::new(egui::RichText::new(m.line_in(&words)).small().weak()).wrap())
+        .on_hover_text(tip.join("\n"));
 }
 
 /// What a transcript entry says (Copy, Pin).

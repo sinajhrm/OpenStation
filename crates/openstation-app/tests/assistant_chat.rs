@@ -1641,3 +1641,180 @@ fn a_request_declined_right_after_a_summary_comes_back() {
     assert!(sent.contains("continues from a summary") && sent.contains("Where is the table?"));
     assert!(!sent.contains("p_declined") && !sent.contains("toolu_1"));
 }
+
+/// Anthropic's rate-limit headers (the names of its rate limits page) with
+/// `requests` and `input` requests left.
+fn limit_headers(requests: u64, input: u64) -> Vec<(String, String)> {
+    [
+        ("anthropic-ratelimit-requests-limit", "4000".to_owned()),
+        (
+            "anthropic-ratelimit-requests-remaining",
+            requests.to_string(),
+        ),
+        (
+            "anthropic-ratelimit-requests-reset",
+            "2026-12-23T10:03:10Z".to_owned(),
+        ),
+        (
+            "anthropic-ratelimit-input-tokens-limit",
+            "2000000".to_owned(),
+        ),
+        (
+            "anthropic-ratelimit-input-tokens-remaining",
+            input.to_string(),
+        ),
+        (
+            "anthropic-ratelimit-input-tokens-reset",
+            "2026-12-23T10:03:12Z".to_owned(),
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
+}
+
+#[test]
+fn each_answer_shows_its_cost_and_the_limits() {
+    use openstation_app::api::{self, Call, Ctx};
+    // Settings in a folder of their own (the ledger, the chats and the
+    // limits are files there); the provider signs in with nothing, so no
+    // test reads the system's credential store.
+    let dir = std::env::temp_dir().join(format!(
+        "openstation-cost-{}-{}",
+        std::process::id(),
+        mcp::random_hex()
+    ));
+    let mut ai = AiSettings::load(Some(dir.clone()));
+    let mut p = ai_core::providers::presets().remove(0).provider;
+    p.base_url = "http://127.0.0.1:9".into();
+    p.auth = ai_core::Auth::None;
+    ai.providers.push(p.clone());
+    // Each scripted turn: 1 000 tokens in, 40 out, by claude-opus-5-5.
+    let price = ai
+        .prices()
+        .lookup("claude-opus-5-5")
+        .unwrap()
+        .price
+        .unwrap();
+    let per_turn = price.cost(&ai_core::Usage {
+        input: 1000,
+        output: 40,
+        ..Default::default()
+    });
+    assert!((per_turn - (1000.0 * 4.0 + 40.0 * 20.0) / 1e6).abs() < 1e-12);
+    // The same exchange with the demo station and with a backup opened:
+    // one window, the same lines.
+    let backup = dir.join("cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut with_backup = AppAutomation::default();
+    {
+        let mut ctx = Ctx {
+            app: &mut with_backup,
+            settings: None,
+        };
+        api::run(
+            &mut ctx,
+            &Call::parse(&format!("open path=\"{}\"", backup.display())).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut lines = Vec::new();
+    for (round, mut app) in [AppAutomation::new(AppState::demo()), with_backup]
+        .into_iter()
+        .enumerate()
+    {
+        let base = 3990 - 10 * round as u64;
+        let t = Scripted::new(vec![
+            (
+                200,
+                limit_headers(base + 1, 1_990_000),
+                turn("Let me look.", Some(("toolu_1", "overview", json!({})))),
+            ),
+            (
+                200,
+                limit_headers(base, 1_989_000),
+                turn("It holds what you see.", None),
+            ),
+        ]);
+        let mut s = session(&ai, &p, &t);
+        s.send(&mut app, "What is in this station?").unwrap();
+        assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+        // Each answer (the tool call's too) carries its tokens and cost,
+        // equal to the catalogue price.
+        let metas: Vec<&assistant::TurnMeta> = s
+            .chat
+            .transcript
+            .iter()
+            .filter_map(|x| match x {
+                assistant::Shown::Assistant { meta, .. } => meta.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metas.len(), 2, "{:?}", s.chat.transcript);
+        for m in &metas {
+            assert_eq!(
+                (m.provider.as_str(), m.model.as_str()),
+                ("anthropic", "claude-opus-5-5")
+            );
+            assert_eq!((m.usage.input, m.usage.output), (1000, 40));
+            assert!((m.cost.unwrap() - per_turn).abs() < 1e-12);
+            assert_eq!(
+                m.line(),
+                format!("1.0k in, 0 cached, 40 out, ${per_turn:.4}, claude-opus-5-5")
+            );
+        }
+        assert!((s.chat.cost - 2.0 * per_turn).abs() < 1e-12);
+        // The first answer's line comes before its tool row.
+        assert!(matches!(
+            &s.chat.transcript[1],
+            assistant::Shown::Assistant { meta: Some(_), .. }
+        ));
+        assert!(matches!(
+            &s.chat.transcript[2],
+            assistant::Shown::Tool { .. }
+        ));
+        // The header's limits: the last answer's.
+        let l = s.limits("anthropic").unwrap();
+        assert_eq!(
+            l.requests.as_ref().map(|x| (x.limit, x.remaining)),
+            Some((4000, base))
+        );
+        assert_eq!(l.input.as_ref().map(|x| x.remaining), Some(1_989_000));
+        // The kept chat has the lines too, and its Markdown.
+        let kept = assistant::load_chats(&ai.chats_dir().unwrap());
+        let c = kept.iter().find(|c| c.id == s.chat.id).unwrap();
+        assert_eq!(c.transcript, s.chat.transcript);
+        assert!(assistant::markdown(c).contains(&format!("_{}_", metas[0].line())));
+        lines.push(metas.iter().map(|m| m.line()).collect::<Vec<_>>());
+    }
+    assert_eq!(lines[0], lines[1], "the same lines with a backup open");
+    // ai.usage: the day's spending and the last limits.
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = ai.clone();
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut run = |line: &str| {
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap())
+    };
+    let u = run("ai.usage").unwrap();
+    assert!(u.message.starts_with("today 4160 tokens"), "{}", u.message);
+    assert!(
+        u.rows.iter().any(|r| r.starts_with(
+            "anthropic: requests 3980 of 4000, input tokens 1989000 of 2000000, resets \
+             2026-12-23T10:03:10Z (reported "
+        )),
+        "{:?}",
+        u.rows
+    );
+    let day_row = format!(": 4160 tokens, ${:.4}", 4.0 * per_turn);
+    assert!(u.rows.iter().any(|r| r.ends_with(&day_row)), "{:?}", u.rows);
+    let only = run("ai.usage provider=anthropic days=1").unwrap();
+    assert!(only.message.starts_with("anthropic: today 4160 tokens"));
+    assert!(run("ai.usage provider=nobody").is_err());
+    let e = run("ai.usage days=401").unwrap_err();
+    assert!(e.message.contains("at most 400"), "{}", e.message);
+    let _ = std::fs::remove_dir_all(dir);
+}

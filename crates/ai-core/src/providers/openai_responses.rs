@@ -406,8 +406,8 @@ impl Decoder for Stream {
                 None => Stop::EndTurn,
             }
         };
-        Ok(Turn {
-            message: Message {
+        Ok(Turn::new(
+            Message {
                 role: Role::Assistant,
                 parts,
                 native: Some(Native {
@@ -418,7 +418,7 @@ impl Decoder for Stream {
             },
             usage,
             stop,
-        })
+        ))
     }
 }
 

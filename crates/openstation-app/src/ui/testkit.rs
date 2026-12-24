@@ -175,6 +175,19 @@ impl Headless {
         self.app.run_call(call)
     }
 
+    /// Start the Assistant panel's verification scene (`--demo-menu
+    /// assistant|assistantauto`: a scripted provider, no network) in what
+    /// is open now, the demo station or an opened backup alike.
+    pub fn start_assistant_demo(&mut self, which: &str) {
+        self.app.assistant_demo(which);
+    }
+
+    /// The assistant is still at work and not waiting for the user.
+    #[must_use]
+    pub fn assistant_settling(&self) -> bool {
+        self.app.assistant_settling()
+    }
+
     /// The status bar's sentence.
     #[must_use]
     pub fn status(&self) -> &str {

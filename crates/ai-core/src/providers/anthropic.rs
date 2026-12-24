@@ -23,7 +23,9 @@
 //! any other; the caller must neither run its tool calls nor keep it.
 
 use super::{Decoder, Provider, WireError};
-use crate::chat::{ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage};
+use crate::chat::{
+    Attempt, AttemptOutcome, ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage,
+};
 use crate::http::HttpRequest;
 use crate::sse;
 use serde_json::{Map, Value, json};
@@ -297,6 +299,9 @@ pub struct Stream {
     stop: Option<Stop>,
     started: bool,
     served_by: Option<String>,
+    /// `usage.iterations`: one entry per model that ran (server-side
+    /// fallback), the last one read.
+    iterations: Vec<Value>,
 }
 
 impl Stream {
@@ -310,6 +315,7 @@ impl Stream {
             stop: None,
             started: false,
             served_by: None,
+            iterations: Vec::new(),
         }
     }
 
@@ -334,6 +340,55 @@ impl Stream {
         if let Some(v) = n("output_tokens") {
             self.usage.output = v;
         }
+        // "`usage.iterations` is the per-attempt source of truth; top-level
+        // `usage` covers only the attempt that produced the returned
+        // message" (claude-api skill, shared/model-migration.md line 1444).
+        // Documented in the final `message_delta`; read in `message_start`
+        // too, in case it comes there.
+        // ASSUMPTION: A8 of docs/plan/m8-s2.md (the `message_start` place is
+        // read defensively, not documented).
+        if let Some(it) = u.get("iterations").and_then(Value::as_array)
+            && !it.is_empty()
+        {
+            self.iterations.clone_from(it);
+        }
+    }
+
+    /// The attempts `usage.iterations` lists, in order: each entry
+    /// (`{"type": "message" | "fallback_message", "model", "input_tokens",
+    /// "output_tokens", "cache_read_input_tokens",
+    /// "cache_creation_input_tokens"}`) is one model's attempt. A model
+    /// handed over only after a decline (server-side fallback "runs only on
+    /// safety declines"), so every attempt but the last was refused; the
+    /// last answered unless the turn ends declined ("It answered when
+    /// `stop_reason` isn't `refusal`"). Empty when the stream had none.
+    fn attempts(&self, refused: bool) -> Vec<Attempt> {
+        let last = self.iterations.len().saturating_sub(1);
+        self.iterations
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let n = |k: &str| it.get(k).and_then(Value::as_u64).unwrap_or(0);
+                Attempt {
+                    provider: String::new(),
+                    model: it
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| self.model.clone(), str::to_owned),
+                    usage: Usage {
+                        input: n("input_tokens"),
+                        cache_read: n("cache_read_input_tokens"),
+                        cache_write: n("cache_creation_input_tokens"),
+                        output: n("output_tokens"),
+                    },
+                    outcome: if i < last || refused {
+                        AttemptOutcome::Refused
+                    } else {
+                        AttemptOutcome::Answered
+                    },
+                }
+            })
+            .collect()
     }
 }
 
@@ -536,6 +591,8 @@ impl Decoder for Stream {
                 retryable: true,
             });
         }
+        let refused = matches!(self.stop, Some(Stop::Refusal { .. }));
+        let attempts = self.attempts(refused);
         let mut blocks = self.blocks;
         blocks.sort_by_key(|(i, _)| *i);
         // What a fallback model took over is kept as it must be sent back:
@@ -587,8 +644,8 @@ impl Decoder for Stream {
         // The model that answered: the one `message_start` named, or the
         // one the last `fallback` block handed over to.
         let model = self.served_by.unwrap_or(self.model);
-        Ok(Turn {
-            message: Message {
+        let mut turn = Turn::new(
+            Message {
                 role: Role::Assistant,
                 parts,
                 native: Some(Native {
@@ -597,9 +654,11 @@ impl Decoder for Stream {
                     value: Value::Array(native),
                 }),
             },
-            usage: self.usage,
+            self.usage,
             stop,
-        })
+        );
+        turn.attempts = attempts;
+        Ok(turn)
     }
 }
 
@@ -1213,5 +1272,111 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         );
         assert_eq!(turn.message.tool_calls().count(), 1);
         assert_eq!(native(&turn).model, "claude-opus-5-5");
+    }
+
+    /// The final `message_delta` of a turn a fallback model took over:
+    /// `usage.iterations` lists each model's attempt (entry keys exactly as
+    /// the server-side fallback page shows them); the top-level `usage`
+    /// covers only the attempt that answered.
+    fn end_with_iterations(stop: &Value) -> Vec<Value> {
+        vec![
+            json!({"type": "message_delta", "delta": stop, "usage": {
+            "input_tokens": 412, "output_tokens": 264,
+            "iterations": [
+                {"type": "message", "model": "claude-opus-5-5",
+                 "input_tokens": 535, "output_tokens": 0,
+                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                {"type": "fallback_message", "model": "claude-sonnet-5-6",
+                 "input_tokens": 412, "output_tokens": 264,
+                 "cache_read_input_tokens": 100, "cache_creation_input_tokens": 7}
+            ]}}),
+            json!({"type": "message_stop"}),
+        ]
+    }
+
+    #[test]
+    fn anthropic_iterations_give_one_attempt_each() {
+        // A refusal before any output: `message_start` names the fallback
+        // model, the `fallback` block (start and stop, no deltas) comes
+        // first, the iterations arrive in the final `message_delta`.
+        let (turn, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-sonnet-5-6"),
+                fallback(0, "claude-opus-5-5", "claude-sonnet-5-6"),
+                text(1, "Here it is."),
+                end_with_iterations(&json!({"stop_reason": "end_turn"})),
+            ],
+        );
+        let u = |input, cache_read, cache_write, output| Usage {
+            input,
+            cache_read,
+            cache_write,
+            output,
+        };
+        assert_eq!(
+            turn.attempts,
+            [
+                Attempt {
+                    provider: String::new(),
+                    model: "claude-opus-5-5".into(),
+                    usage: u(535, 0, 0, 0),
+                    outcome: AttemptOutcome::Refused,
+                },
+                Attempt {
+                    provider: String::new(),
+                    model: "claude-sonnet-5-6".into(),
+                    usage: u(412, 100, 7, 264),
+                    outcome: AttemptOutcome::Answered,
+                },
+            ]
+        );
+        // The top-level usage is the answering attempt's; billed is both.
+        assert_eq!(turn.usage.input, 412);
+        assert_eq!(turn.billed(), u(947, 100, 7, 264));
+        assert_eq!(turn.served.model, "claude-sonnet-5-6");
+        // The provider is named when the client settles the turn; the
+        // attempts it already has stay as they are.
+        let mut settled = turn.clone();
+        settled.settle("anthropic", "claude-opus-5-5");
+        assert_eq!(settled.served.provider, "anthropic");
+        assert_eq!(settled.attempts.len(), 2);
+        assert!(settled.attempts.iter().all(|a| a.provider == "anthropic"));
+        // A turn that ends declined after the handover: no attempt answered.
+        let (declined, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-sonnet-5-6"),
+                fallback(0, "claude-opus-5-5", "claude-sonnet-5-6"),
+                end_with_iterations(&json!({"stop_reason": "refusal"})),
+            ],
+        );
+        assert!(
+            declined
+                .attempts
+                .iter()
+                .all(|a| a.outcome == AttemptOutcome::Refused)
+        );
+        // Without iterations: no attempts from the decoder, and settling
+        // gives the one answering attempt with the turn's own tokens.
+        let (mut plain, _) = decode(
+            "claude-opus-5-5",
+            &[
+                start("claude-opus-5-5"),
+                text(0, "Hi."),
+                end(&json!({"stop_reason": "end_turn"})),
+            ],
+        );
+        assert!(plain.attempts.is_empty());
+        plain.settle("anthropic", "claude-opus-5-5");
+        assert_eq!(
+            plain.attempts,
+            [Attempt {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                usage: u(412, 0, 0, 264),
+                outcome: AttemptOutcome::Answered,
+            }]
+        );
     }
 }
