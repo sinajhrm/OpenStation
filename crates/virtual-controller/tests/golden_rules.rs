@@ -196,23 +196,32 @@ fn a_rounded_number_of_the_log_may_differ_by_one_of_its_last_place() {
 }
 
 #[test]
-fn of_a_singularity_minimum_the_distance_is_held_and_the_time_is_not() {
+fn of_a_singularity_minimum_the_distance_and_the_time_are_held() {
     let report = |line: &str| format!("error: none\nmarks: 0\nclosest: 1\n  {line}\nio_trace: 0\n");
-    // A debug and an optimized build on one machine: the wrist centre
-    // stays 1 365 mm from axis 1 through the whole move, and the sample
-    // that rounds lowest is another one, 0.37 s later.
     let want = "MoveL pC (at 0..0): wrist (0.16515134494419037, 2.931732917167099), shoulder \
                 (1364.999999999999, 1.997970972993851), elbow (1.2997648549105723, \
                 1.733970972993851)";
-    let got = "MoveL pC (at 0..0): wrist (0.16515134494419037, 2.9317329171671), shoulder \
-               (1364.9999999999993, 2.369970972993851), elbow (1.2997648549105723, \
-               1.733970972993851)";
-    assert_eq!(close_difference(&report(want), &report(got)), None);
-    // The machine that wrote the files holds the time as well.
-    assert!(golden_difference(&report(want), &report(got)).is_some());
+    // Last bits of the distances and the times agree.
+    let close = "MoveL pC (at 0..0): wrist (0.16515134494419037, 2.9317329171671), shoulder \
+                 (1364.9999999999993, 1.9979709729938512), elbow (1.2997648549105723, \
+                 1.733970972993851)";
+    assert_eq!(close_difference(&report(want), &report(close)), None);
+    // The machine that wrote the files holds every bit.
+    assert!(golden_difference(&report(want), &report(close)).is_some());
 
+    // The time of a minimum is held like every other number. A debug and
+    // an optimized build once reported this move's shoulder minimum 0.37 s
+    // apart, when the time was that of whichever sample of a held minimum
+    // rounded lowest; it is the first moment of the hold now
+    // (docs/decisions.md, package M3-c11).
+    let later = close.replace("1.9979709729938512", "2.369970972993851");
+    let message = close_difference(&report(want), &report(&later)).expect("0.37 s later");
+    assert!(
+        message.contains("1.997970972993851 and 2.369970972993851 differ by"),
+        "{message}"
+    );
     // A distance that differs is seen ...
-    let nearer = got.replace("1364.9999999999993", "1360.5");
+    let nearer = close.replace("1364.9999999999993", "1360.5");
     let message =
         close_difference(&report(want), &report(&nearer)).expect("4.5 mm nearer to axis 1");
     assert!(
@@ -222,23 +231,15 @@ fn of_a_singularity_minimum_the_distance_is_held_and_the_time_is_not() {
     // ... and so are another instruction, another target and another
     // place in the source.
     for other in [
-        got.replace("MoveL", "MoveC"),
-        got.replace("pC", "pD"),
-        got.replace("0..0", "0..4"),
+        close.replace("MoveL", "MoveC"),
+        close.replace("pC", "pD"),
+        close.replace("0..0", "0..4"),
     ] {
         assert!(
             close_difference(&report(want), &report(&other)).is_some(),
             "{other}"
         );
     }
-    // Only the minima are read this way: the same two lines in another
-    // part of a report differ by their times.
-    let elsewhere = |line: &str| format!("error: none\nmarks: 1\n  {line}\nclosest: 0\n");
-    let message = close_difference(&elsewhere(want), &elsewhere(got)).expect("a time differs");
-    assert!(
-        message.contains("1.997970972993851 and 2.369970972993851 differ by"),
-        "{message}"
-    );
 }
 
 #[test]

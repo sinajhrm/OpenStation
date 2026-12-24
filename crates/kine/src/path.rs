@@ -700,13 +700,32 @@ pub struct SlowSpan {
 
 /// How close one input segment comes to each singularity: for each kind,
 /// the smallest [`ik::SingularityDistance`] over the output samples of the
-/// segment, with the time it occurs (s from the path start).
+/// segment, with the time it is first reached (s from the path start).
 ///
 /// A sample belongs to the segment whose time span holds it, the spans
 /// split at the times of [`PathPlan::seg_end_times`] (a corner apex), the
 /// same split as the moves' times. A segment too short to hold a sample
 /// is read at its start, middle and end, between the samples around them
 /// ([`joints_at`]), so every time lies inside the segment's own span.
+///
+/// The distance is the smallest one read. The time is that of the first
+/// reading within a small margin of it (1e-9 rad for the wrist and the
+/// elbow, 1e-6 mm for the shoulder): a move can hold its minimum
+/// for a while (on a vertical line the wrist centre keeps its distance
+/// from the axis-1 line), and its readings then differ in their last bits
+/// only, so the lowest of them is a matter of rounding and would put the
+/// time anywhere in the hold. The first moment of the hold does not
+/// depend on that rounding. On a pass near a singularity the time is that
+/// of the lowest reading at ordinary speeds. Near a smooth minimum
+/// `d(t) = d0 + k * (t - t0)^2` the readings within the margin lie within
+/// `sqrt(margin / k)` of `t0`, so on a very slow pass the time can move
+/// earlier, to the first reading within the margin of the lowest: a MoveL
+/// at 2 mm/s whose wrist centre passes 50 mm from the axis-1 line
+/// (`k = 0.04 mm/s^2`) is timed one 4 ms sample early, and slower passes
+/// by more samples. The distance at the reported time is then within the
+/// margin of the reported distance, so the pair (distance, time) agrees
+/// to within the margin, not exactly. (docs/decisions.md, package
+/// M3-c11.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SegmentClosest {
     /// Axis 5 from 0°/180° (rad), and when (s).
@@ -735,18 +754,72 @@ impl SegmentClosest {
         }
     }
 
-    /// Keep the distances of a sample at time `t` that are smaller than
-    /// those seen so far (the earliest wins a tie).
-    fn take(&mut self, d: &ik::SingularityDistance, t: f64) {
-        for (slot, value) in [
-            (&mut self.wrist, d.wrist_rad),
-            (&mut self.shoulder, d.shoulder_mm),
-            (&mut self.elbow, d.elbow_rad),
-        ] {
-            if value < slot.0 {
-                *slot = (value, t);
-            }
+    /// The (distance, time) slot of one kind.
+    fn slot_mut(&mut self, kind: ik::SingularityKind) -> &mut (f64, f64) {
+        match kind {
+            ik::SingularityKind::Wrist => &mut self.wrist,
+            ik::SingularityKind::Shoulder => &mut self.shoulder,
+            ik::SingularityKind::Elbow => &mut self.elbow,
         }
+    }
+
+    /// The minima of one segment from its readings (time, distances), in
+    /// time order: per kind the smallest distance, and the time of the
+    /// first reading no more than [`held_margin`] above it. A kind without
+    /// a finite reading keeps [`SegmentClosest::FAR`]'s slot.
+    fn of_readings<'a, I>(readings: I) -> Self
+    where
+        I: Iterator<Item = (f64, &'a ik::SingularityDistance)> + Clone,
+    {
+        let mut out = Self::FAR;
+        for kind in ik::SingularityKind::ALL {
+            let lowest = readings
+                .clone()
+                .map(|(_, d)| d.of(kind))
+                .fold(f64::INFINITY, |low, v| if v < low { v } else { low });
+            if !lowest.is_finite() {
+                continue;
+            }
+            let reach = lowest + held_margin(kind);
+            // The lowest reading itself is within reach, so one is found.
+            let first = readings
+                .clone()
+                .find(|(_, d)| d.of(kind) <= reach)
+                .map_or(0.0, |(t, _)| t);
+            *out.slot_mut(kind) = (lowest, first);
+        }
+        out
+    }
+}
+
+/// The time of a move's wrist minimum is that of its first reading no more
+/// than this above the lowest one (rad, about 6e-8°): a later reading
+/// moves the time only when it is lower by more than this.
+///
+/// The three margins sit far above the rounding of one distance (the
+/// readings of a held minimum differ by a few last bits: 1364.9999999999998
+/// and 1364.9999999999995 mm) and below the change from one reading to the
+/// next on an approach at ordinary speed (the tests of this module check a
+/// pass near the wrist singularity). Only on a very slow pass do the
+/// readings next to its minimum fall within the margin too, and the time
+/// then moves earlier to the first of them, by `sqrt(margin / k)` at most
+/// for a minimum `d0 + k * (t - t0)^2` (see [`SegmentClosest`]; the test
+/// `a_slow_pass_can_be_timed_a_sample_early`).
+// ASSUMPTION: the margins are OpenStation's choice, not a controller fact
+// (docs/decisions.md, package M3-c11).
+const HELD_WRIST_RAD: f64 = 1e-9;
+/// The same for the shoulder minimum, the wrist centre's distance from the
+/// axis-1 line (mm).
+const HELD_SHOULDER_MM: f64 = 1e-6;
+/// The same for the elbow minimum (rad).
+const HELD_ELBOW_RAD: f64 = 1e-9;
+
+/// The margin of [`SegmentClosest::of_readings`] for one kind.
+fn held_margin(kind: ik::SingularityKind) -> f64 {
+    match kind {
+        ik::SingularityKind::Wrist => HELD_WRIST_RAD,
+        ik::SingularityKind::Shoulder => HELD_SHOULDER_MM,
+        ik::SingularityKind::Elbow => HELD_ELBOW_RAD,
     }
 }
 
@@ -758,34 +831,49 @@ fn segment_closest(
     seg_end_times: &[f64],
 ) -> Vec<SegmentClosest> {
     let n = seg_end_times.len();
-    let mut out = vec![SegmentClosest::FAR; n];
-    let mut held = vec![false; n];
-    let distances: Vec<Option<ik::SingularityDistance>> = samples
+    let readings: Vec<Option<(f64, ik::SingularityDistance)>> = samples
         .iter()
-        .map(|s| ik::singularity_distance(model, &s.joints))
+        .map(|s| ik::singularity_distance(model, &s.joints).map(|d| (s.t, d)))
         .collect();
+    // The segment of each sample; the samples are in time order, so each
+    // segment's samples are one run of them.
     let mut segment = 0usize;
-    for (s, d) in samples.iter().zip(&distances) {
-        while segment + 1 < n && s.t > seg_end_times[segment] + 1e-12 {
-            segment += 1;
+    let owner: Vec<usize> = samples
+        .iter()
+        .map(|s| {
+            while segment + 1 < n && s.t > seg_end_times[segment] + 1e-12 {
+                segment += 1;
+            }
+            segment
+        })
+        .collect();
+    let mut out = vec![SegmentClosest::FAR; n];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let start = owner.partition_point(|&o| o < i);
+        let end = owner.partition_point(|&o| o <= i);
+        let own = readings
+            .get(start..end)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.as_ref().map(|(t, d)| (*t, d)));
+        if own.clone().next().is_some() {
+            *slot = SegmentClosest::of_readings(own);
+            continue;
         }
-        if let Some(d) = d {
-            out[segment].take(d, s.t);
-            held[segment] = true;
-        }
-    }
-    // A segment shorter than one sample step: its start, middle and end,
-    // read between the samples around them, stand for it, so its minima
-    // and their times stay inside its own time span.
-    for i in (0..n).filter(|i| !held[*i]) {
+        // A segment shorter than one sample step: its start, middle and
+        // end, read between the samples around them, stand for it, so its
+        // minima and their times stay inside its own time span.
         let from = if i == 0 { 0.0 } else { seg_end_times[i - 1] };
         let to = seg_end_times[i];
-        for t in [from, 0.5 * (from + to), to] {
-            if let Some(d) = joints_at(samples, t).and_then(|j| ik::singularity_distance(model, &j))
-            {
-                out[i].take(&d, t);
-            }
-        }
+        let read: Vec<(f64, ik::SingularityDistance)> = [from, 0.5 * (from + to), to]
+            .into_iter()
+            .filter_map(|t| {
+                joints_at(samples, t)
+                    .and_then(|j| ik::singularity_distance(model, &j))
+                    .map(|d| (t, d))
+            })
+            .collect();
+        *slot = SegmentClosest::of_readings(read.iter().map(|(t, d)| (*t, d)));
     }
     out
 }
@@ -3429,6 +3517,161 @@ mod tests {
             let d = ik::singularity_distance(&m, &joints).unwrap();
             assert_eq!(d.of(kind), distance, "{kind:?}");
         }
+    }
+
+    /// Readings of one kind at the given (time, distance) pairs; the other
+    /// two kinds far away.
+    fn shoulder_readings(pairs: &[(f64, f64)]) -> Vec<(f64, ik::SingularityDistance)> {
+        pairs
+            .iter()
+            .map(|&(t, mm)| {
+                (
+                    t,
+                    ik::SingularityDistance {
+                        wrist_rad: 1.0,
+                        shoulder_mm: mm,
+                        elbow_rad: 1.0,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn minima_of(readings: &[(f64, ik::SingularityDistance)]) -> SegmentClosest {
+        SegmentClosest::of_readings(readings.iter().map(|(t, d)| (*t, d)))
+    }
+
+    #[test]
+    fn a_held_minimum_is_timed_at_its_first_reading() {
+        // The readings of a held minimum as a debug build gave them (the
+        // wrist centre 1 365 mm from axis 1 through a vertical move): they
+        // differ by a few last bits, and the lowest is the fourth.
+        let held = shoulder_readings(&[
+            (0.5, 1364.9999999999998),
+            (0.6, 1364.9999999999995),
+            (0.7, 1364.9999999999998),
+            (0.8, 1364.9999999999993),
+            (0.9, 1365.0),
+        ]);
+        let c = minima_of(&held);
+        // The distance is the lowest read; the time is the hold's start.
+        assert_eq!(c.shoulder, (1364.9999999999993, 0.5));
+        // The other kinds: equal readings throughout, the first time.
+        assert_eq!(c.wrist, (1.0, 0.5));
+        assert_eq!(c.elbow, (1.0, 0.5));
+        // Readings that arrive at the hold later start it there.
+        let approach = shoulder_readings(&[
+            (0.0, 1400.0),
+            (0.1, 1380.0),
+            (0.2, 1364.9999999999998),
+            (0.3, 1364.9999999999993),
+        ]);
+        assert_eq!(minima_of(&approach).shoulder, (1364.9999999999993, 0.2));
+    }
+
+    #[test]
+    fn a_minimum_reached_later_by_more_than_the_margin_wins() {
+        // 2e-6 mm lower than the first reading: beyond the margin.
+        let c = minima_of(&shoulder_readings(&[
+            (0.0, 100.0),
+            (0.1, 100.0 - 2.0 * HELD_SHOULDER_MM),
+            (0.2, 100.0),
+        ]));
+        assert_eq!(c.shoulder, (100.0 - 2.0 * HELD_SHOULDER_MM, 0.1));
+        // Half the margin lower: the first reading keeps the time.
+        let c = minima_of(&shoulder_readings(&[
+            (0.0, 100.0),
+            (0.1, 100.0 - 0.5 * HELD_SHOULDER_MM),
+        ]));
+        assert_eq!(c.shoulder, (100.0 - 0.5 * HELD_SHOULDER_MM, 0.0));
+        // The wrist and the elbow have their own margin.
+        let angle = |t: f64, wrist: f64, elbow: f64| {
+            (
+                t,
+                ik::SingularityDistance {
+                    wrist_rad: wrist,
+                    shoulder_mm: 500.0,
+                    elbow_rad: elbow,
+                },
+            )
+        };
+        let c = minima_of(&[
+            angle(0.0, 0.01, 0.02),
+            angle(
+                0.1,
+                0.01 - 2.0 * HELD_WRIST_RAD,
+                0.02 - 0.5 * HELD_ELBOW_RAD,
+            ),
+            angle(
+                0.2,
+                0.01 - 2.5 * HELD_WRIST_RAD,
+                0.02 - 2.0 * HELD_ELBOW_RAD,
+            ),
+        ]);
+        assert_eq!(c.wrist, (0.01 - 2.5 * HELD_WRIST_RAD, 0.1));
+        assert_eq!(c.elbow, (0.02 - 2.0 * HELD_ELBOW_RAD, 0.2));
+        assert_eq!(c.shoulder, (500.0, 0.0));
+        // No reading: nothing seen.
+        assert_eq!(minima_of(&[]), SegmentClosest::FAR);
+    }
+
+    #[test]
+    fn a_slow_pass_can_be_timed_a_sample_early() {
+        // A pass 50 mm from the axis-1 line, its minimum at t = 1 s, read
+        // every 4 ms: d(t) = 50 + k * (t - 1)^2 with k = v^2 / (2 * 50),
+        // the small-angle form of sqrt(50^2 + (v * t)^2).
+        let pass = |k: f64| {
+            shoulder_readings(&[-2.0, -1.0, 0.0, 1.0, 2.0].map(|i: f64| {
+                let dt = 0.004 * i;
+                (1.0 + dt, 50.0 + k * dt * dt)
+            }))
+        };
+        // At 10 mm/s (k = 1 mm/s^2) the readings next to the minimum are
+        // 1.6e-5 mm above it, beyond the margin: the lowest reading's time.
+        assert_eq!(minima_of(&pass(1.0)).shoulder, (50.0, 1.0));
+        // At 2 mm/s (k = 0.04 mm/s^2) the reading 4 ms before the minimum
+        // is 6.4e-7 mm above it, inside the margin: that reading's time,
+        // one sample early, with the lowest distance. The one 8 ms before
+        // (2.56e-6 mm above) is outside it.
+        let slow = pass(0.04);
+        assert!(slow[1].1.shoulder_mm - 50.0 <= HELD_SHOULDER_MM);
+        assert!(slow[0].1.shoulder_mm - 50.0 > HELD_SHOULDER_MM);
+        assert_eq!(minima_of(&slow).shoulder, (50.0, 1.0 - 0.004));
+    }
+
+    #[test]
+    fn a_vertical_line_reports_its_shoulder_minimum_at_its_start() {
+        // A vertical line with the tool orientation held: the wrist centre
+        // moves straight up, so its distance from the axis-1 line stays
+        // the same, and the readings differ by rounding only.
+        let m = model();
+        let start = [0.3, 0.2, 0.1, 0.4, 1.0, -0.2];
+        let p = flange_pose(&m, &start);
+        let up = pose(
+            p.translation.x,
+            p.translation.y,
+            p.translation.z + 200.0,
+            p.rotation,
+        );
+        let seg = Segment::line(&p, &up, 500.0, 500f64.to_radians(), 0.0);
+        let plan = plan_path(&m, start, &[seg], &PathOptions::new(&m, 0.004)).unwrap();
+        let shoulder: Vec<f64> = plan
+            .samples
+            .iter()
+            .map(|s| ik::singularity_distance(&m, &s.joints).unwrap().shoulder_mm)
+            .collect();
+        let lowest = shoulder.iter().copied().fold(f64::INFINITY, f64::min);
+        let highest = shoulder.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // The move holds its shoulder distance to within the margin.
+        assert!(
+            highest - lowest <= HELD_SHOULDER_MM,
+            "the shoulder distance is not held: {lowest} to {highest}"
+        );
+        assert!(plan.samples.len() > 50, "{}", plan.samples.len());
+        // Reported: the lowest distance read, at the first sample's time.
+        let (distance, when) = plan.closest[0].shoulder;
+        assert_eq!(distance, lowest);
+        assert_eq!(when, plan.samples[0].t);
     }
 
     #[test]

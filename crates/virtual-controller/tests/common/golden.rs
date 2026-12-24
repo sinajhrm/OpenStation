@@ -29,12 +29,10 @@
 //! - **Close**, everywhere else (another system, another C library, an
 //!   optimized build): text and whole numbers must agree, a number with a
 //!   decimal point may differ by [`CLOSE_ABS`] plus [`CLOSE_REL`] of its
-//!   size, a trace may be one sample longer or shorter, the fingerprints
-//!   are not compared (the summaries are), and of a singularity minimum
-//!   the distance is compared but not the time (a move that holds its
-//!   minimum for a while reports the time of whichever sample rounds
-//!   lowest). This finds a robot that does something else on another
-//!   system; it does not find a changed last bit.
+//!   size, a trace may be one sample longer or shorter, and the
+//!   fingerprints are not compared (the summaries are). This finds a robot
+//!   that does something else on another system; it does not find a
+//!   changed last bit.
 //!
 //! Which machine wrote the files is recorded in `tests/golden/machine.txt`
 //! as the fingerprint of its floating-point library ([`math_fingerprint`]:
@@ -646,13 +644,6 @@ enum Kind {
     /// printed place (2.6235 s is "2.623 s" on one machine and "2.624 s"
     /// on the next).
     Printed,
-    /// The singularity minima of one move: a distance and its time, three
-    /// times. The distances are held; the times are not. A move can hold
-    /// its minimum for a while (a wrist centre that stays 1 365 mm from
-    /// axis 1 through a whole vertical move), and the time reported is
-    /// then that of whichever sample rounds lowest: tenths of a second
-    /// apart between a debug and an optimized build on one machine.
-    Minima,
 }
 
 /// Two numbers of another machine against each other: how much of the
@@ -681,26 +672,6 @@ fn wider(a: Option<Deviation>, b: Option<Deviation>) -> Option<Deviation> {
     }
 }
 
-/// A line of singularity minima as its start (label, target and source
-/// range) and the three distances
-/// (`MoveL p5 (at 200..212): wrist (0.28, 1.49), shoulder (1365.9, 1.31),
-/// elbow (1.29, 1.27)`).
-fn minima(line: &str) -> Option<(&str, [f64; 3])> {
-    let (head, rest) = line.rsplit_once(": wrist (")?;
-    let (wrist, rest) = rest.split_once("), shoulder (")?;
-    let (shoulder, rest) = rest.split_once("), elbow (")?;
-    let elbow = rest.strip_suffix(')')?;
-    let distance = |pair: &str| -> Option<f64> {
-        let (distance, time) = pair.split_once(", ")?;
-        time.parse::<f64>().ok()?;
-        distance.parse().ok()
-    };
-    Some((
-        head,
-        [distance(wrist)?, distance(shoulder)?, distance(elbow)?],
-    ))
-}
-
 /// One golden line against the same line of another machine's output:
 /// the number that differs most, or why the lines do not agree.
 fn close_line(want: &str, got: &str, kind: Kind) -> Result<Option<Deviation>, String> {
@@ -724,16 +695,6 @@ fn close_line(want: &str, got: &str, kind: Kind) -> Result<Option<Deviation>, St
             })),
             _ => Err(format!("{want_len} samples and {got_len}")),
         };
-    }
-    if kind == Kind::Minima
-        && let (Some((want_head, want_distances)), Some((got_head, got_distances))) =
-            (minima(want), minima(got))
-    {
-        let mut widest = close_line(want_head, got_head, Kind::Full)?;
-        for (w, g) in want_distances.into_iter().zip(got_distances) {
-            widest = wider(widest, Some(close_number(w, g, 0.0)?));
-        }
-        return Ok(widest);
     }
     let (want_tokens, got_tokens) = (tokens(want), tokens(got));
     if want_tokens.len() != got_tokens.len() {
@@ -779,8 +740,6 @@ pub fn closeness(want: &str, got: &str) -> Closeness {
         } else {
             part = if w.starts_with("log: ") {
                 Kind::Printed
-            } else if w.starts_with("closest: ") {
-                Kind::Minima
             } else {
                 Kind::Full
             };
