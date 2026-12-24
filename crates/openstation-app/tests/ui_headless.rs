@@ -3574,6 +3574,48 @@ fn io_demo_scene_sets_up_the_tab_through_the_commands() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The signal table's Now column keeps one width for the whole run, so a
+/// value that grows while the playback moves (`0`, then `1 (answered)`)
+/// never runs into the From column, not even in the frame in which it
+/// changes: the grid places a cell by the last frame's column widths (the
+/// `--demo-menu io` screenshot of 2026-12-24 showed the overlap).
+#[test]
+fn io_tab_now_column_keeps_one_width_while_the_playback_moves() {
+    use openstation_app::i18n::{CellText as C, WorkText as W, fill, tc, tw};
+
+    let mut h = Headless::new(Startup {
+        demo_menu: Some("io".to_owned()),
+        ..Startup::default()
+    });
+    h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+    wait_for_run(&mut h);
+    assert!(h.settle());
+    h.app.automation.playback.playing = false;
+    h.app.automation.playback.t = 0.0;
+    h.frames(3);
+    let answered = fill(tc(C::IoSimulated), &["1"]);
+    assert!(h.text_rects(&answered).is_empty(), "{:#?}", h.texts());
+    let from = tw(W::IoTabFromStation);
+    let before = h.text_rects(from);
+    assert_eq!(before.len(), 2, "{:#?}", h.texts());
+    // The input is set at 0.5 s: the first frame after the jump.
+    h.app.automation.playback.t = 1.0;
+    h.frames(1);
+    let now = h.text_rects(&answered);
+    assert_eq!(now.len(), 1, "{:#?}", h.texts());
+    let now = now[0];
+    let after = h.text_rects(from);
+    assert_eq!(after, before, "the From column moved");
+    let same_row = after
+        .iter()
+        .find(|r| r.center().y > now.top() && r.center().y < now.bottom())
+        .expect("the From cell of the row");
+    assert!(
+        now.right() < same_row.left(),
+        "Now {now:?} runs into From {same_row:?}"
+    );
+}
+
 /// The automatic answer has one editor, the I/O tab: the Run tab shows it
 /// and leads there, and drawing the Run tab never writes it back (a
 /// backup's Run tab once kept its own copy, which overwrote the I/O tab's

@@ -105,6 +105,11 @@ pub(super) struct IoUi {
     /// The last run's trace as lines and its held interrupts' counts, by
     /// the run's id: worked out once per run, not on every frame.
     trace: Option<(u64, Vec<String>, io::InterruptCounts)>,
+    /// The widest value text the last run sets, by the run's id: worked
+    /// out once per run (see [`now_width`]).
+    now_run: Option<(u64, String)>,
+    /// The widest text the signal table's Now column took last frame.
+    now_widest: String,
 }
 
 /// What to tidy after a command of the tab succeeded.
@@ -308,7 +313,6 @@ impl OpenStationApp {
             } = self;
             let state = &automation.state;
             let sim = automation.last_sim.as_ref();
-            let report = sim.map(|s| &s.report);
             let play_t = automation.playback.t;
             if let Some(e) = &io_ui.error {
                 ui.colored_label(ui.visuals().warn_fg_color, e.as_str());
@@ -318,7 +322,7 @@ impl OpenStationApp {
                 signals_card(
                     ui,
                     state,
-                    report,
+                    sim,
                     play_t,
                     &lines,
                     uses.len(),
@@ -401,7 +405,7 @@ impl OpenStationApp {
 fn signals_card(
     ui: &mut egui::Ui,
     state: &AppState,
-    report: Option<&RunReport>,
+    sim: Option<&Simulation>,
     play_t: f64,
     lines: &[SignalLine],
     n_uses: usize,
@@ -409,6 +413,7 @@ fn signals_card(
     acts: &mut Vec<(Call, After)>,
     show: &mut Option<usize>,
 ) {
+    let report = sim.map(|s| &s.report);
     let cell = state.cell.as_ref();
     let listed = lines.iter().filter(|l| l.row.is_some()).count();
     let with_problems = lines.iter().filter(|l| !l.problems.is_empty()).count();
@@ -470,30 +475,41 @@ fn signals_card(
     if table.is_empty() {
         ui.label(egui::RichText::new(tw(W::IoTabNone)).weak());
     } else {
-        // Wider than a narrow panel: the table scrolls sideways on its own.
-        egui::ScrollArea::both()
-            .id_salt("io_tab_table")
-            .max_height(TABLE_HEIGHT)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                egui::Grid::new("io_tab_grid")
-                    .striped(true)
-                    .num_columns(7)
-                    .show(ui, |ui| {
-                        ui.strong(tc(C::IoSignal));
-                        ui.strong(tc(C::IoType));
-                        ui.strong(tw(W::IoTabStartsAt));
-                        ui.strong(tc(C::IoNow));
-                        ui.strong(tw(W::IoTabFrom));
-                        ui.strong(tw(W::IoTabUsedBy));
-                        ui.strong(tw(W::IoTabProblem));
-                        ui.end_row();
-                        for l in &table {
-                            signal_row(ui, state, report, play_t, l, iu);
+        let now_w = now_width(ui, sim, &table, iu);
+        // Wider than a narrow panel: the table scrolls sideways on its own,
+        // with a solid bar under it, so that the cut columns show they are
+        // there (a floating bar shows only under the pointer).
+        ui.scope(|ui| {
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            egui::ScrollArea::both()
+                .id_salt("io_tab_table")
+                .max_height(TABLE_HEIGHT)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("io_tab_grid")
+                        .striped(true)
+                        .num_columns(7)
+                        .show(ui, |ui| {
+                            ui.strong(tc(C::IoSignal));
+                            ui.strong(tc(C::IoType));
+                            ui.strong(tw(W::IoTabStartsAt));
+                            // The header holds the column at the run's
+                            // widest value.
+                            ui.scope(|ui| {
+                                ui.set_min_width(now_w);
+                                ui.strong(tc(C::IoNow));
+                            });
+                            ui.strong(tw(W::IoTabFrom));
+                            ui.strong(tw(W::IoTabUsedBy));
+                            ui.strong(tw(W::IoTabProblem));
                             ui.end_row();
-                        }
-                    });
-            });
+                            for l in &table {
+                                signal_row(ui, state, report, play_t, l, iu);
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
         ui.label(egui::RichText::new(tc(C::IoNowHint)).small().weak());
     }
 
@@ -660,6 +676,70 @@ fn kind_combo(ui: &mut egui::Ui, salt: &str, kind: &mut usize) {
                 ui.selectable_value(kind, i, w.to_ascii_uppercase());
             }
         });
+}
+
+/// The Now column's width for the whole run: the widest text it can show,
+/// a value the run sets (with its "answered" mark) or a value a signal
+/// starts with; 0 before a run. The grid places each cell by the last
+/// frame's column widths, so a value that grew while the playback moved
+/// ran into the From column for a frame; with one width per run it cannot,
+/// and a frame in which the width changes (a new run, an edited start
+/// value) is laid out again before it is shown.
+fn now_width(ui: &egui::Ui, sim: Option<&Simulation>, table: &[&SignalLine], iu: &mut IoUi) -> f32 {
+    let Some(sim) = sim else {
+        return 0.0;
+    };
+    let key = sim.run_id();
+    if iu.now_run.as_ref().is_none_or(|(k, _)| *k != key) {
+        iu.now_run = Some((key, widest_set_value(&sim.report)));
+    }
+    let mut widest = iu
+        .now_run
+        .as_ref()
+        .map(|(_, w)| w.clone())
+        .unwrap_or_default();
+    for l in table {
+        keep_wider(
+            &mut widest,
+            io::fmt_value(l.row.as_ref().map_or(0.0, |r| r.initial)),
+        );
+    }
+    if widest != iu.now_widest {
+        iu.now_widest.clone_from(&widest);
+        ui.ctx()
+            .request_discard("the I/O table's Now column changed width");
+    }
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(widest, font, egui::Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
+/// The widest value text a run sets, as the Now column writes it: inputs
+/// the simulator set carry the "answered" mark.
+fn widest_set_value(rep: &RunReport) -> String {
+    let mut widest = String::new();
+    for e in &rep.io_trace {
+        let v = io::fmt_value(e.value);
+        keep_wider(
+            &mut widest,
+            if e.simulated {
+                fill(tc(C::IoSimulated), &[&v])
+            } else {
+                v
+            },
+        );
+    }
+    widest
+}
+
+/// `s` in place of `widest` when it has more characters (the Now column's
+/// texts are monospace).
+fn keep_wider(widest: &mut String, s: String) {
+    if s.chars().count() > widest.chars().count() {
+        *widest = s;
+    }
 }
 
 /// One row of the signal table: signal, type, start value, value now,

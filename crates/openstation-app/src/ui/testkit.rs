@@ -742,6 +742,26 @@ impl Headless {
         out
     }
 
+    /// The rectangles of the texts equal to `text` the last frame drew,
+    /// clipped or not, in drawing order.
+    #[must_use]
+    pub fn text_rects(&self, text: &str) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    out.push(t.galley.rect.translate(t.pos.to_vec2()));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &self.shapes {
+            walk(&clipped.shape, text, &mut out);
+        }
+        out
+    }
+
     /// A click of the primary button at `at` with real pointer events:
     /// the pointer moves there, presses and lets go, one frame each.
     pub fn click_at(&mut self, at: egui::Pos2) {
