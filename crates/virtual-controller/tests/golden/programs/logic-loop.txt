@@ -3,7 +3,13 @@ cycle_time_s: 0.0
 final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 instructions: 4002
 trajectory: 1 samples, fingerprint 8ac123d6f7dce585
+  lowest: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  highest: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  travel: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
+  lowest: [1580.0, 0.0, 1765.0]
+  highest: [1580.0, 0.0, 1765.0]
+  travel: [0.0, 0.0, 0.0]
 marks: 0
 closest: 0
 io_trace: 0

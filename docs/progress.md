@@ -14,6 +14,20 @@
 
 ## Log
 
+### Session 2026-12-24 (b) — CI run 12 failed: the virtual controller's golden files across machines
+
+No new request: the completion program went on, and CI run 51520280677 (commit 46b8cde, ten of round 5's packages) came back red, so this came first.
+
+- **Done:**
+  - **Cause.** 52 failing tests (17 on Windows, 35 on Linux), all one thing: M4-c2's golden files pinned every number of a run to the last bit. That holds only on the machine that wrote them, because the Rust standard library leaves the rounding of `sin`, `cos`, `atan2`, `powi` and their like to the platform's C library. The Windows runner differed from the development PC in fingerprints of sampled traces; Linux also in the last digits of cycle times and final joints, and in one run in the seventh digit of a cycle time. Nothing else failed in that run.
+  - **Change** (decisions.md, "Golden files across machines"): the files are held exactly on the machine that wrote them (recorded in `tests/golden/machine.txt` by a fingerprint of its floating-point library; debug build) and closely everywhere else: text and whole numbers agree, other numbers within 0.002 plus 0.1 % of their size, a trace by its length (give or take one sample) and a new summary per axis (lowest, highest, travel) instead of its fingerprint. The 99 files were written again with those summaries: 1 182 added lines, no line removed or changed. Blessing is refused on another machine. An optimized test run now compares (closely) where it compared nothing. CI prints, per system, how much of the tolerance the widest runs used.
+  - **A finding about the engine:** the time reported for a singularity minimum that a move holds for a while is that of whichever sample rounds lowest; a debug and an optimized build on one machine put it 0.02 to 0.37 s apart in six runs. The close hold compares the distance, not the time. New package M3-c11 makes the time the first moment the minimum is reached.
+  - **For every package from now on** (working rule 11, lead note L28): no test compares a computed floating-point result with a stored value bit for bit, as text with all its digits, or through a hash.
+- **Stubbed (honest):** nothing new. M4-c2's two runs without golden text (`NOT_PINNED`) are still to pin now that M3-c10 has landed.
+- **[UNVERIFIED]:** the close hold on the CI runners beyond each failing run's first difference, and on macOS: the CI run after this change shows it. Until that run is green, `main` is red on GitHub.
+- **How to run what exists (verified this session, Windows):** `cargo test -p virtual-controller` (174 passed with `OPENSTATION_GOLDEN_EXACT=1` set, which demands the exact hold); `cargo test --release -p virtual-controller` (174 passed, close hold); `cargo test -p virtual-controller --test golden_rules` (the rules, 11 tests). To see how far a build or a machine is from the files: set `OPENSTATION_GOLDEN_DEVIATIONS` to a file path, run the crate's tests, and sort the file (the first column is the share of the tolerance; in the optimized build the widest is 0.025).
+- **Next:** read the CI run of this change on the three systems; pin the two `NOT_PINNED` runs; integrate the ten packages that finished meanwhile (REL-a3d, M8-3b-5c, M7-a2, M7-a3, M8-2a4a, M8-2a3, M8-2a4b, M2-b2, M2-b3, M2-a8).
+
 ### Session 2026-12-24 (a) — round 5 of the completion plan: 14 packages
 
 Request: build the fifth round of packages from [plan/packages.tsv](plan/packages.tsv). Each package was built separately, checked and fixed; its one commit is on `main`. M8-3b-2, M8-2a2, M2-b1 and REL-a3c were on `main` already at the end of round 4 (session (e) counted their tests); they are written up here. What each decided and assumed, and the lead's decisions at integration: decisions.md, "Round 5 of the completion plan — 2026-12-24 (a)".

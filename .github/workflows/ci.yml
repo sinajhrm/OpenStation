@@ -61,6 +61,29 @@ jobs:
         # --no-fail-fast: one run shows every failing test, not only the
         # first failing crate's.
         run: cargo test --workspace --locked --no-fail-fast
+        env:
+          # The virtual controller's golden files were written on one machine;
+          # every other machine compares numbers within a tolerance
+          # (crates/virtual-controller/tests/common/golden.rs). This file gets
+          # one line per compared run: how much of the tolerance it used.
+          OPENSTATION_GOLDEN_DEVIATIONS: ${{ github.workspace }}/target/golden-deviations.txt
+
+      # Widest first, so a system whose C library drifts towards the tolerance
+      # is seen here before a test fails. 1 means the limit; a line that
+      # starts with 9.999 is a run beyond it (the Test step failed on it).
+      - name: Golden files, how far this system is from them
+        if: always()
+        shell: bash
+        run: |
+          file=target/golden-deviations.txt
+          if [ -f "$file" ]; then
+            echo "runs compared: $(wc -l < "$file")"
+            echo "same to the last character: $(awk -F'\t' '$3 == "same"' "$file" | wc -l)"
+            echo "share of the tolerance, run, line, golden number, this system's number:"
+            sort -g -r "$file" | head -n 12
+          else
+            echo "no golden file was compared"
+          fi
 
       # SC-M0-01: the real app opens its window, renders, and exits cleanly.
       # It runs here, on the program the Build step made, so the app is not

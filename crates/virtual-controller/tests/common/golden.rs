@@ -4,27 +4,77 @@
 //! A run report is written as text: the error, the cycle time and the
 //! final joints printed so that they read back exactly, the marks, the
 //! singularity minima, the I/O trace and the log in full, and the two
-//! sampled traces as their length plus a fingerprint over every bit of
-//! every sample. A report that differs from its golden file in any of
-//! these fails the test, and the message names the first differing line.
+//! sampled traces as their length, a fingerprint over every bit of every
+//! sample, and a summary a reader can check (per axis the lowest and the
+//! highest value and how far the axis went).
 //!
-//! One source, two test crates: the unit tests of `src/exec.rs` include
-//! this file with `#[path]`, the integration tests reach it through
-//! `tests/common/mod.rs`. Both name the report type as `super::RunReport`.
+//! # Two ways to hold a run against its file
+//!
+//! The numbers of a run depend on more than the engine. The standard
+//! library leaves the rounding of `sin`, `cos`, `atan2`, `powi` and their
+//! like to the platform, and the motion code uses them: another operating
+//! system, another version of the same system's C library, and an
+//! optimized build each compute some results a last bit differently. Most
+//! such bits stay where they are (a cycle time of 1.1006384771867426 s
+//! becomes 1.1006384771867428 s); a planner that divides a path into
+//! steps can turn one into the seventh digit of a move's time (seen
+//! between Windows and Linux: 3.105425265 s and 3.105424999 s).
+//!
+//! So a file is held in one of two ways ([`Hold`]):
+//!
+//! - **Exact**, on the machine the files were written on, in a debug
+//!   build: every character must agree. This is what pins the engine
+//!   through a change that must not move anything, to the last bit of
+//!   every sample.
+//! - **Close**, everywhere else (another system, another C library, an
+//!   optimized build): text and whole numbers must agree, a number with a
+//!   decimal point may differ by [`CLOSE_ABS`] plus [`CLOSE_REL`] of its
+//!   size, a trace may be one sample longer or shorter, the fingerprints
+//!   are not compared (the summaries are), and of a singularity minimum
+//!   the distance is compared but not the time (a move that holds its
+//!   minimum for a while reports the time of whichever sample rounds
+//!   lowest). This finds a robot that does something else on another
+//!   system; it does not find a changed last bit.
+//!
+//! Which machine wrote the files is recorded in `tests/golden/machine.txt`
+//! as the fingerprint of its floating-point library ([`math_fingerprint`]:
+//! the results of those functions over a few thousand fixed inputs). A
+//! machine whose fingerprint is the recorded one holds the files exactly;
+//! nothing has to be set for that, here or in CI.
+//!
+//! `OPENSTATION_GOLDEN_EXACT=1` demands the exact hold: the run fails with
+//! the reason when this machine or this build cannot give it (the check
+//! for the development machine, whose C library a system update can
+//! change without notice). `OPENSTATION_GOLDEN_EXACT=0` takes the close
+//! hold even on the machine that wrote the files.
+//!
+//! `OPENSTATION_GOLDEN_DEVIATIONS=<file>` appends one line per compared
+//! run to that file: how much of the tolerance the run's most different
+//! number used, and that number on both sides. CI prints the file after
+//! the tests, so a system that drifts towards the tolerance is seen before
+//! it fails.
+//!
+//! # Writing the files
 //!
 //! `OPENSTATION_BLESS=1` rewrites the files of the tests that run. The
 //! files pin what the engine does; a difference after a change to the
-//! engine is looked into before anything is blessed.
+//! engine is looked into before anything is blessed. Blessing takes a
+//! debug build on the machine that wrote the files: a few files written
+//! elsewhere would mix two machines' numbers, and the exact hold would
+//! then fail on both. Never bless from a CI result.
 //!
-//! The files hold for debug builds, the build `cargo test` makes. An
-//! optimized build computes some motion a last bit differently (seen on
-//! Windows x86-64: a move of 1.1006384771867426 s takes
-//! 1.1006384771867428 s; the standard library leaves the precision of
-//! `f64` functions such as `powi`, `sin` and `cos` unspecified, and the
-//! motion code uses them), and near a singularity that bit grows into
-//! the fifth digit of a move's time. So an optimized test run
-//! (`cargo test --release`) compares nothing with the files, and does not
-//! bless ([`pinned_build`]).
+//! To move the files to another machine (the first one is gone, or its C
+//! library has changed): run the tests there first, so that the close hold
+//! shows that nothing but last bits differs; then delete
+//! `tests/golden/machine.txt` and bless every test of this crate in one
+//! run (`cargo test -p virtual-controller`); then read the difference: it
+//! may touch last digits, fingerprints and `machine.txt`, nothing else.
+//!
+//! # One source, two test crates
+//!
+//! The unit tests of `src/exec.rs` include this file with `#[path]`, the
+//! integration tests reach it through `tests/common/mod.rs`. Both name the
+//! report type as `super::RunReport`.
 //!
 //! A unit test's file holds one report per run the test makes
 //! ([`check_unit_run`]). That each test still makes every run its file
@@ -38,8 +88,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::hint::black_box;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::RunReport;
 
@@ -55,19 +107,13 @@ pub fn blessing() -> bool {
     std::env::var_os("OPENSTATION_BLESS").is_some_and(|v| v == "1")
 }
 
-/// Whether this build is the kind the golden files were written by and
-/// hold for: a debug build (see the module comment).
+/// Whether this build is the kind the golden files were written by: a
+/// debug build, the build `cargo test` makes (see the module comment).
 pub fn pinned_build() -> bool {
     cfg!(debug_assertions)
 }
 
-/// Refuse to write golden files from an optimized build.
-fn bless_only_in_a_pinned_build() {
-    assert!(
-        pinned_build(),
-        "the golden files hold for debug builds: bless with `cargo test`, not with `--release`"
-    );
-}
+// ---- The machine the files were written on ---------------------------------
 
 /// A 64-bit FNV-1a fingerprint, fed with the exact bits of the numbers.
 struct Fingerprint(u64);
@@ -88,6 +134,193 @@ impl Fingerprint {
         self.bytes(&v.to_bits().to_le_bytes());
     }
 }
+
+/// The fingerprint of this machine's floating-point library in this
+/// build: the results, bit for bit, of the functions whose rounding the
+/// standard library leaves to the platform, over 4 096 rounds of fixed
+/// inputs in the ranges the motion code uses (angles, small angles,
+/// ratios, lengths in millimetres). Addition, multiplication, division
+/// and the square root are the same everywhere and are not in it.
+///
+/// Two machines with the same fingerprint compute a run to the same bits
+/// as far as anyone can tell without running it; the engine's own code
+/// has no part in the fingerprint, so a change to the engine cannot move
+/// it.
+pub fn math_fingerprint() -> u64 {
+    static FINGERPRINT: OnceLock<u64> = OnceLock::new();
+    *FINGERPRINT.get_or_init(|| {
+        let mut fp = Fingerprint::new();
+        // SplitMix64 (Vigna's reference generator), as numbers in [0, 1).
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            // 52 random bits as the fraction of a number in [1, 2).
+            f64::from_bits(0x3FF0_0000_0000_0000 | (z >> 12)) - 1.0
+        };
+        for _ in 0..4096 {
+            let (u, v) = (next(), next());
+            // `black_box`: the calls are made when the test runs, not
+            // worked out by the compiler.
+            let angle = black_box((u * 2.0 - 1.0) * 4.0 * std::f64::consts::PI);
+            let small = black_box((v * 2.0 - 1.0) * 1e-3);
+            let ratio = black_box(v * 2.0 - 1.0);
+            let length = black_box(u * 4000.0 - 2000.0);
+            let other = black_box(v * 4000.0 - 2000.0);
+            let positive = black_box(u * 100.0 + 1e-6);
+            let (sin, cos) = angle.sin_cos();
+            for result in [
+                angle.sin(),
+                angle.cos(),
+                angle.tan(),
+                sin,
+                cos,
+                small.sin(),
+                small.cos(),
+                small.tan(),
+                ratio.asin(),
+                ratio.acos(),
+                ratio.atan(),
+                length.atan(),
+                other.atan2(length),
+                ratio.atan2(small),
+                length.hypot(other),
+                positive.ln(),
+                positive.log10(),
+                ratio.exp(),
+                (ratio * 20.0).exp(),
+                positive.powf(ratio),
+                positive.powf(1.5),
+                positive.cbrt(),
+                angle.powi(2),
+                angle.powi(3),
+                angle.powi(5),
+                ratio.powi(7),
+            ] {
+                fp.number(result);
+            }
+        }
+        fp.0
+    })
+}
+
+/// The file that says which machine wrote the golden files.
+fn machine_file() -> PathBuf {
+    golden_dir().join("machine.txt")
+}
+
+/// The recorded fingerprint of the machine that wrote the golden files;
+/// `None` without the record.
+fn recorded_math() -> Option<u64> {
+    let text = fs::read_to_string(machine_file()).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("math: "))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+}
+
+/// Record this machine as the one that wrote the golden files.
+fn record_math(here: u64) {
+    let text = format!(
+        "# The golden files of this folder were written by a debug build on a\n\
+         # machine whose floating-point library has this fingerprint. Only such\n\
+         # a machine holds them character for character; every other machine\n\
+         # compares numbers within a tolerance. tests/common/golden.rs says how\n\
+         # the fingerprint is made and how the files are moved to another\n\
+         # machine.\n\
+         math: {here:016x}\n"
+    );
+    write_golden(&machine_file(), &text);
+}
+
+/// How a run is held against its golden text (see the module comment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// Character for character: the machine that wrote the files, in a
+    /// debug build.
+    Exact,
+    /// Text and whole numbers as they are, other numbers within
+    /// [`CLOSE_ABS`] plus [`CLOSE_REL`] of their size: every other machine
+    /// and build.
+    Close,
+}
+
+/// How this test program holds the golden files. Fails with the reason
+/// when `OPENSTATION_GOLDEN_EXACT=1` demands a hold this machine or this
+/// build cannot give.
+pub fn hold() -> Hold {
+    static HOLD: OnceLock<Hold> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let wish = std::env::var("OPENSTATION_GOLDEN_EXACT").ok();
+        decide_hold(
+            wish.as_deref(),
+            pinned_build(),
+            recorded_math(),
+            math_fingerprint(),
+        )
+        .unwrap_or_else(|why| panic!("{why}"))
+    })
+}
+
+/// The rule of [`hold`], without the environment: `wish` is the value of
+/// `OPENSTATION_GOLDEN_EXACT`, `debug_build` whether this is a debug
+/// build, `recorded` the fingerprint in `machine.txt`, `here` this
+/// machine's.
+pub fn decide_hold(
+    wish: Option<&str>,
+    debug_build: bool,
+    recorded: Option<u64>,
+    here: u64,
+) -> Result<Hold, String> {
+    let wrote_the_files = debug_build && recorded == Some(here);
+    match wish {
+        Some("0") => Ok(Hold::Close),
+        Some("1") if wrote_the_files => Ok(Hold::Exact),
+        Some("1") if !debug_build => Err(
+            "OPENSTATION_GOLDEN_EXACT=1: the golden files hold exactly for debug builds only \
+             (`cargo test`, not `--release`)"
+                .to_owned(),
+        ),
+        Some("1") => Err(format!(
+            "OPENSTATION_GOLDEN_EXACT=1: this machine's floating-point library is not the one the \
+             golden files were written with (recorded {}, here {here:016x}), so they cannot be \
+             held character for character here. If this is the machine that wrote them, its C \
+             library has changed: tests/common/golden.rs says how to move the files.",
+            recorded.map_or_else(|| "nothing".to_owned(), |r| format!("{r:016x}")),
+        )),
+        _ if wrote_the_files => Ok(Hold::Exact),
+        _ => Ok(Hold::Close),
+    }
+}
+
+/// Before the first file of a blessing run is written: this is a debug
+/// build on the machine that wrote the files, or the first machine to
+/// write any.
+fn ready_to_bless() {
+    static READY: OnceLock<()> = OnceLock::new();
+    READY.get_or_init(|| {
+        assert!(
+            pinned_build(),
+            "the golden files hold exactly for debug builds: bless with `cargo test`, not with \
+             `--release`"
+        );
+        let here = math_fingerprint();
+        match recorded_math() {
+            Some(recorded) if recorded == here => {}
+            Some(recorded) => panic!(
+                "the golden files were written on a machine with another floating-point library \
+                 (recorded {recorded:016x}, here {here:016x}); a few files blessed here would mix \
+                 two machines' numbers. Bless on that machine, or move every file here: \
+                 tests/common/golden.rs says how."
+            ),
+            None => record_math(here),
+        }
+    });
+}
+
+// ---- A report as text ------------------------------------------------------
 
 /// A run report as golden text. Floats are printed with `{:?}`, which
 /// reads back as the same number.
@@ -122,6 +355,7 @@ pub fn report_text(report: &RunReport) -> String {
         report.trajectory.len(),
         fp.0
     );
+    trace_summary(&mut out, report.trajectory.iter().map(|s| s.joints));
     let mut fp = Fingerprint::new();
     for s in &report.tcp_trace {
         fp.number(s.t);
@@ -135,6 +369,7 @@ pub fn report_text(report: &RunReport) -> String {
         report.tcp_trace.len(),
         fp.0
     );
+    trace_summary(&mut out, report.tcp_trace.iter().map(|s| s.pos.to_array()));
 
     let _ = writeln!(out, "marks: {}", report.marks.len());
     for m in &report.marks {
@@ -176,6 +411,35 @@ pub fn report_text(report: &RunReport) -> String {
     out
 }
 
+/// The summary of a sampled trace, three lines under its fingerprint: per
+/// axis (or coordinate) the lowest and the highest value over the samples
+/// and how far it went (the sum of its steps from sample to sample).
+/// These hardly move when a run takes a last bit longer or has one sample
+/// more, which is why another machine can be held to them. A trace
+/// without samples has no summary.
+fn trace_summary<const N: usize>(out: &mut String, samples: impl Iterator<Item = [f64; N]>) {
+    let mut lowest = [f64::INFINITY; N];
+    let mut highest = [f64::NEG_INFINITY; N];
+    let mut travel = [0.0; N];
+    let mut before: Option<[f64; N]> = None;
+    for sample in samples {
+        for i in 0..N {
+            lowest[i] = lowest[i].min(sample[i]);
+            highest[i] = highest[i].max(sample[i]);
+            if let Some(before) = before {
+                travel[i] += (sample[i] - before[i]).abs();
+            }
+        }
+        before = Some(sample);
+    }
+    if before.is_none() {
+        return;
+    }
+    let _ = writeln!(out, "  lowest: {lowest:?}");
+    let _ = writeln!(out, "  highest: {highest:?}");
+    let _ = writeln!(out, "  travel: {travel:?}");
+}
+
 /// Text that may hold line breaks (a string a program printed), on one
 /// line.
 fn one_line(text: &str) -> String {
@@ -184,9 +448,12 @@ fn one_line(text: &str) -> String {
         .replace('\n', "\\n")
 }
 
+// ---- The exact hold --------------------------------------------------------
+
 /// The first difference between a golden text and what a test produced, as
-/// the message to fail with; `None` when they agree. Compared line by line,
-/// so a checkout with other line endings still agrees.
+/// the message to fail with; `None` when they agree character for
+/// character. Compared line by line, so a checkout with other line endings
+/// still agrees.
 pub fn golden_difference(want: &str, got: &str) -> Option<String> {
     let (mut want_lines, mut got_lines) = (want.lines(), got.lines());
     let mut n = 0;
@@ -219,7 +486,8 @@ pub fn golden_difference(want: &str, got: &str) -> Option<String> {
 }
 
 /// Fail unless two reports are the same in every field, bit for bit.
-/// `what` says which two runs are compared.
+/// `what` says which two runs are compared. Both come from this test run,
+/// so this holds on every machine.
 pub fn assert_same_report(got: &RunReport, want: &RunReport, what: &str) {
     // The text holds every field; the two sampled traces are in it as
     // fingerprints, so they are compared sample by sample as well.
@@ -236,26 +504,429 @@ pub fn assert_same_report(got: &RunReport, want: &RunReport, what: &str) {
     );
 }
 
+// ---- The close hold --------------------------------------------------------
+
+/// What a number with a decimal point may differ by on a machine that did
+/// not write the files, whatever its size...
+pub const CLOSE_ABS: f64 = 2e-3;
+/// ...plus this share of its size. Together: 2 ms and 0.1 % of a time,
+/// 0.002 rad and 0.1 % of an angle, 0.002 mm and 0.1 % of a position.
+///
+/// The largest difference seen between machines so far is 2.7e-7 s in a
+/// cycle time of 3.1 s (Linux against Windows; most are a last bit). The
+/// tolerance is far above that on purpose: a run that takes another path
+/// or another time on some system differs by much more, and a tolerance
+/// near the seen differences would fail CI whenever a system's C library
+/// changes.
+pub const CLOSE_REL: f64 = 1e-3;
+
+/// The number of a line that differs most between two machines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Deviation {
+    /// The difference as a share of what the line allows (1 is the limit).
+    pub used: f64,
+    /// The golden number.
+    pub want: f64,
+    /// The number of this run.
+    pub got: f64,
+}
+
+/// A golden text against another machine's output.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Closeness {
+    /// What differs beyond the tolerance, one entry per line, in order.
+    pub problems: Vec<String>,
+    /// The number that used most of its tolerance, with the start of its
+    /// line; `None` when no number differs at all.
+    pub widest: Option<(String, Deviation)>,
+}
+
+/// One piece of a line.
+#[derive(Debug, PartialEq)]
+enum Token<'a> {
+    /// Anything that is not a number.
+    Text(&'a str),
+    /// A number without a decimal point or an exponent: a count, a place
+    /// in the source, a value printed without decimals. It must agree.
+    Whole(&'a str),
+    /// A number with a decimal point or an exponent, and how many digits
+    /// follow the point (`None` with an exponent).
+    Number(f64, Option<u32>),
+}
+
+/// A line as text and numbers. A number starts at a digit that does not
+/// continue a word (`p10` and `v1000` are text), takes the sign right
+/// before it unless the sign follows a word or a number (`t=-0.5` holds
+/// -0.5, `5-3` holds 5 and 3), and a decimal point only with a digit
+/// after it (`0..0` holds two whole numbers).
+fn tokens(line: &str) -> Vec<Token<'_>> {
+    let bytes = line.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
+    let mut out = Vec::new();
+    let mut text_from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let continues = i > 0 && word(bytes[i - 1]);
+        if !digit(i) || continues {
+            i += 1;
+            continue;
+        }
+        let signed = i > 0
+            && matches!(bytes[i - 1], b'-' | b'+')
+            && !(i > 1 && (word(bytes[i - 2]) || matches!(bytes[i - 2], b')' | b']' | b'.')));
+        let start = if signed { i - 1 } else { i };
+        let mut end = i;
+        while digit(end) {
+            end += 1;
+        }
+        let mut places = None;
+        if bytes.get(end) == Some(&b'.') && digit(end + 1) {
+            let point = end;
+            end += 1;
+            while digit(end) {
+                end += 1;
+            }
+            places = u32::try_from(end - point - 1).ok();
+        }
+        let mut exponent = false;
+        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+            let mut at = end + 1;
+            if matches!(bytes.get(at), Some(b'-' | b'+')) {
+                at += 1;
+            }
+            if digit(at) {
+                while digit(at) {
+                    at += 1;
+                }
+                end = at;
+                exponent = true;
+            }
+        }
+        // Digits are ASCII, so every cut is between characters.
+        if text_from < start {
+            out.push(Token::Text(&line[text_from..start]));
+        }
+        let number = &line[start..end];
+        match number.parse::<f64>() {
+            Ok(value) if exponent => out.push(Token::Number(value, None)),
+            Ok(value) if places.is_some() => out.push(Token::Number(value, places)),
+            _ => out.push(Token::Whole(number)),
+        }
+        text_from = end;
+        i = end;
+    }
+    if text_from < line.len() {
+        out.push(Token::Text(&line[text_from..]));
+    }
+    out
+}
+
+/// The name and the length of a trace from its line
+/// (`trajectory: 658 samples, fingerprint 99e359fd15213b13`).
+fn trace_header(line: &str) -> Option<(&str, usize)> {
+    let (name, rest) = line.split_once(": ")?;
+    if name != "trajectory" && name != "tcp_trace" {
+        return None;
+    }
+    let (count, fingerprint) = rest.split_once(" samples, fingerprint ")?;
+    if fingerprint.len() != 16 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((name, count.parse().ok()?))
+}
+
+/// What a line of a report holds, for the close hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Numbers printed in full.
+    Full,
+    /// Text a run printed (the error and the log): its numbers were
+    /// rounded for a reader, so each may also differ by one of its last
+    /// printed place (2.6235 s is "2.623 s" on one machine and "2.624 s"
+    /// on the next).
+    Printed,
+    /// The singularity minima of one move: a distance and its time, three
+    /// times. The distances are held; the times are not. A move can hold
+    /// its minimum for a while (a wrist centre that stays 1 365 mm from
+    /// axis 1 through a whole vertical move), and the time reported is
+    /// then that of whichever sample rounds lowest: tenths of a second
+    /// apart between a debug and an optimized build on one machine.
+    Minima,
+}
+
+/// Two numbers of another machine against each other: how much of the
+/// tolerance they use, or that they differ by more. `last_place` is what
+/// one of the last printed place is worth for a rounded number, else 0.
+fn close_number(want: f64, got: f64, last_place: f64) -> Result<Deviation, String> {
+    let allowed = CLOSE_ABS + CLOSE_REL * want.abs().max(got.abs()) + last_place;
+    let off = (want - got).abs();
+    if off.is_nan() || off > allowed {
+        return Err(format!(
+            "{want:?} and {got:?} differ by {off:.3e}, more than {allowed:.3e}"
+        ));
+    }
+    Ok(Deviation {
+        used: off / allowed,
+        want,
+        got,
+    })
+}
+
+/// The wider of two deviations.
+fn wider(a: Option<Deviation>, b: Option<Deviation>) -> Option<Deviation> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.used > a.used { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// A line of singularity minima as its start (label, target and source
+/// range) and the three distances
+/// (`MoveL p5 (at 200..212): wrist (0.28, 1.49), shoulder (1365.9, 1.31),
+/// elbow (1.29, 1.27)`).
+fn minima(line: &str) -> Option<(&str, [f64; 3])> {
+    let (head, rest) = line.rsplit_once(": wrist (")?;
+    let (wrist, rest) = rest.split_once("), shoulder (")?;
+    let (shoulder, rest) = rest.split_once("), elbow (")?;
+    let elbow = rest.strip_suffix(')')?;
+    let distance = |pair: &str| -> Option<f64> {
+        let (distance, time) = pair.split_once(", ")?;
+        time.parse::<f64>().ok()?;
+        distance.parse().ok()
+    };
+    Some((
+        head,
+        [distance(wrist)?, distance(shoulder)?, distance(elbow)?],
+    ))
+}
+
+/// One golden line against the same line of another machine's output:
+/// the number that differs most, or why the lines do not agree.
+fn close_line(want: &str, got: &str, kind: Kind) -> Result<Option<Deviation>, String> {
+    if want == got {
+        return Ok(None);
+    }
+    if let (Some((want_name, want_len)), Some((got_name, got_len))) =
+        (trace_header(want), trace_header(got))
+    {
+        if want_name != got_name {
+            return Err("another trace".to_owned());
+        }
+        // A run that takes a last bit longer can end just past a sample
+        // time instead of just before it.
+        return match want_len.abs_diff(got_len) {
+            0 => Ok(None),
+            1 => Ok(Some(Deviation {
+                used: 1.0,
+                want: 0.0,
+                got: 1.0,
+            })),
+            _ => Err(format!("{want_len} samples and {got_len}")),
+        };
+    }
+    if kind == Kind::Minima
+        && let (Some((want_head, want_distances)), Some((got_head, got_distances))) =
+            (minima(want), minima(got))
+    {
+        let mut widest = close_line(want_head, got_head, Kind::Full)?;
+        for (w, g) in want_distances.into_iter().zip(got_distances) {
+            widest = wider(widest, Some(close_number(w, g, 0.0)?));
+        }
+        return Ok(widest);
+    }
+    let (want_tokens, got_tokens) = (tokens(want), tokens(got));
+    if want_tokens.len() != got_tokens.len() {
+        return Err("the text differs".to_owned());
+    }
+    let mut widest: Option<Deviation> = None;
+    for pair in want_tokens.iter().zip(&got_tokens) {
+        match pair {
+            (Token::Text(w), Token::Text(g)) if w == g => {}
+            (Token::Whole(w), Token::Whole(g)) if w == g => {}
+            (Token::Whole(w), Token::Whole(g)) => {
+                return Err(format!("{w} and {g} are whole numbers and must agree"));
+            }
+            (Token::Number(w, w_places), Token::Number(g, g_places)) => {
+                let last_place = |places: &Option<u32>| match places {
+                    Some(n) if kind == Kind::Printed => {
+                        10f64.powi(-i32::try_from(*n).unwrap_or(i32::MAX))
+                    }
+                    _ => 0.0,
+                };
+                let deviation =
+                    close_number(*w, *g, last_place(w_places).max(last_place(g_places)))?;
+                widest = wider(widest, Some(deviation));
+            }
+            _ => return Err("the text differs".to_owned()),
+        }
+    }
+    Ok(widest)
+}
+
+/// A golden text against the output of a machine that did not write it
+/// (the close hold of the module comment).
+pub fn closeness(want: &str, got: &str) -> Closeness {
+    let want_lines: Vec<&str> = want.lines().collect();
+    let got_lines: Vec<&str> = got.lines().collect();
+    let mut result = Closeness::default();
+    // A line at the left margin starts a part of the report; the lines
+    // under it are indented.
+    let mut part = Kind::Full;
+    for (i, (w, g)) in want_lines.iter().zip(&got_lines).enumerate() {
+        let kind = if w.starts_with(' ') {
+            part
+        } else {
+            part = if w.starts_with("log: ") {
+                Kind::Printed
+            } else if w.starts_with("closest: ") {
+                Kind::Minima
+            } else {
+                Kind::Full
+            };
+            // The error is text the run printed; every other heading
+            // holds a count or numbers in full.
+            if w.starts_with("error: ") {
+                Kind::Printed
+            } else {
+                Kind::Full
+            }
+        };
+        match close_line(w, g, kind) {
+            Ok(None) => {}
+            Ok(Some(deviation)) => {
+                if result
+                    .widest
+                    .as_ref()
+                    .is_none_or(|(_, d)| deviation.used > d.used)
+                {
+                    let label: String = w.trim_start().chars().take(24).collect();
+                    result.widest = Some((label, deviation));
+                }
+            }
+            Err(why) => result
+                .problems
+                .push(format!("line {}: {why}\n  want: {w}\n  got:  {g}", i + 1)),
+        }
+    }
+    if want_lines.len() != got_lines.len() {
+        result.problems.push(format!(
+            "the golden text has {} line(s), the output {}",
+            want_lines.len(),
+            got_lines.len()
+        ));
+    }
+    result
+}
+
+/// What differs between a golden text and the output of a machine that did
+/// not write it, as the message to fail with; `None` when they agree
+/// within the tolerance. Every differing line is counted, the first six
+/// are shown.
+pub fn close_difference(want: &str, got: &str) -> Option<String> {
+    const SHOWN: usize = 6;
+    let problems = closeness(want, got).problems;
+    if problems.is_empty() {
+        return None;
+    }
+    let mut message = format!(
+        "{} line(s) differ by more than another machine may (text and whole numbers must agree, \
+         other numbers within {CLOSE_ABS} + {CLOSE_REL} of their size):",
+        problems.len()
+    );
+    for problem in problems.iter().take(SHOWN) {
+        let _ = write!(message, "\n{problem}");
+    }
+    if problems.len() > SHOWN {
+        let _ = write!(message, "\n(and {} more)", problems.len() - SHOWN);
+    }
+    Some(message)
+}
+
+/// The environment variable that names the file the deviations go to
+/// (see the module comment).
+const DEVIATIONS_FILE: &str = "OPENSTATION_GOLDEN_DEVIATIONS";
+
+/// With `OPENSTATION_GOLDEN_DEVIATIONS` set: append one line for the run
+/// `name`, tab-separated: the share of the tolerance its most different
+/// number used, the name, the start of that number's line and the number
+/// on both sides (`same` for a run that agrees character for character).
+fn note_deviation(name: &str, want: &str, got: &str) {
+    let Some(path) = std::env::var_os(DEVIATIONS_FILE) else {
+        return;
+    };
+    let line = if golden_difference(want, got).is_none() {
+        format!("{:.3e}\t{name}\tsame\n", 0.0)
+    } else {
+        let closeness = closeness(want, got);
+        match (closeness.problems.len(), closeness.widest) {
+            (0, Some((label, d))) => format!(
+                "{:.3e}\t{name}\t{label}\t{:?}\t{:?}\n",
+                d.used, d.want, d.got
+            ),
+            (0, None) => format!("{:.3e}\t{name}\tfingerprints only\n", 0.0),
+            (n, _) => format!("{:.3e}\t{name}\t{n} line(s) beyond the tolerance\n", 9.999),
+        }
+    };
+    let noted = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+    if let Err(e) = noted {
+        panic!(
+            "{}: cannot note a deviation: {e}",
+            Path::new(&path).display()
+        );
+    }
+}
+
+// ---- Comparing and blessing ------------------------------------------------
+
+/// What differs between the golden text of the run `name` and what this
+/// machine produced, under this machine's hold, as the message to fail
+/// with.
+fn held_difference(name: &str, want: &str, got: &str) -> Option<String> {
+    note_deviation(name, want, got);
+    match hold() {
+        Hold::Exact => golden_difference(want, got).map(|difference| {
+            format!(
+                "{difference}\n(the golden files pin what the engine does, on this machine to \
+                 the last bit: look into the difference first; OPENSTATION_BLESS=1 rewrites the \
+                 file after a deliberate change)"
+            )
+        }),
+        Hold::Close => close_difference(want, got).map(|difference| {
+            format!(
+                "{difference}\n(this machine or build did not write the golden files, so numbers \
+                 may differ a little; this is more. Never bless from here: look into the \
+                 difference on the machine that wrote the files)"
+            )
+        }),
+    }
+}
+
 /// Compare `text` with the golden file at `path`, or rewrite the file when
 /// the run opts in with `OPENSTATION_BLESS=1` (docs/testing.md: regenerating
 /// a fixture is an explicit choice for that run, and the change says why).
-/// A difference fails the test and names the first differing line.
+/// A difference fails the test and names the differing lines.
 pub fn compare_or_bless(path: &Path, text: &str) {
     if blessing() {
-        bless_only_in_a_pinned_build();
+        ready_to_bless();
         write_golden(path, text);
         return;
     }
-    if !pinned_build() {
-        return;
-    }
     let want = read_golden(path);
-    if let Some(difference) = golden_difference(&want, text) {
-        panic!(
-            "{}: {difference}\n(the golden files pin what the engine does: look into the \
-             difference first; OPENSTATION_BLESS=1 rewrites the file after a deliberate change)",
-            path.display()
-        );
+    let name = format!(
+        "{}/{}",
+        path.parent()
+            .and_then(Path::file_name)
+            .map_or_else(String::new, |d| d.to_string_lossy().into_owned()),
+        path.file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned()),
+    );
+    if let Some(difference) = held_difference(&name, &want, text) {
+        panic!("{}: {difference}", path.display());
     }
 }
 
@@ -359,13 +1030,10 @@ pub fn check_unit_run(report: &RunReport) {
         }
         let text = report_text(report);
         if blessing() {
-            bless_only_in_a_pinned_build();
+            ready_to_bless();
             let _ = writeln!(runs.produced, "{}", run_header(n));
             runs.produced.push_str(&text);
             write_golden(&runs.path, &runs.produced);
-            return;
-        }
-        if !pinned_build() {
             return;
         }
         if runs.want.is_empty() {
@@ -378,13 +1046,9 @@ pub fn check_unit_run(report: &RunReport) {
                 runs.path.display()
             );
         };
-        if let Some(difference) = golden_difference(want, &text) {
-            panic!(
-                "{}, run {n}: {difference}\n(the golden files pin what the engine does: look \
-                 into the difference first; OPENSTATION_BLESS=1 rewrites the file after a \
-                 deliberate change)",
-                runs.path.display()
-            );
+        let name = format!("exec/{}#{n}", runs.test);
+        if let Some(difference) = held_difference(&name, want, &text) {
+            panic!("{}, run {n}: {difference}", runs.path.display());
         }
     });
 }
@@ -445,10 +1109,9 @@ fn note_run_made(test: &str, n: usize) {
 ///
 /// A test that fails in the counting run is left out here: it fails on
 /// its own. A golden file whose test did not run at all is reported.
-/// Nothing is checked while blessing or in a build the files do not hold
-/// for.
+/// Nothing is checked while blessing.
 pub fn assert_every_golden_run_is_made(filter: &str, this_test: &str) {
-    if std::env::var_os(RUNS_MADE_FILE).is_some() || blessing() || !pinned_build() {
+    if std::env::var_os(RUNS_MADE_FILE).is_some() || blessing() {
         return;
     }
     let notes = std::env::temp_dir().join(format!(
@@ -463,6 +1126,8 @@ pub fn assert_every_golden_run_is_made(filter: &str, this_test: &str) {
         .arg(filter)
         .args(["--skip", this_test])
         .env(RUNS_MADE_FILE, &notes)
+        // The first run of the tests has noted the deviations already.
+        .env_remove(DEVIATIONS_FILE)
         .output()
         .unwrap_or_else(|e| panic!("{}: cannot run the tests once more: {e}", program.display()));
     // No file: no test made a run.
