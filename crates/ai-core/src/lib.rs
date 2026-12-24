@@ -10,6 +10,7 @@
 //! - [`client`]: one turn — sign in, send, stream, retry when it helps;
 //! - [`http`] / `winhttp`: HTTPS through Windows' own WinHTTP;
 //! - [`sse`]: Server-Sent Events;
+//! - [`eventstream`]: AWS binary event streams (Amazon Bedrock's answers);
 //! - [`secrets`]: keys in the OS credential store, token commands;
 //! - [`auth`]: the sign-in step on the finished request (keys, tokens, AWS
 //!   Signature Version 4) and the environment it reads;
@@ -38,6 +39,7 @@ pub mod context;
     )
 )]
 mod crypto;
+pub mod eventstream;
 pub mod http;
 pub mod oauth;
 pub mod providers;

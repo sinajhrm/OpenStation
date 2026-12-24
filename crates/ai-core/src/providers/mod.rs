@@ -542,6 +542,20 @@ pub fn decoder(p: &Provider) -> Box<dyn Decoder> {
     }
 }
 
+/// How this provider frames its streamed answers. Every wire format so far
+/// streams Server-Sent Events. Amazon Bedrock's routes, when they come,
+/// answer in the AWS binary event stream and choose
+/// [`crate::client::Framing::EventStream`] here (docs/decisions.md,
+/// package M8-3b-3).
+#[must_use]
+pub fn framing(p: &Provider) -> crate::client::Framing {
+    match p.kind {
+        Kind::Anthropic | Kind::OpenAiResponses | Kind::OpenAiChat | Kind::Gemini => {
+            crate::client::Framing::Sse
+        }
+    }
+}
+
 /// The provider's error message in an error body (JSON or text).
 #[must_use]
 pub fn error_message(body: &[u8]) -> String {

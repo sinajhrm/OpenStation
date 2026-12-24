@@ -17,15 +17,27 @@
 
 use crate::auth::{self, AuthCtx, Env};
 use crate::chat::{ChatRequest, Event, Limit, RateLimits, Turn};
+use crate::eventstream::Frames;
 use crate::http::{HttpError, Transport};
 use crate::providers::{self, Auth, Provider};
 use crate::secrets::{Helpers, SecretStore};
-use crate::sse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Most retries of one turn.
 pub const MAX_RETRIES: u32 = 4;
+
+/// How an answer's stream is framed ([`providers::framing`] picks it per
+/// provider). Both give the wire-format decoders the same events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// Server-Sent Events (`text/event-stream`).
+    Sse,
+    /// The AWS binary event stream (`application/vnd.amazon.eventstream`,
+    /// [`crate::eventstream`]). A damaged or cut-off stream ends the
+    /// reading; the turn is tried again only when nothing was shown yet.
+    EventStream,
+}
 
 /// Why a turn failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +238,19 @@ impl Client<'_> {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Turn, TurnError> {
+        self.turn_framed(p, providers::framing(p), req, cancel, on_event)
+    }
+
+    /// [`Client::turn`] with the answer read in `framing` (tests pick the
+    /// framing a provider does not use yet).
+    pub(crate) fn turn_framed(
+        &self,
+        p: &Provider,
+        framing: Framing,
+        req: &ChatRequest<'_>,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Turn, TurnError> {
         let mut attempt = 0;
         let mut signed_in_again = false;
         loop {
@@ -233,7 +258,7 @@ impl Client<'_> {
             auth::apply(p, &mut http, &self.auth_ctx(cancel))
                 .map_err(|e| TurnError::SignIn(e.to_string()))?;
             let mut decoder = providers::decoder(p);
-            let mut parser = sse::Parser::new();
+            let mut parser = Frames::new(framing);
             let mut raw: Vec<u8> = Vec::new();
             let mut shown = false;
             let mut stream_err: Option<providers::WireError> = None;
@@ -243,7 +268,22 @@ impl Client<'_> {
                     if raw.len() < 1 << 20 {
                         raw.extend_from_slice(chunk);
                     }
-                    for ev in parser.feed(chunk) {
+                    // After a damaged frame nothing more is parsed. The
+                    // body is still read when no frame came through (it may
+                    // be the JSON error body of a refused request, whose
+                    // status is known only at the end), up to the 1 MiB
+                    // kept of it.
+                    if stream_err.is_some() {
+                        return raw.len() < 1 << 20;
+                    }
+                    let events = match parser.feed(chunk) {
+                        Ok(events) => events,
+                        Err(e) => {
+                            stream_err = Some(e);
+                            return !parser.read_any() && raw.len() < 1 << 20;
+                        }
+                    };
+                    for ev in events {
                         out.clear();
                         if let Err(e) = decoder.on_event(&ev, &mut out) {
                             stream_err = Some(e);
@@ -293,7 +333,21 @@ impl Client<'_> {
                 }
                 Err(e) => return Err(TurnError::Network(e.to_string())),
                 Ok(head) if head.status == 200 => {
-                    if let Some(ev) = parser.finish() {
+                    // A damaged or cut-off frame ends the stream like an
+                    // error inside it.
+                    let last = match stream_err.map_or_else(|| parser.finish(), Err) {
+                        Ok(last) => last,
+                        Err(e) if e.retryable && can_retry => {
+                            on_event(Event::Notice(format!("{}; trying again", e.message)));
+                            attempt += 1;
+                            if !wait(backoff, cancel) {
+                                return Err(TurnError::Cancelled);
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(TurnError::Stream(e.message)),
+                    };
+                    if let Some(ev) = last {
                         out.clear();
                         if let Err(e) = decoder.on_event(&ev, &mut out) {
                             return Err(TurnError::Stream(e.message));
