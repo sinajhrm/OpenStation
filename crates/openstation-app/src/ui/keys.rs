@@ -922,6 +922,8 @@ impl OpenStationApp {
                             ui.separator();
                             self.assistant_prefs(ui);
                             ui.separator();
+                            self.skills_prefs(ui);
+                            ui.separator();
                             self.mcp_prefs(ui);
                             ui.separator();
                             self.ext_prefs(ui);

@@ -211,6 +211,16 @@ pub struct Session {
     apply_all: bool,
     /// The chat's sent-data log ([`super::sent_log`]).
     sent: super::sent_log::SentLog,
+    /// The skills read when the session began: what `skill` and
+    /// `skill_read` answer from, and what the user may use
+    /// ([`Session::use_skill`]).
+    skills: Arc<super::skills::Catalog>,
+    /// The content of a skill the user is using, to go before the words of
+    /// the next message ([`Session::use_skill`]).
+    pending_skill: Option<String>,
+    /// The open round's results (by call id) an extra tool answered that go
+    /// to the model whole ([`super::extras::uncapped`]).
+    whole: Vec<String>,
 }
 
 /// The run's log: how a turn of the assistant ended, never what it said
@@ -245,7 +255,12 @@ impl Session {
         wake: Wake,
     ) -> Self {
         let chat = Chat::with_mode(&provider, ai.tool_mode(&provider));
-        Self::resume(ai, chat, provider, transport, wake)
+        let mut s = Self::resume(ai, chat, provider, transport, wake);
+        // The skill tools, in every tool mode, when a skill can be loaded
+        // (fixed with the chat's other tools).
+        let skill_tools = super::skills::tool_specs(&s.skills);
+        s.chat.tools.extend(skill_tools);
+        s
     }
 
     /// An earlier chat, going on with `provider`.
@@ -297,7 +312,63 @@ impl Session {
             left_said: Vec::new(),
             unreachable: None,
             retry_asked: None,
+            skills: Arc::new(ai.skill_catalog()),
+            pending_skill: None,
+            whole: Vec::new(),
         }
+    }
+
+    /// The skills this session answers from (read when it began).
+    #[must_use]
+    pub fn skills(&self) -> &super::skills::Catalog {
+        &self.skills
+    }
+
+    /// The user uses a skill (`ai.skill.use`, `/name` in the panel): its
+    /// content (with `args` put in) goes before the words of a message that
+    /// is sent now, `/name args` as the user's words. A skill loaded in this
+    /// chat already is not sent again.
+    ///
+    /// # Errors
+    /// No such skill the user may use in this chat, or the chat is busy.
+    pub fn use_skill(
+        &mut self,
+        app: &mut crate::hook::AppAutomation,
+        name: &str,
+        args: Option<&str>,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        let Some(skill) = self
+            .skills
+            .find(name)
+            .filter(|s| s.enabled && s.user_invocable)
+            .cloned()
+        else {
+            let usable: Vec<&str> = self.skills.usable().map(|s| s.name.as_str()).collect();
+            return Err(format!(
+                "there is no skill {name} to use in this chat ({}; a skill added since the chat began is in new chats)",
+                if usable.is_empty() {
+                    "it has none".to_owned()
+                } else {
+                    format!("it has {}", usable.join(", "))
+                }
+            ));
+        };
+        let args = args.map(str::trim).filter(|a| !a.is_empty());
+        let words = match args {
+            Some(a) => format!("/{} {a}", skill.name),
+            None => format!("/{}", skill.name),
+        };
+        if super::skills::block_of(&self.chat.history, &skill.name).is_none() {
+            self.pending_skill = Some(super::skills::activation(&skill, args));
+        }
+        let sent = self.send(app, &words);
+        if sent.is_err() {
+            self.pending_skill = None;
+        } else if !self.chat.skills.contains(&skill.name) {
+            self.chat.skills.push(skill.name);
+        }
+        sent
     }
 
     /// The last request reached no provider of its chain (the network, a
@@ -692,6 +763,11 @@ impl Session {
             .any(|t| t.name == super::results::READ_MORE);
         let stash = reads_on.then_some(&mut self.chat.stash);
         let body = super::with_mentions_kept(app, text, stash);
+        // A skill the user is using goes before the words.
+        let body = match self.pending_skill.take() {
+            Some(skill) => format!("{skill}\n\n{body}"),
+            None => body,
+        };
         // Where the history stands before the words go in: a declined
         // request is lifted out again (see `take_back`).
         let asked = Asked {
@@ -1235,6 +1311,7 @@ impl Session {
         }
         self.results = Vec::with_capacity(calls.len());
         self.given = Vec::with_capacity(calls.len());
+        self.whole.clear();
         let mut run = Vec::new();
         for (i, (id, name, input)) in calls.into_iter().enumerate() {
             // A tool search is the assistant's own: answered here, at once,
@@ -1249,6 +1326,22 @@ impl Session {
             // the chat's kept results, at once.
             if name == super::results::READ_MORE {
                 let r = super::results::read_more(&mut self.chat.stash, &input);
+                self.results.push((id, name, r));
+                self.given.push(true);
+                continue;
+            }
+            // The assistant's extra tools (skills), by name or through
+            // call_tool: answered here, at once, before the tool layer.
+            if let Some((extra, r)) = super::extras::answer_now(
+                &name,
+                &input,
+                &mut self.chat,
+                &self.skills,
+                &self.results,
+            ) {
+                if super::extras::uncapped(extra) {
+                    self.whole.push(id.clone());
+                }
                 self.results.push((id, name, r));
                 self.given.push(true);
                 continue;
@@ -1447,13 +1540,14 @@ impl Session {
         results: Vec<(String, String, mcp::ToolResult)>,
     ) -> Vec<(String, String, mcp::ToolResult)> {
         use super::results::{READ_MORE, cap_result};
+        let whole = std::mem::take(&mut self.whole);
         if !self.chat.tools.iter().any(|t| t.name == READ_MORE) {
             return results;
         }
         results
             .into_iter()
             .map(|(id, name, r)| {
-                let r = if name == READ_MORE {
+                let r = if name == READ_MORE || whole.contains(&id) {
                     r
                 } else {
                     cap_result(r, &mut self.chat.stash)

@@ -12,7 +12,7 @@ use ai_core::{Effort, secrets};
 
 /// Run `f` on the assistant's settings: the window's, else those on disk
 /// (saved after a change).
-fn with_ai<R>(
+pub(super) fn with_ai<R>(
     ctx: &mut Ctx<'_>,
     change: bool,
     f: impl FnOnce(&mut AiSettings) -> Result<R, ApiError>,

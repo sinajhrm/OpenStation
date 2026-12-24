@@ -3545,6 +3545,25 @@ work_texts! {
     AiPrefSentListTip => "List the kept chats that sent something; click one to see what it sent (ai.sent id=...)",
     AiPrefSentNone => "no kept chat has sent anything yet",
     AiPrefSentChatTip => "What chat {} sent (ai.sent id={})",
+    // The assistant's skills (M8-5a1): Preferences, AI, Skills, the `/`
+    // entries of the Assistant panel's input, `ai.skill.use`.
+    SkillsPrefLabel => "Skills (the assistant)",
+    SkillsPrefTip => "Instructions the assistant loads when a task fits them: OpenStation's own and yours. New chats offer the skills switched on; a chat already open keeps its own.",
+    SkillsPrefOthers => "Also use skills from other assistants on this computer",
+    SkillsPrefOthersTip => "Also reads the skills in .agents/skills and .claude/skills in your home folder (off by default: they are mostly coding skills that would crowd the list)",
+    SkillsPrefNone => "No skills.",
+    SkillsPrefOnTip => "On: new chats offer this skill (ai.skill.enable, ai.skill.disable)",
+    SkillsPrefInMemory => "Settings in memory: no skills folder of yours.",
+    SkillsPrefNewName => "name",
+    SkillsPrefNewDesc => "what it does, when to use it",
+    SkillsPrefNew => "New skill",
+    SkillsPrefNewTip => "Writes a SKILL.md in your skills folder for you to fill in (ai.skill.new)",
+    SkillsPrefFolder => "Open folder",
+    SkillsPrefFolderTip => "Show your skills folder in the file manager (ai.skill.folder)",
+    SkillsPrefReload => "Reload",
+    SkillsPrefReloadTip => "Read the skills again after editing them (ai.skill.reload)",
+    AssistSlashTip => "Use this skill now: its instructions go with your message (ai.skill.use)",
+    AssistSkillUsed => "skill {} sent to {}",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

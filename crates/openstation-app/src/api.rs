@@ -45,6 +45,9 @@ mod snapcmds;
 mod extcmds;
 // Source mode (M8-6a1).
 mod devcmds;
+// The assistant's skills (M8-5a1).
+mod skillcmds;
+pub use skillcmds::row as skill_row;
 
 pub(crate) use backupcmds::{
     Ending as BackupEnding, OpenMark, finish as backup_finish, plan as backup_plan,

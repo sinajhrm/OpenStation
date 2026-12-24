@@ -274,6 +274,11 @@ impl OpenStationApp {
                 } else if call.name.starts_with("mcp.") {
                     self.sync_api();
                 }
+                // The skills the window keeps are read again after a
+                // command that changed them.
+                if super::aiskills::forgets_skills(&call.name) {
+                    self.forget_skills();
+                }
                 // What a paste made is selected; a copy also goes to the
                 // system clipboard (not in verification runs).
                 if call.name.eq_ignore_ascii_case("paste") {

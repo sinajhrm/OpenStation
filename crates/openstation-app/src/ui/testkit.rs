@@ -676,6 +676,21 @@ impl Headless {
         self.app.set_assistant_transport(t);
     }
 
+    /// Start the skills scene (`--demo-menu aiskills`: the assistant loads a
+    /// built-in skill with a scripted provider, no network; Preferences open
+    /// at Skills) in the demo station.
+    pub fn start_skills_demo(&mut self) {
+        self.app.skills_demo();
+    }
+
+    /// Preferences, AI, Skills as its last frame drew it: a row per skill
+    /// (`name  source  on|off  description`), its notes (`  note: …`), the
+    /// problems (`problem: …`). Empty before Preferences was drawn.
+    #[must_use]
+    pub fn skill_rows(&self) -> Vec<String> {
+        self.app.assist.skills.rows.clone()
+    }
+
     /// The assistant is still at work and not waiting for the user.
     #[must_use]
     pub fn assistant_settling(&self) -> bool {

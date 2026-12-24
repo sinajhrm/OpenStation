@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 /// Commands the window runs itself (an open chat is here). A documented
 /// name stands beside its older one ([`crate::api::DOCUMENTED_NAMES`]).
-pub(super) const WINDOW_COMMANDS: [&str; 17] = [
+pub(super) const WINDOW_COMMANDS: [&str; 18] = [
     "ai.ask",
     "ai.chat.new",
     "ai.new",
@@ -50,6 +50,7 @@ pub(super) const WINDOW_COMMANDS: [&str; 17] = [
     "ai.allow",
     "ai.sent",
     "ai.context",
+    "ai.skill.use",
 ];
 
 /// The window's commands that would reach a provider: refused while "Use
@@ -144,6 +145,8 @@ pub(super) struct AssistUi {
     /// title, provider, tokens), read from disk when the list is asked for
     /// or read again, never on a frame by itself (M8-2a7).
     sent_chats: Option<Vec<(String, String, String, u64)>>,
+    /// Preferences, AI, Skills ([`super::aiskills`]).
+    pub(super) skills: super::aiskills::SkillsUi,
 }
 
 /// Preferences' rows of kept keys ("key kept", "no key yet"). The window
@@ -689,6 +692,34 @@ impl OpenStationApp {
                     }
                 }
             }
+            // A skill used in the open chat (a new one when none is open):
+            // its instructions go with a message sent now, as `/name`.
+            "ai.skill.use" => {
+                if !self.settings.ai_enabled() {
+                    return Err(ApiError::new(tw(W::AiOff)));
+                }
+                let name = call
+                    .get("name")
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| ApiError::new("ai.skill.use needs name=…"))?
+                    .to_owned();
+                let args = call.get("args").map(str::to_owned);
+                if self.assist.session.is_none() {
+                    self.assist_new(None)?;
+                }
+                self.focus_dock_panel(super::dock::DockPanel::Assistant);
+                let Some(s) = self.assist.session.as_mut() else {
+                    return Err(ApiError::new(tw(W::AssistNoProviderCmd)));
+                };
+                s.retune(&self.settings.ai);
+                s.use_skill(&mut self.automation, &name, args.as_deref())
+                    .map_err(ApiError::new)?;
+                Ok(Outcome::say(fill(
+                    tw(W::AssistSkillUsed),
+                    &[&name, &s.provider.id],
+                )))
+            }
             "ai.provider.test" | "ai.test" => {
                 let p = self
                     .settings
@@ -1012,6 +1043,17 @@ impl OpenStationApp {
                 26.0
             } else {
                 0.0
+            }
+            // The `/` row of skills.
+            + if super::aiskills::slash_matches(
+                &self.assist.input,
+                self.assist.session.as_ref().map(Session::skills),
+            )
+            .is_empty()
+            {
+                0.0
+            } else {
+                26.0
             };
         // The pictures attached, then the footer under the input (spending
         // against the budget).
@@ -1756,6 +1798,26 @@ impl OpenStationApp {
                 }
             });
         }
+        // `/` and the start of a skill's name: the skills the user may use
+        // (`ai.skill.use`).
+        let slash = super::aiskills::slash_matches(
+            &self.assist.input,
+            self.assist.session.as_ref().map(Session::skills),
+        );
+        if !slash.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (name, description) in slash.iter().take(8) {
+                    if ui
+                        .small_button(format!("/{name}"))
+                        .on_hover_text(format!("{description}\n{}", tw(W::AssistSlashTip)))
+                        .clicked()
+                    {
+                        self.assist.input = format!("/{name} ");
+                        self.assist.focus = true;
+                    }
+                }
+            });
+        }
         // The pictures for the next message: one chip each; a click takes
         // it out.
         if !self.assist.attach.is_empty() {
@@ -1871,6 +1933,16 @@ impl OpenStationApp {
         }
         if send && !busy && !self.assist.input.trim().is_empty() {
             let text = std::mem::take(&mut self.assist.input);
+            // `/name args` of a skill the user may use: `ai.skill.use`.
+            let skill = super::aiskills::slash_call(
+                &text,
+                self.assist.session.as_ref().map(Session::skills),
+            );
+            if let Some(call) = skill {
+                self.assist_run(call);
+                self.assist.focus = true;
+                return;
+            }
             let mut call = Call::new("ai.ask").with("text", text.trim());
             // The attached pictures go with it (the Command line shows
             // attached=true, never the pictures).
@@ -3167,7 +3239,7 @@ fn give_back(input: &mut String, words: &str) {
 
 /// A provider that answers from a script (verification scenes; nothing
 /// is sent anywhere).
-struct Canned(Mutex<Vec<String>>);
+pub(super) struct Canned(pub(super) Mutex<Vec<String>>);
 
 impl Transport for Canned {
     fn send(
@@ -3204,7 +3276,11 @@ impl Transport for Canned {
 }
 
 /// An Anthropic stream: thinking, text, an optional tool call, the stop.
-fn canned_turn(thinking: &str, text: &str, tool: Option<(&str, &str, mcp::Value)>) -> String {
+pub(super) fn canned_turn(
+    thinking: &str,
+    text: &str,
+    tool: Option<(&str, &str, mcp::Value)>,
+) -> String {
     use mcp::json;
     let mut s = String::from(
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":21400,\"cache_read_input_tokens\":18200,\"output_tokens\":1}}}\n\n",

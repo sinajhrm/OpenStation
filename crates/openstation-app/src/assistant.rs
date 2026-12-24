@@ -38,6 +38,10 @@ pub mod allow;
 pub mod context_report;
 pub mod modules;
 pub mod sent_log;
+// Skills and the assistant's own extra tools (M8 stage 5).
+pub mod extras;
+pub mod frontmatter;
+pub mod skills;
 pub use reach::Unreachable;
 pub use session::{CLIENT, Live, MAX_TURNS, Phase, Session, Step, Wake, run_tool_headless};
 
@@ -969,6 +973,9 @@ pub struct Chat {
     /// The tool results that were cut, kept whole for `read_more` and
     /// `ai.result` ([`results::ResultStore`]). Saved as `"stash"`.
     pub stash: results::ResultStore,
+    /// The skills loaded in this chat, by name, in the order loaded: a
+    /// summary keeps their content word for word. Saved as `"skills"`.
+    pub skills: Vec<String>,
 }
 
 impl Chat {
@@ -1008,6 +1015,7 @@ impl Chat {
             instructions: String::new(),
             instructions_sent: String::new(),
             stash: results::ResultStore::default(),
+            skills: Vec::new(),
         }
     }
 
@@ -1075,6 +1083,10 @@ impl Chat {
         // Only when a result was cut: other chats save as before.
         if !self.stash.is_empty() {
             v["stash"] = self.stash.to_json();
+        }
+        // Only when a skill was loaded: other chats save as before.
+        if !self.skills.is_empty() {
+            v["skills"] = json!(self.skills);
         }
         v
     }
@@ -1165,6 +1177,11 @@ impl Chat {
             instructions_sent: s("instructions_sent").unwrap_or_default(),
             // Chats saved before results were cut keep none.
             stash: results::ResultStore::from_json(v.get("stash")),
+            // Chats saved before skills loaded none.
+            skills: arr("skills")
+                .iter()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect(),
         })
     }
 
@@ -1491,6 +1508,9 @@ pub struct AiSettings {
     /// while [`crate::agent::allow_rule_applies`] says it can
     /// ([`allow::call_mode`]).
     pub allow: BTreeSet<String>,
+    /// What the user chose about skills: other assistants' too, the ones
+    /// switched off ([`skills::SkillPrefs`]).
+    pub skills: skills::SkillPrefs,
     where_: Option<PathBuf>,
     /// The key store given to these settings ([`AiSettings::with_store`]),
     /// in place of the system's.
@@ -1588,6 +1608,7 @@ impl AiSettings {
         if !self.allow.is_empty() {
             v["allow"] = json!(self.allow);
         }
+        self.skills.write_into(&mut v);
         v
     }
 
@@ -1636,10 +1657,51 @@ impl AiSettings {
                         .collect()
                 })
                 .unwrap_or_default(),
+            // Files written before skills have no choices about them.
+            skills: skills::SkillPrefs::from_json(v),
             where_: None,
             store: None,
             key_writes: KeyWrites::default(),
         }
+    }
+
+    /// The folder these settings live in (the parent of their `ai.json`;
+    /// none in memory): every file of the assistant's stage 5 (the user's
+    /// skills, and later memory, hooks and the chat index) is found from
+    /// here, never from [`AiSettings::folder`], so a test's settings in a
+    /// folder of its own read nothing of the user's.
+    #[must_use]
+    pub fn profile_dir(&self) -> Option<PathBuf> {
+        self.where_
+            .as_ref()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    }
+
+    /// The user's own skills folder (`<profile>/skills`; none in memory).
+    #[must_use]
+    pub fn skills_dir(&self) -> Option<PathBuf> {
+        self.profile_dir().map(|d| d.join("skills"))
+    }
+
+    /// The home folder other assistants' skills are read below: the one a
+    /// test gave ([`skills::SkillPrefs::home`]), else the home of the
+    /// environment these settings sign in from (none for settings in memory
+    /// or given a store, [`AiSettings::env`]: a verification run or a test
+    /// never reads the user's home).
+    #[must_use]
+    pub fn skills_home(&self) -> Option<PathBuf> {
+        self.skills.home.clone().or_else(|| self.env().home())
+    }
+
+    /// Every skill these settings offer ([`skills::scan`]).
+    #[must_use]
+    pub fn skill_catalog(&self) -> skills::Catalog {
+        skills::scan(
+            self.profile_dir().as_deref(),
+            self.skills_home().as_deref(),
+            self.skills.other,
+            &self.skills.off,
+        )
     }
 
     /// How new chats with `p` get their tools: the compact set when `p` is
@@ -2060,6 +2122,16 @@ pub fn apply_summary(chat: &mut Chat, summary: &str) -> (u64, u64) {
         text.push_str(&format!(
             "\n\nThe user's instructions for this chat (word for word):\n<instructions>{sent}</instructions>"
         ));
+    }
+    // The skills loaded in this chat stay word for word, as the model got
+    // them, apart from the user's pins.
+    let keep = skills::kept_blocks(&chat.history, &chat.skills);
+    if !keep.is_empty() {
+        text.push_str("\n\nKept word for word through the summary:");
+        for block in keep {
+            text.push('\n');
+            text.push_str(&block);
+        }
     }
     chat.history = ai_core::context::compacted(&text, &chat.pins);
     let after = estimate(chat);
@@ -3955,6 +4027,141 @@ mod tests {
         let mut old = c.to_json();
         old.as_object_mut().unwrap().remove("stash");
         assert!(Chat::from_json(&old).unwrap().stash.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Skills (M8-5a1)
+
+    #[test]
+    fn stage5_paths_come_from_the_instance_profile() {
+        let dir = scratch("stage5-paths");
+        let store: Arc<dyn SecretStore> = Arc::new(ai_core::secrets::MemoryStore::default());
+        let ai = AiSettings::with_store(Some(dir.clone()), Arc::clone(&store));
+        assert_eq!(ai.profile_dir(), Some(dir.clone()));
+        assert_eq!(ai.skills_dir(), Some(dir.join("skills")));
+        assert_eq!(ai.chats_dir(), Some(dir.join("ai-chats")));
+        assert_eq!(ai.limits_path(), Some(dir.join("ai-limits.json")));
+        assert!(Arc::ptr_eq(&ai.secrets(), &store), "the injected store");
+        // No home of the user's: settings given a store read none, so other
+        // assistants' skills are not read even when switched on.
+        assert_eq!(ai.skills_home(), None);
+        let mut on = ai.clone();
+        on.skills.other = true;
+        assert!(
+            on.skill_catalog()
+                .skills
+                .iter()
+                .all(|s| s.source == skills::SkillSource::BuiltIn)
+        );
+        // A skill in the instance's folder is the user's.
+        std::fs::create_dir_all(dir.join("skills/mine")).unwrap();
+        std::fs::write(
+            dir.join("skills/mine/SKILL.md"),
+            "---\nname: mine\ndescription: Mine.\n---\nbody",
+        )
+        .unwrap();
+        let c = ai.skill_catalog();
+        assert_eq!(c.find("mine").unwrap().source, skills::SkillSource::User);
+        // Settings in memory have no profile and no skills folder.
+        let mem = AiSettings::in_memory();
+        assert_eq!((mem.profile_dir(), mem.skills_dir()), (None, None));
+        assert_eq!(mem.skills_home(), None);
+        // The skill choices go through ai.json; a home given by a test never
+        // does.
+        let mut ai = ai;
+        ai.skills.off.insert("mine".to_owned());
+        ai.skills.home = Some(dir.join("home"));
+        ai.save().unwrap();
+        let back = AiSettings::load(Some(dir.clone()));
+        assert!(back.skills.off.contains("mine") && back.skills.home.is_none());
+        assert!(!back.skill_catalog().find("mine").unwrap().enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_keeps_skills_apart_from_pins() {
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut chat = Chat::new(&p);
+        let catalog = skills::scan(None, None, false, &BTreeSet::new());
+        let block = skills::activation(catalog.find("openstation-plate").unwrap(), None);
+        chat.pins.push("use v200".to_owned());
+        chat.history.push(Message::user("program the plate"));
+        chat.history.push(Message {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "t1".into(),
+                name: skills::SKILL_TOOL.into(),
+                parts: vec![Part::Text(block.clone())],
+                is_error: false,
+            }],
+            native: None,
+        });
+        chat.skills.push("openstation-plate".to_owned());
+        apply_summary(&mut chat, "The plate is programmed.");
+        let text = chat.history[0].text();
+        let kept = text
+            .find("Kept word for word through the summary:")
+            .unwrap_or_else(|| panic!("{text}"));
+        let pinned = text
+            .find("Pinned by the user")
+            .unwrap_or_else(|| panic!("{text}"));
+        let at = text.find(&block).unwrap_or_else(|| panic!("{text}"));
+        assert!(kept < at && at < pinned, "{text}");
+        assert!(text[pinned..].contains("- use v200"));
+        assert!(!text[pinned..].contains("skill_content"), "{text}");
+        // A second summary finds it in the first and keeps it again.
+        apply_summary(&mut chat, "Still programmed.");
+        assert!(chat.history[0].text().contains(&block));
+        // The names of the loaded skills survive saving.
+        let back = Chat::from_json(&chat.to_json()).unwrap();
+        assert_eq!(back.skills, ["openstation-plate"]);
+        assert!(Chat::new(&p).to_json().get("skills").is_none());
+    }
+
+    #[test]
+    fn assistant_only_tools_are_loaded_in_every_tool_mode() {
+        let dir = scratch("skill-tools");
+        std::fs::create_dir_all(dir.join("skills/with-files")).unwrap();
+        std::fs::write(
+            dir.join("skills/with-files/SKILL.md"),
+            "---\nname: with-files\ndescription: A skill with files.\n---\nbody",
+        )
+        .unwrap();
+        let mut ai = AiSettings::with_store(
+            Some(dir.clone()),
+            Arc::new(ai_core::secrets::MemoryStore::default()),
+        );
+        let mut p = ai_core::providers::presets().remove(0).provider;
+        p.compact_tools = false;
+        ai.providers.push(p.clone());
+        for mode in ToolMode::ALL {
+            ai.set_tool_mode(&p.id, mode).unwrap();
+            // The provider as the settings hold it (the compact set is its
+            // own mark).
+            let now = ai.providers[0].clone();
+            let s = Session::new(&ai, now, Arc::new(NoNet), Arc::new(|| {}));
+            assert_eq!(s.chat.tool_mode, mode);
+            for name in [skills::SKILL_TOOL, skills::SKILL_READ_TOOL] {
+                let t = s
+                    .chat
+                    .tools
+                    .iter()
+                    .find(|t| t.name == name)
+                    .unwrap_or_else(|| panic!("{mode:?} has no {name}"));
+                assert!(!t.deferred, "{mode:?}: {name} is deferred");
+            }
+            let names: BTreeSet<&str> = s.chat.tools.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names.len(), s.chat.tools.len(), "{mode:?}: a name twice");
+            // The enum names the user's skill and the built-in ones.
+            let skill = s.chat.tools.iter().find(|t| t.name == "skill").unwrap();
+            let list = skill.schema["properties"]["name"]["enum"]
+                .as_array()
+                .unwrap();
+            assert!(
+                list.iter().any(|n| n == "with-files")
+                    && list.iter().any(|n| n == "openstation-plate")
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

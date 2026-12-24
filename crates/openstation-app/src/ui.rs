@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use viewport::gizmo::{Handle, Mode, Steps};
 use viewport::snap::SnapMode;
 
+mod aiskills;
 mod aiwin;
 mod align;
 mod assistant;
@@ -1002,6 +1003,10 @@ impl OpenStationApp {
             Some("aiproviders") => {
                 app.show_preferences = true;
                 app.assistant_prefs_demo();
+            }
+            // The assistant loads a skill; Preferences at Skills (M8-5a1).
+            Some("aiskills") if app.automation.state.cell.is_none() => {
+                app.skills_demo();
             }
             Some(m @ ("plate" | "platemenu" | "platealign")) => {
                 app.run_command(&cc.egui_ctx, shell::Command::AddStepPlate);

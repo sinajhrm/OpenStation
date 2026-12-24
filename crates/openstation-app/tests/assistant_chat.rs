@@ -602,8 +602,8 @@ fn the_small_tool_set_runs_any_command_by_its_text() {
     let seen = t.seen.lock().unwrap();
     assert_eq!(
         seen[0]["tools"].as_array().unwrap().len(),
-        7,
-        "command + five + read_more"
+        8,
+        "command + five + read_more + skill"
     );
     assert!(matches!(
         chat.transcript.last(),
@@ -2581,8 +2581,9 @@ fn tool_names(body: &Value) -> Vec<String> {
 }
 
 /// The always-loaded tools of the deferred mode (`read_more`, the
-/// assistant's tool for long results, in every mode).
-const LOADED: [&str; 9] = [
+/// assistant's tool for long results, in every mode; `skill`, its tool that
+/// loads a skill, in every mode while a skill can be loaded, M8-5a1).
+const LOADED: [&str; 10] = [
     "tool_search",
     "call_tool",
     "overview",
@@ -2592,6 +2593,7 @@ const LOADED: [&str; 9] = [
     "apply",
     "preview",
     "read_more",
+    "skill",
 ];
 
 #[test]
@@ -2622,8 +2624,8 @@ fn deferred_request_marks_every_engine_tool_but_the_core() {
     let tools = seen[0]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        openstation_app::agent::tools().len() + 3,
-        "every engine tool and the three of the assistant"
+        openstation_app::agent::tools().len() + 4,
+        "every engine tool, the three of the assistant and its skill tool"
     );
     for tool in tools {
         let name = tool["name"].as_str().unwrap();

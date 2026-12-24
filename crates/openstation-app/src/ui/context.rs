@@ -462,7 +462,9 @@ impl OpenStationApp {
 /// pixels (the reference picture of `view` without the window).
 /// `controller`: the Controller tab during a live run of what is open
 /// (station or backup), a value watched.
-pub const DEMO_MENUS: [&str; 52] = [
+/// `aiskills`: the assistant loads a built-in skill (its tool row in the
+/// panel) and Preferences open at Skills.
+pub const DEMO_MENUS: [&str; 53] = [
     "context",
     "recent",
     "hover",
@@ -515,6 +517,7 @@ pub const DEMO_MENUS: [&str; 52] = [
     "io",
     "viewref",
     "controller",
+    "aiskills",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays

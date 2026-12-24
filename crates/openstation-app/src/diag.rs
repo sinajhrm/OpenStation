@@ -279,9 +279,10 @@ pub fn log_run(label: &str, report: &virtual_controller::exec::RunReport) {
     }
 }
 
-/// Show `folder` in the system's file manager (`log.folder` in the window):
-/// `explorer` on Windows, `open` on macOS, `xdg-open` elsewhere. The one
-/// program this module starts; the network guard records it (a program
+/// Show `folder` in the system's file manager (`log.folder` and
+/// `ai.skill.folder` in the window): `explorer` on Windows, `open` on
+/// macOS, `xdg-open` elsewhere. The one program this module starts, and the
+/// app's one way to show a folder; the network guard records it (a program
 /// that opens no connection, always allowed).
 ///
 /// # Errors
@@ -294,7 +295,8 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::fs::create_dir_all(folder).map_err(|e| format!("the log folder cannot be made: {e}"))?;
+    std::fs::create_dir_all(folder)
+        .map_err(|e| format!("the folder {} cannot be made: {e}", folder.display()))?;
     netguard::check(
         netguard::Purpose::Spawn,
         netguard::Reach::Spawn {
@@ -305,7 +307,7 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
     let mut child = std::process::Command::new(program)
         .arg(folder)
         .spawn()
-        .map_err(|e| format!("{program} could not start to show the log folder: {e}"))?;
+        .map_err(|e| format!("{program} could not start to show the folder: {e}"))?;
     // Waited for on a thread of its own, so no finished child is left
     // behind; the file manager's exit code says nothing about success.
     std::thread::spawn(move || {
