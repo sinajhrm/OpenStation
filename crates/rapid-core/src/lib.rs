@@ -43,6 +43,7 @@ pub mod format;
 pub mod lexer;
 pub mod lower;
 pub mod parser;
+mod stack;
 pub mod target;
 pub mod task;
 

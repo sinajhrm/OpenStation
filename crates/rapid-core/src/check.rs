@@ -89,7 +89,25 @@ pub fn check_module_for(module: &Module, target: &Target) -> Vec<Diagnostic> {
     run_checks(module, Some(target))
 }
 
-fn run_checks<'m>(module: &'m Module, target: Option<&'m Target>) -> Vec<Diagnostic> {
+/// The message of the diagnostic a panicking check (a bug) turns into.
+const INTERNAL_CHECK_FAILURE: &str =
+    "internal checker failure on this file — please report it as an OpenStation bug";
+
+/// Run every check on a thread with a large stack (`crate::stack`): the
+/// walk recurses once per level of nesting, and the parser lets through
+/// more levels than a default thread stack holds in an unoptimised build.
+fn run_checks(module: &Module, target: Option<&Target>) -> Vec<Diagnostic> {
+    crate::stack::on_big_stack("rapid-check", || run_checks_here(module, target)).unwrap_or_else(
+        || {
+            vec![Diagnostic::error(
+                Span { start: 0, end: 0 },
+                INTERNAL_CHECK_FAILURE,
+            )]
+        },
+    )
+}
+
+fn run_checks_here<'m>(module: &'m Module, target: Option<&'m Target>) -> Vec<Diagnostic> {
     let mut ck = Checker::new(module, target);
     ck.check_attributes();
     ck.collect_module_scope();
@@ -2518,6 +2536,41 @@ mod tests {
     /// [`check_target`] for a version with unknown options.
     fn check_for(source: &str, version: &str) -> Vec<String> {
         check_target(source, &Target::parse(version).unwrap())
+    }
+
+    /// Nesting at the parser's guard is checked even when the caller's
+    /// thread has a small stack: the checks run on their own large-stack
+    /// thread (the RAPID fuzzer, M1-a2b, found lowering overflowing on such
+    /// input; the checker recurses the same way).
+    #[test]
+    fn checking_deep_nesting_needs_no_caller_stack() {
+        let depth = crate::parser::MAX_NESTING_DEPTH;
+        let source = format!(
+            "MODULE m\nPROC main()\n{}x := (({}1{}));{}\nENDPROC\nENDMODULE\n",
+            "WHILE TRUE DO\n".repeat(depth / 2),
+            "(".repeat(depth / 2 - 4),
+            ")".repeat(depth / 2 - 4),
+            "\nENDWHILE".repeat(depth / 2)
+        );
+        let parsed = parse_module(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let module = parsed.module.expect("module");
+        let rw6 = Target::parse("6.10.01").unwrap();
+        // The tree goes back out, so it is dropped on the test's own thread.
+        let (union, target, _module) = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                (
+                    check_module(&module),
+                    check_module_for(&module, &rw6),
+                    module,
+                )
+            })
+            .unwrap()
+            .join()
+            .expect("checking on a 256 KiB thread");
+        assert_eq!(union, Vec::new());
+        assert_eq!(target, Vec::new());
     }
 
     #[test]

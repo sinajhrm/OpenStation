@@ -6,6 +6,9 @@
 - `invalid/`: one dedicated negative case per invalid construct. Each names
   the error it was written for in `! expect: <text>` lines, which a
   diagnostic of the first failing stage (parse, check, lower) must contain.
+- `fuzz/`: inputs the RAPID fuzzer found breaking an invariant, kept as
+  regressions once fixed (`fuzz/README.md`). They are neither valid nor
+  invalid RAPID and are not read by the tests below.
 
 Every file, valid or invalid, also takes part in two whole-corpus tests:
 

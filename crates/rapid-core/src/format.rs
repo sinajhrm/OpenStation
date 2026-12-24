@@ -14,7 +14,7 @@
 //! spaces inside brackets; runs of blank lines collapse to one; no line
 //! wrapping (long aggregates stay on one line).
 
-use crate::lexer::{self, Kw, ReservedWords, Token, TokenKind};
+use crate::lexer::{self, Kw, LexErrorKind, ReservedWords, Token, TokenKind};
 use crate::target::Target;
 
 /// One indent level.
@@ -175,6 +175,21 @@ fn ends_value(kind: TokenKind) -> bool {
             | TokenKind::RBracket
             | TokenKind::RBrace
             | TokenKind::Keyword(Kw::True | Kw::False)
+    )
+}
+
+/// A number, or a lexical error the number scanner produced: the tokens a
+/// dot next to them could merge with on re-lexing.
+fn number_like(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Number
+            | TokenKind::Error(
+                LexErrorKind::MalformedNumber
+                    | LexErrorKind::BadRadixDigits
+                    | LexErrorKind::NumberRunsIntoName
+                    | LexErrorKind::NumberOutOfRange
+            )
     )
 }
 
@@ -355,16 +370,17 @@ impl Printer {
             return false;
         };
 
-        // Merge guards: `1 . 5` must not become `1.5` (one number token) on
-        // re-lexing, so dots keep their distance from number neighbours.
-        // Valid RAPID never separates a component-access dot from a number.
-        if matches!(kind, T::Dot) && matches!(prev, T::Number) {
+        // Merge guards: `1 . 5` must not become `1.5`, nor `p. 2` become
+        // `p.2` (a name and the number `.2`), on re-lexing, so dots keep
+        // their distance from number neighbours on both sides. Valid RAPID
+        // never puts a number next to a component-access dot. A broken
+        // number (`2P`, `1.5E+`) counts as a number: `p. 2P` must not
+        // become `p.2P`, the name `p` and the broken number `.2P`. (Both
+        // cases were found by the RAPID fuzzer, M1-a2b.)
+        if matches!(kind, T::Dot) && number_like(prev) {
             return true;
         }
-        if matches!(kind, T::Number)
-            && matches!(prev, T::Dot)
-            && matches!(self.recent[1], Some(T::Number))
-        {
+        if number_like(kind) && matches!(prev, T::Dot) {
             return true;
         }
         // Always tight after these (`?` only occurs in conditional
@@ -440,6 +456,10 @@ impl Printer {
                     self.newline_pending = true;
                 }
             }
+            // An unterminated string ran to the end of its line: whatever
+            // followed on the next line must stay there, or re-lexing would
+            // read it into the string (found by the RAPID fuzzer, M1-a2b).
+            T::Error(LexErrorKind::UnterminatedString) => self.newline_pending = true,
             T::Colon => {
                 if self.delim_depth == 0 {
                     // CASE/DEFAULT bodies indent; labels do not.
@@ -563,6 +583,59 @@ mod tests {
         // Non-trivia bytes survive verbatim.
         assert!(out.contains("@"));
         assert!(out.contains("\"unterminated"));
+    }
+
+    /// A dot never touches a number: `p.2` would re-lex as the name `p` and
+    /// the number `.2`, changing the tokens (found by the RAPID fuzzer,
+    /// regression file `tests/corpus/fuzz/dot-before-number.mod`).
+    #[test]
+    fn a_dot_keeps_its_distance_from_numbers() {
+        for (src, want) in [
+            ("p. 2", "p. 2\n"),
+            ("p .2", "p .2\n"),
+            ("1 . 5", "1 . 5\n"),
+            ("x.y", "x.y\n"),
+            // Broken numbers too (`tests/corpus/fuzz/dot-before-broken-number.mod`).
+            ("p. 2P", "p. 2P\n"),
+            ("p. 1.5E+", "p. 1.5E+\n"),
+            ("2P .x", "2P .x\n"),
+        ] {
+            let once = format_source(src);
+            assert_eq!(once, want, "{src:?}");
+            let kinds = |s: &str| {
+                lexer::lex(s)
+                    .into_iter()
+                    .filter(|t| !t.kind.is_trivia())
+                    .map(|t| t.kind)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(kinds(&once), kinds(src), "{src:?} re-lexes differently");
+            assert_eq!(format_source(&once), once, "{src:?} is not a fixpoint");
+        }
+    }
+
+    /// What follows an unterminated string on the next line stays on its
+    /// own line: joined, it would re-lex as part of the string (found by
+    /// the RAPID fuzzer, regression file
+    /// `tests/corpus/fuzz/unterminated-string-next-line.mod`).
+    #[test]
+    fn an_unterminated_string_keeps_its_line_end() {
+        let src = "MODULE m\nPROC p()\nTPWrite \"open;\nRAISE;\nENDPROC\nENDMODULE\n";
+        let once = format_source(src);
+        assert_eq!(
+            once,
+            "MODULE m\n    PROC p()\n        TPWrite \"open;\n        RAISE;\n    ENDPROC\nENDMODULE\n",
+            "{src:?}"
+        );
+        let kinds = |s: &str| {
+            lexer::lex(s)
+                .into_iter()
+                .filter(|t| !t.kind.is_trivia())
+                .map(|t| t.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&once), kinds(src), "re-lexes differently");
+        assert_eq!(format_source(&once), once, "not a fixpoint");
     }
 
     #[test]

@@ -33,8 +33,25 @@ pub struct LowerOutcome {
 
 /// Lower a parsed module to IR. Total: never panics on any AST, including
 /// recovered ones (those are refused with diagnostics, not silently dropped).
+///
+/// Runs on a thread with a large stack (`crate::stack`): lowering recurses
+/// once per level of nesting, and the parser lets through more levels than
+/// a default thread stack holds in an unoptimised build.
 #[must_use]
 pub fn lower_module(module: &Module) -> LowerOutcome {
+    crate::stack::on_big_stack("rapid-lower", || lower_here(module)).unwrap_or_else(|| {
+        LowerOutcome {
+            module: None,
+            diagnostics: vec![Diagnostic::error(
+                Span { start: 0, end: 0 },
+                "internal lowering error: lowering stopped on this file — please report it as \
+                 an OpenStation bug",
+            )],
+        }
+    })
+}
+
+fn lower_here(module: &Module) -> LowerOutcome {
     let mut lowerer = Lowerer::new(module);
     let lowered = lowerer.module();
     let ok = lowerer.diags.iter().all(|d| d.severity != Severity::Error);
@@ -1534,6 +1551,32 @@ mod tests {
             }
         }
         assert_eq!(checked, 10);
+    }
+
+    /// Nesting at the parser's guard lowers even when the caller's thread
+    /// has a small stack: lowering runs on its own large-stack thread. Found
+    /// by the RAPID fuzzer (M1-a2b): 500 nested IF blocks overflowed a 2 MiB
+    /// thread in a debug build (regression file
+    /// `tests/corpus/fuzz/nested-if-500.mod`).
+    #[test]
+    fn lowering_deep_nesting_needs_no_caller_stack() {
+        let depth = crate::parser::MAX_NESTING_DEPTH;
+        let source = format!(
+            "MODULE m\nPROC main()\n{}x := 1;{}\nENDPROC\nENDMODULE\n",
+            "IF TRUE THEN\n".repeat(depth),
+            "\nENDIF".repeat(depth)
+        );
+        let module = parse_module(&source).module.expect("module");
+        // The tree goes back out, so it is dropped on the test's own thread.
+        let (outcome, _module) = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || (lower_module(&module), module))
+            .unwrap()
+            .join()
+            .expect("lowering on a 256 KiB thread");
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let ir = outcome.module.expect("lowered module");
+        assert!(program_ir::validate::validate(&ir).is_empty());
     }
 
     /// Parse (asserting success), then lower.

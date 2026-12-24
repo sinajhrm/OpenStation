@@ -30,8 +30,12 @@ use rapid_core::lower::lower_module;
 use rapid_core::target::Target;
 
 /// Messages that only a bug in OpenStation produces (`parser.rs`,
-/// `lower.rs`). No input may ever show one.
-const INTERNAL_ERRORS: &[&str] = &["internal parser failure", "internal lowering error"];
+/// `check.rs`, `lower.rs`). No input may ever show one.
+const INTERNAL_ERRORS: &[&str] = &[
+    "internal parser failure",
+    "internal checker failure",
+    "internal lowering error",
+];
 
 /// The diagnostics of every stage, in stage order and, within a stage, in
 /// source order.
