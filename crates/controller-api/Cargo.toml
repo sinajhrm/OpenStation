@@ -1,0 +1,15 @@
+[package]
+name = "controller-api"
+description = "The controller services trait (RobotController) and its vocabulary, shared by the virtual controller and the real-controller client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Standard library only, on purpose (decision D1): the virtual controller and
+# the real-controller client both implement this trait, so it must drag
+# neither the interpreter nor the network code into the other.
+[dependencies]
+
+[lints]
+workspace = true
