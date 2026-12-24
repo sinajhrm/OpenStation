@@ -1676,6 +1676,8 @@ impl OpenStationApp {
                         summary,
                         failed: *failed,
                     },
+                    md,
+                    &mut md_act,
                 ),
             };
             if left_out {

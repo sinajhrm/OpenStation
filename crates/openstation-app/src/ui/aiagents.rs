@@ -46,43 +46,67 @@ impl AgentRow<'_> {
 }
 
 /// A subagent's row in the transcript at place `i`: one line until opened,
-/// then its tool calls; its answer under it once it came.
-pub(super) fn agent_row(ui: &mut egui::Ui, i: usize, row: &AgentRow<'_>) -> egui::Response {
+/// then its tool calls; its answer under it once it came, as Markdown like
+/// the chat's own answers (`md`; a click on its Copy or Open in Code tab
+/// goes to `act`).
+pub(super) fn agent_row(
+    ui: &mut egui::Ui,
+    i: usize,
+    row: &AgentRow<'_>,
+    md: &mut super::markdown::MdView,
+    act: &mut Option<super::markdown::MdAct>,
+) -> egui::Response {
     let v = ui.visuals().clone();
     ui.vertical(|ui| {
         let title = fill(
             tw(W::AssistAgentRow),
             &[row.kind, &crate::assistant::short(row.task, 120)],
         );
+        let color = if row.failed {
+            v.error_fg_color
+        } else {
+            v.text_color()
+        };
+        let id = ui.make_persistent_id(("assistant_agent", i));
+        let mut state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        // The header on one line: the arrow, a spinner while it works and the
+        // title cut with "…" to the panel's width (a long task must never
+        // make the panel wider than its dock; the whole title is in the
+        // hover text). Its tool calls open under it, not beside it.
         let header = ui
             .horizontal(|ui| {
+                state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
                 if row.running() {
                     ui.add(egui::Spinner::new().size(11.0));
                 }
-                let color = if row.failed {
-                    v.error_fg_color
-                } else {
-                    v.text_color()
-                };
-                egui::CollapsingHeader::new(egui::RichText::new(title).small().color(color))
-                    .id_salt(("assistant_agent", i))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(fill(
-                                tw(W::AssistAgentSteps),
-                                &[&row.steps.len().to_string()],
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                        for s in row.steps {
-                            ui.label(egui::RichText::new(s.as_str()).monospace().small().weak());
-                        }
-                    })
-                    .header_response
+                ui.add(
+                    egui::Label::new(egui::RichText::new(title.as_str()).small().color(color))
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                )
             })
-            .inner
-            .on_hover_text(tw(W::AssistAgentTip));
+            .inner;
+        if header.clicked() {
+            state.toggle(ui);
+        }
+        let header = header.on_hover_text(format!("{title}\n{}", tw(W::AssistAgentTip)));
+        state.show_body_indented(&header, ui, |ui| {
+            ui.label(
+                egui::RichText::new(fill(
+                    tw(W::AssistAgentSteps),
+                    &[&row.steps.len().to_string()],
+                ))
+                .small()
+                .weak(),
+            );
+            for s in row.steps {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(s.as_str()).monospace().small().weak())
+                        .truncate(),
+                );
+            }
+        });
         if row.running() {
             ui.label(
                 egui::RichText::new(tw(W::AssistAgentRunning))
@@ -99,8 +123,8 @@ pub(super) fn agent_row(ui: &mut egui::Ui, i: usize, row: &AgentRow<'_>) -> egui
                 )
                 .wrap(),
             );
-        } else {
-            ui.add(egui::Label::new(egui::RichText::new(row.summary).small()).wrap());
+        } else if let Some(a) = md.show(ui, row.summary) {
+            *act = Some(a);
         }
         header
     })

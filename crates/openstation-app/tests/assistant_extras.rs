@@ -1128,6 +1128,44 @@ fn sc_m8_07_two_subagents_in_one_turn_summarize_on_copies() {
 /// with its answer, and the chat going on; `ai.agent.run` asks one in the
 /// chat, a third row with its answer.
 #[test]
+fn a_subagent_row_stays_inside_a_narrow_assistant_panel() {
+    // A subagent's row never makes the Assistant panel wider than its dock:
+    // its title is one line cut with "…" to the panel's width (the
+    // `aiagents` scene once drew the panel's content past its left edge).
+    use openstation_app::ui::{Startup, testkit::Headless};
+    let mut h = Headless::new(Startup::default());
+    h.set_right_dock_width(320.0);
+    h.frames(3);
+    h.start_agents_demo();
+    for _ in 0..1500 {
+        h.frames(1);
+        let rows = h.agent_rows();
+        if rows.len() == 2
+            && rows.iter().all(|r| !r.contains("working on a copy"))
+            && !h.assistant_settling()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.frames(3);
+    let rows = h.agent_rows();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        let title = row.split(" | ").next().unwrap();
+        let rects = h.text_rects(title);
+        assert!(!rects.is_empty(), "{title:?} not drawn");
+        for r in rects {
+            assert!(
+                r.width() <= 320.0,
+                "{title:?} drawn {} wide in a 320-point dock",
+                r.width()
+            );
+        }
+    }
+}
+
+#[test]
 fn sc_m8_07_the_window_shows_two_subagent_rows() {
     use openstation_app::ui::{Startup, testkit::Headless};
     let mut h = Headless::new(Startup::default());
