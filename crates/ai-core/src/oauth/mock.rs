@@ -6,9 +6,12 @@
 //!
 //! - [`MockAuth`]: an authorization server with the routes the flows need
 //!   so far: the published settings at both well-known addresses (OpenID
-//!   Connect Discovery §4 and RFC 8414 §3), `GET /authorize` and the
-//!   `authorization_code` grant on `POST /token`. It checks what a real
-//!   server checks (RFC 7636 §4.6: `BASE64URL-ENCODE(SHA256(ASCII(
+//!   Connect Discovery §4 and RFC 8414 §3), `GET /authorize`, the
+//!   `authorization_code` grant on `POST /token`, and the sign-in with a
+//!   code: `POST /device` (RFC 8628 §3.1-3.2) and the device-code grant on
+//!   `POST /token` (§3.4-3.5), which answers `authorization_pending` and
+//!   `slow_down` as often as it is told to. It checks what a real server
+//!   checks (RFC 7636 §4.6: `BASE64URL-ENCODE(SHA256(ASCII(
 //!   code_verifier))) == code_challenge`; RFC 6749 §4.1.3: the same
 //!   `redirect_uri`; RFC 8252 §8.5: no client secret from a native app)
 //!   and can be told to misbehave ([`MockFail`]).
@@ -23,6 +26,7 @@
 
 use super::browser::{Opener, check_url};
 use super::discovery::on_this_computer;
+use super::flow::DEVICE_GRANT;
 use super::http1;
 use super::random;
 use crate::crypto::{b64url_encode, sha256};
@@ -63,6 +67,18 @@ pub struct MockConfig {
     pub scope_in_response: bool,
     /// The account's email in the identity token.
     pub account: String,
+    /// A sign-in with a code: how many polls (counted from 0, by device
+    /// code) answer `authorization_pending` before the tokens come. A poll
+    /// that answers `slow_down` counts among them.
+    pub device_pending: u32,
+    /// A sign-in with a code: the numbers of the polls (from 0) that answer
+    /// `slow_down` instead; none by default.
+    pub device_slow_down_on: Vec<u32>,
+    /// A sign-in with a code: the codes' lifetime (`expires_in`, seconds).
+    pub device_expires_in: u64,
+    /// A sign-in with a code: the answer carries `verification_uri_complete`
+    /// (Microsoft Entra ID's does not).
+    pub device_complete: bool,
     /// How it misbehaves, if it does.
     pub fail: Option<MockFail>,
 }
@@ -79,10 +95,17 @@ impl Default for MockConfig {
             list_pkce_methods: true,
             scope_in_response: false,
             account: "test@example.invalid".to_owned(),
+            device_pending: 0,
+            device_slow_down_on: Vec::new(),
+            device_expires_in: 900,
+            device_complete: true,
             fail: None,
         }
     }
 }
+
+/// The code a user types in a sign-in with a code on the mock server.
+pub const MOCK_USER_CODE: &str = "WDJB-MJHT";
 
 /// One way for the mock server to misbehave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +135,16 @@ pub enum MockFail {
     NoS256,
     /// The sign-in page waits this long before it sends the browser back.
     SlowCallback(Duration),
+    /// A device-code poll answers `expired_token`.
+    DeviceExpired,
+    /// A device-code poll answers `access_denied`.
+    DeviceDenied,
+    /// A device-code poll answers `authorization_declined` (Microsoft Entra
+    /// ID's word for a refusal).
+    DeviceDeclined,
+    /// A device-code poll answers `bad_verification_code` (Microsoft Entra
+    /// ID's; a code the flow does not know).
+    DeviceBadCode,
 }
 
 /// The client id the answer to the browser carries with
@@ -131,6 +164,8 @@ pub struct Seen {
     pub form: Vec<(String, String)>,
     /// The headers, as sent.
     pub headers: Vec<(String, String)>,
+    /// When the whole request had arrived.
+    pub at: Instant,
 }
 
 impl Seen {
@@ -157,6 +192,17 @@ struct Grant {
     used: bool,
 }
 
+/// A device code handed out by `/device`, waiting for its polls.
+#[derive(Debug)]
+struct DeviceGrant {
+    client_id: String,
+    scope: String,
+    /// Polls answered so far.
+    polls: u32,
+    /// The tokens were given: the code is spent.
+    done: bool,
+}
+
 /// What the server thread and the test share.
 #[derive(Debug)]
 struct Shared {
@@ -164,6 +210,7 @@ struct Shared {
     base: String,
     seen: Mutex<Vec<Seen>>,
     grants: Mutex<HashMap<String, Grant>>,
+    devices: Mutex<HashMap<String, DeviceGrant>>,
     stop: AtomicBool,
 }
 
@@ -209,6 +256,7 @@ impl MockAuth {
             base: base.clone(),
             seen: Mutex::new(Vec::new()),
             grants: Mutex::new(HashMap::new()),
+            devices: Mutex::new(HashMap::new()),
             stop: AtomicBool::new(false),
         });
         let server = Arc::clone(&shared);
@@ -306,6 +354,7 @@ impl Shared {
                 Vec::new()
             },
             headers: head.headers.clone(),
+            at: Instant::now(),
         };
         lock(&self.seen).push(seen.clone());
         let reply = self.route(&seen);
@@ -324,6 +373,7 @@ impl Shared {
             }
             ("GET", p) if p == rfc8414 => json_reply(200, &self.settings()),
             ("GET", "/authorize") => self.authorize(r),
+            ("POST", "/device") => self.device(r),
             ("POST", "/token") => self.token(r),
             _ => http1::response(404, &[("Content-Type", "text/plain")], b"not found"),
         }
@@ -340,8 +390,13 @@ impl Shared {
             "issuer": issuer,
             "authorization_endpoint": format!("{}/authorize", self.base),
             "token_endpoint": format!("{}/token", self.base),
+            "device_authorization_endpoint": format!("{}/device", self.base),
             "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "grant_types_supported": [
+                "authorization_code",
+                "refresh_token",
+                DEVICE_GRANT
+            ],
             "token_endpoint_auth_methods_supported": ["none"],
             "authorization_response_iss_parameter_supported": self.config.iss_param,
         });
@@ -431,30 +486,114 @@ impl Shared {
         http1::response(302, &[("Location", &location)], b"")
     }
 
+    /// `POST /device`: hand out a device code and a user code (RFC 8628
+    /// §3.1-3.2).
+    fn device(&self, r: &Seen) -> Vec<u8> {
+        if r.param("client_secret").is_some() {
+            return error_reply(401, "invalid_client", "A native app sends no client secret");
+        }
+        let client_id = r.param("client_id").unwrap_or_default();
+        if !self.knows_client(client_id) {
+            return error_reply(401, "invalid_client", "Unknown client_id");
+        }
+        let device_code = format!("mock-dc-{}", random::token(24).unwrap_or_default());
+        lock(&self.devices).insert(
+            device_code.clone(),
+            DeviceGrant {
+                client_id: client_id.to_owned(),
+                scope: r.param("scope").unwrap_or_default().to_owned(),
+                polls: 0,
+                done: false,
+            },
+        );
+        let page = format!("{}/device-page", self.base);
+        let mut answer = json!({
+            "device_code": device_code,
+            "user_code": MOCK_USER_CODE,
+            "verification_uri": page,
+            "expires_in": self.config.device_expires_in,
+            "interval": 0,
+            "message": format!("To sign in, open {page} and enter the code {MOCK_USER_CODE}."),
+        });
+        if self.config.device_complete {
+            answer["verification_uri_complete"] =
+                json!(format!("{page}?user_code={MOCK_USER_CODE}"));
+        }
+        json_reply(200, &answer)
+    }
+
     /// `POST /token`.
     fn token(&self, r: &Seen) -> Vec<u8> {
-        let error = |status, code: &str, description: &str| {
-            json_reply(
-                status,
-                &json!({"error": code, "error_description": description}),
-            )
-        };
         if self.fails(MockFail::Server500) {
-            return error(500, "server_error", "The mock server fails on purpose");
-        }
-        match r.param("grant_type") {
-            Some("authorization_code") => {}
-            _ => {
-                return error(
-                    400,
-                    "unsupported_grant_type",
-                    "Only authorization_code is served",
-                );
-            }
+            return error_reply(500, "server_error", "The mock server fails on purpose");
         }
         if r.param("client_secret").is_some() {
-            return error(401, "invalid_client", "A native app sends no client secret");
+            return error_reply(401, "invalid_client", "A native app sends no client secret");
         }
+        match r.param("grant_type") {
+            Some("authorization_code") => self.exchange_code(r),
+            Some(DEVICE_GRANT) => self.poll_device(r),
+            _ => error_reply(
+                400,
+                "unsupported_grant_type",
+                "Only authorization_code and the device code are served",
+            ),
+        }
+    }
+
+    /// The device-code grant on `/token` (RFC 8628 §3.4-3.5): pending,
+    /// slowing down or failing as configured, then the tokens once.
+    fn poll_device(&self, r: &Seen) -> Vec<u8> {
+        let p = |name| r.param(name).unwrap_or_default();
+        let mut devices = lock(&self.devices);
+        let Some(grant) = devices.get_mut(p("device_code")) else {
+            return error_reply(400, "invalid_grant", "Unknown device code");
+        };
+        if grant.done {
+            return error_reply(400, "invalid_grant", "The device code was used before");
+        }
+        if p("client_id") != grant.client_id {
+            return error_reply(
+                400,
+                "invalid_grant",
+                "The device code was issued to another client",
+            );
+        }
+        let number = grant.polls;
+        grant.polls = grant.polls.saturating_add(1);
+        for (fail, code, description) in [
+            (MockFail::DeviceExpired, "expired_token", "The code ran out"),
+            (MockFail::DeviceDenied, "access_denied", "The user declined"),
+            (
+                MockFail::DeviceDeclined,
+                "authorization_declined",
+                "The user declined",
+            ),
+            (
+                MockFail::DeviceBadCode,
+                "bad_verification_code",
+                "The code is not known",
+            ),
+        ] {
+            if self.fails(fail) {
+                return error_reply(400, code, description);
+            }
+        }
+        if self.config.device_slow_down_on.contains(&number) {
+            return error_reply(400, "slow_down", "Poll less often");
+        }
+        if number < self.config.device_pending {
+            return error_reply(400, "authorization_pending", "The user has not finished");
+        }
+        grant.done = true;
+        let (client_id, scope) = (grant.client_id.clone(), grant.scope.clone());
+        drop(devices);
+        json_reply(200, &self.issue(&client_id, &scope, None))
+    }
+
+    /// The `authorization_code` grant on `/token`.
+    fn exchange_code(&self, r: &Seen) -> Vec<u8> {
+        let error = error_reply;
         if self.fails(MockFail::InvalidGrantExchange) {
             return error(400, "invalid_grant", "The code is no longer valid");
         }
@@ -490,6 +629,16 @@ impl Shared {
             // invalid, missing, unknown, or malformed."
             return error(400, "invalid_target", "resource does not match");
         }
+        json_reply(
+            200,
+            &self.issue(client_id, &grant.scope, grant.nonce.as_deref()),
+        )
+    }
+
+    /// A token answer for `client_id`: random access and refresh tokens,
+    /// and an unsigned identity token when `scope` holds `openid` (with
+    /// `nonce` when one was sent).
+    fn issue(&self, client_id: &str, scope: &str, nonce: Option<&str>) -> Value {
         let now = unix_now();
         let mut answer = json!({
             "access_token": format!("mock-at-{}", random::token(24).unwrap_or_default()),
@@ -497,7 +646,7 @@ impl Shared {
             "expires_in": self.config.access_ttl,
             "refresh_token": format!("mock-rt-{}", random::token(24).unwrap_or_default()),
         });
-        if grant.scope.split(' ').any(|s| s == "openid") {
+        if scope.split(' ').any(|s| s == "openid") {
             let mut claims = json!({
                 "iss": self.issuer(),
                 "sub": "mock-user-1",
@@ -506,16 +655,24 @@ impl Shared {
                 "exp": now + self.config.access_ttl,
                 "email": self.config.account,
             });
-            if let Some(nonce) = &grant.nonce {
+            if let Some(nonce) = nonce {
                 claims["nonce"] = json!(nonce);
             }
             answer["id_token"] = json!(unsigned_jwt(&claims));
         }
         if self.config.scope_in_response {
-            answer["scope"] = json!(grant.scope);
+            answer["scope"] = json!(scope);
         }
-        json_reply(200, &answer)
+        answer
     }
+}
+
+/// An error answer of a token or device endpoint (RFC 6749 §5.2).
+fn error_reply(status: u16, code: &str, description: &str) -> Vec<u8> {
+    json_reply(
+        status,
+        &json!({"error": code, "error_description": description}),
+    )
 }
 
 /// An unsigned JWT (`alg` none, an empty signature) with these claims.

@@ -56,7 +56,7 @@ impl std::fmt::Debug for TokenSet {
 }
 
 /// A member that is text and not empty.
-fn text<'a>(v: &'a Value, name: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(v: &'a Value, name: &str) -> Option<&'a str> {
     v.get(name)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -65,7 +65,7 @@ fn text<'a>(v: &'a Value, name: &str) -> Option<&'a str> {
 /// A member that is a whole number of seconds: a JSON number, or the same
 /// written as text. Reading the text form is this code's own leniency (the
 /// RFC's example writes a number); a negative or broken value is `None`.
-fn seconds(v: &Value, name: &str) -> Option<u64> {
+pub(crate) fn seconds(v: &Value, name: &str) -> Option<u64> {
     match v.get(name)? {
         Value::Number(n) => n.as_u64().or_else(|| {
             n.as_f64()

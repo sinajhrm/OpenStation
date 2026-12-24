@@ -1,19 +1,23 @@
 //! The browser sign-in (authorization code with PKCE and a loopback
-//! redirect) against the mock sign-in server on this computer: the plain
-//! transport stands in for HTTPS and the browser stand-in for the browser.
-//! No internet, no real browser, no credential store.
+//! redirect) and the sign-in with a code (RFC 8628) against the mock
+//! sign-in server on this computer: the plain transport stands in for
+//! HTTPS and the browser stand-in for the browser. No internet, no real
+//! browser, no credential store, and no test waits for whole seconds: the
+//! mock asks for no wait between polls and the tests shorten the slow-down
+//! step to milliseconds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ai_core::KeyPlace;
 use ai_core::http::{self, Transport};
 use ai_core::oauth::discovery;
+use ai_core::oauth::flow::DEVICE_GRANT;
 use ai_core::oauth::mock::{
-    MockAuth, MockBrowser, MockConfig, MockFail, OTHER_CLIENT_ID, PlainHttp, Seen,
+    MOCK_USER_CODE, MockAuth, MockBrowser, MockConfig, MockFail, OTHER_CLIENT_ID, PlainHttp, Seen,
 };
 use ai_core::oauth::{
-    BrowserOpts, Ctx, Endpoints, LoopHost, OAuth, OAuthError, Opener, Pages, Profile, Redirect,
-    SignedIn, Step, SystemBrowser, sign_in_browser,
+    BrowserOpts, Ctx, DeviceOpts, Endpoints, LoopHost, OAuth, OAuthError, Opener, Pages, Profile,
+    Redirect, SignedIn, Step, SystemBrowser, device_wait, sign_in_browser, sign_in_device,
 };
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -809,4 +813,384 @@ fn auth_code_through_system_transport() {
     assert!(rec.tokens.unwrap().access_token.starts_with("mock-at-"));
     assert_eq!(rec.account.as_deref(), Some("test@example.invalid"));
     assert_eq!(requests_to(&mock, "/token").len(), 1);
+}
+
+// The sign-in with a code (RFC 8628).
+
+/// A Microsoft Entra ID provider whose endpoints are the mock's, given one
+/// by one, with the sign-in with a code offered.
+fn entra_device(mock: &MockAuth) -> OAuth {
+    OAuth {
+        profile: Profile::Entra {
+            tenant: "organizations".to_owned(),
+        },
+        endpoints: Endpoints::Fixed {
+            authorize: format!("{}/authorize", mock.base),
+            token: format!("{}/token", mock.base),
+            device: Some(format!("{}/device", mock.base)),
+            revoke: None,
+            issuer: Some(mock.issuer()),
+            jwks: None,
+            iss_param: false,
+        },
+        redirect: Redirect {
+            host: LoopHost::Localhost,
+            path: String::new(),
+            preferred_port: 0,
+        },
+        device: true,
+        ..oidc(mock)
+    }
+}
+
+/// Run a sign-in with a code.
+fn device_run(o: &OAuth, opts: &DeviceOpts, cancel: &AtomicBool) -> Run {
+    let mut steps = Vec::new();
+    let cx = Ctx {
+        transport: &PlainHttp,
+        now: unix_now(),
+        cancel,
+    };
+    let result = sign_in_device(&cx, o, opts, &mut |s| steps.push(s));
+    Run { result, steps }
+}
+
+/// The device-code polls the mock received.
+fn polls(mock: &MockAuth) -> Vec<Seen> {
+    requests_to(mock, "/token")
+        .into_iter()
+        .filter(|s| s.param("grant_type") == Some(DEVICE_GRANT))
+        .collect()
+}
+
+#[test]
+fn device_pending_then_tokens() {
+    let mock = MockAuth::start(MockConfig {
+        device_pending: 2,
+        ..MockConfig::default()
+    })
+    .unwrap();
+    // Settings read from the issuer: the device endpoint comes from them.
+    let o = oidc(&mock);
+    let run = device_run(&o, &DeviceOpts::default(), &AtomicBool::new(false));
+    let rec = record(&run);
+    let tokens = rec.tokens.as_ref().unwrap();
+    assert!(tokens.access_token.starts_with("mock-at-"));
+    assert!(tokens.refresh_token.is_some());
+    assert_eq!(rec.account.as_deref(), Some("test@example.invalid"));
+    assert_eq!(rec.subject.as_deref(), Some("mock-user-1"));
+
+    // What was asked for: the client and the scope, no secret, no PKCE.
+    let asked = requests_to(&mock, "/device");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        asked[0].form,
+        [
+            ("client_id".to_owned(), "openstation-test".to_owned()),
+            ("scope".to_owned(), "openid offline_access".to_owned()),
+        ]
+    );
+    // Two answers `authorization_pending`, then the tokens: three polls,
+    // each with the grant type, the same device code and the client.
+    let polled = polls(&mock);
+    assert_eq!(polled.len(), 3);
+    let code = polled[0].param("device_code").unwrap();
+    assert!(code.starts_with("mock-dc-"));
+    for p in &polled {
+        assert_eq!(p.param("device_code"), Some(code));
+        assert_eq!(p.param("client_id"), Some("openstation-test"));
+        assert!(p.param("client_secret").is_none());
+        assert_eq!(p.form.len(), 3, "{:?}", p.form);
+    }
+    // No browser and no code exchange.
+    assert!(requests_to(&mock, "/authorize").is_empty());
+
+    // The steps: settings, the code to show once, then the countdown.
+    assert_eq!(run.steps.first(), Some(&Step::Discovering));
+    let page = format!("{}/device-page", mock.base);
+    let shown: Vec<&Step> = run
+        .steps
+        .iter()
+        .filter(|s| matches!(s, Step::Device { .. }))
+        .collect();
+    assert_eq!(
+        shown,
+        [&Step::Device {
+            user_code: MOCK_USER_CODE.to_owned(),
+            verification_uri: page.clone(),
+            complete: Some(format!("{page}?user_code={MOCK_USER_CODE}")),
+            message: Some(format!(
+                "To sign in, open {page} and enter the code {MOCK_USER_CODE}."
+            )),
+            expires_in: 900,
+        }]
+    );
+    let device_at = run
+        .steps
+        .iter()
+        .position(|s| matches!(s, Step::Device { .. }))
+        .unwrap();
+    assert!(
+        run.steps[device_at + 1..]
+            .iter()
+            .all(|s| matches!(s, Step::Polling { left_s } if *left_s <= 900))
+    );
+    assert!(run.steps.len() > device_at + 1, "{:?}", run.steps);
+}
+
+#[test]
+fn device_slow_down_adds_step() {
+    // The gap between two polls the mock saw: at least the wait the flow
+    // paused for before the later one (it pauses after the earlier answer).
+    let gap = |at: &[Instant], later: usize| at[later].duration_since(at[later - 1]);
+    let step = Duration::from_millis(60);
+
+    // A wait to start from (the mock asks for interval 0, so the shortest
+    // wait sets it): after `slow_down` every later wait is that wait plus
+    // the step ("increased by 5 seconds for this and all subsequent
+    // requests"), not the step alone.
+    let start = Duration::from_millis(60);
+    let mock = MockAuth::start(MockConfig {
+        device_pending: 3,
+        device_slow_down_on: vec![1],
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let opts = DeviceOpts {
+        slow_down_step: step,
+        min_interval: start,
+    };
+    let run = device_run(&entra_device(&mock), &opts, &AtomicBool::new(false));
+    assert!(record(&run).tokens.is_some());
+    // Poll 0 pending, 1 slow_down, 2 pending, 3 the tokens.
+    let at: Vec<Instant> = polls(&mock).iter().map(|s| s.at).collect();
+    assert_eq!(at.len(), 4);
+    assert!(gap(&at, 1) >= start, "gap before poll 1: {:?}", gap(&at, 1));
+    for later in [2, 3] {
+        let g = gap(&at, later);
+        assert!(g >= start + step, "gap before poll {later}: {g:?}");
+    }
+
+    // Two `slow_down` answers add up: from no wait to one step, then two.
+    let mock = MockAuth::start(MockConfig {
+        device_pending: 3,
+        device_slow_down_on: vec![0, 1],
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let opts = DeviceOpts {
+        slow_down_step: step,
+        min_interval: Duration::ZERO,
+    };
+    let run = device_run(&entra_device(&mock), &opts, &AtomicBool::new(false));
+    assert!(record(&run).tokens.is_some());
+    // Poll 0 slow_down, 1 slow_down, 2 pending, 3 the tokens.
+    let at: Vec<Instant> = polls(&mock).iter().map(|s| s.at).collect();
+    assert_eq!(at.len(), 4);
+    assert!(gap(&at, 1) >= step, "gap before poll 1: {:?}", gap(&at, 1));
+    for later in [2, 3] {
+        let g = gap(&at, later);
+        assert!(g >= step * 2, "gap before poll {later}: {g:?}");
+    }
+}
+
+#[test]
+fn device_default_interval_is_5s_when_absent() {
+    // RFC 8628 §3.2: "If no value is provided, clients MUST use 5 as the
+    // default." Computed, not slept.
+    let default = DeviceOpts::default();
+    assert_eq!(device_wait(None, &default), Duration::from_secs(5));
+    assert_eq!(device_wait(Some(9), &default), Duration::from_secs(9));
+    // §3.5: `slow_down` adds 5 seconds.
+    assert_eq!(default.slow_down_step, Duration::from_secs(5));
+}
+
+#[test]
+fn device_expired() {
+    // The server says the code ran out: stop at the first poll.
+    let mock = MockAuth::start(MockConfig {
+        device_pending: 5,
+        fail: Some(MockFail::DeviceExpired),
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let run = device_run(
+        &entra_device(&mock),
+        &DeviceOpts::default(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!(run.result.unwrap_err(), OAuthError::Expired);
+    assert_eq!(polls(&mock).len(), 1);
+
+    // The code's lifetime is over before the first poll (`expires_in`
+    // 0): expired, without a poll.
+    let mock = MockAuth::start(MockConfig {
+        device_expires_in: 0,
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let run = device_run(
+        &entra_device(&mock),
+        &DeviceOpts::default(),
+        &AtomicBool::new(false),
+    );
+    let e = run.result.unwrap_err();
+    assert_eq!(e, OAuthError::Expired);
+    assert!(polls(&mock).is_empty());
+    assert!(
+        e.what_to_do("work", &entra_device(&mock))
+            .contains("ai.provider.signin id=work")
+    );
+}
+
+#[test]
+fn device_denied_and_entra_declined() {
+    // RFC 8628's `access_denied` on a generic server, Microsoft Entra ID's
+    // `authorization_declined` on an Entra provider.
+    for (fail, entra) in [
+        (MockFail::DeviceDenied, false),
+        (MockFail::DeviceDeclined, true),
+    ] {
+        let mock = MockAuth::start(MockConfig {
+            device_pending: 5,
+            fail: Some(fail),
+            ..MockConfig::default()
+        })
+        .unwrap();
+        let provider = if entra {
+            entra_device(&mock)
+        } else {
+            oidc(&mock)
+        };
+        let run = device_run(&provider, &DeviceOpts::default(), &AtomicBool::new(false));
+        assert_eq!(
+            run.result.unwrap_err(),
+            OAuthError::Denied("The user declined".to_owned()),
+            "{fail:?}"
+        );
+        assert_eq!(polls(&mock).len(), 1, "{fail:?}");
+    }
+}
+
+#[test]
+fn device_cancel() {
+    // A long wait between polls: Stop ends it within one 50 ms step, and
+    // no poll was sent.
+    let mock = MockAuth::start(MockConfig {
+        device_pending: u32::MAX,
+        ..MockConfig::default()
+    })
+    .unwrap();
+    for (min_interval, polled) in [
+        (Duration::from_secs(60), false),
+        (Duration::from_millis(10), true),
+    ] {
+        let before = polls(&mock).len();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let set_at = Arc::new(Mutex::new(None));
+        let (c, at) = (Arc::clone(&cancel), Arc::clone(&set_at));
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            *at.lock().unwrap() = Some(Instant::now());
+            c.store(true, Ordering::Relaxed);
+        });
+        let opts = DeviceOpts {
+            min_interval,
+            ..DeviceOpts::default()
+        };
+        let run = device_run(&entra_device(&mock), &opts, &cancel);
+        let ended = Instant::now();
+        stopper.join().unwrap();
+        assert_eq!(run.result.unwrap_err(), OAuthError::Cancelled);
+        let took = ended.duration_since(set_at.lock().unwrap().unwrap());
+        assert!(
+            took < Duration::from_millis(200),
+            "{min_interval:?}: {took:?}"
+        );
+        // While polling every 10 ms the pending answers were followed by
+        // more polls; with a minute's wait none was sent.
+        let sent = polls(&mock).len() - before;
+        assert_eq!(sent > 0, polled, "{min_interval:?}: {sent} polls");
+        // The code was shown before the wait.
+        assert!(run.steps.iter().any(|s| matches!(s, Step::Device { .. })));
+    }
+}
+
+#[test]
+fn device_unknown_error_stops() {
+    // Microsoft Entra ID's `bad_verification_code`: any other code stops
+    // polling (RFC 8628 §3.5), with the server's words.
+    let mock = MockAuth::start(MockConfig {
+        device_pending: 5,
+        fail: Some(MockFail::DeviceBadCode),
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let run = device_run(
+        &entra_device(&mock),
+        &DeviceOpts::default(),
+        &AtomicBool::new(false),
+    );
+    let e = run.result.unwrap_err();
+    assert_eq!(
+        e,
+        OAuthError::Server {
+            status: 400,
+            error: Some("bad_verification_code".to_owned()),
+            description: Some("The code is not known".to_owned()),
+        }
+    );
+    assert_eq!(polls(&mock).len(), 1);
+    // A token endpoint that fails outright stops too, after one poll.
+    let mock = MockAuth::start(MockConfig {
+        device_pending: 5,
+        fail: Some(MockFail::Server500),
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let run = device_run(
+        &entra_device(&mock),
+        &DeviceOpts::default(),
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(
+        run.result,
+        Err(OAuthError::Server { status: 500, .. })
+    ));
+    assert_eq!(requests_to(&mock, "/token").len(), 1);
+}
+
+#[test]
+fn device_answers_without_a_complete_address_and_refusals_of_the_client() {
+    // Microsoft Entra ID sends no `verification_uri_complete`.
+    let mock = MockAuth::start(MockConfig {
+        device_complete: false,
+        ..MockConfig::default()
+    })
+    .unwrap();
+    let run = device_run(
+        &entra_device(&mock),
+        &DeviceOpts::default(),
+        &AtomicBool::new(false),
+    );
+    assert!(record(&run).tokens.is_some());
+    assert!(
+        run.steps
+            .iter()
+            .any(|s| matches!(s, Step::Device { complete: None, .. }))
+    );
+    // An application the server does not know is refused at the device
+    // endpoint, before any code is shown.
+    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let o = OAuth {
+        client_id: "unknown-app".to_owned(),
+        ..entra_device(&mock)
+    };
+    let run = device_run(&o, &DeviceOpts::default(), &AtomicBool::new(false));
+    assert_eq!(
+        run.result.unwrap_err(),
+        OAuthError::InvalidClient("Unknown client_id".to_owned())
+    );
+    assert!(!run.steps.iter().any(|s| matches!(s, Step::Device { .. })));
+    assert!(polls(&mock).is_empty());
 }

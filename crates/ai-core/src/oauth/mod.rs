@@ -15,12 +15,13 @@
 //!   Discovery, RFC 8414);
 //! - [`loopback`]: the address on this computer the browser comes back to;
 //! - [`browser`]: opening the sign-in page in the user's browser;
-//! - [`flow`]: the browser sign-in (authorization code with PKCE);
+//! - [`flow`]: the browser sign-in (authorization code with PKCE) and the
+//!   sign-in with a code typed on another device (RFC 8628);
 //! - [`mock`]: a sign-in server, a plain transport and a browser stand-in
 //!   on this computer, for tests and verification scenes.
 //!
-//! The device-code flow, renewing, signing out and keeping the tokens come
-//! with the next packages. Nothing here holds interface text for the
+//! Renewing, signing out and keeping the tokens come with the next
+//! packages. Nothing here holds interface text for the
 //! window: errors are plain English sentences, like every other error of
 //! this crate, and the pages the browser is shown are given by the caller.
 
@@ -37,7 +38,10 @@ pub mod request;
 pub mod token;
 
 pub use browser::{Opener, SystemBrowser};
-pub use flow::{BrowserOpts, Ctx, Record, SignedIn, Step, sign_in_browser};
+pub use flow::{
+    BrowserOpts, Ctx, DeviceOpts, Record, SignedIn, Step, device_wait, sign_in_browser,
+    sign_in_device,
+};
 pub use loopback::{Expect, Loopback, Pages};
 pub use pkce::Pkce;
 pub use token::TokenSet;

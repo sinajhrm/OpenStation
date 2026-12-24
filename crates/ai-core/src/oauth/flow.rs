@@ -1,5 +1,9 @@
-//! The sign-in flows. This file holds the browser sign-in: the
-//! authorization code with PKCE and a loopback redirect.
+//! The sign-in flows: the browser sign-in (the authorization code with PKCE
+//! and a loopback redirect, [`sign_in_browser`]) and the sign-in with a
+//! code typed on another device (the device authorization grant of RFC
+//! 8628, [`sign_in_device`]).
+//!
+//! The browser sign-in:
 //!
 //! 1. The server's endpoints: as given, or read from its published settings
 //!    ([`discovery`](super::discovery)).
@@ -19,17 +23,37 @@
 //! 6. The identity token's claims checked (OpenID Connect Core §3.1.3.7,
 //!    [`jwt::check_claims`]).
 //!
-//! The device-code flow, renewing and signing out come with the next
-//! packages.
+//! The sign-in with a code (RFC 8628):
+//!
+//! 1. The device authorization endpoint: as given, or read from the
+//!    server's published settings (`device_authorization_endpoint`, §4).
+//! 2. A form `POST` there with `client_id` and `scope` (§3.1); the answer
+//!    holds `device_code`, `user_code`, `verification_uri`, optionally
+//!    `verification_uri_complete`, `expires_in` and optionally `interval`
+//!    (§3.2). The code and the address are shown to the user
+//!    ([`Step::Device`]; §3.3: the client "displays or otherwise
+//!    communicates the "user_code" and the "verification_uri"").
+//! 3. The token endpoint polled with `grant_type` set to
+//!    [`DEVICE_GRANT`], `device_code` and `client_id` (§3.4), after a wait
+//!    of `interval` seconds (5 when the answer names none, §3.2), in steps
+//!    of 50 ms so that Stop is seen at once.
+//! 4. The answers (§3.5): `authorization_pending` polls again; `slow_down`
+//!    makes the wait 5 seconds longer "for this and all subsequent
+//!    requests"; `access_denied` (and Microsoft Entra ID's
+//!    `authorization_declined`) and `expired_token` stop; "If the client
+//!    receives an error response with any other error code, it MUST stop
+//!    polling". The code's lifetime (`expires_in`) ending stops it too.
+//!
+//! Renewing and signing out come with the next packages.
 
 use super::browser::Opener;
 use super::discovery::{self, Metadata};
 use super::loopback::{Expect, Loopback, Pages};
 use super::token::{self, TokenSet};
-use super::{Endpoints, OAuth, OAuthError, Pkce, Profile, jwt, random};
+use super::{Endpoints, OAuth, OAuthError, Pkce, Profile, jwt, random, request};
 use crate::http::{self, Transport};
 use serde_json::Value;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// What a sign-in leaves behind for a provider: its tokens and what is
@@ -84,6 +108,28 @@ pub enum Step {
     },
     /// The code came back and is being exchanged for tokens.
     Exchanging,
+    /// A sign-in with a code: what the user has to type, and where.
+    Device {
+        /// The code the user types on the sign-in page (`user_code`).
+        user_code: String,
+        /// The sign-in page (`verification_uri`).
+        verification_uri: String,
+        /// The sign-in page with the code already filled in
+        /// (`verification_uri_complete`), when the server gives one.
+        complete: Option<String>,
+        /// The server's own sentence for the user (Microsoft Entra ID's
+        /// `message`), when it gives one: one line, at most
+        /// [`MESSAGE_MAX`] characters.
+        message: Option<String>,
+        /// Seconds until the code runs out (`expires_in`).
+        expires_in: u64,
+    },
+    /// Waiting for the user to finish on the other device; whole seconds
+    /// left before the code runs out.
+    Polling {
+        /// Seconds left before the code runs out.
+        left_s: u64,
+    },
 }
 
 /// What every flow is run with.
@@ -375,23 +421,408 @@ pub fn sign_in_browser(
         form.push(("resource", resource));
     }
     let tokens = token::token_request(cx.transport, &ends.token, &form, now, cx.cancel)?;
-    check_token_type(&tokens)?;
+    finish(
+        o,
+        tokens,
+        &Claims {
+            issuer: ends.issuer.as_deref(),
+            nonce: nonce.as_deref(),
+            now,
+        },
+    )
+}
 
+/// What an identity token is checked against.
+struct Claims<'a> {
+    /// The issuer it has to name, when known.
+    issuer: Option<&'a str>,
+    /// The nonce sent with the sign-in, if one was.
+    nonce: Option<&'a str>,
+    /// The time the tokens arrived (unix seconds).
+    now: u64,
+}
+
+/// The tokens a flow got, checked and turned into a [`Record`]: a bearer
+/// token, and, when `openid` was asked and an identity token came, its
+/// claims checked ([`jwt::check_claims`]) and the account read from it.
+fn finish(o: &OAuth, tokens: TokenSet, want: &Claims) -> Result<SignedIn, OAuthError> {
+    check_token_type(&tokens)?;
     let mut record = Record::default();
     if wants_openid(o)
         && let Some(id_token) = &tokens.id_token
     {
-        let claims = jwt::check_claims(
-            id_token,
-            ends.issuer.as_deref(),
-            &o.client_id,
-            nonce.as_deref(),
-            now,
-        )?;
+        let claims = jwt::check_claims(id_token, want.issuer, &o.client_id, want.nonce, want.now)?;
         (record.account, record.subject) = account_of(&claims);
     }
     record.tokens = Some(tokens);
     Ok(SignedIn::Tokens(Box::new(record)))
+}
+
+/// The grant type of a device-code poll (RFC 8628 §3.4: "Value MUST be set
+/// to "urn:ietf:params:oauth:grant-type:device_code"").
+pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// The wait between polls when the server names none (RFC 8628 §3.2: "If
+/// no value is provided, clients MUST use 5 as the default").
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What the wait grows by after each `slow_down` (RFC 8628 §3.5: "the
+/// interval MUST be increased by 5 seconds for this and all subsequent
+/// requests").
+pub const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
+
+/// The most characters of the server's own sentence kept for the user.
+pub const MESSAGE_MAX: usize = 500;
+
+/// How often a wait between polls looks at Stop and at the code's end.
+const PAUSE_STEP: Duration = Duration::from_millis(50);
+
+/// How a sign-in with a code waits between polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceOpts {
+    /// What the wait grows by after a `slow_down` answer:
+    /// [`SLOW_DOWN_STEP`] (5 s, RFC 8628 §3.5). Only tests shorten it.
+    pub slow_down_step: Duration,
+    /// The shortest wait between polls, whatever the server says: none by
+    /// default.
+    pub min_interval: Duration,
+}
+
+impl Default for DeviceOpts {
+    fn default() -> Self {
+        Self {
+            slow_down_step: SLOW_DOWN_STEP,
+            min_interval: Duration::ZERO,
+        }
+    }
+}
+
+/// The first wait between polls: the server's `interval` in seconds, or
+/// [`DEFAULT_INTERVAL`] (5 s) when it names none, and never less than
+/// `opts.min_interval`.
+#[must_use]
+pub fn device_wait(interval: Option<u64>, opts: &DeviceOpts) -> Duration {
+    interval
+        .map_or(DEFAULT_INTERVAL, Duration::from_secs)
+        .max(opts.min_interval)
+}
+
+/// What a device authorization endpoint answered (RFC 8628 §3.2).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceAuth {
+    /// The code the polls carry; never shown.
+    pub device_code: String,
+    /// The code the user types.
+    pub user_code: String,
+    /// The page the user types it on.
+    pub verification_uri: String,
+    /// The page with the code filled in, when given.
+    pub verification_uri_complete: Option<String>,
+    /// The codes' lifetime in seconds.
+    pub expires_in: u64,
+    /// The wait between polls in seconds, when given.
+    pub interval: Option<u64>,
+    /// The server's own sentence for the user, when given: one line, at
+    /// most [`MESSAGE_MAX`] characters.
+    pub message: Option<String>,
+}
+
+impl std::fmt::Debug for DeviceAuth {
+    /// As a derived `Debug`, but without the device code: it is what a
+    /// poll trades for the tokens.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceAuth")
+            .field("device_code", &"<hidden>")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("verification_uri_complete", &self.verification_uri_complete)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .field("message", &self.message)
+            .finish()
+    }
+}
+
+/// A server's sentence for the user, safe to show: control characters as
+/// spaces, trimmed, at most [`MESSAGE_MAX`] characters; `None` when
+/// nothing is left.
+fn shown_text(text: &str) -> Option<String> {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let kept: String = line.trim().chars().take(MESSAGE_MAX).collect();
+    let kept = kept.trim_end().to_owned();
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// Read the answer of a device authorization endpoint.
+///
+/// # Errors
+/// An error answer (RFC 8628 §3.2 refers to RFC 6749 §5.2) as
+/// [`token::token_error`] reads it: so `invalid_client` and
+/// `unauthorized_client` are [`OAuthError::InvalidClient`]. A 2xx answer
+/// that lacks `device_code`, `user_code`, `verification_uri` or
+/// `expires_in` (all "REQUIRED" in §3.2) is an [`OAuthError::Server`] that
+/// names the missing member.
+pub fn parse_device_response(status: u16, body: &[u8]) -> Result<DeviceAuth, OAuthError> {
+    let json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) || json.get("error").is_some_and(|e| !e.is_null()) {
+        return Err(token::token_error(status, body));
+    }
+    let missing = |name: &str| OAuthError::Server {
+        status,
+        error: None,
+        description: Some(format!("the answer holds no {name}")),
+    };
+    let required = |name: &str| {
+        token::text(&json, name)
+            .map(str::to_owned)
+            .ok_or_else(|| missing(name))
+    };
+    Ok(DeviceAuth {
+        device_code: required("device_code")?,
+        user_code: required("user_code")?,
+        verification_uri: required("verification_uri")?,
+        verification_uri_complete: token::text(&json, "verification_uri_complete")
+            .map(str::to_owned),
+        expires_in: token::seconds(&json, "expires_in").ok_or_else(|| missing("expires_in"))?,
+        interval: token::seconds(&json, "interval"),
+        message: token::text(&json, "message").and_then(shown_text),
+    })
+}
+
+/// The endpoints a sign-in with a code uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceEnds {
+    /// Where the codes are asked for.
+    pub device: String,
+    /// Where the polls go.
+    pub token: String,
+    /// The issuer identity tokens have to name, when known.
+    pub issuer: Option<String>,
+}
+
+/// The endpoints of a sign-in with a code for `o`: as given, or read from
+/// the server's settings. Unlike [`resolve`], the PKCE methods a server
+/// lists do not matter here: a code sign-in sends no PKCE.
+///
+/// # Errors
+/// The errors of [`discovery::discover`]; [`OAuthError::Discovery`] when
+/// there is no device authorization endpoint, or a given device or token
+/// endpoint is neither `https://` nor on this computer
+/// ([`discovery::may_carry_secrets`]).
+pub fn resolve_device(
+    cx: &Ctx,
+    o: &OAuth,
+    on: &mut dyn FnMut(Step),
+) -> Result<DeviceEnds, OAuthError> {
+    match &o.endpoints {
+        Endpoints::Fixed {
+            token,
+            device,
+            issuer,
+            ..
+        } => {
+            let Some(device) = device else {
+                return Err(OAuthError::Discovery(
+                    "no device code endpoint is given for a sign-in with a code".to_owned(),
+                ));
+            };
+            for (name, url) in [("device code endpoint", device), ("token endpoint", token)] {
+                if !discovery::may_carry_secrets(url) {
+                    return Err(OAuthError::Discovery(format!(
+                        "the {name} is not an https:// address"
+                    )));
+                }
+            }
+            Ok(DeviceEnds {
+                device: device.clone(),
+                token: token.clone(),
+                issuer: issuer.clone(),
+            })
+        }
+        Endpoints::Discover { issuer } => {
+            on(Step::Discovering);
+            // `from_json` has checked every endpoint it read.
+            let m = discovery::discover(cx.transport, issuer, cx.cancel)?;
+            let device = m.device_authorization_endpoint.ok_or_else(|| {
+                OAuthError::Discovery(
+                    "they name no device_authorization_endpoint, so this server offers no \
+                     sign-in with a code"
+                        .to_owned(),
+                )
+            })?;
+            Ok(DeviceEnds {
+                device,
+                token: m.token_endpoint,
+                issuer: Some(m.issuer),
+            })
+        }
+    }
+}
+
+/// What to do after a poll that did not give the tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollNext {
+    /// Poll again after the same wait (`authorization_pending`).
+    Again,
+    /// Poll again after a wait longer by the slow-down step (`slow_down`).
+    Slower,
+    /// Stop with this error.
+    Stop(OAuthError),
+}
+
+/// What a poll's error means (RFC 8628 §3.5; Microsoft Entra ID's
+/// `authorization_declined`: "Stop polling and revert to an
+/// unauthenticated state"):
+///
+/// - `authorization_pending`: [`PollNext::Again`];
+/// - `slow_down`: [`PollNext::Slower`];
+/// - `access_denied`, `authorization_declined`: stop with
+///   [`OAuthError::Denied`];
+/// - `expired_token`: stop with [`OAuthError::Expired`];
+/// - any other code (Entra's `bad_verification_code` among them), and
+///   every error that is not a code (no answer, Stop): stop with it as it
+///   is.
+#[must_use]
+pub fn poll_next(e: OAuthError) -> PollNext {
+    let OAuthError::Server {
+        error: Some(code),
+        description,
+        ..
+    } = &e
+    else {
+        return PollNext::Stop(e);
+    };
+    match code.as_str() {
+        "authorization_pending" => PollNext::Again,
+        "slow_down" => PollNext::Slower,
+        "access_denied" | "authorization_declined" => {
+            PollNext::Stop(OAuthError::Denied(description.clone().unwrap_or_default()))
+        }
+        "expired_token" => PollNext::Stop(OAuthError::Expired),
+        _ => PollNext::Stop(e),
+    }
+}
+
+/// Wait `wait`, looking at Stop and at the code's end (`expires`) every
+/// [`PAUSE_STEP`], and telling `tick` the whole seconds left before the
+/// code runs out.
+///
+/// # Errors
+/// [`OAuthError::Cancelled`] when `cancel` is set, [`OAuthError::Expired`]
+/// when `expires` comes first.
+fn pause(
+    wait: Duration,
+    expires: Instant,
+    cancel: &AtomicBool,
+    tick: &mut dyn FnMut(u64),
+) -> Result<(), OAuthError> {
+    // A wait too long for the clock ends with the code.
+    let until = Instant::now().checked_add(wait).unwrap_or(expires);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OAuthError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= expires {
+            return Err(OAuthError::Expired);
+        }
+        tick(expires.duration_since(now).as_secs());
+        if now >= until {
+            return Ok(());
+        }
+        let left = until.min(expires).duration_since(now);
+        std::thread::sleep(PAUSE_STEP.min(left));
+    }
+}
+
+/// Sign in with a code typed on another device: the device authorization
+/// grant (RFC 8628; see the top of this file).
+///
+/// `on` hears each [`Step`]: [`Step::Discovering`] when the settings are
+/// read, [`Step::Device`] once with the code and the page to show, then
+/// [`Step::Polling`] each time the whole seconds left change.
+///
+/// # Errors
+/// - the endpoints (see [`resolve_device`]); an error answer of the device
+///   authorization endpoint (see [`parse_device_response`]);
+/// - [`OAuthError::Cancelled`] when `cx.cancel` is set (seen within 50 ms
+///   while waiting between polls);
+/// - [`OAuthError::Expired`] when the code runs out (its lifetime ends, or
+///   the server answers `expired_token`);
+/// - [`OAuthError::Denied`] for `access_denied` and
+///   `authorization_declined`; any other error answer as it is (see
+///   [`poll_next`]); no answer ([`OAuthError::Network`]);
+/// - a token type other than bearer, a refused identity token;
+/// - [`OAuthError::Local`] for Sign in with ChatGPT and OpenRouter, whose
+///   documentation describes no sign-in with a code.
+pub fn sign_in_device(
+    cx: &Ctx,
+    o: &OAuth,
+    opts: &DeviceOpts,
+    on: &mut dyn FnMut(Step),
+) -> Result<SignedIn, OAuthError> {
+    let started = Instant::now();
+    if matches!(o.profile, Profile::ChatGpt | Profile::OpenRouterKey) {
+        return Err(OAuthError::Local(
+            "this provider offers no sign-in with a code".to_owned(),
+        ));
+    }
+    let ends = resolve_device(cx, o, on)?;
+    let scope = o.scopes.join(" ");
+    let mut form: Vec<(&str, &str)> = vec![("client_id", &o.client_id)];
+    if !scope.is_empty() {
+        form.push(("scope", &scope));
+    }
+    let (head, body) = http::fetch(cx.transport, &request::form(&ends.device, &form), cx.cancel)?;
+    let auth = parse_device_response(head.status, &body)?;
+    on(Step::Device {
+        user_code: auth.user_code.clone(),
+        verification_uri: auth.verification_uri.clone(),
+        complete: auth.verification_uri_complete.clone(),
+        message: auth.message.clone(),
+        expires_in: auth.expires_in,
+    });
+
+    let expires = deadline_after(started, Duration::from_secs(auth.expires_in));
+    let mut wait = device_wait(auth.interval, opts);
+    let mut last_left = None;
+    let poll = [
+        ("grant_type", DEVICE_GRANT),
+        ("device_code", auth.device_code.as_str()),
+        ("client_id", o.client_id.as_str()),
+    ];
+    let (tokens, now) = loop {
+        pause(wait, expires, cx.cancel, &mut |left_s| {
+            if last_left != Some(left_s) {
+                last_left = Some(left_s);
+                on(Step::Polling { left_s });
+            }
+        })?;
+        let now = cx.now.saturating_add(started.elapsed().as_secs());
+        match token::token_request(cx.transport, &ends.token, &poll, now, cx.cancel) {
+            Ok(tokens) => break (tokens, now),
+            Err(e) => match poll_next(e) {
+                PollNext::Again => {}
+                PollNext::Slower => wait = wait.saturating_add(opts.slow_down_step),
+                PollNext::Stop(e) => return Err(e),
+            },
+        }
+    };
+    // A code sign-in sends no nonce (OpenID Connect Core §3.1.3.7 step 11
+    // asks for one only "If a nonce value was sent"); the issuer, the
+    // audience and the expiry are checked as after a browser sign-in.
+    finish(
+        o,
+        tokens,
+        &Claims {
+            issuer: ends.issuer.as_deref(),
+            nonce: None,
+            now,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -576,5 +1007,295 @@ mod tests {
         let claims = serde_json::json!({"name":"N"});
         assert_eq!(account_of(&claims).0.as_deref(), Some("N"));
         assert_eq!(account_of(&serde_json::json!({})), (None, None));
+    }
+
+    #[test]
+    fn device_waits_follow_the_interval_or_five_seconds() {
+        let default = DeviceOpts::default();
+        assert_eq!(default.slow_down_step, Duration::from_secs(5));
+        assert_eq!(default.min_interval, Duration::ZERO);
+        assert_eq!(device_wait(None, &default), Duration::from_secs(5));
+        assert_eq!(device_wait(Some(7), &default), Duration::from_secs(7));
+        assert_eq!(device_wait(Some(0), &default), Duration::ZERO);
+        let floor = DeviceOpts {
+            min_interval: Duration::from_millis(20),
+            ..default
+        };
+        assert_eq!(device_wait(Some(0), &floor), Duration::from_millis(20));
+        assert_eq!(device_wait(Some(1), &floor), Duration::from_secs(1));
+        assert_eq!(
+            device_wait(Some(u64::MAX), &default),
+            Duration::from_secs(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn device_answers_are_read_and_checked() {
+        // The members of RFC 8628 §3.2 (values made up for this test).
+        let full = br#"{
+            "device_code": "dc-1",
+            "user_code": "WDJB-MJHT",
+            "verification_uri": "https://sso.example/device",
+            "verification_uri_complete": "https://sso.example/device?user_code=WDJB-MJHT",
+            "expires_in": 1800,
+            "interval": 5
+        }"#;
+        let a = parse_device_response(200, full).unwrap();
+        assert_eq!(
+            a,
+            DeviceAuth {
+                device_code: "dc-1".to_owned(),
+                user_code: "WDJB-MJHT".to_owned(),
+                verification_uri: "https://sso.example/device".to_owned(),
+                verification_uri_complete: Some(
+                    "https://sso.example/device?user_code=WDJB-MJHT".to_owned()
+                ),
+                expires_in: 1800,
+                interval: Some(5),
+                message: None,
+            }
+        );
+        // The device code stays out of the debug text.
+        let debug = format!("{a:?}");
+        assert!(
+            !debug.contains("dc-1") && debug.contains("WDJB-MJHT"),
+            "{debug}"
+        );
+
+        // Microsoft Entra ID's members (no complete address, a message;
+        // values made up), and no interval: `None`, so 5 s are waited.
+        let entra = br#"{"device_code":"dc-2","user_code":"ABC","verification_uri":
+            "https://login.example/device","expires_in":900,
+            "message":"To sign in, open the page\r\nand enter ABC.\u0007"}"#;
+        let a = parse_device_response(200, entra).unwrap();
+        assert_eq!(a.verification_uri_complete, None);
+        assert_eq!(a.interval, None);
+        assert_eq!(
+            a.message.as_deref(),
+            Some("To sign in, open the page  and enter ABC.")
+        );
+        let long = format!(
+            r#"{{"device_code":"d","user_code":"u","verification_uri":"https://x.example",
+                "expires_in":1,"message":"{}"}}"#,
+            "m".repeat(2000)
+        );
+        let a = parse_device_response(200, long.as_bytes()).unwrap();
+        assert_eq!(a.message.unwrap().chars().count(), MESSAGE_MAX);
+
+        // Each required member missing: an error that names it.
+        for name in ["device_code", "user_code", "verification_uri", "expires_in"] {
+            let mut doc: Value = serde_json::from_slice(full).unwrap();
+            doc.as_object_mut().unwrap().remove(name);
+            assert_eq!(
+                parse_device_response(200, doc.to_string().as_bytes()),
+                Err(OAuthError::Server {
+                    status: 200,
+                    error: None,
+                    description: Some(format!("the answer holds no {name}")),
+                }),
+                "{name}"
+            );
+        }
+        // Error answers as a token endpoint's.
+        assert_eq!(
+            parse_device_response(400, br#"{"error":"invalid_client"}"#),
+            Err(OAuthError::InvalidClient(String::new()))
+        );
+        assert_eq!(
+            parse_device_response(200, br#"{"error":"invalid_scope","device_code":"d"}"#),
+            Err(OAuthError::Server {
+                status: 200,
+                error: Some("invalid_scope".to_owned()),
+                description: None,
+            })
+        );
+        assert!(matches!(
+            parse_device_response(503, b"<html>down</html>"),
+            Err(OAuthError::Server { status: 503, .. })
+        ));
+    }
+
+    #[test]
+    fn poll_answers_follow_rfc8628() {
+        let server = |code: &str, description: Option<&str>| OAuthError::Server {
+            status: 400,
+            error: Some(code.to_owned()),
+            description: description.map(str::to_owned),
+        };
+        assert_eq!(
+            poll_next(server("authorization_pending", None)),
+            PollNext::Again
+        );
+        assert_eq!(poll_next(server("slow_down", None)), PollNext::Slower);
+        assert_eq!(
+            poll_next(server("access_denied", Some("The user said no"))),
+            PollNext::Stop(OAuthError::Denied("The user said no".to_owned()))
+        );
+        assert_eq!(
+            poll_next(server("authorization_declined", None)),
+            PollNext::Stop(OAuthError::Denied(String::new()))
+        );
+        assert_eq!(
+            poll_next(server("expired_token", None)),
+            PollNext::Stop(OAuthError::Expired)
+        );
+        // Any other code, and anything that is not a code, stops as it is.
+        for e in [
+            server("bad_verification_code", Some("bad")),
+            server("invalid_request", None),
+            OAuthError::Server {
+                status: 500,
+                error: None,
+                description: None,
+            },
+            OAuthError::InvalidGrant(String::new()),
+            OAuthError::InvalidClient(String::new()),
+            OAuthError::Network("reset".to_owned()),
+            OAuthError::Cancelled,
+        ] {
+            assert_eq!(poll_next(e.clone()), PollNext::Stop(e));
+        }
+    }
+
+    #[test]
+    fn pauses_end_on_time_on_stop_and_at_the_codes_end() {
+        let idle = AtomicBool::new(false);
+        let far = Instant::now() + Duration::from_secs(600);
+        // A short wait ends after it, with ticks of the seconds left.
+        let started = Instant::now();
+        let mut ticks = Vec::new();
+        pause(Duration::from_millis(60), far, &idle, &mut |s| {
+            ticks.push(s)
+        })
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(!ticks.is_empty() && ticks.iter().all(|s| (598..=600).contains(s)));
+        // No wait: at once.
+        pause(Duration::ZERO, far, &idle, &mut |_| {}).unwrap();
+        // Stop: at once, however long the wait.
+        let stopped = AtomicBool::new(true);
+        assert_eq!(
+            pause(Duration::from_secs(600), far, &stopped, &mut |_| {}),
+            Err(OAuthError::Cancelled)
+        );
+        // The code ends during the wait: expired when it ends, not after
+        // the wait.
+        let started = Instant::now();
+        let soon = started + Duration::from_millis(80);
+        assert_eq!(
+            pause(Duration::from_secs(600), soon, &idle, &mut |_| {}),
+            Err(OAuthError::Expired)
+        );
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(80) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+        // Already over: expired at once; a wait too long for the clock too.
+        assert_eq!(
+            pause(Duration::ZERO, started, &idle, &mut |_| {}),
+            Err(OAuthError::Expired)
+        );
+        assert_eq!(
+            pause(Duration::MAX, started, &idle, &mut |_| {}),
+            Err(OAuthError::Expired)
+        );
+    }
+
+    #[test]
+    fn device_endpoints_given_or_missing() {
+        /// A transport that must not be used.
+        struct Unused;
+        impl Transport for Unused {
+            fn send(
+                &self,
+                _: &crate::http::HttpRequest,
+                _: &mut dyn FnMut(&[u8]) -> bool,
+                _: &AtomicBool,
+            ) -> Result<crate::http::HttpHead, crate::http::HttpError> {
+                Err(crate::http::HttpError::Io("used".to_owned()))
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let cx = Ctx {
+            transport: &Unused,
+            now: 0,
+            cancel: &cancel,
+        };
+        let fixed = |device: Option<&str>, token: &str| OAuth {
+            endpoints: Endpoints::Fixed {
+                authorize: "https://sso.example/authorize".to_owned(),
+                token: token.to_owned(),
+                device: device.map(str::to_owned),
+                revoke: None,
+                issuer: Some("https://sso.example".to_owned()),
+                jwks: None,
+                iss_param: false,
+            },
+            ..oidc()
+        };
+        for (o, want) in [
+            (
+                fixed(None, "https://sso.example/token"),
+                "no device code endpoint is given for a sign-in with a code",
+            ),
+            (
+                fixed(
+                    Some("http://sso.example/device"),
+                    "https://sso.example/token",
+                ),
+                "the device code endpoint is not an https:// address",
+            ),
+            (
+                fixed(
+                    Some("https://sso.example/device"),
+                    "http://sso.example/token",
+                ),
+                "the token endpoint is not an https:// address",
+            ),
+        ] {
+            assert_eq!(
+                resolve_device(&cx, &o, &mut |_| {}),
+                Err(OAuthError::Discovery(want.to_owned()))
+            );
+            // The whole flow stops there too, before any request.
+            assert_eq!(
+                sign_in_device(&cx, &o, &DeviceOpts::default(), &mut |_| {}),
+                Err(OAuthError::Discovery(want.to_owned()))
+            );
+        }
+        let ends = resolve_device(
+            &cx,
+            &fixed(
+                Some("https://sso.example/device"),
+                "https://sso.example/token",
+            ),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            ends,
+            DeviceEnds {
+                device: "https://sso.example/device".to_owned(),
+                token: "https://sso.example/token".to_owned(),
+                issuer: Some("https://sso.example".to_owned()),
+            }
+        );
+        // No sign-in with a code for the two providers that document none.
+        for profile in [Profile::ChatGpt, Profile::OpenRouterKey] {
+            let o = OAuth {
+                profile,
+                ..fixed(
+                    Some("https://sso.example/device"),
+                    "https://sso.example/token",
+                )
+            };
+            assert_eq!(
+                sign_in_device(&cx, &o, &DeviceOpts::default(), &mut |_| {}),
+                Err(OAuthError::Local(
+                    "this provider offers no sign-in with a code".to_owned()
+                ))
+            );
+        }
     }
 }
