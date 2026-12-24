@@ -649,10 +649,15 @@ pub mod setup {
             .request("tools/list", &json!({}), &mut Answers, &mut NoPeer)
             .unwrap_or_default();
         let info = crate::agent::info();
-        let file = exe.file_name().map_or_else(
-            || "openstation-app.exe".to_owned(),
-            |f| f.to_string_lossy().into_owned(),
-        );
+        // Windows reads this manifest, and the path may be a Windows one
+        // whatever system this runs on: take the name after the last
+        // separator of either kind.
+        let shown = exe.to_string_lossy();
+        let file = shown
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| "openstation-app.exe".to_owned(), str::to_owned);
         json!({
             "manifest_version": "0.3",
             "name": info.name,

@@ -42,7 +42,9 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Test
-        run: cargo test --workspace --locked
+        # --no-fail-fast: one run shows every failing test, not only the
+        # first failing crate's.
+        run: cargo test --workspace --locked --no-fail-fast
 
   # SC-M0-01: the real app opens its window, renders, and exits cleanly.
   e2e-smoke:

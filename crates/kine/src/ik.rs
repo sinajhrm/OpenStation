@@ -511,7 +511,12 @@ mod tests {
 
     fn pose_distance(a: &Pose, b: &Pose) -> (f64, f64) {
         let dt = (a.translation - b.translation).length();
-        let dq = a.rotation.angle_between(b.rotation);
+        // The angle through atan2 of the relative rotation. `angle_between`
+        // goes through acos, which cannot tell angles below about 1e-8 rad
+        // from zero and rounds differently from one platform to the next
+        // (it failed this test's 1e-9 rad on aarch64 macOS in CI).
+        let rel = a.rotation.inverse() * b.rotation;
+        let dq = 2.0 * rel.xyz().length().atan2(rel.w.abs());
         (dt, dq)
     }
 
