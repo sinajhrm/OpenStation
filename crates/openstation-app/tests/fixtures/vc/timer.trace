@@ -1,0 +1,46 @@
+0.000000 1 start main TimerTraps:7:5 program started: main
+0.000000 2 exec main TimerTraps:8:9
+0.000000 3 exec main TimerTraps:9:9
+0.000000 4 exec main TimerTraps:10:9
+0.000000 5 exec main TimerTraps:11:9
+0.000000 6 exec main TimerTraps:12:9
+0.100000 7 interrupt trOnce TimerTraps:21:5 TRAP trOnce for interrupt 2 (t=0.100 s)
+0.100000 8 exec trOnce TimerTraps:22:9
+0.100000 9 io trOnce TimerTraps:22:9 Set doOnce := 1 (t=0.100 s)
+0.100000 10 exec trOnce TimerTraps:23:9
+0.100000 11 print trOnce TimerTraps:23:9 TPWrite: once 2
+0.100000 12 interrupt trOnce TimerTraps:21:5 TRAP trOnce returned (t=0.100 s)
+0.250000 13 interrupt trTick TimerTraps:17:5 TRAP trTick for interrupt 1 (t=0.250 s)
+0.250000 14 exec trTick TimerTraps:18:9
+0.250000 15 exec trTick TimerTraps:19:9
+0.250000 16 io trTick TimerTraps:19:9 Set doTick := 1 (pulse of 0.05 s, t=0.250 s)
+0.250000 17 interrupt trTick TimerTraps:17:5 TRAP trTick returned (t=0.250 s)
+0.300000 18 io trTick TimerTraps:17:5 Set doTick := 0 (pulse end, t=0.300 s)
+0.500000 19 interrupt trTick TimerTraps:17:5 TRAP trTick for interrupt 1 (t=0.500 s)
+0.500000 20 exec trTick TimerTraps:18:9
+0.500000 21 exec trTick TimerTraps:19:9
+0.500000 22 io trTick TimerTraps:19:9 Set doTick := 1 (pulse of 0.05 s, t=0.500 s)
+0.500000 23 interrupt trTick TimerTraps:17:5 TRAP trTick returned (t=0.500 s)
+0.550000 24 io trTick TimerTraps:17:5 Set doTick := 0 (pulse end, t=0.550 s)
+0.750000 25 interrupt trTick TimerTraps:17:5 TRAP trTick for interrupt 1 (t=0.750 s)
+0.750000 26 exec trTick TimerTraps:18:9
+0.750000 27 exec trTick TimerTraps:19:9
+0.750000 28 io trTick TimerTraps:19:9 Set doTick := 1 (pulse of 0.05 s, t=0.750 s)
+0.750000 29 interrupt trTick TimerTraps:17:5 TRAP trTick returned (t=0.750 s)
+0.800000 30 io trTick TimerTraps:17:5 Set doTick := 0 (pulse end, t=0.800 s)
+0.900000 31 wait main TimerTraps:12:9 WaitTime 0.9 s (t=0.900 s)
+0.900000 32 exec main TimerTraps:13:9
+0.900000 33 exec main TimerTraps:14:9
+1.400000 34 wait main TimerTraps:14:9 WaitTime 0.5 s (t=1.400 s)
+1.400000 35 exec main TimerTraps:15:9
+1.400000 36 print main TimerTraps:15:9 TPWrite: ticks 3
+1.400000 37 end main TimerTraps:7:5 program ended: cycle time 1.400 s
+-- io trace --
+0.100000 doOnce 1 program
+0.250000 doTick 1 pulse
+0.300000 doTick 0 pulse
+0.500000 doTick 1 pulse
+0.550000 doTick 0 pulse
+0.750000 doTick 1 pulse
+0.800000 doTick 0 pulse
+-- cycle 1.400000 clean --

@@ -1,0 +1,63 @@
+0.000000 1 start main DisableWindow:8:5 program started: main
+0.000000 2 exec main DisableWindow:9:9
+0.000000 3 exec main DisableWindow:10:9
+0.000000 4 exec main DisableWindow:11:9
+0.000000 5 exec main DisableWindow:12:9
+0.200000 6 io main DisableWindow:12:9 Input diEye := 1 (rule 1, t=0.200 s)
+0.200000 7 interrupt main DisableWindow:12:9 interrupt 1 queued (t=0.200 s)
+0.400000 8 io main DisableWindow:12:9 Input diEye := 0 (rule 2, t=0.400 s)
+0.600000 9 io main DisableWindow:12:9 Input diEye := 1 (rule 3, t=0.600 s)
+0.600000 10 interrupt main DisableWindow:12:9 interrupt 1 queued (t=0.600 s)
+0.800000 11 io main DisableWindow:12:9 Input diEye := 0 (rule 4, t=0.800 s)
+1.000000 12 wait main DisableWindow:12:9 WaitTime 1 s (t=1.000 s)
+1.000000 13 exec main DisableWindow:13:9
+1.000000 14 interrupt trEye DisableWindow:21:5 TRAP trEye for interrupt 1 (t=1.000 s)
+1.000000 15 exec trEye DisableWindow:22:9
+1.000000 16 exec trEye DisableWindow:23:9
+1.000000 17 io trEye DisableWindow:23:9 Set goHits := 1 (t=1.000 s)
+1.000000 18 exec trEye DisableWindow:24:9
+1.100000 19 wait trEye DisableWindow:24:9 WaitTime 0.1 s (t=1.100 s)
+1.100000 20 interrupt trEye DisableWindow:21:5 TRAP trEye returned (t=1.100 s)
+1.100000 21 interrupt trEye DisableWindow:21:5 TRAP trEye for interrupt 1 (t=1.100 s)
+1.100000 22 exec trEye DisableWindow:22:9
+1.100000 23 exec trEye DisableWindow:23:9
+1.100000 24 io trEye DisableWindow:23:9 Set goHits := 2 (t=1.100 s)
+1.100000 25 exec trEye DisableWindow:24:9
+1.200000 26 wait trEye DisableWindow:24:9 WaitTime 0.1 s (t=1.200 s)
+1.200000 27 interrupt trEye DisableWindow:21:5 TRAP trEye returned (t=1.200 s)
+1.200000 28 exec main DisableWindow:14:9
+1.700000 29 wait main DisableWindow:14:9 WaitTime 0.5 s (t=1.700 s)
+1.700000 30 exec main DisableWindow:15:9
+1.700000 31 exec main DisableWindow:16:9
+2.000000 32 io main DisableWindow:16:9 Input diEye := 1 (rule 5, t=2.000 s)
+2.000000 33 interrupt main DisableWindow:16:9 interrupt 1 ignored: ISleep (t=2.000 s)
+2.200000 34 io main DisableWindow:16:9 Input diEye := 0 (rule 6, t=2.200 s)
+2.700000 35 wait main DisableWindow:16:9 WaitTime 1 s (t=2.700 s)
+2.700000 36 exec main DisableWindow:17:9
+2.700000 37 exec main DisableWindow:18:9
+3.000000 38 io main DisableWindow:18:9 Input diEye := 1 (rule 7, t=3.000 s)
+3.000000 39 interrupt trEye DisableWindow:21:5 TRAP trEye for interrupt 1 (t=3.000 s)
+3.000000 40 exec trEye DisableWindow:22:9
+3.000000 41 exec trEye DisableWindow:23:9
+3.000000 42 io trEye DisableWindow:23:9 Set goHits := 3 (t=3.000 s)
+3.000000 43 exec trEye DisableWindow:24:9
+3.050000 44 io trEye DisableWindow:24:9 Input diEye := 0 (rule 8, t=3.050 s)
+3.100000 45 wait trEye DisableWindow:24:9 WaitTime 0.1 s (t=3.100 s)
+3.100000 46 interrupt trEye DisableWindow:21:5 TRAP trEye returned (t=3.100 s)
+3.200000 47 wait main DisableWindow:18:9 WaitTime 0.5 s (t=3.200 s)
+3.200000 48 exec main DisableWindow:19:9
+3.200000 49 print main DisableWindow:19:9 TPWrite: hits 3
+3.200000 50 end main DisableWindow:8:5 program ended: cycle time 3.200 s
+-- io trace --
+0.200000 diEye 1 rule 1
+0.400000 diEye 0 rule 2
+0.600000 diEye 1 rule 3
+0.800000 diEye 0 rule 4
+1.000000 goHits 1 program
+1.100000 goHits 2 program
+2.000000 diEye 1 rule 5
+2.200000 diEye 0 rule 6
+3.000000 diEye 1 rule 7
+3.000000 goHits 3 program
+3.050000 diEye 0 rule 8
+-- cycle 3.200000 clean --

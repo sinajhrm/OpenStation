@@ -3127,6 +3127,139 @@ fn io_tab_shows_the_same_sections_in_station_and_backup_mode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The I/O tab's Last run card shows a run's trap routines and the
+/// interrupts that waited in the queue or were ignored while asleep, with
+/// their count, the same for a station's code and an opened backup's task:
+/// the same program and timed inputs give the same lines in both.
+#[test]
+fn io_tab_shows_trap_lines_and_interrupt_counts_for_station_and_backup() {
+    use openstation_app::i18n::{WorkText as W, tw};
+
+    // The eye rises while interrupts are disabled (queued; its trap
+    // routine runs at IEnable) and while the interrupt sleeps (ignored).
+    // The tool and work object stay for the backup's other modules.
+    const MODULE: &str = "MODULE MainModule
+  PERS tooldata tTorch:=[TRUE,[[0,0,300],[1,0,0,0]],[3,[0,0,120],[1,0,0,0],0,0,0]];
+  TASK PERS wobjdata wTable:=[FALSE,TRUE,\"\",[[1300,-250,500],[1,0,0,0]],[[0,0,0],[1,0,0,0]]];
+  VAR intnum irEye;
+  PROC main()
+    CONNECT irEye WITH trEye;
+    ISignalDI diEye, 1, irEye;
+    IDisable;
+    WaitTime 0.5;
+    IEnable;
+    WaitTime 0.5;
+    ISleep irEye;
+    WaitTime 0.5;
+  ENDPROC
+  TRAP trEye
+    SetDO doLamp, 1;
+  ENDTRAP
+ENDMODULE
+";
+    let dir = scratch("io-tab-traps");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut shown_lines: Vec<Vec<String>> = Vec::new();
+    for with_backup in [false, true] {
+        let what = if with_backup { "backup" } else { "station" };
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        h.set_right_dock_width(620.0);
+        h.frames(2);
+        // GIVEN the program and three timed inputs on the eye.
+        let write = openstation_app::api::Call::new("rapid.write").with("text", MODULE);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+            h.call(&write.with("module", "MainModule")).unwrap();
+        } else {
+            h.call(&write).unwrap();
+        }
+        // One rise waits in the queue, two are ignored: counts that differ,
+        // so a card or a message that swapped them would show it.
+        for l in [
+            "io.at t=0.25 signal=diEye value=1",
+            "io.at t=0.5 signal=diEye value=0",
+            "io.at t=1.25 signal=diEye value=1",
+            "io.at t=1.3 signal=diEye value=0",
+            "io.at t=1.4 signal=diEye value=1",
+        ] {
+            h.run(l).unwrap();
+        }
+        // WHEN it runs as the window runs it: a station's RAPID tab's Run
+        // button, a backup's simulate.
+        if with_backup {
+            h.run("simulate entry=main").unwrap();
+        } else {
+            h.show_rapid_tab();
+            h.frames(2);
+            assert!(
+                h.click_text(tr(Text::ProgramRunText)),
+                "{what}: one Run button: {:#?}",
+                h.texts()
+            );
+        }
+        wait_for_run(&mut h);
+        let report = h.app.automation.last_sim.as_ref().unwrap().report.clone();
+        assert!(report.error.is_none(), "{what}: {:?}", report.error);
+        // AND the I/O tab is shown.
+        h.show_io_tab();
+        h.frames(3);
+        let texts = h.texts();
+        // THEN its Last run card shows the trap routine, the interrupt that
+        // waited and the one ignored, in time order, and how many.
+        let lines = openstation_app::io::trace_lines(&report);
+        assert_eq!(
+            lines,
+            [
+                "0.250 s  diEye = 1  (rule 1)",
+                "0.250 s  interrupt 1 queued",
+                "0.500 s  diEye = 0  (rule 2)",
+                "0.500 s  doLamp = 1  (program)",
+                "0.500 s  TRAP trEye for interrupt 1 (returned at 0.500 s)",
+                "1.250 s  diEye = 1  (rule 3)",
+                "1.250 s  interrupt 1 ignored: ISleep",
+                "1.300 s  diEye = 0  (rule 4)",
+                "1.400 s  diEye = 1  (rule 5)",
+                "1.400 s  interrupt 1 ignored: ISleep",
+            ],
+            "{what}"
+        );
+        for l in &lines {
+            assert!(texts.contains(l), "{what}: {l:?} not in {texts:#?}");
+        }
+        assert_eq!(
+            openstation_app::io::interrupt_counts(&report),
+            openstation_app::io::InterruptCounts {
+                queued: 1,
+                ignored: 2
+            },
+            "{what}"
+        );
+        for count in [
+            fill(tw(W::IoTabTraceCount), &["6", "1"]),
+            fill(tw(W::IoTabInterruptCount), &["1", "2"]),
+        ] {
+            assert!(
+                texts.contains(&count),
+                "{what}: {count:?} not in {texts:#?}"
+            );
+        }
+        // AND io.trace words the same counts.
+        let message = h.run("io.trace").unwrap().message;
+        assert!(
+            message.contains("1 interrupt queued")
+                && message.contains("2 interrupts ignored while asleep"),
+            "{what}: {message}"
+        );
+        shown_lines.push(lines);
+    }
+    assert_eq!(shown_lines[0], shown_lines[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The I/O tab's buttons run the `io.*` commands: Add signals runs
 /// `io.signal.add` with the typed names and the chosen type (one undo step,
 /// in the Command line); the ticked signals get `io.signal.edit` and

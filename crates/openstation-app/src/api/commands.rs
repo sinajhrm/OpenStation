@@ -2701,7 +2701,8 @@ pub(super) static SPECS: &[Spec] = &[
     },
     Spec {
         name: "io.trace",
-        summary: "The last run's signal changes and trap routines, in time order",
+        summary: "The last run's signal changes, trap routines and the interrupts that waited or \
+                  were ignored, in time order",
         params: &[],
         edits: false,
         kind: CmdKind::Read,

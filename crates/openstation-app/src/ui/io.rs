@@ -8,7 +8,8 @@
 //! - Scripted inputs: the list with numbers, a one-line editor for a timed
 //!   input and one for a reaction.
 //! - The automatic answer to waits.
-//! - The last run's I/O trace and trap routines.
+//! - The last run's I/O trace and trap routines, with the interrupts that
+//!   waited in the queue or were ignored while asleep, and their count.
 //!
 //! Every button runs an `io.*` command of the engine through the window's
 //! command path ([`OpenStationApp::run_call`]): one undo step each, shown
@@ -101,8 +102,9 @@ pub(super) struct IoUi {
     /// The last Delete was refused because scripted inputs use the signals.
     delete_refused: bool,
     uses: Option<(UsesKey, Vec<Use>)>,
-    /// The last run's trace as lines, by the run's id.
-    trace: Option<(u64, Vec<String>)>,
+    /// The last run's trace as lines and its held interrupts' counts, by
+    /// the run's id: worked out once per run, not on every frame.
+    trace: Option<(u64, Vec<String>, io::InterruptCounts)>,
 }
 
 /// What to tidy after a command of the tab succeeded.
@@ -920,7 +922,8 @@ fn answer_card(ui: &mut egui::Ui, state: &AppState, iu: &mut IoUi, acts: &mut Ve
     });
 }
 
-/// The Last run card: the I/O trace and trap routines in time order.
+/// The Last run card: the I/O trace, trap routines and the interrupts that
+/// waited or were ignored, in time order, with their counts.
 fn trace_card(ui: &mut egui::Ui, sim: Option<&Simulation>, iu: &mut IoUi) {
     let Some(sim) = sim else {
         ui.label(egui::RichText::new(tw(W::IoTabNoRun)).weak());
@@ -928,16 +931,24 @@ fn trace_card(ui: &mut egui::Ui, sim: Option<&Simulation>, iu: &mut IoUi) {
     };
     let rep = &sim.report;
     let key = sim.run_id();
-    if iu.trace.as_ref().is_none_or(|(k, _)| *k != key) {
-        iu.trace = Some((key, io::trace_lines(rep)));
+    if iu.trace.as_ref().is_none_or(|(k, _, _)| *k != key) {
+        iu.trace = Some((key, io::trace_lines(rep), io::interrupt_counts(rep)));
     }
-    let Some((_, lines)) = &iu.trace else {
+    let Some((_, lines, held)) = &iu.trace else {
         return;
     };
     ui.label(fill(
         tw(W::IoTabTraceCount),
         &[&rep.io_trace.len(), &rep.traps.len()],
     ));
+    // The interrupts that did not run their trap routine when they came;
+    // their lines are among the trace's.
+    if *held != io::InterruptCounts::default() {
+        ui.label(fill(
+            tw(W::IoTabInterruptCount),
+            &[&held.queued, &held.ignored],
+        ));
+    }
     if lines.is_empty() {
         ui.label(egui::RichText::new(tw(W::IoTabTraceEmpty)).weak());
         return;

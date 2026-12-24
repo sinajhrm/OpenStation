@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 
 use virtual_controller::exec::RunReport;
+use virtual_controller::execlog::{LogKind, micros_of};
 use virtual_controller::io::{
     IoRule, IoSetup, IoSource, Occurrence, SignalDef, SignalKind, Trigger, UnknownSignals,
 };
@@ -637,9 +638,69 @@ pub fn line_text(l: &SignalLine) -> String {
 
 // ---- The last run --------------------------------------------------------------
 
-/// The last run's I/O trace and trap routines as lines, in time order:
+/// What became of the last run's interrupts that did not start their trap
+/// routine when they came.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InterruptCounts {
+    /// Interrupts that waited in the queue: interrupts were disabled
+    /// (IDisable), or a trap routine was running.
+    pub queued: usize,
+    /// Interrupts generated while their interrupt slept (ISleep), and so
+    /// dropped.
+    pub ignored: usize,
+}
+
+/// How an interrupt that did not run its trap routine at once fared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Queued,
+    Ignored,
+}
+
+/// The virtual controller's log records of interrupts that waited in the
+/// queue or were ignored, as (time in s, the record's words without their
+/// time, how): `interrupt 1 queued`, `interrupt 1 ignored: ISleep`.
+fn held_interrupts(report: &RunReport) -> impl Iterator<Item = (f64, &str, Held)> {
+    report
+        .exec_log
+        .records()
+        .iter()
+        .filter(|r| r.kind == LogKind::Interrupt && r.text.starts_with("interrupt "))
+        .filter_map(|r| {
+            let words = r.text.rsplit_once(" (t=").map_or(&*r.text, |(w, _)| w);
+            let held = if words.ends_with(" queued") {
+                Held::Queued
+            } else if words.contains(" ignored") {
+                Held::Ignored
+            } else {
+                return None;
+            };
+            // Integer microseconds to seconds: exact for any run's length.
+            #[allow(clippy::cast_precision_loss)]
+            let t = r.t_us as f64 / 1e6;
+            Some((t, words, held))
+        })
+}
+
+/// How many of the last run's interrupts waited in the queue, and how many
+/// were ignored while asleep.
+#[must_use]
+pub fn interrupt_counts(report: &RunReport) -> InterruptCounts {
+    let mut counts = InterruptCounts::default();
+    for (_, _, held) in held_interrupts(report) {
+        match held {
+            Held::Queued => counts.queued += 1,
+            Held::Ignored => counts.ignored += 1,
+        }
+    }
+    counts
+}
+
+/// The last run's I/O trace, trap routines and the interrupts that did not
+/// run their trap routine when they came, as lines, in time order:
 /// `1.700 s  diArcOk = 1  (rule 1)`, `1.234 s  TRAP trEye for interrupt 1
-/// (returned at 1.234 s)`.
+/// (returned at 1.234 s)`, `2.500 s  interrupt 1 queued`, `3.000 s
+/// interrupt 1 ignored: ISleep`.
 #[must_use]
 pub fn trace_lines(report: &RunReport) -> Vec<String> {
     let mut timed: Vec<(f64, String)> = report
@@ -672,8 +733,14 @@ pub fn trace_lines(report: &RunReport) -> Vec<String> {
             ),
         ));
     }
-    // Stable: at one instant the trace keeps its order, a trap follows.
-    timed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (t, words, _) in held_interrupts(report) {
+        timed.push((t, format!("{t:.3} s  {words}")));
+    }
+    // By the microsecond, as the execution log stamps its records (an
+    // interrupt's record and the input that caused it are one instant),
+    // and stable: at one instant the trace keeps its order, a trap
+    // follows, then an interrupt that waited or was ignored.
+    timed.sort_by_key(|(t, _)| micros_of(*t));
     timed.into_iter().map(|(_, l)| l).collect()
 }
 
@@ -1205,6 +1272,168 @@ mod tests {
             trace_lines(&report),
             ["0.250 s  TRAP trStuck for interrupt 2 (did not return)"]
         );
+    }
+
+    /// A program whose interrupt waits while interrupts are disabled and
+    /// sleeps once: the eye rises at 0.25 s (disabled: queued, its trap
+    /// routine runs at IEnable, 0.5 s) and at 1.25 s (asleep: ignored).
+    const HELD: &str = "MODULE M\n  VAR intnum irEye;\n  PROC main()\n    CONNECT irEye WITH \
+                        trEye;\n    ISignalDI diEye, 1, irEye;\n    IDisable;\n    WaitTime \
+                        0.5;\n    IEnable;\n    WaitTime 0.5;\n    ISleep irEye;\n    WaitTime \
+                        0.5;\n  ENDPROC\n  TRAP trEye\n    SetDO doLamp, 1;\n  ENDTRAP\nENDMODULE\n";
+
+    #[test]
+    fn io_trace_lists_interrupts_that_waited_or_were_ignored() {
+        let mut app = station();
+        for l in [
+            "io.at t=0.25 signal=diEye value=1",
+            "io.at t=0.5 signal=diEye value=0",
+            "io.at t=1.25 signal=diEye value=1",
+        ] {
+            go(&mut app, l);
+        }
+        let robot = app.state.robot.as_ref().unwrap();
+        let sim = crate::program::simulate_source_with(
+            &app.state.station,
+            robot,
+            HELD.to_owned(),
+            "6.10.01",
+            "main",
+            &crate::program::RunControls {
+                io: app.state.io.setup_for_run(None),
+                ..crate::program::RunControls::default()
+            },
+        )
+        .unwrap();
+        assert!(sim.report.error.is_none(), "{:?}", sim.report.error);
+        assert_eq!(
+            interrupt_counts(&sim.report),
+            InterruptCounts {
+                queued: 1,
+                ignored: 1
+            }
+        );
+        app.last_sim = Some(sim);
+        let out = go(&mut app, "io.trace");
+        // Each where it happened: an interrupt's line right after the
+        // input that caused it, the trap routine at IEnable.
+        assert_eq!(
+            out.rows,
+            [
+                "0.250 s  diEye = 1  (rule 1)",
+                "0.250 s  interrupt 1 queued",
+                "0.500 s  diEye = 0  (rule 2)",
+                "0.500 s  doLamp = 1  (program)",
+                "0.500 s  TRAP trEye for interrupt 1 (returned at 0.500 s)",
+                "1.250 s  diEye = 1  (rule 3)",
+                "1.250 s  interrupt 1 ignored: ISleep",
+            ]
+        );
+        assert_eq!(
+            out.message,
+            "4 signal changes, 1 trap routine run, 1 interrupt queued and 1 interrupt ignored \
+             while asleep in the last run (1.500 s)"
+        );
+        // A run with neither keeps the old words.
+        let plain = RunReport {
+            io_trace: vec![virtual_controller::exec::IoEvent {
+                t: 0.5,
+                name: "doLamp".to_owned(),
+                value: 1.0,
+                simulated: false,
+                source: IoSource::Program,
+            }],
+            cycle_time_s: 1.0,
+            ..RunReport::default()
+        };
+        assert_eq!(interrupt_counts(&plain), InterruptCounts::default());
+        assert_eq!(trace_lines(&plain), ["0.500 s  doLamp = 1  (program)"]);
+    }
+
+    #[test]
+    fn interrupt_instructions_are_signal_uses_for_station_and_backup() {
+        // ISignalDI and ISignalDO name their signal: the I/O tab's "used
+        // by" and its type check see them, in a station's code and in a
+        // backup's task alike. CONNECT, ISleep and the rest name an
+        // interrupt, not a signal.
+        let text = "MODULE MainModule\n  VAR intnum irA;\n  VAR intnum irB;\n  PROC main()\n    \
+                    CONNECT irA WITH trA;\n    ISignalDI diEye, 1, irA;\n    CONNECT irB WITH \
+                    trA;\n    ISignalDO doLamp, edge, irB;\n    ISleep irA;\n  ENDPROC\n  TRAP \
+                    trA\n  ENDTRAP\nENDMODULE\n";
+        let mut st = AppAutomation::default();
+        go(&mut st, "station.new robot=irb4600-40-2.55");
+        let mut ctx = Ctx {
+            app: &mut st,
+            settings: None,
+        };
+        api::run(&mut ctx, &Call::new("rapid.write").with("text", text)).unwrap();
+        go(&mut st, "io.signal.add names=diEye type=di");
+        go(&mut st, "io.signal.add names=doLamp type=di");
+        let rows = go(&mut st, "io.signals").rows;
+        let row = |name: &str| {
+            rows.iter()
+                .find(|r| r.starts_with(name))
+                .unwrap_or_else(|| panic!("{name} in {rows:#?}"))
+                .clone()
+        };
+        assert!(
+            row("diEye").contains("used by ISignalDI"),
+            "{}",
+            row("diEye")
+        );
+        // doLamp was listed as an input: ISignalDO works on an output.
+        assert!(
+            row("doLamp").contains("used by ISignalDO")
+                && row("doLamp").contains("problem: ISignalDO works on a DO signal"),
+            "{}",
+            row("doLamp")
+        );
+        assert_eq!(uses(&st.state).len(), 2, "{:?}", uses(&st.state));
+
+        // The same module as a backup's main module (its tool and work
+        // object stay for the other modules): the same uses, and both
+        // names are missing from its EIO.cfg.
+        let (dir, mut bk) = backup("isignal-uses");
+        let backup_text = text.replacen(
+            "  VAR intnum irA;\n",
+            "  PERS tooldata tTorch:=[TRUE,[[0,0,300],[1,0,0,0]],[3,[0,0,120],[1,0,0,0],0,0,0]];\n  \
+             TASK PERS wobjdata wTable:=[FALSE,TRUE,\"\",[[1300,-250,500],[1,0,0,0]],[[0,0,0],\
+             [1,0,0,0]]];\n  VAR intnum irA;\n",
+            1,
+        );
+        let mut ctx = Ctx {
+            app: &mut bk,
+            settings: None,
+        };
+        api::run(
+            &mut ctx,
+            &Call::new("rapid.write")
+                .with("module", "MainModule")
+                .with("text", &backup_text),
+        )
+        .unwrap();
+        let used: Vec<(String, String)> = uses(&bk.state)
+            .into_iter()
+            .filter(|u| u.instruction.starts_with("ISignal"))
+            .map(|u| (u.signal, u.instruction))
+            .collect();
+        assert_eq!(
+            used,
+            [
+                ("diEye".to_owned(), "ISignalDI".to_owned()),
+                ("doLamp".to_owned(), "ISignalDO".to_owned()),
+            ]
+        );
+        let problems = go(&mut bk, "io.signals problems=true").rows;
+        for name in ["diEye", "doLamp"] {
+            assert!(
+                problems
+                    .iter()
+                    .any(|r| r.starts_with(&format!("{name}  (not listed)"))),
+                "{name}: {problems:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,26 @@
+0.000000 1 start main SensorTrap:12:5 program started: main
+0.000000 2 exec main SensorTrap:13:9
+0.000000 3 note main SensorTrap:13:9 note: a MoveJ target's programmed configuration has no in-limit solution in this model; the nearest configuration was used
+0.944524 4 move main SensorTrap:13:9 MoveJ pA: 0.945 s (t=0.945 s)
+0.944524 5 exec main SensorTrap:14:9
+0.944524 6 exec main SensorTrap:15:9
+0.944524 7 exec main SensorTrap:16:9
+3.782945 8 move main SensorTrap:16:9 MoveL pB: 2.838 s (t=3.783 s)
+1.500000 9 io main SensorTrap:16:9 Input diPhotoEye := 1 (rule 1, t=1.500 s)
+1.500000 10 interrupt trEye SensorTrap:20:5 TRAP trEye for interrupt 1 (t=1.500 s)
+1.500000 11 exec trEye SensorTrap:21:9
+1.500000 12 exec trEye SensorTrap:22:9
+1.500000 13 io trEye SensorTrap:22:9 Set doLamp := 1 (t=1.500 s)
+1.500000 14 exec trEye SensorTrap:23:9
+1.500000 15 print trEye SensorTrap:23:9 TPWrite: eye 1
+1.500000 16 interrupt trEye SensorTrap:20:5 TRAP trEye returned (t=1.500 s)
+1.550000 17 io trEye SensorTrap:20:5 Input diPhotoEye := 0 (rule 2, t=1.550 s)
+3.782945 18 exec main SensorTrap:17:9
+3.782945 19 exec main SensorTrap:18:9
+3.782945 20 print main SensorTrap:18:9 TPWrite: traps 1
+3.782945 21 end main SensorTrap:12:5 program ended: cycle time 3.783 s
+-- io trace --
+1.500000 diPhotoEye 1 rule 1
+1.500000 doLamp 1 program
+1.550000 diPhotoEye 0 rule 2
+-- cycle 3.782945 clean --

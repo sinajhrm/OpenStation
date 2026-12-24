@@ -637,10 +637,32 @@ pub(super) fn trace(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError
             report.cycle_time_s
         )
     } else {
-        format!(
-            "{} and {} in the last run ({:.3} s)",
+        let mut parts = vec![
             super::commands::names(report.io_trace.len(), "signal change"),
             super::commands::names(report.traps.len(), "trap routine run"),
+        ];
+        // The interrupts that did not run their trap routine when they
+        // came, when there were any.
+        let held = io::interrupt_counts(report);
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        if held.queued > 0 {
+            parts.push(format!(
+                "{} interrupt{} queued",
+                held.queued,
+                plural(held.queued)
+            ));
+        }
+        if held.ignored > 0 {
+            parts.push(format!(
+                "{} interrupt{} ignored while asleep",
+                held.ignored,
+                plural(held.ignored)
+            ));
+        }
+        let last = parts.pop().unwrap_or_default();
+        format!(
+            "{} and {last} in the last run ({:.3} s)",
+            parts.join(", "),
             report.cycle_time_s
         )
     };

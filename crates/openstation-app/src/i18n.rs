@@ -3336,6 +3336,7 @@ work_texts! {
     IoTabNoRun => "No run yet: simulate, and the signal changes appear here in time order.",
     IoTabTraceEmpty => "The last run changed no signal.",
     IoTabTraceCount => "{} signal change(s) · {} trap routine(s)",
+    IoTabInterruptCount => "Interrupts: {} waited in the queue (IDisable, or a trap routine running) · {} ignored while asleep (ISleep)",
     IoTabButtonTip => "Simulated I/O: the signals, scripted inputs and the automatic answer, and the signal values during the last run",
     // The collision window (M3-b4b): the highlight's label and colour role,
     // the live highlight, the event log's lines, the matrix editor and the
