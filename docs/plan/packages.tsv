@@ -133,6 +133,7 @@ M8-3b-2	m8-s3-clouds	app	M	2	open	M8-3b-1,M8-3a1	SigV4 signer and single sign-in
 M8-3b-3	m8-s3-clouds	lib	S	3	open	M8-3b-1,M8-3b-2	AWS binary event stream decoder and client framing choice
 M8-3b-5a	m8-s3-clouds	lib	M	3	open	M8-3b-1,M8-3b-2	AWS profiles, static keys, credential_process, AWS CLI source, stored pair
 M8-3b-5b	m8-s3-clouds	lib	M	4	open	M8-3b-5a	AWS IAM Identity Center: cache file, refresh, write-back, portal credentials
+M8-3b-5c	m8-s3-clouds	lib	S	5	open	M8-3b-5b,M8-3b-7	One way to run a program for credentials: one limited run in auth/process.rs behind Env::run and Env::run_limited
 M8-3b-4	m8-s3-clouds	lib	M	6	open	M8-3b-2,M8-3b-3,M8-3a4	Bedrock Converse format, Claude via InvokeModel, base_model, URL labels
 M8-3b-6	m8-s3-clouds	lib	M	7	open	M8-3b-1,M8-3b-2,M8-3b-4	Google ADC authorized_user refresh and Vertex Claude and Gemini presets
 M8-3b-7	m8-s3-clouds	lib	S	3	open	M8-3b-2	Azure CLI token source and Azure OpenAI and Foundry presets
