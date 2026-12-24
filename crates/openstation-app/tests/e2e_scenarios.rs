@@ -3686,3 +3686,182 @@ fn sc_m2_21_a_station_with_an_irb_1200_from_the_catalog() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-M1-01: the arguments of a builtin instruction are checked against
+/// the RobotWare 6 instructions manual, through the same commands in a
+/// station and in an opened backup. `MoveL \ID:=11, <target>, …` puts the
+/// optional `\ID` before the required `ToPoint` it follows in the manual's
+/// Syntax block (3HAC050917-001 rev AC, p. 466).
+#[test]
+fn sc_m1_01_builtin_arguments_are_checked_against_the_manual() {
+    use openstation_app::api::{self, Call, Ctx};
+    use openstation_app::imported::write_sample_backup;
+    use rapid_core::target::{BuiltinKind, Target, rw6_signature};
+
+    fn run(app: &mut AppAutomation, call: Call) -> Result<api::Outcome, String> {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        api::run(&mut ctx, &call).map_err(|e| e.message)
+    }
+    fn read(app: &mut AppAutomation, module: Option<&str>) -> Vec<String> {
+        let call = Call::new("rapid.read").with_opt("module", module);
+        run(app, call).unwrap().rows
+    }
+    /// `text` with its first `MoveL <target>, …` line rewritten by
+    /// `slip(target, rest)`; the line before and after.
+    fn rewrite_first_movel(
+        text: &[String],
+        slip: impl Fn(&str, &str) -> String,
+    ) -> (String, String, String) {
+        let i = text
+            .iter()
+            .position(|l| l.trim_start().starts_with("MoveL "))
+            .unwrap_or_else(|| panic!("no MoveL in {text:#?}"));
+        let line = &text[i];
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let args = line.trim_start()["MoveL ".len()..].trim_start();
+        let (target, rest) = args.split_once(',').unwrap();
+        let new_line = format!("{indent}MoveL {}", slip(target.trim(), rest));
+        let mut lines = text.to_vec();
+        lines[i] = new_line.clone();
+        (line.clone(), new_line, lines.join("\n") + "\n")
+    }
+    let slipped = |target: &str, rest: &str| format!("\\ID:=11, {target},{rest}");
+    let in_order = |target: &str, rest: &str| format!("{target} \\ID:=11,{rest}");
+
+    // The page the messages must name comes from the generated table.
+    let page = rw6_signature("MoveL", BuiltinKind::Instruction)
+        .unwrap()
+        .page;
+    assert_eq!(page, 466);
+    let cite = format!("syntax p. {page}");
+
+    // --- Station -------------------------------------------------------
+    // GIVEN a new demo station, its program for RobotWare 6.10.01.
+    let mut app = AppAutomation::new(AppState::demo());
+    assert_eq!(app.state.program.robotware, "6.10.01");
+    let rw = Target::parse(&app.state.program.robotware).unwrap();
+    assert!(
+        rw.builtin_signature("MoveL", BuiltinKind::Instruction)
+            .is_some(),
+        "the station's RobotWare must be one whose builtin arguments are judged"
+    );
+    let before = read(&mut app, None);
+    let code_before = app.state.rapid.as_ref().map(|c| c.text.clone());
+    let undo_before = app.state.journal.undo_len();
+    // WHEN one MoveL puts \ID before its target and the text is written.
+    let (line, bad_line, bad) = rewrite_first_movel(&before, slipped);
+    assert_ne!(line, bad_line);
+    let err = run(&mut app, Call::new("rapid.write").with("text", &bad)).unwrap_err();
+    // THEN the write is refused with the manual's order rule and page …
+    assert!(err.contains("parameter order"), "{err}");
+    assert!(err.contains(&cite), "{err}");
+    // … and the program is unchanged.
+    assert_eq!(read(&mut app, None), before);
+    assert_eq!(
+        app.state.rapid.as_ref().map(|c| c.text.clone()),
+        code_before,
+        "a refused text became the code"
+    );
+    assert_eq!(app.state.journal.undo_len(), undo_before);
+    // WHEN \ID follows the target, as the manual orders it.
+    let (_, good_line, good) = rewrite_first_movel(&before, in_order);
+    let done = run(&mut app, Call::new("rapid.write").with("text", &good));
+    // THEN the text is taken: it is the station's program now.
+    assert!(done.is_ok(), "{good_line}: {done:?}");
+    let now = read(&mut app, None);
+    assert!(now.contains(&good_line), "{now:#?}");
+
+    // --- Backup --------------------------------------------------------
+    // GIVEN the synthetic sample backup (RobotWare 6.10.01), opened.
+    let dir = scratch("sc-m1-01");
+    let backup = dir.join("Cell");
+    write_sample_backup(&backup).unwrap();
+    let mut app = AppAutomation::default();
+    run(
+        &mut app,
+        Call::new("open").with("path", backup.display().to_string()),
+    )
+    .unwrap();
+    let cell = app.state.cell.as_ref().unwrap();
+    let rw = cell.robotware.clone().unwrap();
+    assert!(rw.starts_with("6.10"), "{rw}");
+    assert!(
+        Target::parse(&rw)
+            .unwrap()
+            .builtin_signature("MoveL", BuiltinKind::Instruction)
+            .is_some(),
+        "the backup's RobotWare {rw} must be one whose builtin arguments are judged"
+    );
+    let check = |app: &mut AppAutomation| run(app, Call::new("program.check")).unwrap();
+    assert!(check(&mut app).message.starts_with("builds"));
+    let original = read(&mut app, Some("Seams"));
+    // WHEN the Seams module gets the same slip and the program is checked.
+    let (_, bad_line, bad) = rewrite_first_movel(&original, slipped);
+    let said = run(
+        &mut app,
+        Call::new("rapid.write")
+            .with("module", "Seams")
+            .with("text", &bad),
+    )
+    .unwrap();
+    // THEN the text is kept (a module that does not build is kept, its
+    // diagnostics say why) …
+    assert!(said.message.contains("written"), "{}", said.message);
+    assert!(
+        read(&mut app, Some("Seams")).contains(&bad_line),
+        "the slipped line was not kept"
+    );
+    // … and the check names the order rule and the manual page.
+    let report = check(&mut app);
+    assert!(
+        report.message.starts_with("does not build"),
+        "{}",
+        report.message
+    );
+    let rows: Vec<&String> = report
+        .rows
+        .iter()
+        .filter(|r| r.contains("parameter order") && r.contains(&cite))
+        .collect();
+    assert_eq!(rows.len(), 1, "{:#?}", report.rows);
+    assert!(rows[0].starts_with("error"), "{}", rows[0]);
+    // … and it is the report's only row: the slip says nothing else.
+    assert_eq!(report.rows.len(), 1, "{:#?}", report.rows);
+    // WHEN \ID follows the target instead, nothing is said about the
+    // builtin's arguments.
+    let (_, _, ordered) = rewrite_first_movel(&original, in_order);
+    run(
+        &mut app,
+        Call::new("rapid.write")
+            .with("module", "Seams")
+            .with("text", &ordered),
+    )
+    .unwrap();
+    let report = check(&mut app);
+    assert!(
+        report.rows.iter().all(|r| !r.contains("syntax p.")),
+        "{:#?}",
+        report.rows
+    );
+    // WHEN the corrected text is written back.
+    let corrected = original.join("\n") + "\n";
+    run(
+        &mut app,
+        Call::new("rapid.write")
+            .with("module", "Seams")
+            .with("text", &corrected),
+    )
+    .unwrap();
+    // THEN the program builds again.
+    let report = check(&mut app);
+    assert!(
+        report.message.starts_with("builds"),
+        "{}: {:#?}",
+        report.message,
+        report.rows
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
