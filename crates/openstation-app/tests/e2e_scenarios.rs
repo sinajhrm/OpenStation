@@ -5696,3 +5696,344 @@ fn sc_m2_18_playback_puts_the_robot_where_the_run_was() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SC-M2-17 (e2e/scenarios/SC-M2-17-tree-actions-and-teach.md): the Paths
+/// & targets tree's right-click actions and Teach, in the window without a
+/// window (`ui::testkit::Headless`), on the demo station and on the
+/// synthetic sample backup. Each menu entry is what the tree's menu maps it
+/// to (`objmenu::path_entry_act`), run as the window runs a menu's choice:
+/// through the engine, a backup's edit in the background.
+#[test]
+fn sc_m2_17_tree_menu_actions_and_teach_through_the_engine() {
+    use openstation_app::program::{MoveKind, ProgramRow};
+    use openstation_app::ui::Startup;
+    use openstation_app::ui::testkit::{Headless, PathEntry as E};
+    use program_ir::ir::MotionKind;
+
+    fn undo_len(h: &Headless) -> usize {
+        h.app.automation.state.journal.undo_len()
+    }
+    fn rows(h: &Headless, path: &str) -> Vec<ProgramRow> {
+        let p = &h.app.automation.state.program;
+        p.paths[p.path_index(path).unwrap()].rows.clone()
+    }
+    fn order(h: &Headless) -> Vec<String> {
+        let p = &h.app.automation.state.program;
+        p.paths.iter().map(|x| x.name.clone()).collect()
+    }
+    fn text(c: Option<openstation_app::api::Call>) -> String {
+        c.map(|c| c.to_text()).unwrap_or_default()
+    }
+
+    // GIVEN the demo station (Path_10 with three moves) and a second path.
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.run("path.new name=Path_20").unwrap();
+
+    // WHEN each path-menu entry runs: THEN it changes what it says, as one
+    // undo step.
+    let n = undo_len(&h);
+    let c = h
+        .choose_path_entry(&["Path_10"], E::SpeedAll("v200".into()))
+        .unwrap();
+    assert_eq!(text(c), "moves.set moves=Path_10:* speed=v200");
+    assert!(rows(&h, "Path_10").iter().all(|r| r.speed == "v200"));
+    assert_eq!(undo_len(&h), n + 1);
+    let c = h
+        .choose_path_entry(&["Path_10"], E::ZoneAll("fine".into()))
+        .unwrap();
+    assert_eq!(text(c), "moves.set moves=Path_10:* zone=fine");
+    assert!(rows(&h, "Path_10").iter().all(|r| r.zone == "fine"));
+    assert_eq!(undo_len(&h), n + 2);
+    h.choose_path_entry(&["Path_10"], E::KindAll("l")).unwrap();
+    assert!(
+        rows(&h, "Path_10")
+            .iter()
+            .all(|r| r.kind == MoveKind::Linear)
+    );
+    assert_eq!(undo_len(&h), n + 3);
+    let before: Vec<_> = rows(&h, "Path_10").iter().map(|r| r.target).collect();
+    let c = h.choose_path_entry(&["Path_10"], E::Reverse).unwrap();
+    assert_eq!(text(c), "path.reverse paths=Path_10");
+    let after: Vec<_> = rows(&h, "Path_10").iter().map(|r| r.target).collect();
+    assert_eq!(after, before.iter().rev().copied().collect::<Vec<_>>());
+    assert_eq!(undo_len(&h), n + 4);
+    // Earlier / later in main.
+    let c = h.choose_path_entry(&["Path_20"], E::Earlier).unwrap();
+    assert_eq!(text(c), "path.order paths=Path_20 up=true");
+    assert_eq!(order(&h), ["Path_20", "Path_10"]);
+    h.choose_path_entry(&["Path_20"], E::Later).unwrap();
+    assert_eq!(order(&h), ["Path_10", "Path_20"]);
+    assert_eq!(undo_len(&h), n + 6);
+    // Already last: nothing moves, nothing is recorded, the status says so.
+    h.choose_path_entry(&["Path_20"], E::Later).unwrap();
+    assert_eq!(undo_len(&h), n + 6);
+    assert!(h.status().contains("nothing moved"), "{}", h.status());
+
+    // Teach: the robot jogged, then path.teach as the Command line, the
+    // menus and the keys run it.
+    h.run("robot.joints deg=10,-20,30,0,40,0").unwrap();
+    let tcp = {
+        let s = &h.app.automation.state;
+        s.robot.as_ref().unwrap().tcp_world(&s.station).unwrap()
+    };
+    let out = h
+        .run("path.teach path=Path_10 kind=j wobj=wobj_plate")
+        .unwrap();
+    let taught = out.rows[0].clone();
+    assert_eq!(undo_len(&h), n + 7);
+    let last = rows(&h, "Path_10").last().unwrap().clone();
+    let s = &h.app.automation.state;
+    let id = s.target_by_name(&taught).unwrap();
+    assert_eq!(last.target, id);
+    assert_eq!(last.kind, MoveKind::Joint);
+    assert_eq!((last.speed.as_str(), last.zone.as_str()), ("v1000", "z50"));
+    // Through the hook: the target's world pose is the TCP (1e-9 mm), and
+    // it is expressed in the teaching work object.
+    let hook: &dyn AutomationHook = &h.app.automation;
+    let pose = entity_pose(hook, &taught);
+    let got = glam::DVec3::from_array(pose.translation_mm);
+    assert!(
+        (got - tcp.translation).length() < 1e-9,
+        "{got} vs {}",
+        tcp.translation
+    );
+    // ... and its orientation the TCP's (within 1e-9 rad).
+    let q = tcp.rotation;
+    let turn = turn_between(pose.rotation_wxyz, [q.w, q.x, q.y, q.z]);
+    assert!(turn < 1e-9, "turned {turn} rad from the TCP");
+    let s = &h.app.automation.state;
+    let wobj = s.object_by_name("wobj_plate").unwrap();
+    let target = s.station.targets().iter().find(|t| t.id == id).unwrap();
+    assert_eq!(target.frame, Some(wobj));
+    let local = s.station.world_pose(wobj).unwrap().inverse().compose(tcp);
+    assert!((target.pose.translation - local.translation).length() < 1e-9);
+    let q = local.rotation;
+    let r = target.pose.rotation;
+    let turn = turn_between([r.w, r.x, r.y, r.z], [q.w, q.x, q.y, q.z]);
+    assert!(turn < 1e-9, "turned {turn} rad in wobj_plate");
+    // The key's id typed in the Command line builds the same command for
+    // the selected path (the last one a menu was opened on: Path_20).
+    h.type_line("path.teach_l");
+    let typed = h.console_commands();
+    assert!(
+        typed
+            .iter()
+            .any(|c| c.starts_with("path.teach path=Path_20 kind=l")),
+        "{typed:?}"
+    );
+    let r20 = rows(&h, "Path_20");
+    assert_eq!(r20.len(), 1);
+    assert_eq!(r20[0].kind, MoveKind::Linear);
+    assert_eq!(undo_len(&h), n + 8);
+
+    // Several paths at once: one command, one undo step; an entry for one
+    // path is refused for a list, and so is path.teach.
+    let c = h
+        .choose_path_entry(&["Path_10", "Path_20"], E::SpeedAll("v300".into()))
+        .unwrap();
+    assert_eq!(text(c), "moves.set moves=Path_10:*,Path_20:* speed=v300");
+    assert!(
+        rows(&h, "Path_10")
+            .iter()
+            .chain(&rows(&h, "Path_20"))
+            .all(|r| r.speed == "v300")
+    );
+    assert_eq!(undo_len(&h), n + 9);
+    for one in [E::Simulate, E::Repeat, E::Optimize] {
+        assert!(
+            h.choose_path_entry(&["Path_10", "Path_20"], one.clone())
+                .is_err(),
+            "{one:?}"
+        );
+    }
+    let err = h.run("path.teach path=Path_10,Path_20").unwrap_err();
+    assert!(err.message.contains("name one"), "{}", err.message);
+    assert_eq!(undo_len(&h), n + 9);
+
+    // Rename: the menu opens the Rename window, its answer is `rename`.
+    assert_eq!(h.choose_path_entry(&["Path_20"], E::Rename), Ok(None));
+    let c = h.answer_rename("Contour").unwrap();
+    assert_eq!(c.to_text(), "rename name=Path_20 template=Contour");
+    assert_eq!(order(&h), ["Path_10", "Contour"]);
+    assert_eq!(undo_len(&h), n + 10);
+
+    // Delete: the question's answer deletes the path and its own target.
+    let own = h
+        .app
+        .automation
+        .state
+        .station
+        .targets()
+        .iter()
+        .find(|t| t.id == r20[0].target)
+        .unwrap()
+        .name
+        .clone();
+    assert_eq!(h.choose_path_entry(&["Contour"], E::Delete), Ok(None));
+    let calls = h.answer_delete().unwrap();
+    assert_eq!(
+        calls[0].to_text(),
+        "path.delete paths=Contour calls=true targets=true"
+    );
+    assert_eq!(order(&h), ["Path_10"]);
+    assert!(h.app.automation.state.target_by_name(&own).is_none());
+    assert_eq!(undo_len(&h), n + 11);
+    // One undo brings the path back with its move and target.
+    h.run("undo").unwrap();
+    assert_eq!(order(&h), ["Path_10", "Contour"]);
+    assert!(h.app.automation.state.target_by_name(&own).is_some());
+
+    // A work object named like a frame word (`World`) as the work frame:
+    // the Teach key teaches in that work object, not in the world.
+    h.run("frame.work frame=wobj_plate").unwrap();
+    h.run("rename name=wobj_plate template=World").unwrap();
+    let world_wobj = h.app.automation.state.object_by_name("World").unwrap();
+    assert_eq!(h.app.automation.state.work_object(), Some(world_wobj));
+    h.choose_path_entry(&["Path_10"], E::SpeedAll("v300".into()))
+        .unwrap();
+    let n = undo_len(&h);
+    h.type_line("path.teach_l");
+    assert_eq!(undo_len(&h), n + 1, "{:?}", h.console_commands());
+    let last = rows(&h, "Path_10").last().unwrap().clone();
+    let s = &h.app.automation.state;
+    let target = s.station.targets().iter().find(|t| t.id == last.target);
+    assert_eq!(target.unwrap().frame, Some(world_wobj));
+    let world = s.station.target_world_pose(last.target).unwrap();
+    assert!((world.translation - tcp.translation).length() < 1e-9);
+    // The Command line names it the same way: an object's own name comes
+    // before the frame words.
+    let out = h.run("path.teach path=Path_10 wobj=World").unwrap();
+    let s = &h.app.automation.state;
+    let id = s.target_by_name(&out.rows[0]).unwrap();
+    let target = s.station.targets().iter().find(|t| t.id == id);
+    assert_eq!(target.unwrap().frame, Some(world_wobj));
+
+    // GIVEN the synthetic sample backup opened in the same window.
+    let dir = scratch("sc-m2-17");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    h.settle();
+    assert!(h.app.automation.state.cell.is_some());
+    let edits = |h: &Headless| h.app.automation.state.cell.as_ref().unwrap().edits().len();
+    let moves_of = |h: &Headless, routine: &str| {
+        let cell = h.app.automation.state.cell.as_ref().unwrap();
+        let r = cell.build.routine_by_name(routine).unwrap();
+        cell.build.moves[cell.build.routines[r].moves.clone()].to_vec()
+    };
+
+    // WHEN the same entries run on a routine: THEN one edit (one undo
+    // step) each, the change in its RAPID.
+    let (n, e) = (undo_len(&h), edits(&h));
+    let c = h
+        .choose_path_entry(&["Seam_1"], E::SpeedAll("v200".into()))
+        .unwrap();
+    assert_eq!(text(c), "moves.set moves=Seam_1:* speed=v200");
+    assert!(moves_of(&h, "Seam_1").iter().all(|m| m.speed == "v200"));
+    h.choose_path_entry(&["Seam_1"], E::ZoneAll("fine".into()))
+        .unwrap();
+    assert!(moves_of(&h, "Seam_1").iter().all(|m| m.zone == "fine"));
+    // MoveL for all: the MoveJ becomes a MoveL; the MoveC stays a MoveC
+    // (it would become two moves).
+    h.choose_path_entry(&["Seam_1"], E::KindAll("l")).unwrap();
+    let kinds: Vec<MotionKind> = moves_of(&h, "Seam_1").iter().map(|m| m.kind).collect();
+    assert!(
+        kinds
+            .iter()
+            .all(|k| matches!(k, MotionKind::Linear | MotionKind::Circular)),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|k| **k == MotionKind::Circular).count(),
+        1
+    );
+    let labels = |h: &Headless| -> Vec<String> {
+        moves_of(h, "Seam_1")
+            .iter()
+            .map(|m| m.target_label.clone())
+            .collect()
+    };
+    let before = labels(&h);
+    h.choose_path_entry(&["Seam_1"], E::Reverse).unwrap();
+    let after = labels(&h);
+    assert_eq!(after.first(), before.last(), "{after:?}");
+    assert_eq!(after.last(), before.first(), "{after:?}");
+    assert_eq!((undo_len(&h), edits(&h)), (n + 4, e + 4));
+    // The order in main is a station's: not offered for a routine.
+    assert!(h.choose_path_entry(&["Seam_1"], E::Earlier).is_err());
+    // Two routines at once: one command, one edit.
+    h.choose_path_entry(&["Seam_1", "GoHome"], E::SpeedAll("v100".into()))
+        .unwrap();
+    assert!(
+        moves_of(&h, "Seam_1")
+            .iter()
+            .chain(&moves_of(&h, "GoHome"))
+            .all(|m| m.speed == "v100")
+    );
+    assert_eq!((undo_len(&h), edits(&h)), (n + 5, e + 5));
+    // Rename through its window.
+    assert_eq!(h.choose_path_entry(&["Seam_1"], E::Rename), Ok(None));
+    h.answer_rename("Seam_Front").unwrap();
+    let cell = h.app.automation.state.cell.as_ref().unwrap();
+    assert!(cell.build.routine_by_name("Seam_Front").is_some());
+    assert!(cell.build.routine_by_name("Seam_1").is_none());
+    assert_eq!((undo_len(&h), edits(&h)), (n + 6, e + 6));
+
+    // Teach on the routine: one move to a robtarget where the TCP is, one
+    // edit and one build.
+    h.run("robot.joints deg=0,10,10,0,60,0").unwrap();
+    let count = moves_of(&h, "Seam_Front").len();
+    let revision = h.app.automation.state.cell.as_ref().unwrap().revision();
+    let out = h.run("path.teach path=Seam_Front kind=j").unwrap();
+    let cell = h.app.automation.state.cell.as_ref().unwrap();
+    assert_eq!(cell.revision(), revision + 1, "one build");
+    assert_eq!((undo_len(&h), edits(&h)), (n + 7, e + 7));
+    let moves = moves_of(&h, "Seam_Front");
+    assert_eq!(moves.len(), count + 1);
+    let mv = moves.last().unwrap();
+    assert_eq!(mv.target_label, out.rows[0]);
+    assert_eq!(mv.kind, MotionKind::Joint);
+    let s = &h.app.automation.state;
+    let cell = s.cell.as_ref().unwrap();
+    let tool = cell
+        .build
+        .tools
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(&mv.tool))
+        .unwrap();
+    let tcp = s
+        .robot
+        .as_ref()
+        .unwrap()
+        .flange_world(&s.station)
+        .unwrap()
+        .compose(tool.tframe);
+    let t = cell.build.target_by_name(&out.rows[0]).unwrap();
+    let world = cell.build.targets[t].world.unwrap();
+    // Written with 5 decimals (mm): within 1e-4 mm.
+    assert!((world.translation - tcp.translation).length() < 1e-4);
+    // The key's id (Teach MoveL) on the routine the menus last opened on,
+    // through the engine in the background.
+    h.type_line("path.teach_l");
+    assert!(
+        h.console_commands()
+            .iter()
+            .any(|c| c.starts_with("path.teach path=Seam_Front kind=l")),
+        "{:?}",
+        h.console_commands()
+    );
+    assert_eq!(moves_of(&h, "Seam_Front").len(), count + 2);
+    assert_eq!((undo_len(&h), edits(&h)), (n + 8, e + 8));
+
+    // Delete a new routine through the question.
+    let made = h.run("path.new module=Seams").unwrap();
+    let name = made.message.trim_start_matches("new routine ").to_owned();
+    assert_eq!(h.choose_path_entry(&[&name], E::Delete), Ok(None));
+    h.answer_delete().unwrap();
+    let cell = h.app.automation.state.cell.as_ref().unwrap();
+    assert!(cell.build.routine_by_name(&name).is_none(), "{name}");
+    assert_eq!((undo_len(&h), edits(&h)), (n + 10, e + 10));
+    let _ = std::fs::remove_dir_all(&dir);
+}

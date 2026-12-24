@@ -1774,15 +1774,11 @@ impl OpenStationApp {
                         teach = Some(MoveKind::Joint);
                     }
                 });
-                if let Some(kind) = teach {
-                    let frame = self.automation.state.work_object();
-                    self.status = match self.automation.state.teach_target(sel, kind, frame) {
-                        Ok((id, name)) => {
-                            self.set_focus(Focus::Target(id));
-                            fill(tw(W::StatusTaught), &[&name])
-                        }
-                        Err(e) => e,
-                    };
+                // Through the engine (`path.teach`), in the frame above.
+                if let Some(call) =
+                    teach.and_then(|k| station_teach_call(&self.automation.state, sel, k))
+                {
+                    self.run_menu(super::objmenu::MenuAct::Call(call));
                 }
             });
     }
@@ -1850,15 +1846,15 @@ impl OpenStationApp {
                 self.status = fill(tw(W::StatusPathAdded), &[&name]);
             }
             K::TeachL | K::TeachJ => {
-                path_name.ok_or_else(need_path)?;
+                // The keys (ids path.teach_l / path.teach_j) build the
+                // engine's `path.teach` for the selected path.
                 let kind = if cmd == K::TeachJ {
                     MoveKind::Joint
                 } else {
                     MoveKind::Linear
                 };
-                let (id, name) = state.teach_target(sel, kind, state.work_object())?;
-                self.set_focus(Focus::Target(id));
-                self.status = fill(tw(W::StatusTaught), &[&name]);
+                let call = station_teach_call(state, sel, kind).ok_or_else(need_path)?;
+                self.run_menu(super::objmenu::MenuAct::Call(call));
             }
             K::NextMove | K::PrevMove => {
                 let p = state.program.paths.get(sel).ok_or_else(need_path)?;
@@ -1909,6 +1905,51 @@ impl OpenStationApp {
         }
         Ok(())
     }
+
+    /// After `path.teach` ran (the Teach buttons and keys, a menu, the
+    /// Command line), here or in the background: what it made is selected:
+    /// the station's new target, or in a backup the move to it.
+    pub(super) fn after_teach(&mut self, rows: &[String]) {
+        let Some(name) = rows.first() else {
+            return;
+        };
+        if let Some(cell) = self.automation.state.cell.as_ref() {
+            if let Some(mv) = cell
+                .build
+                .moves
+                .iter()
+                .rposition(|m| m.target_label.eq_ignore_ascii_case(name))
+            {
+                self.cell_ui.after_edit(&cell.build);
+                self.cell_ui.select_move(&cell.build, mv);
+                self.cell_ui.tab = super::cell::CellTab::Path;
+            }
+            self.focus = Focus::Cell;
+        } else if let Some(t) = self.automation.state.target_by_name(name) {
+            self.set_focus(Focus::Target(t));
+        }
+        self.after_change();
+    }
+}
+
+/// The engine's `path.teach` for station path `path`: a new target where
+/// the robot's TCP is, in the work frame chosen (the Teach card's frame;
+/// the world when it is not a part or work object). No `wobj=`: without it
+/// the engine teaches in the work frame itself, so a work object named like
+/// a frame word (`World`, `wobj`) or sharing its name with another object
+/// is still the one taught in.
+fn station_teach_call(state: &AppState, path: usize, kind: MoveKind) -> Option<crate::api::Call> {
+    let name = &state.program.paths.get(path)?.name;
+    let kind = if matches!(kind, MoveKind::Joint) {
+        "j"
+    } else {
+        "l"
+    };
+    Some(
+        crate::api::Call::new("path.teach")
+            .with("path", name)
+            .with("kind", kind),
+    )
 }
 
 /// Change a path's moves as one undo step (a move removed through

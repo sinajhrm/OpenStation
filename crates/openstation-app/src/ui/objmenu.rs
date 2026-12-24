@@ -7,6 +7,13 @@
 //! Each menu returns what was chosen ([`MenuAct`]); the window runs it
 //! ([`OpenStationApp::run_menu`]) — edits as commands of the engine
 //! (shown in the Command line), windows opened on what the menu was for.
+//!
+//! What an entry of the path, move and target menus asks for is a pure
+//! function of what the menu is for ([`path_entry_act`],
+//! [`move_entry_act`], [`target_entry_act`]): the menus draw their entries
+//! from it (an entry it answers `None` for is shown disabled), and tests
+//! check every entry without egui. An entry that works on one thing is
+//! disabled for several; the others act on every item the menu is for.
 
 use super::OpenStationApp;
 use super::shell::Command;
@@ -46,9 +53,6 @@ pub(super) enum MenuAct {
     Rename(Vec<String>),
     /// Rename the targets of these paths, or of these moves (`Path:3`).
     RenameTargets(Vec<String>),
-    /// Earlier / later in main (a station path).
-    PathUp(usize),
-    PathDown(usize),
     /// The robot to this target.
     RobotTo(SelKey),
     /// A backup target's configurations (its Properties).
@@ -141,172 +145,250 @@ fn kind_menu(ui: &mut egui::Ui, title: &str, out: &mut Option<&'static str>) {
     });
 }
 
+/// One entry of a menu: enabled when it has something to do (`act`),
+/// which becomes the choice when it is clicked.
+fn entry(
+    ui: &mut egui::Ui,
+    label: impl Into<egui::WidgetText>,
+    tip: Option<&str>,
+    act: Option<MenuAct>,
+    out: &mut Option<MenuAct>,
+) {
+    let mut r = ui.add_enabled(act.is_some(), egui::Button::new(label));
+    if let Some(tip) = tip {
+        r = r.on_hover_text(tip);
+    }
+    if r.clicked()
+        && let Some(a) = act
+    {
+        *out = Some(a);
+    }
+}
+
+/// An entry of the path menu (a station's path or a backup's routine), in
+/// the menu's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathEntry {
+    /// Simulate this path on its own.
+    Simulate,
+    /// Speed for all its moves.
+    SpeedAll(String),
+    /// Zone for all its moves.
+    ZoneAll(String),
+    /// Type for all its moves: `j` (MoveJ) or `l` (MoveL).
+    KindAll(&'static str),
+    /// The Move window on it.
+    MoveWindow,
+    /// The Move window's Align tab on it.
+    Align,
+    /// Run it the other way round.
+    Reverse,
+    /// Repeat path (nest).
+    Repeat,
+    /// Turn its targets along it (a station's path).
+    Orient,
+    /// Select its targets.
+    SelectTargets,
+    /// Auto-configure (a backup's routine).
+    AutoConfigure,
+    /// The reach and configuration check (a station).
+    Reach,
+    /// The orientation optimizer.
+    Optimize,
+    /// Called from main, or not (a station's path).
+    CalledFromMain(bool),
+    /// Cut (the clipboard).
+    Cut,
+    /// Copy.
+    Copy,
+    /// Paste.
+    Paste,
+    /// Duplicate (asks: new targets or the same).
+    Duplicate,
+    /// Rename it.
+    Rename,
+    /// Rename its targets.
+    RenameTargets,
+    /// One place earlier in main (a station's path).
+    Earlier,
+    /// One place later in main (a station's path).
+    Later,
+    /// Delete it (asks about its calls and targets first).
+    Delete,
+}
+
+/// What choosing `e` in path menu `p` asks for; `None` when the menu shows
+/// it disabled (or not at all) for what it is for: an entry that works on
+/// one path is disabled for several, the others act on every path named.
+pub(super) fn path_entry_act(p: &PathMenu<'_>, e: PathEntry) -> Option<MenuAct> {
+    use PathEntry as E;
+    let several = p.names.len() > 1;
+    let names = || list(&p.names);
+    let moves_set = |key: &str, value: &str| {
+        Some(MenuAct::Call(
+            Call::new("moves.set")
+                .with("moves", all_moves(&p.names))
+                .with(key, value),
+        ))
+    };
+    let call = |c: Call| Some(MenuAct::Call(c));
+    match e {
+        E::Simulate => (p.runnable && !several).then_some(MenuAct::Simulate(p.index)),
+        E::SpeedAll(s) => moves_set("speed", &s),
+        E::ZoneAll(z) => moves_set("zone", &z),
+        E::KindAll(k) if matches!(k, "j" | "l") => moves_set("kind", k),
+        E::MoveWindow => Some(MenuAct::Move(p.keys.clone())),
+        E::Align => (p.moves > 0).then(|| MenuAct::Align(p.keys.clone())),
+        E::Reverse if p.moves >= 2 => call(Call::new("path.reverse").with("paths", names())),
+        E::Repeat => (p.moves > 0 && !several).then_some(MenuAct::Repeat(p.index)),
+        E::Orient if !p.backup && p.moves >= 2 => {
+            call(Call::new("path.orient").with("paths", names()))
+        }
+        E::SelectTargets if p.moves > 0 => {
+            let refs: Vec<String> = p.names.iter().map(|n| format!("path:{n}")).collect();
+            call(Call::new("select").with("targets", refs.join(",")))
+        }
+        E::AutoConfigure => {
+            (p.backup && p.moves > 0 && !several).then_some(MenuAct::AutoConf(p.index))
+        }
+        E::Reach => (!p.backup).then_some(MenuAct::Reach),
+        E::Optimize => (p.moves > 0 && !several).then_some(MenuAct::Optimize(p.index)),
+        E::CalledFromMain(on) if p.in_main.is_some() => {
+            call(Call::new("path.main").with("paths", names()).with("on", on))
+        }
+        E::Cut => Some(MenuAct::Window(Command::Cut)),
+        E::Copy => Some(MenuAct::Window(Command::Copy)),
+        E::Paste => Some(MenuAct::Window(Command::Paste)),
+        E::Duplicate => Some(MenuAct::Duplicate(p.names.clone())),
+        E::Rename => Some(MenuAct::Rename(p.names.clone())),
+        E::RenameTargets => {
+            (p.moves > 0 || several).then(|| MenuAct::RenameTargets(p.names.clone()))
+        }
+        // Every path named, one place: `path.order` moves them together.
+        E::Earlier if !p.backup => call(
+            Call::new("path.order")
+                .with("paths", names())
+                .with("up", true),
+        ),
+        E::Later if !p.backup => call(
+            Call::new("path.order")
+                .with("paths", names())
+                .with("down", true),
+        ),
+        E::Delete => Some(MenuAct::DeletePaths(p.names.clone())),
+        E::KindAll(_)
+        | E::Reverse
+        | E::Orient
+        | E::SelectTargets
+        | E::CalledFromMain(_)
+        | E::Earlier
+        | E::Later => None,
+    }
+}
+
 /// Everything a path (or a backup's routine) can do.
 pub(super) fn path_menu(ui: &mut egui::Ui, p: &PathMenu<'_>) -> Option<MenuAct> {
+    use PathEntry as E;
     let mut act = None;
     let several = p.names.len() > 1;
     if several {
         heading(ui, &fill(tw(W::MenuForPaths), &[&p.names.len()]));
     }
-    if ui
-        .add_enabled(
-            p.runnable && !several,
-            egui::Button::new(tw(W::SimulatePath)),
-        )
-        .clicked()
-    {
-        act = Some(MenuAct::Simulate(p.index));
-    }
+    let at = |e: E| path_entry_act(p, e);
+    entry(ui, tw(W::SimulatePath), None, at(E::Simulate), &mut act);
     ui.separator();
     // The moves of the path(s), all at once.
     let (mut speed, mut zone, mut kind) = (None, None, None);
     data_menu(ui, tw(W::SpeedForAll), p.speeds, None, &mut speed);
     data_menu(ui, tw(W::ZoneForAll), p.zones, None, &mut zone);
     kind_menu(ui, tw(W::MenuTypeForAll), &mut kind);
-    let moves = all_moves(&p.names);
-    if let Some(s) = speed {
-        act = Some(MenuAct::Call(
-            Call::new("moves.set")
-                .with("moves", &moves)
-                .with("speed", s),
-        ));
-    }
-    if let Some(z) = zone {
-        act = Some(MenuAct::Call(
-            Call::new("moves.set").with("moves", &moves).with("zone", z),
-        ));
-    }
-    if let Some(k) = kind {
-        act = Some(MenuAct::Call(
-            Call::new("moves.set").with("moves", &moves).with("kind", k),
-        ));
+    let chosen = [
+        speed.map(E::SpeedAll),
+        zone.map(E::ZoneAll),
+        kind.map(E::KindAll),
+    ];
+    if let Some(a) = chosen.into_iter().flatten().find_map(at) {
+        act = Some(a);
     }
     ui.separator();
     // Where it goes.
-    if ui.button(tw(W::MoveWinOpen)).clicked() {
-        act = Some(MenuAct::Move(p.keys.clone()));
-    }
-    if ui
-        .add_enabled(p.moves > 0, egui::Button::new(tw(W::MenuAlign)))
-        .clicked()
-    {
-        act = Some(MenuAct::Align(p.keys.clone()));
-    }
-    if ui
-        .add_enabled(p.moves >= 2, egui::Button::new(tw(W::ReversePath)))
-        .clicked()
-    {
-        act = Some(MenuAct::Call(
-            Call::new("path.reverse").with("paths", list(&p.names)),
-        ));
-    }
-    if ui
-        .add_enabled(
-            p.moves > 0 && !several,
-            egui::Button::new(tw(W::PatternMenu)),
-        )
-        .clicked()
-    {
-        act = Some(MenuAct::Repeat(p.index));
-    }
-    if !p.backup
-        && ui
-            .add_enabled(p.moves >= 2, egui::Button::new(tw(W::BtnOrientAlongPath)))
-            .on_hover_text(tw(W::BtnOrientAlongPathTip))
-            .clicked()
-    {
-        act = Some(MenuAct::Call(
-            Call::new("path.orient").with("paths", list(&p.names)),
-        ));
+    entry(ui, tw(W::MoveWinOpen), None, at(E::MoveWindow), &mut act);
+    entry(ui, tw(W::MenuAlign), None, at(E::Align), &mut act);
+    entry(ui, tw(W::ReversePath), None, at(E::Reverse), &mut act);
+    entry(ui, tw(W::PatternMenu), None, at(E::Repeat), &mut act);
+    if !p.backup {
+        let tip = Some(tw(W::BtnOrientAlongPathTip));
+        entry(ui, tw(W::BtnOrientAlongPath), tip, at(E::Orient), &mut act);
     }
     // What it uses.
-    if ui
-        .add_enabled(p.moves > 0, egui::Button::new(tw(W::MenuSelectTargets)))
-        .on_hover_text(tw(W::MenuSelectTargetsTip))
-        .clicked()
-    {
-        let refs: Vec<String> = p.names.iter().map(|n| format!("path:{n}")).collect();
-        act = Some(MenuAct::Call(
-            Call::new("select").with("targets", refs.join(",")),
-        ));
-    }
+    let tip = Some(tw(W::MenuSelectTargetsTip));
+    entry(
+        ui,
+        tw(W::MenuSelectTargets),
+        tip,
+        at(E::SelectTargets),
+        &mut act,
+    );
     ui.separator();
     // How the robot gets through it.
     if p.backup {
-        if ui
-            .add_enabled(
-                p.moves > 0 && !several,
-                egui::Button::new(tc(C::MenuAutoConf)),
-            )
-            .clicked()
-        {
-            act = Some(MenuAct::AutoConf(p.index));
-        }
-    } else if ui
-        .button(tw(W::BtnReach))
-        .on_hover_text(tw(W::BtnReachTip))
-        .clicked()
-    {
-        act = Some(MenuAct::Reach);
+        entry(
+            ui,
+            tc(C::MenuAutoConf),
+            None,
+            at(E::AutoConfigure),
+            &mut act,
+        );
+    } else {
+        entry(
+            ui,
+            tw(W::BtnReach),
+            Some(tw(W::BtnReachTip)),
+            at(E::Reach),
+            &mut act,
+        );
     }
-    if ui
-        .add_enabled(p.moves > 0 && !several, egui::Button::new(tw(W::OptMenu)))
-        .clicked()
-    {
-        act = Some(MenuAct::Optimize(p.index));
-    }
+    entry(ui, tw(W::OptMenu), None, at(E::Optimize), &mut act);
     if let Some(on) = p.in_main {
         let mut main = on;
-        if ui.checkbox(&mut main, tw(W::CalledFromMain)).changed() {
-            act = Some(MenuAct::Call(
-                Call::new("path.main")
-                    .with("paths", list(&p.names))
-                    .with("on", main),
-            ));
+        if ui.checkbox(&mut main, tw(W::CalledFromMain)).changed()
+            && let Some(a) = at(E::CalledFromMain(main))
+        {
+            act = Some(a);
         }
     }
     ui.separator();
     for (cmd, label) in clip_items() {
-        if cmd == Command::Duplicate {
-            if ui.button(tw(W::MenuDuplicatePath)).clicked() {
-                act = Some(MenuAct::Duplicate(p.names.clone()));
-            }
-        } else if ui.button(label).clicked() {
-            act = Some(MenuAct::Window(cmd));
-        }
+        let (label, e) = match cmd {
+            Command::Cut => (label, E::Cut),
+            Command::Copy => (label, E::Copy),
+            Command::Paste => (label, E::Paste),
+            _ => (tw(W::MenuDuplicatePath), E::Duplicate),
+        };
+        entry(ui, label, None, at(e), &mut act);
     }
     ui.separator();
-    if ui.button(rename_label(p.names.len())).clicked() {
-        act = Some(MenuAct::Rename(p.names.clone()));
-    }
-    if ui
-        .add_enabled(
-            p.moves > 0 || several,
-            egui::Button::new(tw(W::RenameTargetsMenu)),
-        )
-        .on_hover_text(tw(W::RenameTargetsTip))
-        .clicked()
-    {
-        act = Some(MenuAct::RenameTargets(p.names.clone()));
-    }
+    entry(
+        ui,
+        rename_label(p.names.len()),
+        None,
+        at(E::Rename),
+        &mut act,
+    );
+    let tip = Some(tw(W::RenameTargetsTip));
+    entry(
+        ui,
+        tw(W::RenameTargetsMenu),
+        tip,
+        at(E::RenameTargets),
+        &mut act,
+    );
     if !p.backup {
-        if ui
-            .add_enabled(!several, egui::Button::new(tw(W::PathUp)))
-            .clicked()
-        {
-            act = Some(MenuAct::PathUp(p.index));
-        }
-        if ui
-            .add_enabled(!several, egui::Button::new(tw(W::PathDown)))
-            .clicked()
-        {
-            act = Some(MenuAct::PathDown(p.index));
-        }
+        entry(ui, tw(W::PathUp), None, at(E::Earlier), &mut act);
+        entry(ui, tw(W::PathDown), None, at(E::Later), &mut act);
     }
     ui.separator();
-    if ui.button(tw(W::MenuDeletePathAsk)).clicked() {
-        act = Some(MenuAct::DeletePaths(p.names.clone()));
-    }
+    entry(ui, tw(W::MenuDeletePathAsk), None, at(E::Delete), &mut act);
     act
 }
 
@@ -328,12 +410,13 @@ pub(super) struct MoveMenu<'a> {
 /// acts on; the robot to its target); the tree adds its own reorder,
 /// join and delete items after it.
 pub(super) fn move_menu(ui: &mut egui::Ui, m: &MoveMenu<'_>) -> Option<MenuAct> {
+    use MoveEntry as E;
     let mut act = None;
     let several = m.refs.len() > 1;
     if several {
         heading(ui, &fill(tw(W::MenuForMoves), &[&m.refs.len()]));
     }
-    let moves = m.refs.join(",");
+    let at = |e: E| move_entry_act(m, e);
     let (mut speed, mut zone, mut kind) = (None, None, None);
     let current = |v: &str| (!several).then_some(v.to_owned());
     data_menu(
@@ -354,51 +437,84 @@ pub(super) fn move_menu(ui: &mut egui::Ui, m: &MoveMenu<'_>) -> Option<MenuAct> 
         &mut zone,
     );
     kind_menu(ui, tw(W::TreeMoveType), &mut kind);
-    if let Some(s) = speed {
-        act = Some(MenuAct::Call(
-            Call::new("moves.set")
-                .with("moves", &moves)
-                .with("speed", s),
-        ));
+    let chosen = [speed.map(E::Speed), zone.map(E::Zone), kind.map(E::Kind)];
+    if let Some(a) = chosen.into_iter().flatten().find_map(at) {
+        act = Some(a);
     }
-    if let Some(z) = zone {
-        act = Some(MenuAct::Call(
-            Call::new("moves.set").with("moves", &moves).with("zone", z),
-        ));
-    }
-    if let Some(k) = kind {
-        act = Some(MenuAct::Call(
-            Call::new("moves.set").with("moves", &moves).with("kind", k),
-        ));
-    }
-    if let Some(t) = m.target
-        && !several
+    // Shown only for one move with a target (as before: not disabled).
+    if let Some(a) = at(E::RobotTo)
         && ui.button(tr(Text::JogMoveToTarget)).clicked()
     {
-        act = Some(MenuAct::RobotTo(t));
+        act = Some(a);
     }
     ui.separator();
     for (cmd, label) in clip_items() {
-        if ui.button(label).clicked() {
-            act = Some(MenuAct::Window(cmd));
-        }
+        let e = match cmd {
+            Command::Cut => E::Cut,
+            Command::Copy => E::Copy,
+            Command::Paste => E::Paste,
+            _ => E::Duplicate,
+        };
+        entry(ui, label, None, at(e), &mut act);
     }
     ui.separator();
     // A move is renamed by its target's name.
-    if ui
-        .add_enabled(
-            m.target.is_some() || several,
-            egui::Button::new(if several {
-                fill(tw(W::RenameMovesTargets), &[&m.refs.len()])
-            } else {
-                tw(W::RenameMoveTarget).to_owned()
-            }),
-        )
-        .clicked()
-    {
-        act = Some(MenuAct::Rename(m.refs.clone()));
-    }
+    let label = if several {
+        fill(tw(W::RenameMovesTargets), &[&m.refs.len()])
+    } else {
+        tw(W::RenameMoveTarget).to_owned()
+    };
+    entry(ui, label, None, at(E::RenameTarget), &mut act);
     act
+}
+
+/// An entry of the move menu, in the menu's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveEntry {
+    /// Speed of the moves.
+    Speed(String),
+    /// Zone of the moves.
+    Zone(String),
+    /// Type of the moves: `j` (MoveJ) or `l` (MoveL).
+    Kind(&'static str),
+    /// The robot to the move's target.
+    RobotTo,
+    /// Cut (the clipboard).
+    Cut,
+    /// Copy.
+    Copy,
+    /// Paste.
+    Paste,
+    /// Duplicate.
+    Duplicate,
+    /// Rename the moves' targets.
+    RenameTarget,
+}
+
+/// What choosing `e` in move menu `m` asks for; `None` when it is disabled
+/// (or not shown) for what the menu is for.
+pub(super) fn move_entry_act(m: &MoveMenu<'_>, e: MoveEntry) -> Option<MenuAct> {
+    use MoveEntry as E;
+    let several = m.refs.len() > 1;
+    let moves_set = |key: &str, value: &str| {
+        Some(MenuAct::Call(
+            Call::new("moves.set")
+                .with("moves", m.refs.join(","))
+                .with(key, value),
+        ))
+    };
+    match e {
+        E::Speed(s) => moves_set("speed", &s),
+        E::Zone(z) => moves_set("zone", &z),
+        E::Kind(k) if matches!(k, "j" | "l") => moves_set("kind", k),
+        E::Kind(_) => None,
+        E::RobotTo => m.target.filter(|_| !several).map(MenuAct::RobotTo),
+        E::Cut => Some(MenuAct::Window(Command::Cut)),
+        E::Copy => Some(MenuAct::Window(Command::Copy)),
+        E::Paste => Some(MenuAct::Window(Command::Paste)),
+        E::Duplicate => Some(MenuAct::Window(Command::Duplicate)),
+        E::RenameTarget => (m.target.is_some() || several).then(|| MenuAct::Rename(m.refs.clone())),
+    }
 }
 
 /// "Rename…", or "Rename 3…" for several.
@@ -428,32 +544,21 @@ pub(super) struct TargetMenu {
 
 /// Everything a target can do.
 pub(super) fn target_menu(ui: &mut egui::Ui, t: &TargetMenu) -> Option<MenuAct> {
+    use TargetEntry as E;
     let mut act = None;
     let several = t.names.len() > 1;
     if several {
         heading(ui, &fill(tw(W::MenuForTargets), &[&t.names.len()]));
     }
-    let names = list(&t.names);
-    if ui.button(tw(W::MoveWinOpen)).clicked() {
-        act = Some(MenuAct::Move(t.keys.clone()));
-    }
-    if ui.button(tw(W::MenuAlign)).clicked() {
-        act = Some(MenuAct::Align(t.keys.clone()));
-    }
+    let at = |e: E| target_entry_act(t, e);
+    entry(ui, tw(W::MoveWinOpen), None, at(E::MoveWindow), &mut act);
+    entry(ui, tw(W::MenuAlign), None, at(E::Align), &mut act);
     // About the tool's own axes.
-    if ui.button(tw(W::BtnFlipZ)).clicked() {
-        act = Some(MenuAct::Call(
-            Call::new("target.flip").with("targets", &names),
-        ));
-    }
+    entry(ui, tw(W::BtnFlipZ), None, at(E::FlipZ), &mut act);
     ui.menu_button(tw(W::BtnSpinZ), |ui| {
         for d in [90.0, -90.0, 180.0, 45.0, -45.0] {
             if ui.button(format!("{d:+.0}°")).clicked() {
-                act = Some(MenuAct::Call(
-                    Call::new("target.spin")
-                        .with("targets", &names)
-                        .with("deg", d),
-                ));
+                act = at(E::SpinZ(d));
                 ui.close();
             }
         }
@@ -461,104 +566,184 @@ pub(super) fn target_menu(ui: &mut egui::Ui, t: &TargetMenu) -> Option<MenuAct> 
     ui.menu_button(tw(W::MenuAlongToolZ), |ui| {
         for mm in [-50.0, -10.0, -1.0, 1.0, 10.0, 50.0] {
             if ui.button(format!("{mm:+.0} mm")).clicked() {
-                act = Some(MenuAct::Call(
-                    Call::new("target.standoff")
-                        .with("targets", &names)
-                        .with("mm", mm),
-                ));
+                act = at(E::AlongToolZ(mm));
                 ui.close();
             }
         }
     });
     ui.separator();
     // What uses it.
-    let using: Vec<String> = t.names.iter().map(|n| format!("using:{n}")).collect();
-    if ui
-        .add_enabled(
-            t.used > 0 || several,
-            egui::Button::new(tw(W::MenuSelectPathsUsing)),
-        )
-        .clicked()
-    {
-        act = Some(MenuAct::Call(
-            Call::new("select").with("paths", using.join(",")),
-        ));
-    }
-    if ui
-        .add_enabled(
-            t.used > 0 || several,
-            egui::Button::new(tw(W::MenuSelectMovesUsing)),
-        )
-        .clicked()
-    {
-        act = Some(MenuAct::Call(
-            Call::new("select").with("moves", using.join(",")),
-        ));
-    }
+    entry(
+        ui,
+        tw(W::MenuSelectPathsUsing),
+        None,
+        at(E::SelectPathsUsing),
+        &mut act,
+    );
+    entry(
+        ui,
+        tw(W::MenuSelectMovesUsing),
+        None,
+        at(E::SelectMovesUsing),
+        &mut act,
+    );
     ui.separator();
-    if !several && ui.button(tr(Text::JogMoveToTarget)).clicked() {
-        act = Some(MenuAct::RobotTo(t.key));
+    // Shown only for one target (as before: not disabled).
+    if let Some(a) = at(E::RobotTo)
+        && ui.button(tr(Text::JogMoveToTarget)).clicked()
+    {
+        act = Some(a);
     }
     if t.backup {
-        if !several
-            && let SelKey::CellTarget(i) = t.key
+        if let Some(a) = at(E::Configurations)
             && ui.button(tw(W::MenuConfigurations)).clicked()
         {
-            act = Some(MenuAct::Configurations(i));
+            act = Some(a);
         }
     } else {
         if let Some(path) = &t.add_to {
             for (k, word) in [("j", "MoveJ"), ("l", "MoveL")] {
-                if ui
-                    .add_enabled(
-                        !several,
-                        egui::Button::new(fill(tw(W::AddToPath), &[&word, path])),
-                    )
-                    .clicked()
-                    && let Some(n) = t.names.first()
-                {
-                    act = Some(MenuAct::Call(
-                        Call::new("path.add")
-                            .with("path", path)
-                            .with("target", n)
-                            .with("kind", k),
-                    ));
-                }
+                let label = fill(tw(W::AddToPath), &[&word, path]);
+                entry(ui, label, None, at(E::AddToPath(k)), &mut act);
             }
         }
-        if several && ui.button(tw(W::BtnCreatePathFromTargets)).clicked() {
-            act = Some(MenuAct::Call(
-                Call::new("path.from-targets")
-                    .with("targets", &names)
-                    .with("nearest", true),
-            ));
-        }
-        if ui
-            .button(tw(W::BtnReach))
-            .on_hover_text(tw(W::BtnReachTip))
-            .clicked()
+        if let Some(a) = at(E::PathFromTargets)
+            && ui.button(tw(W::BtnCreatePathFromTargets)).clicked()
         {
-            act = Some(MenuAct::Reach);
+            act = Some(a);
         }
+        entry(
+            ui,
+            tw(W::BtnReach),
+            Some(tw(W::BtnReachTip)),
+            at(E::Reach),
+            &mut act,
+        );
     }
     ui.separator();
     for (cmd, label) in clip_items() {
-        if cmd != Command::Paste && ui.button(label).clicked() {
-            act = Some(MenuAct::Window(cmd));
-        }
+        let e = match cmd {
+            Command::Cut => E::Cut,
+            Command::Copy => E::Copy,
+            Command::Duplicate => E::Duplicate,
+            // Nothing is pasted onto a target.
+            _ => continue,
+        };
+        entry(ui, label, None, at(e), &mut act);
     }
     ui.separator();
-    if ui.button(rename_label(t.names.len())).clicked() {
-        act = Some(MenuAct::Rename(t.names.clone()));
-    }
-    if ui
-        .button(tw(W::MenuDeleteTargetAsk))
-        .on_hover_text(tw(W::MenuDeleteTargetTip))
-        .clicked()
-    {
-        act = Some(MenuAct::DeleteTargets(t.names.clone()));
-    }
+    entry(
+        ui,
+        rename_label(t.names.len()),
+        None,
+        at(E::Rename),
+        &mut act,
+    );
+    let tip = Some(tw(W::MenuDeleteTargetTip));
+    entry(ui, tw(W::MenuDeleteTargetAsk), tip, at(E::Delete), &mut act);
     act
+}
+
+/// An entry of the target menu, in the menu's order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TargetEntry {
+    /// The Move window on them.
+    MoveWindow,
+    /// The Move window's Align tab on them.
+    Align,
+    /// Half a turn about their own X (tool Z reversed).
+    FlipZ,
+    /// Turn about their own tool Z, degrees.
+    SpinZ(f64),
+    /// Move along their own tool Z, mm.
+    AlongToolZ(f64),
+    /// Select the paths that use them.
+    SelectPathsUsing,
+    /// Select the moves that use them.
+    SelectMovesUsing,
+    /// The robot to the target.
+    RobotTo,
+    /// A backup target's configurations.
+    Configurations,
+    /// Add it to the selected station path: `j` (MoveJ) or `l` (MoveL).
+    AddToPath(&'static str),
+    /// A new station path through them.
+    PathFromTargets,
+    /// The reach and configuration check (a station).
+    Reach,
+    /// Cut (the clipboard).
+    Cut,
+    /// Copy.
+    Copy,
+    /// Duplicate.
+    Duplicate,
+    /// Rename them.
+    Rename,
+    /// Delete them (asks about the moves that use them first).
+    Delete,
+}
+
+/// What choosing `e` in target menu `t` asks for; `None` when it is
+/// disabled (or not shown) for what the menu is for.
+pub(super) fn target_entry_act(t: &TargetMenu, e: TargetEntry) -> Option<MenuAct> {
+    use TargetEntry as E;
+    let several = t.names.len() > 1;
+    let names = || list(&t.names);
+    let using = || {
+        t.names
+            .iter()
+            .map(|n| format!("using:{n}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let call = |c: Call| Some(MenuAct::Call(c));
+    match e {
+        E::MoveWindow => Some(MenuAct::Move(t.keys.clone())),
+        E::Align => Some(MenuAct::Align(t.keys.clone())),
+        E::FlipZ => call(Call::new("target.flip").with("targets", names())),
+        E::SpinZ(d) => call(
+            Call::new("target.spin")
+                .with("targets", names())
+                .with("deg", d),
+        ),
+        E::AlongToolZ(mm) => call(
+            Call::new("target.standoff")
+                .with("targets", names())
+                .with("mm", mm),
+        ),
+        E::SelectPathsUsing if t.used > 0 || several => {
+            call(Call::new("select").with("paths", using()))
+        }
+        E::SelectMovesUsing if t.used > 0 || several => {
+            call(Call::new("select").with("moves", using()))
+        }
+        E::RobotTo => (!several).then_some(MenuAct::RobotTo(t.key)),
+        E::Configurations => match t.key {
+            SelKey::CellTarget(i) if t.backup && !several => Some(MenuAct::Configurations(i)),
+            _ => None,
+        },
+        E::AddToPath(k) if !t.backup && !several && matches!(k, "j" | "l") => {
+            let (path, target) = (t.add_to.as_ref()?, t.names.first()?);
+            call(
+                Call::new("path.add")
+                    .with("path", path)
+                    .with("target", target)
+                    .with("kind", k),
+            )
+        }
+        E::PathFromTargets if !t.backup && several => call(
+            Call::new("path.from-targets")
+                .with("targets", names())
+                .with("nearest", true),
+        ),
+        E::Reach => (!t.backup).then_some(MenuAct::Reach),
+        E::Cut => Some(MenuAct::Window(Command::Cut)),
+        E::Copy => Some(MenuAct::Window(Command::Copy)),
+        E::Duplicate => Some(MenuAct::Window(Command::Duplicate)),
+        E::Rename => Some(MenuAct::Rename(t.names.clone())),
+        E::Delete => Some(MenuAct::DeleteTargets(t.names.clone())),
+        E::SelectPathsUsing | E::SelectMovesUsing | E::AddToPath(_) | E::PathFromTargets => None,
+    }
 }
 
 /// Everything a work object can do (`id`: the station's; `None` with a
@@ -683,6 +868,60 @@ pub(super) fn clip_items() -> [(Command, &'static str); 4] {
 }
 
 impl OpenStationApp {
+    /// What the path menu is for when it is opened on these paths (a
+    /// station's paths, or a backup's routines; the first is the one
+    /// clicked), without the speed and zone data it lists. `None` when the
+    /// first is not a path or is gone.
+    pub(super) fn path_menu_info(&self, keys: &[SelKey]) -> Option<PathMenu<'static>> {
+        let state = &self.automation.state;
+        match *keys.first()? {
+            SelKey::Path(i) => {
+                let p = state.program.paths.get(i)?;
+                Some(PathMenu {
+                    index: i,
+                    names: keys
+                        .iter()
+                        .filter_map(|k| match k {
+                            SelKey::Path(j) => state.program.paths.get(*j).map(|x| x.name.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    keys: keys.to_vec(),
+                    moves: p.rows.len(),
+                    backup: false,
+                    runnable: true,
+                    in_main: Some(p.in_main),
+                    speeds: &[],
+                    zones: &[],
+                })
+            }
+            SelKey::CellRoutine(r) => {
+                let cell = state.cell.as_ref()?;
+                let rt = cell.build.routines.get(r)?;
+                Some(PathMenu {
+                    index: r,
+                    names: keys
+                        .iter()
+                        .filter_map(|k| match k {
+                            SelKey::CellRoutine(j) => {
+                                cell.build.routines.get(*j).map(|x| x.name.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                    keys: keys.to_vec(),
+                    moves: rt.moves.len(),
+                    backup: true,
+                    runnable: rt.runnable,
+                    in_main: None,
+                    speeds: &[],
+                    zones: &[],
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The menu of these things when they are all of one kind (targets,
     /// moves, paths or parts — the station's or the backup's): the menu
     /// the trees show for them. `None` drawn when they are of several
@@ -784,57 +1023,28 @@ impl OpenStationApp {
                     },
                 )
             }
-            SelKey::Path(i) => {
-                let p = state.program.paths.get(i)?;
+            SelKey::Path(_) => {
+                let info = self.path_menu_info(keys)?;
                 let (speeds, zones) = (speeds_station(), zones_station());
                 path_menu(
                     ui,
                     &PathMenu {
-                        index: i,
-                        names: keys
-                            .iter()
-                            .filter_map(|k| match k {
-                                SelKey::Path(j) => {
-                                    state.program.paths.get(*j).map(|x| x.name.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect(),
-                        keys: keys.to_vec(),
-                        moves: p.rows.len(),
-                        backup: false,
-                        runnable: true,
-                        in_main: Some(p.in_main),
                         speeds: &speeds,
                         zones: &zones,
+                        ..info
                     },
                 )
             }
-            SelKey::CellRoutine(r) => {
-                let cell = state.cell.as_ref()?;
-                let rt = cell.build.routines.get(r)?;
+            SelKey::CellRoutine(_) => {
+                let info = self.path_menu_info(keys)?;
                 let speeds = cell_data("speeddata", &crate::program::SPEEDS);
                 let zones = cell_data("zonedata", &crate::program::ZONES);
                 path_menu(
                     ui,
                     &PathMenu {
-                        index: r,
-                        names: keys
-                            .iter()
-                            .filter_map(|k| match k {
-                                SelKey::CellRoutine(j) => {
-                                    cell.build.routines.get(*j).map(|x| x.name.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect(),
-                        keys: keys.to_vec(),
-                        moves: rt.moves.len(),
-                        backup: true,
-                        runnable: rt.runnable,
-                        in_main: None,
                         speeds: &speeds,
                         zones: &zones,
+                        ..info
                     },
                 )
             }
@@ -919,7 +1129,21 @@ impl OpenStationApp {
         let ctx = self.egui.clone();
         match act {
             MenuAct::Call(call) => {
+                let selected = self
+                    .automation
+                    .state
+                    .program
+                    .paths
+                    .get(self.work.selected_path)
+                    .map(|p| p.name.clone());
                 let _ = self.run_call_maybe_background(&call);
+                // Paths put in another order: the selected one is followed.
+                if call.name.eq_ignore_ascii_case("path.order")
+                    && let Some(i) =
+                        selected.and_then(|n| self.automation.state.program.path_index(&n))
+                {
+                    self.work.selected_path = i;
+                }
                 // A path deleted: the selected one stays in range, the
                 // picked rows go.
                 let n = self.automation.state.program.paths.len();
@@ -964,13 +1188,6 @@ impl OpenStationApp {
             MenuAct::Reach => self.reach_check_now(),
             MenuAct::Rename(refs) => self.ask_rename(refs),
             MenuAct::RenameTargets(paths) => self.ask_rename_targets(paths),
-            MenuAct::PathUp(i) | MenuAct::PathDown(i) => {
-                let up = matches!(act, MenuAct::PathUp(_));
-                if self.automation.state.move_path(i, up) {
-                    self.work.selected_path = if up { i - 1 } else { i + 1 };
-                    self.after_change();
-                }
-            }
             MenuAct::RobotTo(key) => {
                 self.select_keys(&[key]);
                 self.run_command(&ctx, Command::RobotToTarget);
@@ -1208,5 +1425,333 @@ impl OpenStationApp {
         }
         // The backup's own pick changed here: not a new pick to follow.
         self.last_cell_pick = self.cell_ui.pick_key();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use station_model::scene::TargetId;
+
+    /// A menu's engine command, from its text form.
+    fn call(line: &str) -> Option<MenuAct> {
+        Some(MenuAct::Call(Call::parse(line).unwrap()))
+    }
+
+    fn station_paths(names: &[&str], moves: usize) -> PathMenu<'static> {
+        PathMenu {
+            index: 0,
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            keys: (0..names.len()).map(SelKey::Path).collect(),
+            moves,
+            backup: false,
+            runnable: true,
+            in_main: Some(true),
+            speeds: &[],
+            zones: &[],
+        }
+    }
+
+    /// Every entry of the path menu, with what it asks for.
+    fn check_paths(p: &PathMenu<'_>, table: Vec<(PathEntry, Option<MenuAct>)>) {
+        for (entry, want) in table {
+            assert_eq!(
+                path_entry_act(p, entry.clone()),
+                want,
+                "{entry:?} for {:?}",
+                p.names
+            );
+        }
+    }
+
+    #[test]
+    fn path_entries_map_to_engine_calls() {
+        use PathEntry as E;
+        // One station path with three moves: every entry, in menu order.
+        let one = station_paths(&["Path_10"], 3);
+        let keys = one.keys.clone();
+        let names = one.names.clone();
+        check_paths(
+            &one,
+            vec![
+                (E::Simulate, Some(MenuAct::Simulate(0))),
+                (
+                    E::SpeedAll("v200".into()),
+                    call("moves.set moves=Path_10:* speed=v200"),
+                ),
+                (
+                    E::ZoneAll("fine".into()),
+                    call("moves.set moves=Path_10:* zone=fine"),
+                ),
+                (E::KindAll("l"), call("moves.set moves=Path_10:* kind=l")),
+                (E::KindAll("j"), call("moves.set moves=Path_10:* kind=j")),
+                (E::KindAll("c"), None),
+                (E::MoveWindow, Some(MenuAct::Move(keys.clone()))),
+                (E::Align, Some(MenuAct::Align(keys))),
+                (E::Reverse, call("path.reverse paths=Path_10")),
+                (E::Repeat, Some(MenuAct::Repeat(0))),
+                (E::Orient, call("path.orient paths=Path_10")),
+                (E::SelectTargets, call("select targets=path:Path_10")),
+                (E::AutoConfigure, None),
+                (E::Reach, Some(MenuAct::Reach)),
+                (E::Optimize, Some(MenuAct::Optimize(0))),
+                (
+                    E::CalledFromMain(false),
+                    call("path.main paths=Path_10 on=false"),
+                ),
+                (E::Cut, Some(MenuAct::Window(Command::Cut))),
+                (E::Copy, Some(MenuAct::Window(Command::Copy))),
+                (E::Paste, Some(MenuAct::Window(Command::Paste))),
+                (E::Duplicate, Some(MenuAct::Duplicate(names.clone()))),
+                (E::Rename, Some(MenuAct::Rename(names.clone()))),
+                (
+                    E::RenameTargets,
+                    Some(MenuAct::RenameTargets(names.clone())),
+                ),
+                (E::Earlier, call("path.order paths=Path_10 up=true")),
+                (E::Later, call("path.order paths=Path_10 down=true")),
+                (E::Delete, Some(MenuAct::DeletePaths(names))),
+            ],
+        );
+
+        // Too few moves for some entries.
+        let short = station_paths(&["Path_20"], 1);
+        check_paths(
+            &short,
+            vec![
+                (E::Reverse, None),
+                (E::Orient, None),
+                (E::Align, Some(MenuAct::Align(short.keys.clone()))),
+            ],
+        );
+        let empty = station_paths(&["Path_20"], 0);
+        check_paths(
+            &empty,
+            vec![
+                (E::Align, None),
+                (E::Repeat, None),
+                (E::SelectTargets, None),
+                (E::Optimize, None),
+                (E::RenameTargets, None),
+            ],
+        );
+
+        // Several paths: the entries for one path are disabled, the others
+        // act on every path named, in one command.
+        let two = station_paths(&["Path_10", "Path_20"], 3);
+        let names = two.names.clone();
+        check_paths(
+            &two,
+            vec![
+                (E::Simulate, None),
+                (E::Repeat, None),
+                (E::Optimize, None),
+                (
+                    E::SpeedAll("v200".into()),
+                    call("moves.set moves=Path_10:*,Path_20:* speed=v200"),
+                ),
+                (E::Reverse, call("path.reverse paths=Path_10,Path_20")),
+                (E::Orient, call("path.orient paths=Path_10,Path_20")),
+                (
+                    E::SelectTargets,
+                    call("select targets=path:Path_10,path:Path_20"),
+                ),
+                (
+                    E::CalledFromMain(true),
+                    call("path.main paths=Path_10,Path_20 on=true"),
+                ),
+                (E::Earlier, call("path.order paths=Path_10,Path_20 up=true")),
+                (E::Later, call("path.order paths=Path_10,Path_20 down=true")),
+                (E::Rename, Some(MenuAct::Rename(names.clone()))),
+                (E::Delete, Some(MenuAct::DeletePaths(names))),
+            ],
+        );
+
+        // A backup's routine: no station-only entries; Auto-configure.
+        let routine = PathMenu {
+            index: 4,
+            names: vec!["Seam_1".to_owned()],
+            keys: vec![SelKey::CellRoutine(4)],
+            moves: 7,
+            backup: true,
+            runnable: true,
+            in_main: None,
+            speeds: &[],
+            zones: &[],
+        };
+        check_paths(
+            &routine,
+            vec![
+                (E::Simulate, Some(MenuAct::Simulate(4))),
+                (E::KindAll("l"), call("moves.set moves=Seam_1:* kind=l")),
+                (E::Reverse, call("path.reverse paths=Seam_1")),
+                (E::Orient, None),
+                (E::AutoConfigure, Some(MenuAct::AutoConf(4))),
+                (E::Reach, None),
+                (E::CalledFromMain(true), None),
+                (E::Earlier, None),
+                (E::Later, None),
+                (E::Rename, Some(MenuAct::Rename(vec!["Seam_1".to_owned()]))),
+            ],
+        );
+        // A routine with parameters cannot run on its own.
+        let with_params = PathMenu {
+            runnable: false,
+            ..routine
+        };
+        check_paths(&with_params, vec![(E::Simulate, None)]);
+    }
+
+    #[test]
+    fn move_entries_map_to_engine_calls() {
+        use MoveEntry as E;
+        let target = Some(SelKey::Target(TargetId(7)));
+        let one = MoveMenu {
+            refs: vec!["Path_10:2".to_owned()],
+            speed: "v200",
+            zone: "z1",
+            target,
+            speeds: &[],
+            zones: &[],
+        };
+        let table = [
+            (
+                E::Speed("v500".into()),
+                call("moves.set moves=Path_10:2 speed=v500"),
+            ),
+            (
+                E::Zone("z10".into()),
+                call("moves.set moves=Path_10:2 zone=z10"),
+            ),
+            (E::Kind("j"), call("moves.set moves=Path_10:2 kind=j")),
+            (E::Kind("x"), None),
+            (
+                E::RobotTo,
+                Some(MenuAct::RobotTo(SelKey::Target(TargetId(7)))),
+            ),
+            (E::Cut, Some(MenuAct::Window(Command::Cut))),
+            (E::Copy, Some(MenuAct::Window(Command::Copy))),
+            (E::Paste, Some(MenuAct::Window(Command::Paste))),
+            (E::Duplicate, Some(MenuAct::Window(Command::Duplicate))),
+            (E::RenameTarget, Some(MenuAct::Rename(one.refs.clone()))),
+        ];
+        for (entry, want) in table {
+            assert_eq!(move_entry_act(&one, entry.clone()), want, "{entry:?}");
+        }
+        // Several moves (of a station path and a backup's routine alike):
+        // the robot goes to one target only; the rest act on all.
+        let several = MoveMenu {
+            refs: vec!["Seam_1:2".to_owned(), "Seam_1:3".to_owned()],
+            ..one
+        };
+        assert_eq!(move_entry_act(&several, E::RobotTo), None);
+        assert_eq!(
+            move_entry_act(&several, E::Speed("v100".into())),
+            call("moves.set moves=Seam_1:2,Seam_1:3 speed=v100")
+        );
+        assert_eq!(
+            move_entry_act(&several, E::RenameTarget),
+            Some(MenuAct::Rename(several.refs.clone()))
+        );
+        // A move without a named target (an Offs(...) expression).
+        let no_target = MoveMenu {
+            refs: vec!["Seam_1:1".to_owned()],
+            target: None,
+            ..several
+        };
+        assert_eq!(move_entry_act(&no_target, E::RobotTo), None);
+        assert_eq!(move_entry_act(&no_target, E::RenameTarget), None);
+    }
+
+    #[test]
+    fn target_entries_map_to_engine_calls() {
+        use TargetEntry as E;
+        let key = SelKey::Target(TargetId(3));
+        let one = TargetMenu {
+            names: vec!["Target_10".to_owned()],
+            keys: vec![key],
+            key,
+            add_to: Some("Path_10".to_owned()),
+            used: 1,
+            backup: false,
+        };
+        let table = [
+            (E::MoveWindow, Some(MenuAct::Move(vec![key]))),
+            (E::Align, Some(MenuAct::Align(vec![key]))),
+            (E::FlipZ, call("target.flip targets=Target_10")),
+            (E::SpinZ(90.0), call("target.spin targets=Target_10 deg=90")),
+            (
+                E::AlongToolZ(-10.0),
+                call("target.standoff targets=Target_10 mm=-10"),
+            ),
+            (E::SelectPathsUsing, call("select paths=using:Target_10")),
+            (E::SelectMovesUsing, call("select moves=using:Target_10")),
+            (E::RobotTo, Some(MenuAct::RobotTo(key))),
+            (E::Configurations, None),
+            (
+                E::AddToPath("j"),
+                call("path.add path=Path_10 target=Target_10 kind=j"),
+            ),
+            (E::AddToPath("c"), None),
+            (E::PathFromTargets, None),
+            (E::Reach, Some(MenuAct::Reach)),
+            (E::Cut, Some(MenuAct::Window(Command::Cut))),
+            (E::Copy, Some(MenuAct::Window(Command::Copy))),
+            (E::Duplicate, Some(MenuAct::Window(Command::Duplicate))),
+            (E::Rename, Some(MenuAct::Rename(one.names.clone()))),
+            (E::Delete, Some(MenuAct::DeleteTargets(one.names.clone()))),
+        ];
+        for (entry, want) in table {
+            assert_eq!(target_entry_act(&one, entry.clone()), want, "{entry:?}");
+        }
+        // An unused target: nothing uses it to select.
+        let unused = TargetMenu { used: 0, ..one };
+        assert_eq!(target_entry_act(&unused, E::SelectPathsUsing), None);
+        assert_eq!(target_entry_act(&unused, E::SelectMovesUsing), None);
+        // Several: one-target entries are disabled; a path through them.
+        let keys = vec![key, SelKey::Target(TargetId(4))];
+        let two = TargetMenu {
+            names: vec!["Target_10".to_owned(), "Target_20".to_owned()],
+            keys: keys.clone(),
+            ..unused
+        };
+        assert_eq!(target_entry_act(&two, E::RobotTo), None);
+        assert_eq!(target_entry_act(&two, E::AddToPath("l")), None);
+        assert_eq!(
+            target_entry_act(&two, E::PathFromTargets),
+            call("path.from-targets targets=Target_10,Target_20 nearest=true")
+        );
+        assert_eq!(
+            target_entry_act(&two, E::FlipZ),
+            call("target.flip targets=Target_10,Target_20")
+        );
+        assert_eq!(
+            target_entry_act(&two, E::SelectMovesUsing),
+            call("select moves=using:Target_10,using:Target_20")
+        );
+        assert_eq!(
+            target_entry_act(&two, E::MoveWindow),
+            Some(MenuAct::Move(keys))
+        );
+        // A backup's target: its configurations; no station-only entries.
+        let cell = TargetMenu {
+            names: vec!["pEdge".to_owned()],
+            keys: vec![SelKey::CellTarget(1)],
+            key: SelKey::CellTarget(1),
+            add_to: None,
+            used: 1,
+            backup: true,
+        };
+        assert_eq!(
+            target_entry_act(&cell, E::Configurations),
+            Some(MenuAct::Configurations(1))
+        );
+        assert_eq!(target_entry_act(&cell, E::Reach), None);
+        assert_eq!(target_entry_act(&cell, E::AddToPath("j")), None);
+        assert_eq!(
+            target_entry_act(&cell, E::SpinZ(-45.0)),
+            call("target.spin targets=pEdge deg=-45")
+        );
     }
 }

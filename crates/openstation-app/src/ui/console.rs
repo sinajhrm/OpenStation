@@ -70,6 +70,17 @@ impl ConsoleUi {
         }
     }
 
+    /// The commands the log shows, oldest first, as run (their text form).
+    pub(super) fn commands(&self) -> Vec<String> {
+        self.log
+            .iter()
+            .filter_map(|l| match l {
+                Line::Command(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Open it with the keyboard in the input.
     pub(super) fn show(&mut self) {
         self.open = true;
@@ -182,6 +193,11 @@ impl OpenStationApp {
                     let rows = o.rows.clone();
                     self.select_named(&rows);
                 }
+                // What Teach made is selected.
+                if call.name.eq_ignore_ascii_case("path.teach") {
+                    let rows = o.rows.clone();
+                    self.after_teach(&rows);
+                }
                 if call.name.eq_ignore_ascii_case("copy")
                     && self.smoke == super::SmokeMode::Off
                     && let Some(clip) = self.automation.clip.as_ref()
@@ -194,7 +210,7 @@ impl OpenStationApp {
     }
 
     /// Run what was typed: one or more commands (`;` between them).
-    fn run_console_text(&mut self, text: &str) {
+    pub(super) fn run_console_text(&mut self, text: &str) {
         let calls = match api::parse_script(text) {
             Ok(c) => c,
             Err(e) => {

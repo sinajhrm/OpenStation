@@ -31,6 +31,33 @@ pub fn default_motion(kind: MoveKind) -> (&'static str, &'static str) {
     }
 }
 
+/// How a taught move is written ([`AppState::teach_target_with`]); the
+/// default is what the Teach buttons write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TeachHow<'a> {
+    /// The new target's name (`None`: the next free `Target_N`).
+    pub name: Option<&'a str>,
+    /// Its place among the path's steps, calls and instructions counted
+    /// (`None`: the end of the path).
+    pub step: Option<usize>,
+    /// Speed data other than the kind's default ([`default_motion`]).
+    pub speed: Option<&'a str>,
+    /// Zone data other than the kind's default.
+    pub zone: Option<&'a str>,
+}
+
+/// Where [`AppState::order_paths`] puts paths in the order `main` calls
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathOrder {
+    /// One place earlier.
+    Up,
+    /// One place later.
+    Down,
+    /// Together from this place (0 is first).
+    To(usize),
+}
+
 /// Fill a `{}` template in order.
 pub(crate) fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
     let mut out = template.to_owned();
@@ -103,6 +130,19 @@ impl AppState {
                 .targets()
                 .iter()
                 .any(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    /// What is wrong with `name` as the name of a new station target, if
+    /// anything: a target is RAPID data, so it needs a free RAPID name that
+    /// no part, target or path (a PROC of the same module) has.
+    #[must_use]
+    pub fn target_name_problem(&self, name: &str) -> Option<String> {
+        let rules = crate::rename::Rules {
+            rapid: true,
+            path: false,
+        };
+        let taken = |n: &str| self.name_in_use(n) || self.program.path_index(n).is_some();
+        crate::rename::name_problem(name, "", rules, taken)
     }
 
     /// A new target name: `Target_N` with N the next multiple of ten that
@@ -450,6 +490,112 @@ impl AppState {
         Some(name)
     }
 
+    /// Run paths the other way round, all of them as one undo step.
+    /// Returns how many there were.
+    pub fn reverse_paths(&mut self, list: &[usize]) -> usize {
+        let before = self.program.clone();
+        let mut names = Vec::new();
+        for &i in list {
+            if let Some(path) = self.program.paths.get_mut(i) {
+                path.reverse();
+                names.push(path.name.clone());
+            }
+        }
+        self.record_program(
+            before,
+            fill(tw(W::JournalReversePath), &[&names.join(", ")]),
+        );
+        names.len()
+    }
+
+    /// Put paths earlier or later in the order `main` calls them (the
+    /// order of the program's paths), all of them at once and as one undo
+    /// step: `Up` and `Down` move each one place, past the next path that
+    /// is not moved (a path already first, or behind one that cannot move,
+    /// stays); `To(k)` puts them together, in their order, from place `k`
+    /// (0 is first) of the order without them. The selection's paths and
+    /// moves follow. Returns the names of the paths whose place changed
+    /// (none: nothing changed, nothing recorded).
+    ///
+    /// # Errors
+    /// A sentence when the list is empty or names no path.
+    pub fn order_paths(&mut self, list: &[usize], how: PathOrder) -> Result<Vec<String>, String> {
+        let n = self.program.paths.len();
+        let mut moving: Vec<usize> = list.to_vec();
+        moving.sort_unstable();
+        moving.dedup();
+        if moving.is_empty() || moving.iter().any(|&i| i >= n) {
+            return Err(tw(W::NoSuchPath).to_owned());
+        }
+        // order[place] = the index the path at that place has now.
+        let mut order: Vec<usize> = (0..n).collect();
+        match how {
+            PathOrder::Up => {
+                let mut floor = 0;
+                for &i in &moving {
+                    if i == floor {
+                        floor += 1;
+                    } else {
+                        order.swap(i - 1, i);
+                    }
+                }
+            }
+            PathOrder::Down => {
+                let mut end = n;
+                for &i in moving.iter().rev() {
+                    if i + 1 == end {
+                        end -= 1;
+                    } else {
+                        order.swap(i, i + 1);
+                    }
+                }
+            }
+            PathOrder::To(place) => {
+                let rest: Vec<usize> = (0..n).filter(|i| !moving.contains(i)).collect();
+                let at = place.min(rest.len());
+                order = rest[..at]
+                    .iter()
+                    .chain(&moving)
+                    .chain(&rest[at..])
+                    .copied()
+                    .collect();
+            }
+        }
+        let moved: Vec<String> = order
+            .iter()
+            .enumerate()
+            .filter(|(place, old)| place != *old)
+            .filter_map(|(_, &old)| self.program.paths.get(old).map(|p| p.name.clone()))
+            .collect();
+        if moved.is_empty() {
+            return Ok(moved);
+        }
+        let before = self.program.clone();
+        let mut slots: Vec<Option<ProgramPath>> = std::mem::take(&mut self.program.paths)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.program.paths = order.iter().filter_map(|&i| slots[i].take()).collect();
+        // Where each path went (old index -> new place).
+        let mut place_of = vec![0; n];
+        for (place, &old) in order.iter().enumerate() {
+            place_of[old] = place;
+        }
+        let sel = &mut self.selection;
+        for p in &mut sel.paths {
+            *p = place_of.get(*p).copied().unwrap_or(*p);
+        }
+        for (p, _) in &mut sel.path_moves {
+            *p = place_of.get(*p).copied().unwrap_or(*p);
+        }
+        let named: Vec<String> = moving
+            .iter()
+            .map(|&i| before.paths[i].name.clone())
+            .collect();
+        self.record_program(before, fill(tw(W::JournalOrderPath), &[&named.join(", ")]));
+        Ok(moved)
+    }
+
     /// Move a path one place up or down in the order `main` calls them.
     /// `false` at the ends.
     pub fn move_path(&mut self, index: usize, up: bool) -> bool {
@@ -478,6 +624,21 @@ impl AppState {
         path.in_main = on;
         let name = path.name.clone();
         self.record_program(before, fill(tw(W::JournalMainPath), &[&name]));
+    }
+
+    /// Whether `main` calls these paths, all of them as one undo step.
+    /// Returns how many there were.
+    pub fn set_paths_in_main(&mut self, list: &[usize], on: bool) -> usize {
+        let before = self.program.clone();
+        let mut names = Vec::new();
+        for &i in list {
+            if let Some(path) = self.program.paths.get_mut(i) {
+                path.in_main = on;
+                names.push(path.name.clone());
+            }
+        }
+        self.record_program(before, fill(tw(W::JournalMainPath), &[&names.join(", ")]));
+        names.len()
     }
 
     /// Give every move of a path this speed and/or zone (one undo step).
@@ -543,6 +704,22 @@ impl AppState {
         kind: MoveKind,
         frame: Option<ObjectId>,
     ) -> Result<(TargetId, String), String> {
+        self.teach_target_with(path, kind, frame, TeachHow::default())
+    }
+
+    /// [`AppState::teach_target`], with the new target's name, the move's
+    /// place among the path's steps and its speed and zone as `how` says.
+    ///
+    /// # Errors
+    /// As [`AppState::teach_target`], and when the name is not a free RAPID
+    /// name (the check every new target's name gets). Nothing changes then.
+    pub fn teach_target_with(
+        &mut self,
+        path: usize,
+        kind: MoveKind,
+        frame: Option<ObjectId>,
+        how: TeachHow<'_>,
+    ) -> Result<(TargetId, String), String> {
         let tcp = self
             .robot
             .as_ref()
@@ -551,11 +728,18 @@ impl AppState {
         if path >= self.program.paths.len() {
             return Err(tw(W::NoSuchPath).to_owned());
         }
+        let name = how.name.map(str::trim);
+        if let Some(problem) = name.and_then(|n| self.target_name_problem(n)) {
+            return Err(problem);
+        }
         // The target is the frame the TCP (the flange with the robot's
         // tool) has now: position and orientation.
         let world = tcp;
         let local = self.local_in_frame(world, frame)?;
-        let name = self.new_target_name();
+        let name = match name {
+            Some(n) => n.to_owned(),
+            None => self.new_target_name(),
+        };
         let before = self.program.clone();
         let id = self.station.add_target(name.clone(), local, frame);
         let kind = match kind {
@@ -564,12 +748,17 @@ impl AppState {
             k => k,
         };
         let (speed, zone) = default_motion(kind);
-        self.program.paths[path].rows.push(ProgramRow {
+        let row = ProgramRow {
             target: id,
             kind,
-            speed: speed.to_owned(),
-            zone: zone.to_owned(),
-        });
+            speed: how.speed.unwrap_or(speed).to_owned(),
+            zone: how.zone.unwrap_or(zone).to_owned(),
+        };
+        let p = &mut self.program.paths[path];
+        match how.step {
+            None => p.rows.push(row),
+            Some(at) => insert_steps(p, Some(at), vec![PathStep::Move(row)]),
+        }
         self.journal.record(
             Step::Batch(vec![
                 Step::Program(Box::new(before)),

@@ -393,11 +393,16 @@ impl OpenStationApp {
             cancel = true;
         }
         if go && ready {
-            self.run_calls(vec![ask.call()]);
-            self.after_change();
+            self.rename_go(&ask);
         } else if open && !cancel {
             self.rename_ask = Some(ask);
         }
+    }
+
+    /// What the Rename window's Rename button does: its `rename` command.
+    pub(super) fn rename_go(&mut self, ask: &RenameAsk) {
+        self.run_calls(vec![ask.call()]);
+        self.after_change();
     }
 }
 

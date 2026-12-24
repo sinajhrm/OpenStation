@@ -214,6 +214,26 @@ impl AppState {
     /// A sentence when there is no backup or robot, the tool is unknown,
     /// or the edit is refused.
     pub fn backup_teach(&mut self, at: InsertAt, style: &MoveStyle) -> Result<AddedMove, String> {
+        self.backup_teach_named(at, style, "")
+    }
+
+    /// [`AppState::backup_teach`] with the new robtarget called `name`
+    /// (empty: the next free `Target_N`), checked as every new target's
+    /// name is. One edit of the backup, so one build.
+    ///
+    /// # Errors
+    /// As [`AppState::backup_teach`], and when the name is not a free RAPID
+    /// name. Nothing changes then.
+    pub fn backup_teach_named(
+        &mut self,
+        at: InsertAt,
+        style: &MoveStyle,
+        name: &str,
+    ) -> Result<AddedMove, String> {
+        let name = name.trim();
+        if let Some(problem) = self.backup_target_name_problem(name) {
+            return Err(problem);
+        }
         let world = self.backup_tcp_now(&style.tool)?;
         let conf = self
             .robot
@@ -224,11 +244,28 @@ impl AppState {
             at,
             style,
             MoveTo::New {
-                name: String::new(),
+                name: name.to_owned(),
                 world,
                 conf,
             },
         )
+    }
+
+    /// What is wrong with `name` as the name of a new robtarget of the
+    /// opened backup, if anything: the same check as a station
+    /// target's name (and every rename): a RAPID name, no reserved word or
+    /// RW6 instruction, no word the task's modules already use. An empty
+    /// name has no problem: the next free `Target_N` is taken.
+    fn backup_target_name_problem(&self, name: &str) -> Option<String> {
+        let cell = self.cell.as_ref()?;
+        if name.is_empty() {
+            return None;
+        }
+        let rules = crate::rename::Rules {
+            rapid: true,
+            path: false,
+        };
+        crate::rename::name_problem(name, "", rules, |n| !cell.name_free(n))
     }
 
     /// The configuration the modeled robot reaches a TCP pose in, nearest
@@ -342,24 +379,13 @@ impl AppState {
         mode: SnapMode,
         name: &str,
     ) -> Result<PlacedMove, String> {
-        let Some(cell) = self.cell.as_ref() else {
+        if self.cell.is_none() {
             return Err(tw(W::NoBackup).to_owned());
-        };
+        }
         let ray = crate::state::unit_ray(ray.origin, ray.dir)?;
         let name = name.trim();
-        if !name.is_empty() {
-            // The same check as a station target's name (and every
-            // rename): a RAPID name, no reserved word or RW6 instruction,
-            // no word the task's modules already use.
-            let rules = crate::rename::Rules {
-                rapid: true,
-                path: false,
-            };
-            if let Some(problem) =
-                crate::rename::name_problem(name, "", rules, |n| !cell.name_free(n))
-            {
-                return Err(problem);
-            }
+        if let Some(problem) = self.backup_target_name_problem(name) {
+            return Err(problem);
         }
         let (hit, snap) = self.snap_on_ray(ray, mode)?;
         let like = self.cell.as_ref().and_then(|c| {

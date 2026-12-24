@@ -44,6 +44,47 @@ pub(super) enum DeleteAsk {
     },
 }
 
+impl DeleteAsk {
+    /// The engine commands the question's main button runs as it is
+    /// answered now (paths: Delete; targets: with their moves). `None` when
+    /// that button is disabled: nothing chosen, or called paths whose calls
+    /// are to stay.
+    pub(super) fn answer(&self) -> Option<Vec<Call>> {
+        match self {
+            Self::Paths {
+                names,
+                calls,
+                remove_calls,
+                remove_paths,
+                remove_targets,
+                ..
+            } => {
+                let blocked = *remove_paths && *calls > 0 && !*remove_calls;
+                let nothing = !*remove_paths && !(*remove_calls && *calls > 0);
+                if blocked || nothing {
+                    return None;
+                }
+                let list = names.join(",");
+                Some(if *remove_paths {
+                    vec![
+                        Call::new("path.delete")
+                            .with("paths", &list)
+                            .with("calls", *remove_calls)
+                            .with("targets", *remove_targets),
+                    ]
+                } else {
+                    vec![Call::new("path.uncall").with("paths", &list)]
+                })
+            }
+            Self::Targets { names, .. } => Some(vec![
+                Call::new("target.delete")
+                    .with("targets", names.join(","))
+                    .with("moves", true),
+            ]),
+        }
+    }
+}
+
 /// A list of names, shortened.
 fn short(names: &[String]) -> String {
     let first: Vec<&str> = names.iter().take(6).map(String::as_str).collect();
@@ -171,6 +212,7 @@ impl OpenStationApp {
         };
         let mut open = true;
         let mut done: Option<Vec<Call>> = None;
+        let mut go = false;
         let mut cancel = false;
         let title = match &ask {
             DeleteAsk::Paths { names, .. } if names.len() == 1 => {
@@ -235,17 +277,7 @@ impl OpenStationApp {
                         ui.horizontal(|ui| {
                             if super::kit::primary(ui, tw(W::DelGo), !blocked && !nothing).clicked()
                             {
-                                let list = names.join(",");
-                                done = Some(if *remove_paths {
-                                    vec![
-                                        Call::new("path.delete")
-                                            .with("paths", &list)
-                                            .with("calls", *remove_calls)
-                                            .with("targets", *remove_targets),
-                                    ]
-                                } else {
-                                    vec![Call::new("path.uncall").with("paths", &list)]
-                                });
+                                go = true;
                             }
                             if ui.button(tw(W::DupCancel)).clicked() {
                                 cancel = true;
@@ -266,11 +298,7 @@ impl OpenStationApp {
                         )
                         .clicked()
                         {
-                            done = Some(vec![
-                                Call::new("target.delete")
-                                    .with("targets", names.join(","))
-                                    .with("moves", true),
-                            ]);
+                            go = true;
                         }
                         if ui
                             .add_enabled(
@@ -290,15 +318,24 @@ impl OpenStationApp {
                     }
                 }
             });
+        if go {
+            done = ask.answer();
+        }
         if let Some(calls) = done {
-            self.work.tree_pick = None;
-            self.automation.state.selection.clear();
-            self.run_calls(calls);
-            let n = self.automation.state.program.paths.len();
-            self.work.selected_path = self.work.selected_path.min(n.saturating_sub(1));
-            self.after_change();
+            self.delete_go(calls);
         } else if open && !cancel {
             self.delete_ask = Some(ask);
         }
+    }
+
+    /// Run a delete question's answer: nothing stays picked or selected,
+    /// the selected path stays in range.
+    pub(super) fn delete_go(&mut self, calls: Vec<Call>) {
+        self.work.tree_pick = None;
+        self.automation.state.selection.clear();
+        self.run_calls(calls);
+        let n = self.automation.state.program.paths.len();
+        self.work.selected_path = self.work.selected_path.min(n.saturating_sub(1));
+        self.after_change();
     }
 }

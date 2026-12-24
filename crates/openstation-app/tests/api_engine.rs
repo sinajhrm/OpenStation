@@ -1671,3 +1671,295 @@ fn playback_seek_pauses() {
     assert_eq!(robot_joints(&app), before);
     assert_eq!(app.playback.t, cycle);
 }
+
+/// `path.teach` and `path.order` are Edit commands (one undo step, tried on
+/// a copy for an AI client, not asked about in every mode) and tools of
+/// the MCP layer under their tool names.
+#[test]
+fn teach_and_order_are_edit_commands_and_tools() {
+    use openstation_app::agent::{always_asks, is_reading, spec_of};
+    use openstation_app::api::CmdKind;
+    for (command, tool) in [("path.teach", "path_teach"), ("path.order", "path_order")] {
+        let spec = api::find(command).unwrap();
+        assert_eq!(spec.kind, CmdKind::Edit, "{command}");
+        assert!(spec.edits, "{command}");
+        assert!(!always_asks(spec) && !is_reading(spec), "{command}");
+        assert_eq!(spec_of(tool).map(|s| s.name), Some(command));
+    }
+}
+
+/// The angle between two orientations, rad (the sign of a quaternion does
+/// not matter).
+fn turn_between(a: glam::DQuat, b: glam::DQuat) -> f64 {
+    2.0 * a.dot(b).abs().min(1.0).acos()
+}
+
+/// `path.teach` on a station: the target is the robot's TCP in the work
+/// object named, the move is the path's last with the kind's default
+/// motion, one undo step; a name that is taken or not a RAPID name is
+/// refused naming it, and nothing changes.
+#[test]
+fn path_teach_takes_a_name_and_refuses_a_duplicate() {
+    use openstation_app::program::MoveKind;
+    let mut app = AppAutomation::new(AppState::demo());
+    run(&mut app, "robot.joints deg=10,-20,30,0,40,0");
+    let tcp = app
+        .state
+        .robot
+        .as_ref()
+        .unwrap()
+        .tcp_world(&app.state.station)
+        .unwrap();
+    let steps = app.state.journal.undo_len();
+    let moves = app.state.program.paths[0].rows.len();
+
+    let out = run(
+        &mut app,
+        "path.teach path=Path_10 kind=j name=pTaught wobj=wobj_plate",
+    );
+    assert_eq!(out.rows, ["pTaught"]);
+    assert!(out.message.contains("pTaught"), "{}", out.message);
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+    let path = &app.state.program.paths[0];
+    assert_eq!(path.rows.len(), moves + 1);
+    let row = path.rows.last().unwrap();
+    let id = app.state.target_by_name("pTaught").unwrap();
+    assert_eq!(row.target, id);
+    assert_eq!(row.kind, MoveKind::Joint);
+    assert_eq!((row.speed.as_str(), row.zone.as_str()), ("v1000", "z50"));
+    // In the work object named, where the TCP is (within 1e-9 mm).
+    let wobj = app.state.object_by_name("wobj_plate").unwrap();
+    let target = app
+        .state
+        .station
+        .targets()
+        .iter()
+        .find(|t| t.id == id)
+        .unwrap()
+        .clone();
+    assert_eq!(target.frame, Some(wobj));
+    let world = app.state.station.target_world_pose(id).unwrap();
+    assert!((world.translation - tcp.translation).length() < 1e-9);
+    assert!(turn_between(world.rotation, tcp.rotation) < 1e-9);
+    let local = app
+        .state
+        .station
+        .world_pose(wobj)
+        .unwrap()
+        .inverse()
+        .compose(tcp);
+    assert!((target.pose.translation - local.translation).length() < 1e-9);
+
+    // Taken names (any case, a part's, a path's) and names RAPID refuses.
+    for bad in ["pTaught", "PTAUGHT", "Plate", "Path_10", "2nd", "MoveL"] {
+        let err = fails(&mut app, &format!("path.teach path=Path_10 name={bad}"));
+        assert!(err.contains(bad), "{bad}: {err}");
+    }
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+    assert_eq!(app.state.program.paths[0].rows.len(), moves + 1);
+
+    // Without a name: the next free Target_N, a MoveL with its defaults,
+    // at a step given, in the world.
+    let out = run(&mut app, "path.teach path=Path_10 step=1 wobj=world");
+    let name = out.rows[0].clone();
+    assert!(name.starts_with("Target_"), "{name}");
+    let first = &app.state.program.paths[0].rows[0];
+    assert_eq!(first.target, app.state.target_by_name(&name).unwrap());
+    assert_eq!(first.kind, MoveKind::Linear);
+    assert_eq!((first.speed.as_str(), first.zone.as_str()), ("v200", "z1"));
+    assert_eq!(app.state.journal.undo_len(), steps + 2);
+
+    // Undo takes the move and its target away in one step.
+    app.state.undo().unwrap();
+    assert!(app.state.target_by_name(&name).is_none());
+    assert_eq!(app.state.program.paths[0].rows.len(), moves + 1);
+
+    // One path only; a part is not a work object; tool= is a backup's.
+    run(&mut app, "path.new name=Path_20");
+    let steps = app.state.journal.undo_len();
+    let err = fails(&mut app, "path.teach path=Path_10,Path_20 kind=l");
+    assert!(err.contains("name one"), "{err}");
+    let err = fails(&mut app, "path.teach path=Path_10 wobj=Plate");
+    assert!(!err.is_empty());
+    let err = fails(&mut app, "path.teach path=Path_10 tool=tool0");
+    assert!(err.contains("tool="), "{err}");
+    assert_eq!(app.state.journal.undo_len(), steps);
+
+    // A work object's own name comes before the frame words: `wobj=World`
+    // is the work object named World, not the world; a name two objects
+    // share is refused naming it.
+    let named = app
+        .state
+        .station
+        .add_object("World", ObjectKind::WorkObject, Pose::IDENTITY, None)
+        .unwrap();
+    let out = run(&mut app, "path.teach path=Path_10 wobj=World");
+    let id = app.state.target_by_name(&out.rows[0]).unwrap();
+    let frame = app.state.station.targets().iter().find(|t| t.id == id);
+    assert_eq!(frame.unwrap().frame, Some(named));
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+    app.state
+        .station
+        .add_object("wobj_plate", ObjectKind::WorkObject, Pose::IDENTITY, None)
+        .unwrap();
+    let err = fails(&mut app, "path.teach path=Path_10 wobj=wobj_plate");
+    assert!(
+        err.contains("more than one") && err.contains("wobj_plate"),
+        "{err}"
+    );
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+}
+
+/// `path.teach` with a backup open: a robtarget where the TCP is, written
+/// like the move it goes next to, as one edit (one build) and one undo
+/// step; a taken name is refused; `path.order` is a station's.
+#[test]
+fn path_teach_on_a_backup_is_one_edit_and_one_build() {
+    use program_ir::ir::MotionKind;
+    let dir = scratch("teach-backup");
+    let backup = dir.join("Cell");
+    write_sample_backup(&backup).unwrap();
+    let mut app = AppAutomation::new(AppState::default());
+    run(&mut app, &format!("open path=\"{}\"", backup.display()));
+    run(&mut app, "robot.joints deg=0,10,10,0,60,0");
+
+    let cell = app.state.cell.as_ref().unwrap();
+    let (revision, edits) = (cell.revision(), cell.edits().len());
+    let r = cell.build.routine_by_name("Seam_1").unwrap();
+    let moves = cell.build.routines[r].moves.len();
+    let steps = app.state.journal.undo_len();
+    let out = run(&mut app, "path.teach path=Seam_1 kind=j name=pTaught");
+    assert_eq!(out.rows, ["pTaught"]);
+
+    let cell = app.state.cell.as_ref().unwrap();
+    assert_eq!(cell.revision(), revision + 1, "one build");
+    assert_eq!(cell.edits().len(), edits + 1, "one edit");
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+    assert!(cell.build.is_clean(), "{:#?}", cell.build.diagnostics);
+    let rt = &cell.build.routines[r];
+    assert_eq!(rt.moves.len(), moves + 1);
+    let mv = &cell.build.moves[rt.moves.end - 1];
+    assert_eq!(mv.target_label, "pTaught");
+    assert_eq!(mv.kind, MotionKind::Joint);
+    // Written like the move before it: its tool and work object.
+    assert!(mv.tool.eq_ignore_ascii_case("tTorch"), "{}", mv.tool);
+    assert_eq!(cell.frame_name(&mv.frame), "wTable");
+    // The robtarget is where the TCP is (written with 5 decimals in mm and
+    // 8 in the quaternion, so within 1e-4 mm and 1e-6 rad).
+    let robot = app.state.robot.as_ref().unwrap();
+    let flange = robot.flange_world(&app.state.station).unwrap();
+    let tool = cell
+        .build
+        .tools
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case("tTorch"))
+        .unwrap();
+    let tcp = flange.compose(tool.tframe);
+    let t = cell.build.target_by_name("pTaught").unwrap();
+    let world = cell.build.targets[t].world.unwrap();
+    assert!(
+        (world.translation - tcp.translation).length() < 1e-4,
+        "{:?} vs {:?}",
+        world.translation,
+        tcp.translation
+    );
+    assert!(turn_between(world.rotation, tcp.rotation) < 1e-6);
+
+    // A name the program uses is refused naming it; nothing is written.
+    let err = fails(&mut app, "path.teach path=Seam_1 name=pEdge");
+    assert!(err.contains("pEdge"), "{err}");
+    let cell = app.state.cell.as_ref().unwrap();
+    assert_eq!(cell.revision(), revision + 1);
+
+    // after= puts it second; wobj0 writes it in the world.
+    let out = run(&mut app, "path.teach path=Seam_1 after=Seam_1:1 wobj=wobj0");
+    let cell = app.state.cell.as_ref().unwrap();
+    let second = &cell.build.moves[cell.build.routines[r].moves.start + 1];
+    assert_eq!(second.target_label, out.rows[0]);
+    assert_eq!(cell.frame_name(&second.frame), "wobj0");
+    assert_eq!(second.kind, MotionKind::Linear);
+
+    // Station paths only.
+    let err = fails(&mut app, "path.order paths=Seam_1 up=true");
+    assert!(err.contains("station paths"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `path.order`: every path named moves at once, one undo step, past the
+/// paths that do not move; nothing to move is refused; the selection
+/// follows. `path.reverse` and `path.main` on several paths are one undo
+/// step each too.
+#[test]
+fn path_order_moves_every_path_named_in_one_step() {
+    let mut app = AppAutomation::new(AppState::demo());
+    run(&mut app, "path.new name=Path_20");
+    run(&mut app, "path.new name=Path_30");
+    let order = |app: &AppAutomation| -> Vec<String> {
+        app.state
+            .program
+            .paths
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    assert_eq!(order(&app), ["Path_10", "Path_20", "Path_30"]);
+    run(&mut app, "select paths=Path_10");
+    let steps = app.state.journal.undo_len();
+
+    let out = run(&mut app, "path.order paths=Path_30 up=true");
+    assert_eq!(order(&app), ["Path_10", "Path_30", "Path_20"]);
+    assert_eq!(out.rows, order(&app));
+    // Both one place later, in one step.
+    run(&mut app, "path.order paths=Path_10,Path_30 down=true");
+    assert_eq!(order(&app), ["Path_20", "Path_10", "Path_30"]);
+    assert_eq!(app.state.journal.undo_len(), steps + 2);
+    // The selection is still Path_10, at its new place.
+    assert_eq!(app.state.selection.paths, [1]);
+
+    // A path first stays first; nothing moved is refused, nothing recorded.
+    let err = fails(&mut app, "path.order paths=Path_20 up=true");
+    assert!(err.contains("Path_20") && err.contains("first"), "{err}");
+    // A path first and the one after it: neither can go up.
+    let err = fails(&mut app, "path.order paths=Path_20,Path_10 up=true");
+    assert!(err.contains("nothing moved"), "{err}");
+    assert_eq!(app.state.journal.undo_len(), steps + 2);
+
+    // To a place: 1 is first.
+    run(&mut app, "path.order paths=Path_30 to=1");
+    assert_eq!(order(&app), ["Path_30", "Path_20", "Path_10"]);
+    for bad in [
+        "path.order paths=Path_30",
+        "path.order paths=Path_30 up=true down=true",
+        "path.order paths=Path_30 to=0",
+    ] {
+        fails(&mut app, bad);
+    }
+    // One undo puts the order before back.
+    app.state.undo().unwrap();
+    assert_eq!(order(&app), ["Path_20", "Path_10", "Path_30"]);
+
+    // Reverse and called-from-main on several paths: one undo step each.
+    run(&mut app, "path.add path=Path_20 target=Target_10,Target_20");
+    run(&mut app, "path.add path=Path_30 target=Target_20,Target_30");
+    let steps = app.state.journal.undo_len();
+    let targets = |app: &AppAutomation, i: usize| -> Vec<_> {
+        app.state.program.paths[i]
+            .rows
+            .iter()
+            .map(|r| r.target)
+            .collect()
+    };
+    let (a, b) = (targets(&app, 0), targets(&app, 2));
+    run(&mut app, "path.reverse paths=Path_20,Path_30");
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+    let rev = |v: Vec<_>| v.into_iter().rev().collect::<Vec<_>>();
+    assert_eq!(targets(&app, 0), rev(a.clone()));
+    assert_eq!(targets(&app, 2), rev(b.clone()));
+    run(&mut app, "path.main paths=Path_20,Path_30 on=false");
+    assert_eq!(app.state.journal.undo_len(), steps + 2);
+    assert!(!app.state.program.paths[0].in_main && !app.state.program.paths[2].in_main);
+    app.state.undo().unwrap();
+    assert!(app.state.program.paths[0].in_main && app.state.program.paths[2].in_main);
+    app.state.undo().unwrap();
+    assert_eq!((targets(&app, 0), targets(&app, 2)), (a, b));
+}

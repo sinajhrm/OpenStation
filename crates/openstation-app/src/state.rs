@@ -736,17 +736,8 @@ impl AppState {
             return Err(tw(W::PlaceRayBackup).to_owned());
         }
         let name = name.map(str::trim);
-        if let Some(n) = name {
-            // A target is RAPID data: a free RAPID name, not a path's
-            // either (a path is a PROC in the same module).
-            let rules = crate::rename::Rules {
-                rapid: true,
-                path: false,
-            };
-            let taken = |n: &str| self.name_in_use(n) || self.program.path_index(n).is_some();
-            if let Some(problem) = crate::rename::name_problem(n, "", rules, taken) {
-                return Err(problem);
-            }
+        if let Some(problem) = name.and_then(|n| self.target_name_problem(n)) {
+            return Err(problem);
         }
         // The frame must be a work object (checked by local_in_frame),
         // before anything is looked for.

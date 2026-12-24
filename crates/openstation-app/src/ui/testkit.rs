@@ -33,12 +33,20 @@
 //! local API or MCP server, no screenshot, no file dialogs.
 
 use super::context::DemoPointer;
+use super::objmenu::{self, MenuAct};
 use super::{OpenStationApp, SmokeMode, Startup};
 use crate::api::{ApiError, Call, Outcome};
 use crate::render::SceneFrame;
+use crate::selection::SelKey;
 use eframe::App as _;
 use eframe::egui;
 use glam::DVec2;
+use std::time::{Duration, Instant};
+
+pub use super::objmenu::{MoveEntry, PathEntry, TargetEntry};
+
+/// How long [`Headless::settle`] waits for background work at most.
+const SETTLE_LIMIT: Duration = Duration::from_secs(120);
 
 /// The window's size, points: the size the verification screenshots use.
 pub const SIZE: egui::Vec2 = egui::vec2(1280.0, 800.0);
@@ -285,6 +293,110 @@ impl Headless {
     /// The command's own refusal.
     pub fn call(&mut self, call: &Call) -> Result<Outcome, ApiError> {
         self.app.run_call(call)
+    }
+
+    /// Type a line in the Command line and press Enter, as a user does:
+    /// engine commands, and the window's own commands by their shortcut
+    /// ids (`path.teach_j`); background work it starts is waited for.
+    pub fn type_line(&mut self, text: &str) {
+        self.app.run_console_text(text);
+        self.settle();
+    }
+
+    /// The commands the Command line shows, oldest first, in their text
+    /// form: what the menus, buttons, keys and typing ran.
+    #[must_use]
+    pub fn console_commands(&self) -> Vec<String> {
+        self.app.console.commands()
+    }
+
+    /// Run frames until no background task runs (a backup's edit runs on
+    /// a copy and is put in place by a frame), at most two minutes. Returns
+    /// false when work was still running then.
+    pub fn settle(&mut self) -> bool {
+        let deadline = Instant::now() + SETTLE_LIMIT;
+        loop {
+            self.frames(1);
+            if !self.app.tasks.any() {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Choose `entry` in the Paths & targets tree's right-click menu on
+    /// these paths (a station's paths, or an opened backup's routines), as
+    /// a right-click on the first of them does while all of them are
+    /// selected, and run it as the window runs a menu's choice: an edit as
+    /// a command of the engine (a backup's in the background, waited for
+    /// here), a question or a window (Rename, Delete) opened.
+    ///
+    /// Returns the engine command the entry sent (`None` for an entry that
+    /// opens a question or a window).
+    ///
+    /// # Errors
+    /// A name that is no path, or an entry the menu shows disabled for
+    /// these paths: nothing is run then.
+    pub fn choose_path_entry(
+        &mut self,
+        paths: &[&str],
+        entry: PathEntry,
+    ) -> Result<Option<Call>, String> {
+        let state = &self.app.automation.state;
+        let keys = paths
+            .iter()
+            .map(|n| {
+                match state.cell.as_ref() {
+                    Some(c) => c.build.routine_by_name(n).map(SelKey::CellRoutine),
+                    None => state.program.path_index(n).map(SelKey::Path),
+                }
+                .ok_or_else(|| format!("{n} names no path"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let info = self
+            .app
+            .path_menu_info(&keys)
+            .ok_or_else(|| "name at least one path".to_owned())?;
+        let act = objmenu::path_entry_act(&info, entry.clone())
+            .ok_or_else(|| format!("{entry:?} is disabled for {}", paths.join(", ")))?;
+        let call = match &act {
+            MenuAct::Call(c) => Some(c.clone()),
+            _ => None,
+        };
+        self.app.select_keys(&keys);
+        self.app.run_menu(act);
+        self.settle();
+        Ok(call)
+    }
+
+    /// Answer the open Rename window with a new name (or template) and
+    /// press Rename, as a user does. Returns the `rename` command it ran;
+    /// `None` when no Rename window is open.
+    pub fn answer_rename(&mut self, to: &str) -> Option<Call> {
+        let mut ask = self.app.rename_ask.take()?;
+        to.clone_into(&mut ask.template);
+        let call = ask.call();
+        self.app.rename_go(&ask);
+        self.settle();
+        Some(call)
+    }
+
+    /// Press the open delete question's main button (Delete; for targets,
+    /// with their moves) as the question is answered when it opens.
+    /// Returns the commands it ran; `None` when no question is open or its
+    /// button is disabled (the question stays open then).
+    pub fn answer_delete(&mut self) -> Option<Vec<Call>> {
+        let ask = self.app.delete_ask.take()?;
+        let Some(calls) = ask.answer() else {
+            self.app.delete_ask = Some(ask);
+            return None;
+        };
+        self.app.delete_go(calls.clone());
+        self.settle();
+        Some(calls)
     }
 
     /// Start the Assistant panel's verification scene (`--demo-menu

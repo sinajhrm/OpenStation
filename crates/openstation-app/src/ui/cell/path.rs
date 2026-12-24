@@ -7,10 +7,12 @@ use super::{
     CellTab, CellUi, EditAction, OpenStationApp, Pick, Selection, fill, kind_word, name_field,
     source_line,
 };
+use crate::api::Call;
 use crate::cellpaths::MoveStyle;
 use crate::i18n::{CellText as C, WorkText as W, tc, tw};
 use crate::imported::{CellBuild, ImportedCell, InsertAt};
 use crate::program;
+use crate::ui::objmenu::MenuAct;
 use eframe::egui;
 use glam::{DQuat, DVec2, DVec3, EulerRot};
 use program_ir::ir::MotionKind;
@@ -22,11 +24,6 @@ use station_model::scene::Pose;
 pub(in crate::ui) enum PathOp {
     /// A move to a declared target.
     Add { at: InsertAt, target: usize },
-    /// A move to a new target where the robot's TCP is.
-    Teach {
-        at: InsertAt,
-        kind: Option<MotionKind>,
-    },
     /// Remove moves.
     Delete(Vec<usize>),
     /// One place earlier or later.
@@ -524,13 +521,19 @@ impl OpenStationApp {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
+                    // Through the engine (`path.teach`), written as the
+                    // style above says.
+                    let call = at.and_then(|at| {
+                        let (_, style) = cu.style.as_ref()?;
+                        teach_call(cell, at, style, None)
+                    });
                     if ui
-                        .add_enabled(at.is_some(), egui::Button::new(tw(W::TeachHere)))
+                        .add_enabled(call.is_some(), egui::Button::new(tw(W::TeachHere)))
                         .on_hover_text(tw(W::TeachBackupHint))
                         .clicked()
-                        && let Some(at) = at
+                        && let Some(call) = call
                     {
-                        action = Some(EditAction::Path(PathOp::Teach { at, kind: None }));
+                        action = Some(EditAction::Menu(MenuAct::Call(call)));
                     }
                 });
                 ui.label(egui::RichText::new(tw(W::PlaceBackupHint)).small().weak());
@@ -681,8 +684,7 @@ impl OpenStationApp {
         };
         let routine_of = |mv: usize| cell.build.moves.get(mv).map(|m| m.routine);
         let style_routine = match &op {
-            PathOp::Add { at, .. } | PathOp::Teach { at, .. } | PathOp::Call { at, .. } => match at
-            {
+            PathOp::Add { at, .. } | PathOp::Call { at, .. } => match at {
                 InsertAt::Before(m) | InsertAt::After(m) => routine_of(*m),
                 InsertAt::End(r) => Some(*r),
             },
@@ -719,9 +721,6 @@ impl OpenStationApp {
             }
             PathOp::Add { at, target } => style_or(None)
                 .and_then(|s| state.backup_add_move(at, &s, target))
-                .map(|a| Then::Move(a.index)),
-            PathOp::Teach { at, kind } => style_or(kind)
-                .and_then(|s| state.backup_teach(at, &s))
                 .map(|a| Then::Move(a.index)),
             PathOp::Delete(moves) => {
                 let keep = moves.iter().min().copied();
@@ -895,16 +894,30 @@ impl OpenStationApp {
                 EditAction::Path(PathOp::NewPath { module })
             }
             K::TeachL | K::TeachJ => {
+                // The keys (ids path.teach_l / path.teach_j) build the
+                // engine's `path.teach`, written as the panel's style says.
                 let at = cu.insert_at(build).ok_or_else(need_path)?;
                 let kind = if cmd == K::TeachJ {
                     MotionKind::Joint
                 } else {
                     MotionKind::Linear
                 };
-                EditAction::Path(PathOp::Teach {
-                    at,
-                    kind: Some(kind),
-                })
+                let routine = match at {
+                    InsertAt::Before(m) | InsertAt::After(m) => {
+                        build.moves.get(m).map(|x| x.routine)
+                    }
+                    InsertAt::End(r) => Some(r),
+                }
+                .ok_or_else(need_path)?;
+                let style = cu
+                    .style
+                    .as_ref()
+                    .filter(|(r, _)| *r == routine)
+                    .map(|(_, s)| s.clone())
+                    .or_else(|| self.automation.state.backup_move_style(routine, cu.sel.mv))
+                    .ok_or_else(need_path)?;
+                let call = teach_call(cell, at, &style, Some(kind)).ok_or_else(need_path)?;
+                EditAction::Menu(MenuAct::Call(call))
             }
             K::NextMove | K::PrevMove => {
                 let r = routine
@@ -941,6 +954,46 @@ impl OpenStationApp {
         Ok(())
     }
 }
+
+/// The engine's `path.teach` for a backup's routine: a new robtarget where
+/// the robot's TCP is, at `at` (after or before a move of the routine, or
+/// at its end), written as `style` says (its kind unless `kind` is given),
+/// so the Command line shows everything the panel chose.
+fn teach_call(
+    cell: &ImportedCell,
+    at: InsertAt,
+    style: &MoveStyle,
+    kind: Option<MotionKind>,
+) -> Option<Call> {
+    let build = &cell.build;
+    let routine = match at {
+        InsertAt::Before(m) | InsertAt::After(m) => build.moves.get(m)?.routine,
+        InsertAt::End(r) => r,
+    };
+    let r = build.routines.get(routine)?;
+    let joint = matches!(
+        kind.unwrap_or(style.kind),
+        MotionKind::Joint | MotionKind::JointAbsolute
+    );
+    let call = Call::new("path.teach")
+        .with("path", &r.name)
+        .with("kind", if joint { "j" } else { "l" })
+        .with("speed", &style.speed)
+        .with("zone", &style.zone)
+        .with("tool", &style.tool)
+        .with("wobj", cell.frame_name(&style.frame_ref()));
+    // Moves are numbered from 1 in their routine (`Seam_1:3`).
+    let number = |m: usize| {
+        m.checked_sub(r.moves.start)
+            .map(|k| format!("{}:{}", r.name, k + 1))
+    };
+    Some(match at {
+        InsertAt::After(m) => call.with("after", number(m)?),
+        InsertAt::Before(m) => call.with("before", number(m)?),
+        InsertAt::End(_) => call,
+    })
+}
+
 /// ` v100 z1` after a move's text.
 fn write_speed_zone(text: &mut String, speed: &str, zone: &str) -> std::fmt::Result {
     use std::fmt::Write as _;

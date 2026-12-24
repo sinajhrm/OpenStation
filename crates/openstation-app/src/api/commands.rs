@@ -461,6 +461,49 @@ pub(super) static SPECS: &[Spec] = &[
         run: path_add,
     },
     Spec {
+        name: "path.teach",
+        summary: "Teach: a new target where the robot's TCP is now, added to one path as a move (a backup: a robtarget with the robot's configuration), one undo step",
+        params: &[
+            req("path", Kind::Paths, "the path (one)"),
+            opt(
+                "kind",
+                Kind::Choice(&["j", "l"]),
+                "j (MoveJ) or l (MoveL, default)",
+            ),
+            opt(
+                "name",
+                Kind::Text,
+                "the new target's name (default Target_N)",
+            ),
+            opt(
+                "wobj",
+                Kind::Text,
+                "the work object the target is in (a station: default the work frame; a backup: like the move it goes next to; wobj0 is the world)",
+            ),
+            opt(
+                "speed",
+                Kind::Text,
+                "speed data (a station: v1000 for MoveJ, v200 for MoveL; a backup: like the move it goes next to)",
+            ),
+            opt(
+                "zone",
+                Kind::Text,
+                "zone data (a station: z50 for MoveJ, z1 for MoveL; a backup: like the move it goes next to)",
+            ),
+            opt(
+                "tool",
+                Kind::Text,
+                "a backup: the tooldata of the move (default: like the move it goes next to)",
+            ),
+            STEP,
+            BEFORE,
+            AFTER,
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::pathcmds::path_teach,
+    },
+    Spec {
         name: "path.repeat",
         summary: "Repeat a path (nest): copies with their own targets, shifted and turned",
         params: &[
@@ -744,6 +787,23 @@ pub(super) static SPECS: &[Spec] = &[
         edits: true,
         kind: CmdKind::Edit,
         run: path_main,
+    },
+    Spec {
+        name: "path.order",
+        summary: "Put station paths earlier or later in the order main calls them, all at once (one undo step)",
+        params: &[
+            req("paths", Kind::Paths, "the paths"),
+            opt("up", Kind::Bool, "one place earlier"),
+            opt("down", Kind::Bool, "one place later"),
+            opt(
+                "to",
+                Kind::Integer,
+                "together from this place in the order (1 is first)",
+            ),
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::pathcmds::path_order,
     },
     Spec {
         name: "path.call",
@@ -2836,9 +2896,8 @@ fn path_reverse(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     if s.cell.is_some() {
         s.edit_backup(|c| c.reverse_routines(&list))?;
     } else {
-        for &i in &list {
-            let _ = s.reverse_path(i);
-        }
+        // Every path named, one undo step.
+        s.reverse_paths(&list);
     }
     Ok(Outcome::say(format!(
         "reversed {}",
@@ -3353,9 +3412,8 @@ fn path_main(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let on = a.flag_or("on", true)?;
     let s = state(ctx);
     let list = refs::paths(s, a.need("paths")?)?;
-    for &i in &list {
-        s.set_path_in_main(i, on);
-    }
+    // Every path named, one undo step.
+    s.set_paths_in_main(&list, on);
     Ok(Outcome::say(format!(
         "{} {} from main",
         names(list.len(), "path"),

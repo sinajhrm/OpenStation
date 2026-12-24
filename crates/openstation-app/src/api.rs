@@ -27,6 +27,7 @@ pub mod commands;
 mod displaycmds;
 mod inspect;
 mod measuring;
+mod pathcmds;
 mod perfcmds;
 mod playbackcmds;
 mod recentcmds;
