@@ -1541,7 +1541,15 @@ impl OpenStationApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.heading(format!("OpenStation {}", env!("CARGO_PKG_VERSION")));
+                    ui.heading("OpenStation");
+                    // The same line as `--version` and the diagnostics
+                    // bundle, selectable so it can be copied into a report.
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(crate::diag::version_line()).monospace(),
+                        )
+                        .selectable(true),
+                    );
                     ui.label(te(E::AboutText));
                 });
             self.show_about = open;

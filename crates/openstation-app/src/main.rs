@@ -1,7 +1,9 @@
 //! OpenStation entry point.
 //!
 //! Flags:
-//! - `--version` prints the version and exits;
+//! - `--version` prints the version line (`openstation 0.1.0 (abc1234)`,
+//!   `(dev)` for a build not given its commit; `diag::version_line`) and
+//!   exits;
 //! - `--script <file.oscmd>` runs the file's commands of the OpenStation
 //!   API (`openstation_app::api`) without a window, printing what each
 //!   did, and exits (1 at the first that fails); `--exec "<commands>"`
@@ -214,7 +216,7 @@ fn main() -> eframe::Result {
     );
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
-        say!("openstation {}", env!("CARGO_PKG_VERSION"));
+        say(&openstation_app::diag::version_line());
         return Ok(());
     }
     // The OpenStation API without a window: a script file, or commands.

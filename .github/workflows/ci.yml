@@ -125,6 +125,16 @@ jobs:
           grep -Eq '^[[:space:]]*\{[[:space:]]*"attempts"[[:space:]]*:[[:space:]]*\[' "$report" || { echo "the network report is not a report"; exit 1; }
           if grep -Eq '"allowed"[[:space:]]*:[[:space:]]*true' "$report"; then echo "the smoke run was allowed a network attempt"; exit 1; fi
 
+      # docs/RELEASING.md: no path dependency carries a version key (it would
+      # break the build at the next version bump) and CHANGELOG.md has its
+      # [Unreleased] section; the script's own self-test first. Standard
+      # library Python, so one system is enough.
+      - name: Release check (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -I scripts/release-check.py --self-test
+          python3 -I scripts/release-check.py --no-tag
+
   # The real Windows Credential Manager: one test credential written, read
   # and deleted, and a 6 KB value kept in parts (one credential holds at
   # most 2560 bytes). Only this job sets OPENSTATION_TEST_CREDENTIALS=1;

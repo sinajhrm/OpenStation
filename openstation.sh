@@ -450,6 +450,8 @@ do_pack() {
   tdir=$(target_dir) || tdir=
   exe=
   if [ -n "$tdir" ] && [ -x "$tdir/release/$APP_BIN" ]; then exe=$tdir/release/$APP_BIN; fi
+  # pack's own build failed: the program stays out (and the archive is written).
+  if [ "${PACK_NO_PROGRAM:-0}" = 1 ]; then exe=; fi
   # An optimized program older than the sources is another version (a
   # debug build, e.g. smoke, leaves it behind): it stays out.
   if [ -n "$exe" ]; then
@@ -462,7 +464,7 @@ do_pack() {
       exe=
     fi
   fi
-  if [ "${2:-}" != vendor ] && [ -f "$out" ]; then
+  if [ "${2:-}" != vendor ] && [ "${PACK_NO_PROGRAM:-0}" != 1 ] && [ -f "$out" ]; then
     newer=$(pack_files | while IFS= read -r f; do
       if [ -f "$ROOT/$f" ] && [ "$ROOT/$f" -nt "$out" ]; then echo x; break; fi
     done)
@@ -543,6 +545,42 @@ build_app() {
     err 'the build failed (see the compiler output above).'
     exit "$RC"
   fi
+}
+
+# pack builds the optimized app with its commit, so --version, About and the
+# diagnostics bundle of the packed program name it. Only pack sets
+# OPENSTATION_COMMIT: a value that changes with every commit would make every
+# everyday build compile the app again. The next everyday build compiles the
+# app crate once, because the value went away. When the program cannot be built
+# (no cargo, a checkout that does not compile), PACK_NO_PROGRAM=1 makes do_pack
+# write the sources and leave the program out: it may be stale and names no
+# commit.
+build_for_pack() {
+  PACK_NO_PROGRAM=0
+  add_cargo_bin_to_path
+  if ! have cargo; then
+    warn 'pack: cargo was not found, so the archive holds the sources only (sh openstation.sh setup installs Rust).'
+    PACK_NO_PROGRAM=1
+    return 0
+  fi
+  ensure_ready
+  PROFILE_DIR=release
+  PROFILE_FLAG=--release
+  commit=
+  if have git; then commit=$(cd "$ROOT" && git rev-parse --short HEAD 2>/dev/null) || commit=; fi
+  if [ -n "$commit" ]; then
+    say "pack: building the optimized app for commit $commit"
+    (cd "$ROOT" && OPENSTATION_COMMIT=$commit && export OPENSTATION_COMMIT && cargo build --locked -p "$APP_PACKAGE" --release)
+  else
+    say 'pack: building the optimized app (no git commit found to name in it)'
+    (cd "$ROOT" && cargo build --locked -p "$APP_PACKAGE" --release)
+  fi
+  RC=$?
+  if [ "$RC" != 0 ]; then
+    warn 'pack: the build failed (see the compiler output above), so the archive holds the sources only.'
+    PACK_NO_PROGRAM=1
+  fi
+  return 0
 }
 
 run_app() {
@@ -751,8 +789,10 @@ Commands:
            1M-triangle model, indexed and unindexed (extra arguments go to
            the app, e.g. -- --triangles 200000); needs a GPU, not run in CI
   doctor   report what is installed; changes nothing
-  pack     put everything into dist/OpenStation-transfer.tar.gz for another computer
-           (also done after every successful build of the app)
+  pack     build (optimized, with the git commit in --version and About) and put
+           everything into dist/OpenStation-transfer.tar.gz for another computer;
+           if that build fails, the sources only (also done, without a build,
+           after every successful build of the app)
   help     this text
 
 Options:
@@ -813,7 +853,7 @@ case $COMMAND in
     do_pack auto
     ;;
   pack)
-    add_cargo_bin_to_path
+    build_for_pack
     if [ "$VENDOR" = 1 ]; then do_pack manual vendor; else do_pack manual; fi
     ;;
   test)

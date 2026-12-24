@@ -916,7 +916,9 @@ function Get-CargoPassthrough([string]$Default) {
     return $list
 }
 
-function Invoke-BuildApp([string[]]$More) {
+function Invoke-BuildApp([string[]]$More, [bool]$Soft = $false) {
+    # With $Soft a failed build returns its exit code (0 when it built)
+    # instead of stopping the script.
     $profileName = Get-ProfileName
     $started = [DateTime]::UtcNow.Ticks
     $checked = Repair-RestoredSources $profileName
@@ -926,6 +928,7 @@ function Invoke-BuildApp([string[]]$More) {
     Invoke-Cargo $cargoArgs
     $rc = $script:Rc
     if ($checked) { Save-SourceStamp $profileName $started }
+    if ($Soft) { return $rc }
     if ($rc -ne 0) { Stop-Script 'the build failed (see the compiler output above).' $rc }
 }
 
@@ -1116,8 +1119,9 @@ function Add-ZipText($Zip, [string]$Name, [string]$Text) {
     }
 }
 
-function Invoke-Pack([bool]$Quiet = $false, [bool]$WithVendor = $false) {
+function Invoke-Pack([bool]$Quiet = $false, [bool]$WithVendor = $false, [bool]$NoProgram = $false) {
     # Returns nothing; a failure is a warning (the build itself succeeded).
+    # $NoProgram leaves the optimized program out (pack's own build failed).
     try {
         Add-Type -AssemblyName System.IO.Compression
         Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -1129,7 +1133,7 @@ function Invoke-Pack([bool]$Quiet = $false, [bool]$WithVendor = $false) {
         $exe = $null
         $targetDir = $env:CARGO_TARGET_DIR
         if (-not $targetDir) { $targetDir = Get-TargetDir }
-        if ($targetDir) {
+        if ($targetDir -and -not $NoProgram) {
             $candidate = Join-Path $targetDir (Join-Path $Triple (Join-Path 'release' $AppExeName))
             if (Test-Path -LiteralPath $candidate -PathType Leaf) { $exe = $candidate }
         }
@@ -1147,7 +1151,7 @@ function Invoke-Pack([bool]$Quiet = $false, [bool]$WithVendor = $false) {
             }
         }
         # Up to date: nothing newer than the archive.
-        if ((-not $WithVendor) -and (Test-Path -LiteralPath $zip -PathType Leaf)) {
+        if ((-not $WithVendor) -and (-not $NoProgram) -and (Test-Path -LiteralPath $zip -PathType Leaf)) {
             $zipTime = (Get-Item -LiteralPath $zip).LastWriteTimeUtc
             $newer = $false
             foreach ($rel in $files) {
@@ -1230,6 +1234,55 @@ function Invoke-Pack([bool]$Quiet = $false, [bool]$WithVendor = $false) {
 function Invoke-AutoPack {
     if ($env:OPENSTATION_NO_PACK -eq '1') { return }
     Invoke-Pack $true $false
+}
+
+function Get-PackCommit {
+    # The short commit id the packed program carries, or $null without git.
+    $git = Get-ToolPath 'git'
+    if (-not $git) { return $null }
+    $h = Invoke-Quiet $git @('rev-parse', '--short', 'HEAD')
+    if ($h.Code -eq 0 -and $h.Out.Trim()) { return $h.Out.Trim() }
+    return $null
+}
+
+function Invoke-PackBuild {
+    # pack builds the optimized app with its commit, so --version, About and
+    # the diagnostics bundle of the packed program name it. Only pack sets
+    # OPENSTATION_COMMIT: a value that changes with every commit would make
+    # every everyday build compile the app again. The next everyday build
+    # compiles the app crate once, because the value went away.
+    # Returns $true when the program was built. When it was not (no cargo,
+    # a checkout that does not compile, or the optimized program is running
+    # and cannot be replaced), pack still writes the sources and leaves the
+    # program out: it may be stale and names no commit.
+    # Only the last value is returned: other output of the steps is dropped.
+    $null = Add-CargoBinToPath
+    if (-not (Get-ToolPath 'cargo')) {
+        Write-Warn 'pack: cargo was not found, so the archive holds the sources only (openstation.cmd setup installs Rust).'
+        return $false
+    }
+    $null = Initialize-Ready
+    $Opt.Release = $true
+    $commit = Get-PackCommit
+    $before = $env:OPENSTATION_COMMIT
+    if ($commit) {
+        Write-Info "pack: building the optimized app for commit $commit"
+        $env:OPENSTATION_COMMIT = $commit
+    } else {
+        Write-Info 'pack: building the optimized app (no git commit found to name in it)'
+    }
+    $rc = 1
+    try {
+        $out = @(Invoke-BuildApp @() $true)
+        if ($out.Count -gt 0) { $rc = $out[$out.Count - 1] }
+    } finally {
+        $env:OPENSTATION_COMMIT = $before
+    }
+    if ($rc -ne 0) {
+        Write-Warn 'pack: the build failed (see the compiler output above), so the archive holds the sources only. If OpenStation is running from the optimized build, close it and pack again.'
+        return $false
+    }
+    return $true
 }
 function Invoke-Doctor {
     Add-CargoBinToPath
@@ -1322,8 +1375,11 @@ Commands:
            1M-triangle model, indexed and unindexed (extra arguments go to
            the app, e.g. -- --triangles 200000); needs a GPU, not run in CI
   doctor   report what is installed; changes nothing
-  pack     put everything into dist\OpenStation-transfer.zip for another computer
-           (also done after every successful build of the app)
+  pack     build (optimized, with the git commit in --version and About) and put
+           everything into dist\OpenStation-transfer.zip for another computer;
+           if that build fails (close a running optimized OpenStation first),
+           the sources only (also done, without a build, after every
+           successful build of the app)
   help     this text
 
 Options:
@@ -1401,7 +1457,7 @@ function Invoke-Main {
         Write-Info ('built: ' + (Get-AppExe))
         Invoke-AutoPack
     }
-    elseif ($Opt.Command -eq 'pack') { Invoke-Pack $false $Opt.Vendor }
+    elseif ($Opt.Command -eq 'pack') { $built = ($true -eq @(Invoke-PackBuild)[-1]); Invoke-Pack $false $Opt.Vendor (-not $built) }
     elseif ($Opt.Command -eq 'test') { Initialize-Ready; Invoke-Test }
     elseif ($Opt.Command -eq 'check') { Initialize-Ready; Invoke-Check }
     elseif ($Opt.Command -eq 'smoke') { Initialize-Ready; Invoke-Smoke }

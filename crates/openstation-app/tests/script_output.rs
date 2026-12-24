@@ -405,3 +405,25 @@ fn serve_log_never_shows_a_key() {
     assert_eq!(files_holding(&logs, &token), Vec::<PathBuf>::new());
     let _ = std::fs::remove_dir_all(&profile);
 }
+
+/// `--version` prints exactly the line the About window, the diagnostics
+/// bundle and crash reports show (one function builds it), on a line of its
+/// own, and nothing else.
+#[test]
+fn version_flag_prints_the_version_line() {
+    let out = Command::new(env!("CARGO_BIN_EXE_openstation-app"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "exit {:?}", out.status.code());
+    assert_eq!(
+        stdout.trim_end_matches(['\r', '\n']),
+        openstation_app::diag::version_line(),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.starts_with(&format!("openstation {} (", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
+}

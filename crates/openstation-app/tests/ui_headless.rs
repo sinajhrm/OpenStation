@@ -62,6 +62,22 @@ fn the_window_runs_frames_headless() {
     assert_eq!(h.app.automation.state.journal.undo_len(), 0);
 }
 
+/// REL-b4: File > About OpenStation, opened with the pointer, shows the one
+/// version line `--version`, the diagnostics bundle and crash reports show
+/// (`diag::version_line`), not a version of its own.
+#[test]
+fn the_about_window_shows_the_version_line() {
+    let line = openstation_app::diag::version_line();
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    assert!(!h.texts().contains(&line), "shown before About opened");
+    assert!(h.click_text(te(E::MenuFile)), "{:#?}", h.texts());
+    assert!(h.click_text(te(E::MenuAbout)), "{:#?}", h.texts());
+    h.frames(2);
+    let texts = h.texts();
+    assert!(texts.contains(&line), "{line:?} not in {texts:#?}");
+}
+
 /// The perf orbit in the window (M2-b1): `perf.orbit` typed as in the
 /// Command line turns the 3D view by a scripted drag through the real input
 /// path, counts the frames of each stage after the skipped ones, and puts

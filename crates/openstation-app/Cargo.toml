@@ -6,29 +6,29 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-automation-api = { version = "0.0.1", path = "../automation-api" }
+automation-api = { path = "../automation-api" }
 # M7 slice: manifest-hashed transfer packages (SHA-256 from codec, no
 # external dep).
-backup = { version = "0.0.1", path = "../backup" }
-kine = { version = "0.0.1", path = "../kine" }
+backup = { path = "../backup" }
+kine = { path = "../kine" }
 # M8 (ADR-013): the assistant's providers (wire formats, sign-in, usage).
-ai-core = { version = "0.0.1", path = "../ai-core" }
+ai-core = { path = "../ai-core" }
 # M8 (ADR-013): the MCP server other AI applications connect to.
-mcp = { version = "0.0.1", path = "../mcp" }
+mcp = { path = "../mcp" }
 # Decision D11: the shared primitives (the PNG writer's CRC-32 and
 # Adler-32). Workspace crate, standard library only.
-codec = { version = "0.0.1", path = "../codec" }
+codec = { path = "../codec" }
 # Decision D6: the network guard every listener, connection and program
 # start of the application asks first (std only).
-netguard = { version = "0.0.1", path = "../netguard" }
+netguard = { path = "../netguard" }
 # M5 slice: the Program panel generates RAPID, checks it with the real
 # toolchain (rapid-core -> program-ir) and runs it on the virtual
 # controller; all workspace crates, no new external dependency.
-program-ir = { version = "0.0.1", path = "../program-ir" }
-rapid-core = { version = "0.0.1", path = "../rapid-core" }
-virtual-controller = { version = "0.0.1", path = "../virtual-controller" }
-station-model = { version = "0.0.1", path = "../station-model" }
-viewport = { version = "0.0.1", path = "../viewport" }
+program-ir = { path = "../program-ir" }
+rapid-core = { path = "../rapid-core" }
+virtual-controller = { path = "../virtual-controller" }
+station-model = { path = "../station-model" }
+viewport = { path = "../viewport" }
 # ADR-007: glam is the workspace 3D math library; bytemuck is already in the
 # build via eframe/wgpu and is used here only to view vertex/uniform structs
 # as GPU bytes.

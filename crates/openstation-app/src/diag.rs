@@ -133,15 +133,30 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// The program's version as `--version`, About and the bundle show it:
-/// `openstation 0.0.1 (abc1234)`, or `(dev)` for a build that was not given
-/// its commit (`OPENSTATION_COMMIT` at build time; everyday builds are not).
+/// The program's version as `--version`, About, the diagnostics bundle,
+/// crash reports and the log's first line show it: `openstation 0.1.0
+/// (abc1234)`, or `openstation 0.1.0 (dev)` for a build that was not given
+/// its commit.
+///
+/// The commit comes only from `OPENSTATION_COMMIT` at build time, which the
+/// launchers' `pack` (and the release builds) set and nothing else does: a
+/// value that changed with every commit would make every everyday build
+/// compile this crate again (docs/decisions.md, package REL-b4).
 #[must_use]
 pub fn version_line() -> String {
-    let commit = option_env!("OPENSTATION_COMMIT")
-        .filter(|c| !c.trim().is_empty())
-        .unwrap_or("dev");
-    format!("openstation {} ({commit})", env!("CARGO_PKG_VERSION"))
+    version_text(option_env!("OPENSTATION_COMMIT"))
+}
+
+/// [`version_line`] for a given commit: `None`, or one that is empty or only
+/// spaces, reads `dev`; the commit is shown trimmed.
+#[must_use]
+pub fn version_text(commit: Option<&str>) -> String {
+    let commit = commit.map(str::trim).filter(|c| !c.is_empty());
+    format!(
+        "openstation {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        commit.unwrap_or("dev")
+    )
 }
 
 /// The build kind: `debug` or `release`.
@@ -335,8 +350,38 @@ mod tests {
             "{v}"
         );
         assert!(v.ends_with(')'), "{v}");
+        // In the brackets: `dev`, or a commit that is not empty and has no
+        // spaces or line breaks (the launchers' value is trimmed).
+        let inside = v
+            .strip_prefix(&format!("openstation {} (", env!("CARGO_PKG_VERSION")))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_default();
+        assert!(!inside.is_empty(), "{v}");
+        assert!(!inside.contains(char::is_whitespace), "{v}");
         assert!(target_text().contains(std::env::consts::OS));
         assert!(["debug", "release"].contains(&profile()));
+    }
+
+    #[test]
+    fn version_line_includes_commit_when_set() {
+        let v = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            version_text(Some("abc1234")),
+            format!("openstation {v} (abc1234)")
+        );
+        // The launchers' value may end with a line break.
+        assert_eq!(
+            version_text(Some(" abc1234\n")),
+            format!("openstation {v} (abc1234)")
+        );
+    }
+
+    #[test]
+    fn version_line_says_dev_when_unset() {
+        let dev = format!("openstation {} (dev)", env!("CARGO_PKG_VERSION"));
+        assert_eq!(version_text(None), dev);
+        assert_eq!(version_text(Some("")), dev);
+        assert_eq!(version_text(Some("  \t")), dev);
     }
 
     #[test]
