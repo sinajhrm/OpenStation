@@ -14,12 +14,19 @@
 
 use super::aabb::{Aabb, F32_PAD_MM};
 use super::gjk;
-use super::shape::{Support, Tri};
+use super::shape::{Placed, Support, Tri};
 use glam::DVec3;
 use station_model::bvh::Bvh;
 use station_model::mesh::Mesh;
+use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
+
+/// Margin (mm) taken off a box gap measured in a polytope's own frame
+/// ([`TriMesh::distance_to_placed`]): moving a box into that frame rounds
+/// by about 1e-12 mm at robot size, and a gap must never come out above
+/// the true distance.
+const OWN_FRAME_PAD_MM: f64 = 1e-9;
 
 // ASSUMPTION: the margins of the inside test below are OpenStation's
 // choices (the collision brief gives the two 1e-9 mm values; the relative
@@ -359,6 +366,80 @@ impl TriMesh {
     }
 }
 
+impl TriMesh {
+    /// [`Self::distance_to`] for a polytope under a pose (given in the
+    /// mesh's frame), with the same contract and a sharper search.
+    ///
+    /// A long piece that lies askew has a box in the mesh's frame that is
+    /// mostly empty, and every triangle in that box would get a GJK query.
+    /// Here a part of the mesh is also left out when it is further than
+    /// the best distance so far from the polytope's own box, measured in
+    /// the polytope's frame (a rigid move keeps distances, so that gap is
+    /// never above the true distance either). For a box-shaped piece that
+    /// is the piece itself.
+    #[must_use]
+    pub fn distance_to_placed(&self, placed: &Placed<'_>, upper: f64) -> MeshDistance {
+        let upper = if upper.is_nan() {
+            f64::INFINITY
+        } else {
+            upper.max(0.0)
+        };
+        let frame_box = placed.aabb();
+        let own_box = placed.shape.aabb();
+        let to_own = placed.pose.inverse();
+        // The gap to the polytope's own box of something that `held`
+        // holds, less a margin far above the rounding of the move.
+        let own_gap = |held: &Aabb| (held.distance(&own_box) - OWN_FRAME_PAD_MM).max(0.0);
+        let best = Cell::new(upper);
+        let mut out = MeshDistance {
+            distance: upper,
+            on_mesh: DVec3::NAN,
+            on_shape: DVec3::NAN,
+            triangle: MeshDistance::NO_TRIANGLE,
+        };
+        self.bvh.for_each_near(
+            upper,
+            |lo, hi| {
+                let node = Aabb::from_f32(lo, hi).inflate(F32_PAD_MM);
+                let gap = node.distance(&frame_box);
+                if gap >= best.get() {
+                    gap
+                } else {
+                    gap.max(own_gap(&node.transformed(&to_own)))
+                }
+            },
+            |t| {
+                let Some(tri) = self.triangle(t) else {
+                    return out.distance;
+                };
+                if tri.aabb().distance(&frame_box) >= out.distance {
+                    return out.distance;
+                }
+                let [a, b, c] = tri.0.map(|p| to_own.transform_point(p));
+                let in_own = Aabb {
+                    min: a.min(b).min(c),
+                    max: a.max(b).max(c),
+                };
+                if own_gap(&in_own) >= out.distance {
+                    return out.distance;
+                }
+                let r = gjk::distance(placed, &tri);
+                if r.lower_bound < out.distance {
+                    out = MeshDistance {
+                        distance: r.lower_bound,
+                        on_mesh: r.on_b,
+                        on_shape: r.on_a,
+                        triangle: t,
+                    };
+                    best.set(out.distance);
+                }
+                out.distance
+            },
+        );
+        out
+    }
+}
+
 impl fmt::Debug for TriMesh {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TriMesh")
@@ -374,7 +455,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::super::shape::Placed;
-    use super::super::testkit::{Solid, arb_pose, arb_solid, cuboid, on_triangle, prism};
+    use super::super::testkit::{Lcg, Solid, arb_pose, arb_solid, cuboid, on_triangle, prism};
     use super::*;
     use glam::{DQuat, Vec3};
     use proptest::prelude::*;
@@ -467,6 +548,85 @@ mod tests {
             1,
             "Debug stays short: it does not print the vertices"
         );
+    }
+
+    #[test]
+    fn distance_to_placed_agrees_with_distance_to_and_brute_force() {
+        // Long and short pieces under any pose around a plate with a
+        // hole: the sharper search must give what the plain one gives,
+        // and both must agree with GJK against every triangle.
+        let plate = tm(plate_with_hole(300.0, 100.0, 20.0, 64));
+        let shapes = [
+            prism(40.0, 30.0, 600.0, 28),
+            cuboid([-20.0, -30.0, -400.0], [20.0, 30.0, 400.0]),
+            cuboid([-5.0; 3], [5.0; 3]),
+        ];
+        let mut rng = Lcg::new(0x5EED_0B0C);
+        let before = cap_hits();
+        let (mut found, mut left_out) = (0, 0);
+        for case in 0..240_usize {
+            let placed = Placed {
+                shape: &shapes[case % shapes.len()],
+                pose: rng.pose(450.0),
+            };
+            // The distance is between the smallest lower bound and the
+            // smallest upper bound over all triangles.
+            let (mut lowest, mut highest) = (f64::INFINITY, f64::INFINITY);
+            for t in 0..plate.triangle_count() {
+                let tri = plate.triangle(u32::try_from(t).unwrap()).unwrap();
+                let r = gjk::distance(&placed, &tri);
+                lowest = lowest.min(r.lower_bound);
+                highest = highest.min(r.distance);
+            }
+            for upper in [f64::INFINITY, 80.0, 2.0] {
+                let plain = plate.distance_to(&placed, &placed.aabb(), upper);
+                let sharp = plate.distance_to_placed(&placed, upper);
+                assert!(
+                    sharp.distance <= highest + 1e-9,
+                    "case {case}, limit {upper}: {} is above the distance {highest}",
+                    sharp.distance
+                );
+                if highest < upper - 1e-6 {
+                    assert!(sharp.found() && plain.found(), "case {case}, limit {upper}");
+                    assert!(
+                        sharp.distance >= lowest - 1e-9,
+                        "case {case}, limit {upper}"
+                    );
+                    let tri = plate.triangle(sharp.triangle).unwrap();
+                    let [a, b, c] = tri.0;
+                    assert!(on_triangle(sharp.on_mesh, a, b, c, 1e-6));
+                    found += 1;
+                } else if lowest > upper + 1e-6 {
+                    assert!(
+                        !sharp.found() && !plain.found(),
+                        "case {case}, limit {upper}"
+                    );
+                    assert_eq!(sharp.distance, upper);
+                    assert!(sharp.on_mesh.is_nan() && sharp.on_shape.is_nan());
+                    left_out += 1;
+                }
+                assert!(
+                    (sharp.distance - plain.distance).abs() <= 1e-9 * (1.0 + plain.distance),
+                    "case {case}, limit {upper}: {} against {}",
+                    sharp.distance,
+                    plain.distance
+                );
+            }
+        }
+        assert!(
+            found > 200 && left_out > 100,
+            "{found} found, {left_out} left out"
+        );
+        assert_eq!(cap_hits(), before, "a GJK walk hit the iteration cap");
+        // A limit that is not a number is no limit; a negative one is 0.
+        // (The small cube 45 mm above the plate's top, beside the hole.)
+        let placed = Placed {
+            shape: &shapes[2],
+            pose: Pose::from_translation(DVec3::new(200.0, 0.0, 70.0)),
+        };
+        let far = plate.distance_to_placed(&placed, f64::NAN);
+        assert!(far.found() && (far.distance - 45.0).abs() < 1e-9, "{far:?}");
+        assert!(!plate.distance_to_placed(&placed, -3.0).found());
     }
 
     #[test]

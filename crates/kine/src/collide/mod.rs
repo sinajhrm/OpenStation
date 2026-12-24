@@ -1,10 +1,9 @@
 //! Collision geometry: convex shapes, a distance query between them, and
 //! triangle-mesh parts.
 //!
-//! This is the narrow phase and the shapes of the collision check
-//! (`docs/milestones/m3-kinematics.md`: AABB broad phase, convex narrow
-//! phase). The scene, the collision matrix and contact times along a run
-//! build on it.
+//! This is the collision check of `docs/milestones/m3-kinematics.md`: an
+//! AABB broad phase, a convex narrow phase, a matrix of the pairs that
+//! are checked, and the time of contact along a run.
 //!
 //! - [`aabb`]: axis-aligned boxes in `f64`.
 //! - [`shape`]: convex shapes as support functions. A robot link or a tool
@@ -15,6 +14,14 @@
 //! - [`trimesh`]: [`TriMesh`], a part as its exact triangles over the
 //!   mesh's own BVH: nearest triangle, box query, closedness and an
 //!   inside test.
+//! - [`scene`]: [`CollisionScene`], the robot's bodies and the parts
+//!   around it, the [`Matrix`] of pairs that are checked with its default
+//!   exclusions, the bound on how far a body can move over a joint step,
+//!   and the check of one pose.
+//! - [`sweep`]: the check of a run. Conservative advancement finds when a
+//!   pair first comes into contact between two samples, never late; exits
+//!   are bisected; a run can be checked in chunks on several threads and
+//!   merged into the report one pass would give.
 //!
 //! # Rules of the module
 //!
@@ -41,7 +48,9 @@
 
 pub mod aabb;
 pub mod gjk;
+pub mod scene;
 pub mod shape;
+pub mod sweep;
 pub mod trimesh;
 
 #[cfg(test)]
@@ -49,5 +58,11 @@ mod testkit;
 
 pub use aabb::{Aabb, F32_PAD_MM};
 pub use gjk::{GjkResult, distance};
+pub use scene::{
+    BodyKey, CONTACT_TOL_MM, CollisionScene, Matrix, MovingBody, OffReason, PairHit, StaticBody,
+};
 pub use shape::{ConvexPolytope, Placed, Support, Tri};
+pub use sweep::{
+    Chunk, Continued, Event, Sample, SweepOptions, SweepReport, chunk_ranges, merge_chunks,
+};
 pub use trimesh::{MeshDistance, TriMesh};

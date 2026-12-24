@@ -48,8 +48,9 @@
 //! tools, a GJK distance query with the signed-volumes sub-algorithm
 //! (upper bound, lower bound and nearest points), and triangle-mesh parts
 //! over the mesh's shared BVH (nearest triangle, box query, closedness,
-//! inside test). The collision scene, the matrix and contact times along a
-//! run are still open (`docs/milestones/m3-kinematics.md`).
+//! inside test); the collision scene with its matrix of checked pairs,
+//! the check of one pose, and contact times along a run by conservative
+//! advancement, never late (`collide::scene`, `collide::sweep`).
 
 pub mod collide;
 pub mod fk;

@@ -18,11 +18,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::scene::{BodyKey, MovingBody, StaticBody};
 use super::shape::{ConvexPolytope, Tri};
+use super::sweep::Sample;
+use super::trimesh::TriMesh;
+use crate::model::RobotModel;
 use glam::{DQuat, DVec3, Vec3};
 use proptest::prelude::*;
 use station_model::mesh::Mesh;
 use station_model::scene::Pose;
+use std::sync::Arc;
 
 /// The point of segment `ab` nearest `p`.
 pub(crate) fn closest_on_segment(p: DVec3, a: DVec3, b: DVec3) -> DVec3 {
@@ -395,6 +400,68 @@ impl Solid {
     }
 }
 
+/// The bodies of the scripted interference scene
+/// (`docs/plan/m3-collision.md`): one box per link of the IRB 4600 at the
+/// zero pose in robot-base coordinates, and a tool box given in the flange
+/// frame (x and y -20..20, z 0..300), which comes out as x 1580..1880,
+/// y -20..20, z 1745..1785.
+pub(crate) fn scripted_bodies(model: &RobotModel) -> Vec<MovingBody> {
+    let links: [([f64; 3], [f64; 3]); 6] = [
+        ([-200.0, -200.0, 380.0], [300.0, 200.0, 600.0]),
+        ([70.0, -150.0, 400.0], [280.0, 150.0, 1700.0]),
+        ([70.0, -120.0, 1480.0], [460.0, 120.0, 1860.0]),
+        ([430.0, -100.0, 1680.0], [1460.0, 100.0, 1850.0]),
+        ([1380.0, -60.0, 1700.0], [1555.0, 60.0, 1830.0]),
+        ([1552.0, -63.0, 1702.0], [1580.0, 63.0, 1828.0]),
+    ];
+    let mut bodies: Vec<MovingBody> = (1_u8..)
+        .zip(links)
+        .map(|(k, (min, max))| MovingBody::link(k, vec![cuboid(min, max)]))
+        .collect();
+    bodies.push(MovingBody::tool(
+        model,
+        &[cuboid([-20.0, -20.0, 0.0], [20.0, 20.0, 300.0])],
+    ));
+    bodies
+}
+
+/// A part: the box between two corners, as a closed mesh at the world
+/// origin, named `Object(id)`.
+pub(crate) fn box_part(id: u64, min: [f32; 3], max: [f32; 3]) -> StaticBody {
+    let mesh = Mesh::cuboid(Vec3::from_array(min), Vec3::from_array(max));
+    StaticBody {
+        key: BodyKey::Object(id),
+        mesh: Arc::new(TriMesh::new(Arc::new(mesh)).unwrap()),
+        world: Pose::IDENTITY,
+    }
+}
+
+/// The scripted scene's wall: x 0..3000, z 0..2500, y from `y0` to `y1`.
+pub(crate) fn wall_part(id: u64, y0: f32, y1: f32) -> StaticBody {
+    box_part(id, [0.0, y0, 0.0], [3000.0, y1, 2500.0])
+}
+
+/// A run in which only axis 1 turns, at `rate` rad/s from 0, sampled
+/// every `dt` seconds up to `t_end`.
+pub(crate) fn axis1_run(rate: f64, t_end: f64, dt: f64) -> Vec<Sample> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let n = (t_end / dt).round() as usize;
+    (0..=n)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = t_end * (i as f64) / (n as f64);
+            Sample {
+                t,
+                joints: [rate * t, 0.0, 0.0, 0.0, 0.0, 0.0],
+            }
+        })
+        .collect()
+}
+
 /// A coordinate triple in ±2.5: anywhere, or on a grid of 0.5 (so that
 /// touching, coplanar and parallel shapes are common).
 fn arb_point() -> impl Strategy<Value = (DVec3, DVec3, bool)> {
@@ -425,6 +492,38 @@ pub(crate) fn box_corners(p: DVec3, q: DVec3) -> [DVec3; 8] {
         );
     }
     out
+}
+
+/// The separating-axis test for two boxes, an oracle that shares nothing
+/// with GJK: the largest gap between the boxes' shadows over their 15
+/// axes (three face normals each, nine edge cross products). Positive
+/// when the boxes are apart (and then never above their distance),
+/// negative when they overlap. Corners as [`box_corners`] orders them,
+/// under any rigid pose.
+pub(crate) fn box_gap(a: &[DVec3; 8], b: &[DVec3; 8]) -> f64 {
+    let edges = |c: &[DVec3; 8]| [c[1] - c[0], c[2] - c[0], c[4] - c[0]];
+    let (ea, eb) = (edges(a), edges(b));
+    let mut axes: Vec<DVec3> = ea.iter().chain(&eb).map(|e| e.normalize()).collect();
+    for u in ea {
+        for v in eb {
+            // Parallel edges give no axis of their own.
+            if let Some(n) = u.cross(v).try_normalize() {
+                axes.push(n);
+            }
+        }
+    }
+    let shadow = |c: &[DVec3; 8], axis: DVec3| {
+        c.iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(axis.dot(*p)), hi.max(axis.dot(*p)))
+            })
+    };
+    axes.iter()
+        .map(|&axis| {
+            let ((a_lo, a_hi), (b_lo, b_hi)) = (shadow(a, axis), shadow(b, axis));
+            (a_lo - b_hi).max(b_lo - a_hi)
+        })
+        .fold(f64::NEG_INFINITY, f64::max)
 }
 
 /// A box (corners as [`box_corners`] orders them, under any rigid pose)
