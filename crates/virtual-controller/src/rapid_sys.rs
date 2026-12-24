@@ -1,0 +1,662 @@
+//! RAPID spelling of the system procedures, functions and data that the
+//! virtual controller interprets itself (ADR "RAPID I/O, wait, error and
+//! interrupt instructions are interpreted inside the virtual controller",
+//! decision of record D3).
+//!
+//! The engine's semantics stay neutral (`faults.rs` and `exec.rs`); every
+//! RAPID name added since M4 lives here: the `ERR_*` error constants and
+//! their numbers, the mapping from a neutral [`Fault`] to its constant,
+//! the `dionum` constants `high`/`low`/`edge`, the names of the system
+//! procedures the engine runs (`TPWrite`, `Stop`, `ResetRetryCount`,
+//! `BookErrNo`) and the number format `TPWrite` prints. `sysdata.rs`
+//! keeps the predefined motion data it had before (ADR-006 debt).
+//!
+//! Sources: 3HAC050917-001 rev AC (RAPID instructions, functions and data
+//! types, RobotWare 6.16.04; "Instr" below) and 3HAC050946-001 rev L
+//! (RAPID kernel, RobotWare 6.16.03; "Kernel" below).
+
+use crate::exec::{fmt_num, fmt_value};
+use crate::faults::Fault;
+use crate::value::Value;
+
+/// Every `ERR_*` error constant and the number OpenStation gives it.
+///
+/// The names are the 182 of Instr pp. 1665-1672 (section 3.27 errnum) in
+/// the manual's order, then the kernel-only `ERR_MAXINTVAL` (Kernel
+/// p. 137). The numbers are written out, never computed, so inserting a
+/// name later cannot renumber the others.
+// ASSUMPTION: A-M4-U1 - ABB's numeric values of the ERR_* constants are
+// not printed in any manual on file. OpenStation numbers them 1001.. in
+// this order. A program that compares ERRNO with a constant behaves as on
+// a controller; one that prints or stores the number sees OpenStation's
+// number (docs/decisions.md).
+pub(crate) const ERR_TABLE: &[(&str, f64)] = &[
+    ("ERR_ACC_TOO_LOW", 1001.0),
+    ("ERR_ACTIV_PROF", 1002.0),
+    ("ERR_ALIASCAM_DEF", 1003.0),
+    ("ERR_ALIASIO_DEF", 1004.0),
+    ("ERR_ALIASIO_TYPE", 1005.0),
+    ("ERR_ALRDY_MOVING", 1006.0),
+    ("ERR_ALRDYCNT", 1007.0),
+    ("ERR_AO_LIM", 1008.0),
+    ("ERR_ARGDUPCND", 1009.0),
+    ("ERR_ARGNAME", 1010.0),
+    ("ERR_ARGNOTPER", 1011.0),
+    ("ERR_ARGNOTVAR", 1012.0),
+    ("ERR_ARGVALERR", 1013.0),
+    ("ERR_AXIS_ACT", 1014.0),
+    ("ERR_AXIS_IND", 1015.0),
+    ("ERR_AXIS_MOVING", 1016.0),
+    ("ERR_AXIS_PAR", 1017.0),
+    ("ERR_BUSSTATE", 1018.0),
+    ("ERR_BWDLIMIT", 1019.0),
+    ("ERR_CALC_DIVZERO", 1020.0),
+    ("ERR_CALC_NEG", 1021.0),
+    ("ERR_CALC_OVERFLOW", 1022.0),
+    ("ERR_CALLPROC", 1023.0),
+    ("ERR_CAM_BUSY", 1024.0),
+    ("ERR_CAM_COM_TIMEOUT", 1025.0),
+    ("ERR_CAM_GET_MISMATCH", 1026.0),
+    ("ERR_CAM_MAXTIME", 1027.0),
+    ("ERR_CAM_NO_MORE_DATA", 1028.0),
+    ("ERR_CAM_NO_PROGMODE", 1029.0),
+    ("ERR_CAM_NO_RUNMODE", 1030.0),
+    ("ERR_CAM_NOT_ON_NETWORK", 1031.0),
+    ("ERR_CAM_SET_MISMATCH", 1032.0),
+    ("ERR_CFG_ILL_DOMAIN", 1033.0),
+    ("ERR_CFG_ILLTYPE", 1034.0),
+    ("ERR_CFG_INTERNAL", 1035.0),
+    ("ERR_CFG_LIMIT", 1036.0),
+    ("ERR_CFG_NOTFND", 1037.0),
+    ("ERR_CFG_OUTOFBOUNDS", 1038.0),
+    ("ERR_CFG_WRITEFILE", 1039.0),
+    ("ERR_CNTNOTVAR", 1040.0),
+    ("ERR_CNV_CONNECT", 1041.0),
+    ("ERR_CNV_DROPPED", 1042.0),
+    ("ERR_CNV_NOT_ACT", 1043.0),
+    ("ERR_CNV_OBJ_LOST", 1044.0),
+    ("ERR_COLL_STOP", 1045.0),
+    ("ERR_COMM_INIT", 1046.0),
+    ("ERR_CONC_MAX", 1047.0),
+    ("ERR_DEV_MAXTIME", 1048.0),
+    ("ERR_DIPLAG_LIM", 1049.0),
+    ("ERR_DIVZERO", 1050.0),
+    ("ERR_EXCRTYMAX", 1051.0),
+    ("ERR_EXECPHR", 1052.0),
+    ("ERR_FILEACC", 1053.0),
+    ("ERR_FILEEXIST", 1054.0),
+    ("ERR_FILEOPEN", 1055.0),
+    ("ERR_FILNOTFND", 1056.0),
+    ("ERR_FIT_NOT_PLANE", 1057.0),
+    ("ERR_FIT_NUMPOINTS", 1058.0),
+    ("ERR_FIT_POINTS_IN_LINE", 1059.0),
+    ("ERR_FIT_POINTS_NOT_LINE", 1060.0),
+    ("ERR_FIT_POINTS_TOO_CLOSE", 1061.0),
+    ("ERR_FIT_TOO_FEW_POINTS", 1062.0),
+    ("ERR_FIT_TOO_MANY_POINTS", 1063.0),
+    ("ERR_FNCNORET", 1064.0),
+    ("ERR_FRAME", 1065.0),
+    ("ERR_GO_LIM", 1066.0),
+    ("ERR_ILLDIM", 1067.0),
+    ("ERR_ILLQUAT", 1068.0),
+    ("ERR_ILLRAISE", 1069.0),
+    ("ERR_INDCNV_ORDER", 1070.0),
+    ("ERR_INOISSAFE", 1071.0),
+    ("ERR_INOMAX", 1072.0),
+    ("ERR_INT_MAXVAL", 1073.0),
+    ("ERR_INT_NOTVAL", 1074.0),
+    ("ERR_INVDIM", 1075.0),
+    ("ERR_IODISABLE", 1076.0),
+    ("ERR_IOENABLE", 1077.0),
+    ("ERR_IOERROR", 1078.0),
+    ("ERR_LINKREF", 1079.0),
+    ("ERR_LOADED", 1080.0),
+    ("ERR_LOADID_FATAL", 1081.0),
+    ("ERR_LOADID_RETRY", 1082.0),
+    ("ERR_LOADNO_INUSE", 1083.0),
+    ("ERR_LOADNO_NOUSE", 1084.0),
+    ("ERR_MOD_NOT_LOADED", 1085.0),
+    ("ERR_MODULE", 1086.0),
+    ("ERR_NAME_INVALID", 1087.0),
+    ("ERR_NO_ALIASIO_DEF", 1088.0),
+    ("ERR_NO_SGUN", 1089.0),
+    ("ERR_NORUNUNIT", 1090.0),
+    ("ERR_NOT_MOVETASK", 1091.0),
+    ("ERR_NOTARR", 1092.0),
+    ("ERR_NOTEQDIM", 1093.0),
+    ("ERR_NOTINTVAL", 1094.0),
+    ("ERR_NOTPRES", 1095.0),
+    ("ERR_NOTSAVED", 1096.0),
+    ("ERR_NUM_LIMIT", 1097.0),
+    ("ERR_ORIENT_VALUE", 1098.0),
+    ("ERR_OUTOFBND", 1099.0),
+    ("ERR_OUTSIDE_REACH", 1100.0),
+    ("ERR_OVERFLOW", 1101.0),
+    ("ERR_PATH", 1102.0),
+    ("ERR_PATH_STOP", 1103.0),
+    ("ERR_PATHDIST", 1104.0),
+    ("ERR_PERSSUPSEARCH", 1105.0),
+    ("ERR_PID_MOVESTOP", 1106.0),
+    ("ERR_PID_RAISE_PP", 1107.0),
+    ("ERR_PRGMEMFULL", 1108.0),
+    ("ERR_PROCSIGNAL_OFF", 1109.0),
+    ("ERR_PROGSTOP", 1110.0),
+    ("ERR_RANYBIN_CHK", 1111.0),
+    ("ERR_RANYBIN_EOF", 1112.0),
+    ("ERR_RCVDATA", 1113.0),
+    ("ERR_REFUNKDAT", 1114.0),
+    ("ERR_REFUNKFUN", 1115.0),
+    ("ERR_REFUNKPRC", 1116.0),
+    ("ERR_REFUNKTRP", 1117.0),
+    ("ERR_RMQ_DIM", 1118.0),
+    ("ERR_RMQ_FULL", 1119.0),
+    ("ERR_RMQ_INVALID", 1120.0),
+    ("ERR_RMQ_INVMSG", 1121.0),
+    ("ERR_RMQ_MSGSIZE", 1122.0),
+    ("ERR_RMQ_NAME", 1123.0),
+    ("ERR_RMQ_NOMSG", 1124.0),
+    ("ERR_RMQ_TIMEOUT", 1125.0),
+    ("ERR_RMQ_VALUE", 1126.0),
+    ("ERR_ROBLIMIT", 1127.0),
+    ("ERR_SC_WRITE", 1128.0),
+    ("ERR_SGUN_ESTOP", 1129.0),
+    ("ERR_SGUN_MOTOFF", 1130.0),
+    ("ERR_SGUN_NEGVAL", 1131.0),
+    ("ERR_SGUN_NOTACT", 1132.0),
+    ("ERR_SGUN_NOTINIT", 1133.0),
+    ("ERR_SGUN_NOTOPEN", 1134.0),
+    ("ERR_SGUN_NOTSYNC", 1135.0),
+    ("ERR_SIG_NOT_VALID", 1136.0),
+    ("ERR_SIGSUPSEARCH", 1137.0),
+    ("ERR_SOCK_ADDR_INUSE", 1138.0),
+    ("ERR_SOCK_ADDR_INVALID", 1139.0),
+    ("ERR_SOCK_CLOSED", 1140.0),
+    ("ERR_SOCK_EXEC_LEVEL", 1141.0),
+    ("ERR_SOCK_IS_BOUND", 1142.0),
+    ("ERR_SOCK_IS_CONN", 1143.0),
+    ("ERR_SOCK_NET_UNREACH", 1144.0),
+    ("ERR_SOCK_NOT_BOUND", 1145.0),
+    ("ERR_SOCK_NOT_CONN", 1146.0),
+    ("ERR_SOCK_TIMEOUT", 1147.0),
+    ("ERR_SOCK_UNSPEC", 1148.0),
+    ("ERR_SPEED_REFRESH_LIM", 1149.0),
+    ("ERR_SPEEDLIM_VALUE", 1150.0),
+    ("ERR_STARTMOVE", 1151.0),
+    ("ERR_STORE_PROF", 1152.0),
+    ("ERR_STRTOOLNG", 1153.0),
+    ("ERR_SYM_ACCESS", 1154.0),
+    ("ERR_SYMBOL_TYPE", 1155.0),
+    ("ERR_SYNCMOVEOFF", 1156.0),
+    ("ERR_SYNCMOVEON", 1157.0),
+    ("ERR_SYNTAX", 1158.0),
+    ("ERR_TASKNAME", 1159.0),
+    ("ERR_TP_DIBREAK", 1160.0),
+    ("ERR_TP_DOBREAK", 1161.0),
+    ("ERR_TP_MAXTIME", 1162.0),
+    ("ERR_TP_NO_CLIENT", 1163.0),
+    ("ERR_TRUSTLEVEL", 1164.0),
+    ("ERR_TXTNOEXIST", 1165.0),
+    ("ERR_UDPUC_COMM", 1166.0),
+    ("ERR_UI_BUTTONS", 1167.0),
+    ("ERR_UI_ICON", 1168.0),
+    ("ERR_UI_INITVALUE", 1169.0),
+    ("ERR_UI_MAXMIN", 1170.0),
+    ("ERR_UI_NOTINT", 1171.0),
+    ("ERR_UISHOW_FATAL", 1172.0),
+    ("ERR_UISHOW_FULL", 1173.0),
+    ("ERR_UNIT_PAR", 1174.0),
+    ("ERR_UNKINO", 1175.0),
+    ("ERR_UNKPROC", 1176.0),
+    ("ERR_UNLOAD", 1177.0),
+    ("ERR_USE_PROF", 1178.0),
+    ("ERR_WAIT_MAXTIME", 1179.0),
+    ("ERR_WAITSYNCTASK", 1180.0),
+    ("ERR_WHLSEARCH", 1181.0),
+    ("ERR_WOBJ_MOVING", 1182.0),
+    // Kernel p. 137 only.
+    ("ERR_MAXINTVAL", 1183.0),
+];
+
+/// The lower-case identity of `LONG_JMP_ALL_ERR`: a filter word that
+/// catches "all kinds of errors at the error recovery point" (Kernel
+/// p. 101), not an error number. Long jumps are not modelled, so reading
+/// it is an honest "not supported yet" error, never a number that would
+/// silently catch nothing.
+pub(crate) const LONG_JMP_ALL_ERR: &str = "long_jmp_all_err";
+
+/// The message for any use of `LONG_JMP_ALL_ERR`.
+pub(crate) const LONG_JMP_NOT_YET: &str =
+    "error recovery with long jump (LONG_JMP_ALL_ERR) is not supported yet";
+
+/// The error numbers a program may raise itself: "in the range from 1 to
+/// 90" (Kernel p. 74 and p. 98).
+pub(crate) const RAISE_MIN: f64 = 1.0;
+/// See [`RAISE_MIN`].
+pub(crate) const RAISE_MAX: f64 = 90.0;
+
+/// The first number `BookErrNo` hands out.
+// ASSUMPTION: A-M4-U1 - the numbers BookErrNo books are not printed in
+// the manual (Instr p. 51 only says the variable must start at -1);
+// OpenStation books 20001, 20002, ... in execution order per run, far
+// from 1..90 and from the ERR_* numbers (docs/decisions.md).
+pub(crate) const FIRST_BOOKED_ERRNO: f64 = 20001.0;
+
+/// The RAPID error constant of a fault.
+pub(crate) fn err_name(f: Fault) -> &'static str {
+    match f {
+        Fault::DivisionByZero => "ERR_DIVZERO",
+        Fault::NotInteger => "ERR_NOTINTVAL",
+        Fault::IndexOutOfBounds => "ERR_OUTOFBND",
+        Fault::ArgumentNotPresent => "ERR_NOTPRES",
+        Fault::FunctionWithoutReturn => "ERR_FNCNORET",
+        Fault::IllegalRaise => "ERR_ILLRAISE",
+        Fault::WaitTimeout => "ERR_WAIT_MAXTIME",
+        Fault::RetryLimit => "ERR_EXCRTYMAX",
+        Fault::ArgumentValue => "ERR_ARGVALERR",
+        Fault::AnalogLimit => "ERR_AO_LIM",
+        Fault::GroupLimit => "ERR_GO_LIM",
+        Fault::InterruptAlreadyConnected => "ERR_ALRDYCNT",
+        Fault::NoMoreInterrupts => "ERR_INOMAX",
+        Fault::UnknownInterrupt => "ERR_UNKINO",
+        Fault::InterruptIsSafe => "ERR_INOISSAFE",
+    }
+}
+
+/// What a fault means, for the run's messages. The texts follow the
+/// causes the errnum table gives (Instr pp. 1665-1672), worded for the
+/// person reading the log.
+pub(crate) fn fault_text(f: Fault) -> &'static str {
+    match f {
+        Fault::DivisionByZero => "division by zero",
+        Fault::NotInteger => "not an integer value (DIV and MOD need integer operands)",
+        Fault::IndexOutOfBounds => "array index out of range",
+        Fault::ArgumentNotPresent => {
+            "optional parameter is not present (check with Present before use)"
+        }
+        Fault::FunctionWithoutReturn => "function ended without RETURN",
+        Fault::IllegalRaise => {
+            "error number in RAISE is out of range (1 to 90, or a number booked with BookErrNo)"
+        }
+        Fault::WaitTimeout => "the maximum waiting time ran out",
+        Fault::RetryLimit => "maximum number of retries exceeded",
+        Fault::ArgumentValue => "an argument value is outside its allowed range",
+        Fault::AnalogLimit => "the analog output value is outside the signal's limits",
+        Fault::GroupLimit => "the group output value is outside its limits",
+        Fault::InterruptAlreadyConnected => {
+            "the interrupt variable is already connected to a trap routine"
+        }
+        Fault::NoMoreInterrupts => "no more interrupt numbers are available",
+        Fault::UnknownInterrupt => "the interrupt number is unknown",
+        Fault::InterruptIsSafe => "a safe interrupt cannot be put to sleep with ISleep",
+    }
+}
+
+/// The number of an `ERR_*` name, given as a lower-case identity (or in
+/// any case).
+pub(crate) fn errno_of(name: &str) -> Option<f64> {
+    ERR_TABLE
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
+}
+
+/// The number a fault raises. Every fault's constant is in the table (a
+/// unit test pins it); `None` would only follow a broken table.
+pub(crate) fn fault_errno(f: Fault) -> Option<f64> {
+    errno_of(err_name(f))
+}
+
+/// The `ERR_*` name of a number, when it is one of the table's.
+pub(crate) fn name_of(n: f64) -> Option<&'static str> {
+    ERR_TABLE
+        .iter()
+        .find(|(_, v)| *v == n)
+        .map(|(name, _)| *name)
+}
+
+/// The fault whose constant has this number.
+pub(crate) fn fault_of(n: f64) -> Option<Fault> {
+    Fault::ALL.into_iter().find(|f| fault_errno(*f) == Some(n))
+}
+
+/// An error number for the log: its `ERR_*` name when it has one, else
+/// the number.
+pub(crate) fn error_label(n: f64) -> String {
+    name_of(n).map_or_else(|| fmt_num(n), str::to_owned)
+}
+
+/// [`error_label`], followed by what the fault means when the number is a
+/// fault's: "ERR_DIVZERO (division by zero)".
+pub(crate) fn error_label_long(n: f64) -> String {
+    match fault_of(n) {
+        Some(f) => format!("{} ({})", error_label(n), fault_text(f)),
+        None => error_label(n),
+    }
+}
+
+/// Predefined data this module answers, by lower-case identity: the
+/// `ERR_*` constants (type `errnum`) and the `dionum` constants of Instr
+/// p. 1659 ("CONST dionum low:=0; CONST dionum high:=1; CONST dionum
+/// edge:=2;"). Returns the value and its type name.
+pub(crate) fn predefined(identity: &str) -> Option<(Value, &'static str)> {
+    match identity {
+        "low" => Some((Value::Num(0.0), "dionum")),
+        "high" => Some((Value::Num(1.0), "dionum")),
+        "edge" => Some((Value::Num(2.0), "dionum")),
+        other => errno_of(other).map(|n| (Value::Num(n), "errnum")),
+    }
+}
+
+/// Whether a type name (lower-case identity) is one of the predefined
+/// alias types of `num` this module answers: `errnum` and `dionum`, both
+/// listed as alias data types of `num` by rapid-core's checker
+/// (`ALIAS_TYPES` in `check.rs`, from the kernel manual's section on
+/// alias types and the data types' Characteristics blocks). Lowering keeps
+/// them as named types; data of these types defaults to 0 like a `num`.
+pub(crate) fn num_alias(type_identity: &str) -> bool {
+    matches!(type_identity, "errnum" | "dionum")
+}
+
+/// The RAPID system procedures this module names and the engine runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SysProc {
+    /// `TPWrite String [\Num] | [\Bool] | [\Pos] | [\Orient] | [\Dnum]`
+    /// (Instr pp. 884-885).
+    TpWrite,
+    /// `Stop` (Instr p. 819).
+    Stop,
+    /// `ResetRetryCount` (Instr p. 620): resets the system retry counter.
+    ResetRetryCount,
+    /// `BookErrNo ErrorName` (Instr p. 51): books a new error number.
+    BookErrNo,
+}
+
+/// The system procedure a lower-case procedure name stands for.
+pub(crate) fn sys_proc(identity: &str) -> Option<SysProc> {
+    match identity {
+        "tpwrite" => Some(SysProc::TpWrite),
+        "stop" => Some(SysProc::Stop),
+        "resetretrycount" => Some(SysProc::ResetRetryCount),
+        "bookerrno" => Some(SysProc::BookErrNo),
+        _ => None,
+    }
+}
+
+/// The log line `TPWrite` writes for its assembled text.
+pub(crate) fn tpwrite_log_line(text: &str) -> String {
+    format!("TPWrite: {text}")
+}
+
+/// The log line `Stop` writes.
+pub(crate) const STOP_LOG_LINE: &str = "Stop";
+
+/// `ResetRetryCount` called with arguments.
+pub(crate) const RESET_RETRY_COUNT_NO_ARGUMENTS: &str = "ResetRetryCount takes no arguments";
+
+/// The name `BookErrNo` in messages about its arguments.
+pub(crate) const BOOKERRNO: &str = "BookErrNo";
+
+/// `BookErrNo` called with something other than one variable.
+pub(crate) const BOOKERRNO_ONE_VARIABLE: &str =
+    "BookErrNo takes one errnum variable (declared with the value -1)";
+
+/// `BookErrNo`'s variable does not hold a number.
+pub(crate) fn bookerrno_not_a_number(problem: &str) -> String {
+    format!("BookErrNo ErrorName: {problem}")
+}
+
+/// `BookErrNo`'s variable does not hold -1 (Instr p. 51: "The new error
+/// variable must be declared with an initial value of -1").
+pub(crate) fn bookerrno_not_minus_one(held: f64) -> String {
+    format!(
+        "BookErrNo needs an errnum variable that holds -1 (it holds {}); declare it as VAR \
+         errnum name := -1",
+        fmt_num(held)
+    )
+}
+
+/// TRYNEXT after an error in a lowered condition (or the setup of a FOR or
+/// TEST statement): the next instruction would be the first of the body
+/// whose condition was never evaluated.
+pub(crate) const TRYNEXT_IN_CONDITION: &str = "TRYNEXT after an error in the condition of an \
+     IF, WHILE, FOR or TEST statement is not supported yet (the next instruction would run a \
+     branch whose condition was never evaluated)";
+
+/// The text `TPWrite` appends for its optional argument `option` (a
+/// lower-case identity): directly after the string, with no space
+/// (Instr p. 884: `TPWrite "No of produced parts="\Num:=reg1;` shows
+/// "No of produced parts=5"). A `\Num` value is printed in the standard
+/// RAPID format ([`fmt_rapid_num`]).
+pub(crate) fn tpwrite_option_text(option: &str, value: &Value) -> String {
+    match (option, value) {
+        ("num", Value::Num(n)) => fmt_rapid_num(*n),
+        _ => fmt_value(value),
+    }
+}
+
+/// A `num` in the standard RAPID format TPWrite uses (Instr p. 885):
+/// "in principle, 6 significant digits. If the decimal part is less than
+/// 0.000005 or greater than 0.999995 then the number is rounded to an
+/// integer."
+// ASSUMPTION: A-M4-U21 - the manual gives only the rule above. Numbers
+// are printed without an exponent, trailing zeros after the decimal
+// point are dropped, and a number with six or more integer digits and a
+// decimal part is printed rounded to an integer (six significant digits
+// leave no decimals). Rounding is half away from zero on the shortest
+// decimal text of the number (1234.125 -> 1234.13, 123456.5 -> 123457),
+// the same rule as the integer branch's `round` (docs/decisions.md).
+pub(crate) fn fmt_rapid_num(n: f64) -> String {
+    if !n.is_finite() {
+        return format!("{n}");
+    }
+    let decimal = n.abs().fract();
+    let text = if decimal < 0.000_005 || decimal > 0.999_995 {
+        format!("{:.0}", n.round())
+    } else {
+        // Digits before the point of |n| minus one (0 for 1..10, -1 for
+        // 0.1..1, -2 for 0.01..0.1).
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "the logarithm of a finite non-zero f64 lies within about +-325"
+        )]
+        let magnitude = n.abs().log10().floor() as i32;
+        #[allow(clippy::cast_sign_loss, reason = "clamped to 0 or more")]
+        let decimals = (5 - magnitude).max(0) as usize;
+        let fixed = round_half_away(n, decimals);
+        if fixed.contains('.') {
+            fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            fixed
+        }
+    };
+    if text == "-0" { "0".to_owned() } else { text }
+}
+
+/// `n` with `decimals` digits after the point, rounded half away from
+/// zero on its shortest decimal text (Rust's `Display` for `f64`: the
+/// shortest digits that read back as `n`, never an exponent).
+fn round_half_away(n: f64, decimals: usize) -> String {
+    let text = format!("{}", n.abs());
+    let (int_part, frac_part) = text.split_once('.').unwrap_or((text.as_str(), ""));
+    let sign = if n < 0.0 { "-" } else { "" };
+    // The digits kept, as ASCII, the integer part first.
+    let mut digits: Vec<u8> = int_part
+        .bytes()
+        .chain(frac_part.bytes().take(decimals))
+        .collect();
+    while digits.len() < int_part.len() + decimals {
+        digits.push(b'0');
+    }
+    let mut int_len = int_part.len();
+    if frac_part
+        .as_bytes()
+        .get(decimals)
+        .is_some_and(|d| *d >= b'5')
+    {
+        let mut carry = true;
+        for d in digits.iter_mut().rev() {
+            if *d == b'9' {
+                *d = b'0';
+            } else {
+                *d += 1;
+                carry = false;
+                break;
+            }
+        }
+        if carry {
+            digits.insert(0, b'1');
+            int_len += 1;
+        }
+    }
+    let (int_digits, frac_digits) = digits.split_at(int_len);
+    let mut out = String::with_capacity(digits.len() + 2);
+    out.push_str(sign);
+    out.extend(int_digits.iter().map(|d| char::from(*d)));
+    if !frac_digits.is_empty() {
+        out.push('.');
+        out.extend(frac_digits.iter().map(|d| char::from(*d)));
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn err_table_has_182_manual_names_and_no_duplicates() {
+        // 182 names of Instr pp. 1665-1672 plus the kernel's ERR_MAXINTVAL.
+        assert_eq!(ERR_TABLE.len(), 183);
+        let mut names = HashSet::new();
+        let mut numbers = HashSet::new();
+        for (i, (name, n)) in ERR_TABLE.iter().enumerate() {
+            assert!(name.starts_with("ERR_"), "{name}");
+            assert_eq!(name.to_ascii_uppercase(), *name, "{name} is not upper case");
+            assert!(names.insert(*name), "{name} twice");
+            assert!(numbers.insert(n.to_bits()), "{n} twice");
+            // Numbered 1001..=1183 in table order, written out literally.
+            #[allow(clippy::cast_precision_loss, reason = "i < 200")]
+            let expected = 1001.0 + i as f64;
+            assert_eq!(*n, expected, "{name}");
+        }
+        assert_eq!(
+            ERR_TABLE[181].0, "ERR_WOBJ_MOVING",
+            "last name of the manual"
+        );
+        assert_eq!(ERR_TABLE[182], ("ERR_MAXINTVAL", 1183.0));
+        // A filter word, not an error number.
+        assert!(errno_of(LONG_JMP_ALL_ERR).is_none());
+        assert!(!ERR_TABLE.iter().any(|(n, _)| n.contains("LONG_JMP")));
+    }
+
+    #[test]
+    fn every_fault_has_a_constant_in_the_table() {
+        for f in Fault::ALL {
+            let n = fault_errno(f).unwrap_or_else(|| panic!("{f:?} has no number"));
+            assert_eq!(name_of(n), Some(err_name(f)));
+            assert_eq!(fault_of(n), Some(f));
+            assert!(!fault_text(f).is_empty());
+        }
+        assert_eq!(err_name(Fault::DivisionByZero), "ERR_DIVZERO");
+        assert_eq!(err_name(Fault::RetryLimit), "ERR_EXCRTYMAX");
+        assert_eq!(err_name(Fault::WaitTimeout), "ERR_WAIT_MAXTIME");
+    }
+
+    #[test]
+    fn lookups_ignore_case_and_label_numbers() {
+        assert_eq!(errno_of("err_divzero"), Some(1050.0));
+        assert_eq!(errno_of("ERR_DIVZERO"), Some(1050.0));
+        assert_eq!(errno_of("err_nonsense"), None);
+        assert_eq!(error_label(1050.0), "ERR_DIVZERO");
+        assert_eq!(error_label(7.0), "7");
+        assert_eq!(error_label_long(1050.0), "ERR_DIVZERO (division by zero)");
+        assert_eq!(error_label_long(1001.0), "ERR_ACC_TOO_LOW");
+        assert_eq!(error_label_long(56.0), "56");
+    }
+
+    #[test]
+    fn dionum_constants_follow_the_manual() {
+        assert_eq!(predefined("low"), Some((Value::Num(0.0), "dionum")));
+        assert_eq!(predefined("high"), Some((Value::Num(1.0), "dionum")));
+        assert_eq!(predefined("edge"), Some((Value::Num(2.0), "dionum")));
+        // Instr p. 708 example 2 writes `off`, which is not predefined.
+        assert_eq!(predefined("off"), None);
+        assert_eq!(predefined("on"), None);
+        assert_eq!(
+            predefined("err_wait_maxtime"),
+            Some((Value::Num(1179.0), "errnum"))
+        );
+    }
+
+    #[test]
+    fn rapid_number_format_has_six_significant_digits() {
+        let cases = [
+            (5.0, "5"),
+            (-5.0, "-5"),
+            (0.0, "0"),
+            (-0.0, "0"),
+            (2.5, "2.5"),
+            (1.0 / 3.0, "0.333333"),
+            (-1.0 / 3.0, "-0.333333"),
+            (123.456_789, "123.457"),
+            (12_345.67, "12345.7"),
+            (0.012_345_678, "0.0123457"),
+            // Decimal part below 0.000005 or above 0.999995: an integer.
+            (3.000_001, "3"),
+            (2.999_999_5, "3"),
+            (-7.000_004, "-7"),
+            (0.999_999, "1"),
+            (10.25, "10.25"),
+            // Ties round half away from zero, in both branches (A-M4-U21).
+            (1234.125, "1234.13"),
+            (-1234.125, "-1234.13"),
+            (123_456.5, "123457"),
+            (-123_456.5, "-123457"),
+            (1.234_565, "1.23457"),
+            (99_999.95, "100000"),
+            (0.000_123_456_5, "0.000123457"),
+        ];
+        for (n, want) in cases {
+            assert_eq!(fmt_rapid_num(n), want, "{n}");
+        }
+    }
+
+    #[test]
+    fn tpwrite_option_text_has_no_space_and_rapid_numbers() {
+        assert_eq!(tpwrite_option_text("num", &Value::Num(5.0)), "5");
+        assert_eq!(
+            tpwrite_option_text("num", &Value::Num(1.0 / 3.0)),
+            "0.333333"
+        );
+        assert_eq!(tpwrite_option_text("bool", &Value::Bool(true)), "TRUE");
+    }
+
+    #[test]
+    fn system_procedure_names() {
+        assert_eq!(sys_proc("tpwrite"), Some(SysProc::TpWrite));
+        assert_eq!(sys_proc("stop"), Some(SysProc::Stop));
+        assert_eq!(sys_proc("resetretrycount"), Some(SysProc::ResetRetryCount));
+        assert_eq!(sys_proc("bookerrno"), Some(SysProc::BookErrNo));
+        assert_eq!(sys_proc("setdo"), None);
+    }
+
+    #[test]
+    fn errnum_and_dionum_are_num_aliases() {
+        assert!(num_alias("errnum"));
+        assert!(num_alias("dionum"));
+        assert!(!num_alias("num"));
+        assert!(!num_alias("robtarget"));
+    }
+
+    #[test]
+    fn bookerrno_messages() {
+        assert_eq!(
+            bookerrno_not_minus_one(0.0),
+            "BookErrNo needs an errnum variable that holds -1 (it holds 0); declare it as VAR \
+             errnum name := -1"
+        );
+        assert_eq!(tpwrite_log_line("a=1"), "TPWrite: a=1");
+    }
+}

@@ -30,10 +30,20 @@
 //! a joint move and a linear or circular move runs as a stop point (what is
 //! left of A18), and stationary tools, scripted inputs and interrupts are
 //! "not yet" errors.
+//!
+//! Error model (M4-a1): runtime faults the RAPID errnum table names raise
+//! their `ERR_*` error for the error handlers ([`faults::Fault`] is the
+//! neutral list); the `ERR_*` constants with OpenStation's own numbers
+//! (A-M4-U1), `high`/`low`/`edge`, `ResetRetryCount`, `BookErrNo`,
+//! `TPWrite` and `Stop` are spelled in one file, `rapid_sys.rs` (decision
+//! of record D3). The run allows [`exec::ExecOptions::max_retries`] RETRYs
+//! (4 by default) before `ERR_EXCRTYMAX`.
 
 pub mod exec;
+pub mod faults;
 pub mod inspect;
 pub mod motion_settings;
+mod rapid_sys;
 pub mod sysdata;
 pub mod value;
 

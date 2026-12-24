@@ -3154,6 +3154,7 @@ impl ImportedCell {
                 false,
             ))),
             progress_ms: Some(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            ..ExecOptions::default()
         };
         Ok(SimJob {
             module,

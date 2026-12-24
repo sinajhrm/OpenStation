@@ -13,7 +13,22 @@
 //! the routine's error handler (or propagates), `ERRNO` reads the current
 //! error number, `RETRY`/`TRYNEXT`/`RETURN` leave the handler, and falling
 //! off the handler's end reaches the system error handler, which reports
-//! the error and stops execution.
+//! the error and stops execution. Runtime faults the errnum table names
+//! (division by zero, DIV/MOD on non-integers, an array index out of
+//! range, an absent optional parameter, a function without RETURN, a
+//! RAISE number outside 1..90) raise their `ERR_*` error, so a handler
+//! can catch them; the constants, their numbers (OpenStation's own,
+//! A-M4-U1) and every other RAPID spelling of this error model are in
+//! `rapid_sys.rs`. An error inside an error handler goes to the system
+//! error handler, except a `RAISE` without a number, which passes the
+//! handled error to the caller. The retry counter is one per run (the
+//! manual's "internal system counter"): more than
+//! [`ExecOptions::max_retries`] RETRYs raise `ERR_EXCRTYMAX` at the failed
+//! instruction; `ResetRetryCount`, TRYNEXT, a RETURN from the handler and
+//! the retried instruction completing reset it (A-M4-U4). TRYNEXT after an
+//! error in a lowered condition (IF, WHILE, FOR, TEST) is an honest "not
+//! supported yet" error: the next instruction would be the first of a
+//! branch whose condition was never evaluated.
 //!
 //! Motion: `MoveL`/`MoveC` chains run through `kine::path` — trapezoidal
 //! speed profiles, documented circular interpolation (3HAC050917-001
@@ -72,9 +87,10 @@
 //! its programmed configuration, but linear and circular moves are not
 //! supervised for theirs (`ConfL` changes nothing); by-reference
 //! parameters are copy-in / copy-out; runtime
-//! faults end the run instead of raising a handler-recoverable `ERRNO`
-//! error (A19); an unmet `WaitDI`/`WaitDO` is an error (scripted inputs
-//! come later); interrupts never fire.
+//! faults without an `ERR_*` constant (unreachable targets, unsupported
+//! instructions, type errors) end the run; long-jump error recovery
+//! (`LONG_JMP_ALL_ERR`) is not supported; an unmet `WaitDI`/`WaitDO` is
+//! an error (scripted inputs come later); interrupts never fire.
 
 use std::collections::HashMap;
 
@@ -85,14 +101,16 @@ use kine::path::{self, ArcFlags, PathError, PathOptions, Segment};
 use kine::{fk, ik};
 use program_ir::ir::{
     ArgIr, BinOpIr, Body, Callee, DataIr, ExprIr, Instr, InstrKind, LitIr, ModuleIr, MotionIr,
-    MotionKind, Name, Optionality, PassMode, Place, Projection, RoutineKindIr, SlotRef, Span,
-    Storage, TypeRef, UnOpIr,
+    MotionKind, Name, Optionality, PassMode, Place, Projection, RoutineKindIr, SlotIr, SlotOrigin,
+    SlotRef, Span, Storage, TypeRef, UnOpIr,
 };
 use station_model::scene::Pose;
 
+use crate::faults::Fault;
 use crate::motion_settings::{
     AccelError, MotionSettings, PathAccelRecord, SingMode, VelocityRecord,
 };
+use crate::rapid_sys::{self, SysProc};
 use crate::sysdata;
 use crate::value::{self, Value};
 use std::sync::Arc;
@@ -130,6 +148,12 @@ pub struct ExecOptions {
     /// Written as the run goes: the virtual time reached, in milliseconds
     /// (for a progress display on another thread).
     pub progress_ms: Option<Arc<AtomicU64>>,
+    /// How many RETRYs the run allows before the failed instruction
+    /// raises `ERR_EXCRTYMAX`. The default 4 is the manual's "maximum
+    /// number of retries (4 retries)" (3HAC050917-001 rev AC, RETRY
+    /// p. 624); a controller reads it from the system parameter
+    /// `NoOfRetry` (0 to 1000, 3HAC050948-001 rev AD p. 156).
+    pub max_retries: u32,
 }
 
 /// The message of a run stopped through [`ExecOptions::stop`].
@@ -148,6 +172,7 @@ impl Default for ExecOptions {
             simulated_input_s: None,
             stop: None,
             progress_ms: None,
+            max_retries: 4,
         }
     }
 }
@@ -327,7 +352,7 @@ pub fn execute(module: &ModuleIr, robot: &RobotModel, opts: &ExecOptions) -> Run
         Err(Flow::Fatal(e)) => Some(e),
         Err(Flow::Raised { errno, span }) => Some(RunError {
             message: match errno {
-                Some(n) => format!("unhandled error {}", fmt_num(n)),
+                Some(n) => format!("unhandled error {}", rapid_sys::error_label_long(n)),
                 None => "unhandled error".to_owned(),
             },
             span,
@@ -415,13 +440,64 @@ fn fatal(message: impl Into<String>, span: Span) -> Flow {
     })
 }
 
+/// A fault an error handler can catch: its `ERR_*` number looks for a
+/// handler up the call chain like a `RAISE` does.
+fn raise(fault: Fault, span: Span) -> Flow {
+    Flow::Raised {
+        errno: rapid_sys::fault_errno(fault),
+        span,
+    }
+}
+
+/// Whether the instruction at `pc` is the head of a lowered compound
+/// statement: a conditional jump (the condition of an IF, ELSEIF, WHILE,
+/// FOR or TEST case) or a write to a compiler slot (a FOR counter or
+/// bound, a TEST subject). TRYNEXT cannot simply continue after such an
+/// instruction (see the `Step::TryNext` arm of [`Engine::run_routine`]).
+fn is_compound_head(instrs: &[Instr], pc: usize, slots: &[SlotIr]) -> bool {
+    match instrs.get(pc).map(|i| &i.kind) {
+        Some(InstrKind::JumpIfNot { .. }) => true,
+        Some(InstrKind::Assign { place, .. }) => match place.base {
+            SlotRef::Slot(i) => slots
+                .get(i)
+                .is_some_and(|s| s.origin != SlotOrigin::Declared),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// For each step of the path [`Engine::resolve_place`] makes of `place`,
+/// whether it is an array index (true) or a record component (false).
+fn index_steps(place: &Place) -> Vec<bool> {
+    let mut steps = Vec::new();
+    for proj in &place.projections {
+        match proj {
+            Projection::Index(exprs) => steps.extend(exprs.iter().map(|_| true)),
+            Projection::Component(_) => steps.push(false),
+        }
+    }
+    steps
+}
+
+/// The flow for a projection step that is out of range: an array index
+/// raises `ERR_OUTOFBND`; a record component out of range is a value of
+/// the wrong shape, which no error handler can mend.
+fn out_of_range(index_steps: &[bool], step: usize, span: Span) -> Flow {
+    if index_steps.get(step).copied().unwrap_or(false) {
+        raise(Fault::IndexOutOfBounds, span)
+    } else {
+        fatal("component out of range", span)
+    }
+}
+
 /// Whether two poses agree to a tolerance far below motion precision.
 fn pose_close(a: &Pose, b: &Pose) -> bool {
     (a.translation - b.translation).length() < 1e-6 && a.rotation.angle_between(b.rotation) < 1e-9
 }
 
 /// Format a number the way RAPID users expect (integers without `.0`).
-fn fmt_num(n: f64) -> String {
+pub(crate) fn fmt_num(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{n:.0}")
     } else {
@@ -429,7 +505,7 @@ fn fmt_num(n: f64) -> String {
     }
 }
 
-fn fmt_value(v: &Value) -> String {
+pub(crate) fn fmt_value(v: &Value) -> String {
     match v {
         Value::Num(n) => fmt_num(*n),
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
@@ -454,6 +530,8 @@ struct WriteBack {
     param: usize,
     target: PlaceTarget,
     path: Vec<usize>,
+    /// [`index_steps`] of the argument's place.
+    index_steps: Vec<bool>,
 }
 
 /// A storage cell, relative to one frame.
@@ -634,6 +712,12 @@ struct Engine<'a> {
     marks: Vec<ExecMark>,
     /// Singularity minima of the executed cartesian moves.
     closest: Vec<MoveClosest>,
+    /// The system retry counter: RETRYs since it was last reset. One per
+    /// run, not one per handler ("an internal system counter",
+    /// 3HAC050917-001 rev AC p. 620).
+    retries: u32,
+    /// The next number `BookErrNo` hands out.
+    next_booked: f64,
 }
 
 impl<'a> Engine<'a> {
@@ -664,6 +748,8 @@ impl<'a> Engine<'a> {
             warned: Vec::new(),
             marks: Vec::new(),
             closest: Vec::new(),
+            retries: 0,
+            next_booked: rapid_sys::FIRST_BOOKED_ERRNO,
         }
     }
 }
@@ -832,44 +918,102 @@ impl Engine<'_> {
         let mut pc: usize = 0;
         let mut failed_pc: usize = 0;
         let mut errno: Option<f64> = None;
-        let mut retries: u32 = 0;
+        // The instruction a RETRY runs again: when it completes, the
+        // system retry counter resets.
+        // ASSUMPTION: A-M4-U4 - the counter is one per run and resets when
+        // execution moves past the failed instruction (it completes after
+        // a RETRY, TRYNEXT, a RETURN from the handler) and at
+        // ResetRetryCount; the manual's "reset before trying the next
+        // instruction" read that way (docs/decisions.md).
+        let mut retried_pc: Option<usize> = None;
+        // An error the failed instruction raises without being executed
+        // again (ERR_EXCRTYMAX after too many RETRYs).
+        let mut carried: Option<Flow> = None;
+        let excrtymax = rapid_sys::fault_errno(Fault::RetryLimit);
 
         loop {
-            if pc >= body.instrs.len() {
-                if in_handler {
-                    // Kernel §7.1 (3HAC050946-001 rev L p. 98): reaching the
-                    // end of an error handler calls the system error handler,
-                    // which "just reports the error and stops the execution".
-                    return Err(fatal(
-                        match errno {
-                            Some(n) => format!(
-                                "error {} not recovered: the error handler reached its \
-                                 end (system error handler stops execution)",
-                                fmt_num(n)
-                            ),
-                            None => "error not recovered: the error handler reached its \
-                                     end (system error handler stops execution)"
-                                .to_owned(),
-                        },
-                        routine.span,
-                    ));
+            let result = if let Some(flow) = carried.take() {
+                Err(flow)
+            } else {
+                if pc >= body.instrs.len() {
+                    if in_handler {
+                        // Kernel §7.1 (3HAC050946-001 rev L p. 98): reaching
+                        // the end of an error handler calls the system error
+                        // handler, which "just reports the error and stops
+                        // the execution".
+                        return Err(fatal(
+                            match errno {
+                                Some(n) => format!(
+                                    "error {} not recovered: the error handler reached its \
+                                     end (system error handler stops execution)",
+                                    rapid_sys::error_label(n)
+                                ),
+                                None => "error not recovered: the error handler reached its \
+                                         end (system error handler stops execution)"
+                                    .to_owned(),
+                            },
+                            routine.span,
+                        ));
+                    }
+                    // End of the main body: procedure return.
+                    return Ok((None, frame.params));
                 }
-                // End of the main body: procedure return.
-                return Ok((None, frame.params));
-            }
-            let instr = &body.instrs[pc];
-            self.budget(instr.span)?;
-            match self.exec_instr(instr, &mut frame, depth) {
+                let instr = &body.instrs[pc];
+                self.budget(instr.span)?;
+                let result = self.exec_instr(instr, &mut frame, depth);
+                // The retried instruction completed: execution moves past
+                // it, and the counter starts again (3HAC050917-001 rev AC
+                // p. 620: reset "before trying the next instruction").
+                if result.is_ok() && !in_handler && retried_pc == Some(pc) {
+                    self.retries = 0;
+                    retried_pc = None;
+                }
+                result
+            };
+            let here = body.instrs.get(pc).map_or(routine.span, |i| i.span);
+            match result {
                 Ok(Step::Next) => pc += 1,
                 Ok(Step::Jump(to)) => pc = to,
-                Ok(Step::Return(v)) => return Ok((v, frame.params)),
+                Ok(Step::Return(v)) => {
+                    if in_handler {
+                        // Leaving the handler for the caller: the caller's
+                        // next instruction is tried, so the counter resets.
+                        self.retries = 0;
+                    }
+                    return Ok((v, frame.params));
+                }
                 Ok(Step::Retry) => {
                     if !in_handler {
-                        return Err(fatal("RETRY outside an error handler", instr.span));
+                        return Err(fatal("RETRY outside an error handler", here));
                     }
-                    retries += 1;
-                    if retries > 64 {
-                        return Err(fatal("more than 64 RETRYs for one error", instr.span));
+                    // ASSUMPTION: A-M4-U16 - a RETRY after a RAISE in this
+                    // routine runs the RAISE again (the manual says only that
+                    // it "cannot" restart it), so it ends at the retry limit
+                    // (docs/decisions.md).
+                    let failed_span = routine.body.instrs.get(failed_pc).map_or(here, |i| i.span);
+                    if self.retries >= self.opts.max_retries {
+                        // RETRY p. 624: "If the maximum number of retries
+                        // (4 retries) is exceeded then the program execution
+                        // stops with an error message"; the errnum table
+                        // (p. 1667): ERR_EXCRTYMAX "RAISE or TRYNEXT can be
+                        // used to handle this error". The failed instruction
+                        // raises ERR_EXCRTYMAX once; a RETRY while handling
+                        // it stops the run (A-M4-U4).
+                        if errno.is_some() && errno == excrtymax {
+                            return Err(fatal(
+                                format!(
+                                    "more than {} RETRYs ({}): the system error handler stops \
+                                     execution",
+                                    self.opts.max_retries,
+                                    rapid_sys::err_name(Fault::RetryLimit)
+                                ),
+                                here,
+                            ));
+                        }
+                        carried = Some(raise(Fault::RetryLimit, failed_span));
+                    } else {
+                        self.retries += 1;
+                        retried_pc = Some(failed_pc);
                     }
                     in_handler = false;
                     body = &routine.body;
@@ -877,8 +1021,25 @@ impl Engine<'_> {
                 }
                 Ok(Step::TryNext) => {
                     if !in_handler {
-                        return Err(fatal("TRYNEXT outside an error handler", instr.span));
+                        return Err(fatal("TRYNEXT outside an error handler", here));
                     }
+                    // Lowering turns IF, ELSEIF, WHILE, FOR and TEST into a
+                    // conditional jump followed by the body (and FOR/TEST into
+                    // compiler slots set up first), so the instruction after a
+                    // failed condition is the first of a branch whose
+                    // condition was never true. Where a controller goes then
+                    // is not modelled: the run stops honestly instead of
+                    // taking that branch.
+                    if is_compound_head(&routine.body.instrs, failed_pc, &routine.slots) {
+                        let failed_span =
+                            routine.body.instrs.get(failed_pc).map_or(here, |i| i.span);
+                        return Err(fatal(rapid_sys::TRYNEXT_IN_CONDITION, failed_span));
+                    }
+                    // "The internal system retry counter is reset before
+                    // trying the next instruction (even if this is done by
+                    // the system at TRYNEXT)" (p. 620).
+                    self.retries = 0;
+                    retried_pc = None;
                     in_handler = false;
                     body = &routine.body;
                     pc = failed_pc + 1;
@@ -888,10 +1049,50 @@ impl Engine<'_> {
                     span,
                 }) => {
                     if in_handler {
-                        return Err(Flow::Raised {
-                            errno: raised.or(errno),
-                            span,
-                        });
+                        let Some(n) = raised else {
+                            // A RAISE without a number passes the handled
+                            // error on to the caller (kernel §7.1).
+                            return Err(Flow::Raised { errno, span });
+                        };
+                        // Kernel p. 98: "It is not possible to recover from
+                        // or respond to errors that occur within an error
+                        // handler ... Such errors are always propagated to
+                        // the system error handler." Kernel p. 74: "A raise
+                        // statement including an error number must not
+                        // appear in the error handler of a routine."
+                        let coded_raise = matches!(
+                            body.instrs.get(pc).map(|i| &i.kind),
+                            Some(InstrKind::RaiseError { code: Some(_) })
+                        );
+                        let message = if coded_raise && self.raisable(n) {
+                            format!(
+                                "RAISE with an error number ({}) inside the error handler of \
+                                 {}: such a RAISE must not appear in an error handler; the \
+                                 system error handler stops execution",
+                                rapid_sys::error_label(n),
+                                routine.name.display
+                            )
+                        } else if coded_raise {
+                            // The RAISE itself failed (its number is out of
+                            // range, or computing it faulted): `n` is that
+                            // error, not the number the program wrote.
+                            format!(
+                                "a RAISE with an error number inside the error handler of {} \
+                                 failed with error {}; such a RAISE must not appear in an error \
+                                 handler; the system error handler stops execution",
+                                routine.name.display,
+                                rapid_sys::error_label_long(n)
+                            )
+                        } else {
+                            format!(
+                                "error {} inside the error handler of {} reached the system \
+                                 error handler (an error in an error handler cannot be \
+                                 recovered)",
+                                rapid_sys::error_label_long(n),
+                                routine.name.display
+                            )
+                        };
+                        return Err(fatal(message, span));
                     }
                     let Some(handler) = &routine.error_handler else {
                         return Err(Flow::Raised {
@@ -918,6 +1119,12 @@ impl Engine<'_> {
                     errno = raised;
                     // ERRNO holds the most recent error number (kernel §7.1).
                     self.errno = raised;
+                    self.log.push(format!(
+                        "error {} handled in {} (t={:.3} s)",
+                        raised.map_or_else(|| "(no number)".to_owned(), rapid_sys::error_label),
+                        routine.name.display,
+                        self.clock
+                    ));
                     failed_pc = pc;
                     in_handler = true;
                     body = &handler.body;
@@ -1128,11 +1335,20 @@ impl Engine<'_> {
             }
             InstrKind::RaiseError { code } => {
                 let errno = match code {
-                    Some(e) => Some(
-                        self.eval(e, frame, depth)?
+                    Some(e) => {
+                        let n = self
+                            .eval(e, frame, depth)?
                             .as_num()
-                            .map_err(|err| fatal(err, e.span()))?,
-                    ),
+                            .map_err(|err| fatal(err, e.span()))?;
+                        if !self.raisable(n) {
+                            // Kernel p. 74: the number "must represent an
+                            // integer value ... in the range from 1 to 90";
+                            // RAISE p. 581: ERR_ILLRAISE "Error number in
+                            // RAISE is out of range."
+                            return Err(raise(Fault::IllegalRaise, span));
+                        }
+                        Some(n)
+                    }
                     None => None,
                 };
                 Err(Flow::Raised { errno, span })
@@ -1259,6 +1475,7 @@ impl Engine<'_> {
                         param: p_idx,
                         target,
                         path,
+                        index_steps: index_steps(place),
                     });
                 }
                 params[p_idx] = Some(v);
@@ -1267,10 +1484,112 @@ impl Engine<'_> {
         let (result, final_params) = self.run_routine(idx, params, depth + 1)?;
         for wb in writebacks {
             if let Some(Some(v)) = final_params.get(wb.param) {
-                self.write_resolved(&wb.target, &wb.path, v.clone(), caller, span)?;
+                self.write_resolved(
+                    &wb.target,
+                    &wb.path,
+                    &wb.index_steps,
+                    v.clone(),
+                    caller,
+                    span,
+                )?;
             }
         }
         Ok(result)
+    }
+
+    /// Whether a program may `RAISE` the number `n`: an integer from 1 to
+    /// 90 (kernel p. 74), or a number `BookErrNo` booked in this run
+    /// ("It is also possible to book an error number outside the range
+    /// 1-90 with the instruction BookErrNo", RAISE p. 580).
+    fn raisable(&self, n: f64) -> bool {
+        n.fract() == 0.0
+            && ((rapid_sys::RAISE_MIN..=rapid_sys::RAISE_MAX).contains(&n)
+                || (rapid_sys::FIRST_BOOKED_ERRNO..self.next_booked).contains(&n))
+    }
+
+    /// A RAPID system procedure that `rapid_sys` names.
+    fn call_sys_proc(
+        &mut self,
+        proc: SysProc,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        match proc {
+            SysProc::TpWrite => {
+                // The string, then the optional argument's value directly
+                // after it (TPWrite p. 884).
+                let (positional, optional) = split_call_args(args, frame);
+                let mut line = String::new();
+                for e in positional {
+                    match self.eval(e, frame, depth)? {
+                        Value::Str(s) => line.push_str(&s),
+                        other => line.push_str(&fmt_value(&other)),
+                    }
+                }
+                for opt in &optional {
+                    let v = match &opt.value {
+                        OptValue::Expr(e) => self.eval(e, frame, depth)?,
+                        OptValue::Passed(v) => v.clone(),
+                        OptValue::Switch => continue,
+                    };
+                    line.push_str(&rapid_sys::tpwrite_option_text(&opt.name.identity, &v));
+                }
+                self.log.push(rapid_sys::tpwrite_log_line(&line));
+                Ok(())
+            }
+            SysProc::Stop => {
+                self.log.push(rapid_sys::STOP_LOG_LINE.to_owned());
+                Err(Flow::Stop)
+            }
+            SysProc::ResetRetryCount => {
+                if !args.is_empty() {
+                    return Err(fatal(rapid_sys::RESET_RETRY_COUNT_NO_ARGUMENTS, span));
+                }
+                self.retries = 0;
+                Ok(())
+            }
+            SysProc::BookErrNo => self.exec_bookerrno(args, frame, depth, span),
+        }
+    }
+
+    /// `BookErrNo ErrorName` (3HAC050917-001 rev AC p. 51): give the
+    /// errnum variable a new error number that `RAISE` accepts. "The new
+    /// error variable must be declared with an initial value of -1".
+    fn exec_bookerrno(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        if let Some(opt) = optional.first() {
+            return Err(unknown_option(
+                rapid_sys::BOOKERRNO,
+                "no optional arguments",
+                opt,
+            ));
+        }
+        let [ExprIr::Load { place }] = positional.as_slice() else {
+            return Err(fatal(rapid_sys::BOOKERRNO_ONE_VARIABLE, span));
+        };
+        let current = self
+            .read_place(place, frame, depth)?
+            .as_num()
+            .map_err(|e| fatal(rapid_sys::bookerrno_not_a_number(&e), place.span))?;
+        if current != -1.0 {
+            // ASSUMPTION: A-M4-U1 - the manual states the -1 rule but not
+            // what a controller does otherwise; OpenStation stops the run.
+            return Err(fatal(
+                rapid_sys::bookerrno_not_minus_one(current),
+                place.span,
+            ));
+        }
+        let n = self.next_booked;
+        self.next_booked += 1.0;
+        self.write_place(place, frame, Value::Num(n), depth)
     }
 
     fn call_external_proc(
@@ -1281,33 +1600,10 @@ impl Engine<'_> {
         depth: usize,
         span: Span,
     ) -> Result<(), Flow> {
+        if let Some(proc) = rapid_sys::sys_proc(&name.identity) {
+            return self.call_sys_proc(proc, args, frame, depth, span);
+        }
         match name.identity.as_str() {
-            "tpwrite" => {
-                let mut line = String::new();
-                for a in args {
-                    match a {
-                        ArgIr::Positional(e) => {
-                            let v = self.eval(e, frame, depth)?;
-                            match v {
-                                Value::Str(s) => line.push_str(&s),
-                                other => line.push_str(&fmt_value(&other)),
-                            }
-                        }
-                        ArgIr::Named { value: Some(e), .. } => {
-                            let v = self.eval(e, frame, depth)?;
-                            line.push(' ');
-                            line.push_str(&fmt_value(&v));
-                        }
-                        _ => {}
-                    }
-                }
-                self.log.push(format!("TPWrite: {line}"));
-                Ok(())
-            }
-            "stop" => {
-                self.log.push("Stop".to_owned());
-                Err(Flow::Stop)
-            }
             // The motion settings (keep this list equal to
             // `is_motion_setting`): the instruction spelling and the
             // argument reading are here, the state and its rules in
@@ -2456,11 +2752,16 @@ impl Engine<'_> {
                             .eval(e, frame, depth)?
                             .as_num()
                             .map_err(|err| fatal(err, e.span()))?;
-                        if idx.fract() != 0.0 || idx < 1.0 {
+                        if idx.fract() != 0.0 || !idx.is_finite() {
                             return Err(fatal(
                                 format!("array index must be a positive integer, got {idx}"),
                                 e.span(),
                             ));
+                        }
+                        if idx < 1.0 {
+                            // Below the first element: out of the array's
+                            // bounds, like an index past its end.
+                            return Err(raise(Fault::IndexOutOfBounds, e.span()));
                         }
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         path.push(idx as usize - 1);
@@ -2539,11 +2840,11 @@ impl Engine<'_> {
         frame: &mut Frame,
         depth: usize,
     ) -> Result<Value, Flow> {
-        // Externals resolve against predefined system data.
+        // Externals resolve against predefined system data, in this order:
+        // ERRNO, LONG_JMP_ALL_ERR (not supported), the motion data of
+        // `sysdata`, then the error and dionum constants of `rapid_sys`.
         if let SlotRef::External(name) = &place.base {
-            // ERRNO: the most recent error number (kernel §7.1). Predefined
-            // ERR_* constants stay unknown until their ABB values are
-            // verified — never guessed.
+            // ERRNO: the most recent error number (kernel §7.1).
             if name.identity == "errno" {
                 if !place.projections.is_empty() {
                     return Err(fatal("ERRNO has no components", place.span));
@@ -2556,7 +2857,24 @@ impl Engine<'_> {
                 };
                 return Ok(Value::Num(n));
             }
-            let Some(v) = sysdata::lookup(&name.identity) else {
+            if name.identity == rapid_sys::LONG_JMP_ALL_ERR {
+                return Err(fatal(rapid_sys::LONG_JMP_NOT_YET, place.span));
+            }
+            let (v, type_name) = if let Some(v) = sysdata::lookup(&name.identity) {
+                (v, sysdata::type_of(&name.identity).unwrap_or("num"))
+            } else if let Some((v, type_name)) = rapid_sys::predefined(&name.identity) {
+                if let Some(proj) = place.projections.first() {
+                    let what = match proj {
+                        Projection::Index(_) => "is not an array",
+                        Projection::Component(_) => "has no components",
+                    };
+                    return Err(fatal(
+                        format!("'{}' ({type_name}) {what}", name.display),
+                        place.span,
+                    ));
+                }
+                (v, type_name)
+            } else {
                 return Err(fatal(
                     format!(
                         "unknown name '{}' — not module data and not predefined system data",
@@ -2565,8 +2883,7 @@ impl Engine<'_> {
                     place.span,
                 ));
             };
-            let mut ty =
-                TypeRef::Named(sysdata::type_of(&name.identity).unwrap_or("num").to_owned());
+            let mut ty = TypeRef::Named(type_name.to_owned());
             let mut cur = v;
             for proj in &place.projections {
                 match proj {
@@ -2600,12 +2917,7 @@ impl Engine<'_> {
             },
             PlaceTarget::Param(i) => match frame.params.get(*i).and_then(Option::as_ref) {
                 Some(v) => v,
-                None => {
-                    return Err(fatal(
-                        "optional parameter is not present (check with Present before use)",
-                        place.span,
-                    ));
-                }
+                None => return Err(raise(Fault::ArgumentNotPresent, place.span)),
             },
             PlaceTarget::Slot(i) => match frame.slots.get(*i).and_then(Option::as_ref) {
                 Some(v) => v,
@@ -2617,11 +2929,12 @@ impl Engine<'_> {
                 }
             },
         };
+        let steps = index_steps(place);
         let mut cur = root;
-        for step in &path {
+        for (k, step) in path.iter().enumerate() {
             let items = cur.as_aggregate().map_err(|e| fatal(e, place.span))?;
             let Some(next) = items.get(*step) else {
-                return Err(fatal("index or component out of range", place.span));
+                return Err(out_of_range(&steps, k, place.span));
             };
             cur = next;
         }
@@ -2704,9 +3017,20 @@ impl Engine<'_> {
                     self.module_data[*i] = Some(value);
                 }
                 PlaceTarget::Param(i) => {
+                    // An optional parameter that was not passed cannot be
+                    // written either: ERR_NOTPRES, as for a read (the
+                    // assignment must not make it present).
+                    let optional = module
+                        .routines
+                        .get(frame.routine)
+                        .and_then(|r| r.params.get(*i))
+                        .is_some_and(|p| matches!(p.optionality, Optionality::Optional { .. }));
                     let Some(slot) = frame.params.get_mut(*i) else {
                         return Err(fatal("missing parameter", place.span));
                     };
+                    if optional && slot.is_none() {
+                        return Err(raise(Fault::ArgumentNotPresent, place.span));
+                    }
                     *slot = Some(value);
                 }
                 PlaceTarget::Slot(i) => {
@@ -2719,14 +3043,18 @@ impl Engine<'_> {
             return Ok(());
         }
         self.materialize(&target, frame, place.span)?;
-        self.write_resolved(&target, &path, value, frame, place.span)
+        let steps = index_steps(place);
+        self.write_resolved(&target, &path, &steps, value, frame, place.span)
     }
 
     /// Write through a resolved (target, path), which must already exist.
+    /// `steps` tells array indices from record components
+    /// ([`index_steps`]).
     fn write_resolved(
         &mut self,
         target: &PlaceTarget,
         path: &[usize],
+        steps: &[bool],
         value: Value,
         frame: &mut Frame,
         span: Span,
@@ -2740,7 +3068,7 @@ impl Engine<'_> {
             }
             PlaceTarget::Param(i) => match frame.params.get_mut(*i).and_then(Option::as_mut) {
                 Some(v) => v,
-                None => return Err(fatal("optional parameter is not present", span)),
+                None => return Err(raise(Fault::ArgumentNotPresent, span)),
             },
             PlaceTarget::Slot(i) => match frame.slots.get_mut(*i).and_then(Option::as_mut) {
                 Some(v) => v,
@@ -2753,12 +3081,12 @@ impl Engine<'_> {
             },
         };
         let mut cur = root;
-        for step in path {
+        for (k, step) in path.iter().enumerate() {
             let Value::Aggregate(items) = cur else {
                 return Err(fatal("projection into a non-aggregate value", span));
             };
             let Some(next) = items.get_mut(*step) else {
-                return Err(fatal("index or component out of range", span));
+                return Err(out_of_range(steps, k, span));
             };
             cur = next;
         }
@@ -2821,6 +3149,10 @@ impl Engine<'_> {
                 });
             }
             return Some(Value::Aggregate(items));
+        }
+        // `errnum` and `dionum` are aliases of num (rapid_sys).
+        if rapid_sys::num_alias(&name) {
+            return Some(Value::Num(0.0));
         }
         if let Some(shape) = value::builtin_record(&name) {
             let mut items = Vec::with_capacity(shape.components.len());
@@ -2897,7 +3229,10 @@ impl Engine<'_> {
                         return Err(fatal("call target is not a function", *span));
                     }
                     let v = self.call_routine(*idx, args, frame, depth, *span)?;
-                    v.ok_or_else(|| fatal("function ended without RETURN", *span))
+                    // ASSUMPTION: A-M4-U22 - ERR_FNCNORET is raised at the
+                    // call, in the caller, where the missing value is needed
+                    // (the manual does not say whose handler sees it).
+                    v.ok_or_else(|| raise(Fault::FunctionWithoutReturn, *span))
                 }
                 Callee::External(name) => self.call_builtin_fn(name, args, frame, depth, *span),
             },
@@ -3006,14 +3341,14 @@ impl Engine<'_> {
             BinOpIr::Div => match (&l, &r) {
                 (Value::Num(a), Value::Num(b)) => {
                     if *b == 0.0 {
-                        Err(fatal("division by zero", span))
+                        Err(raise(Fault::DivisionByZero, span))
                     } else {
                         Ok(Value::Num(a / b))
                     }
                 }
                 (Value::Aggregate(_), Value::Num(b)) => {
                     if *b == 0.0 {
-                        return Err(fatal("division by zero", span));
+                        return Err(raise(Fault::DivisionByZero, span));
                     }
                     let p = value::decode_pos(&l).map_err(|e| fatal(e, span))?;
                     Ok(pos_value(p / *b))
@@ -3029,10 +3364,10 @@ impl Engine<'_> {
                 };
                 // Kernel §3.12 footnote: operands must represent integers.
                 if a.fract() != 0.0 || b.fract() != 0.0 {
-                    return Err(fatal("DIV and MOD need integer operands", span));
+                    return Err(raise(Fault::NotInteger, span));
                 }
                 if b == 0.0 {
-                    return Err(fatal("division by zero", span));
+                    return Err(raise(Fault::DivisionByZero, span));
                 }
                 let q = (a / b).trunc();
                 // ASSUMPTION: A23 — remainder carries the dividend's sign
@@ -4723,6 +5058,1043 @@ mod tests {
         let report = run(&m);
         let err = report.error.expect("must fail");
         assert!(err.message.contains("unhandled error 7"), "{}", err.message);
+    }
+
+    // ---- Error model (M4-a1) ---------------------------------------------
+
+    fn errno_expr() -> ExprIr {
+        load(ext("ERRNO"))
+    }
+
+    /// A predefined name such as `ERR_DIVZERO` or `high`.
+    fn predefined(name: &str) -> ExprIr {
+        load(ext(name))
+    }
+
+    fn eq(l: ExprIr, r: ExprIr) -> ExprIr {
+        bin(BinOpIr::Eq, l, r)
+    }
+
+    fn plus_one(place: SlotRef) -> Instr {
+        assign(
+            place_of(place.clone()),
+            bin(BinOpIr::Add, load(place), lit(1.0)),
+        )
+    }
+
+    fn call(idx: usize) -> Instr {
+        instr(InstrKind::CallProcedure {
+            callee: Callee::Routine(idx),
+            args: Vec::new(),
+        })
+    }
+
+    /// A call of a RAPID system procedure (`BookErrNo`, `ResetRetryCount`).
+    fn sys_call(name: &str, args: Vec<ArgIr>) -> Instr {
+        instr(InstrKind::CallProcedure {
+            callee: Callee::External(nm(name)),
+            args,
+        })
+    }
+
+    fn raise_code(code: Option<ExprIr>) -> Instr {
+        instr(InstrKind::RaiseError { code })
+    }
+
+    fn retry() -> Instr {
+        instr(InstrKind::RetryFailed)
+    }
+
+    fn trynext() -> Instr {
+        instr(InstrKind::SkipFailed)
+    }
+
+    fn if_not(cond: ExprIr, to: usize) -> Instr {
+        instr(InstrKind::JumpIfNot { cond, to })
+    }
+
+    /// `x := 1 / divisor` into module data `x`.
+    fn divide_into(x: usize, divisor: ExprIr) -> Instr {
+        assign(place_of(data(x)), bin(BinOpIr::Div, lit(1.0), divisor))
+    }
+
+    fn with_handler(routine: RoutineIr, filter: Vec<ExprIr>, instrs: Vec<Instr>) -> RoutineIr {
+        RoutineIr {
+            error_handler: Some(ErrorHandlerIr {
+                filter,
+                body: Body { instrs },
+                span: sp(),
+            }),
+            ..routine
+        }
+    }
+
+    fn tpwrite_num(text: &str, num: ExprIr) -> Instr {
+        instr(InstrKind::CallProcedure {
+            callee: Callee::External(nm("TPWrite")),
+            args: vec![
+                ArgIr::Positional(lit_str(text)),
+                ArgIr::Named {
+                    name: nm("Num"),
+                    value: Some(num),
+                    span: sp(),
+                },
+            ],
+        })
+    }
+
+    /// The log's "error ... handled in ..." lines.
+    fn handled(report: &RunReport) -> Vec<&str> {
+        report
+            .log
+            .iter()
+            .filter(|l| l.starts_with("error ") && l.contains(" handled in "))
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn err_names_resolve_in_expressions() {
+        let m = module(
+            Vec::new(),
+            vec![procedure(
+                "main",
+                vec![
+                    tpwrite(predefined("ERR_DIVZERO")),
+                    tpwrite(predefined("err_wait_maxtime")),
+                    tpwrite(predefined("ERR_MAXINTVAL")),
+                    // dionum constants (3HAC050917-001 rev AC p. 1659).
+                    tpwrite(predefined("low")),
+                    tpwrite(predefined("high")),
+                    tpwrite(predefined("edge")),
+                    tpwrite(eq(predefined("ERR_DIVZERO"), predefined("ERR_DIVZERO"))),
+                    tpwrite(eq(predefined("ERR_DIVZERO"), predefined("ERR_NOTPRES"))),
+                ],
+            )],
+        );
+        let report = run(&m);
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec![
+                "TPWrite: 1050",
+                "TPWrite: 1179",
+                "TPWrite: 1183",
+                "TPWrite: 0",
+                "TPWrite: 1",
+                "TPWrite: 2",
+                "TPWrite: TRUE",
+                "TPWrite: FALSE",
+            ]
+        );
+
+        // An error constant has no components; an unknown ERR_ name is
+        // still an unknown name.
+        let component = ExprIr::Load {
+            place: Place {
+                base: ext("ERR_DIVZERO"),
+                projections: vec![Projection::Component(nm("x"))],
+                span: sp(),
+            },
+        };
+        let report = run(&module(
+            Vec::new(),
+            vec![procedure("main", vec![tpwrite(component)])],
+        ));
+        assert_eq!(
+            error_of(&report),
+            "'ERR_DIVZERO' (errnum) has no components"
+        );
+        let report = run(&module(
+            Vec::new(),
+            vec![procedure("main", vec![tpwrite(predefined("ERR_NOPE"))])],
+        ));
+        assert!(error_of(&report).starts_with("unknown name 'ERR_NOPE'"));
+    }
+
+    #[test]
+    fn divzero_is_handled_with_err_divzero_and_retry() {
+        // VAR num d := 0; x := 1 / d; TPWrite x;
+        // ERROR IF ERRNO = ERR_DIVZERO THEN d := 4; RETRY; ENDIF
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![divide_into(1, load(data(0))), tpwrite(load(data(1)))],
+            ),
+            Vec::new(),
+            vec![
+                if_not(eq(errno_expr(), predefined("ERR_DIVZERO")), 3),
+                assign(place_of(data(0)), lit(4.0)),
+                retry(),
+                tpwrite(lit_str("not ERR_DIVZERO")),
+            ],
+        );
+        let m = module(
+            vec![var_num("d", Some(0.0)), var_num("x", Some(0.0))],
+            vec![main],
+        );
+        let report = run(&m);
+        assert_clean(&report);
+        assert_eq!(tp_lines(&report), vec!["TPWrite: 0.25"]);
+        assert_eq!(
+            handled(&report),
+            vec!["error ERR_DIVZERO handled in main (t=0.000 s)"]
+        );
+        // Without a handler the run ends with the constant's name and what
+        // it means.
+        let m = module(
+            vec![var_num("d", Some(0.0)), var_num("x", Some(0.0))],
+            vec![procedure("main", vec![divide_into(1, load(data(0)))])],
+        );
+        let report = run(&m);
+        assert_eq!(
+            error_of(&report),
+            "unhandled error ERR_DIVZERO (division by zero)"
+        );
+        assert_logged(
+            &report,
+            "error: unhandled error ERR_DIVZERO (division by zero)",
+        );
+    }
+
+    #[test]
+    fn faults_raise_their_err_constants() {
+        // DIV on a non-integer, MOD by zero, a function without RETURN:
+        // each reaches the handler with its constant in ERRNO.
+        let no_return = RoutineIr {
+            kind: RoutineKindIr::Function(TypeRef::Num),
+            ..procedure("f", Vec::new())
+        };
+        let call_f = ExprIr::CallFunction {
+            callee: Callee::Routine(1),
+            args: Vec::new(),
+            span: sp(),
+        };
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![
+                    tpwrite(bin(BinOpIr::IntDiv, lit(2.5), lit(1.0))),
+                    tpwrite(bin(BinOpIr::Mod, lit(3.0), lit(0.0))),
+                    tpwrite(call_f),
+                    tpwrite(lit_str("end")),
+                ],
+            ),
+            Vec::new(),
+            vec![tpwrite(errno_expr()), trynext()],
+        );
+        let report = run(&module(Vec::new(), vec![main, no_return]));
+        assert_clean(&report);
+        let names: Vec<&str> = handled(&report)
+            .iter()
+            .map(|l| l.split(' ').nth(1).unwrap_or(""))
+            .collect();
+        assert_eq!(names, vec!["ERR_NOTINTVAL", "ERR_DIVZERO", "ERR_FNCNORET"]);
+        assert_eq!(tp_lines(&report).last(), Some(&"TPWrite: end"));
+    }
+
+    #[test]
+    fn out_of_bounds_index_raises_err_outofbnd() {
+        // VAR num a{3}; x := a{5}; a{0} := 1; a{4} := 1; each one caught.
+        let mut array = var_num("a", None);
+        array.dims = vec![lit(3.0)];
+        let at = |i: f64| Place {
+            base: data(0),
+            projections: vec![Projection::Index(vec![lit(i)])],
+            span: sp(),
+        };
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![
+                    assign(place_of(data(1)), ExprIr::Load { place: at(5.0) }),
+                    tpwrite(lit_str("after read")),
+                    assign(at(0.0), lit(1.0)),
+                    tpwrite(lit_str("after write 0")),
+                    assign(at(4.0), lit(1.0)),
+                    tpwrite(lit_str("after write 4")),
+                    assign(at(3.0), lit(7.0)),
+                    tpwrite(ExprIr::Load { place: at(3.0) }),
+                ],
+            ),
+            Vec::new(),
+            vec![
+                tpwrite(eq(errno_expr(), predefined("ERR_OUTOFBND"))),
+                trynext(),
+            ],
+        );
+        let report = run(&module(vec![array, var_num("x", Some(0.0))], vec![main]));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec![
+                "TPWrite: TRUE",
+                "TPWrite: after read",
+                "TPWrite: TRUE",
+                "TPWrite: after write 0",
+                "TPWrite: TRUE",
+                "TPWrite: after write 4",
+                "TPWrite: 7",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_optional_parameter_raises_err_notpres() {
+        // PROC p(\num opt) TPWrite opt; ... ERROR caught, TRYNEXT.
+        let p = with_handler(
+            RoutineIr {
+                params: vec![ParamIr {
+                    name: nm("opt"),
+                    ty: TypeRef::Num,
+                    mode: PassMode::ByValue,
+                    optionality: Optionality::Optional { group: 0 },
+                    dims: None,
+                    span: sp(),
+                }],
+                ..procedure(
+                    "p",
+                    vec![tpwrite(load(SlotRef::Param(0))), tpwrite(lit_str("after"))],
+                )
+            },
+            Vec::new(),
+            vec![
+                tpwrite(eq(errno_expr(), predefined("ERR_NOTPRES"))),
+                trynext(),
+            ],
+        );
+        let report = run(&module(
+            Vec::new(),
+            vec![procedure("main", vec![call(1)]), p],
+        ));
+        assert_clean(&report);
+        assert_eq!(tp_lines(&report), vec!["TPWrite: TRUE", "TPWrite: after"]);
+        assert_eq!(
+            handled(&report),
+            vec!["error ERR_NOTPRES handled in p (t=0.000 s)"]
+        );
+    }
+
+    #[test]
+    fn raise_outside_1_to_90_raises_err_illraise() {
+        // RAISE 91, RAISE 0 and RAISE 2.5 are ERR_ILLRAISE; RAISE 1 and 90
+        // are the program's own numbers (kernel p. 74).
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![
+                    raise_code(Some(lit(91.0))),
+                    raise_code(Some(lit(0.0))),
+                    raise_code(Some(lit(2.5))),
+                    raise_code(Some(lit(1.0))),
+                    raise_code(Some(lit(90.0))),
+                    tpwrite(lit_str("end")),
+                ],
+            ),
+            Vec::new(),
+            vec![tpwrite(errno_expr()), trynext()],
+        );
+        let report = run(&module(Vec::new(), vec![main]));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec![
+                "TPWrite: 1069",
+                "TPWrite: 1069",
+                "TPWrite: 1069",
+                "TPWrite: 1",
+                "TPWrite: 90",
+                "TPWrite: end",
+            ]
+        );
+        assert_eq!(
+            handled(&report)[0],
+            "error ERR_ILLRAISE handled in main (t=0.000 s)"
+        );
+    }
+
+    #[test]
+    fn bookerrno_assigns_a_number_and_raise_uses_it() {
+        // VAR errnum e1 := -1; VAR errnum e2 := -1; BookErrNo e1;
+        // BookErrNo e2; RAISE e2; ERROR (e2) TPWrite ERRNO; TRYNEXT;
+        let book = |i: usize| sys_call("BookErrNo", vec![ArgIr::Positional(load(data(i)))]);
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![
+                    book(0),
+                    book(1),
+                    tpwrite(load(data(0))),
+                    tpwrite(load(data(1))),
+                    raise_code(Some(load(data(1)))),
+                    tpwrite(lit_str("after")),
+                ],
+            ),
+            vec![load(data(1))],
+            vec![tpwrite(errno_expr()), trynext()],
+        );
+        let vars = || vec![var_num("e1", Some(-1.0)), var_num("e2", Some(-1.0))];
+        let report = run(&module(vars(), vec![main]));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec![
+                "TPWrite: 20001",
+                "TPWrite: 20002",
+                "TPWrite: 20002",
+                "TPWrite: after"
+            ]
+        );
+        assert_eq!(
+            handled(&report),
+            vec!["error 20002 handled in main (t=0.000 s)"]
+        );
+
+        // A number nobody booked is out of range.
+        let report = run(&module(
+            vars(),
+            vec![procedure(
+                "main",
+                vec![book(0), raise_code(Some(lit(20002.0)))],
+            )],
+        ));
+        assert!(
+            error_of(&report).starts_with("unhandled error ERR_ILLRAISE (error number in RAISE"),
+            "{}",
+            error_of(&report)
+        );
+
+        // The variable must hold -1 (p. 51).
+        let report = run(&module(
+            vec![var_num("e1", Some(0.0))],
+            vec![procedure("main", vec![book(0)])],
+        ));
+        assert_eq!(
+            error_of(&report),
+            "BookErrNo needs an errnum variable that holds -1 (it holds 0); declare it as \
+             VAR errnum name := -1"
+        );
+    }
+
+    #[test]
+    fn error_inside_a_handler_reaches_the_system_error_handler() {
+        // Kernel p. 98: errors inside an error handler go to the system
+        // error handler - both one the handler causes and one a routine it
+        // calls passes up.
+        let main = with_handler(
+            procedure("main", vec![raise_code(Some(lit(5.0)))]),
+            Vec::new(),
+            vec![divide_into(0, lit(0.0)), tpwrite(lit_str("never"))],
+        );
+        let report = run(&module(vec![var_num("x", Some(0.0))], vec![main]));
+        assert_eq!(
+            error_of(&report),
+            "error ERR_DIVZERO (division by zero) inside the error handler of main reached \
+             the system error handler (an error in an error handler cannot be recovered)"
+        );
+        assert!(tp_lines(&report).is_empty());
+
+        let failing = procedure("q", vec![divide_into(0, lit(0.0))]);
+        let main = with_handler(
+            procedure("main", vec![raise_code(Some(lit(5.0)))]),
+            Vec::new(),
+            vec![call(1), trynext()],
+        );
+        let report = run(&module(vec![var_num("x", Some(0.0))], vec![main, failing]));
+        assert!(
+            error_of(&report).starts_with(
+                "error ERR_DIVZERO (division by zero) inside the error handler of main"
+            ),
+            "{}",
+            error_of(&report)
+        );
+    }
+
+    #[test]
+    fn coded_raise_inside_a_handler_reaches_the_system_error_handler() {
+        // Kernel p. 74: "A raise statement including an error number must
+        // not appear in the error handler of a routine."
+        let sub = with_handler(
+            procedure("sub", vec![raise_code(Some(lit(5.0)))]),
+            Vec::new(),
+            vec![raise_code(Some(lit(6.0)))],
+        );
+        // The caller's catch-all handler never sees it.
+        let main = with_handler(
+            procedure("main", vec![call(1)]),
+            Vec::new(),
+            vec![tpwrite(lit_str("caller caught")), trynext()],
+        );
+        let report = run(&module(Vec::new(), vec![main, sub]));
+        assert_eq!(
+            error_of(&report),
+            "RAISE with an error number (6) inside the error handler of sub: such a RAISE \
+             must not appear in an error handler; the system error handler stops execution"
+        );
+        assert!(tp_lines(&report).is_empty());
+    }
+
+    #[test]
+    fn coded_raise_free_propagation_still_reaches_the_caller() {
+        // A RAISE without a number in a handler passes the handled error
+        // on to the caller (kernel §7.1), with the same ERRNO.
+        let sub = with_handler(
+            procedure("sub", vec![raise_code(Some(lit(33.0)))]),
+            Vec::new(),
+            vec![tpwrite(lit_str("sub")), raise_code(None)],
+        );
+        let main = with_handler(
+            procedure("main", vec![call(1), tpwrite(lit_str("after"))]),
+            vec![lit(33.0)],
+            vec![tpwrite(errno_expr()), trynext()],
+        );
+        let report = run(&module(Vec::new(), vec![main, sub]));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec!["TPWrite: sub", "TPWrite: 33", "TPWrite: after"]
+        );
+        assert_eq!(
+            handled(&report),
+            vec![
+                "error 33 handled in sub (t=0.000 s)",
+                "error 33 handled in main (t=0.000 s)"
+            ]
+        );
+    }
+
+    /// `x := 1 / d` with `d` 0 forever; the handler counts its RETRYs in
+    /// `n`. Data: n (0), d (1), x (2).
+    fn retry_module(handler: Vec<Instr>) -> ModuleIr {
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![divide_into(2, load(data(1))), tpwrite(load(data(0)))],
+            ),
+            Vec::new(),
+            handler,
+        );
+        module(
+            vec![
+                var_num("n", Some(0.0)),
+                var_num("d", Some(0.0)),
+                var_num("x", Some(0.0)),
+            ],
+            vec![main],
+        )
+    }
+
+    #[test]
+    fn fifth_retry_raises_err_excrtymax_into_the_same_handler() {
+        // IF ERRNO = ERR_EXCRTYMAX THEN TPWrite "limit"; TRYNEXT; ENDIF
+        // n := n + 1; RETRY;
+        let handler = || {
+            vec![
+                if_not(eq(errno_expr(), predefined("ERR_EXCRTYMAX")), 3),
+                tpwrite(lit_str("limit")),
+                trynext(),
+                plus_one(data(0)),
+                retry(),
+            ]
+        };
+        let report = run(&retry_module(handler()));
+        assert_clean(&report);
+        // The handler reached RETRY five times (n = 5): four ran the
+        // division again, the fifth raised ERR_EXCRTYMAX there instead.
+        assert_eq!(tp_lines(&report), vec!["TPWrite: limit", "TPWrite: 5"]);
+        let lines = handled(&report);
+        assert_eq!(lines.len(), 6, "{lines:#?}");
+        assert!(
+            lines[..5]
+                .iter()
+                .all(|l| l.starts_with("error ERR_DIVZERO "))
+        );
+        assert_eq!(lines[5], "error ERR_EXCRTYMAX handled in main (t=0.000 s)");
+
+        // The limit comes from the options (NoOfRetry on a controller).
+        let robot = irb4600_40_255();
+        let opts = ExecOptions {
+            max_retries: 1,
+            ..ExecOptions::default()
+        };
+        let report = execute(&retry_module(handler()), &robot, &opts);
+        assert_clean(&report);
+        assert_eq!(tp_lines(&report), vec!["TPWrite: limit", "TPWrite: 2"]);
+        assert_eq!(
+            handled(&report).len(),
+            3,
+            "two ERR_DIVZERO, one ERR_EXCRTYMAX"
+        );
+
+        // A RETRY while handling ERR_EXCRTYMAX stops the run.
+        let report = run(&retry_module(vec![plus_one(data(0)), retry()]));
+        assert_eq!(
+            error_of(&report),
+            "more than 4 RETRYs (ERR_EXCRTYMAX): the system error handler stops execution"
+        );
+    }
+
+    #[test]
+    fn reset_retry_count_allows_four_more() {
+        // n := n + 1; IF n = 4 THEN ResetRetryCount; ENDIF
+        // IF n < 8 THEN RETRY; ENDIF TRYNEXT;
+        let handler = |reset: bool| {
+            let reset_instr = if reset {
+                sys_call("ResetRetryCount", Vec::new())
+            } else {
+                tpwrite(lit_str("no reset"))
+            };
+            vec![
+                if_not(eq(errno_expr(), predefined("ERR_EXCRTYMAX")), 3),
+                tpwrite(lit_str("limit")),
+                trynext(),
+                plus_one(data(0)),
+                if_not(eq(load(data(0)), lit(4.0)), 6),
+                reset_instr,
+                if_not(bin(BinOpIr::Lt, load(data(0)), lit(8.0)), 8),
+                retry(),
+                trynext(),
+            ]
+        };
+        // With the reset at the fourth RETRY: seven RETRYs, no limit.
+        let report = run(&retry_module(handler(true)));
+        assert_clean(&report);
+        assert_eq!(tp_lines(&report), vec!["TPWrite: 8"]);
+        // Without it, the fifth RETRY raises ERR_EXCRTYMAX.
+        let report = run(&retry_module(handler(false)));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec!["TPWrite: no reset", "TPWrite: limit", "TPWrite: 5"]
+        );
+    }
+
+    #[test]
+    fn retry_counter_resets_after_the_retried_instruction_succeeds() {
+        // WHILE i < 6: x := 1 / d (fails once per pass, the handler sets
+        // d := 1 and RETRYs); d := 0; i := i + 1. Six RETRYs in all, never
+        // more than one in a row: no ERR_EXCRTYMAX.
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![
+                    if_not(bin(BinOpIr::Lt, load(data(1)), lit(6.0)), 5),
+                    divide_into(2, load(data(0))),
+                    assign(place_of(data(0)), lit(0.0)),
+                    plus_one(data(1)),
+                    instr(InstrKind::Jump { to: 0 }),
+                    tpwrite(load(data(1))),
+                ],
+            ),
+            Vec::new(),
+            vec![assign(place_of(data(0)), lit(1.0)), retry()],
+        );
+        let m = module(
+            vec![
+                var_num("d", Some(0.0)),
+                var_num("i", Some(0.0)),
+                var_num("x", Some(0.0)),
+            ],
+            vec![main],
+        );
+        let report = run(&m);
+        assert_clean(&report);
+        assert_eq!(tp_lines(&report), vec!["TPWrite: 6"]);
+        let lines = handled(&report);
+        assert_eq!(lines.len(), 6);
+        assert!(lines.iter().all(|l| l.starts_with("error ERR_DIVZERO ")));
+    }
+
+    #[test]
+    fn trynext_after_a_failed_condition_does_not_take_the_branch() {
+        // IF 1 / x > 0 THEN TPWrite "then"; ENDIF TPWrite "after";
+        // ERROR TRYNEXT; with x = 0: the THEN body must not run.
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![
+                    if_not(
+                        bin(
+                            BinOpIr::Gt,
+                            bin(BinOpIr::Div, lit(1.0), load(data(0))),
+                            lit(0.0),
+                        ),
+                        2,
+                    ),
+                    tpwrite(lit_str("then")),
+                    tpwrite(lit_str("after")),
+                ],
+            ),
+            Vec::new(),
+            vec![trynext()],
+        );
+        let report = run(&module(vec![var_num("x", Some(0.0))], vec![main]));
+        assert_eq!(error_of(&report), rapid_sys::TRYNEXT_IN_CONDITION);
+        assert!(tp_lines(&report).is_empty(), "{:?}", tp_lines(&report));
+        assert_eq!(
+            handled(&report),
+            vec!["error ERR_DIVZERO handled in main (t=0.000 s)"]
+        );
+
+        // RETRY of the same condition stays legal: the handler mends x.
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![
+                    if_not(
+                        bin(
+                            BinOpIr::Gt,
+                            bin(BinOpIr::Div, lit(1.0), load(data(0))),
+                            lit(0.0),
+                        ),
+                        2,
+                    ),
+                    tpwrite(lit_str("then")),
+                    tpwrite(lit_str("after")),
+                ],
+            ),
+            Vec::new(),
+            vec![assign(place_of(data(0)), lit(1.0)), retry()],
+        );
+        let report = run(&module(vec![var_num("x", Some(0.0))], vec![main]));
+        assert_clean(&report);
+        assert_eq!(tp_lines(&report), vec!["TPWrite: then", "TPWrite: after"]);
+    }
+
+    #[test]
+    fn return_from_a_handler_resets_the_retry_counter() {
+        // PROC sub: x := 1 / 0; ERROR k := k + 1; IF k < 4 RETRY; RETURN;
+        // main calls it three times (k := 0 before each). Three RETRYs per
+        // call: without the reset at RETURN the second call would reach
+        // ERR_EXCRTYMAX (A-M4-U4 item 2).
+        let sub = with_handler(
+            procedure("sub", vec![divide_into(0, lit(0.0))]),
+            Vec::new(),
+            vec![
+                plus_one(data(1)),
+                if_not(bin(BinOpIr::Lt, load(data(1)), lit(4.0)), 3),
+                retry(),
+                instr(InstrKind::Return { value: None }),
+            ],
+        );
+        let reset_k = || assign(place_of(data(1)), lit(0.0));
+        let main = procedure(
+            "main",
+            vec![
+                reset_k(),
+                call(1),
+                reset_k(),
+                call(1),
+                reset_k(),
+                call(1),
+                tpwrite(lit_str("end")),
+            ],
+        );
+        let report = run(&module(
+            vec![var_num("x", Some(0.0)), var_num("k", Some(0.0))],
+            vec![main, sub],
+        ));
+        assert_clean(&report);
+        assert_eq!(tp_lines(&report), vec!["TPWrite: end"]);
+        let lines = handled(&report);
+        assert_eq!(lines.len(), 12, "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .all(|l| *l == "error ERR_DIVZERO handled in sub (t=0.000 s)"),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn assigning_an_absent_optional_parameter_raises_err_notpres() {
+        // PROC p(\num opt) opt := 5; TPWrite Present-like probe; called as
+        // `p;`: the assignment raises ERR_NOTPRES and does not make the
+        // parameter present (the read after TRYNEXT raises again).
+        let p = with_handler(
+            RoutineIr {
+                params: vec![ParamIr {
+                    name: nm("opt"),
+                    ty: TypeRef::Num,
+                    mode: PassMode::ByValue,
+                    optionality: Optionality::Optional { group: 0 },
+                    dims: None,
+                    span: sp(),
+                }],
+                ..procedure(
+                    "p",
+                    vec![
+                        assign(place_of(SlotRef::Param(0)), lit(5.0)),
+                        tpwrite(load(SlotRef::Param(0))),
+                        tpwrite(lit_str("after")),
+                    ],
+                )
+            },
+            Vec::new(),
+            vec![
+                tpwrite(eq(errno_expr(), predefined("ERR_NOTPRES"))),
+                trynext(),
+            ],
+        );
+        let report = run(&module(
+            Vec::new(),
+            vec![procedure("main", vec![call(1)]), p],
+        ));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec!["TPWrite: TRUE", "TPWrite: TRUE", "TPWrite: after"]
+        );
+        assert_eq!(handled(&report).len(), 2);
+    }
+
+    #[test]
+    fn failed_coded_raise_inside_a_handler_names_its_failure() {
+        // ERROR RAISE 91; - the RAISE itself fails (out of range).
+        let main = with_handler(
+            procedure("main", vec![raise_code(Some(lit(5.0)))]),
+            Vec::new(),
+            vec![raise_code(Some(lit(91.0)))],
+        );
+        let report = run(&module(Vec::new(), vec![main]));
+        assert!(
+            error_of(&report).starts_with(
+                "a RAISE with an error number inside the error handler of main failed with \
+                 error ERR_ILLRAISE (error number in RAISE is out of range"
+            ),
+            "{}",
+            error_of(&report)
+        );
+    }
+
+    #[test]
+    fn errnum_and_dionum_data_default_to_zero() {
+        // VAR errnum e; VAR dionum d; VAR errnum a{3}; read with no value.
+        let named = |name: &str, ty: &str| DataIr {
+            ty: TypeRef::Named(ty.to_owned()),
+            ..var_num(name, None)
+        };
+        let mut array = named("a", "errnum");
+        array.dims = vec![lit(3.0)];
+        let at = |i: f64| ExprIr::Load {
+            place: Place {
+                base: data(2),
+                projections: vec![Projection::Index(vec![lit(i)])],
+                span: sp(),
+            },
+        };
+        let main = procedure(
+            "main",
+            vec![
+                tpwrite(load(data(0))),
+                tpwrite(load(data(1))),
+                tpwrite(at(3.0)),
+            ],
+        );
+        let report = run(&module(
+            vec![named("e", "errnum"), named("d", "dionum"), array],
+            vec![main],
+        ));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec!["TPWrite: 0", "TPWrite: 0", "TPWrite: 0"]
+        );
+    }
+
+    #[test]
+    fn tpwrite_num_has_no_space_and_six_digits() {
+        // TPWrite p. 884: `TPWrite "No of produced parts="\Num:=reg1;`
+        // prints "No of produced parts=5"; p. 885: 6 significant digits,
+        // a decimal part below 0.000005 or above 0.999995 rounds.
+        let bool_opt = instr(InstrKind::CallProcedure {
+            callee: Callee::External(nm("TPWrite")),
+            args: vec![
+                ArgIr::Positional(lit_str("ok ")),
+                ArgIr::Named {
+                    name: nm("Bool"),
+                    value: Some(lit_bool(true)),
+                    span: sp(),
+                },
+            ],
+        });
+        let m = module(
+            Vec::new(),
+            vec![procedure(
+                "main",
+                vec![
+                    tpwrite_num("No of produced parts=", lit(5.0)),
+                    tpwrite_num("third=", bin(BinOpIr::Div, lit(1.0), lit(3.0))),
+                    tpwrite_num("x=", lit(3.000_000_1)),
+                    tpwrite_num("y=", lit(1_234.567_89)),
+                    bool_opt,
+                ],
+            )],
+        );
+        let report = run(&m);
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec![
+                "TPWrite: No of produced parts=5",
+                "TPWrite: third=0.333333",
+                "TPWrite: x=3",
+                "TPWrite: y=1234.57",
+                "TPWrite: ok TRUE",
+            ]
+        );
+    }
+
+    #[test]
+    fn long_jmp_all_err_is_an_honest_not_yet_error() {
+        let report = run(&module(
+            Vec::new(),
+            vec![procedure(
+                "main",
+                vec![tpwrite(predefined("LONG_JMP_ALL_ERR"))],
+            )],
+        ));
+        assert_eq!(error_of(&report), rapid_sys::LONG_JMP_NOT_YET);
+        // In a handler filter it is not a number that silently catches
+        // nothing.
+        let main = with_handler(
+            procedure("main", vec![raise_code(Some(lit(3.0)))]),
+            vec![predefined("LONG_JMP_ALL_ERR")],
+            vec![trynext()],
+        );
+        let report = run(&module(Vec::new(), vec![main]));
+        assert_eq!(
+            error_of(&report),
+            "error recovery with long jump (LONG_JMP_ALL_ERR) is not supported yet"
+        );
+    }
+
+    #[test]
+    fn err_names_in_a_handler_filter_select_the_handler() {
+        // sub1: ERROR (ERR_DIVZERO) catches its division by zero; sub2:
+        // ERROR (ERR_OUTOFBND) lets it pass to main's handler.
+        let sub1 = with_handler(
+            procedure("sub1", vec![divide_into(0, lit(0.0))]),
+            vec![predefined("ERR_DIVZERO")],
+            vec![tpwrite(lit_str("sub1 caught")), trynext()],
+        );
+        let sub2 = with_handler(
+            procedure("sub2", vec![divide_into(0, lit(0.0))]),
+            vec![predefined("ERR_OUTOFBND")],
+            vec![tpwrite(lit_str("sub2 caught")), trynext()],
+        );
+        let main = with_handler(
+            procedure("main", vec![call(1), call(2), tpwrite(lit_str("end"))]),
+            Vec::new(),
+            vec![
+                tpwrite(eq(errno_expr(), predefined("ERR_DIVZERO"))),
+                trynext(),
+            ],
+        );
+        let report = run(&module(
+            vec![var_num("x", Some(0.0))],
+            vec![main, sub1, sub2],
+        ));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec!["TPWrite: sub1 caught", "TPWrite: TRUE", "TPWrite: end"]
+        );
+        assert_eq!(
+            handled(&report),
+            vec![
+                "error ERR_DIVZERO handled in sub1 (t=0.000 s)",
+                "error ERR_DIVZERO handled in main (t=0.000 s)"
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_in_the_caller_after_a_propagated_raise_reexecutes_the_call() {
+        // Kernel p. 100: routine2 raises 56, its handler passes it on with
+        // RAISE; main's ERROR (56) RETRY runs the call again.
+        let routine2 = with_handler(
+            procedure(
+                "routine2",
+                vec![
+                    plus_one(data(0)),
+                    if_not(eq(load(data(0)), lit(1.0)), 3),
+                    raise_code(Some(lit(56.0))),
+                    tpwrite(lit_str("routine2 done")),
+                ],
+            ),
+            Vec::new(),
+            vec![raise_code(None)],
+        );
+        let main = with_handler(
+            procedure("main", vec![call(1), tpwrite(load(data(0)))]),
+            vec![lit(56.0)],
+            vec![retry()],
+        );
+        let report = run(&module(vec![var_num("n", Some(0.0))], vec![main, routine2]));
+        assert_clean(&report);
+        assert_eq!(
+            tp_lines(&report),
+            vec!["TPWrite: routine2 done", "TPWrite: 2"]
+        );
+        assert_eq!(
+            handled(&report),
+            vec![
+                "error 56 handled in routine2 (t=0.000 s)",
+                "error 56 handled in main (t=0.000 s)"
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_of_a_raise_in_the_same_routine_reaches_the_retry_limit() {
+        // A-M4-U16: RETRY after `RAISE 7` in the same routine runs the
+        // RAISE again; the fifth RETRY raises ERR_EXCRTYMAX instead, which
+        // a handler without a RETRY for it ends with TRYNEXT.
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![raise_code(Some(lit(7.0))), tpwrite(lit_str("after"))],
+            ),
+            Vec::new(),
+            vec![
+                if_not(eq(errno_expr(), predefined("ERR_EXCRTYMAX")), 2),
+                trynext(),
+                retry(),
+            ],
+        );
+        let report = run(&module(Vec::new(), vec![main]));
+        assert_clean(&report);
+        assert_eq!(tp_lines(&report), vec!["TPWrite: after"]);
+        let lines = handled(&report);
+        assert_eq!(lines.len(), 6, "{lines:#?}");
+        assert!(lines[..5].iter().all(|l| l.starts_with("error 7 ")));
+        assert_eq!(lines[5], "error ERR_EXCRTYMAX handled in main (t=0.000 s)");
+    }
+
+    #[test]
+    fn handled_error_lines_carry_the_virtual_time() {
+        // WaitTime 1.5; RAISE 3: the handled line has the clock.
+        let main = with_handler(
+            procedure(
+                "main",
+                vec![
+                    instr(InstrKind::WaitTime {
+                        seconds: lit(1.5),
+                        extras: Vec::new(),
+                    }),
+                    raise_code(Some(lit(3.0))),
+                ],
+            ),
+            Vec::new(),
+            vec![trynext()],
+        );
+        let report = run(&module(Vec::new(), vec![main]));
+        assert_clean(&report);
+        assert_eq!(
+            handled(&report),
+            vec!["error 3 handled in main (t=1.500 s)"]
+        );
     }
 
     #[test]
@@ -6812,7 +8184,10 @@ mod tests {
         // one fails.)
         let division = assign(place_of(data(4)), bin(BinOpIr::IntDiv, lit(1.0), lit(0.0)));
         let failing = run_fine(&program(vec![division]));
-        assert_eq!(error_of(&failing), "division by zero");
+        assert_eq!(
+            error_of(&failing),
+            "unhandled error ERR_DIVZERO (division by zero)"
+        );
         assert_logged(
             &failing,
             "note: 1 queued move(s) were not executed because the run ended first",
