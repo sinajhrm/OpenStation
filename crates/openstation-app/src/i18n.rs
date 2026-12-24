@@ -2974,6 +2974,8 @@ work_texts! {
     AiPrefKeyHelper => "token from `{}`",
     AiPrefAwsSigned => "signed for AWS ({}, region {})",
     AiPrefAzureCli => "token from the Azure CLI ({})",
+    AiPrefGoogleAdc => "Google sign-in (Application Default Credentials)",
+    AiPrefGoogleAdcFile => "Google sign-in with the credentials file {}",
     AiPrefOAuth => "OAuth sign-in",
     AiPrefKey => "API key",
     AiPrefKeyTip => "Kept in the system's credential store (Windows Credential Manager), never in the settings, the station files, chats or logs.",

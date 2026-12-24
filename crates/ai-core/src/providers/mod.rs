@@ -256,6 +256,15 @@ pub enum Auth {
         /// The resource the token is for (`https://ai.azure.com`).
         resource: String,
     },
+    /// Google's Application Default Credentials: the `authorized_user` file
+    /// `gcloud auth application-default login` writes, whose refresh token
+    /// is exchanged for an access token sent as `Authorization: Bearer`
+    /// (Claude and Gemini on Google Cloud); see [`crate::auth::google`].
+    GoogleAdc {
+        /// The credentials file; `None`: where Google's libraries look
+        /// (`GOOGLE_APPLICATION_CREDENTIALS`, else the gcloud folder).
+        file: Option<String>,
+    },
     /// A sign-in with OAuth 2.0 in the browser or with a code
     /// ([`crate::oauth`]): its tokens are kept in the OS credential store
     /// and renewed before they run out; OpenRouter's sign-in ends with a
@@ -347,6 +356,7 @@ impl Auth {
                 json!({"type": "aws", "source": source.id(), "region": region, "service": service})
             }
             Self::AzureCli { resource } => json!({"type": "azure-cli", "resource": resource}),
+            Self::GoogleAdc { file } => json!({"type": "adc", "file": file}),
             Self::OAuth(o) => oauth_to_json(o),
         }
     }
@@ -374,6 +384,10 @@ impl Auth {
             },
             "azure-cli" => Self::AzureCli {
                 resource: text("resource"),
+            },
+            // No file (or an empty one): where Google's libraries look.
+            "adc" => Self::GoogleAdc {
+                file: Some(text("file").trim().to_owned()).filter(|f| !f.is_empty()),
             },
             // A sign-in this version cannot read whole (an unknown profile,
             // no endpoints) signs nothing, like an unknown `type`.
@@ -882,6 +896,44 @@ pub fn presets() -> Vec<Preset> {
             aws_default("us-east-1"),
             "Your AWS region in place of us-east-1, in the address and in the sign-in, and any Bedrock model id or inference profile; the AWS keys come from the environment or the AWS profile (AWS_PROFILE, else default).",
         ),
+        // Google Cloud (decisions.md, M8 stage 3, package M8-3b-6). The
+        // addresses hold an example project, `my-project`, at the global
+        // location, which the user replaces (`auth::google::vertex_claude_base_url`
+        // and `vertex_gemini_base_url` build them). The sign-in is Google's
+        // Application Default Credentials.
+        on_route(
+            Route::VertexRawPredict,
+            preset(
+                "Claude on Google Cloud (Vertex AI)",
+                "vertex-claude",
+                Kind::Anthropic,
+                "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/publishers/anthropic",
+                "claude-opus-5-5",
+                Auth::GoogleAdc { file: None },
+                "Your Google Cloud project in the address in place of my-project (and your location in place of global, if you use another); sign in once with `gcloud auth application-default login`. Regional locations serve Claude Sonnet 4.6 and earlier only.",
+            ),
+        ),
+        // ASSUMPTION: the model id of the Gemini API preset; Google's Vertex
+        // pages read for the brief name no Gemini model id, so the user may
+        // have to type the one their project lists (docs/decisions.md,
+        // package M8-3b-6).
+        // ASSUMPTION: A-c13 and A-c15 of the M8 stage 3 brief
+        // (docs/plan/m8-s3-clouds.md), both [UNVERIFIED]: Vertex honours
+        // `?alt=sse` on `:streamGenerateContent` (else the stream is a JSON
+        // array, which `gemini.rs` does not read), and Vertex takes the Gemini
+        // API's `parametersJsonSchema` on function declarations and its
+        // `thinkingLevel` values. The brief asks for a check of Vertex's
+        // FunctionDeclaration and ThinkingConfig reference pages before this
+        // preset ships to users; it has not been done.
+        preset(
+            "Gemini on Google Cloud (Vertex AI)",
+            "vertex-gemini",
+            Kind::Gemini,
+            "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/publishers/google",
+            "gemini-helium",
+            Auth::GoogleAdc { file: None },
+            "Your Google Cloud project in the address in place of my-project (and your location in place of global, if you use another), and a Gemini model your project offers; sign in once with `gcloud auth application-default login`.",
+        ),
     ];
     for p in &mut v {
         if p.provider.is_local() {
@@ -1331,12 +1383,14 @@ mod tests {
                 .provider
                 .clone()
         };
-        // The new presets come after the ten that were there, in order.
+        // The new presets come after the ten that were there, in order,
+        // and Google Cloud's after Amazon Bedrock's.
         let ids: Vec<&str> = all.iter().map(|x| x.provider.id.as_str()).collect();
         assert_eq!(
-            ids[10..],
+            ids[10..13],
             ["bedrock-claude", "bedrock-claude-key", "bedrock-converse"]
         );
+        assert_eq!(ids[13..], ["vertex-claude", "vertex-gemini"]);
         assert_eq!(ids[0], "anthropic");
         let invoke = by_id("bedrock-claude");
         let key = by_id("bedrock-claude-key");

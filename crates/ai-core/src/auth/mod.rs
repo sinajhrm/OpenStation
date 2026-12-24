@@ -23,6 +23,7 @@
 
 pub mod aws;
 pub mod azure;
+pub mod google;
 pub mod ini;
 mod process;
 pub mod sigv4;
@@ -50,7 +51,7 @@ pub struct AuthCtx<'a> {
     /// Command tokens and cached cloud credentials.
     pub helpers: &'a Helpers,
     /// For the token calls of sign-in sources (IAM Identity Center's token
-    /// refresh and role credentials).
+    /// refresh and role credentials, Google's token refresh).
     pub transport: &'a dyn Transport,
     /// Environment variables, the home folder, files, other programs.
     pub env: &'a dyn Env,
@@ -543,6 +544,7 @@ pub fn apply(p: &Provider, req: &mut HttpRequest, ctx: &AuthCtx<'_>) -> Result<(
             })?;
         }
         Auth::AzureCli { resource } => azure::apply(p, resource, req, ctx)?,
+        Auth::GoogleAdc { file } => google::apply(p, file.as_deref(), req, ctx)?,
         Auth::OAuth(o) => {
             let token = if o.profile == crate::oauth::Profile::OpenRouterKey {
                 // OpenRouter's sign-in ends with a key, kept like any key.
@@ -585,6 +587,7 @@ pub fn forget(p: &Provider, ctx: &AuthCtx<'_>) -> bool {
             .remove(&aws_cache_key(p, source))
             .is_some_and(|c| c.from_cache_source),
         Auth::AzureCli { resource } => azure::forget(p, resource, ctx),
+        Auth::GoogleAdc { file } => google::forget(p, file.as_deref(), ctx),
         // A refused access token is renewed at the next request; a key
         // from OpenRouter's sign-in is a kept key (asking again gives the
         // same one).

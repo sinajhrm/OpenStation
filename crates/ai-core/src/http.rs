@@ -86,7 +86,7 @@ impl HttpRequest {
 }
 
 /// The content type of a form body.
-const FORM_TYPE: &str = "application/x-www-form-urlencoded";
+pub(crate) const FORM_TYPE: &str = "application/x-www-form-urlencoded";
 
 /// What stands in the place of a hidden value.
 const HIDDEN: &str = "••••";

@@ -212,6 +212,12 @@ pub(super) fn provider_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, 
                     Auth::AzureCli { resource } => {
                         format!("token from the Azure CLI ({resource})")
                     }
+                    Auth::GoogleAdc { file: None } => {
+                        "Google sign-in (Application Default Credentials)".to_owned()
+                    }
+                    Auth::GoogleAdc { file: Some(file) } => {
+                        format!("Google sign-in with the credentials file {file}")
+                    }
                     Auth::OAuth(_) => "OAuth sign-in".to_owned(),
                 };
                 format!(

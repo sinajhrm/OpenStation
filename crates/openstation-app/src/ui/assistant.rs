@@ -1668,6 +1668,12 @@ impl OpenStationApp {
                     ai_core::providers::Auth::AzureCli { resource } => {
                         fill(tw(W::AiPrefAzureCli), &[resource])
                     }
+                    ai_core::providers::Auth::GoogleAdc { file: None } => {
+                        tw(W::AiPrefGoogleAdc).to_owned()
+                    }
+                    ai_core::providers::Auth::GoogleAdc { file: Some(file) } => {
+                        fill(tw(W::AiPrefGoogleAdcFile), &[file])
+                    }
                     ai_core::providers::Auth::OAuth(_) => tw(W::AiPrefOAuth).to_owned(),
                 };
                 ui.label(egui::RichText::new(sign_in).small());
