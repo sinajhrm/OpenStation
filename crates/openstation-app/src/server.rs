@@ -348,7 +348,7 @@ fn accept_loop(
 }
 
 /// One line, at most [`MAX_LINE`] bytes; `None` at the end or on an error.
-fn read_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
+fn read_line(reader: &mut BufReader<&TcpStream>) -> Option<String> {
     let mut buf = Vec::new();
     let n = reader
         .by_ref()
@@ -363,7 +363,7 @@ fn read_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
         .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-fn send_line(out: &mut TcpStream, line: &str) -> bool {
+fn send_line(out: &mut impl Write, line: &str) -> bool {
     out.write_all(line.as_bytes())
         .and_then(|()| out.write_all(b"\n"))
         .and_then(|()| out.flush())
@@ -392,10 +392,14 @@ fn serve_client(
     mcp: &Arc<McpShared>,
 ) {
     let _ = stream.set_nonblocking(false);
-    let Ok(mut out) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
+    // One socket handle reads and writes (`&TcpStream` does both). A
+    // `try_clone` copy would be a second handle, and on Windows that copy
+    // is inheritable: a program the window starts meanwhile (git, Python,
+    // an extension's process) would keep the connection open after this
+    // side closes it, and the client would wait until that program ended
+    // and then get a reset.
+    let mut out = &stream;
+    let mut reader = BufReader::new(&stream);
     let first = read_line(&mut reader).unwrap_or_default();
     // MCP's Streamable HTTP (`POST /mcp`).
     if mcp::http::is_request_line(&first) {
@@ -470,8 +474,8 @@ fn serve_client(
 /// MCP's Streamable HTTP on one connection (keep-alive: several requests).
 fn serve_http(
     first: String,
-    mut reader: BufReader<TcpStream>,
-    mut out: TcpStream,
+    mut reader: BufReader<&TcpStream>,
+    mut out: &TcpStream,
     wake: &Arc<dyn Fn() + Send + Sync>,
     mcp: &Arc<McpShared>,
 ) {
@@ -603,6 +607,54 @@ mod tests {
         w.write_all(b"no.such.command\n").unwrap();
         assert!(line(&mut r).contains("\"ok\":false"));
         assert!(worker.join().unwrap(), "the command changed the station");
+    }
+
+    /// The marker that makes [`a_child_that_waits`] wait.
+    const WAIT_MARK: &str = "openstation-server-child-waits";
+
+    /// Run by [`a_closed_connection_is_not_held_open_by_a_child_process`] as
+    /// a program of its own (this test binary with the marker): it waits
+    /// six seconds. Without the marker it ends at once.
+    #[test]
+    fn a_child_that_waits() {
+        if std::env::args().any(|a| a == WAIT_MARK) {
+            std::thread::sleep(Duration::from_secs(6));
+        }
+    }
+
+    /// A program the window starts while a client is connected does not
+    /// keep that client's connection: when the server closes it, the client
+    /// sees the end at once, not when the program ends. (A socket handle the
+    /// program inherited held it open and then reset it: on Windows a
+    /// `try_clone` copy of a socket is inheritable.)
+    #[test]
+    fn a_closed_connection_is_not_held_open_by_a_child_process() {
+        let server = start();
+        let (mut r, mut w) = client(server.port());
+        w.write_all(format!("token {}\n", server.token()).as_bytes())
+            .unwrap();
+        assert!(line(&mut r).contains("ready"));
+        // The server's thread for this client waits for a line now; a
+        // program started now gets every handle that can be inherited.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::tests::a_child_that_waits", WAIT_MARK])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The client ends its side; the server's thread ends and closes.
+        w.shutdown(std::net::Shutdown::Write).unwrap();
+        let started = std::time::Instant::now();
+        let mut rest = Vec::new();
+        let read = r.read_to_end(&mut rest);
+        let waited = started.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(read.is_ok(), "{read:?} after {waited:?}");
+        assert!(
+            waited < Duration::from_secs(3),
+            "the connection stayed open for {waited:?}"
+        );
     }
 
     #[test]
