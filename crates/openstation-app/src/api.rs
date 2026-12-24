@@ -227,13 +227,46 @@ impl Call {
     /// The command and its argument names without their values
     /// (`target.create (name, x, y)`): what the log keeps of every call,
     /// with no name, path or number of the user's in it.
+    ///
+    /// Only words the engine itself knows are written: the command's name
+    /// as its [`Spec`] spells it and the names of its own arguments. A
+    /// first word that is no command is `(unknown command)`, and a word
+    /// that is no argument of the command is `?`: both are whatever the
+    /// user typed (a bare word becomes an argument name), which may be a
+    /// part's name, a number or a key pasted into the wrong place.
     #[must_use]
     pub fn outline(&self) -> String {
+        let Some(spec) = find(&self.name) else {
+            return "(unknown command)".to_owned();
+        };
         if self.args.is_empty() {
-            return self.name.clone();
+            return spec.name.to_owned();
         }
-        let names: Vec<&str> = self.args.iter().map(|(k, _)| k.as_str()).collect();
-        format!("{} ({})", self.name, names.join(", "))
+        let names: Vec<&str> = self
+            .args
+            .iter()
+            .map(|(k, _)| {
+                spec.params
+                    .iter()
+                    .find(|p| p.key.eq_ignore_ascii_case(k))
+                    .map_or("?", |p| p.key)
+            })
+            .collect();
+        format!("{} ({})", spec.name, names.join(", "))
+    }
+
+    /// The call names a command and every argument name is one of that
+    /// command's own: no word the user typed stands where a name belongs.
+    /// The refusal of any other call quotes the typed word, so only a call
+    /// like this has its refusal kept in the log ([`log_failure`], and the
+    /// window's status line).
+    #[must_use]
+    pub fn words_known(&self) -> bool {
+        find(&self.name).is_some_and(|spec| {
+            self.args
+                .iter()
+                .all(|(k, _)| spec.params.iter().any(|p| p.key.eq_ignore_ascii_case(k)))
+        })
     }
 }
 
@@ -681,20 +714,50 @@ pub fn find(name: &str) -> Option<&'static Spec> {
 /// failure's details (the call masked, [`Call::masked`], and why) go to
 /// the target `api.detail`, which the diagnostics bundle shows only when
 /// names are asked for. The window, the Command line, scripts, the local
-/// API and MCP all run commands here.
+/// API and MCP all run commands here; the few paths of the window that
+/// run a command's parts themselves (a check planned on the window's
+/// thread and finished in the background, a question asked first) write
+/// the same lines with [`log_call`] and [`log_failure`].
 ///
 /// # Errors
 /// [`ApiError`] for an unknown command or argument, a missing or bad
 /// value, or when what it asks cannot be done (nothing changed then).
 pub fn run(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
-    log::debug!(target: "api", "{}", call.outline());
+    log_call(call);
     let result = run_checked(ctx, call);
     if let Err(e) = &result {
-        log::warn!(target: "api", "{} failed", call.outline());
-        log::warn!(target: "api.detail", "{} failed: {}", call.masked(), e.message);
+        log_failure(call, e);
     }
     result
 }
+
+/// The log line of a call that is about to run: its outline, no values.
+pub fn log_call(call: &Call) {
+    log::debug!(target: "api", "{}", call.outline());
+}
+
+/// The log lines of a call that failed: its outline for everyone, and for
+/// the target `api.detail` the call with its values masked and the reason.
+///
+/// The details are kept only for a call made of the engine's own words: a
+/// known command with arguments of its own. A line with any other word in
+/// the place of a name (an unknown command, a word that is no argument of
+/// the command) is whatever the user typed, and its refusal quotes that
+/// word; neither is written anywhere, so a key pasted into the Command
+/// line by mistake does not reach the log file.
+pub fn log_failure(call: &Call, e: &ApiError) {
+    log::warn!(target: "api", "{} failed", call.outline());
+    if call.words_known() {
+        log::warn!(target: "api.detail", "{} failed: {}", call.masked(), e.message);
+    } else {
+        log::warn!(target: "api.detail", "{} {REFUSED_WORD}", call.outline());
+    }
+}
+
+/// What the log keeps in place of a refusal that quotes a typed word
+/// ([`Call::words_known`]).
+pub const REFUSED_WORD: &str =
+    "was refused: a word of it is no command, or no argument of the command";
 
 /// [`run`] without the log lines.
 fn run_checked(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
@@ -912,6 +975,50 @@ mod tests {
         // Calls without secrets show as their text.
         let plain = Call::parse("moves.set moves=Seam_1:2-5 speed=v500").unwrap();
         assert_eq!(plain.to_string(), plain.to_text());
+    }
+
+    #[test]
+    fn an_outline_holds_only_words_the_engine_knows() {
+        // A known command with its own arguments: its names, as the
+        // command spells them, and no value.
+        let c = Call::parse("AI.Key PROVIDER=anthropic key=osk-outline-1a2b3c4d").unwrap();
+        assert_eq!(c.outline(), "ai.key (provider, key)");
+        assert!(c.words_known());
+        assert_eq!(Call::parse("undo").unwrap().outline(), "undo");
+        // A bare word is read as an argument name: a key with `key=`
+        // forgotten, a number, a part's name. None of it is written.
+        let pasted = "sk-pasted-AbCdEf0123456789";
+        let c = Call::parse(&format!("ai.key provider=x {pasted}")).unwrap();
+        assert_eq!(c.outline(), "ai.key (provider, ?)");
+        assert!(!c.words_known());
+        let c = Call::parse("target.create 100 200 300").unwrap();
+        assert_eq!(c.outline(), "target.create (?, ?, ?)");
+        assert!(!c.words_known());
+        // A first word that is no command is not written either, with or
+        // without arguments.
+        for line in [pasted.to_owned(), format!("{pasted} provider=x")] {
+            let c = Call::parse(&line).unwrap();
+            assert_eq!(c.outline(), "(unknown command)");
+            assert!(!c.words_known());
+        }
+        // No outline of a call made of anything typed holds a word that
+        // is not the engine's.
+        for line in [
+            format!("ai.key provider=x {pasted}"),
+            pasted.to_owned(),
+            "collision.check wht=pose".to_owned(),
+            "target.create Customer_Cell 86420.975".to_owned(),
+        ] {
+            let outline = Call::parse(&line).unwrap().outline();
+            for typed in [pasted, "wht", "Customer_Cell", "86420"] {
+                assert!(!outline.contains(typed), "{typed} in {outline}");
+            }
+        }
+        // A missing value is a refusal in the engine's own words: its
+        // call is one the details may keep.
+        let c = Call::parse("ai.key").unwrap();
+        assert!(check_call(&c).is_err());
+        assert!(c.words_known());
     }
 
     #[test]

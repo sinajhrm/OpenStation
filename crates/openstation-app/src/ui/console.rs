@@ -238,7 +238,18 @@ impl OpenStationApp {
                     self.ext_after_call(call);
                 }
             }
-            Err(e) => self.status.clone_from(&e.message),
+            Err(e) => {
+                self.status.clone_from(&e.message);
+                // The refusal of a call with a word that is no command, or
+                // no argument of its command, quotes that word: whatever
+                // was typed there (a key pasted by mistake, perhaps). The
+                // status bar shows it; the run's log does not keep it
+                // (`log_status`), as the engine's own lines do not
+                // (`api::log_failure`).
+                if !call.words_known() {
+                    self.vc.typed_status = Some(e.message.clone());
+                }
+            }
         }
     }
 

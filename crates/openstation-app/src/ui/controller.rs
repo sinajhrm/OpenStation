@@ -46,6 +46,11 @@ pub(super) struct VcState {
     pub events: Vec<VcEvent>,
     /// The status line last logged.
     pub last_status: String,
+    /// A status line that quotes a word typed where a command's or an
+    /// argument's name belongs (the refusal of such a line): the status
+    /// bar and the event log here show it, the run's log does not keep it
+    /// (it is whatever was typed: a key pasted by mistake, perhaps).
+    pub typed_status: Option<String>,
     /// The RobotWare field as typed (a station's; a backup's is read-only).
     pub rw_text: String,
     /// The station's RobotWare the field was last filled from: when the
@@ -64,6 +69,7 @@ impl Default for VcState {
             pp: "main".to_owned(),
             events: Vec::new(),
             last_status: String::new(),
+            typed_status: None,
             rw_text: String::new(),
             rw_from: String::new(),
             rw_error: None,
@@ -104,11 +110,20 @@ impl OpenStationApp {
     pub(super) fn log_status(&mut self, ctx: &egui::Context) {
         if self.status != self.vc.last_status {
             self.vc.last_status.clone_from(&self.status);
+            // The refusal of a line with a typed word where a name belongs
+            // (`after_call` marked it): shown, never written.
+            let typed = self
+                .vc
+                .typed_status
+                .take()
+                .is_some_and(|t| t == self.status);
             if !self.status.trim().is_empty() {
                 let at_s = ctx.input(|i| i.time);
                 let warn = is_warning(&self.status);
                 // The run's log keeps every status line too (redacted).
-                if warn {
+                if typed {
+                    log::warn!(target: "status", "a typed line {}", crate::api::REFUSED_WORD);
+                } else if warn {
                     log::warn!(target: "status", "{}", self.status);
                 } else {
                     log::info!(target: "status", "{}", self.status);

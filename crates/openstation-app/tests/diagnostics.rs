@@ -5,6 +5,9 @@
 //! The diagnostics folder is a scratch folder and the AI settings have a
 //! key store of their own: nothing of this computer's settings, logs or
 //! credential store is read or written.
+//!
+//! Its tests share that logger, so they run one at a time ([`turn`]): the
+//! newest lines of the log are then the running test's own.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -15,8 +18,47 @@ use openstation_app::diag::{self, DiagDirs};
 use openstation_app::hook::AppAutomation;
 use openstation_app::settings::Settings;
 use openstation_app::state::AppState;
+use openstation_app::ui::Startup;
+use openstation_app::ui::testkit::Headless;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// One test of this binary at a time (they share the process's logger).
+fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Every line the logger holds, oldest first.
+fn log_lines() -> Vec<String> {
+    diag::log::LOGGER.tail(diag::log::RING_LINES)
+}
+
+/// The bundle as `diagnostics.save` writes it, without names and with.
+fn saved_bundles(
+    app: &mut AppAutomation,
+    settings: &mut Settings,
+    dir: &std::path::Path,
+) -> (String, String) {
+    let plain = dir.join("typed.txt");
+    let named = dir.join("typed-named.txt");
+    run(
+        app,
+        settings,
+        &format!("diagnostics.save path=\"{}\"", plain.display()),
+    )
+    .unwrap();
+    run(
+        app,
+        settings,
+        &format!("diagnostics.save path=\"{}\" names=true", named.display()),
+    )
+    .unwrap();
+    (
+        std::fs::read_to_string(&plain).unwrap(),
+        std::fs::read_to_string(&named).unwrap(),
+    )
+}
 
 /// A fresh, empty folder for this test.
 fn scratch(test: &str) -> PathBuf {
@@ -56,6 +98,7 @@ fn home() -> Option<String> {
 fn sc_m0_03_diagnostics_bundle_is_complete_and_redacted() {
     // GIVEN the demo station, a simulation run and an engine call that
     // carries a key; the run's logger in memory, every call logged.
+    let _turn = turn();
     let file = diag::log::init(None, log::LevelFilter::Debug).unwrap();
     assert_eq!(file, None, "memory only: no log file");
     let dir = scratch("sc");
@@ -175,6 +218,263 @@ fn sc_m0_03_diagnostics_bundle_is_complete_and_redacted() {
         assert!(
             named.contains("WARN  status: Cannot open ~/…/cell.ostation"),
             "{named}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A line in the log that later lines can be told from ([`lines_since`]).
+fn mark(word: &str) -> String {
+    let mark = format!("test mark {word}");
+    log::info!(target: "openstation", "{mark}");
+    mark
+}
+
+/// The log's lines written after the last `mark`.
+fn lines_since(mark: &str) -> Vec<String> {
+    let all = log_lines();
+    let from = all
+        .iter()
+        .rposition(|l| l.contains(mark))
+        .map_or(0, |i| i + 1);
+    all[from..].to_vec()
+}
+
+/// A word typed where a command's or an argument's name belongs (a key
+/// pasted alone, a key with `key=` forgotten, a number, a part's name) is
+/// written nowhere: its refusal quotes it for the person who typed it, the
+/// log keeps the outline of what the engine knows, and no bundle holds it,
+/// with names or without. The key here was never stored, so nothing has
+/// registered it: only what the lines are made of keeps it out.
+#[test]
+fn a_word_typed_where_a_name_belongs_is_in_no_log_line_and_no_bundle() {
+    let _turn = turn();
+    diag::log::init(None, log::LevelFilter::Debug).unwrap();
+    let dir = scratch("typed");
+    let mut app = AppAutomation::new(AppState::demo());
+    app.diag = Some(DiagDirs::new(dir.clone()));
+    let mut settings = Settings::in_memory();
+    settings.ai = AiSettings::with_store(None, Arc::new(MemoryStore::default()));
+    let pasted = "sk-typed-0f1e2d3c4b5a69788796";
+    let typed = [pasted, "Typed_Cell_Q", "86421"];
+    let start = mark("typed words");
+
+    // WHEN lines with such a word are run.
+    for line in [
+        pasted.to_owned(),
+        format!("ai.key provider=nobody {pasted}"),
+        format!("collision.check {pasted}=pose"),
+        "target.create Typed_Cell_Q 86421.5".to_owned(),
+    ] {
+        let e = run(&mut app, &mut settings, &line).unwrap_err();
+        assert!(
+            typed.iter().any(|t| e.message.contains(t)),
+            "the refusal names the word: {}",
+            e.message
+        );
+    }
+    // A refusal in the engine's own words (a value is missing) is a call
+    // made of known words: its details are kept, as before.
+    run(&mut app, &mut settings, "ai.key").unwrap_err();
+    let (text, named) = saved_bundles(&mut app, &mut settings, &dir);
+
+    // THEN no line of the log and neither bundle holds a typed word ...
+    let lines = log_lines();
+    for t in typed {
+        assert!(
+            !lines.iter().any(|l| l.contains(t)),
+            "{t} in the log:\n{}",
+            lines.join("\n")
+        );
+        assert!(!text.contains(t), "{t} in\n{text}");
+        assert!(!named.contains(t), "{t} in\n{named}");
+    }
+    // ... AND the log keeps what the engine knows of each call.
+    let since = lines_since(&start);
+    for want in [
+        "DEBUG api: (unknown command)",
+        "WARN  api: (unknown command) failed",
+        "WARN  api: ai.key (provider, ?) failed",
+        "WARN  api: collision.check (?) failed",
+        "WARN  api: target.create (?, ?) failed",
+        "WARN  api: ai.key failed",
+    ] {
+        assert!(
+            since.iter().any(|l| l.ends_with(want)),
+            "missing {want:?} in\n{}",
+            since.join("\n")
+        );
+        assert!(
+            text.lines().any(|l| l.ends_with(want)),
+            "missing {want:?} in\n{text}"
+        );
+    }
+    for want in [
+        format!(
+            "WARN  api.detail: ai.key (provider, ?) {}",
+            api::REFUSED_WORD
+        ),
+        format!("WARN  api.detail: (unknown command) {}", api::REFUSED_WORD),
+        "WARN  api.detail: ai.key failed: ai.key needs provider=".to_owned(),
+    ] {
+        assert!(named.contains(&want), "missing {want:?} in\n{named}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same in the window, with the demo station and with a backup open:
+/// the status bar shows the refusal with the typed word, the run's log
+/// keeps a fixed sentence in its place, and a command that would run in
+/// the background on a backup is refused at once (no task is named after
+/// what was typed). The window's own paths (a collision check planned on
+/// the window's thread, Python's install asked first) write the engine's
+/// log lines, and give the engine's refusals first.
+#[test]
+fn the_window_logs_its_own_paths_and_keeps_typed_words_out_for_every_source() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let _turn = turn();
+    diag::log::init(None, log::LevelFilter::Debug).unwrap();
+    let dir = scratch("typed-window");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let pasted = "sk-window-7a6b5c4d3e2f10918273";
+    for with_backup in [false, true] {
+        let what = if with_backup { "backup" } else { "station" };
+        let mut h = Headless::new(Startup::default());
+        h.frames(3);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            h.frames(2);
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        let start = mark(what);
+
+        // WHEN lines with a typed word where a name belongs are typed.
+        for line in [
+            pasted.to_owned(),
+            format!("ai.key provider=nobody {pasted}"),
+            // With a backup open this command runs in the background.
+            format!("target.delete {pasted}"),
+            format!("collision.check {pasted}=pose"),
+        ] {
+            h.type_line_without_waiting(&line);
+            // THEN each is refused at once, in the status bar, with the
+            // word (the person who typed it sees what was wrong) ...
+            assert!(
+                h.status().contains(pasted),
+                "{what}: {line}: {}",
+                h.status()
+            );
+            h.frames(2);
+            assert!(h.status().contains(pasted), "{what}: {}", h.status());
+        }
+        // ... AND no line of the log holds it; the status bar's line is a
+        // fixed sentence there.
+        let lines = log_lines();
+        assert!(
+            !lines.iter().any(|l| l.contains(pasted)),
+            "{what}: the typed word in the log:\n{}",
+            lines.join("\n")
+        );
+        let since = lines_since(&start);
+        let fixed = format!("WARN  status: a typed line {}", api::REFUSED_WORD);
+        for want in [
+            "WARN  api: (unknown command) failed",
+            "WARN  api: ai.key (provider, ?) failed",
+            "WARN  api: target.delete (?) failed",
+            "WARN  api: collision.check (?) failed",
+            fixed.as_str(),
+        ] {
+            assert!(
+                since.iter().any(|l| l.ends_with(want)),
+                "{what}: missing {want:?} in\n{}",
+                since.join("\n")
+            );
+        }
+        assert!(
+            !since.iter().any(|l| l.contains(" task: ")),
+            "{what}: a task was started:\n{}",
+            since.join("\n")
+        );
+
+        // WHEN a collision check is asked for with nothing run, THEN the
+        // window refuses it in its own words and the log has the engine's
+        // lines for it, the details with the reason.
+        let start = mark("collision");
+        h.type_line_without_waiting("collision.check");
+        assert_eq!(h.status(), tw(W::CollisionNeedsRun), "{what}");
+        h.frames(2);
+        let since = lines_since(&start);
+        for want in [
+            "DEBUG api: collision.check".to_owned(),
+            "WARN  api: collision.check failed".to_owned(),
+            format!(
+                "WARN  api.detail: collision.check failed: {}",
+                tw(W::CollisionNeedsRun)
+            ),
+        ] {
+            assert!(
+                since.iter().any(|l| l.ends_with(&want)),
+                "{what}: missing {want:?} in\n{}",
+                since.join("\n")
+            );
+        }
+        // A misspelt argument gets the engine's refusal, before the
+        // window's own (nothing is run yet here either).
+        h.type_line_without_waiting("collision.check wht=pose");
+        assert_eq!(
+            h.status(),
+            "collision.check has no argument wht= (it takes what, clearance, tip, bodies)",
+            "{what}"
+        );
+        h.frames(2);
+        // A check that starts and ends well: its call, no failure.
+        let start = mark("pose");
+        h.type_line("collision.check what=pose");
+        let since = lines_since(&start);
+        assert!(
+            since
+                .iter()
+                .any(|l| l.ends_with("DEBUG api: collision.check (what)")),
+            "{what}:\n{}",
+            since.join("\n")
+        );
+        assert!(
+            !since.iter().any(|l| l.contains("failed")),
+            "{what}:\n{}",
+            since.join("\n")
+        );
+
+        // WHEN Python's install is asked for with the Developer section
+        // off, THEN the engine's refusal, and the engine's lines for it.
+        let start = mark("python");
+        let e = h.run("ext.python action=install yes=true").unwrap_err();
+        assert_eq!(e.message, api::DEV_OFF, "{what}");
+        h.frames(2);
+        let since = lines_since(&start);
+        for want in [
+            "DEBUG api: ext.python (action, yes)".to_owned(),
+            "WARN  api: ext.python (action, yes) failed".to_owned(),
+            format!(
+                "WARN  api.detail: ext.python action=install yes=true failed: {}",
+                api::DEV_OFF
+            ),
+        ] {
+            assert!(
+                since.iter().any(|l| l.ends_with(&want)),
+                "{what}: missing {want:?} in\n{}",
+                since.join("\n")
+            );
+        }
+        assert_eq!(
+            since
+                .iter()
+                .filter(|l| l.contains(" api: ext.python"))
+                .count(),
+            2,
+            "{what}: once started, once failed:\n{}",
+            since.join("\n")
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

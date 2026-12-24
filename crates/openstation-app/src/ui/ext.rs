@@ -67,10 +67,28 @@ impl OpenStationApp {
     /// false, the switch off, no folder); without `yes=true` the card
     /// asks; with it, the install runs in the background and `None` says
     /// so (the Command line shows it once, when it ends).
+    ///
+    /// The background run goes through the engine's `run`, which logs it.
+    /// What ends here (a refusal, the card's question) never reaches `run`,
+    /// so its log lines are written here, as `run` writes them.
     pub(super) fn ext_python_in_window(
         &mut self,
         call: &Call,
     ) -> Result<Option<Outcome>, ApiError> {
+        let result = self.ext_python_start(call);
+        match &result {
+            Ok(None) => {}
+            Ok(Some(_)) => api::log_call(call),
+            Err(e) => {
+                api::log_call(call);
+                api::log_failure(call, e);
+            }
+        }
+        result
+    }
+
+    /// [`Self::ext_python_in_window`] without the log lines.
+    fn ext_python_start(&mut self, call: &Call) -> Result<Option<Outcome>, ApiError> {
         let update = call
             .get("action")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("update"));

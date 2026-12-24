@@ -215,11 +215,17 @@ impl OpenStationApp {
     /// thread exactly once: when the check ends, or at once when it cannot
     /// start (the local API and AI clients answer from it). Returns what
     /// the start said.
+    ///
+    /// The command's parts run here and not through the engine's `run`, so
+    /// its log lines are written here: the call when it starts, and a
+    /// failure at its start or at its end (`api::log_call`,
+    /// `api::log_failure`).
     pub(super) fn collision_check_then(
         &mut self,
         call: &Call,
         then: CheckThen,
     ) -> Result<Outcome, ApiError> {
+        crate::api::log_call(call);
         match self.plan_collision_check(call) {
             Ok(job) => {
                 let result = Ok(Outcome::say(tw(W::CollisionChecking)));
@@ -227,16 +233,21 @@ impl OpenStationApp {
                 if job.is_run() {
                     self.show_collision_card();
                 }
+                let logged = call.clone();
                 self.spawn_task(tw(W::CollisionTask).to_owned(), false, move |progress| {
                     let done = job.run(Some(&progress));
                     Box::new(move |app: &mut OpenStationApp| {
                         let r = app.finish_collisions(done);
+                        if let Err(e) = &r {
+                            crate::api::log_failure(&logged, e);
+                        }
                         then(app, r);
                     })
                 });
                 result
             }
             Err(e) => {
+                crate::api::log_failure(call, &e);
                 let result = Err(e.clone());
                 self.after_call(call, &result);
                 then(self, Err(e));
@@ -246,6 +257,10 @@ impl OpenStationApp {
     }
 
     fn plan_collision_check(&mut self, call: &Call) -> Result<CollisionCheckJob, ApiError> {
+        // The engine's refusals first (an unknown argument, a missing
+        // value), in the order `run` gives them everywhere else; the
+        // window's own (a check still running, nothing run yet) follow.
+        crate::api::check_call(call)?;
         if self.tasks.running(tw(W::CollisionTask)) {
             return Err(ApiError::new(tw(W::CollisionBusy)));
         }

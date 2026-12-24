@@ -182,7 +182,12 @@ impl OpenStationApp {
         if crate::api::collision_check_in_background(call) {
             return Some(self.collision_check_call(call));
         }
-        let long = self.automation.state.cell.is_some() && in_background(&call.name);
+        // A call the engine refuses before it runs (an unknown argument, a
+        // missing value) is refused at once: no copy of the backup is made
+        // for it, and no task is named after what was typed.
+        let long = self.automation.state.cell.is_some()
+            && in_background(&call.name)
+            && api::check_call(call).is_ok();
         if !long {
             return Some(self.run_call(call));
         }
