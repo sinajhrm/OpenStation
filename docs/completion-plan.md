@@ -150,7 +150,9 @@ The user's rule (2026-12-23): everything used to create the software is free for
 
 ### One package defined here
 
-**ENG-1 — the kind of a command** (app, S, first in the app lane; brief: [plan/eng-1.md](plan/eng-1.md)). Add `pub enum CmdKind { Read, Edit, Setting, File, Controller }` and the field `kind` to `api::Spec` in `crates/openstation-app/src/api/`; set it deliberately on every existing command; derive `agent::is_reading`, the try-on-a-copy rule, extension access and the always-ask rules from it instead of the present name lists; a test fails when a command is added without a kind or when a command that edits is marked `Read`. No behaviour changes for users. Every later package sets the kind of the commands it adds.
+**ENG-1 — the kind of a command** (app, S, first in the app lane; brief: [plan/eng-1.md](plan/eng-1.md)). Add `pub enum CmdKind { Read, Edit, Setting, File, Controller }` and the field `kind` to `api::Spec` in `crates/openstation-app/src/api/`; set it deliberately on every existing command; derive `agent::is_reading`, the try-on-a-copy rule, extension access and the always-ask rules from it instead of the present name lists; a test fails when a command is added without a kind or when a command that edits is marked `Read`. No behaviour changes for users. Every later package sets the kind of the commands it adds. Done in wave 1.
+
+**ENG-2a, ENG-2b, ENG-2c — one home for the shared primitives** (brief: [plan/eng-2.md](plan/eng-2.md); decision D11, approved by the user). The crate `codec` takes over the hashes, checksums, hex and Base64 that `ai-core`, `controller-comms`, `mcp` and the app each carry a copy of (ENG-2a, small crates; ENG-2c, the app), and the two HTTP/1.1 readers become one (ENG-2b). Internal: no behaviour changes for users; every existing test passes unchanged. The crates keep a small door module each, so packages written at the same time are not disturbed.
 
 ## Order
 

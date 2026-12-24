@@ -1,5 +1,8 @@
 id	brief	kind	size	layer	status	depends_on	title
 ENG-1	eng-1	app	S	0	done		api::Spec gains CmdKind; is_reading and the ask rules derive from it
+ENG-2a	eng-2	lib	M	4	open	M8-3a6,M8-5b3b,M6-a1b	codec crate: hashes, checksums, hex and Base64 in one home; ai-core, controller-comms and mcp use it
+ENG-2b	eng-2	lib	M	6	open	ENG-2a,M6-b2,M8-3a3	codec::http1: one HTTP/1.1 head and body reader for the RWS transport, the mocks and the loopback listener
+ENG-2c	eng-2	app	S	5	open	ENG-2a	App and station-model use codec (PNG checksums, Base64 test helper); no private copy is left
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	open	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
