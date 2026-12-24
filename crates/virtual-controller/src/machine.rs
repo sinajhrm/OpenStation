@@ -1771,9 +1771,16 @@ impl Machine {
     /// finishes its planned moves, and nothing responds to interrupts any
     /// more. "Interrupts that come or have not been handled when program
     /// execution is stopped will be neglected" (Instr pp. 163-164): the
-    /// connections and the queue are dropped.
+    /// connections and the queue are dropped, and a note says how many
+    /// interrupts were still waiting for their trap routine (interrupts
+    /// disabled with IDisable, or queued behind a trap routine the end
+    /// interrupted).
     fn program_ended(&mut self, error: Option<RunError>) {
-        self.core.interrupts.drop_all();
+        let dropped = self.core.interrupts.drop_all();
+        if dropped > 0 {
+            let note = rapid_sys::interrupts_dropped_note(dropped, self.core.clock);
+            self.core.record(LogKind::Note, note);
+        }
         // A trap routine the end interrupted ends with it.
         for run in &mut self.core.traps {
             if run.t_end.is_nan() {

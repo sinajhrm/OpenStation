@@ -2,13 +2,18 @@
 //! RAPID text to a run: `CONNECT`, `ISignalDI`, `ISignalDO`, `ITimer`,
 //! `IDelete`, `INTNO`, and a trap routine as an activation pushed on top of
 //! the one it interrupts, at the time of the interrupt, also while the
-//! robot moves or the program waits.
+//! robot moves or the program waits; and interrupt control (M4-b1b):
+//! `IDisable`, `IEnable`, `ISleep`, `IWatch`, the queue's limit, the
+//! interrupts dropped at the program's end and the "not supported yet"
+//! list.
 //!
 //! The rules come from the RAPID kernel manual 3HAC050946-001 rev L
 //! (interrupts pp. 115-117, the connect statement p. 78, errors from a trap
 //! routine p. 98) and the instructions manual 3HAC050917-001 rev AC
 //! (CONNECT pp. 163-164, ISignalDI pp. 322-324, ISignalDO pp. 325-326,
-//! ITimer pp. 336-337, IDelete p. 255, RAISE p. 581, intnum p. 1688). Times
+//! ITimer pp. 336-337, IDelete p. 255, IDisable p. 256, IEnable p. 257,
+//! ISleep pp. 334-335, IWatch p. 342, ISignalAI p. 310, RAISE p. 581,
+//! intnum p. 1688). Times
 //! of runs without motion are sums of short decimal numbers and are
 //! asserted exactly; times inside a move are compared with values computed
 //! from the same run.
@@ -1220,6 +1225,534 @@ fn a_full_interrupt_queue_ends_the_run() {
          long, or interrupts come too fast)"
     );
     assert_eq!(count_lines(&report, "interrupt 1 queued"), 30);
+}
+
+// ---- Interrupt control: IDisable, IEnable, ISleep, IWatch (M4-b1b) ----------------
+
+#[test]
+fn idisable_queues_and_ienable_delivers_fifo() {
+    // Instr p. 256 (IDisable): "Interrupts that occur during the time in
+    // which an IDisable instruction is in effect are placed in a queue. When
+    // interrupts are permitted once more, then the interrupt(s) immediately
+    // begin generating, executed in 'first in - first out' order in the
+    // queue." Kernel p. 115: the response comes "at the entry of next ...
+    // statement", so the queued trap routines run before the statement
+    // after IEnable.
+    let m = program(
+        "VAR intnum irA;\nVAR intnum irB;",
+        r#"  CONNECT irA WITH trA;
+  CONNECT irB WITH trB;
+  ISignalDI diA, 1, irA;
+  ISignalDI diB, 1, irB;
+  IDisable;
+  WaitTime 1;
+  TPWrite "enable";
+  IEnable;
+  TPWrite "after";
+  WaitTime 1;"#,
+        "TRAP trA\n  TPWrite \"A \"\\Num:=INTNO;\nENDTRAP\nTRAP trB\n  TPWrite \"B \
+         \"\\Num:=INTNO;\nENDTRAP",
+    );
+    let report = run(
+        &m,
+        inputs(&[
+            (0.2, "diB", 1.0),
+            (0.4, "diA", 1.0),
+            (0.5, "diB", 0.0),
+            (0.6, "diB", 1.0),
+            (1.2, "diA", 0.0),
+            (1.5, "diA", 1.0),
+        ]),
+    );
+    assert_clean(&report);
+    assert_eq!(
+        tp_lines(&report),
+        ["enable", "B 2", "A 1", "B 2", "after", "A 1"]
+    );
+    assert_eq!(
+        traps(&report),
+        [(2, 1.0, 1.0), (1, 1.0, 1.0), (2, 1.0, 1.0), (1, 1.5, 1.5)]
+    );
+    // Each one is logged as queued at its own time, and none after IEnable.
+    assert_logged(&report, "interrupt 2 queued (t=0.200 s)");
+    assert_logged(&report, "interrupt 1 queued (t=0.400 s)");
+    assert_logged(&report, "interrupt 2 queued (t=0.600 s)");
+    assert_eq!(count_lines(&report, "queued"), 3, "{:#?}", report.log);
+    assert_eq!(report.cycle_time_s, 2.0);
+}
+
+#[test]
+fn idisable_holds_timer_interrupts_too() {
+    // A cyclic timer goes on counting while interrupts are disabled; its
+    // occurrences wait in the queue.
+    let m = program(
+        "VAR intnum irTick;",
+        "  CONNECT irTick WITH trTick;\n  ITimer 0.25, irTick;\n  IDisable;\n  WaitTime 0.6;\n  \
+         IEnable;\n  WaitTime 0.3;",
+        "TRAP trTick\nENDTRAP",
+    );
+    let report = run(&m, IoSetup::default());
+    assert_clean(&report);
+    let starts: Vec<f64> = report.traps.iter().map(|r| r.t_start).collect();
+    assert_eq!(starts, [0.6, 0.6, 0.75]);
+    assert_eq!(count_lines(&report, "queued"), 2, "{:#?}", report.log);
+}
+
+#[test]
+fn ienable_inside_a_trap_does_not_start_the_next_trap_before_the_return() {
+    // Kernel p. 116: "Interrupts are always disabled during the evaluation
+    // of a trap routine". An IEnable in the running trap routine permits
+    // interrupts, but the interrupt that comes meanwhile waits in the queue
+    // and its trap routine starts when the running one returns.
+    let m = program(
+        "VAR intnum irA;\nVAR intnum irB;",
+        "  CONNECT irA WITH trA;\n  CONNECT irB WITH trB;\n  ISignalDI diA, 1, irA;\n  \
+         ISignalDI diB, 1, irB;\n  WaitTime 2;",
+        "TRAP trA\n  IEnable;\n  WaitTime 1;\n  TPWrite \"A done\";\nENDTRAP\nTRAP trB\n  \
+         TPWrite \"B\";\nENDTRAP",
+    );
+    let report = run(&m, inputs(&[(0.2, "diA", 1.0), (0.5, "diB", 1.0)]));
+    assert_clean(&report);
+    assert_eq!(traps(&report), [(1, 0.2, 1.2), (2, 1.2, 1.2)]);
+    assert_eq!(tp_lines(&report), ["A done", "B"]);
+    let queued = position(&report, "interrupt 2 queued (t=0.500 s)");
+    let returned = position(&report, "TRAP trA returned (t=1.200 s)");
+    let next = position(&report, "TRAP trB for interrupt 2 (t=1.200 s)");
+    assert!(queued < returned && returned < next, "{:#?}", report.log);
+    assert_eq!(report.cycle_time_s, 2.0);
+}
+
+#[test]
+fn idisable_inside_a_trap_stays_in_force_after_the_return() {
+    // A-M4-b1b-2: a trap routine's return does not permit interrupts
+    // again; the interrupt that comes after it waits for main's IEnable.
+    let m = program(
+        "VAR intnum irA;\nVAR intnum irB;",
+        "  CONNECT irA WITH trA;\n  CONNECT irB WITH trB;\n  ISignalDI diA, 1, irA;\n  \
+         ISignalDI diB, 1, irB;\n  WaitTime 1;\n  TPWrite \"enable\";\n  IEnable;\n  WaitTime \
+         1;",
+        "TRAP trA\n  IDisable;\nENDTRAP\nTRAP trB\n  TPWrite \"B\";\nENDTRAP",
+    );
+    let report = run(&m, inputs(&[(0.2, "diA", 1.0), (0.5, "diB", 1.0)]));
+    assert_clean(&report);
+    assert_eq!(traps(&report), [(1, 0.2, 0.2), (2, 1.0, 1.0)]);
+    assert_eq!(tp_lines(&report), ["enable", "B"]);
+    assert_logged(&report, "interrupt 2 queued (t=0.500 s)");
+    assert_eq!(report.cycle_time_s, 2.0);
+}
+
+#[test]
+fn isleep_discards_and_iwatch_resumes() {
+    // Instr p. 334 (ISleep): "Any generated interrupts of the specified type
+    // are discarded without any trap execution until the interrupt has been
+    // re-activated by means of the instruction IWatch." p. 342 (IWatch):
+    // "Interrupts generated during the time the ISleep instruction was in
+    // effect are ignored."
+    let m = program(
+        "VAR intnum irEye;",
+        "  CONNECT irEye WITH trEye;\n  ISignalDI diEye, 1, irEye;\n  ISleep irEye;\n  WaitTime \
+         1;\n  IWatch irEye;\n  WaitTime 1;",
+        "TRAP trEye\n  TPWrite \"trap\";\nENDTRAP",
+    );
+    let report = run(
+        &m,
+        inputs(&[
+            (0.2, "diEye", 1.0),
+            (0.4, "diEye", 0.0),
+            (1.5, "diEye", 1.0),
+        ]),
+    );
+    assert_clean(&report);
+    assert_eq!(traps(&report), [(1, 1.5, 1.5)]);
+    assert_logged(&report, "interrupt 1 ignored: ISleep (t=0.200 s)");
+    assert_eq!(count_lines(&report, "ignored"), 1);
+    assert_eq!(count_lines(&report, "queued"), 0);
+    assert_eq!(report.cycle_time_s, 2.0);
+
+    // A cyclic timer goes on counting while its interrupt sleeps.
+    let m = program(
+        "VAR intnum irTick;",
+        "  CONNECT irTick WITH trTick;\n  ITimer 0.4, irTick;\n  ISleep irTick;\n  WaitTime \
+         1;\n  IWatch irTick;\n  WaitTime 0.5;",
+        "TRAP trTick\nENDTRAP",
+    );
+    let report = run(&m, IoSetup::default());
+    assert_clean(&report);
+    assert_eq!(count_lines(&report, "interrupt 1 ignored: ISleep"), 2);
+    let starts: Vec<f64> = report.traps.iter().map(|r| r.t_start).collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    // The third period ends at 0.4 + 0.4 + 0.4 (a sum, compared within a
+    // tolerance stated here).
+    assert!((starts[0] - 1.2).abs() < 1e-9, "{starts:?}");
+
+    // A-M4-b1b-1: a single timer runs out once; when that falls while its
+    // interrupt sleeps, nothing comes after IWatch.
+    let m = program(
+        "VAR intnum irOnce;",
+        "  CONNECT irOnce WITH trOnce;\n  ITimer \\Single, 0.5, irOnce;\n  ISleep irOnce;\n  \
+         WaitTime 1;\n  IWatch irOnce;\n  WaitTime 5;",
+        "TRAP trOnce\nENDTRAP",
+    );
+    let report = run(&m, IoSetup::default());
+    assert_clean(&report);
+    assert!(report.traps.is_empty(), "{:#?}", report.log);
+    assert_logged(&report, "interrupt 1 ignored: ISleep (t=0.500 s)");
+    assert_eq!(report.cycle_time_s, 6.0);
+}
+
+#[test]
+fn isleep_on_a_safe_interrupt_raises_err_inoissafe() {
+    // Instr pp. 322-324: "A safe interrupt cannot be put in sleep with
+    // instruction ISleep"; p. 334: ERR_INOISSAFE "If trying to deactivate a
+    // safe interrupt temporarily with ISleep."
+    let m = program(
+        "VAR intnum irEye;",
+        r#"  CONNECT irEye WITH trEye;
+  ISignalDI \SingleSafe, diEye, 1, irEye;
+  ISleep irEye;
+  TPWrite "after";
+  WaitTime 1;
+ERROR
+  IF ERRNO = ERR_INOISSAFE THEN
+    TPWrite "safe";
+    TRYNEXT;
+  ENDIF
+  RAISE;"#,
+        "TRAP trEye\n  TPWrite \"trap\";\nENDTRAP",
+    );
+    let report = run(&m, inputs(&[(0.5, "diEye", 1.0)]));
+    assert_clean(&report);
+    // The interrupt did not go to sleep: its trap routine runs.
+    assert_eq!(tp_lines(&report), ["safe", "after", "trap"]);
+    assert_eq!(traps(&report), [(1, 0.5, 0.5)]);
+    assert_logged(&report, "error ERR_INOISSAFE handled in main (t=0.000 s)");
+
+    // Without a handler the run stops with the error.
+    let m = program(
+        "VAR intnum irEye;",
+        "  CONNECT irEye WITH trEye;\n  ISignalDI \\SingleSafe, diEye, 1, irEye;\n  ISleep irEye;",
+        "TRAP trEye\nENDTRAP",
+    );
+    assert_eq!(
+        error_of(&run(&m, IoSetup::default())),
+        "unhandled error ERR_INOISSAFE (a safe interrupt cannot be put to sleep with ISleep)"
+    );
+
+    // A plain \Single interrupt can be put to sleep.
+    let m = program(
+        "VAR intnum irEye;",
+        "  CONNECT irEye WITH trEye;\n  ISignalDI \\Single, diEye, 1, irEye;\n  ISleep irEye;\n  \
+         WaitTime 1;",
+        "TRAP trEye\nENDTRAP",
+    );
+    let report = run(&m, inputs(&[(0.5, "diEye", 1.0)]));
+    assert_clean(&report);
+    assert!(report.traps.is_empty(), "{:#?}", report.traps);
+    assert_logged(&report, "interrupt 1 ignored: ISleep (t=0.500 s)");
+}
+
+#[test]
+fn iwatch_unknown_raises_err_unkino() {
+    // Instr p. 342 (IWatch): ERR_UNKINO "The interrupt number is unknown."
+    // Here: a variable never connected, and one whose interrupt was
+    // deleted.
+    let m = program(
+        "VAR intnum irX;\nVAR intnum irY;\nVAR num n := 0;",
+        r#"  IWatch irX;
+  CONNECT irY WITH tr;
+  ISignalDI diY, 1, irY;
+  IDelete irY;
+  IWatch irY;
+  ISleep irY;
+  TPWrite "caught "\Num:=n;
+ERROR
+  IF ERRNO = ERR_UNKINO THEN
+    n := n + 1;
+    TRYNEXT;
+  ENDIF
+  RAISE;"#,
+        "TRAP tr\nENDTRAP",
+    );
+    let report = run(&m, IoSetup::default());
+    assert_clean(&report);
+    assert_eq!(tp_lines(&report), ["caught 3"]);
+    assert_eq!(
+        count_lines(&report, "error ERR_UNKINO handled in main"),
+        3,
+        "{:#?}",
+        report.log
+    );
+
+    let m = program("VAR intnum irX;", "  IWatch irX;", "");
+    assert_eq!(
+        error_of(&run(&m, IoSetup::default())),
+        "unhandled error ERR_UNKINO (the interrupt number is unknown)"
+    );
+}
+
+#[test]
+fn isleep_on_a_connected_unordered_interrupt_raises_err_unkino() {
+    // A-M4-U18: connected, but not ordered by ISignalDI, ISignalDO or ITimer
+    // (Instr p. 335: "Interrupts which have neither been ordered nor enabled
+    // are not permitted").
+    let m = program(
+        "VAR intnum irX;",
+        r#"  CONNECT irX WITH tr;
+  ISleep irX;
+  IWatch irX;
+  TPWrite "done";
+ERROR
+  IF ERRNO = ERR_UNKINO THEN
+    TPWrite "unknown";
+    TRYNEXT;
+  ENDIF
+  RAISE;"#,
+        "TRAP tr\nENDTRAP",
+    );
+    let report = run(&m, IoSetup::default());
+    assert_clean(&report);
+    assert_eq!(tp_lines(&report), ["unknown", "unknown", "done"]);
+}
+
+#[test]
+fn queue_overflow_at_30_is_reported() {
+    // intnum p. 1688: "The maximum number of interrupts, in the queue for
+    // execution of trap routine at any one time, is limited to 30." With
+    // interrupts disabled, a cyclic timer of 0.1 s fills the queue in 3 s;
+    // the 31st occurrence ends the run.
+    let m = program(
+        "VAR intnum irTick;",
+        "  CONNECT irTick WITH trTick;\n  ITimer 0.1, irTick;\n  IDisable;\n  WaitTime 10;",
+        "TRAP trTick\nENDTRAP",
+    );
+    let report = run(&m, IoSetup::default());
+    assert_eq!(
+        error_of(&report),
+        "interrupt queue full (30): interrupt 1 at t=3.100 s found no room (a TRAP runs too \
+         long, or interrupts come too fast)"
+    );
+    assert_eq!(count_lines(&report, "interrupt 1 queued"), 30);
+    assert!(report.traps.is_empty(), "{:#?}", report.traps);
+
+    // A full queue found after a program output (not an event) ends the run
+    // at the next statement, also while interrupts are disabled.
+    let m = program(
+        "VAR intnum irLamp;",
+        r#"  CONNECT irLamp WITH trLamp;
+  ISignalDO doLamp, edge, irLamp;
+  IDisable;
+  FOR i FROM 1 TO 40 DO
+    InvertDO doLamp;
+  ENDFOR
+  TPWrite "never";"#,
+        "TRAP trLamp\nENDTRAP",
+    );
+    let report = run(&m, IoSetup::default());
+    assert_eq!(
+        error_of(&report),
+        "interrupt queue full (30): interrupt 1 at t=0.000 s found no room (a TRAP runs too \
+         long, or interrupts come too fast)"
+    );
+    assert!(tp_lines(&report).is_empty(), "{:#?}", report.log);
+}
+
+#[test]
+fn queued_interrupts_at_program_end_are_dropped_with_a_note() {
+    // CONNECT pp. 163-164: "Interrupts that come or have not been handled
+    // when program execution is stopped will be neglected."
+    let m = program(
+        "VAR intnum irEye;",
+        "  CONNECT irEye WITH trEye;\n  ISignalDI diEye, edge, irEye;\n  IDisable;\n  WaitTime \
+         1;",
+        "TRAP trEye\n  TPWrite \"trap\";\nENDTRAP",
+    );
+    let report = run(&m, inputs(&[(0.2, "diEye", 1.0), (0.4, "diEye", 0.0)]));
+    assert_clean(&report);
+    assert!(report.traps.is_empty(), "{:#?}", report.traps);
+    assert!(tp_lines(&report).is_empty());
+    let note = position(
+        &report,
+        "note: 2 interrupt(s) still waiting for their TRAP when the program ended were dropped \
+         (t=1.000 s; interrupts not handled when execution stops are neglected)",
+    );
+    let end = position(&report, "program ended: cycle time 1.000 s");
+    assert!(note < end, "{:#?}", report.log);
+
+    // Nothing queued: no note.
+    let report = run(&m, IoSetup::default());
+    assert_clean(&report);
+    assert_eq!(count_lines(&report, "were dropped"), 0);
+}
+
+#[test]
+fn queued_items_survive_isleep() {
+    // A-M4-U10: an occurrence already queued when ISleep runs stays queued
+    // and starts its trap routine; only what is generated while asleep is
+    // discarded. Instr p. 257 (IEnable): "Interrupts disabled by the ISleep
+    // instruction are not affected by the IEnable instruction."
+    let m = program(
+        "VAR intnum irEye;",
+        r#"  CONNECT irEye WITH trEye;
+  ISignalDI diEye, 1, irEye;
+  IDisable;
+  WaitTime 0.5;
+  ISleep irEye;
+  WaitTime 0.5;
+  IEnable;
+  WaitTime 0.5;"#,
+        "TRAP trEye\n  TPWrite \"trap\";\nENDTRAP",
+    );
+    let report = run(
+        &m,
+        inputs(&[
+            (0.2, "diEye", 1.0),
+            (0.3, "diEye", 0.0),
+            (0.7, "diEye", 1.0),
+            (1.1, "diEye", 0.0),
+            (1.2, "diEye", 1.0),
+        ]),
+    );
+    assert_clean(&report);
+    assert_eq!(traps(&report), [(1, 1.0, 1.0)]);
+    assert_logged(&report, "interrupt 1 queued (t=0.200 s)");
+    assert_logged(&report, "interrupt 1 ignored: ISleep (t=0.700 s)");
+    assert_logged(&report, "interrupt 1 ignored: ISleep (t=1.200 s)");
+    assert_eq!(report.cycle_time_s, 1.5);
+}
+
+#[test]
+fn a22_copy_out_overwrites_a_trap_write_documented() {
+    // A22 / A-M4-U15: by-reference arguments are copy-in / copy-out. A trap
+    // routine that writes module data the interrupted routine holds as an
+    // INOUT argument loses that write when the routine returns: the copy
+    // out writes the routine's own copy back. What a controller does here
+    // is not known (no source); this test documents OpenStation's
+    // behaviour so that a change to it is seen.
+    let m = program(
+        "VAR num g := 1;\nVAR intnum irEye;",
+        "  CONNECT irEye WITH trEye;\n  ISignalDI diEye, 1, irEye;\n  hold g;\n  TPWrite \"g \
+         \"\\Num:=g;",
+        "PROC hold(INOUT num v)\n  WaitTime 1;\n  TPWrite \"v \"\\Num:=v;\nENDPROC\nTRAP trEye\n  \
+         g := 5;\n  TPWrite \"trap g \"\\Num:=g;\nENDTRAP",
+    );
+    let report = run(&m, inputs(&[(0.5, "diEye", 1.0)]));
+    assert_clean(&report);
+    assert_eq!(traps(&report), [(1, 0.5, 0.5)]);
+    assert_eq!(tp_lines(&report), ["trap g 5", "v 1", "g 1"]);
+}
+
+#[test]
+fn isignalai_is_an_honest_not_yet_error() {
+    // Instr p. 310 (ISignalAI): "At the interrupt subscription time if
+    // specified DeltaValue = 0 and after the interrupt subscription time,
+    // the signal is sampled"; no sample period is given.
+    let m = program(
+        "VAR intnum irA;",
+        "  CONNECT irA WITH tr;\n  ISignalAI aiLevel, 1, 5, 1, 0, irA;\n  TPWrite \"never\";",
+        "TRAP tr\nENDTRAP",
+    );
+    let report = run(&m, IoSetup::default());
+    assert_eq!(
+        error_of(&report),
+        "ISignalAI is not supported yet (the analog input is sampled, and the manual gives no \
+         sample period); the virtual controller orders interrupts with ISignalDI, ISignalDO \
+         and ITimer"
+    );
+    assert!(tp_lines(&report).is_empty());
+
+    // The rest of the not-yet list.
+    for (name, line) in [
+        ("ISignalAO", "ISignalAO aoLevel, 1, 5, 1, 0, irA;"),
+        ("ISignalGI", "ISignalGI giCount, irA;"),
+        ("ISignalGO", "ISignalGO goCount, irA;"),
+        ("IError", "IError 1, 2, irA;"),
+        ("IPers", "IPers nWatched, irA;"),
+        ("IVarValue", "IVarValue \"dev\", 1, nWatched, irA;"),
+    ] {
+        let m = program(
+            "VAR intnum irA;\nPERS num nWatched := 0;",
+            &format!("  CONNECT irA WITH tr;\n  {line}"),
+            "TRAP tr\nENDTRAP",
+        );
+        assert_eq!(
+            error_of(&run(&m, IoSetup::default())),
+            format!(
+                "{name} is not supported yet; the virtual controller orders interrupts with \
+                 ISignalDI, ISignalDO and ITimer"
+            )
+        );
+    }
+}
+
+#[test]
+fn isignaldi_on_a_signal_parameter_is_an_honest_not_yet_error() {
+    // A signal passed to a routine as a parameter is not modelled.
+    let m = program(
+        "VAR intnum irEye;",
+        "  CONNECT irEye WITH trEye;\n  WaitDI diEye, 0;\n  arm diEye;",
+        "PROC arm(signaldi s)\n  ISignalDI s, 1, irEye;\nENDPROC\nTRAP trEye\nENDTRAP",
+    );
+    assert_eq!(
+        error_of(&run(&m, IoSetup::default())),
+        "ISignalDI: a signal passed as a routine parameter is not supported yet (name the \
+         signal itself in the instruction)"
+    );
+}
+
+#[test]
+fn interrupt_control_runs_are_identical_across_chunkings() {
+    // Disabled, asleep and queued interrupts during a move and during
+    // waits: the same run however the observer's time is cut.
+    let decls = format!("{JOINTS}\nVAR intnum irEye;\nVAR intnum irTick;");
+    let body = r#"  MoveAbsJ jA, v1000, fine, tool0;
+  CONNECT irEye WITH trEye;
+  ISignalDI diEye, edge, irEye;
+  CONNECT irTick WITH trTick;
+  ITimer 0.2, irTick;
+  IDisable;
+  MoveAbsJ jB, v500, fine, tool0;
+  ISleep irTick;
+  IEnable;
+  WaitTime 0.5;
+  IWatch irTick;
+  WaitTime 0.5;
+  IDisable;
+  WaitTime 0.3;"#;
+    let rest = "TRAP trEye\n  SetDO doLamp, 1;\n  WaitTime 0.1;\n  SetDO doLamp, \
+                0;\nENDTRAP\nTRAP trTick\n  TPWrite \"tick \"\\Num:=INTNO;\nENDTRAP";
+    let m = program(&decls, body, rest);
+    let plain = run(&m, IoSetup::default());
+    let (m0, m1) = (plain.marks[1].t_start, plain.marks[1].t_end);
+    let mid = f64::midpoint(m0, m1);
+    let setup = inputs(&[
+        (mid, "diEye", 1.0),
+        (m1 + 0.2, "diEye", 0.0),
+        (m1 + 1.1, "diEye", 1.0),
+    ]);
+    let opts = opts_with(setup);
+    let whole = execute(&m, &robot(), &opts);
+    assert_clean(&whole);
+    // The run does what the test is about.
+    assert!(count_lines(&whole, "queued") >= 2, "{:#?}", whole.log);
+    assert!(
+        count_lines(&whole, "ignored: ISleep") >= 1,
+        "{:#?}",
+        whole.log
+    );
+    assert_eq!(count_lines(&whole, "were dropped"), 1, "{:#?}", whole.log);
+    assert!(!whole.traps.is_empty());
+    let want_log = whole.exec_log.canonical_text(&m, None);
+    for step_us in [1_000, 16_667, 33_333, 0] {
+        let stepped = run_in_steps(&m, &opts, step_us);
+        let what = format!("steps of {step_us} µs");
+        assert_same_report(&stepped, &whole, &what);
+        assert_eq!(stepped.traps, whole.traps, "{what}");
+        assert_eq!(
+            stepped.exec_log.canonical_text(&m, None),
+            want_log,
+            "{what}"
+        );
+    }
 }
 
 // ---- Determinism ------------------------------------------------------------------

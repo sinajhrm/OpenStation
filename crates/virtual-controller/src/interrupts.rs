@@ -1,11 +1,13 @@
 //! Interrupts of a run: the interrupt numbers a program connects to its
 //! trap routines, what each one is ordered to watch (a digital signal's
-//! edges, or a timer), and the queue of interrupts that wait for their
-//! trap routine to run.
+//! edges, or a timer), which of them sleep (what they generate is
+//! discarded), whether interrupts are permitted at all, and the queue of
+//! interrupts that wait for their trap routine to run.
 //!
 //! This module is neutral (decision of record D3): it knows interrupt
 //! numbers, signals, edges and times, and no RAPID name. The instructions
-//! that connect, order and delete interrupts are spelled in `rapid_sys.rs`
+//! that connect, order, delete, put to sleep, wake, disable and enable
+//! interrupts are spelled in `rapid_sys.rs`
 //! and `exec.rs`; how a trap routine runs (an activation pushed on the
 //! stack of the routine it interrupts) is in `machine.rs`.
 
@@ -62,6 +64,10 @@ pub(crate) struct Interrupt {
     pub(crate) single: bool,
     /// A single interrupt that has been generated.
     pub(crate) fired: bool,
+    /// A safe interrupt: it cannot be put to sleep.
+    pub(crate) safe: bool,
+    /// Put to sleep: what it generates is discarded until it is woken.
+    pub(crate) asleep: bool,
 }
 
 /// Why an interrupt cannot be ordered.
@@ -73,12 +79,33 @@ pub(crate) enum OrderError {
     AlreadyOrdered(u32),
 }
 
+/// Why an interrupt cannot be put to sleep or woken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SleepError {
+    /// The value is no connected interrupt number, or the interrupt is
+    /// connected but not ordered to watch anything yet.
+    Unknown,
+    /// The interrupt is a safe one, which cannot be put to sleep.
+    Safe(u32),
+}
+
+/// What became of one occurrence of an interrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Generated {
+    /// It joined the queue.
+    Queued,
+    /// It was discarded because the interrupt sleeps.
+    Asleep,
+    /// Nothing: a single interrupt that came before, or no room in the
+    /// full queue (the run's overflow).
+    Nothing,
+}
+
 /// What a timer event did.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TimerFired {
-    /// The interrupt was generated and joined the queue (not a single one
-    /// that fired before, nor one the full queue had no room for).
-    pub(crate) generated: bool,
+    /// What became of the interrupt the timer generated.
+    pub(crate) generated: Generated,
     /// For a cyclic timer: when it runs out next, with its token.
     pub(crate) next: Option<(f64, u64)>,
 }
@@ -97,6 +124,10 @@ pub(crate) struct Interrupts {
     /// How many trap routines run now (0 or 1: none starts while one
     /// runs).
     pub(crate) in_trap: u32,
+    /// Interrupts are permitted: no trap routine starts while they are
+    /// disabled, and what is generated meanwhile waits in the queue.
+    /// Permitted when a run starts.
+    pub(crate) enabled: bool,
     /// The number of the most recent interrupt whose trap routine ran.
     pub(crate) intno: Option<u32>,
     /// The end of the robot's planned path when the running trap routine
@@ -115,6 +146,7 @@ impl Default for Interrupts {
             table: BTreeMap::new(),
             queue: VecDeque::new(),
             in_trap: 0,
+            enabled: true,
             intno: None,
             motion_at_trap: 0.0,
             overflow: None,
@@ -157,17 +189,21 @@ impl Interrupts {
                 source: None,
                 single: false,
                 fired: false,
+                safe: false,
+                asleep: false,
             },
         );
         Some(id)
     }
 
-    /// Order the connected interrupt `value` names to watch `source`.
+    /// Order the connected interrupt `value` names to watch `source`
+    /// (`single`: once at the most; `safe`: it cannot be put to sleep).
     pub(crate) fn order(
         &mut self,
         value: f64,
         source: Source,
         single: bool,
+        safe: bool,
     ) -> Result<u32, OrderError> {
         let id = self.connected(value).ok_or(OrderError::NotConnected)?;
         let Some(entry) = self.table.get_mut(&id) else {
@@ -178,7 +214,39 @@ impl Interrupts {
         }
         entry.source = Some(source);
         entry.single = single;
+        entry.safe = safe;
         entry.fired = false;
+        entry.asleep = false;
+        Ok(id)
+    }
+
+    /// The connected interrupt `value` names, when it is ordered to watch
+    /// something (the interrupts that can sleep and wake).
+    fn ordered_mut(&mut self, value: f64) -> Result<(u32, &mut Interrupt), SleepError> {
+        let id = self.connected(value).ok_or(SleepError::Unknown)?;
+        match self.table.get_mut(&id) {
+            Some(entry) if entry.source.is_some() => Ok((id, entry)),
+            _ => Err(SleepError::Unknown),
+        }
+    }
+
+    /// Put the interrupt `value` names to sleep: what it generates from now
+    /// on is discarded until [`watch`](Self::watch). Occurrences already in
+    /// the queue stay there. Returns its number.
+    pub(crate) fn sleep(&mut self, value: f64) -> Result<u32, SleepError> {
+        let (id, entry) = self.ordered_mut(value)?;
+        if entry.safe {
+            return Err(SleepError::Safe(id));
+        }
+        entry.asleep = true;
+        Ok(id)
+    }
+
+    /// Wake the interrupt `value` names (it may not sleep: nothing
+    /// changes then). Returns its number.
+    pub(crate) fn watch(&mut self, value: f64) -> Result<u32, SleepError> {
+        let (id, entry) = self.ordered_mut(value)?;
+        entry.asleep = false;
         Ok(id)
     }
 
@@ -205,9 +273,9 @@ impl Interrupts {
     }
 
     /// Signal `sig` has just changed to `value` at `t`: the interrupts
-    /// that watch it for this edge are generated. Returns the numbers that
-    /// joined the queue, in order.
-    pub(crate) fn on_change(&mut self, sig: SigId, value: f64, t: f64) -> Vec<u32> {
+    /// that watch it for this edge are generated. Returns each one's
+    /// number and what became of it, in order.
+    pub(crate) fn on_change(&mut self, sig: SigId, value: f64, t: f64) -> Vec<(u32, Generated)> {
         let hits: Vec<u32> = self
             .table
             .iter()
@@ -218,14 +286,13 @@ impl Interrupts {
             .map(|(id, _)| *id)
             .collect();
         hits.into_iter()
-            .filter(|id| self.generate(*id, t))
+            .map(|id| (id, self.generate(id, t)))
             .collect()
     }
 
     /// The timer of interrupt `id` with `token` has run out at `t`. `None`
     /// when the interrupt has been deleted (or ordered anew) since the
-    /// timer started. `generated` says whether the interrupt joined the
-    /// queue.
+    /// timer started. `generated` says what became of the interrupt.
     pub(crate) fn on_timer(&mut self, id: u32, token: u64, t: f64) -> Option<TimerFired> {
         let entry = self.table.get(&id)?;
         let Some(Source::Timer { period, token: own }) = entry.source else {
@@ -243,37 +310,54 @@ impl Interrupts {
         Some(TimerFired { generated, next })
     }
 
-    /// Generate interrupt `id` at `t`: a single interrupt only once; it
-    /// joins the queue, or, when the queue is full, becomes the run's
-    /// overflow (which ends the run). Returns whether it joined the queue.
-    fn generate(&mut self, id: u32, t: f64) -> bool {
+    /// Generate interrupt `id` at `t`: a single interrupt only once; an
+    /// interrupt that sleeps is discarded; else it joins the queue, or,
+    /// when the queue is full, becomes the run's overflow (which ends the
+    /// run).
+    fn generate(&mut self, id: u32, t: f64) -> Generated {
         let Some(entry) = self.table.get_mut(&id) else {
-            return false;
+            return Generated::Nothing;
         };
         if entry.single && entry.fired {
-            return false;
+            return Generated::Nothing;
+        }
+        if entry.asleep {
+            // ASSUMPTION: A-M4-b1b-1 - an occurrence discarded while the
+            // interrupt sleeps does not use up a single interrupt's one
+            // occurrence: a single interrupt on a signal can still come
+            // once after IWatch. A single timer has only one run-out
+            // (`on_timer` starts no next one), so a single timer whose
+            // run-out falls while it sleeps never comes. The manual says
+            // only that such interrupts "are discarded without any trap
+            // execution" (ISleep, 3HAC050917-001 rev AC p. 334)
+            // (docs/decisions.md, package M4-b1b).
+            return Generated::Asleep;
         }
         entry.fired = true;
         if self.queue.len() >= MAX_QUEUED {
             if self.overflow.is_none() {
                 self.overflow = Some((id, t));
             }
-            return false;
+            return Generated::Nothing;
         }
         self.queue.push_back(id);
-        true
+        Generated::Queued
     }
 
-    /// Whether interrupts wait in the queue (or one did not fit in it).
+    /// Whether a trap routine may start soon or the run must end: an
+    /// interrupt waits in the queue while interrupts are permitted, or
+    /// one did not fit in the full queue. Interrupts that wait while they
+    /// are disabled need no look until they are permitted again.
     #[inline]
     pub(crate) fn waiting(&self) -> bool {
-        !self.queue.is_empty()
+        (self.enabled && !self.queue.is_empty()) || self.overflow.is_some()
     }
 
     /// The next interrupt whose trap routine may run now (none while a
-    /// trap routine runs), out of the queue, with its trap routine.
+    /// trap routine runs or interrupts are disabled), out of the queue,
+    /// with its trap routine.
     pub(crate) fn next_deliverable(&mut self) -> Option<(u32, usize)> {
-        if self.in_trap > 0 {
+        if self.in_trap > 0 || !self.enabled {
             return None;
         }
         while let Some(id) = self.queue.pop_front() {
@@ -286,7 +370,7 @@ impl Interrupts {
 
     /// Whether an interrupt's trap routine may run now.
     pub(crate) fn deliverable(&self) -> bool {
-        self.in_trap == 0 && !self.queue.is_empty()
+        self.enabled && self.in_trap == 0 && !self.queue.is_empty()
     }
 
     /// The program has ended: nothing is connected any more and the
@@ -338,16 +422,18 @@ mod tests {
             edge: Edge::Rising,
         };
         assert_eq!(
-            ints.order(1.0, source, false),
+            ints.order(1.0, source, false, false),
             Err(OrderError::NotConnected)
         );
         let id = ints.connect(0).unwrap();
-        assert_eq!(ints.order(1.0, source, false), Ok(id));
+        assert_eq!(ints.order(1.0, source, false, false), Ok(id));
         assert_eq!(
-            ints.order(1.0, source, false),
+            ints.order(1.0, source, false, false),
             Err(OrderError::AlreadyOrdered(id))
         );
     }
+
+    const QUEUED: Generated = Generated::Queued;
 
     #[test]
     fn a_single_interrupt_is_generated_once_and_the_queue_is_fifo() {
@@ -358,12 +444,15 @@ mod tests {
             sig: 3,
             edge: Edge::Rising,
         };
-        ints.order(f64::from(a), rising, true).unwrap();
-        ints.order(f64::from(b), rising, false).unwrap();
-        assert_eq!(ints.on_change(3, 1.0, 0.5), [a, b]);
-        assert_eq!(ints.on_change(3, 0.0, 0.6), Vec::<u32>::new());
-        assert_eq!(ints.on_change(2, 1.0, 0.7), Vec::<u32>::new());
-        assert_eq!(ints.on_change(3, 1.0, 0.8), [b]);
+        ints.order(f64::from(a), rising, true, false).unwrap();
+        ints.order(f64::from(b), rising, false, false).unwrap();
+        assert_eq!(ints.on_change(3, 1.0, 0.5), [(a, QUEUED), (b, QUEUED)]);
+        assert_eq!(ints.on_change(3, 0.0, 0.6), []);
+        assert_eq!(ints.on_change(2, 1.0, 0.7), []);
+        assert_eq!(
+            ints.on_change(3, 1.0, 0.8),
+            [(a, Generated::Nothing), (b, QUEUED)]
+        );
         ints.in_trap = 1;
         assert!(!ints.deliverable());
         assert_eq!(ints.next_deliverable(), None);
@@ -379,10 +468,15 @@ mod tests {
         let mut ints = Interrupts::default();
         let id = ints.connect(0).unwrap();
         let token = ints.timer_token();
-        ints.order(f64::from(id), Source::Timer { period: 0.5, token }, false)
-            .unwrap();
+        ints.order(
+            f64::from(id),
+            Source::Timer { period: 0.5, token },
+            false,
+            false,
+        )
+        .unwrap();
         let fired = ints.on_timer(id, token, 0.5).unwrap();
-        assert!(fired.generated);
+        assert_eq!(fired.generated, QUEUED);
         assert_eq!(fired.next, Some((1.0, token)));
         assert!(ints.waiting());
         assert_eq!(ints.on_timer(id, token + 1, 1.0), None, "another token");
@@ -402,17 +496,113 @@ mod tests {
                 edge: Edge::Both,
             },
             false,
+            false,
         )
         .unwrap();
         for k in 0..MAX_QUEUED {
             #[allow(clippy::cast_precision_loss)]
             let t = k as f64;
-            assert_eq!(ints.on_change(0, (k % 2) as f64, t), [id]);
+            assert_eq!(ints.on_change(0, (k % 2) as f64, t), [(id, QUEUED)]);
         }
         assert_eq!(ints.overflow, None);
-        ints.on_change(0, 1.0, 30.0);
+        assert!(ints.waiting());
+        assert_eq!(ints.on_change(0, 1.0, 30.0), [(id, Generated::Nothing)]);
         ints.on_change(0, 0.0, 31.0);
         assert_eq!(ints.overflow, Some((id, 30.0)));
         assert_eq!(ints.queue.len(), MAX_QUEUED);
+        // A full queue ends the run also while interrupts are disabled.
+        ints.enabled = false;
+        assert!(ints.waiting());
+    }
+
+    fn digital(ints: &mut Interrupts, single: bool, safe: bool) -> u32 {
+        let id = ints.connect(0).unwrap();
+        let source = Source::Digital {
+            sig: 1,
+            edge: Edge::Rising,
+        };
+        ints.order(f64::from(id), source, single, safe).unwrap();
+        id
+    }
+
+    #[test]
+    fn disabled_interrupts_queue_and_wait_for_enable() {
+        let mut ints = Interrupts::default();
+        assert!(ints.enabled, "permitted when a run starts");
+        let id = digital(&mut ints, false, false);
+        ints.enabled = false;
+        assert_eq!(ints.on_change(1, 1.0, 0.1), [(id, QUEUED)]);
+        assert_eq!(ints.on_change(1, 1.0, 0.2), [(id, QUEUED)]);
+        assert!(!ints.deliverable());
+        assert!(!ints.waiting(), "nothing to look at while disabled");
+        assert_eq!(ints.next_deliverable(), None);
+        ints.enabled = true;
+        assert!(ints.deliverable() && ints.waiting());
+        assert_eq!(ints.next_deliverable(), Some((id, 0)));
+        assert_eq!(ints.next_deliverable(), Some((id, 0)));
+        assert_eq!(ints.next_deliverable(), None);
+    }
+
+    #[test]
+    fn a_sleeping_interrupt_is_discarded_and_wakes_with_watch() {
+        let mut ints = Interrupts::default();
+        let id = digital(&mut ints, false, false);
+        assert_eq!(ints.on_change(1, 1.0, 0.1), [(id, QUEUED)]);
+        assert_eq!(ints.sleep(f64::from(id)), Ok(id));
+        assert_eq!(ints.on_change(1, 1.0, 0.2), [(id, Generated::Asleep)]);
+        // The occurrence queued before the sleep stays (A-M4-U10).
+        assert_eq!(ints.next_deliverable(), Some((id, 0)));
+        assert_eq!(ints.next_deliverable(), None);
+        assert_eq!(ints.watch(f64::from(id)), Ok(id));
+        assert_eq!(ints.on_change(1, 1.0, 0.3), [(id, QUEUED)]);
+        // Watching an interrupt that does not sleep changes nothing.
+        assert_eq!(ints.watch(f64::from(id)), Ok(id));
+    }
+
+    #[test]
+    fn a_single_interrupt_discarded_while_asleep_can_still_come_once() {
+        let mut ints = Interrupts::default();
+        let id = digital(&mut ints, true, false);
+        ints.sleep(f64::from(id)).unwrap();
+        assert_eq!(ints.on_change(1, 1.0, 0.1), [(id, Generated::Asleep)]);
+        ints.watch(f64::from(id)).unwrap();
+        assert_eq!(ints.on_change(1, 1.0, 0.2), [(id, QUEUED)]);
+        assert_eq!(ints.on_change(1, 1.0, 0.3), [(id, Generated::Nothing)]);
+    }
+
+    #[test]
+    fn a_single_timer_that_runs_out_while_asleep_never_comes() {
+        let mut ints = Interrupts::default();
+        let id = ints.connect(0).unwrap();
+        let token = ints.timer_token();
+        ints.order(
+            f64::from(id),
+            Source::Timer { period: 0.5, token },
+            true,
+            false,
+        )
+        .unwrap();
+        ints.sleep(f64::from(id)).unwrap();
+        let fired = ints.on_timer(id, token, 0.5).unwrap();
+        assert_eq!(fired.generated, Generated::Asleep);
+        assert_eq!(fired.next, None, "a single timer runs out once");
+        ints.watch(f64::from(id)).unwrap();
+        assert!(!ints.waiting());
+        assert_eq!(ints.next_deliverable(), None);
+    }
+
+    #[test]
+    fn sleep_needs_an_ordered_interrupt_that_is_not_safe() {
+        let mut ints = Interrupts::default();
+        assert_eq!(ints.sleep(0.0), Err(SleepError::Unknown));
+        assert_eq!(ints.watch(5.0), Err(SleepError::Unknown));
+        // Connected but not ordered (A-M4-U18).
+        let bare = ints.connect(0).unwrap();
+        assert_eq!(ints.sleep(f64::from(bare)), Err(SleepError::Unknown));
+        assert_eq!(ints.watch(f64::from(bare)), Err(SleepError::Unknown));
+        let safe = digital(&mut ints, true, true);
+        assert_eq!(ints.sleep(f64::from(safe)), Err(SleepError::Safe(safe)));
+        assert_eq!(ints.watch(f64::from(safe)), Ok(safe));
+        assert_eq!(ints.on_change(1, 1.0, 0.1), [(safe, QUEUED)]);
     }
 }

@@ -92,12 +92,17 @@
 //! the path instead of prefetching ahead of it (A28); a `MoveJ` goes to
 //! its programmed configuration, but linear and circular moves are not
 //! supervised for theirs (`ConfL` changes nothing); by-reference
-//! parameters are copy-in / copy-out; runtime
+//! parameters are copy-in / copy-out (a trap routine's write to data
+//! the interrupted routine holds by reference is overwritten when that
+//! routine returns, A-M4-U15); runtime
 //! faults without an `ERR_*` constant (unreachable targets, unsupported
 //! instructions, type errors) end the run; long-jump error recovery
-//! (`LONG_JMP_ALL_ERR`) is not supported; interrupt control (`ISleep`,
-//! `IWatch`, `IDisable`, `IEnable`) and the sampled interrupts
-//! (`ISignalAI` and its like) are not available yet, and a trap routine may
+//! (`LONG_JMP_ALL_ERR`) is not supported, and the error handler search goes
+//! routine by routine up the call chain (a handler without a filter catches
+//! an error before a recovery point higher up); the other interrupt
+//! instructions (`ISignalAI`, `ISignalAO`, `ISignalGI`, `ISignalGO`,
+//! `IError`, `IPers`, `IVarValue`) and a signal passed as a routine
+//! parameter are honest "not supported yet" errors, and a trap routine may
 //! not move the robot while it is still on the path the trap routine
 //! interrupted; the display options of the waits (`\Visualize` and the
 //! others, a message on the FlexPendant) are noted and not simulated.
@@ -144,6 +149,15 @@
 //! moves carry the time of the interrupt, so the execution log's times go
 //! back after the record of the move it interrupted (docs/decisions.md,
 //! package M4-b1a).
+//!
+//! Interrupt control (M4-b1b): `ISleep` puts one interrupt to sleep (what
+//! it generates is discarded, `ERR_INOISSAFE` for a `\SingleSafe` one) and
+//! `IWatch` wakes it (`ERR_UNKINO` for an interrupt that is not connected
+//! and ordered); `IDisable` holds every generated interrupt in the queue
+//! and `IEnable` lets their trap routines run, first in first out, from
+//! the next statement on. Interrupts are permitted when a run starts.
+//! Interrupts still in the queue when the program ends are dropped with a
+//! note (docs/decisions.md, package M4-b1b).
 
 use glam::DVec3;
 use kine::model::RobotModel;
@@ -159,7 +173,7 @@ use station_model::scene::Pose;
 
 use crate::execlog::{DEFAULT_MAX_EXEC_RECORDS, ExecLog, LogKind, LogRecord, micros_of};
 use crate::faults::Fault;
-use crate::interrupts::{Interrupts, MAX_CONNECTED};
+use crate::interrupts::{Generated, Interrupts, MAX_CONNECTED};
 use crate::io::{
     Event, EventKind, IoSetup, IoSource, IoState, MAX_EVENTS_AT_ONE_INSTANT, SigId, SignalKind,
     WaitOpts,
@@ -2705,9 +2719,15 @@ impl Engine {
             ));
         };
         let SlotRef::External(name) = &place.base else {
-            // The program's own data: a signal variable connected to a
-            // signal at run time (AliasIO).
-            return Err(fatal(rapid_sys::alias_signal_not_yet(op), expr.span()));
+            // A routine parameter that holds a signal, or the program's own
+            // data: a signal variable connected to a signal at run time
+            // (AliasIO).
+            let message = if matches!(place.base, SlotRef::Param(_)) {
+                rapid_sys::param_signal_not_yet(op)
+            } else {
+                rapid_sys::alias_signal_not_yet(op)
+            };
+            return Err(fatal(message, expr.span()));
         };
         if !place.projections.is_empty() {
             return Err(fatal(
@@ -2908,23 +2928,26 @@ impl Engine {
             // "The signal is edge-triggered upon changeover to 0 or 1"
             // (3HAC050917-001 rev AC pp. 322-324): only a change generates one.
             let generated = self.interrupts.on_change(id, v, self.clock);
-            self.note_queued(&generated);
+            for (intno, what) in generated {
+                self.note_generated(intno, what);
+            }
         }
     }
 
-    /// Interrupts just generated that wait in the queue because a trap
+    /// The log line of an interrupt just generated, when it does not start
+    /// its trap routine at once: it waits in the queue because a trap
     /// routine runs ("Interrupts are always disabled during the evaluation
-    /// of a trap routine", 3HAC050946-001 rev L p. 116) get a log line.
-    fn note_queued(&mut self, generated: &[u32]) {
-        if self.interrupts.in_trap == 0 {
-            return;
-        }
-        for id in generated {
-            self.record_now(
-                LogKind::Interrupt,
-                rapid_sys::interrupt_queued_line(*id, self.clock),
-            );
-        }
+    /// of a trap routine", 3HAC050946-001 rev L p. 116) or interrupts are
+    /// disabled (IDisable), or it is discarded because it sleeps (ISleep).
+    fn note_generated(&mut self, intno: u32, what: Generated) {
+        let line = match what {
+            Generated::Queued if self.interrupts.in_trap > 0 || !self.interrupts.enabled => {
+                rapid_sys::interrupt_queued_line(intno, self.clock)
+            }
+            Generated::Asleep => rapid_sys::interrupt_asleep_line(intno, self.clock),
+            Generated::Queued | Generated::Nothing => return,
+        };
+        self.record_now(LogKind::Interrupt, line);
     }
 
     /// The hold sample at the end of a wait: from the clock on the robot
@@ -3052,9 +3075,7 @@ impl Engine {
                     if let Some((next, token)) = fired.next {
                         self.io.schedule(next, EventKind::Timer { id, token });
                     }
-                    if fired.generated {
-                        self.note_queued(&[id]);
-                    }
+                    self.note_generated(id, fired.generated);
                 }
             }
         }

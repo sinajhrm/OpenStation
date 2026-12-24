@@ -83,8 +83,14 @@
 //! `IDelete` and `INTNO`. A trap routine runs at the time of its interrupt,
 //! also during a wait or while the robot moves, as an activation pushed on
 //! top of the one it interrupts; every trap routine that ran is in
-//! [`exec::RunReport::traps`]. Interrupt control (`ISleep`, `IWatch`,
-//! `IDisable`, `IEnable`) comes next (M4-b1b).
+//! [`exec::RunReport::traps`].
+//!
+//! Interrupt control (M4-b1b): `ISleep` and `IWatch` put one interrupt to
+//! sleep and wake it, `IDisable` and `IEnable` hold all of them in the
+//! queue (30 at the most) and let them run, first in first out; what is
+//! still queued when the program ends is dropped with a note. `ISignalAI`,
+//! `ISignalAO`, `ISignalGI`, `ISignalGO`, `IError`, `IPers` and
+//! `IVarValue` are honest "not supported yet" errors.
 
 pub mod exec;
 pub mod execlog;

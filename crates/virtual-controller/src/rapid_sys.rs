@@ -10,8 +10,11 @@
 //! the system procedures the engine runs (`TPWrite`, `Stop`,
 //! `ResetRetryCount`, `BookErrNo`, the signal and wait instructions, and
 //! the interrupt instructions `ISignalDI`, `ISignalDO`, `ITimer`,
-//! `IDelete`: their names, what they do, their messages and the number
-//! format `TPWrite` prints), `INTNO`, and the messages of the error handler
+//! `IDelete`, `ISleep`, `IWatch`, `IDisable`, `IEnable`: their names, what
+//! they do, their messages and the number format `TPWrite` prints), the
+//! interrupt instructions that are honest "not supported yet" errors
+//! (`ISignalAI` and the others of [`interrupt_not_yet`]), `INTNO`, and the
+//! messages of the error handler
 //! and trap routine rules that use the keywords `RETRY`, `TRYNEXT`,
 //! `RAISE`, `CONNECT` and `TRAP`. `sysdata.rs` keeps the predefined motion
 //! data it had before (ADR-006 debt).
@@ -28,7 +31,7 @@ use crate::exec::{
 };
 use crate::execlog::LogKind;
 use crate::faults::Fault;
-use crate::interrupts::{Edge, OrderError, Source};
+use crate::interrupts::{Edge, OrderError, SleepError, Source};
 use crate::io::{ArgAt, EventKind, SigId, SignalKind, WaitOpts, group_holds};
 use crate::machine::{Blocked, TimeoutAction, WaitKind};
 use crate::value::Value;
@@ -407,6 +410,18 @@ pub(crate) enum SysProc {
     ITimer,
     /// `IDelete Interrupt` (Instr p. 255).
     IDelete,
+    /// `ISleep Interrupt` (Instr pp. 334-335).
+    ISleep,
+    /// `IWatch Interrupt` (Instr pp. 342-343).
+    IWatch,
+    /// `IDisable` (Instr p. 256).
+    IDisable,
+    /// `IEnable` (Instr p. 257).
+    IEnable,
+    /// An interrupt instruction of the manual that the engine does not run
+    /// yet: its name as the manual spells it. Running it is an honest "not
+    /// supported yet" error ([`interrupt_not_yet`]).
+    NotYet(&'static str),
 }
 
 /// The system procedure a lower-case procedure name stands for.
@@ -416,6 +431,21 @@ pub(crate) fn sys_proc(identity: &str) -> Option<SysProc> {
         "isignaldo" => Some(SysProc::ISignalDo),
         "itimer" => Some(SysProc::ITimer),
         "idelete" => Some(SysProc::IDelete),
+        "isleep" => Some(SysProc::ISleep),
+        "iwatch" => Some(SysProc::IWatch),
+        "idisable" => Some(SysProc::IDisable),
+        "ienable" => Some(SysProc::IEnable),
+        // The interrupt instructions of the manual that order interrupts
+        // the engine does not model (catalogue pages of 3HAC050917-001 rev
+        // AC): ISignalAI p. 308, ISignalAO p. 318, ISignalGI p. 328,
+        // ISignalGO p. 331, IError p. 258, IPers p. 302, IVarValue p. 339.
+        "isignalai" => Some(SysProc::NotYet("ISignalAI")),
+        "isignalao" => Some(SysProc::NotYet("ISignalAO")),
+        "isignalgi" => Some(SysProc::NotYet("ISignalGI")),
+        "isignalgo" => Some(SysProc::NotYet("ISignalGO")),
+        "ierror" => Some(SysProc::NotYet("IError")),
+        "ipers" => Some(SysProc::NotYet("IPers")),
+        "ivarvalue" => Some(SysProc::NotYet("IVarValue")),
         "tpwrite" => Some(SysProc::TpWrite),
         "stop" => Some(SysProc::Stop),
         "resetretrycount" => Some(SysProc::ResetRetryCount),
@@ -484,6 +514,15 @@ pub(crate) fn wrong_signal_kind(
 /// with `AliasIO`), which is not modelled.
 pub(crate) fn alias_signal_not_yet(op: &str) -> String {
     format!("{op}: signals declared in RAPID (AliasIO) are not supported yet")
+}
+
+/// A signal passed to a routine as a parameter and used there, which is
+/// not modelled (the instruction must name the signal itself).
+pub(crate) fn param_signal_not_yet(op: &str) -> String {
+    format!(
+        "{op}: a signal passed as a routine parameter is not supported yet (name the signal \
+         itself in the instruction)"
+    )
 }
 
 /// The functions that return a signal's current value, by lower-case name:
@@ -644,6 +683,36 @@ impl Engine {
             SysProc::ISignalDo => self.exec_isignal(SignalKind::Do, args, frame, depth, span),
             SysProc::ITimer => self.exec_itimer(args, frame, depth, span),
             SysProc::IDelete => self.exec_idelete(args, frame, depth, span),
+            SysProc::ISleep => self.exec_isleep_iwatch(true, args, frame, depth, span),
+            SysProc::IWatch => self.exec_isleep_iwatch(false, args, frame, depth, span),
+            SysProc::IDisable | SysProc::IEnable => {
+                let enable = proc == SysProc::IEnable;
+                if !args.is_empty() {
+                    let op = if enable { "IEnable" } else { "IDisable" };
+                    return Err(fatal(format!("{op} takes no arguments"), span));
+                }
+                // IDisable: "Interrupts that occur during the time in which
+                // an IDisable instruction is in effect are placed in a
+                // queue. When interrupts are permitted once more, then the
+                // interrupt(s) immediately begin generating, executed in
+                // 'first in - first out' order in the queue" (Instr
+                // p. 256). The queued trap routines start at the entry of
+                // the next statement (Kernel p. 115). Interrupts put to
+                // sleep stay asleep: "Interrupts disabled by the ISleep
+                // instruction are not affected by the IEnable instruction"
+                // (p. 257). Inside a trap routine the flag changes too,
+                // but no other trap routine starts before the running one
+                // returns ("Interrupts are always disabled during the
+                // evaluation of a trap routine", Kernel p. 116).
+                // ASSUMPTION: A-M4-b1b-2 - a trap routine's return leaves
+                // the flag as the program set it: an IDisable inside a
+                // trap routine stays in force after its return until an
+                // IEnable. The manuals say nothing of a return permitting
+                // interrupts again (docs/decisions.md, package M4-b1b).
+                self.interrupts.enabled = enable;
+                Ok(())
+            }
+            SysProc::NotYet(name) => Err(fatal(interrupt_not_yet(name), span)),
         }
     }
 
@@ -998,7 +1067,8 @@ impl Engine {
     }
 }
 
-// ---- Interrupts: CONNECT, ISignalDI / ISignalDO, ITimer, IDelete, INTNO, TRAP -
+// ---- Interrupts: CONNECT, ISignalDI / ISignalDO, ITimer, IDelete, ISleep,
+// ---- IWatch, IDisable, IEnable, INTNO, TRAP, and the not-yet list ----------
 
 /// The lower-case identity of `INTNO`: "The predefined (readonly) variable
 /// INTNO contains the interrupt number and can be used by a trap routine to
@@ -1098,30 +1168,30 @@ const IDELETE_UNKNOWN_NOTE: &str = "IDelete of an interrupt that is not connecte
      (no error is documented for it)";
 
 impl Engine {
-    /// `\Single` or `\SingleSafe` of ISignalDI / ISignalDO / ITimer:
-    /// whether the interrupt is generated once at the most (Instr pp. 322-324:
-    /// "If the argument Single is set, the interrupt occurs once at the
-    /// most"). `\SingleSafe` is a single interrupt that "cannot be put in
-    /// sleep with instruction ISleep" (pp. 322-324); interrupts cannot be put to
-    /// sleep yet, so here it is a single interrupt.
-    fn interrupt_single(op: &str, optional: &[OptArg<'_>]) -> Result<bool, Flow> {
-        let mut single = None;
+    /// `\Single` or `\SingleSafe` of ISignalDI / ISignalDO / ITimer, as
+    /// (single, safe): whether the interrupt is generated once at the most
+    /// (Instr pp. 322-324: "If the argument Single is set, the interrupt
+    /// occurs once at the most"), and whether it is safe: `\SingleSafe` is a
+    /// single interrupt, and "A safe interrupt cannot be put in sleep with
+    /// instruction ISleep" (pp. 322-324).
+    fn interrupt_single(op: &str, optional: &[OptArg<'_>]) -> Result<(bool, bool), Flow> {
+        let mut given = None;
         for opt in optional {
             match opt.name.identity.as_str() {
                 "single" | "singlesafe" => {
                     switch_only(op, opt)?;
-                    if single.is_some() {
+                    if given.is_some() {
                         return Err(fatal(
                             format!("{op} takes \\Single or \\SingleSafe, not both"),
                             opt.span,
                         ));
                     }
-                    single = Some(true);
+                    given = Some((true, opt.name.identity == "singlesafe"));
                 }
                 _ => return Err(unknown_option(op, "\\Single or \\SingleSafe", opt)),
             }
         }
-        Ok(single.unwrap_or(false))
+        Ok(given.unwrap_or((false, false)))
     }
 
     /// Order the connected interrupt the variable value `held` names to
@@ -1131,7 +1201,7 @@ impl Engine {
         op: &str,
         held: f64,
         source: Source,
-        single: bool,
+        (single, safe): (bool, bool),
         span: Span,
     ) -> Result<u32, Flow> {
         // ASSUMPTION: A-M4-U11 - no error is documented for ordering an
@@ -1139,7 +1209,7 @@ impl Engine {
         // ("The same variable for interrupt identity cannot be used more
         // than once without first deleting it", Instr pp. 322-324); the run
         // stops with the rule (docs/decisions.md, package M4-b1a).
-        self.interrupts.order(held, source, single).map_err(|e| {
+        self.interrupts.order(held, source, single, safe).map_err(|e| {
             let message = match e {
                 OrderError::NotConnected => format!(
                     "{op}: the interrupt variable holds {}, which is no connected interrupt \
@@ -1175,7 +1245,7 @@ impl Engine {
             "ISignalDI"
         };
         let (positional, optional) = split_call_args(args, frame);
-        let single = Self::interrupt_single(op, &optional)?;
+        let once = Self::interrupt_single(op, &optional)?;
         let [signal, trigg, interrupt] = positional.as_slice() else {
             return Err(fatal(
                 format!(
@@ -1211,7 +1281,7 @@ impl Engine {
             op,
             held,
             Source::Digital { sig, edge },
-            single,
+            once,
             interrupt.span(),
         )?;
         Ok(())
@@ -1229,7 +1299,8 @@ impl Engine {
         span: Span,
     ) -> Result<(), Flow> {
         let (positional, optional) = split_call_args(args, frame);
-        let single = Self::interrupt_single("ITimer", &optional)?;
+        let once = Self::interrupt_single("ITimer", &optional)?;
+        let single = once.0;
         let [time, interrupt] = positional.as_slice() else {
             return Err(fatal(
                 "ITimer takes a time and an interrupt variable, and the optional \\Single or \
@@ -1262,7 +1333,7 @@ impl Engine {
                 period: seconds,
                 token,
             },
-            single,
+            once,
             interrupt.span(),
         )?;
         self.io
@@ -1294,6 +1365,85 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// `ISleep Interrupt` (Instr pp. 334-335) with `sleep`, else `IWatch
+    /// Interrupt` (pp. 342-343). ISleep: "Any generated interrupts of the
+    /// specified type are discarded without any trap execution until the
+    /// interrupt has been re-activated by means of the instruction IWatch";
+    /// ERR_INOISSAFE "If trying to deactivate a safe interrupt temporarily
+    /// with ISleep". IWatch: "Interrupts generated during the time the
+    /// ISleep instruction was in effect are ignored." Both: ERR_UNKINO "The
+    /// interrupt number is unknown."
+    fn exec_isleep_iwatch(
+        &mut self,
+        sleep: bool,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let op = if sleep { "ISleep" } else { "IWatch" };
+        let (positional, optional) = split_call_args(args, frame);
+        if let Some(opt) = optional.first() {
+            return Err(unknown_option(op, "no optional arguments", opt));
+        }
+        let [interrupt] = positional.as_slice() else {
+            return Err(fatal(format!("{op} takes one interrupt variable"), span));
+        };
+        let held = self.num_arg(interrupt, &format!("{op} Interrupt"), frame, depth)?;
+        let done = if sleep {
+            // ASSUMPTION: A-M4-U10 - occurrences already in the queue when
+            // ISleep runs stay there and start their trap routine; only
+            // what is generated while the interrupt sleeps is discarded
+            // (docs/decisions.md, package M4-b1b).
+            self.interrupts.sleep(held)
+        } else {
+            self.interrupts.watch(held)
+        };
+        match done {
+            Ok(_) => Ok(()),
+            // ASSUMPTION: A-M4-U18 - an interrupt that is connected but not
+            // ordered yet (no ISignalDI, ISignalDO or ITimer) is unknown to
+            // ISleep and IWatch too, reading the sentence "Interrupts which
+            // have neither been ordered nor enabled are not permitted" (p.
+            // 335) as part of the ERR_UNKINO row (docs/decisions.md, package
+            // M4-b1b).
+            Err(SleepError::Unknown) => Err(raise(Fault::UnknownInterrupt, span)),
+            Err(SleepError::Safe(_)) => Err(raise(Fault::InterruptIsSafe, span)),
+        }
+    }
+}
+
+/// The log line of an interrupt discarded because it sleeps (ISleep).
+pub(crate) fn interrupt_asleep_line(intno: u32, t: f64) -> String {
+    format!("interrupt {intno} ignored: ISleep (t={t:.3} s)")
+}
+
+/// The note for interrupts still in the queue when the program ends:
+/// "Interrupts that come or have not been handled when program execution
+/// is stopped will be neglected" (CONNECT, Instr pp. 163-164).
+pub(crate) fn interrupts_dropped_note(count: usize, t: f64) -> String {
+    format!(
+        "note: {count} interrupt(s) still waiting for their TRAP when the program ended were \
+         dropped (t={t:.3} s; interrupts not handled when execution stops are neglected)"
+    )
+}
+
+/// The message of an interrupt instruction the engine does not run yet
+/// (`name` as the manual spells it).
+pub(crate) fn interrupt_not_yet(name: &str) -> String {
+    // ISignalAI: "At the interrupt subscription time if specified
+    // DeltaValue = 0 and after the interrupt subscription time, the signal
+    // is sampled" (Instr p. 310); the sample period is not given there.
+    let why = if name == "ISignalAI" {
+        " (the analog input is sampled, and the manual gives no sample period)"
+    } else {
+        ""
+    };
+    format!(
+        "{name} is not supported yet{why}; the virtual controller orders interrupts with \
+         ISignalDI, ISignalDO and ITimer"
+    )
 }
 
 // ---- Waits: the options of WaitDI / WaitDO / WaitUntil, and WaitUntil -------
@@ -1634,9 +1784,8 @@ impl Engine {
         let op = format!("{what} \\{}", opt.display);
         match given {
             Given::Expr(e) => self.signal_ref(e, &op, &[want]),
-            // A signal passed as a parameter is a signal held in the
-            // program's data.
-            Given::Param(_) => Err(fatal(alias_signal_not_yet(&op), span)),
+            // A signal passed on from the caller's optional parameter.
+            Given::Param(_) => Err(fatal(param_signal_not_yet(&op), span)),
             Given::Switch => Err(fatal(
                 format!("{op} needs a signal (write \\{}:=<signal>)", opt.display),
                 span,
@@ -2129,9 +2278,23 @@ mod tests {
         assert_eq!(sys_proc("itimer"), Some(SysProc::ITimer));
         assert_eq!(sys_proc("idelete"), Some(SysProc::IDelete));
         assert_eq!(sys_proc("waituntil"), None);
-        // Interrupt control comes in a later step (M4-b1b).
-        assert_eq!(sys_proc("isleep"), None);
-        assert_eq!(sys_proc("isignalai"), None);
+        assert_eq!(sys_proc("isleep"), Some(SysProc::ISleep));
+        assert_eq!(sys_proc("iwatch"), Some(SysProc::IWatch));
+        assert_eq!(sys_proc("idisable"), Some(SysProc::IDisable));
+        assert_eq!(sys_proc("ienable"), Some(SysProc::IEnable));
+        // The not-yet list: each one keeps the manual's spelling.
+        for (identity, name) in [
+            ("isignalai", "ISignalAI"),
+            ("isignalao", "ISignalAO"),
+            ("isignalgi", "ISignalGI"),
+            ("isignalgo", "ISignalGO"),
+            ("ierror", "IError"),
+            ("ipers", "IPers"),
+            ("ivarvalue", "IVarValue"),
+        ] {
+            assert_eq!(sys_proc(identity), Some(SysProc::NotYet(name)));
+            assert_eq!(name.to_ascii_lowercase(), identity);
+        }
     }
 
     #[test]
@@ -2157,6 +2320,20 @@ mod tests {
             error_from_trap(errno_of("ERR_DIVZERO"), "tr"),
             "error ERR_DIVZERO (division by zero) in TRAP tr reached the system error handler \
              (an error is never passed on from a TRAP)"
+        );
+        assert_eq!(
+            interrupt_asleep_line(2, 1.5),
+            "interrupt 2 ignored: ISleep (t=1.500 s)"
+        );
+        assert_eq!(
+            interrupts_dropped_note(2, 1.0),
+            "note: 2 interrupt(s) still waiting for their TRAP when the program ended were \
+             dropped (t=1.000 s; interrupts not handled when execution stops are neglected)"
+        );
+        assert_eq!(
+            interrupt_not_yet("IPers"),
+            "IPers is not supported yet; the virtual controller orders interrupts with \
+             ISignalDI, ISignalDO and ITimer"
         );
     }
 
