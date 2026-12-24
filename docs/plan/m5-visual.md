@@ -517,6 +517,7 @@ Order: M5-b1 (small-crate lane, right after M1-a4), then in the spine lane M5-a2
 **M5-a2b - Names in carried text, clipboard and tree nodes (M). Builds the app.** Depends on M5-a2a, M2-a7 (`ui/work.rs`).
 - Files: `rename.rs`, `program_ops.rs` (delete checks), `clipboard.rs`, `ui/work.rs` (tree rows for traps, an explicit main, handlers and locals), `i18n.rs`.
 - Steps: whole-word rename into instruction text, handler steps, locals and `Code` items; `LayoutItem::Path` rename; delete refusals naming the code row; clipboard copies of extras, tools, kinds and sections; tree nodes.
+- Also here (lead note L45): a call of a trap routine from another path is refused as `path.main` refuses one (M5-a2a guards only `main`): `path.call` with a trap as the callee, a call dropped onto a path in the tree, and a pasted call of a trap refuse with the checker's reason ("is a trap routine — it runs via CONNECT and interrupts, not by calling it") and change nothing, also for the other items named with it. Test `calling_a_trap_routine_is_refused` (engine command, tree drop through the command, paste).
 - Tests: `rename_reaches_names_in_code_rows`, `rename_skips_comments_and_strings`, `delete_target_named_by_a_code_row_refuses`, `copy_paste_keeps_extras_tool_and_sections`. Window half: `tests/ui_headless.rs::tree_shows_trap_and_handler_nodes` (S12), else screenshot-verified.
 - No new scenario.
 
