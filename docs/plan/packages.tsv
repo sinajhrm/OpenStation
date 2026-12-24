@@ -6,6 +6,7 @@ ENG-2c	eng-2	app	S	5	done	ENG-2a	App and station-model use codec (PNG checksums,
 ENG-2d	eng-2	lib	S	6	done	ENG-2b,ENG-2c,M8-3c1	The MCP server's HTTP/1.1 reader moves to codec::http1 with its row in the table of what each reader accepts
 ENG-2e	eng-2	lib	S	9	done	M3-c11,M4-c7	The shared part of the golden-file helper moves to fuzzkit::golden; the virtual controller's tests keep its names
 ENG-2f	eng-2	lib	S	10	open	ENG-2e	The scan of the engine's number formats cannot be fooled, and the close hold knows the TPWrite number (review findings)
+ENG-3	eng-2	app	M	11	open	M3-b4b,M7-a8,M8-2a9	The window's own command paths and the log: repairs from the third reading (review findings)
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	done	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
