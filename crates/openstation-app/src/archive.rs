@@ -1023,38 +1023,201 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
     Ok(state)
 }
 
-/// Export a controller transfer package: the generated RAPID module in
-/// the `RAPID/TASK1/PROGMOD` layout (as in real IRC5 backups) plus the
-/// full `.ostation` archive, manifest-hashed by the `backup` crate.
+/// What [`export_package`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferPackage {
+    /// The task its list loads the modules into.
+    pub task: String,
+    /// The modules its list names, in load order (paths inside the
+    /// package).
+    pub modules: Vec<String>,
+    /// The files it holds besides its manifest and its label.
+    pub files: usize,
+}
+
+/// The station file inside a transfer package.
+pub const PACKAGE_STATION: &str = "station.ostation";
+
+/// The modules a transfer package carries: the task they load into, the
+/// name of the program file, and each module's file name with its bytes as
+/// the controller's files hold them.
+struct PackageModules {
+    task: String,
+    program: String,
+    modules: Vec<(String, Vec<u8>)>,
+}
+
+/// The station's program: its synchronized RAPID code (what the code
+/// export writes), or the code generated from the program when it was
+/// never synchronized; it must build. A backup: every program module of
+/// the motion task with its current text, in the backup's order; the task
+/// must build. System modules stay out: they belong to the controller's
+/// system and are already on the controller the backup came from.
+fn package_modules(state: &AppState) -> Result<PackageModules, String> {
+    use crate::workflow::{controller_module_bytes, ensure_builds, main_module};
+    if let Some(cell) = state.cell.as_ref() {
+        if let Some(d) = cell
+            .build
+            .diagnostics
+            .iter()
+            .find(|d| d.severity == rapid_core::diag::Severity::Error)
+        {
+            let first = format!("{}: {}", cell.describe_at(d.at), d.message);
+            return Err(crate::i18n::fill(
+                crate::i18n::tw(crate::i18n::WorkText::PackageBackupDoesNotBuild),
+                &[&first],
+            ));
+        }
+        let mut modules = Vec::new();
+        for m in cell
+            .modules
+            .iter()
+            .filter(|m| m.kind == backup::irc5::ModuleKind::Program)
+        {
+            let bytes =
+                controller_module_bytes(&m.text).map_err(|e| format!("{}: {e}", m.file_name))?;
+            modules.push((m.file_name.clone(), bytes));
+        }
+        let main = main_module(cell, &state.program.module_name)
+            .and_then(|i| cell.modules.get(i))
+            .map(|m| m.file_name.as_str())
+            .or_else(|| modules.first().map(|(f, _)| f.as_str()))
+            .unwrap_or("program");
+        let program = main
+            .rsplit_once('.')
+            .map_or(main, |(stem, _)| stem)
+            .to_owned();
+        return Ok(PackageModules {
+            task: cell.task_name.clone(),
+            program,
+            modules,
+        });
+    }
+    let code = match state.rapid_for_export() {
+        Ok(code) => code,
+        Err(_) => {
+            crate::program::generate_source(&state.station, state.robot.as_ref(), &state.program)
+                .map_err(|e| e.to_string())?
+        }
+    };
+    ensure_builds(&code, &state.program.robotware)?;
+    let module = state.program.module_name.clone();
+    Ok(PackageModules {
+        // The station's program runs in the motion task T_ROB1, as the
+        // program package's index says (the task name of the controller
+        // interface's own module-load example).
+        task: "T_ROB1".to_owned(),
+        modules: vec![(format!("{module}.mod"), controller_module_bytes(&code)?)],
+        program: module,
+    })
+}
+
+/// The folder name File > Export transfer package suggests:
+/// `<module>_package`, after the program's module (with a backup open, the
+/// module that declares `main`).
+#[must_use]
+pub fn package_folder_name(state: &AppState) -> String {
+    let module = state
+        .cell
+        .as_ref()
+        .and_then(|cell| {
+            crate::workflow::main_module(cell, &state.program.module_name)
+                .and_then(|i| cell.modules.get(i))
+        })
+        .map(|m| {
+            m.file_name
+                .rsplit_once('.')
+                .map_or(m.file_name.as_str(), |(stem, _)| stem)
+                .to_owned()
+        })
+        .unwrap_or_else(|| state.program.module_name.clone());
+    format!("{module}_package")
+}
+
+/// Export a controller transfer package into the folder `dest` (missing or
+/// empty): the program's modules in the controller's folder layout
+/// (`RAPID/TASK1/PROGMOD/<file>`, built clean first, CR LF line ends,
+/// ISO 8859-1), a program file (`<Module>.pgf`) listing them, the transfer
+/// list (`TRANSFER.txt`: the task, then each module in load order) and the
+/// `.ostation` station file, under the `backup` crate's SHA-256 manifest
+/// and label. The folder is written in one step: it appears complete or
+/// not at all. With a backup open the modules are its motion task's
+/// program modules ([`package_modules`]).
+///
 /// Honesty boundary (M7): this is an OpenStation package, **not** a
-/// RobotWare `.backup`, and its label says so. Returns the file count.
+/// RobotWare `.backup`, and its label says so; that a controller loads it
+/// is unverified.
 ///
 /// # Errors
-/// [`ArchiveError`] when generation fails or the destination exists.
-pub fn export_package(state: &AppState, dest: &Path) -> Result<usize, ArchiveError> {
-    let source =
-        crate::program::generate_source(&state.station, state.robot.as_ref(), &state.program)
-            .map_err(|e| schema(e.to_string()))?;
+/// [`ArchiveError`] when the program does not build, holds a character
+/// ISO 8859-1 cannot store, a module's file name is not one the controller
+/// accepts, or `dest` exists with content or cannot be written.
+pub fn export_package(state: &AppState, dest: &Path) -> Result<TransferPackage, ArchiveError> {
+    use backup::package::{MODULE_FOLDER, TRANSFER};
+    let PackageModules {
+        task,
+        program,
+        modules,
+    } = package_modules(state).map_err(schema)?;
+    let rels: Vec<String> = modules
+        .iter()
+        .map(|(file, _)| format!("{MODULE_FOLDER}/{file}"))
+        .collect();
+    let list = backup::package::transfer_text(&task, &rels).map_err(|e| schema(e.to_string()))?;
+    let names: Vec<String> = modules.iter().map(|(file, _)| file.clone()).collect();
+    let pgf = crate::workflow::program_file(&names);
     let station_text = save_text(state)?;
-    let module = &state.program.module_name;
-    let files = vec![
-        (
-            format!("RAPID/TASK1/PROGMOD/{module}.mod"),
-            source.into_bytes(),
-        ),
-        ("station.ostation".to_owned(), station_text.into_bytes()),
-    ];
+    let mut files: Vec<(String, Vec<u8>)> = rels
+        .iter()
+        .cloned()
+        .zip(modules.into_iter().map(|(_, b)| b))
+        .collect();
+    files.push((format!("{MODULE_FOLDER}/{program}.pgf"), pgf.into_bytes()));
+    files.push((TRANSFER.to_owned(), list.into_bytes()));
+    files.push((PACKAGE_STATION.to_owned(), station_text.into_bytes()));
     let label = format!(
-        "OpenStation transfer package (format 1): RAPID module for RobotWare {} plus \
-         the .ostation station archive. This is NOT a RobotWare .backup; verify with \
-         the MANIFEST.sha256 file.",
-        state.program.robotware
+        "OpenStation transfer package (format 2): RAPID modules for RobotWare {}, the \
+         program file, TRANSFER.txt (the task and the modules to load, in order) and the \
+         .ostation station file. This is NOT a RobotWare .backup; verify with the \
+         MANIFEST.sha256 file.",
+        state
+            .cell
+            .as_ref()
+            .and_then(|c| c.robotware.clone())
+            .unwrap_or_else(|| state.program.robotware.clone())
     );
-    backup::package::create(dest, &files, &label).map_err(|e| ArchiveError::Io {
-        path: dest.display().to_string(),
-        error: e.to_string(),
-    })?;
-    Ok(files.len())
+    backup::package::create(dest, &files, &label).map_err(|e| package_error(dest, e))?;
+    Ok(TransferPackage {
+        task,
+        modules: rels,
+        files: files.len(),
+    })
+}
+
+/// A package error as an [`ArchiveError`]: a failed disk operation (the
+/// package crate's I/O error, or the restore engine failing to write, read
+/// back or move the folder) is [`ArchiveError::Io`] with the path involved;
+/// a refusal (a destination with content, a name the controller cannot
+/// take) is [`ArchiveError::Schema`] with the package crate's text.
+fn package_error(dest: &Path, e: backup::package::PackageError) -> ArchiveError {
+    use backup::package::PackageError;
+    use backup::restore::RestoreError;
+    match e {
+        PackageError::Io { path, error } => ArchiveError::Io {
+            path: path.display().to_string(),
+            error,
+        },
+        PackageError::Restore(
+            e @ (RestoreError::Io { .. }
+            | RestoreError::InUse { .. }
+            | RestoreError::Reread { .. }
+            | RestoreError::RollbackFailed { .. }),
+        ) => ArchiveError::Io {
+            path: dest.display().to_string(),
+            error: e.to_string(),
+        },
+        other => schema(other.to_string()),
+    }
 }
 
 /// The largest station file [`load_file`] reads: 1 GiB, the cap the backup
@@ -1461,6 +1624,161 @@ mod tests {
         assert!(load_file_capped(&small, cap).is_ok());
         assert!(load_file_capped(&small, cap - 1).is_err());
         assert_eq!(MAX_LOAD_BYTES, 1 << 30);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh scratch folder for one test.
+    fn package_scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-archive-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Text as ISO 8859-1 bytes: every character below U+0100 is one byte.
+    fn latin1(text: &str) -> Vec<u8> {
+        text.chars()
+            .map(|c| u8::try_from(u32::from(c)).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn package_module_is_crlf_latin1() {
+        let dir = package_scratch("pkg-latin1");
+        // Never synchronized: the generated code, with the controller's
+        // line ends.
+        let state = AppState::demo();
+        let generated =
+            program::generate_source(&state.station, state.robot.as_ref(), &state.program).unwrap();
+        assert!(!generated.contains('\r'));
+        let fresh = dir.join("fresh");
+        export_package(&state, &fresh).unwrap();
+        let bytes = std::fs::read(fresh.join("RAPID/TASK1/PROGMOD/MainModule.mod")).unwrap();
+        assert_eq!(bytes, latin1(&generated.replace('\n', "\r\n")));
+        // Synchronized and edited: the code as edited, with a comment that
+        // holds characters outside ASCII, stored one byte each.
+        let mut state = AppState::demo();
+        state.sync_to_rapid().unwrap();
+        let code = state.rapid.as_ref().unwrap().text.clone();
+        let edited = code.replacen('\n', "\n    ! D\u{fc}se 30\u{b0}, \u{c5}\n", 1);
+        state.rapid.as_mut().unwrap().text = edited.clone();
+        let pkg = dir.join("pkg");
+        export_package(&state, &pkg).unwrap();
+        let bytes = std::fs::read(pkg.join("RAPID/TASK1/PROGMOD/MainModule.mod")).unwrap();
+        assert_eq!(bytes, latin1(&edited.replace('\n', "\r\n")));
+        // Every line ends in CR LF, and the three characters are the bytes
+        // FC, B0 and C5 (not their UTF-8 forms).
+        assert!(
+            bytes
+                .windows(2)
+                .filter(|w| w[1] == b'\n')
+                .all(|w| w[0] == b'\r')
+        );
+        assert!(bytes.ends_with(b"\r\n"));
+        let comment = b"! D\xfcse 30\xb0, \xc5\r\n";
+        assert!(bytes.windows(comment.len()).any(|w| w == comment));
+        assert!(!bytes.windows(2).any(|w| w == [0xC3, 0xBC]));
+        // A character ISO 8859-1 cannot store, or code that does not build,
+        // is refused and nothing is written.
+        state.rapid.as_mut().unwrap().text = code.replacen('\n', "\n    ! 5 \u{20ac}\n", 1);
+        let refused = dir.join("refused");
+        let err = export_package(&state, &refused).unwrap_err().to_string();
+        assert!(err.contains("ISO 8859-1"), "{err}");
+        assert!(!refused.exists());
+        state.rapid.as_mut().unwrap().text = code.replacen("ENDPROC", "ENDPROCX", 1);
+        let err = export_package(&state, &refused).unwrap_err().to_string();
+        assert!(err.starts_with("The RAPID code does not build"), "{err}");
+        assert!(!refused.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_has_pgf_not_listed_in_transfer() {
+        let dir = package_scratch("pkg-pgf");
+        let state = AppState::demo();
+        let pkg = dir.join(package_folder_name(&state));
+        assert!(pkg.ends_with("MainModule_package"));
+        let out = export_package(&state, &pkg).unwrap();
+        assert_eq!(out.task, "T_ROB1");
+        assert_eq!(out.modules, ["RAPID/TASK1/PROGMOD/MainModule.mod"]);
+        assert_eq!(out.files, 4);
+        // Exactly these files.
+        let mut names = Vec::new();
+        let mut stack = vec![pkg.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let rel = p.strip_prefix(&pkg).unwrap().to_string_lossy();
+                    names.push(rel.replace('\\', "/"));
+                }
+            }
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "MANIFEST.sha256",
+                "PACKAGE.txt",
+                "RAPID/TASK1/PROGMOD/MainModule.mod",
+                "RAPID/TASK1/PROGMOD/MainModule.pgf",
+                "TRANSFER.txt",
+                "station.ostation",
+            ]
+        );
+        // The list names the module only; the program file lists it too.
+        assert_eq!(
+            std::fs::read_to_string(pkg.join("TRANSFER.txt")).unwrap(),
+            "task: T_ROB1\nmodule: RAPID/TASK1/PROGMOD/MainModule.mod\n"
+        );
+        let list = backup::package::transfer_list(&pkg).unwrap();
+        assert_eq!(
+            list,
+            [(
+                "T_ROB1".to_owned(),
+                "RAPID/TASK1/PROGMOD/MainModule.mod".to_owned()
+            )]
+        );
+        assert!(!list.iter().any(|(_, rel)| rel.ends_with(".pgf")));
+        assert_eq!(
+            std::fs::read(pkg.join("RAPID/TASK1/PROGMOD/MainModule.pgf")).unwrap(),
+            b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\" ?>\r\n<Program>\r\n\t<Module>MainModule.mod</Module>\r\n</Program>\r\n"
+        );
+        // Every file but the label is under the manifest.
+        assert_eq!(backup::package::verify(&pkg).unwrap(), 4);
+        // The folder is never written over; an empty one is used.
+        // A refusal, not a disk failure; the words say a new or empty
+        // folder will do.
+        let err = export_package(&state, &pkg).unwrap_err();
+        assert!(matches!(err, ArchiveError::Schema(_)), "{err:?}");
+        let err = err.to_string();
+        assert!(
+            err.ends_with(
+                "is a file, or a folder that is not empty — give a new or empty folder \
+                 (nothing was touched)"
+            ),
+            "{err}"
+        );
+        let empty = dir.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        export_package(&state, &empty).unwrap();
+        assert_eq!(backup::package::verify(&empty).unwrap(), 4);
+        // A folder that cannot be made (its parent is a file) is a disk
+        // failure: ArchiveError::Io, naming the folder.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let under = blocker.join("pkg");
+        let err = export_package(&state, &under).unwrap_err();
+        match &err {
+            ArchiveError::Io { path, .. } => assert_eq!(*path, under.display().to_string()),
+            other => panic!("not an Io error: {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

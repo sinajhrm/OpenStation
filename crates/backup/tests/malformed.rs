@@ -813,6 +813,195 @@ fn package_errors_say_where() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- transfer list (what a transfer package says to load) ----------------------
+
+/// A transfer package of the seed backup's files whose list names the
+/// seed's program modules.
+fn write_transfer_package(dir: &Path) -> PathBuf {
+    let pkg = dir.join("pkg");
+    let mut files = seed_files();
+    let modules: Vec<String> = files
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .filter(|rel| rel.starts_with("RAPID/TASK1/PROGMOD/") && rel.ends_with(".mod"))
+        .collect();
+    assert!(!modules.is_empty(), "the seed has no program module");
+    let list = package::transfer_text("T_ROB1", &modules).unwrap();
+    files.push((package::TRANSFER.to_owned(), list.into_bytes()));
+    package::create(&pkg, &files, "OpenStation transfer package v1").unwrap();
+    pkg
+}
+
+/// Write `bytes` as the package's list and fix its manifest line, so the
+/// package verifies and the list's own reader gets the bytes.
+fn set_transfer(pkg: &Path, bytes: &[u8]) {
+    std::fs::write(pkg.join(package::TRANSFER), bytes).unwrap();
+    let manifest = pkg.join(package::MANIFEST);
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let tail = format!("  {}", package::TRANSFER);
+    let hash = backup::sha256::hex_digest(bytes);
+    let fixed: String = text
+        .lines()
+        .map(|l| {
+            if l.ends_with(&tail) {
+                format!("{hash}{tail}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    std::fs::write(&manifest, fixed).unwrap();
+}
+
+/// Read the package's list, guarded, and judge the answer: a list of
+/// modules that are files of the package, or a refusal that says where (a
+/// line of the list, the entry at fault, or the package).
+fn expect_transfer_robust(pkg: &Path, what: &str) {
+    let src = pkg.to_path_buf();
+    let outcome = run_guarded(move || judge_transfer(&src), LIMIT);
+    let why = match outcome {
+        Outcome::Done(Ok(())) => return,
+        Outcome::Done(Err(why)) => why,
+        Outcome::Panicked(message) => format!("panicked: {message}"),
+        Outcome::TimedOut => format!("took longer than {} s", LIMIT.as_secs()),
+        Outcome::NotStarted(why) => why,
+    };
+    panic!(
+        "transfer list on {what}: {why}\nthe package is left at {}",
+        pkg.display()
+    );
+}
+
+fn judge_transfer(pkg: &Path) -> Result<(), String> {
+    match package::transfer_list(pkg) {
+        Ok(list) if list.is_empty() => Err("an empty list was accepted".to_owned()),
+        Ok(list) => match list
+            .iter()
+            .find(|(task, rel)| task.is_empty() || !pkg.join(rel).is_file())
+        {
+            Some(bad) => Err(format!(
+                "a listed module is not a file of the package: {bad:?}"
+            )),
+            None => Ok(()),
+        },
+        Err(e) => check_transfer_message(pkg, &e.to_string()),
+    }
+}
+
+/// A refusal of a transfer list follows the package wording, and may also
+/// name the line of the list ("TRANSFER.txt line N ...").
+fn check_transfer_message(pkg: &Path, message: &str) -> Result<(), String> {
+    match check_package_message(pkg, message) {
+        Err(why)
+            if why.starts_with("a package error that does not say where")
+                && message.starts_with("TRANSFER.txt line ") =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn transfer_list_never_panics_on_truncations_and_mutations() {
+    let dir = scratch("transfer-list");
+    let pkg = write_transfer_package(&dir);
+    let original = std::fs::read(pkg.join(package::TRANSFER)).unwrap();
+    expect_transfer_robust(&pkg, "the list as written");
+    assert!(!package::transfer_list(&pkg).unwrap().is_empty());
+    for cut in bytes::truncations(&original, TRUNCATIONS) {
+        set_transfer(&pkg, cut);
+        expect_transfer_robust(&pkg, &format!("the list cut to {} bytes", cut.len()));
+    }
+    let mut rng = SplitMix64::new(0x0A7A_7000);
+    for k in 0..MUTATIONS {
+        let (input, how) = mutated(&mut rng, Target::Backinfo, &original);
+        set_transfer(&pkg, &input);
+        expect_transfer_robust(&pkg, &format!("list mutation {k} ({how})"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transfer_list_hostile_inputs_are_handled() {
+    let dir = scratch("transfer-hostile");
+    let pkg = write_transfer_package(&dir);
+    let original = String::from_utf8(std::fs::read(pkg.join(package::TRANSFER)).unwrap()).unwrap();
+    let first_module = original
+        .lines()
+        .find(|l| l.starts_with("module: "))
+        .unwrap()
+        .to_owned();
+    let long_line = format!("module: {}", "x".repeat(1 << 20));
+    let inputs: Vec<(String, &str)> = vec![
+        (String::new(), "an empty list"),
+        (
+            format!("task: {}\n", "T".repeat(100_000)),
+            "a 100 000 character task",
+        ),
+        (
+            format!(
+                "task: T_ROB1\n{}",
+                format!("{first_module}\n").repeat(50_000)
+            ),
+            "one module listed 50 000 times",
+        ),
+        (
+            format!("task: T_ROB1\n{long_line}\n"),
+            "a 1 MiB module line",
+        ),
+        (
+            format!("task: T_ROB1\nmodule: {}x.mod\n", "a/".repeat(10_000)),
+            "a module 10 000 folders deep",
+        ),
+        ("\n".repeat(100_000), "100 000 blank lines"),
+        (
+            "task: T_ROB1\nmodule: RAPID/TASK1/PROGMOD/a\0b.mod\n".to_owned(),
+            "a NUL in a module",
+        ),
+        (
+            "task: T_ROB1\nmodule: C:/x.mod\n".to_owned(),
+            "a drive letter",
+        ),
+        (
+            "task: T_ROB1\nmodule: ../x.mod\n".to_owned(),
+            "a parent folder",
+        ),
+        (
+            format!("{original}task: T_ROB2\n"),
+            "a second task at the end",
+        ),
+    ];
+    for (input, what) in &inputs {
+        set_transfer(&pkg, input.as_bytes());
+        expect_transfer_robust(&pkg, what);
+        // None of these is a list to load.
+        assert!(package::transfer_list(&pkg).is_err(), "{what}");
+    }
+    // A long line is shown by its start and its length.
+    set_transfer(&pkg, format!("task: T_ROB1\n{long_line}\n").as_bytes());
+    let err = package::transfer_list(&pkg).unwrap_err().to_string();
+    assert!(
+        err.chars().count() < 600,
+        "{} characters",
+        err.chars().count()
+    );
+    assert!(
+        err.contains(&format!("({} bytes long)", long_line.len() - 8)),
+        "{err}"
+    );
+    // The list changed without its manifest line: refused as tampered, by
+    // name, before it is read.
+    set_transfer(&pkg, original.as_bytes());
+    std::fs::write(pkg.join(package::TRANSFER), format!("{original}\n")).unwrap();
+    let err = package::transfer_list(&pkg).unwrap_err().to_string();
+    assert!(
+        err.contains(package::TRANSFER) && err.contains("does not match"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- osbackup (station backup) and the strict tar reader under it ---------------
 
 #[test]

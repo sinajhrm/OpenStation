@@ -1963,3 +1963,267 @@ fn path_order_moves_every_path_named_in_one_step() {
     app.state.undo().unwrap();
     assert_eq!((targets(&app, 0), targets(&app, 2)), (a, b));
 }
+
+// ---- Transfer package (M7-a7)
+
+/// Every file under `root`: forward-slash relative paths with their bytes.
+fn files_under(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+                out.insert(rel.replace('\\', "/"), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn export_package_command() {
+    let dir = scratch("export-package");
+    // A station: the generated module, its program file, the list and the
+    // station file. Not an undo step, and the station stays saved.
+    let mut app = AppAutomation::new(AppState::demo());
+    let undo = app.state.journal.undo_len();
+    let pkg = dir.join("MainModule_package");
+    let out = run(
+        &mut app,
+        &format!("export.package path=\"{}\"", pkg.display()),
+    );
+    assert!(
+        out.message.starts_with(&format!(
+            "Transfer package written to {} (4 files",
+            pkg.display()
+        )),
+        "{}",
+        out.message
+    );
+    assert_eq!(
+        out.rows,
+        ["task: T_ROB1", "module: RAPID/TASK1/PROGMOD/MainModule.mod"]
+    );
+    assert!(!out.reloaded);
+    assert_eq!(app.state.journal.undo_len(), undo);
+    let written = files_under(&pkg);
+    let names: Vec<&str> = written.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "MANIFEST.sha256",
+            "PACKAGE.txt",
+            "RAPID/TASK1/PROGMOD/MainModule.mod",
+            "RAPID/TASK1/PROGMOD/MainModule.pgf",
+            "TRANSFER.txt",
+            "station.ostation",
+        ]
+    );
+    assert_eq!(
+        backup::package::transfer_list(&pkg).unwrap(),
+        [(
+            "T_ROB1".to_owned(),
+            "RAPID/TASK1/PROGMOD/MainModule.mod".to_owned()
+        )]
+    );
+
+    // The same folder again: refused, and the package is as it was.
+    let e = fails(
+        &mut app,
+        &format!("export.package path=\"{}\"", pkg.display()),
+    );
+    assert!(e.starts_with("Cannot export the package: "), "{e}");
+    assert!(e.contains("give a new or empty folder"), "{e}");
+    assert_eq!(files_under(&pkg), written);
+
+    // A list of folders is refused before anything is written, given as
+    // two paths joined with a comma (as a list handed to a tool arrives) or
+    // as path= twice.
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    for line in [
+        format!("export.package path=\"{},{}\"", a.display(), b.display()),
+        format!("export.package path=\"{}, {}\"", a.display(), b.display()),
+        format!(
+            "export.package path=\"{}\" path=\"{}\"",
+            a.display(),
+            b.display()
+        ),
+    ] {
+        let e = fails(&mut app, &line);
+        assert!(e.starts_with("export.package writes one package"), "{e}");
+        assert!(!a.exists() && !b.exists(), "{line}");
+    }
+    // A comma inside one folder name is a folder name.
+    let comma = dir.join("cell 3, line 2");
+    run(
+        &mut app,
+        &format!("export.package path=\"{}\"", comma.display()),
+    );
+    assert_eq!(backup::package::verify(&comma).unwrap(), 4);
+
+    // With a backup open: the motion task's program modules in the
+    // backup's order, as the controller's files hold them (CR LF, ISO
+    // 8859-1), and a program file listing both; the system module stays
+    // out. Same command, same menu entry.
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut app = AppAutomation::default();
+    run(&mut app, &format!("open path=\"{}\"", original.display()));
+    let backup_pkg = dir.join("backup_package");
+    assert_eq!(
+        openstation_app::archive::package_folder_name(&app.state),
+        "MainModule_package"
+    );
+    let out = run(
+        &mut app,
+        &format!("export.package path=\"{}\"", backup_pkg.display()),
+    );
+    assert_eq!(
+        out.rows,
+        [
+            "task: T_ROB1",
+            "module: RAPID/TASK1/PROGMOD/MainModule.mod",
+            "module: RAPID/TASK1/PROGMOD/Seams.mod",
+        ]
+    );
+    let written = files_under(&backup_pkg);
+    let names: Vec<&str> = written.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "MANIFEST.sha256",
+            "PACKAGE.txt",
+            "RAPID/TASK1/PROGMOD/MainModule.mod",
+            "RAPID/TASK1/PROGMOD/MainModule.pgf",
+            "RAPID/TASK1/PROGMOD/Seams.mod",
+            "TRANSFER.txt",
+            "station.ostation",
+        ]
+    );
+    let cell = app.state.cell.as_ref().unwrap();
+    for module in ["MainModule.mod", "Seams.mod"] {
+        let text = &cell
+            .modules
+            .iter()
+            .find(|m| m.file_name == module)
+            .unwrap()
+            .text;
+        let want = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert_eq!(
+            written[&format!("RAPID/TASK1/PROGMOD/{module}")],
+            want.as_bytes(),
+            "{module}"
+        );
+    }
+    assert_eq!(
+        written["RAPID/TASK1/PROGMOD/MainModule.pgf"],
+        b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\" ?>\r\n<Program>\r\n\
+          \t<Module>MainModule.mod</Module>\r\n\t<Module>Seams.mod</Module>\r\n</Program>\r\n"
+    );
+    assert_eq!(
+        backup::package::transfer_list(&backup_pkg).unwrap().len(),
+        2
+    );
+    // An edited module goes in with its edit.
+    run(&mut app, "moves.set moves=Seam_1:2 speed=v300");
+    let edited = dir.join("edited_package");
+    run(
+        &mut app,
+        &format!("export.package path=\"{}\"", edited.display()),
+    );
+    let seams = files_under(&edited)["RAPID/TASK1/PROGMOD/Seams.mod"].clone();
+    let seams = String::from_utf8(seams).unwrap();
+    assert!(seams.contains("MoveL pStart,v300,fine"), "{seams}");
+    assert!(!seams.contains("MoveL pStart,v200"), "{seams}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_package_always_asks() {
+    use mcp::{Map, ToolCall, ToolReply, json};
+    use openstation_app::agent::{
+        Approval, Env, Next, always_asks, call, is_reading, tool_name, tried_on_copy,
+    };
+    use openstation_app::api::CmdKind;
+    use openstation_app::settings::PermissionMode;
+    let spec = api::find("export.package").unwrap();
+    assert_eq!(spec.kind, CmdKind::File);
+    assert!(!spec.edits);
+    assert!(always_asks(spec) && !is_reading(spec) && !tried_on_copy(spec));
+    // An AI client's call waits for the user in Ask and in Auto, and is only
+    // reported in Plan; nothing is written in any mode.
+    let dir = scratch("export-package-asks");
+    let pkg = dir.join("pkg");
+    let mut app = AppAutomation::new(AppState::demo());
+    let tc = ToolCall {
+        name: tool_name("export.package"),
+        arguments: json!({ "path": pkg.display().to_string() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        answers: Map::new(),
+        can_ask: false,
+        client: "test".to_owned(),
+    };
+    for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+        let env = Env { mode, window: true };
+        let next = call(&mut app, &env, &tc);
+        assert!(
+            matches!(next, Next::Approve(Approval { files: true, .. })),
+            "{mode:?}: {next:?}"
+        );
+    }
+    let env = Env {
+        mode: PermissionMode::Plan,
+        window: true,
+    };
+    let next = call(&mut app, &env, &tc);
+    assert!(
+        matches!(&next, Next::Reply(ToolReply::Done(r)) if !r.is_error),
+        "Plan: {next:?}"
+    );
+    assert!(!pkg.exists(), "an AI client's call wrote the package");
+
+    // A JSON list of folders is refused in every mode before the user is
+    // asked, relative names included (joined with commas they would read as
+    // one folder named "pkgA,pkgB"); a list of one is that one folder.
+    let listed = |value: mcp::Value| ToolCall {
+        name: tool_name("export.package"),
+        arguments: json!({ "path": value }).as_object().cloned().unwrap(),
+        answers: Map::new(),
+        can_ask: false,
+        client: "test".to_owned(),
+    };
+    let (a, b) = (dir.join("pkgA"), dir.join("pkgB"));
+    for value in [
+        json!(["pkgA", "pkgB"]),
+        json!([a.display().to_string(), b.display().to_string()]),
+    ] {
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            let env = Env { mode, window: true };
+            let next = call(&mut app, &env, &listed(value.clone()));
+            let Next::Reply(ToolReply::Done(r)) = &next else {
+                panic!("{mode:?} {value}: {next:?}");
+            };
+            assert!(r.is_error, "{mode:?} {value}: {next:?}");
+            assert!(
+                format!("{next:?}").contains("not a list of 2"),
+                "{mode:?} {value}: {next:?}"
+            );
+        }
+    }
+    assert!(!a.exists() && !b.exists() && !dir.join("pkgA,pkgB").exists());
+    for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+        let env = Env { mode, window: true };
+        let next = call(&mut app, &env, &listed(json!([pkg.display().to_string()])));
+        assert!(
+            matches!(next, Next::Approve(Approval { files: true, .. })),
+            "{mode:?}: {next:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

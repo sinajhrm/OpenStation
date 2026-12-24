@@ -286,6 +286,17 @@ fn to_call(spec: &Spec, args: &Map<String, Value>) -> Result<Call, String> {
                 )
             });
         };
+        // A file argument names one file or folder (its schema is a
+        // string): a list of several is refused here, where it is still a
+        // list, rather than joined with commas into one odd name.
+        if let (Kind::File, Value::Array(items)) = (p.kind, v)
+            && items.len() > 1
+        {
+            return Err(format!(
+                "{k}: give one file or folder, not a list of {}; nothing was done",
+                items.len()
+            ));
+        }
         let text = value_text(v)
             .ok_or_else(|| format!("{k}: give a string, a number, true/false or a list"))?;
         if !text.trim().is_empty() {
@@ -1117,7 +1128,7 @@ mod tests {
     /// The commands that asked in every mode when that was a list of names
     /// in this file, before commands declared a kind. A package that adds
     /// a File command adds its name here.
-    const FILE_COMMANDS: [&str; 12] = [
+    const FILE_COMMANDS: [&str; 13] = [
         "open",
         "save",
         "import",
@@ -1130,6 +1141,7 @@ mod tests {
         "recent.open",
         "recent.clear",
         "perf.model",
+        "export.package",
     ];
 
     fn spec(name: &str) -> &'static Spec {

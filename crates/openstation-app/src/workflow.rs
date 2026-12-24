@@ -598,17 +598,7 @@ impl AppState {
             self.sync_to_rapid()?;
         }
         let code = self.rapid_for_export()?;
-        let built = program::build_source(code.clone(), &self.program.robotware)
-            .map_err(|e| e.to_string())?;
-        if !built.is_clean() {
-            let first = built
-                .diagnostics
-                .iter()
-                .find(|d| d.severity == Severity::Error)
-                .map(|d| d.message.clone())
-                .unwrap_or_default();
-            return Err(fill(tw(W::CodeDoesNotBuild), &[&first]));
-        }
+        ensure_builds(&code, &self.program.robotware)?;
         if dest.exists() {
             return Err(fill(tw(W::DestExists), &[&dest.display()]));
         }
@@ -654,8 +644,7 @@ impl AppState {
                 &format!("RAPID/TASK1/PROGMOD/{module}.pgf"),
             ],
         ));
-        let module_bytes = encode_text(&crlf(&code), TextEncoding::Latin1)
-            .ok_or_else(|| tw(W::NotLatin1).to_owned())?;
+        let module_bytes = controller_module_bytes(&code)?;
         let dirs = [
             format!("{stem}/"),
             format!("{stem}/BACKINFO/"),
@@ -673,7 +662,7 @@ impl AppState {
             ),
             (
                 format!("{stem}/RAPID/TASK1/PROGMOD/{module}.pgf"),
-                program_file(&module_file).into_bytes(),
+                program_file(std::slice::from_ref(&module_file)).into_bytes(),
             ),
         ];
         let mut members: Vec<(&str, Option<&[u8]>)> =
@@ -796,15 +785,21 @@ pub struct ProgramPackage {
     pub files: Vec<String>,
 }
 
-/// The program file (`.pgf`) listing the module, for loading the program
-/// on the controller.
+/// The program file (`.pgf`) listing the modules, in order, for loading the
+/// program on the controller.
 // ASSUMPTION: A38 — the RobotWare 6 program file is this small XML list of
 // the program's modules (as RobotStudio and the FlexPendant write it); not
 // verified against an ABB manual (docs/decisions.md).
-fn program_file(module_file: &str) -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"ISO-8859-1\" ?>\r\n<Program>\r\n\t<Module>{module_file}</Module>\r\n</Program>\r\n"
-    )
+pub(crate) fn program_file(module_files: &[String]) -> String {
+    let mut text =
+        String::from("<?xml version=\"1.0\" encoding=\"ISO-8859-1\" ?>\r\n<Program>\r\n");
+    for file in module_files {
+        text.push_str("\t<Module>");
+        text.push_str(file);
+        text.push_str("</Module>\r\n");
+    }
+    text.push_str("</Program>\r\n");
+    text
 }
 
 /// Text with the controller's line ends.
@@ -812,9 +807,37 @@ fn crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+/// A module's text as the controller's files hold it: CR LF line ends,
+/// ISO 8859-1. Used by every export that writes a module for a controller
+/// (the program package, the transfer package).
+///
+/// # Errors
+/// A sentence when the text holds a character ISO 8859-1 cannot store.
+pub(crate) fn controller_module_bytes(text: &str) -> Result<Vec<u8>, String> {
+    encode_text(&crlf(text), TextEncoding::Latin1).ok_or_else(|| tw(W::NotLatin1).to_owned())
+}
+
+/// The station's RAPID code builds clean for `robotware`.
+///
+/// # Errors
+/// A sentence naming the first error when it does not.
+pub(crate) fn ensure_builds(code: &str, robotware: &str) -> Result<(), String> {
+    let built = program::build_source(code.to_owned(), robotware).map_err(|e| e.to_string())?;
+    if built.is_clean() {
+        return Ok(());
+    }
+    let first = built
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == Severity::Error)
+        .map(|d| d.message.clone())
+        .unwrap_or_default();
+    Err(fill(tw(W::CodeDoesNotBuild), &[&first]))
+}
+
 /// The backup's program module to replace: the one declaring `main`, else
 /// the one named like the program's module.
-fn main_module(cell: &ImportedCell, module_name: &str) -> Option<usize> {
+pub(crate) fn main_module(cell: &ImportedCell, module_name: &str) -> Option<usize> {
     let declares_main = |text: &str| {
         text.lines().any(|l| {
             let words: Vec<String> = l

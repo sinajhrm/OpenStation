@@ -258,8 +258,8 @@ pub fn tr(key: Text) -> &'static str {
         Text::StatusStationLoaded => "Station loaded from {}.",
         Text::StatusStationLoadFailed => "Cannot load {}: {}",
         Text::StatusPackageExported => {
-            "Transfer package written to {} ({} files, SHA-256 manifest). \
-             It is not a RobotWare .backup; load the .mod on the controller."
+            "Transfer package written to {} ({} files, SHA-256 manifest; TRANSFER.txt lists \
+             the modules to load into {}). It is not a RobotWare .backup."
         }
         Text::StatusPackageFailed => "Cannot export the package: {}",
         Text::RendererMissing => {
@@ -3077,6 +3077,9 @@ work_texts! {
     PerfOrbitStopped => "Perf orbit stopped; vsync, the display mode and the tool are back as they were.",
     PerfOutFailed => "Cannot write the perf figures to {}: {}",
     PerfCheckFailed => "Perf check failed: {}",
+    // Transfer package (export.package, File > Export transfer package).
+    PackageBackupDoesNotBuild => "The backup's task does not build ({}): fix it before exporting a transfer package; nothing was written.",
+    PackageListsSeveral => "export.package writes one package: give one folder in path= (it looks like a list of folders: {}).",
     // Robot base of an opened backup (MOC.cfg).
     BaseNoMoc => "The backup has no SYSPAR/MOC.cfg: the robot base is at the world origin (the default; assumption A32).",
     BaseNoRobot => "MOC.cfg defines no ROBOT: the robot base is at the world origin (the default; assumption A32).",

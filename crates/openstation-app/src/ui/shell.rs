@@ -239,9 +239,7 @@ impl OpenStationApp {
                 }
             }
             Command::ExportPackage => {
-                if cell_mode {
-                    return;
-                }
+                // A station and an opened backup alike (export.package).
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_title(te(E::DialogPackage))
                     .pick_folder()
@@ -767,20 +765,14 @@ impl OpenStationApp {
         }
     }
 
-    /// Write the transfer package into `dir`, named after the module.
+    /// Write the transfer package into `dir`, in a folder named after the
+    /// module, through the engine (`export.package`); its sentence goes to
+    /// the status bar.
     fn export_package_to(&mut self, dir: &Path) {
-        let name = format!("{}_package", self.automation.state.program.module_name);
-        let dest = dir.join(name);
-        match crate::archive::export_package(&self.automation.state, &dest) {
-            Ok(files) => {
-                self.status = tr(Text::StatusPackageExported)
-                    .replacen("{}", &dest.display().to_string(), 1)
-                    .replacen("{}", &files.to_string(), 1);
-            }
-            Err(e) => {
-                self.status = tr(Text::StatusPackageFailed).replacen("{}", &e.to_string(), 1);
-            }
-        }
+        let dest = dir.join(crate::archive::package_folder_name(&self.automation.state));
+        self.run_calls(vec![
+            crate::api::Call::new("export.package").with("path", dest.display()),
+        ]);
     }
 
     /// Keyboard shortcuts, unless a text field has the keyboard.
@@ -904,6 +896,14 @@ impl OpenStationApp {
                         &mut cmd,
                         Command::WriteBackup,
                         te(E::MenuWriteBackup),
+                        true,
+                    );
+                    // The same entry as for a station (export.package).
+                    item(
+                        ui,
+                        &mut cmd,
+                        Command::ExportPackage,
+                        te(E::MenuPackage),
                         true,
                     );
                     item(ui, &mut cmd, Command::CloseBackup, tc(C::CloseCell), true);

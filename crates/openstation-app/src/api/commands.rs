@@ -246,6 +246,18 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::File,
         run: export_geometry,
     },
+    Spec {
+        name: "export.package",
+        summary: "Write a transfer package for a controller: modules, program file, TRANSFER.txt, station (File > Export transfer package)",
+        params: &[req(
+            "path",
+            Kind::File,
+            "the package folder (new or empty; one folder, not a list)",
+        )],
+        edits: false,
+        kind: CmdKind::File,
+        run: export_package,
+    },
     // ---- Moving things
     Spec {
         name: "move",
@@ -2397,6 +2409,57 @@ fn export_geometry(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
         out.triangles,
         dest.display()
     )))
+}
+
+/// `export.package`: File > Export transfer package, for a station and with
+/// a backup open (`archive::export_package` says what goes in). One package
+/// in one folder: `path=` given twice, or a value that reads as several
+/// paths joined with commas (as a list handed to a tool arrives), is
+/// refused. The rows are the transfer list's lines.
+fn export_package(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use crate::i18n::{Text, WorkText, fill, tr, tw};
+    let path = a.need("path")?;
+    let given = a
+        .call()
+        .args
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
+        .count();
+    if given > 1 || reads_as_path_list(path) {
+        return Err(ApiError::new(fill(
+            tw(WorkText::PackageListsSeveral),
+            &[path],
+        )));
+    }
+    let dest = Path::new(path);
+    let out = crate::archive::export_package(&ctx.app.state, dest)
+        .map_err(|e| ApiError::new(fill(tr(Text::StatusPackageFailed), &[&e.to_string()])))?;
+    let message = fill(
+        tr(Text::StatusPackageExported),
+        &[
+            &dest.display().to_string(),
+            &out.files.to_string(),
+            &out.task,
+        ],
+    );
+    let mut rows = vec![format!("task: {}", out.task)];
+    rows.extend(out.modules.iter().map(|m| format!("module: {m}")));
+    Ok(Outcome {
+        message,
+        rows,
+        reloaded: false,
+    })
+}
+
+/// True when `value` reads as several paths joined with commas: a comma
+/// followed by the start of an absolute path (`/`, `\` or a drive letter).
+/// A comma inside one folder name passes.
+fn reads_as_path_list(value: &str) -> bool {
+    value.split(',').skip(1).any(|part| {
+        let p = part.trim_start().as_bytes();
+        matches!(p.first(), Some(b'/' | b'\\'))
+            || (p.len() >= 2 && p[0].is_ascii_alphabetic() && p[1] == b':')
+    })
 }
 
 // ---- Moving things ----------------------------------------------------------

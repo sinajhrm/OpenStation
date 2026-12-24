@@ -932,20 +932,86 @@ fn sc_m2_04_a_placed_station_target_moves_and_the_program_follows() {
     assert_ne!(log_before, log_after);
 }
 
+/// A transfer package's module is the text with CR LF line ends, one byte
+/// per character (ISO 8859-1), and decodes back to that text.
+fn assert_controller_module(bytes: &[u8], text: &str, what: &str) {
+    let want: Vec<u8> = text
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)).unwrap())
+        .collect();
+    assert_eq!(bytes, want.as_slice(), "{what}");
+    assert!(bytes.ends_with(b"\r\n"), "{what}");
+    assert!(
+        bytes
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b != b'\n' || (i > 0 && bytes[i - 1] == b'\r')),
+        "{what}: a line ends in LF alone"
+    );
+    let decoded: String = bytes.iter().map(|&b| char::from(b)).collect();
+    assert_eq!(
+        decoded.replace("\r\n", "\n"),
+        text.replace("\r\n", "\n"),
+        "{what}"
+    );
+}
+
 #[test]
 fn sc_m7_01_package_survives_restore_and_tampering_is_named() {
+    use openstation_app::program::generate_source;
     let dir = scratch("sc-m7-01");
     let pkg = dir.join("MainModule_package");
 
-    // GIVEN a transfer package exported from the demo station (what the
-    // "Export package" button does), before anything ran.
-    let state = AppState::demo();
-    let files = archive::export_package(&state, &pkg).unwrap();
-    assert!(files >= 2, "package holds {files} files");
+    // GIVEN a transfer package exported from the demo station by the engine
+    // command File > Export transfer package runs, before anything ran.
+    let mut exporter = AppAutomation::new(AppState::demo());
+    let said = engine(
+        &mut exporter,
+        &format!("export.package path=\"{}\"", pkg.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        said.rows,
+        ["task: T_ROB1", "module: RAPID/TASK1/PROGMOD/MainModule.mod"]
+    );
+    let files = 4;
     let reference_log = {
         let mut a = app();
         simulate_main(a.as_mut()).log
     };
+
+    // THEN it holds exactly the layout a controller transfer reads: the
+    // module, its program file, the list, the station file, the manifest
+    // and the label; the list names task T_ROB1 and the module; the module
+    // is the generated code with CR LF line ends in ISO 8859-1.
+    let held: Vec<String> = tree(&pkg).into_keys().collect();
+    assert_eq!(
+        held,
+        [
+            "MANIFEST.sha256",
+            "PACKAGE.txt",
+            "RAPID/TASK1/PROGMOD/MainModule.mod",
+            "RAPID/TASK1/PROGMOD/MainModule.pgf",
+            "TRANSFER.txt",
+            "station.ostation",
+        ]
+    );
+    assert_eq!(
+        backup::package::transfer_list(&pkg).unwrap(),
+        [(
+            "T_ROB1".to_owned(),
+            "RAPID/TASK1/PROGMOD/MainModule.mod".to_owned()
+        )]
+    );
+    let demo = AppState::demo();
+    let code = generate_source(&demo.station, demo.robot.as_ref(), &demo.program).unwrap();
+    assert_controller_module(
+        &std::fs::read(pkg.join("RAPID/TASK1/PROGMOD/MainModule.mod")).unwrap(),
+        &code,
+        "the station's module",
+    );
 
     // WHEN the package is verified, restored elsewhere, and the restored
     // station is loaded through the facade and simulated.
@@ -978,6 +1044,88 @@ fn sc_m7_01_package_survives_restore_and_tampering_is_named() {
     let err = backup::package::restore(&pkg, &dir.join("restored2")).unwrap_err();
     assert!(err.to_string().contains("MainModule.mod"));
     assert!(!dir.join("restored2").exists(), "a bad restore left files");
+    // The list will not hand out a module that does not verify either.
+    let err = backup::package::transfer_list(&pkg).unwrap_err();
+    assert!(err.to_string().contains("MainModule.mod"), "{err}");
+
+    // GIVEN an opened controller backup (the synthetic sample): the same
+    // command writes its motion task's program modules, in the backup's
+    // order, and the station file that links the backup; its system module
+    // stays out (it is part of the controller's system).
+    use openstation_app::imported::write_sample_backup;
+    let original = dir.join("cell");
+    write_sample_backup(&original).unwrap();
+    let mut cell_app = AppAutomation::default();
+    cell_app.load_station(&original).unwrap();
+    let cell_pkg = dir.join("cell_package");
+    let said = engine(
+        &mut cell_app,
+        &format!("export.package path=\"{}\"", cell_pkg.display()),
+    )
+    .unwrap();
+    assert_eq!(said.rows.len(), 3, "{:?}", said.rows);
+    let cell_log = simulate_main(&mut cell_app).log;
+    assert!(
+        cell_log
+            .iter()
+            .any(|l| l.contains("Seam") || l.contains("Move")),
+        "{cell_log:?}"
+    );
+    let held: Vec<String> = tree(&cell_pkg).into_keys().collect();
+    assert_eq!(
+        held,
+        [
+            "MANIFEST.sha256",
+            "PACKAGE.txt",
+            "RAPID/TASK1/PROGMOD/MainModule.mod",
+            "RAPID/TASK1/PROGMOD/MainModule.pgf",
+            "RAPID/TASK1/PROGMOD/Seams.mod",
+            "TRANSFER.txt",
+            "station.ostation",
+        ]
+    );
+    assert_eq!(
+        backup::package::transfer_list(&cell_pkg).unwrap(),
+        [
+            (
+                "T_ROB1".to_owned(),
+                "RAPID/TASK1/PROGMOD/MainModule.mod".to_owned()
+            ),
+            (
+                "T_ROB1".to_owned(),
+                "RAPID/TASK1/PROGMOD/Seams.mod".to_owned()
+            ),
+        ]
+    );
+    for module in ["MainModule.mod", "Seams.mod"] {
+        let text = cell_app
+            .state
+            .cell
+            .as_ref()
+            .unwrap()
+            .modules
+            .iter()
+            .find(|m| m.file_name == module)
+            .unwrap()
+            .text
+            .clone();
+        assert_controller_module(
+            &std::fs::read(cell_pkg.join("RAPID/TASK1/PROGMOD").join(module)).unwrap(),
+            &text,
+            module,
+        );
+    }
+    // THEN the station file in it reloads (with its backup) and runs the
+    // identical program: both runs are made here, in this test run.
+    let mut reloaded = AppAutomation::default();
+    reloaded
+        .load_station(&cell_pkg.join("station.ostation"))
+        .unwrap();
+    assert!(
+        reloaded.state.cell.is_some(),
+        "the backup did not come back"
+    );
+    assert_eq!(simulate_main(&mut reloaded).log, cell_log);
 }
 
 /// Every file under `root`, as forward-slash relative paths with bytes.
