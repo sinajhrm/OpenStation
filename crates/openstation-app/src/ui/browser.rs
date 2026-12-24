@@ -195,12 +195,20 @@ impl OpenStationApp {
                                         state.station.object(o).map(|x| x.name.clone())
                                     })
                                     .collect();
+                                // Several bodies: the collision entries act on
+                                // every pair among them.
+                                let bodies = (scope.len() > 1)
+                                    .then(|| crate::api::object_list(state, &scope));
                                 let chosen = match kind {
                                     ObjectKind::Part
                                     | ObjectKind::Fixture
-                                    | ObjectKind::Obstacle => {
-                                        super::objmenu::part_menu(ui, &keys, &names, id)
-                                    }
+                                    | ObjectKind::Obstacle => super::objmenu::part_menu(
+                                        ui,
+                                        &keys,
+                                        &names,
+                                        id,
+                                        bodies.as_deref(),
+                                    ),
                                     ObjectKind::WorkObject => super::objmenu::wobj_menu(
                                         ui,
                                         Some(SelKey::Object(id)),
@@ -211,7 +219,10 @@ impl OpenStationApp {
                                         if ui.button(tr(Text::FitSelected)).clicked() {
                                             fit = Some(id);
                                         }
-                                        None
+                                        bodies.as_deref().and_then(|list| {
+                                            ui.separator();
+                                            super::objmenu::collision_entries(ui, list)
+                                        })
                                     }
                                 };
                                 if chosen.is_some() {

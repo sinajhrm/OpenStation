@@ -71,6 +71,7 @@ enum Act {
     Display(Option<DisplayMode>),
     SpeedColors,
     Collisions,
+    CollisionMatrix,
     Screenshot,
     Robot,
     Controller(super::controller::VcAct),
@@ -870,6 +871,16 @@ impl OpenStationApp {
                                 }
                                 if big(
                                     ui,
+                                    Icon::Collision,
+                                    tw(W::BtnCollisionMatrix),
+                                    tw(W::BtnCollisionMatrixTip),
+                                    self.automation.state.robot.is_some(),
+                                    self.coll.matrix_open,
+                                ) {
+                                    go(Act::CollisionMatrix);
+                                }
+                                if big(
+                                    ui,
                                     Icon::Optimize,
                                     tw(W::BtnOptimize),
                                     &tip(Command::Optimize, tw(W::OptMenu)),
@@ -1645,6 +1656,7 @@ impl OpenStationApp {
             Act::Display(m) => self.set_global_display(m),
             Act::SpeedColors => self.trace_by_speed = !self.trace_by_speed,
             Act::Collisions => self.check_collisions(),
+            Act::CollisionMatrix => self.open_collision_matrix(),
             Act::Screenshot => self.request_view_image(&ctx),
             Act::Robot => {
                 self.station_tab = StationTab::Robot;

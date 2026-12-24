@@ -425,8 +425,9 @@ impl OpenStationApp {
 /// `measure`: the Measure tool with kept measurements (an angle, a closed
 /// chain, a clearance from the TCP) and a live distance, made through the
 /// engine. `lines`: View ▸ Lines bold and vivid, a path selected.
-/// `collisions`: Simulation ▸ Collisions after the demo's run (the check
-/// runs in the background).
+/// `collisions`: the default tool on the demo's robot, a block in its way,
+/// the demo's run checked by itself in the background, playback paused in
+/// the first contact (the tool and the block tinted, the cross, the label).
 /// `snap`, `snaprim`: the Place tool's snap preview near the plate's
 /// corner, near the STEP plate's hole rim.
 /// `align`, `alignpath`: Align to a frame with its preview (nothing

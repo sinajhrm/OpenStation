@@ -219,10 +219,7 @@ impl OpenStationApp {
                     }),
                 );
             }
-            Next::Run { call, changes } => {
-                let r = self.mcp_run(&call, &changes);
-                let _ = reply.send(ToolReply::Done(r));
-            }
+            Next::Run { call, changes } => self.mcp_run_reply(&call, &changes, reply),
             Next::Approve(approval) => {
                 self.ai.cards.push_back(Card::Approve {
                     approval,
@@ -263,12 +260,56 @@ impl OpenStationApp {
         });
     }
 
+    /// Run an AI client's command ([`Self::mcp_run`]) and send the reply: at
+    /// once, or for a station's `simulate` when its collision check, run in
+    /// the background, has ended.
+    fn mcp_run_reply(&mut self, call: &Call, changes: &[String], reply: Sender<ToolReply>) {
+        if call.name.eq_ignore_ascii_case("simulate") && self.automation.state.cell.is_none() {
+            self.mcp_station_run(call, changes, reply);
+        } else {
+            let r = self.mcp_run(call, changes);
+            let _ = reply.send(ToolReply::Done(r));
+        }
+    }
+
+    /// An AI client's `simulate` of a station: the engine's run (so the
+    /// client gets its result), then its collision check (D24) in the
+    /// background as the window's own runs have it, never on a frame; the
+    /// client's answer holds both, as the engine's `simulate` says them. It
+    /// changes nothing, so no `after_change` (which would put the run and
+    /// the report of its check aside): the window shows both.
+    fn mcp_station_run(&mut self, call: &Call, changes: &[String], reply: Sender<ToolReply>) {
+        let (result, check) = self.engine_station_run(call);
+        self.after_call(call, &result);
+        let ran = match result {
+            Ok(ran) if check => ran,
+            r => {
+                let _ = reply.send(ToolReply::Done(agent::result_of(call, &r, changes)));
+                return;
+            }
+        };
+        let asked = call.clone();
+        let changes = changes.to_vec();
+        let _ = self.collision_check_then(
+            &Call::new("collision.check"),
+            Box::new(move |_: &mut OpenStationApp, checked| {
+                let message = match checked {
+                    Ok(c) => format!("{}; {}", ran.message, c.message),
+                    Err(e) => format!("{}; no collision check: {}", ran.message, e.message),
+                };
+                let r = Ok(api::Outcome::say(message));
+                let _ = reply.send(ToolReply::Done(agent::result_of(&asked, &r, &changes)));
+            }),
+        );
+    }
+
     /// Run an AI client's command as typed ones run (shown in the Command
     /// line, one undo step), and say what it did.
     fn mcp_run(&mut self, call: &Call, changes: &[String]) -> ToolResult {
         let r = if call.name.eq_ignore_ascii_case("simulate") {
             // The engine's run, so the client gets the result (the window
-            // plays a run back from its own Simulate).
+            // plays a run back from its own Simulate). A station's goes
+            // through `mcp_station_run`: here only an opened backup's.
             let mut ctx = Ctx {
                 app: &mut self.automation,
                 settings: Some(&mut self.settings),
@@ -509,9 +550,8 @@ impl OpenStationApp {
                     if trust {
                         self.ai.trusted.insert(approval.client.clone());
                     }
-                    let r = self.mcp_run(&approval.call, &approval.rows);
+                    self.mcp_run_reply(&approval.call, &approval.rows, reply);
                     self.status = fill(tw(W::McpApplied), &[&approval.client, &approval.call.name]);
-                    let _ = reply.send(ToolReply::Done(r));
                 } else {
                     self.status = fill(tw(W::McpSkipped), &[&approval.call.to_text()]);
                     let _ = reply.send(ToolReply::Done(agent::skipped_result(&approval.call)));

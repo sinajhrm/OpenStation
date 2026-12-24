@@ -30,8 +30,13 @@
 //!
 //! The engine's `collision.check` and `collision.matrix` (`api`) run
 //! through this module, and the window's check runs the same command.
+//! Every station run is checked by itself (`simulate collisions=`); the
+//! window tints the bodies in contact at the time playback shows
+//! ([`active_at`]) and, with the live highlight on, where the robot stands
+//! ([`LiveCheck`], on a worker thread and a kept scene).
 //!
-//! For the full story: docs/decisions.md, packages M3-b3 and M3-b4a.
+//! For the full story: docs/decisions.md, packages M3-b3, M3-b4a and
+//! M3-b4b.
 
 use crate::hook::AppAutomation;
 use crate::i18n::{WorkText as W, tw};
@@ -868,6 +873,48 @@ pub fn check_last_run(
     Ok(CollisionJob::for_last_run(app, opts)?.check(progress))
 }
 
+/// Pairs the check never looks at, whatever the matrix says: a body with
+/// itself, two parts (they do not move during a run), and the robot's base
+/// with a part (a robot standing on a floor part would touch it always).
+#[must_use]
+pub fn never_checked(x: BodyKey, y: BodyKey) -> bool {
+    x == y
+        || (matches!(x, BodyKey::Object(_)) && matches!(y, BodyKey::Object(_)))
+        || matches!(
+            (x, y),
+            (BodyKey::Link(0), BodyKey::Object(_)) | (BodyKey::Object(_), BodyKey::Link(0))
+        )
+}
+
+/// The contacts of a run's check going on at `play_t` (s of robot time):
+/// every event where the bodies touch (not near misses) from the moment
+/// they first touch (`t_contact`, else `t`) to `t_exit`, both ends
+/// included, or to `run_end` when the stretch lasts to the end of the run.
+/// What the 3D view tints during playback. The events are in time order,
+/// so the walk stops at the first one that begins later: its cost follows
+/// the events, never the meshes.
+#[must_use]
+pub fn active_at(events: &[CollisionEvent], play_t: f64, run_end: f64) -> Vec<&CollisionEvent> {
+    let mut out = Vec::new();
+    for e in events {
+        if e.t > play_t {
+            break;
+        }
+        if !e.contact {
+            continue;
+        }
+        let from = e.t_contact.unwrap_or(e.t);
+        let to = e.t_exit.unwrap_or(run_end);
+        if from <= play_t && play_t <= to {
+            out.push(e);
+        }
+    }
+    out
+}
+
+mod live;
+pub use live::LiveCheck;
+
 impl AppState {
     /// Replace the collision settings as one undo step labelled `label`.
     /// Returns false (and records nothing) when they are already so.
@@ -1378,15 +1425,19 @@ mod tests {
     #[test]
     fn report_cleared_with_the_run() {
         let mut app = AppAutomation::new(demo_with_tool());
-        engine(&mut app, "simulate");
+        engine(&mut app, "simulate collisions=false");
         let first = app.last_sim.as_ref().unwrap().run_id();
         let report = check_last_run(&app, &CollisionOptions::default(), None).unwrap();
         assert_eq!(report.run, Some(first));
         app.collisions = Some(report);
-        // A new run: the check of the old one goes.
-        engine(&mut app, "simulate");
+        // A new run (not checked by itself): the check of the old one goes.
+        engine(&mut app, "simulate collisions=false");
         assert!(app.collisions.is_none());
         assert_ne!(app.last_sim.as_ref().unwrap().run_id(), first);
+        // A run checked by itself (the default) holds its own check.
+        engine(&mut app, "simulate");
+        let run = app.last_sim.as_ref().unwrap().run_id();
+        assert_eq!(app.collisions.as_ref().unwrap().run, Some(run));
         // So does a new station.
         app.collisions = Some(CollisionReport::default());
         engine(&mut app, "station.new");
@@ -1394,6 +1445,79 @@ mod tests {
         // A trial copy never carries one.
         app.collisions = Some(CollisionReport::default());
         assert!(app.trial_copy().collisions.is_none());
+    }
+
+    /// An event of a check, for `active_at`: a stretch from `t` (first
+    /// touch at `t_contact`) to `t_exit`.
+    fn event(
+        name: &str,
+        t: f64,
+        t_contact: Option<f64>,
+        t_exit: Option<f64>,
+        contact: bool,
+    ) -> CollisionEvent {
+        CollisionEvent {
+            t,
+            t_contact,
+            t_exit,
+            a: "tTool".to_owned(),
+            b: name.to_owned(),
+            a_key: BodyKey::Tool,
+            b_key: BodyKey::Object(1),
+            a_id: None,
+            b_id: Some(ObjectId(1)),
+            point: DVec3::ZERO,
+            contact,
+            min_distance: 0.0,
+            starts_in_contact: false,
+            approximate: false,
+        }
+    }
+
+    #[test]
+    fn active_at_lists_bodies_in_contact_at_play_t() {
+        // In time order, as a report keeps them: a closed stretch, a near
+        // miss, a stretch whose first touch comes after its start (with a
+        // clearance), and one that lasts to the end of the run (open).
+        let events = [
+            event("Closed", 1.0, None, Some(2.0), true),
+            event("Near", 2.5, None, Some(3.0), false),
+            event("Late", 3.0, Some(3.5), Some(4.0), true),
+            event("Open", 5.0, None, None, true),
+        ];
+        let names = |t: f64| -> Vec<String> {
+            active_at(&events, t, 6.0)
+                .iter()
+                .map(|e| e.b.clone())
+                .collect()
+        };
+        assert!(names(0.5).is_empty(), "before every stretch");
+        // Both ends of a closed stretch belong to it.
+        assert_eq!(names(1.0), ["Closed"]);
+        assert_eq!(names(1.5), ["Closed"]);
+        assert_eq!(names(2.0), ["Closed"]);
+        assert!(names(2.0 + 1e-9).is_empty(), "just after its exit");
+        // A near miss is not a contact: never tinted.
+        assert!(names(2.75).is_empty());
+        // From the first touch, not from the stretch's start.
+        assert!(names(3.25).is_empty());
+        assert_eq!(names(3.5), ["Late"]);
+        assert_eq!(names(4.0), ["Late"]);
+        // An open stretch lasts to the end of the run, not beyond.
+        assert_eq!(names(5.0), ["Open"]);
+        assert_eq!(names(6.0), ["Open"]);
+        assert!(names(6.5).is_empty());
+        // Two at once.
+        let overlap = [
+            event("A", 1.0, None, Some(3.0), true),
+            event("B", 2.0, None, None, true),
+        ];
+        let both: Vec<&str> = active_at(&overlap, 2.5, 4.0)
+            .iter()
+            .map(|e| e.b.as_str())
+            .collect();
+        assert_eq!(both, ["A", "B"]);
+        assert!(active_at(&[], 1.0, 2.0).is_empty());
     }
 
     #[test]

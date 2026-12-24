@@ -151,6 +151,74 @@ pub(super) fn check(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
     Ok(finish_check(ctx.app, done))
 }
 
+/// Whether a `simulate` call asks for the collision check after a station
+/// run (`collisions=`, true unless it says false). The window reads it
+/// before its own run, which it checks in the background afterwards.
+///
+/// # Errors
+/// A `collisions=` that is not true or false.
+pub(crate) fn check_after_run(call: &Call) -> Result<bool, ApiError> {
+    Args { call }.flag_or("collisions", true)
+}
+
+/// The collision check that follows a station run made by the engine's
+/// `simulate` (decision D24: every station run is checked), as
+/// `collision.check` makes it: the station's clearance, the default tip
+/// clearance, every pair; the report is kept with the run. Returns what to
+/// add to `simulate`'s message. An opened backup's run is not checked by
+/// itself (the user runs `collision.check`); `asked` says `collisions=` was
+/// given, and then the message says so.
+pub(super) fn after_station_run(app: &mut AppAutomation, wanted: bool, asked: bool) -> String {
+    if app.state.cell.is_some() {
+        return if wanted && asked {
+            "; an opened backup's run is not checked for collisions by itself: run collision.check"
+                .to_owned()
+        } else {
+            String::new()
+        };
+    }
+    if !wanted {
+        return String::new();
+    }
+    let opts = CollisionOptions::from_settings(&app.state.collision);
+    match CollisionJob::for_last_run(app, &opts) {
+        Ok(job) => {
+            let done = finish_check(app, CheckDone::Run(job.check(None)));
+            format!("; {}", done.message)
+        }
+        Err(e) => format!("; no collision check: {e}"),
+    }
+}
+
+/// `collision.live [on=true|false]`: the window's live highlight (a per-user
+/// setting); with nothing, whether it is on.
+pub(super) fn live(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let settings = ctx.settings.as_deref_mut().ok_or_else(|| {
+        ApiError::new(
+            "collision.live switches the window's live highlight, and there is no window here: \
+             check where the robot stands with collision.check what=pose",
+        )
+    })?;
+    let said = |on: bool| {
+        if on {
+            "live collision highlight on: bodies in contact are tinted while you jog the robot \
+             and while a run plays"
+        } else {
+            "live collision highlight off"
+        }
+    };
+    if a.text("on").is_none() {
+        return Ok(Outcome::say(said(settings.collision_live())));
+    }
+    let on = a.flag_or("on", true)?;
+    let message = match settings.set_collision_live(on) {
+        Ok(()) => said(on).to_owned(),
+        // On for this session all the same.
+        Err(e) => format!("{} (not saved: {e})", said(on)),
+    };
+    Ok(Outcome::say(message))
+}
+
 /// Where, as the rows write it.
 fn at(point: glam::DVec3) -> String {
     show(point)
@@ -386,16 +454,6 @@ fn listing(app: &AppAutomation, default: &Matrix) -> Outcome {
     }
 }
 
-/// Pairs that are never checked, whatever the matrix says.
-fn never_checked(x: BodyKey, y: BodyKey) -> bool {
-    x == y
-        || (matches!(x, BodyKey::Object(_)) && matches!(y, BodyKey::Object(_)))
-        || matches!(
-            (x, y),
-            (BodyKey::Link(0), BodyKey::Object(_)) | (BodyKey::Object(_), BodyKey::Link(0))
-        )
-}
-
 /// The pairs `a` x `b` name (`b` none: every pair within `a`), each once,
 /// ordered; and how many were left out because they are never checked.
 fn pairs(a: &[BodyKey], b: Option<&[BodyKey]>) -> (Vec<(BodyKey, BodyKey)>, usize) {
@@ -403,7 +461,7 @@ fn pairs(a: &[BodyKey], b: Option<&[BodyKey]>) -> (Vec<(BodyKey, BodyKey)>, usiz
     let mut skipped = BTreeSet::new();
     let mut take = |x: BodyKey, y: BodyKey| {
         let key = (x.min(y), x.max(y));
-        if never_checked(x, y) {
+        if collision::never_checked(x, y) {
             skipped.insert(key);
         } else {
             set.insert(key);

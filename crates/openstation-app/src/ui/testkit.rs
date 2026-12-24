@@ -503,6 +503,42 @@ impl Headless {
         &self.app.status
     }
 
+    /// Open the collision matrix editor, as Simulation ▸ Collision matrix
+    /// does (it shows from the next frame).
+    pub fn open_collision_matrix(&mut self) {
+        self.app.open_collision_matrix();
+    }
+
+    /// The middle of the box of the pair `a`, `b` (either order) in the
+    /// collision matrix editor as the last frame drew it; `None` when the
+    /// editor is closed or the pair has no box (never checked).
+    #[must_use]
+    pub fn collision_matrix_cell(
+        &self,
+        a: kine::collide::BodyKey,
+        b: kine::collide::BodyKey,
+    ) -> Option<egui::Pos2> {
+        self.app.collision_matrix_cell(a, b)
+    }
+
+    /// How many times the live collision highlight built its scene.
+    #[must_use]
+    pub fn live_scene_builds(&self) -> u64 {
+        self.app.coll.live.scene_builds()
+    }
+
+    /// The Controller tab's event log, oldest first: each line's text and
+    /// whether it is a warning.
+    #[must_use]
+    pub fn event_log(&self) -> Vec<(String, bool)> {
+        self.app
+            .vc
+            .events
+            .iter()
+            .map(|e| (e.text.clone(), e.warn))
+            .collect()
+    }
+
     /// Several things have the focus together (the multi-selection:
     /// Properties, menus and the Move window act on all of them).
     #[must_use]

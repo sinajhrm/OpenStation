@@ -30,6 +30,7 @@ mod cell;
 mod clip;
 mod closest;
 mod code;
+mod collmatrix;
 mod console;
 mod context;
 mod controller;
@@ -416,6 +417,9 @@ pub struct OpenStationApp {
     /// The Developer section: its Preferences and the install card
     /// (M8-4a1).
     ext: ext::ExtUi,
+    /// The collision check in the window: the matrix editor, the contact
+    /// highlight, the live highlight, the check after each station run.
+    coll: collmatrix::CollisionUi,
 }
 
 /// How the app starts: the command-line flags (`main.rs` documents them).
@@ -705,6 +709,7 @@ impl OpenStationApp {
             perf_pointer: false,
             last_ui_ms: 0.0,
             ext: ext::ExtUi::default(),
+            coll: collmatrix::CollisionUi::default(),
         };
         if app.smoke == SmokeMode::PerfCheck {
             app.perf_check = Some(perfrun::PerfCheck::new(perf_check.unwrap_or_default()));
@@ -834,7 +839,7 @@ impl OpenStationApp {
             app.run_calls(calls);
         }
         if demo_menu.as_deref() == Some("collisions") {
-            app.check_collisions();
+            app.demo_collisions();
         }
         // The unsaved-work question, the recovery offer, and a copy and
         // paste of the demo plate, for verification screenshots.
@@ -1460,8 +1465,17 @@ impl OpenStationApp {
     }
 
     /// Build + run the station program on the virtual controller and keep
-    /// the outcome for the panel, the probes and playback.
+    /// the outcome for the panel, the probes and playback; its collision
+    /// check follows (D24).
     fn run_simulation(&mut self) {
+        self.run_station_simulation(true);
+    }
+
+    /// [`Self::run_simulation`]; `check` says whether the collision check
+    /// follows this run (`simulate collisions=false` says no). The choice
+    /// travels with the run, so another run finishing first does not take
+    /// it.
+    fn run_station_simulation(&mut self, check: bool) {
         self.build_failure = None;
         crate::diag::log_run_start("main");
         // Verification runs simulate at once (the screenshot shows it).
@@ -1481,7 +1495,7 @@ impl OpenStationApp {
                     None => Err(program::SimError::Program(program::ProgramError::NoRobot)),
                 }
             };
-            self.finish_simulation(result);
+            self.finish_simulation(result, check);
             return;
         }
         // The RAPID is written here (quick); building and running it go to
@@ -1508,7 +1522,7 @@ impl OpenStationApp {
         let (model, base, joints, source, robotware, io) = match prepared {
             Ok(p) => p,
             Err(e) => {
-                self.finish_simulation(Err(e));
+                self.finish_simulation(Err(e), check);
                 return;
             }
         };
@@ -1554,16 +1568,21 @@ impl OpenStationApp {
                     app.status =
                         crate::i18n::tw(crate::i18n::WorkText::StatusSimCancelled).to_owned();
                 } else {
-                    app.finish_simulation(result);
+                    app.finish_simulation(result, check);
                 }
             })
         });
     }
 
-    /// A station run finished (or could not start).
-    fn finish_simulation(&mut self, result: Result<program::Simulation, program::SimError>) {
+    /// A station run finished (or could not start); `check`: its collision
+    /// check follows.
+    fn finish_simulation(
+        &mut self,
+        result: Result<program::Simulation, program::SimError>,
+        check: bool,
+    ) {
         match result {
-            Ok(sim) => self.accept_simulation(sim, fill_run_label("main")),
+            Ok(sim) => self.accept_station_run(sim, fill_run_label("main"), check),
             Err(e) => {
                 self.status = tr(Text::StatusSimBuildFailed).replacen("{}", &e.to_string(), 1);
                 if let program::SimError::Build(b) = e {
@@ -1578,6 +1597,11 @@ impl OpenStationApp {
     /// Keep a finished run for the panel, the probes, playback and the
     /// viewport's TCP trace.
     fn accept_simulation(&mut self, sim: program::Simulation, label: String) {
+        self.accept_station_run(sim, label, true);
+    }
+
+    /// [`Self::accept_simulation`]; `check`: the collision check follows.
+    fn accept_station_run(&mut self, sim: program::Simulation, label: String, check: bool) {
         self.status = match &sim.report.error {
             None => {
                 tr(Text::StatusSimOk).replacen("{}", &format!("{:.2}", sim.report.cycle_time_s), 1)
@@ -1586,6 +1610,9 @@ impl OpenStationApp {
         };
         let rate = self.automation.playback.rate;
         self.install_run(label, sim, None, rate, true);
+        // Every station run is checked for collisions, in the background
+        // (D24), unless this one was asked for without.
+        self.check_after_station_run(check);
     }
 
     /// Drive the robot to the run's joints at the playback time, as
@@ -1740,6 +1767,9 @@ impl OpenStationApp {
             let _t = crate::perf::span("vp.scene_radius");
             self.state().update_scene_radius();
         }
+        // Bodies in contact: which ones (the frame tints them and marks the
+        // contact).
+        self.collision_contacts();
         if !self.renderer_ok {
             ui.painter().text(
                 rect.center(),
@@ -1748,6 +1778,8 @@ impl OpenStationApp {
                 egui::FontId::proportional(16.0),
                 ui.visuals().error_fg_color,
             );
+            // Their labels need no renderer.
+            self.collision_labels(ui, rect, vp);
             return;
         }
         // egui redoes a pass when a widget needs a sizing pass (a Grid's
@@ -1792,6 +1824,8 @@ impl OpenStationApp {
         self.mcp_overlay(ui, rect, vp);
         self.marquee_overlay(ui, rect, vp);
         self.pivot_overlay(ui, rect, vp);
+        // Over the scene: the labels of the bodies in contact.
+        self.collision_labels(ui, rect, vp);
         self.axis_triad(ui, rect);
         self.tool_hint(ui, rect);
         if self.snap_preview.is_none() && self.marquee.is_none() {
@@ -2059,10 +2093,14 @@ impl OpenStationApp {
         let preview = state.transform_preview();
         let focus = self.focus;
         let hovered = self.hover.as_ref().map(|h| h.what);
+        // Bodies in contact (the collision check during playback, the live
+        // highlight): a handful at most.
+        let contacts = &self.coll.contacts;
 
         for obj in state.station.objects() {
             let selected =
                 state.selected == Some(obj.id) || state.selection.objects.contains(&obj.id);
+            let in_contact = contacts.iter().any(|c| c.ids.contains(&Some(obj.id)));
             // Under the pointer (the selection is not also "hovered").
             let hover = !selected && hovered == Some(Focus::Object(obj.id));
             // Edges: the selection outlined bold (a CAD part's real edges,
@@ -2110,6 +2148,13 @@ impl OpenStationApp {
                 ObjectDraw::Mesh { mode, opacity, .. } => (mode, opacity),
             };
             let Rgba([r, g, b, _]) = obj.display.color;
+            // In contact: toward the collision colour first, then the
+            // selected and hover tints over it.
+            let [r, g, b] = if in_contact {
+                crate::look::collision_tint([r, g, b])
+            } else {
+                [r, g, b]
+            };
             // Selected: toward orange; under the pointer: toward light blue.
             let tint = |c: f32, toward: f32, hot: f32| {
                 if selected {
@@ -2167,6 +2212,17 @@ impl OpenStationApp {
                 depth: (world.translation - eye).length(),
                 edges,
             });
+        }
+
+        // A cross where each pair in contact touches.
+        for c in contacts {
+            cell::push_cross(
+                &mut lines,
+                c.point,
+                30.0,
+                crate::look::color(Role::Collision),
+                Pen::Selected,
+            );
         }
 
         // Station targets; focused or multi-selected ones stand out.
@@ -2760,6 +2816,7 @@ impl eframe::App for OpenStationApp {
             self.poll_cell_job(&ctx);
             self.poll_tasks(&ctx);
             self.tick_playback(&ctx);
+            self.collision_tick(&ctx);
             // Before the shortcuts: Esc while renaming in place ends only that.
             self.inline_rename_tick(&ctx);
             self.handle_shortcuts(&ctx);
@@ -2811,6 +2868,7 @@ impl eframe::App for OpenStationApp {
             self.render_undocked_windows(&ctx);
             self.log_status(&ctx);
             self.windows(&ctx);
+            self.collision_matrix_window(&ctx);
             self.new_station_window(&ctx);
             self.programming_windows(&ctx);
             self.duplicate_window(&ctx);

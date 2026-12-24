@@ -1,6 +1,8 @@
 //! The Simulation tab's station panel, the collision check's card (also in
-//! an opened backup's Run tab) and saving the 3D view as an image
-//! (measuring: `measurewin`).
+//! an opened backup's Run tab) with the check that follows every station
+//! run and its lines in the event log, and saving the 3D view as an image
+//! (measuring: `measurewin`; the matrix editor and the highlight:
+//! `collmatrix`).
 
 use super::OpenStationApp;
 use super::kit;
@@ -102,6 +104,8 @@ impl OpenStationApp {
     /// and in an opened backup's Run tab.
     pub(super) fn collision_card(&mut self, ui: &mut egui::Ui) {
         let mut collide = false;
+        let mut open_matrix = false;
+        let mut live: Option<bool> = None;
         let mut go: Option<f64> = None;
         let backup = self.automation.state.cell.is_some();
         let running = self.tasks.running(tw(W::CollisionTask));
@@ -129,6 +133,25 @@ impl OpenStationApp {
             if running {
                 ui.label(egui::RichText::new(tw(W::CollisionChecking)).weak());
             }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.automation.state.robot.is_some(),
+                        egui::Button::new(tw(W::BtnCollisionMatrix)),
+                    )
+                    .on_hover_text(tw(W::BtnCollisionMatrixTip))
+                    .clicked()
+                {
+                    open_matrix = true;
+                }
+                let was = self.settings.collision_live();
+                let mut on = was;
+                ui.checkbox(&mut on, tw(W::CollisionLive))
+                    .on_hover_text(tw(W::CollisionLiveTip));
+                if on != was {
+                    live = Some(on);
+                }
+            });
             let Some(r) = self
                 .automation
                 .collisions
@@ -172,6 +195,14 @@ impl OpenStationApp {
         });
         if collide {
             self.check_collisions();
+        }
+        if open_matrix {
+            self.open_collision_matrix();
+        }
+        if let Some(on) = live {
+            let _ = self.run_call(
+                &Call::new("collision.live").with("on", if on { "true" } else { "false" }),
+            );
         }
         // Show: that moment, as the slider gives it (`playback.seek`).
         if let Some(t) = go {
@@ -225,26 +256,50 @@ impl OpenStationApp {
         call: &Call,
         then: CheckThen,
     ) -> Result<Outcome, ApiError> {
+        self.start_collision_check(call, then, false)
+    }
+
+    /// [`Self::collision_check_then`]; `auto` for the check that follows a
+    /// station run by itself: the run's sentence stays in the status bar
+    /// and the panels stay where they are unless the check finds a
+    /// collision, and a check that cannot start says nothing (the card's
+    /// button is there). The log gets the call's lines either way.
+    fn start_collision_check(
+        &mut self,
+        call: &Call,
+        then: CheckThen,
+        auto: bool,
+    ) -> Result<Outcome, ApiError> {
         crate::api::log_call(call);
+        let status = self.status.clone();
         match self.plan_collision_check(call) {
             Ok(job) => {
                 let result = Ok(Outcome::say(tw(W::CollisionChecking)));
                 self.after_call(call, &result);
-                if job.is_run() {
+                if job.is_run() && !auto {
                     self.show_collision_card();
                 }
                 let logged = call.clone();
                 self.spawn_task(tw(W::CollisionTask).to_owned(), false, move |progress| {
                     let done = job.run(Some(&progress));
                     Box::new(move |app: &mut OpenStationApp| {
-                        let r = app.finish_collisions(done);
+                        let r = app.finish_collisions(done, auto);
                         if let Err(e) = &r {
                             crate::api::log_failure(&logged, e);
                         }
                         then(app, r);
                     })
                 });
+                if auto {
+                    self.status = status;
+                }
                 result
+            }
+            Err(e) if auto => {
+                // Nothing is said in the window; the log keeps the failure.
+                crate::api::log_failure(call, &e);
+                then(self, Err(e.clone()));
+                Err(e)
             }
             Err(e) => {
                 crate::api::log_failure(call, &e);
@@ -254,6 +309,100 @@ impl OpenStationApp {
                 result
             }
         }
+    }
+
+    /// A station run has finished: its collision check starts in the
+    /// background (D24) on the next frame (after the run's own command in
+    /// the Command line, and once a check still running has ended), unless
+    /// `check` is false (the run was asked for with `simulate
+    /// collisions=false`). An opened backup's runs are checked with the
+    /// card's button (`collision.check`).
+    pub(super) fn check_after_station_run(&mut self, check: bool) {
+        if !check || self.automation.state.cell.is_some() {
+            return;
+        }
+        self.coll.auto_pending = true;
+    }
+
+    /// A station's `simulate` that the window leaves to the engine (an AI
+    /// client's, which gets the run's result): the engine's run with
+    /// `collisions=false`, so its collision check never runs inside the
+    /// call on the window's thread. Returns the run's outcome and whether
+    /// the check is to follow (asked for, and the run is there): the caller
+    /// starts it in the background. (A station has one entry, main: the
+    /// engine refuses another before it runs anything.)
+    pub(super) fn engine_station_run(&mut self, call: &Call) -> (Result<Outcome, ApiError>, bool) {
+        let check = match crate::api::collision_check_after_run(call) {
+            Ok(check) => check,
+            Err(e) => return (Err(e), false),
+        };
+        // The last value of an argument wins.
+        let quiet = call.clone().with("collisions", "false");
+        let mut ctx = crate::api::Ctx {
+            app: &mut self.automation,
+            settings: Some(&mut self.settings),
+        };
+        let result = crate::api::run(&mut ctx, &quiet);
+        let check = check
+            && result.is_ok()
+            && self.automation.state.cell.is_none()
+            && self.automation.last_sim.is_some();
+        (result, check)
+    }
+
+    /// The automatic check of the station's last run: `collision.check`,
+    /// as the button runs it.
+    pub(super) fn start_auto_check(&mut self) {
+        if self.automation.state.cell.is_some() || self.automation.last_sim.is_none() {
+            return;
+        }
+        let _ =
+            self.start_collision_check(&Call::new("collision.check"), Box::new(|_, _| {}), true);
+    }
+
+    /// The verification scene `--demo-menu collisions`: the default tool
+    /// on the demo's robot, a 40 mm block made with `shape` where the
+    /// tool's body passes at the end of the demo's run, then the run (its
+    /// check follows by itself) and playback paused in the first contact:
+    /// the tool and the block tinted, the cross and the label.
+    pub(super) fn demo_collisions(&mut self) {
+        {
+            let crate::state::AppState { robot, station, .. } = &mut self.automation.state;
+            if let Some(r) = robot.as_mut() {
+                let _ = r.set_tool(station, Some(crate::robot::ToolDef::default()));
+            }
+        }
+        let state = &self.automation.state;
+        let Some(robot) = state.robot.as_ref() else {
+            return;
+        };
+        let Ok(sim) = crate::program::simulate(&state.station, robot, &state.program) else {
+            return;
+        };
+        let Some(last) = sim.report.trajectory.last().map(|s| s.joints) else {
+            return;
+        };
+        let Some(base) = state.station.world_pose(robot.base) else {
+            return;
+        };
+        let centre = base
+            .compose(kine::fk::flange_pose(&robot.model, &last))
+            .transform_point(glam::DVec3::new(0.0, 0.0, 150.0));
+        let corner = centre - glam::DVec3::splat(20.0);
+        let made = self.run_call(
+            &Call::new("shape")
+                .with("kind", "box")
+                .with("size", "40,40,40")
+                .with("at", format!("{},{},{}", corner.x, corner.y, corner.z)),
+        );
+        if let Some(name) = made
+            .ok()
+            .and_then(|o| o.message.strip_prefix("created ").map(str::to_owned))
+        {
+            let _ = self.run_call(&Call::new("rename").with("name", name).with("to", "Clamp"));
+        }
+        self.coll.demo_seek = true;
+        self.run_simulation();
     }
 
     fn plan_collision_check(&mut self, call: &Call) -> Result<CollisionCheckJob, ApiError> {
@@ -275,16 +424,26 @@ impl OpenStationApp {
     }
 
     /// A collision check is done: a run's report is kept when its run is
-    /// still the one shown (else the check is stale and says so), and the
-    /// Command line gets what the command found.
-    fn finish_collisions(&mut self, done: CollisionCheckDone) -> Result<Outcome, ApiError> {
+    /// still the one shown (else the check is stale and says so), each of
+    /// its events goes to the event log, and the Command line gets what the
+    /// command found. `auto`: the check that followed a station run by
+    /// itself (see [`Self::start_collision_check`]).
+    fn finish_collisions(
+        &mut self,
+        done: CollisionCheckDone,
+        auto: bool,
+    ) -> Result<Outcome, ApiError> {
+        let mut found = false;
         let status = match &done {
             CollisionCheckDone::Run(report) => {
                 let shown = self.automation.last_sim.as_ref().map(Simulation::run_id);
                 if report.run != shown {
-                    self.status = tw(W::CollisionStale).to_owned();
+                    if !auto {
+                        self.status = tw(W::CollisionStale).to_owned();
+                    }
                     return Err(ApiError::new(tw(W::CollisionStale)));
                 }
+                found = !report.events.is_empty();
                 let secs = format!("{:.2}", report.elapsed_s);
                 Some(if report.stopped {
                     tw(W::CollisionStopped).to_owned()
@@ -300,13 +459,54 @@ impl OpenStationApp {
             CollisionCheckDone::Pose(..) => None,
         };
         let run = status.is_some();
+        if let CollisionCheckDone::Run(report) = &done {
+            self.log_collision_events(report);
+        }
         let outcome = crate::api::collision_finish(&mut self.automation, done);
         self.console_report(&outcome.message, &outcome.rows);
-        self.status = status.unwrap_or_else(|| outcome.message.clone());
-        if run {
-            self.show_collision_card();
+        if run && !outcome.message.is_empty() {
+            let ctx = self.egui.clone();
+            self.log_line(
+                &ctx,
+                &fill(tw(W::CollisionLogSummary), &[&outcome.message]),
+                found,
+            );
+        }
+        // The automatic check keeps the run's sentence unless it found
+        // something.
+        if !auto || found {
+            self.status = status.unwrap_or_else(|| outcome.message.clone());
+            if run {
+                self.show_collision_card();
+            }
+        }
+        // The event log has the run's summary already: the status line is
+        // not logged a second time.
+        if run && (!auto || found) {
+            self.vc.last_status.clone_from(&self.status);
+        }
+        if run && std::mem::take(&mut self.coll.demo_seek) {
+            self.show_first_contact();
         }
         Ok(outcome)
+    }
+
+    /// One warning line in the Controller tab's event log per event of a
+    /// run's check: "Collision at 12.340 s: IRB4600_link3 - Fence", a near
+    /// miss with its distance.
+    fn log_collision_events(&mut self, report: &crate::collision::CollisionReport) {
+        let ctx = self.egui.clone();
+        for e in &report.events {
+            let line = if e.contact {
+                let t = format!("{:.3}", e.t_contact.unwrap_or(e.t));
+                fill(tw(W::CollisionLogContact), &[&t, &e.a, &e.b])
+            } else {
+                let t = format!("{:.3}", e.t);
+                let d = format!("{:.1}", e.min_distance);
+                fill(tw(W::CollisionLogNear), &[&d, &t, &e.a, &e.b])
+            };
+            self.log_line(&ctx, &line, true);
+        }
     }
 
     /// Save the 3D view as a PNG where the user chooses (a Save dialog,

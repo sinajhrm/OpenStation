@@ -1099,8 +1099,15 @@ pub(super) static SPECS: &[Spec] = &[
     },
     Spec {
         name: "simulate",
-        summary: "Run the program on the virtual controller (a window plays it back)",
-        params: &[opt("entry", Kind::Text, "the routine to run (main)")],
+        summary: "Run the program on the virtual controller (a window plays it back); a station's run is then checked for collisions",
+        params: &[
+            opt("entry", Kind::Text, "the routine to run (main)"),
+            opt(
+                "collisions",
+                Kind::Bool,
+                "check a station's run for collisions afterwards (default true; an opened backup's run: collision.check)",
+            ),
+        ],
         edits: false,
         // It runs the program on the virtual controller and keeps the run
         // for playback; the saved station does not change.
@@ -2192,6 +2199,16 @@ pub(super) static SPECS: &[Spec] = &[
         // step: the stricter kind.
         kind: CmdKind::Edit,
         run: super::collisioncmds::matrix,
+    },
+    Spec {
+        name: "collision.live",
+        summary: "The window's live collision highlight: bodies in contact are tinted while you jog the robot and while a run plays (a preference); with nothing, whether it is on",
+        params: &[opt("on", Kind::Bool, "true switches it on, false off")],
+        edits: false,
+        // A per-user preference of the window, kept with the settings; it
+        // changes nothing of the station.
+        kind: CmdKind::Setting,
+        run: super::collisioncmds::live,
     },
     // ---- The Developer section and the managed Python (M8-4a1; never
     // offered to AI clients: they change preferences or download programs).
@@ -4254,6 +4271,8 @@ fn program_check(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
 }
 
 fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    // Read before the run, so a bad value runs nothing.
+    let collisions = a.flag_or("collisions", true)?;
     let request = automation_api::SimulationRequest {
         entry: a.text("entry").unwrap_or("main").to_owned(),
         timeout_s: 3600.0,
@@ -4262,8 +4281,14 @@ fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         .app
         .simulate(&request)
         .map_err(|e| ApiError::new(e.to_string()))?;
+    // A station's run is checked for collisions at once (D24).
+    let checked = super::collisioncmds::after_station_run(
+        ctx.app,
+        collisions,
+        a.text("collisions").is_some(),
+    );
     Ok(Outcome::say(format!(
-        "ran {}: {:.1} s of robot time",
+        "ran {}: {:.1} s of robot time{checked}",
         request.entry, report.cycle_time_s
     )))
 }

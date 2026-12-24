@@ -796,12 +796,44 @@ pub(super) fn wobj_menu(
     act
 }
 
-/// Everything a part can do.
+/// The collision check's entries for several bodies (`bodies`, a body list
+/// of `collision.matrix`): ignore or check every pair among them, one
+/// step. Pairs the check never looks at (two parts, the base and a part)
+/// are left out by the command, which says so.
+pub(super) fn collision_entries(ui: &mut egui::Ui, bodies: &str) -> Option<MenuAct> {
+    let mut act = None;
+    for (label, on) in [
+        (tw(W::MenuCollisionsIgnore), "false"),
+        (tw(W::MenuCollisionsCheck), "true"),
+    ] {
+        if ui
+            .button(label)
+            .on_hover_text(tw(W::MenuCollisionsTip))
+            .clicked()
+        {
+            act = Some(collision_call(bodies, on == "true"));
+        }
+    }
+    act
+}
+
+/// `collision.matrix a=<bodies> on=…`: every pair among the bodies.
+pub(super) fn collision_call(bodies: &str, on: bool) -> MenuAct {
+    MenuAct::Call(
+        Call::new("collision.matrix")
+            .with("a", bodies)
+            .with("on", if on { "true" } else { "false" }),
+    )
+}
+
+/// Everything a part can do. `bodies`: with several selected, the body
+/// list the collision entries act on.
 pub(super) fn part_menu(
     ui: &mut egui::Ui,
     keys: &[SelKey],
     names: &[String],
     id: ObjectId,
+    bodies: Option<&str>,
 ) -> Option<MenuAct> {
     let mut act = None;
     let several = names.len() > 1;
@@ -823,6 +855,12 @@ pub(super) fn part_menu(
     }
     if ui.button(tw(W::PathFromEdgesMenu)).clicked() {
         act = Some(MenuAct::Edges);
+    }
+    if let Some(list) = bodies {
+        ui.separator();
+        if let Some(a) = collision_entries(ui, list) {
+            act = Some(a);
+        }
     }
     ui.separator();
     if ui.button(tw(W::BtnExportGeometry)).clicked() {
@@ -1110,13 +1148,33 @@ impl OpenStationApp {
                         _ => None,
                     })
                     .collect();
+                // Several bodies: the collision entries act on every pair
+                // among them.
+                let ids: Vec<ObjectId> = keys
+                    .iter()
+                    .filter_map(|k| match k {
+                        SelKey::Object(x) => Some(*x),
+                        _ => None,
+                    })
+                    .collect();
+                let bodies = (ids.len() > 1).then(|| crate::api::object_list(state, &ids));
                 match o.kind {
                     station_model::scene::ObjectKind::WorkObject if keys.len() == 1 => {
                         wobj_menu(ui, Some(first), Some(id), &o.name)
                     }
                     station_model::scene::ObjectKind::Part
                     | station_model::scene::ObjectKind::Fixture
-                    | station_model::scene::ObjectKind::Obstacle => part_menu(ui, keys, &names, id),
+                    | station_model::scene::ObjectKind::Obstacle => {
+                        part_menu(ui, keys, &names, id, bodies.as_deref())
+                    }
+                    station_model::scene::ObjectKind::Robot
+                    | station_model::scene::ObjectKind::RobotLink
+                    | station_model::scene::ObjectKind::Tool
+                        if bodies.is_some() =>
+                    {
+                        heading(ui, &fill(tw(W::MenuForBodies), &[&names.len()]));
+                        collision_entries(ui, bodies.as_deref().unwrap_or_default())
+                    }
                     _ => return None,
                 }
             }

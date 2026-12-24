@@ -142,9 +142,21 @@ impl OpenStationApp {
                     .get("entry")
                     .is_none_or(|e| e.eq_ignore_ascii_case("main")) =>
             {
-                let ctx = self.egui.clone();
-                self.run_command(&ctx, Command::Simulate);
-                Ok(Outcome::say(self.status.clone()))
+                // The window's own run; a station's run is then checked for
+                // collisions in the background unless `collisions=false`
+                // (an opened backup's runs are not checked by themselves).
+                match crate::api::collision_check_after_run(call) {
+                    Ok(check) => {
+                        if self.automation.state.cell.is_none() {
+                            self.run_station_simulation(check);
+                        } else {
+                            let ctx = self.egui.clone();
+                            self.run_command(&ctx, Command::Simulate);
+                        }
+                        Ok(Outcome::say(self.status.clone()))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             _ => {
                 let mut ctx = Ctx {

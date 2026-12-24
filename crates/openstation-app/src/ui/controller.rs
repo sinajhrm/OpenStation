@@ -140,6 +140,31 @@ impl OpenStationApp {
         }
     }
 
+    /// Write one line into the event log (a warning when `warn`), as a
+    /// status line goes there: what a collision check found, event by event.
+    /// The run's log keeps it as it keeps a status line (the same target:
+    /// redacted, and left out of a diagnostics bundle without names, since
+    /// it names bodies).
+    pub(super) fn log_line(&mut self, ctx: &egui::Context, text: &str, warn: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if warn {
+            log::warn!(target: "status", "{text}");
+        } else {
+            log::info!(target: "status", "{text}");
+        }
+        let at_s = ctx.input(|i| i.time);
+        self.vc.events.push(VcEvent {
+            at_s,
+            warn,
+            text: text.to_owned(),
+        });
+        if self.vc.events.len() > 500 {
+            self.vc.events.remove(0);
+        }
+    }
+
     /// The routines a Start can run from.
     fn pp_choices(&self) -> Vec<String> {
         let state = &self.automation.state;

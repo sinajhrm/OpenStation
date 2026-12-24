@@ -4,7 +4,9 @@
 //! written into a temporary folder), with the expected contact time
 //! computed by an oracle in this file (plane geometry of a rotation about
 //! axis 1), never copied from a run. The same commands through a script
-//! (`--exec`), the program itself and the MCP tool layer.
+//! (`--exec`), the program itself and the MCP tool layer. The check that
+//! follows every station run (`simulate collisions=`), the live
+//! highlight's setting (`collision.live`) and its kept scene.
 //!
 //! Numbers: contact times are compared with the oracle within 1 ms and the
 //! contact point within 0.05 mm (the scenario's tolerances); nothing is
@@ -918,4 +920,195 @@ fn collision_commands_are_tools_of_the_mcp_layer() {
     let run_check = call(&mut auto, "collision_check", json!({}));
     assert!(run_check.contains(" positions ("), "{run_check}");
     assert!(auto.app.collisions.is_some());
+}
+
+/// SC-M3-02's station, made with engine commands: the IRB 4600 with the
+/// default tool, the Wall, and the path that turns axis 1 by 35 degrees
+/// into it (the tool reaches the wall on the way; the robot stands at the
+/// start).
+fn scenario_station(app: &mut AppAutomation) {
+    run(app, "station.new");
+    add_wall(app, DVec3::ZERO);
+    run(app, "path.new name=Turn");
+    run(app, START);
+    run(app, "path.teach path=Turn kind=j name=pTurnFrom zone=fine");
+    run(app, TURNED);
+    run(app, "path.teach path=Turn kind=j name=pTurnTo zone=fine");
+    run(app, START);
+}
+
+/// The station's run is checked for collisions by itself (decision D24):
+/// `simulate` fills the run's report and says what it found; with
+/// `collisions=false` it does not; an opened backup's run is not checked
+/// by itself.
+#[test]
+fn station_simulate_runs_the_collision_check() {
+    let mut app = AppAutomation::default();
+    scenario_station(&mut app);
+    // WHEN simulate: the run, then its check.
+    let out = run(&mut app, "simulate");
+    assert!(out.message.starts_with("ran main: "), "{}", out.message);
+    assert!(out.message.contains("; 1 collision in "), "{}", out.message);
+    let run_id = app.last_sim.as_ref().unwrap().run_id();
+    let report = app.collisions.clone().unwrap();
+    assert_eq!(report.run, Some(run_id));
+    assert_eq!(report.events.len(), 1, "{:?}", report.events);
+    assert_eq!(
+        (report.events[0].a.as_str(), report.events[0].b.as_str()),
+        ("tTool", "Wall")
+    );
+    // It is the check collision.check makes of that run (the same code on
+    // the same run in this test: the same events).
+    run(&mut app, "collision.check");
+    assert_eq!(app.collisions.as_ref().unwrap().events, report.events);
+    // WHEN simulate collisions=false: the run alone, nothing checked.
+    let out = run(&mut app, "simulate collisions=false");
+    assert!(!out.message.contains("collision"), "{}", out.message);
+    assert!(app.collisions.is_none());
+    assert_ne!(app.last_sim.as_ref().unwrap().run_id(), run_id);
+    // A value that is not true or false is refused before anything runs.
+    let before = app.last_sim.as_ref().unwrap().run_id();
+    let err = try_run(&mut app, "simulate collisions=maybe").unwrap_err();
+    assert!(err.message.contains("collisions=maybe"), "{err}");
+    assert_eq!(app.last_sim.as_ref().unwrap().run_id(), before);
+    // The station's clearance is the check's: near misses come too.
+    run(&mut app, "collision.matrix clearance=5");
+    run(&mut app, "simulate");
+    assert_eq!(app.collisions.as_ref().unwrap().clearance_mm, 5.0);
+
+    // An opened backup's run leaves the report empty; asked for, it says
+    // how to check.
+    let dir = scratch("simulate_checks");
+    let backup = dir.join("SampleCell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut cell = AppAutomation::default();
+    run(&mut cell, &format!("open path=\"{}\"", backup.display()));
+    let out = run(&mut cell, "simulate");
+    assert!(cell.collisions.is_none());
+    assert!(!out.message.contains("collision"), "{}", out.message);
+    let out = run(&mut cell, "simulate collisions=true");
+    assert!(cell.collisions.is_none());
+    assert!(
+        out.message.contains("run collision.check"),
+        "{}",
+        out.message
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `collision.live` is a per-user setting: kept in the settings' text and
+/// read back (on an in-memory settings value, as the smoke run keeps them:
+/// never the user's file), off in a file without the line, and refused
+/// without a window with the way to check a pose instead.
+#[test]
+fn collision_live_setting_round_trips() {
+    use openstation_app::settings::Settings;
+    let mut settings = Settings::in_memory();
+    assert!(!settings.collision_live());
+    let mut app = AppAutomation::default();
+    let live = |app: &mut AppAutomation, s: &mut Settings, line: &str| {
+        api::run(
+            &mut Ctx {
+                app,
+                settings: Some(s),
+            },
+            &Call::parse(line).unwrap(),
+        )
+    };
+    let on = live(&mut app, &mut settings, "collision.live on=true").unwrap();
+    assert!(
+        on.message.starts_with("live collision highlight on"),
+        "{}",
+        on.message
+    );
+    assert!(settings.collision_live());
+    let text = settings.to_text();
+    assert!(text.contains("collision_live = on"), "{text}");
+    assert!(Settings::parse(&text).collision_live());
+    // With nothing, it says whether it is on.
+    let asked = live(&mut app, &mut settings, "collision.live").unwrap();
+    assert_eq!(asked.message, on.message);
+    let off = live(&mut app, &mut settings, "collision.live on=false").unwrap();
+    assert_eq!(off.message, "live collision highlight off");
+    assert!(!Settings::parse(&settings.to_text()).collision_live());
+    // A settings file from before the switch loads with it off.
+    assert!(!Settings::parse("theme = light\nscale = 1.2\n").collision_live());
+    // A bad value changes nothing.
+    assert!(live(&mut app, &mut settings, "collision.live on=maybe").is_err());
+    assert!(!settings.collision_live());
+    // It changes nothing of the station: no undo step.
+    assert_eq!(app.state.journal.undo_len(), 0);
+    // Without a window (a script, --exec) there is no highlight to switch.
+    let err = try_run(&mut app, "collision.live on=true").unwrap_err();
+    assert!(err.message.contains("collision.check what=pose"), "{err}");
+}
+
+/// The live highlight checks on a kept scene: jogging checks again on the
+/// same scene; the scene is built again only when the station changes (an
+/// edit, an undo, another station) or the highlight is switched on again.
+#[test]
+fn live_scene_is_rebuilt_only_when_the_station_changes() {
+    use openstation_app::collision::LiveCheck;
+    use std::time::Duration;
+    let mut app = AppAutomation::default();
+    scenario_station(&mut app);
+    let mut live = LiveCheck::new();
+    let settle = |live: &mut LiveCheck| assert!(live.wait(Duration::from_secs(120)));
+    let tool_wall = |live: &LiveCheck| {
+        live.hits()
+            .iter()
+            .any(|h| h.a_key == BodyKey::Tool && h.b == "Wall")
+    };
+    // Switched on: the scene is built (on the worker) and the pose checked.
+    live.poll(&app.state, true);
+    assert!(live.busy());
+    settle(&mut live);
+    assert_eq!(live.scene_builds(), 1);
+    assert!(live.hits().is_empty(), "{:?}", live.hits());
+    // Nothing changed: nothing is asked again.
+    assert!(!live.poll(&app.state, true));
+    assert!(!live.busy());
+    // Jogged into the wall: checked on the same scene. Jogging is no edit.
+    let generation = app.state.journal.generation();
+    run(&mut app, TURNED);
+    assert_eq!(app.state.journal.generation(), generation);
+    live.poll(&app.state, true);
+    assert!(live.busy());
+    settle(&mut live);
+    assert_eq!(live.scene_builds(), 1);
+    assert!(tool_wall(&live), "{:?}", live.hits());
+    // Jogged back: the same scene again, and clear.
+    run(&mut app, START);
+    live.poll(&app.state, true);
+    settle(&mut live);
+    assert_eq!(live.scene_builds(), 1);
+    assert!(!tool_wall(&live));
+    // An edit (the pair turned off) moves the generation on: built again,
+    // and the matrix holds.
+    run(&mut app, "collision.matrix a=tTool b=Wall on=false");
+    run(&mut app, TURNED);
+    live.poll(&app.state, true);
+    settle(&mut live);
+    assert_eq!(live.scene_builds(), 2);
+    assert!(!tool_wall(&live), "{:?}", live.hits());
+    // Undo is a change too.
+    run(&mut app, "undo");
+    live.poll(&app.state, true);
+    settle(&mut live);
+    assert_eq!(live.scene_builds(), 3);
+    assert!(tool_wall(&live), "{:?}", live.hits());
+    // Another station: built again, for it.
+    run(&mut app, "station.new");
+    live.poll(&app.state, true);
+    settle(&mut live);
+    assert_eq!(live.scene_builds(), 4);
+    assert!(live.hits().is_empty());
+    // Switched off: the pairs and the scene go; on again, built anew.
+    run(&mut app, "robot.joints deg=0,-80,40,0,0,0");
+    live.poll(&app.state, false);
+    assert!(live.hits().is_empty());
+    assert!(!live.busy());
+    live.poll(&app.state, true);
+    settle(&mut live);
+    assert_eq!(live.scene_builds(), 5);
 }

@@ -327,10 +327,14 @@ pub enum Role {
     Tool,
     /// Parts' edges (by default a darker shade of the part's colour).
     Edge,
+    /// Bodies in contact (the collision check during playback, the live
+    /// highlight): their tint, the cross at the contact. Last, so that the
+    /// other roles keep their slots.
+    Collision,
 }
 
 /// How many colour roles there are.
-pub const ROLES: usize = 18;
+pub const ROLES: usize = 19;
 
 impl Role {
     /// Every role, in the order Preferences lists them.
@@ -353,6 +357,7 @@ impl Role {
         Self::GridMinor,
         Self::GridMajor,
         Self::Envelope,
+        Self::Collision,
     ];
 
     /// The role's word (settings file, commands).
@@ -377,6 +382,7 @@ impl Role {
             Self::Envelope => "envelope",
             Self::Tool => "tool",
             Self::Edge => "edge",
+            Self::Collision => "collision",
         }
     }
 
@@ -418,6 +424,7 @@ pub fn scheme_color(scheme: Scheme, role: Role) -> [u8; 4] {
             R::Envelope => [95, 165, 225],
             R::Tool => [255, 190, 40],
             R::Edge => return [0, 0, 0, 0],
+            R::Collision => [255, 45, 45],
         },
         Scheme::Vivid => match role {
             R::GridMinor => [78, 82, 90],
@@ -438,6 +445,7 @@ pub fn scheme_color(scheme: Scheme, role: Role) -> [u8; 4] {
             R::Envelope => [80, 175, 255],
             R::Tool => [255, 200, 0],
             R::Edge => [10, 10, 12],
+            R::Collision => [255, 15, 30],
         },
         // Okabe & Ito, "Color Universal Design" (2002/2008): orange
         // #E69F00, sky blue #56B4E9, bluish green #009E73, yellow #F0E442,
@@ -461,6 +469,8 @@ pub fn scheme_color(scheme: Scheme, role: Role) -> [u8; 4] {
             R::Envelope => [0, 114, 178],
             R::Tool => [230, 159, 0],
             R::Edge => return [0, 0, 0, 0],
+            // The set's warning colour (vermillion).
+            R::Collision => [213, 94, 0],
         },
         Scheme::Print => match role {
             R::GridMinor => [196, 198, 202],
@@ -481,6 +491,7 @@ pub fn scheme_color(scheme: Scheme, role: Role) -> [u8; 4] {
             R::Envelope => [60, 120, 190],
             R::Tool => [200, 120, 0],
             R::Edge => [30, 30, 34],
+            R::Collision => [200, 0, 0],
         },
     };
     [rgb[0], rgb[1], rgb[2], 255]
@@ -727,6 +738,23 @@ pub fn color(role: Role) -> [u8; 4] {
     with(|s, light| s.color(role, light))
 }
 
+/// The colour of a body in contact: its own colour (`rgb`, as the 3D view
+/// draws objects) halfway toward the collision role's colour, so the part
+/// still reads as itself. The 3D view applies it before the selected and
+/// hover tints.
+#[must_use]
+pub fn collision_tint(rgb: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = crate::render::plan::linear_from_srgb({
+        let [r, g, b, _] = color(Role::Collision);
+        [r, g, b]
+    });
+    [
+        rgb[0] * 0.5 + r * 0.5,
+        rgb[1] * 0.5 + g * 0.5,
+        rgb[2] * 0.5 + b * 0.5,
+    ]
+}
+
 /// A pen's width in the look in use (screen points).
 #[must_use]
 pub fn width(pen: Pen) -> f32 {
@@ -800,6 +828,48 @@ mod tests {
         roles.sort_unstable();
         roles.dedup();
         assert_eq!(roles.len(), ROLES);
+        // Nineteen roles since the collision highlight, which came last so
+        // the others kept their slots.
+        assert_eq!(ROLES, 19);
+        assert_eq!(Role::Collision.slot(), ROLES - 1);
+    }
+
+    #[test]
+    fn old_settings_without_collision_colour_still_load() {
+        // A settings file written before the collision role existed: other
+        // roles' colours, no `lines.color.collision`.
+        let old = "lines.weight = bold\nlines.scheme = standard\nlines.halo = on\n\
+                   lines.color.movel = #102030\nlines.color.edge = #405060\n";
+        let mut s = Strokes::default();
+        for line in old.lines() {
+            let (n, v) = line.split_once('=').unwrap();
+            assert!(s.read_line(n.trim(), v.trim()));
+        }
+        assert_eq!(s.weight, Weight::Bold);
+        assert_eq!(s.color(Role::Linear, false), [0x10, 0x20, 0x30, 255]);
+        assert_eq!(s.color(Role::Edge, false), [0x40, 0x50, 0x60, 255]);
+        // The collision colour is the scheme's, a red, and distinct from
+        // the selection and the hover colours in every scheme.
+        assert_eq!(
+            s.color(Role::Collision, false),
+            scheme_color(Scheme::Standard, Role::Collision)
+        );
+        for scheme in Scheme::ALL {
+            let c = scheme_color(scheme, Role::Collision);
+            assert!(c[0] > c[1] && c[0] > c[2], "{scheme:?}: {c:?}");
+            assert_ne!(c, scheme_color(scheme, Role::Selected), "{scheme:?}");
+            assert_ne!(c, scheme_color(scheme, Role::Hover), "{scheme:?}");
+        }
+        // A file that names it keeps the user's colour, and writes it back.
+        let mut chosen = s.clone();
+        assert!(chosen.read_line("lines.color.collision", "#ff00ff"));
+        assert_eq!(chosen.color(Role::Collision, false), [255, 0, 255, 255]);
+        assert!(
+            chosen
+                .to_lines()
+                .contains("lines.color.collision = #ff00ff")
+        );
+        assert!(!s.to_lines().contains("collision"));
     }
 
     #[test]

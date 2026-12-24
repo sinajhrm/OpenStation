@@ -1393,8 +1393,10 @@ fn playback_play_advances_in_the_window() {
             assert!(h.app.automation.state.cell.is_some());
         }
         // GIVEN a run made as the window makes it: a station's at once, a
-        // backup's on a thread the frames collect.
-        h.run("simulate").unwrap();
+        // backup's on a thread the frames collect. (Without the collision
+        // check that follows a station run: what it finds would take the
+        // status bar this test reads.)
+        h.run("simulate collisions=false").unwrap();
         for _ in 0..600 {
             if h.app.automation.last_sim.is_some() {
                 break;
@@ -1532,8 +1534,9 @@ fn collision_check_runs_in_the_background_for_every_source() {
                 .unwrap();
             assert!(h.app.automation.state.cell.is_some());
         }
-        // GIVEN a run, made as the window makes it.
-        h.run("simulate").unwrap();
+        // GIVEN a run, made as the window makes it (without the check
+        // that follows a station run by itself: this test is the button's).
+        h.run("simulate collisions=false").unwrap();
         for _ in 0..600 {
             if h.app.automation.last_sim.is_some() {
                 break;
@@ -1674,9 +1677,10 @@ fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
 
     let mut h = Headless::new(Startup::default());
     h.frames(2);
-    // GIVEN a run of the demo station and a 10 mm block on the flange's
-    // stub (no tool is mounted) where the run ends.
-    h.run("simulate").unwrap();
+    // GIVEN a run of the demo station (without the check that follows a
+    // station run by itself) and a 10 mm block on the flange's stub (no
+    // tool is mounted) where the run ends.
+    h.run("simulate collisions=false").unwrap();
     for _ in 0..600 {
         if h.app.automation.last_sim.is_some() {
             break;
@@ -1767,7 +1771,7 @@ fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
     assert_eq!(
         h.console_commands(),
         [
-            "simulate",
+            "simulate collisions=false",
             "collision.check what=pose",
             "collision.check",
             "collision.check bodies=Nope",
@@ -1776,6 +1780,395 @@ fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
             "collision.matrix"
         ]
     );
+}
+
+/// SC-M3-02's station, made in the window with engine commands: the IRB
+/// 4600 with the default tool, a wall x 0..3000, y 1000..1200, z 0..2500,
+/// and a path that turns axis 1 by 35 degrees into it (the robot at the
+/// start, its wrist bent 10 degrees so the turn is axis 1's alone).
+fn scenario_in_window(h: &mut Headless) {
+    h.run("station.new").unwrap();
+    let made = h
+        .run("shape kind=box size=3000,200,2500 at=0,1000,0")
+        .unwrap();
+    let name = made.message.strip_prefix("created ").unwrap().to_owned();
+    h.run(&format!("rename name=\"{name}\" to=Wall")).unwrap();
+    for line in [
+        "path.new name=Turn",
+        "robot.joints deg=0,0,0,0,10,0",
+        "path.teach path=Turn kind=j name=pTurnFrom zone=fine",
+        "robot.joints deg=35,0,0,0,10,0",
+        "path.teach path=Turn kind=j name=pTurnTo zone=fine",
+        "robot.joints deg=0,0,0,0,10,0",
+    ] {
+        h.run(line).unwrap();
+    }
+}
+
+/// The colour a frame draws a mesh with (its first item).
+fn rgb_of(frame: &SceneFrame, mesh: usize) -> [f32; 3] {
+    let c = frame
+        .items
+        .iter()
+        .find(|i| i.mesh == mesh)
+        .unwrap_or_else(|| panic!("mesh {mesh} is not drawn"))
+        .color;
+    [c[0], c[1], c[2]]
+}
+
+/// An object's own colour (its display colour).
+fn own_rgb(h: &Headless, name: &str) -> [f32; 3] {
+    let s = &h.app.automation.state;
+    let c = s
+        .station
+        .object(s.object_by_name(name).unwrap())
+        .unwrap()
+        .display
+        .color
+        .0;
+    [c[0], c[1], c[2]]
+}
+
+/// The colour a body in contact is tinted toward, from how it is drawn:
+/// halfway from its own colour, so `2 x drawn - own`.
+fn toward(drawn: [f32; 3], own: [f32; 3]) -> [f32; 3] {
+    [
+        2.0 * drawn[0] - own[0],
+        2.0 * drawn[1] - own[1],
+        2.0 * drawn[2] - own[2],
+    ]
+}
+
+/// The check that follows a station run by itself, the contact highlight
+/// during playback (the bodies tinted, a label naming both), the event
+/// log's lines, and the live highlight while the robot is jogged.
+#[test]
+fn collision_tint_and_label_show_during_playback() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    // GIVEN SC-M3-02's station.
+    scenario_in_window(&mut h);
+    // WHEN the program runs, as the window runs it.
+    h.run("simulate").unwrap();
+    // THEN its collision check follows by itself, in the background (from
+    // the next frame on).
+    h.frames(1);
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    assert!(h.settle());
+    let sim = h.app.automation.last_sim.clone().unwrap();
+    let report = h.app.automation.collisions.clone().unwrap();
+    assert_eq!(report.run, Some(sim.run_id()));
+    assert_eq!(report.events.len(), 1, "{:?}", report.events);
+    let e = report.events[0].clone();
+    assert_eq!((e.a.as_str(), e.b.as_str()), ("tTool", "Wall"));
+    assert!(e.t_exit.is_none(), "the tool stays in the wall to the end");
+    // AND the Command line shows the check after the run, and the status
+    // bar what it found.
+    let commands = h.console_commands();
+    let k = commands.iter().rposition(|c| c == "simulate").unwrap();
+    assert_eq!(
+        commands.get(k + 1).map(String::as_str),
+        Some("collision.check")
+    );
+    assert!(h.status().contains("collision(s) in"), "{}", h.status());
+    // AND the event log has the event, as a warning, and the summary.
+    let log = h.event_log();
+    assert!(
+        log.iter().any(|(t, warn)| *warn
+            && t.starts_with("Collision at ")
+            && t.ends_with(" s: tTool - Wall")),
+        "{log:#?}"
+    );
+    assert!(
+        log.iter()
+            .any(|(t, _)| t.starts_with("Collision check of the run: 1 collision in ")),
+        "{log:#?}"
+    );
+    let label = fill(tw(W::CollisionLabel), &["tTool", "Wall"]);
+    let tool_mesh = mesh_of(&h, "tTool");
+    let wall_mesh = mesh_of(&h, "Wall");
+    let link1_mesh = mesh_of(&h, "IRB4600_link1");
+
+    // WHEN playback shows a moment inside the contact.
+    let t_in = (e.t_contact.unwrap_or(e.t) + sim.report.cycle_time_s) * 0.5;
+    h.run(&format!("playback.seek t={t_in}")).unwrap();
+    h.frames(2);
+    // THEN the label names both bodies.
+    assert!(h.texts().contains(&label), "{:#?}", h.texts());
+    // AND the tool and the wall are tinted toward the collision colour
+    // (a red), the same for both; a link not in contact keeps its colour.
+    let frame = h.scene_frame();
+    let (tool_own, wall_own) = (own_rgb(&h, "tTool"), own_rgb(&h, "Wall"));
+    let tool_drawn = rgb_of(&frame, tool_mesh);
+    assert_ne!(tool_drawn, tool_own);
+    let red = toward(tool_drawn, tool_own);
+    assert!(red[0] > red[1] && red[0] > red[2], "{red:?}");
+    let wall_red = toward(rgb_of(&frame, wall_mesh), wall_own);
+    for (a, b) in red.iter().zip(wall_red) {
+        assert!((a - b).abs() < 1e-5, "{red:?} vs {wall_red:?}");
+    }
+    assert_eq!(rgb_of(&frame, link1_mesh), own_rgb(&h, "IRB4600_link1"));
+
+    // WHEN playback shows a moment before the contact: no label, no tint.
+    h.run(&format!(
+        "playback.seek t={}",
+        e.t_contact.unwrap_or(e.t) * 0.5
+    ))
+    .unwrap();
+    h.frames(2);
+    assert!(!h.texts().contains(&label));
+    assert_eq!(rgb_of(&h.scene_frame(), tool_mesh), own_rgb(&h, "tTool"));
+
+    // WHEN the live highlight is on and the robot is jogged into the wall
+    // (playback stays before the contact, so only the live check can
+    // tint): the label shows once the background check is in.
+    let logged = h.event_log().len();
+    h.run("collision.live on=true").unwrap();
+    h.run("robot.joints deg=35,0,0,0,10,0").unwrap();
+    let mut frames = 0;
+    while !h.texts().contains(&label) && frames < 1200 {
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        frames += 1;
+    }
+    assert!(h.texts().contains(&label), "live: {:#?}", h.texts());
+    assert_ne!(rgb_of(&h.scene_frame(), tool_mesh), own_rgb(&h, "tTool"));
+    // AND it writes nothing to the event log but what the commands said.
+    assert!(
+        h.event_log()[logged..]
+            .iter()
+            .all(|(t, _)| !t.starts_with("Collision at ")),
+        "{:#?}",
+        h.event_log()
+    );
+    // WHEN it is switched off: the label goes.
+    h.run("collision.live on=false").unwrap();
+    h.frames(2);
+    assert!(!h.texts().contains(&label));
+}
+
+/// An AI client's `simulate` of a station (the engine's run, so the client
+/// gets its result) is checked for collisions in the background, never
+/// inside the call on the window's thread; the reply holds the run and its
+/// check, and the window keeps both. A station's run of another entry than
+/// main is refused before anything runs. `collisions=false` belongs to the
+/// run it was given with only.
+#[test]
+fn engine_station_runs_in_the_window_are_checked_in_the_background() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    use std::sync::mpsc::TryRecvError;
+    let wall_found = |h: &Headless| {
+        let sim = h.app.automation.last_sim.as_ref().map(|s| s.run_id());
+        h.app.automation.collisions.as_ref().is_some_and(|r| {
+            r.run.is_some()
+                && r.run == sim
+                && r.events.iter().any(|e| e.a == "tTool" && e.b == "Wall")
+        })
+    };
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    // GIVEN SC-M3-02's station (its path Turn takes the tool into the wall).
+    scenario_in_window(&mut h);
+
+    // WHEN a path's run is typed: refused before anything runs, no check.
+    let refused = h.run("simulate entry=Turn").unwrap_err();
+    assert!(refused.message.contains("unknown entry"), "{refused:?}");
+    h.frames(2);
+    assert!(h.app.automation.last_sim.is_none());
+    assert!(!h.task_running(tw(W::CollisionTask)));
+
+    // WHEN an AI client calls simulate as a tool.
+    let rx = h.tool_call("simulate", mcp::Map::new());
+    // THEN the call ran no check (the run is there, no report yet), the
+    // check is a task, and the reply waits for it.
+    assert!(h.app.automation.last_sim.is_some());
+    assert!(h.app.automation.collisions.is_none());
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    assert!(h.settle());
+    let Ok(mcp::ToolReply::Done(result)) = rx.try_recv() else {
+        panic!("no reply");
+    };
+    assert!(!result.is_error, "{result:?}");
+    // AND the reply holds the run and its check, as the engine says them.
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("ran main: "), "{text}");
+    assert!(text.contains("; 1 collision in "), "{text}");
+    // AND the window keeps the run and its report (not put aside).
+    assert!(wall_found(&h), "{:?}", h.app.automation.collisions);
+    // AND the Command line shows the check after the run.
+    let commands = h.console_commands();
+    assert_eq!(
+        &commands[commands.len() - 2..],
+        ["simulate", "collision.check"]
+    );
+
+    // WHEN the client asks with collisions=false: the reply comes at once,
+    // with no check.
+    let mut args = mcp::Map::new();
+    args.insert("collisions".to_owned(), mcp::Value::Bool(false));
+    let rx = h.tool_call("simulate", args);
+    assert!(!h.task_running(tw(W::CollisionTask)));
+    let Ok(mcp::ToolReply::Done(result)) = rx.try_recv() else {
+        panic!("no reply at once");
+    };
+    assert!(!result.is_error, "{result:?}");
+    assert!(h.app.automation.last_sim.is_some());
+    assert!(h.app.automation.collisions.is_none());
+
+    // WHEN the window runs without the check, then with it: only the
+    // second is checked (the choice goes with its run).
+    h.run("simulate collisions=false").unwrap();
+    h.frames(2);
+    assert!(!h.task_running(tw(W::CollisionTask)));
+    assert!(h.app.automation.collisions.is_none());
+    h.run("simulate").unwrap();
+    h.frames(1);
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    assert!(h.settle());
+    assert!(wall_found(&h));
+}
+
+/// The verification scene `--demo-menu collisions` (the lead's screenshot)
+/// shows a contact: the demo's run with the default tool and a block in
+/// its way, checked by itself, playback paused inside the first contact,
+/// the tool and the block tinted and the label naming both.
+#[test]
+fn the_collisions_screenshot_scene_shows_a_contact() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let mut h = Headless::new(Startup {
+        demo_menu: Some("collisions".to_owned()),
+        ..Startup::default()
+    });
+    assert!(h.settle());
+    h.frames(2);
+    let report = h.app.automation.collisions.clone().unwrap();
+    assert!(!report.events.is_empty());
+    assert!(
+        report
+            .events
+            .iter()
+            .all(|e| e.a == "tTool" && e.b == "Clamp")
+    );
+    assert!(!h.app.automation.playback.playing);
+    let label = fill(tw(W::CollisionLabel), &["tTool", "Clamp"]);
+    assert!(h.texts().contains(&label), "{:#?}", h.texts());
+    let frame = h.scene_frame();
+    assert_ne!(rgb_of(&frame, mesh_of(&h, "Clamp")), own_rgb(&h, "Clamp"));
+    assert_ne!(rgb_of(&frame, mesh_of(&h, "tTool")), own_rgb(&h, "tTool"));
+}
+
+/// While a run plays with the live highlight on, each frame that shows new
+/// joints asks for a check of that pose in the background, on the one kept
+/// scene: the scene is built once, not per frame. Prints a frame's time
+/// with the highlight off and on (the whole window's frame without a GPU,
+/// in the test build this runs in) for the package's notes; times are not
+/// asserted.
+#[test]
+#[allow(clippy::print_stderr)]
+fn live_highlight_during_playback_builds_its_scene_once() {
+    use std::time::Instant;
+    const FRAMES: u32 = 120;
+    let frame_ms = |h: &mut Headless| {
+        let start = Instant::now();
+        for _ in 0..FRAMES {
+            h.frames(1);
+        }
+        start.elapsed().as_secs_f64() * 1000.0 / f64::from(FRAMES)
+    };
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.run("simulate collisions=false").unwrap();
+    h.run("playback.rewind").unwrap();
+    h.run("playback.play rate=1").unwrap();
+    let off = frame_ms(&mut h);
+    assert_eq!(h.live_scene_builds(), 0);
+    h.run("playback.rewind").unwrap();
+    h.run("collision.live on=true").unwrap();
+    h.run("playback.play rate=1").unwrap();
+    let on = frame_ms(&mut h);
+    // The robot moved on every frame; the scene was built once.
+    assert!(h.app.automation.playback.t > 1.0);
+    assert_eq!(h.live_scene_builds(), 1);
+    eprintln!(
+        "demo playback, a frame: live off {off:.2} ms, live on {on:.2} ms ({FRAMES} frames each)"
+    );
+}
+
+/// The collision matrix editor: a click on a pair's box runs
+/// `collision.matrix` through the engine (one undo step, shown in the
+/// Command line), a click on a name turns all of that body's pairs, Reset
+/// to defaults puts them back; the same window with a backup open.
+#[test]
+fn matrix_editor_click_runs_collision_matrix() {
+    use kine::collide::BodyKey;
+    use openstation_app::i18n::{WorkText as W, tw};
+    let dir = scratch("collision-matrix-editor");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.open_collision_matrix();
+        h.frames(3);
+        let undo = h.app.automation.state.journal.undo_len();
+        let overrides = |h: &Headless| h.app.automation.state.collision.overrides.clone();
+        // WHEN the box of the tool and link 3 is clicked.
+        let at = h
+            .collision_matrix_cell(BodyKey::Tool, BodyKey::Link(3))
+            .unwrap_or_else(|| panic!("backup {with_backup}: no box for the tool and link 3"));
+        h.click_at(at);
+        // THEN the pair is off, in one undo step, by the engine's command.
+        assert_eq!(
+            h.console_commands().last().map(String::as_str),
+            Some("collision.matrix a=tool b=IRB4600_link3 on=false"),
+            "backup {with_backup}: {}",
+            h.status()
+        );
+        assert_eq!(h.app.automation.state.journal.undo_len(), undo + 1);
+        assert_eq!(overrides(&h), [(BodyKey::Link(3), BodyKey::Tool, false)]);
+        // WHEN it is clicked again: on, one more step.
+        h.frames(1);
+        let at = h
+            .collision_matrix_cell(BodyKey::Tool, BodyKey::Link(3))
+            .unwrap();
+        h.click_at(at);
+        assert_eq!(
+            h.console_commands().last().map(String::as_str),
+            Some("collision.matrix a=tool b=IRB4600_link3 on=true")
+        );
+        assert_eq!(h.app.automation.state.journal.undo_len(), undo + 2);
+        assert!(overrides(&h).is_empty());
+        // WHEN Link 3's name is clicked: every pair of link 3 the check
+        // looks at goes off, in one step.
+        h.frames(1);
+        assert!(h.click_text("4. Link 3"), "backup {with_backup}");
+        assert_eq!(h.app.automation.state.journal.undo_len(), undo + 3);
+        let off = overrides(&h);
+        assert!(!off.is_empty());
+        assert!(
+            off.iter()
+                .all(|(a, b, on)| !on && (*a == BodyKey::Link(3) || *b == BodyKey::Link(3))),
+            "{off:?}"
+        );
+        assert!(off.contains(&(BodyKey::Link(3), BodyKey::Tool, false)));
+        // WHEN Reset to defaults is clicked: every pair back, one step.
+        h.frames(1);
+        assert!(h.click_text(tw(W::CollMatrixReset)), "backup {with_backup}");
+        assert!(overrides(&h).is_empty());
+        assert_eq!(h.app.automation.state.journal.undo_len(), undo + 4);
+        assert_eq!(
+            h.console_commands().last().map(String::as_str),
+            Some("collision.matrix reset=true")
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Building a frame hands the renderer the station's own meshes (shared,

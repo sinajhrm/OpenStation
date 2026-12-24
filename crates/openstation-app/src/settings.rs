@@ -299,6 +299,10 @@ pub struct Settings {
     /// How much the log keeps (`log.level`; `OPENSTATION_LOG` overrides it
     /// for one run).
     log_level: log::LevelFilter,
+    /// The live collision highlight: bodies in contact are tinted while
+    /// the robot is jogged and while a run plays (`collision.live`). Off by
+    /// default; a file without the line loads off.
+    collision_live: bool,
     store: Option<PathBuf>,
     // ---- The Developer section and extensions (M8-4a1).
     /// The Developer switch: extensions may run, and their Python may be
@@ -341,6 +345,7 @@ impl Default for Settings {
             strokes: crate::look::Strokes::default(),
             measure_units: crate::measure::Units::default(),
             log_level: log::LevelFilter::Info,
+            collision_live: false,
             store: None,
             dev_enabled: false,
             ext_mode: PermissionMode::Ask,
@@ -509,6 +514,7 @@ impl Settings {
                         out.log_level = l;
                     }
                 }
+                "collision_live" => out.collision_live = value == "on",
                 _ if out.strokes.read_line(name, value) => {}
                 _ if out.measure_units.read_line(name, value) => {}
                 _ => {
@@ -570,6 +576,8 @@ impl Settings {
         if !self.ext_disabled.is_empty() {
             text.push_str(&format!("ext_disabled = {}\n", self.ext_disabled.join(",")));
         }
+        let live = if self.collision_live { "on" } else { "off" };
+        text.push_str(&format!("collision_live = {live}\n"));
         for (id, keys) in &self.keys {
             text.push_str(&format!("key.{id} = {keys}\n"));
         }
@@ -792,6 +800,21 @@ impl Settings {
             return Ok(());
         }
         self.measure_units = units;
+        self.save()
+    }
+
+    /// Whether the live collision highlight is on.
+    #[must_use]
+    pub fn collision_live(&self) -> bool {
+        self.collision_live
+    }
+
+    /// Switch the live collision highlight on or off.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_collision_live(&mut self, on: bool) -> Result<(), String> {
+        self.collision_live = on;
         self.save()
     }
 

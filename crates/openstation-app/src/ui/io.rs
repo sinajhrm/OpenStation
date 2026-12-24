@@ -235,6 +235,11 @@ impl OpenStationApp {
     /// `--demo-menu io`: signals and scripted inputs set up through the
     /// `io.*` commands, a run, and the I/O tab shown (the demo station, or
     /// an opened backup such as `--sample-cell`).
+    ///
+    /// The station's run is not checked for collisions here
+    /// (`collisions=false`): a check that finds one brings the Collisions
+    /// card forward, and this scene shows the I/O tab. (A backup's run is
+    /// never checked by itself.)
     pub(super) fn demo_io(&mut self) {
         let lines: &[&str] = if self.automation.state.cell.is_some() {
             &[
@@ -248,7 +253,7 @@ impl OpenStationApp {
                 "io.signal.add names=diPartPresent type=di",
                 "io.at t=0.5 signal=diPartPresent value=1",
                 "io.answer s=0.3",
-                "simulate",
+                "simulate collisions=false",
             ]
         };
         let calls: Vec<Call> = lines.iter().filter_map(|l| Call::parse(l).ok()).collect();

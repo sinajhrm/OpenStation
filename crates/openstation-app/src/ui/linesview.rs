@@ -63,6 +63,7 @@ pub(super) fn role_label(r: Role) -> &'static str {
         Role::Envelope => W::PenEnvelope,
         Role::Tool => W::PenTool,
         Role::Edge => W::PenEdge,
+        Role::Collision => W::RoleCollision,
     })
 }
 
