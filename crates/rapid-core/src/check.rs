@@ -2361,7 +2361,7 @@ fn fold_binary(op: BinOp, a: f64, b: f64) -> Option<f64> {
         BinOp::Add => Some(a + b),
         BinOp::Sub => Some(a - b),
         BinOp::Mul => Some(a * b),
-        BinOp::Div => (b != 0.0).then(|| a / b),
+        BinOp::Div => (b != 0.0).then_some(a / b),
         BinOp::IntDiv | BinOp::Mod => {
             if b == 0.0 || a.fract() != 0.0 || b.fract() != 0.0 {
                 return None;

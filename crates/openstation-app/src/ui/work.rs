@@ -1711,7 +1711,7 @@ impl OpenStationApp {
                     }
                     let mut add: Option<MoveKind> = None;
                     ui.horizontal_wrapped(|ui| {
-                        let shown = self.work.add_target.map_or_else(String::new, &name_of);
+                        let shown = self.work.add_target.map_or_else(String::new, name_of);
                         egui::ComboBox::from_id_salt("add_move_target")
                             .selected_text(shown)
                             .width(140.0)

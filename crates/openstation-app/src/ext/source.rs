@@ -525,10 +525,10 @@ pub fn read_file(path: &Path) -> Result<ExtSource, ExtError> {
         .unwrap_or_default();
     let name = extension_name(&stem).map_err(ExtError::Source)?;
     let text = std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?;
-    let block = script_block(&text).map_err(&bad)?;
+    let block = script_block(&text).map_err(bad)?;
     let d = match &block {
-        Some(b) => declared(b, "").map_err(&bad)?,
-        None => declared("", "").map_err(&bad)?,
+        Some(b) => declared(b, "").map_err(bad)?,
+        None => declared("", "").map_err(bad)?,
     };
     if d.entry.is_some() {
         return Err(bad(
@@ -566,7 +566,7 @@ pub fn read_folder(dir: &Path) -> Result<ExtSource, ExtError> {
     let name = extension_name(&stem).map_err(ExtError::Source)?;
     let project = dir.join("pyproject.toml");
     let toml = std::fs::read_to_string(&project).map_err(|e| bad(e.to_string()))?;
-    let d = declared(&toml, "project").map_err(&bad)?;
+    let d = declared(&toml, "project").map_err(bad)?;
     let entry_name = d.entry.clone().unwrap_or_else(|| "main.py".to_owned());
     let entry = dir.join(&entry_name);
     if entry_name.contains("..") || Path::new(&entry_name).is_absolute() || !entry.is_file() {

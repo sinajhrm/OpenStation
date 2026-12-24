@@ -983,7 +983,7 @@ pub(super) fn push_move_ghosts(
         // Targets on a moved work object (or part) go with it.
         for t in state.station.targets() {
             let (Some(d), Some(world)) = (
-                t.frame.and_then(&motion_of),
+                t.frame.and_then(motion_of),
                 state.station.target_world_pose(t.id),
             ) else {
                 continue;
