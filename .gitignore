@@ -13,6 +13,11 @@
 # taken from them.
 RobotStudioExampleFiles/
 
+# Public third-party CAD files fetched for local regression checks
+# (e2e/external/README.md says which and where from); not redistributed.
+/e2e/external/*
+!/e2e/external/README.md
+
 # Local scratch archives and per-user tool settings
 /*.zip
 .claude/settings.local.json

@@ -41,6 +41,8 @@
 //! keeps the shapes and their placements apart.
 
 pub mod assembly;
+#[cfg(test)]
+mod nist;
 mod nurbs;
 pub mod part21;
 pub mod sample;
@@ -387,6 +389,18 @@ impl Surface {
         match *self {
             Self::Cone(_, r, a) if a.tan().abs() > 1e-12 => Some(-r / a.tan()),
             Self::Sphere(..) => toward.map(|v| if v >= 0.0 { FRAC_PI_2 } else { -FRAC_PI_2 }),
+            _ => None,
+        }
+    }
+
+    /// The apex of a cone, where every u meets in one point: that point
+    /// and its v. (`None` for other surfaces.)
+    fn apex(&self) -> Option<(DVec3, f64)> {
+        match *self {
+            Self::Cone(..) => {
+                let v = self.collapse_v(None)?;
+                Some((self.eval(DVec2::new(0.0, v)), v))
+            }
             _ => None,
         }
     }
@@ -799,42 +813,15 @@ impl ParamSurface {
             2 => DVec2::new(x, lo.y),
             _ => DVec2::new(x, hi.y),
         };
-        let (from, to) = (along(prev), along(next));
-        let (least, most) = (from.min(to), from.max(to));
-        // Entries closer together than this are one.
-        // ASSUMPTION (STEP splines): OpenStation's number, not a value
-        // from a standard — a stretch has at most as many entries as an
-        // edge has points.
-        #[allow(clippy::cast_precision_loss)]
-        let gap = (most - least) / MAX_EDGE_POINTS as f64;
-        let mut between: Vec<f64> = proper
-            .iter()
-            .map(|&(uv, _)| along(uv))
-            .filter(|x| *x > least + gap && *x < most - gap)
-            .collect();
-        between.sort_by(f64::total_cmp);
-        between.dedup_by(|x, kept| *x - *kept < gap);
-        if to < from {
-            between.reverse();
-        }
-        let mut places: Vec<f64> = std::iter::once(from)
-            .chain(between)
-            .chain(std::iter::once(to))
-            .collect();
-        // Every point of the run needs an entry of its own.
-        let points = run.len();
-        if places.len() < points {
-            #[allow(clippy::cast_precision_loss)]
-            let even = |j: usize| from + (to - from) * (j as f64 / (points - 1) as f64);
-            places = (0..points).map(even).collect();
-        }
-        // The run's points share the entries in order.
-        let entries = places.len();
-        places
-            .iter()
-            .enumerate()
-            .filter_map(|(j, &x)| Some((place(x), *run.get(j * points / entries)?)))
-            .collect()
+        stretch(
+            along(prev),
+            along(next),
+            proper.iter().map(|&(uv, _)| along(uv)),
+            run,
+        )
+        .into_iter()
+        .map(|(x, point)| (place(x), point))
+        .collect()
     }
 
     /// A place inside the triangle with these corners (parameters), to
@@ -945,6 +932,54 @@ impl ParamSurface {
 /// distance that is not a number tells nothing apart.
 fn told_from_pole(to_surface: f64, to_pole: f64, tol: f64) -> bool {
     to_surface < POLE_NEARER * to_pole && to_surface + ON_SPLINE_TOL_MM.min(tol) < to_pole
+}
+
+/// The places along a collapsed side (a pole, an apex) that the points
+/// `run` at it stand for, from the parameter `from` where the boundary
+/// arrives to `to` where it leaves: an entry at each end and one beside
+/// every parameter of `others` (the boundary's other points) that lies
+/// between them, so the triangles meeting there run straight to it as a
+/// fan; each place with the point of the run it belongs to (the run's
+/// points share them in order, each at least one).
+fn stretch(
+    from: f64,
+    to: f64,
+    others: impl Iterator<Item = f64>,
+    run: &[usize],
+) -> Vec<(f64, usize)> {
+    let (least, most) = (from.min(to), from.max(to));
+    // Entries closer together than this are one.
+    // ASSUMPTION (STEP splines): OpenStation's number, not a value
+    // from a standard — a stretch has at most as many entries as an
+    // edge has points.
+    #[allow(clippy::cast_precision_loss)]
+    let gap = (most - least) / MAX_EDGE_POINTS as f64;
+    let mut between: Vec<f64> = others
+        .filter(|x| *x > least + gap && *x < most - gap)
+        .collect();
+    between.sort_by(f64::total_cmp);
+    between.dedup_by(|x, kept| *x - *kept < gap);
+    if to < from {
+        between.reverse();
+    }
+    let mut places: Vec<f64> = std::iter::once(from)
+        .chain(between)
+        .chain(std::iter::once(to))
+        .collect();
+    // Every point of the run needs an entry of its own.
+    let points = run.len();
+    if places.len() < points {
+        #[allow(clippy::cast_precision_loss)]
+        let even = |j: usize| from + (to - from) * (j as f64 / (points - 1) as f64);
+        places = (0..points).map(even).collect();
+    }
+    // The run's points share the entries in order.
+    let entries = places.len();
+    places
+        .iter()
+        .enumerate()
+        .filter_map(|(j, &x)| Some((x, *run.get(j * points / entries)?)))
+        .collect()
 }
 
 /// The step from one found parameter pair to the next, taken the short
@@ -2328,9 +2363,9 @@ fn wrap(d: f64, period: f64) -> f64 {
 struct UvLoop {
     uv: Vec<DVec2>,
     /// For each entry of `uv`, the point of the loop it stands for: every
-    /// point once, in order — except on a parametric surface, where a
-    /// point at a pole has two entries and the first entry need not be
-    /// the loop's first point.
+    /// point once, in order — except at a pole of a parametric surface or
+    /// the apex of a cone ([`through_apex`]), where a point has two or more
+    /// entries and the first entry need not be the loop's first point.
     point_of: Vec<usize>,
     turns: (i64, i64),
 }
@@ -2351,6 +2386,9 @@ fn unwrap_loop(
 ) -> Result<UvLoop, String> {
     if let Surface::Param(s) = surface {
         return s.unwrap_loop(pts, sense, tol);
+    }
+    if let Some(l) = through_apex(surface, pts, tol) {
+        return Ok(l);
     }
     let (pu, pv) = surface.period();
     let raw: Vec<DVec2> = pts.iter().map(|p| surface.uv(p.p)).collect();
@@ -2373,6 +2411,69 @@ fn unwrap_loop(
         uv,
         point_of: (0..pts.len()).collect(),
         turns,
+    })
+}
+
+/// A loop on an analytic cone that passes through the apex as a vertex
+/// (half cones meeting along lines to the tip, a seam line up to it), in
+/// the parameter plane; `None` when the loop does not, or passes it more
+/// than once, or has fewer than two other points.
+///
+/// At the apex every u is the same point, so its u says nothing and the
+/// boundary may arrive at one u and leave at another. The other points
+/// are unrolled in order from the one after the apex, and the apex
+/// becomes a stretch of v = apex from where the boundary arrives to where
+/// it leaves ([`stretch`]): the polygon closes there with no turn round
+/// the axis, and a whole round is the band from the seam's one copy to the
+/// other. (Without it the apex sat at whatever u the rounding gave, the
+/// polygon crossed itself, and its triangles overlapped.)
+///
+/// A point counts as the apex when it lies within `tol` (millimetres) of
+/// it.
+// ASSUMPTION (STEP cones, package M2-c7): "no turn through the apex" and
+// the `tol` test are OpenStation's own reading of a boundary through a
+// cone's tip, not a sentence of ISO 10303-42; they are checked by the
+// synthetic half cones and by the NIST ctc_05 part.
+fn through_apex(surface: &Surface, pts: &[LoopPoint], tol: f64) -> Option<UvLoop> {
+    let (apex, v_apex) = surface.apex()?;
+    let n = pts.len();
+    let at: Vec<bool> = pts.iter().map(|p| p.p.distance(apex) <= tol).collect();
+    // The first point after the apex: exactly one run of points at it.
+    let mut after = (0..n).filter(|&k| !at[k] && at[(k + n - 1) % n]);
+    let first = after.next()?;
+    if after.next().is_some() {
+        return None;
+    }
+    let period = surface.period();
+    let mut uv: Vec<DVec2> = Vec::with_capacity(n + 2);
+    let mut point_of = Vec::with_capacity(n + 2);
+    let mut run = Vec::new();
+    let mut prev: Option<(DVec2, DVec2)> = None;
+    for j in 0..n {
+        let k = (first + j) % n;
+        if at[k] {
+            run.push(k);
+            continue;
+        }
+        let raw = surface.uv(pts[k].p);
+        let here = prev.map_or(raw, |(found, at)| at + unrolled_step(found, raw, period));
+        uv.push(here);
+        point_of.push(k);
+        prev = Some((raw, here));
+    }
+    if uv.len() < 2 {
+        return None;
+    }
+    let (from, to) = (uv.last()?.x, uv.first()?.x);
+    let others: Vec<f64> = uv.iter().map(|p| p.x).collect();
+    for (u, point) in stretch(from, to, others.into_iter(), &run) {
+        uv.push(DVec2::new(u, v_apex));
+        point_of.push(point);
+    }
+    Some(UvLoop {
+        uv,
+        point_of,
+        turns: (0, 0),
     })
 }
 
@@ -2717,13 +2818,12 @@ pub(crate) fn tessellate(
             .collect();
     // A place inside the face, for the normal next to a pole.
     let inside = centroid(&b.uv);
-    // At a pole of a parametric surface a whole side of the parameter
-    // range is one point: a triangle with two corners on that side has no
-    // area and is left out. (Its two other sides are one and the same
-    // segment, so the mesh stays closed without it.)
-    let at_a_pole = |p: DVec3, q: DVec3, r: DVec3| {
-        matches!(surface, Surface::Param(_)) && (p == q || q == r || r == p)
-    };
+    // At a pole of a parametric surface, or the apex of a cone, a whole
+    // side of the parameter range is one point: a triangle with two
+    // corners on that side has no area and is left out. (Its two other
+    // sides are one and the same segment, so the mesh stays closed without
+    // it.)
+    let at_a_pole = |p: DVec3, q: DVec3, r: DVec3| p == q || q == r || r == p;
     let mut out_tris = Vec::with_capacity(triangles.len());
     for [i, j, k] in triangles {
         let (pi, pj, pk) = (positions[i], positions[j], positions[k]);
@@ -3494,7 +3594,7 @@ mod tests {
 
     /// Every triangle edge, matched by position, is shared by exactly two
     /// triangles: no cracks between faces, no T-junctions.
-    fn assert_watertight(m: &Mesh, what: &str) {
+    pub(super) fn assert_watertight(m: &Mesh, what: &str) {
         let mut counts: HashMap<[[u32; 3]; 2], usize> = HashMap::new();
         for i in 0..m.triangle_count() {
             let t = m.triangle(i).unwrap();
@@ -3516,7 +3616,7 @@ mod tests {
         );
     }
 
-    fn signed_volume(m: &Mesh) -> f64 {
+    pub(super) fn signed_volume(m: &Mesh) -> f64 {
         (0..m.triangle_count())
             .map(|i| {
                 let [a, b, c] = m.triangle(i).unwrap().map(Vec3::as_dvec3);
@@ -5733,6 +5833,27 @@ mod tests {
         tip_at: [f64; 3],
         stated: Option<f64>,
     ) -> (String, Vec<u64>) {
+        cone_file(spline_cone, tip, solid, tip_at, stated)
+    }
+
+    /// The cone of base radius 10 (in z = 0) and height 12 about +z of
+    /// [`spline_cone`], as an analytic `CONICAL_SURFACE`: its axis points
+    /// down from the base centre, so the radius shrinks to the tip at
+    /// z = 12. Its normal points away from the axis, as the spline's does.
+    fn analytic_cone(w: &mut Writer) -> u64 {
+        let pl = w.placement([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let semi_angle = (10.0_f64 / 12.0).atan();
+        w.add(&format!("CONICAL_SURFACE('',#{pl},10.0,{semi_angle:?})"))
+    }
+
+    /// [`cone_with_tip_at`] on the cone `surface` writes.
+    fn cone_file(
+        surface: fn(&mut Writer) -> u64,
+        tip: Tip,
+        solid: bool,
+        tip_at: [f64; 3],
+        stated: Option<f64>,
+    ) -> (String, Vec<u64>) {
         let mut w = Writer::new();
         match stated {
             Some(stated) => stated_context(&mut w, stated),
@@ -5740,7 +5861,7 @@ mod tests {
                 w.mm_context();
             }
         }
-        let surface = spline_cone(&mut w);
+        let surface = surface(&mut w);
         let rim = circle(&mut w, 0.0, 10.0);
         let start = (w.vertex([10.0, 0.0, 0.0]), [10.0, 0.0, 0.0]);
         let apex = (w.vertex(tip_at), tip_at);
@@ -5889,6 +6010,68 @@ mod tests {
                         p.y * side >= -1e-9,
                         "solid {solid}: {p} is in the other half"
                     );
+                }
+            }
+        }
+    }
+
+    /// An analytic cone whose boundary passes through its apex as a vertex
+    /// (two half faces meeting along lines to the tip, or one face with a
+    /// seam line to it), as real exporter files write it (NIST ctc_05,
+    /// package M2-c7): no forced ear, no sliver, closed and facing out.
+    #[test]
+    fn analytic_cone_boundary_through_its_apex_reads_cleanly() {
+        let apex = Vec3::new(0.0, 0.0, 12.0);
+        let exact = PI * 100.0 * 12.0 / 3.0;
+        for tip in [Tip::Bare, Tip::VertexLoop, Tip::Seam, Tip::Halves] {
+            let (text, _) = cone_file(analytic_cone, tip, true, [0.0, 0.0, 12.0], None);
+            let part = read(&text).unwrap();
+            let what = format!("analytic {tip:?}");
+            assert!(part.skipped.is_empty(), "{what}: {:?}", part.skipped);
+            assert!(part.notes.is_empty(), "{what}: {:?}", part.notes);
+            assert_eq!(part.faces, if tip == Tip::Halves { 3 } else { 2 }, "{what}");
+            assert!(part.mesh.positions().contains(&apex), "{what}: no tip");
+            assert_on_cone(&part.mesh, &what);
+            assert_watertight(&part.mesh, &what);
+            assert_no_flat_triangles(&part.mesh, &what);
+            let v = signed_volume(&part.mesh);
+            assert!(
+                v < exact && v > exact - 15.0,
+                "{what}: volume {v} of {exact}"
+            );
+        }
+        // Seen from inside: the loops run the other way, the faces look at
+        // the axis, and each half still covers its own half.
+        let area_exact = PI * 10.0 * 10.0_f64.hypot(12.0);
+        for tip in [Tip::Seam, Tip::Halves] {
+            let (text, faces) = cone_file(analytic_cone, tip, false, [0.0, 0.0, 12.0], None);
+            let part = read(&text).unwrap();
+            let what = format!("analytic {tip:?} from inside");
+            assert!(part.notes.is_empty(), "{what}: {:?}", part.notes);
+            assert_no_flat_triangles(&part.mesh, &what);
+            let got = area(&part.mesh);
+            assert!(
+                got < area_exact && got > area_exact - 6.0,
+                "{what}: area {got} of {area_exact}"
+            );
+            let m = &part.mesh;
+            for (i, n) in m.face_normals().iter().enumerate() {
+                let c = m.triangle(i).unwrap().iter().copied().sum::<Vec3>() / 3.0;
+                let out = Vec3::new(c.x, c.y, 0.0).normalize_or_zero() * 12.0 + Vec3::Z * 10.0;
+                assert!(
+                    n.dot(out) < 0.0,
+                    "{what}: triangle {i} looks away from the axis"
+                );
+            }
+            if tip == Tip::Halves {
+                let ex = part21::parse(&text).unwrap();
+                let mut r = spline_reader(&ex, 1.0);
+                for (face, side) in faces.iter().zip([1.0, -1.0]) {
+                    let fm = r.face(*face).unwrap();
+                    assert_eq!(fm.forced, 0, "{what}");
+                    for p in &fm.positions {
+                        assert!(p.y * side >= -1e-9, "{what}: {p} is in the other half");
+                    }
                 }
             }
         }
