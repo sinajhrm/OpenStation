@@ -128,6 +128,8 @@ pub(super) fn provider_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, A
                 // A provider added by kind speaks to the kind's own
                 // address; the cloud routes come with their presets.
                 route: ai_core::providers::Route::Standard,
+                // The default wait (ai_core::providers::timeout_ms).
+                timeout_s: None,
             }
         }
     };

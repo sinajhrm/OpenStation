@@ -130,6 +130,8 @@ pub fn uv_download_request(asset: &UvAsset) -> ai_core::http::HttpRequest {
         headers: Vec::new(),
         body: Vec::new(),
         purpose: Purpose::PythonSetup,
+        // The transport's own limit on a silent connection (five minutes).
+        ..Default::default()
     }
 }
 

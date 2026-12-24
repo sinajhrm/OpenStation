@@ -605,6 +605,33 @@ pub struct Provider {
     /// How the wire format reaches the model (the Anthropic format on
     /// Amazon Bedrock or Google Cloud; [`Route::Standard`] otherwise).
     pub route: Route,
+    /// How long, in seconds, an answer may keep a turn waiting (for its
+    /// head, and between two pieces of the stream); `None`: the default,
+    /// [`DEFAULT_TIMEOUT_S`], or [`LOCAL_TIMEOUT_S`] for a provider on this
+    /// computer ([`timeout_ms`]).
+    pub timeout_s: Option<u32>,
+}
+
+/// How long a provider's answer may keep a turn waiting when the provider
+/// sets no time-out: 5 minutes (a model may think that long before it
+/// writes).
+pub const DEFAULT_TIMEOUT_S: u32 = 300;
+
+/// The same for a provider on this computer, whose model may run slowly on
+/// its processor: 10 minutes.
+pub const LOCAL_TIMEOUT_S: u32 = 600;
+
+/// The time-out of a turn's request to `p`, in milliseconds: its own
+/// `timeout_s`, else [`LOCAL_TIMEOUT_S`] for a provider on this computer
+/// and [`DEFAULT_TIMEOUT_S`] for every other. Zero is read as not set.
+#[must_use]
+pub fn timeout_ms(p: &Provider) -> u32 {
+    let s = p.timeout_s.filter(|&s| s > 0).unwrap_or(if p.is_local() {
+        LOCAL_TIMEOUT_S
+    } else {
+        DEFAULT_TIMEOUT_S
+    });
+    s.saturating_mul(1000)
 }
 
 impl Provider {
@@ -616,8 +643,8 @@ impl Provider {
     }
 
     /// As JSON (no secrets: keys live in the OS store). `route` is written
-    /// only when it is not [`Route::Standard`], so the settings of every
-    /// other provider read as before.
+    /// only when it is not [`Route::Standard`], and `timeout_s` only when
+    /// set, so the settings of every other provider read as before.
     #[must_use]
     pub fn to_json(&self) -> Value {
         let mut v = json!({
@@ -636,10 +663,15 @@ impl Provider {
         if self.route != Route::Standard {
             v["route"] = json!(self.route.id());
         }
+        if let Some(s) = self.timeout_s {
+            v["timeout_s"] = json!(s);
+        }
         v
     }
 
-    /// A provider saved with [`Provider::to_json`]. A missing `route` is
+    /// A provider saved with [`Provider::to_json`]. A missing `timeout_s`
+    /// (files written before time-outs existed), zero, or one that is not a
+    /// whole number of seconds is none. A missing `route` is
     /// [`Route::Standard`] (files written before routes existed); a route
     /// this version does not know makes the provider unreadable, as an
     /// unknown `kind` does: sending its body down another route would only
@@ -694,6 +726,11 @@ impl Provider {
                 })
                 .unwrap_or_default(),
             route,
+            timeout_s: v
+                .get("timeout_s")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0),
         })
     }
 }
@@ -733,6 +770,7 @@ fn preset(
             compact_tools: false,
             fallbacks: Vec::new(),
             route: Route::Standard,
+            timeout_s: None,
         },
         note,
     }
@@ -1011,7 +1049,8 @@ pub trait Decoder: Send {
     fn finish(self: Box<Self>) -> Result<Turn, WireError>;
 }
 
-/// The HTTP request for a turn (without sign-in headers).
+/// The HTTP request for a turn (without sign-in headers), with the
+/// provider's time-out ([`timeout_ms`]).
 #[must_use]
 pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
     let mut r = match p.kind {
@@ -1021,6 +1060,7 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         Kind::Gemini => gemini::request(p, req),
         Kind::BedrockConverse => bedrock::request(p, req),
     };
+    r.timeout_ms = Some(timeout_ms(p));
     // InvokeModel reads betas from the body, not from a header (Anthropic's
     // Bedrock page): `anthropic::request` has put them there.
     let betas_in_body = anthropic::Surface::of(p) == anthropic::Surface::BedrockInvoke;
@@ -1152,6 +1192,87 @@ mod tests {
             KeyPlace::Bearer.header("k"),
             ("Authorization".into(), "Bearer k".into())
         );
+    }
+
+    /// A turn's request for `p`, as the client builds it.
+    fn turn_request(p: &Provider) -> HttpRequest {
+        request(
+            p,
+            &ChatRequest {
+                model: &p.model,
+                system: "",
+                messages: &[crate::chat::Message::user("q")],
+                tools: &[],
+                max_output: 1,
+                effort: None,
+            },
+        )
+    }
+
+    #[test]
+    fn timeout_reaches_the_request() {
+        let by_id = |id: &str| {
+            presets()
+                .into_iter()
+                .find(|x| x.provider.id == id)
+                .unwrap()
+                .provider
+        };
+        // No time-out of its own: 5 minutes for a provider elsewhere, 10
+        // for one on this computer, on every wire format and route.
+        for preset in presets() {
+            let p = preset.provider;
+            let want = if p.is_local() { 600_000 } else { 300_000 };
+            assert_eq!(turn_request(&p).timeout_ms, Some(want), "{}", p.id);
+        }
+        assert_eq!(turn_request(&by_id("anthropic")).timeout_ms, Some(300_000));
+        assert_eq!(turn_request(&by_id("ollama")).timeout_ms, Some(600_000));
+        // Its own: that many seconds, local or not.
+        let mut p = by_id("anthropic");
+        p.timeout_s = Some(45);
+        assert_eq!(turn_request(&p).timeout_ms, Some(45_000));
+        let mut p = by_id("lmstudio");
+        p.timeout_s = Some(1_200);
+        assert_eq!(turn_request(&p).timeout_ms, Some(1_200_000));
+        // Zero is not set; a huge one stops at the longest wait a u32 of
+        // milliseconds holds.
+        p.timeout_s = Some(0);
+        assert_eq!(timeout_ms(&p), 600_000);
+        p.timeout_s = Some(u32::MAX);
+        assert_eq!(timeout_ms(&p), u32::MAX);
+        // A request built by hand (a sign-in) keeps the transport's default.
+        assert_eq!(HttpRequest::default().timeout_ms, None);
+    }
+
+    #[test]
+    fn old_settings_load_without_a_timeout() {
+        let p = presets().remove(0).provider;
+        // Not set: not written, so a file reads as before.
+        let v = p.to_json();
+        assert!(v.get("timeout_s").is_none(), "{v}");
+        assert_eq!(Provider::from_json(&v).unwrap().timeout_s, None);
+        // Set: written and read back.
+        let mut timed = p.clone();
+        timed.timeout_s = Some(90);
+        let v = timed.to_json();
+        assert_eq!(v["timeout_s"], 90);
+        assert_eq!(Provider::from_json(&v).unwrap(), timed);
+        // A file written before time-outs existed (the shape of an older
+        // ai.json entry): it loads, with none.
+        let old = json!({"id": "anthropic", "kind": "anthropic",
+            "base_url": "https://api.anthropic.com", "model": "claude-opus-5-5",
+            "auth": {"kind": "key", "place": "x-api-key"}, "headers": [],
+            "effort": null, "max_output": 32000, "context_window": null,
+            "compact_tools": false});
+        let read = Provider::from_json(&old).unwrap();
+        assert_eq!(read.timeout_s, None);
+        assert_eq!(timeout_ms(&read), 300_000);
+        // Zero, a negative number, a fraction or text: none.
+        for bad in [json!(0), json!(-5), json!(2.5), json!("60"), json!(null)] {
+            let mut v = old.clone();
+            v["timeout_s"] = bad.clone();
+            assert_eq!(Provider::from_json(&v).unwrap().timeout_s, None, "{bad}");
+        }
     }
 
     #[test]

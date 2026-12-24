@@ -24,6 +24,8 @@ pub fn request(method: &str, url: &str) -> HttpRequest {
         headers: Vec::new(),
         body: Vec::new(),
         purpose: netguard::Purpose::SignIn,
+        // The transport's default wait.
+        timeout_ms: None,
     }
 }
 

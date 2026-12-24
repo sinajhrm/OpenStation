@@ -497,6 +497,8 @@ pub fn token_request(
         // A sign-in, for the network guard: allowed only while the
         // assistant is on.
         purpose: netguard::Purpose::SignIn,
+        // The transport's default wait.
+        timeout_ms: None,
     }
 }
 

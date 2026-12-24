@@ -26,7 +26,20 @@ pub struct HttpRequest {
     /// A provider call by default; sign-in requests say
     /// [`netguard::Purpose::SignIn`].
     pub purpose: netguard::Purpose,
+    /// How long the answer may keep the transport waiting, in
+    /// milliseconds: for its head, and for the next piece of a streamed
+    /// body (WinHTTP's receive time-out, which it was seen to end up to
+    /// about 4 s late). Past it the request ends as
+    /// [`HttpError::Unreachable`] with [`Reach::TimedOut`]. `None` (or 0):
+    /// the transport's own default ([`DEFAULT_TIMEOUT_MS`]). A provider's
+    /// turn sets it from the provider ([`crate::providers::timeout_ms`]).
+    pub timeout_ms: Option<u32>,
 }
+
+/// How long a request with no [`HttpRequest::timeout_ms`] waits for its
+/// answer: 5 minutes, since a streamed answer may be silent that long while
+/// the model thinks.
+pub const DEFAULT_TIMEOUT_MS: u32 = 300_000;
 
 impl HttpRequest {
     /// A JSON `POST`.
@@ -38,6 +51,7 @@ impl HttpRequest {
             headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
             body: serde_json::to_vec(body).unwrap_or_default(),
             purpose: netguard::Purpose::AiProvider,
+            timeout_ms: None,
         }
     }
 
@@ -52,6 +66,7 @@ impl HttpRequest {
             headers: vec![("Content-Type".to_owned(), FORM_TYPE.to_owned())],
             body: form_urlencode(pairs).into_bytes(),
             purpose: netguard::Purpose::AiProvider,
+            timeout_ms: None,
         }
     }
 
@@ -174,6 +189,100 @@ impl HttpHead {
     }
 }
 
+/// Why a server could not be reached: the same few cases on every
+/// transport (WinHTTP maps its error codes to them in `winhttp.rs`; a
+/// transport for another system maps its own), so the client and the
+/// window can tell "offline" apart from every other failure.
+///
+/// Not to be confused with [`netguard::Reach`], which says what a request
+/// is about to do (for the network guard), not why it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reach {
+    /// The host name does not resolve (no network, no DNS, a wrong name).
+    NoName,
+    /// Connecting to the server failed (nothing listens there, or no
+    /// route to it).
+    NoConnection,
+    /// The server did not answer within the request's time-out.
+    TimedOut,
+    /// The connection was reset or closed before the answer was complete.
+    Reset,
+    /// The secure connection could not be set up (the server's
+    /// certificate, or the encryption, was not accepted).
+    Certificate,
+}
+
+impl Reach {
+    /// Every case, in a fixed order.
+    pub const ALL: [Self; 5] = [
+        Self::NoName,
+        Self::NoConnection,
+        Self::TimedOut,
+        Self::Reset,
+        Self::Certificate,
+    ];
+
+    /// What happened, as the end of "Cannot reach <host>: ...".
+    #[must_use]
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::NoName => "the name does not resolve",
+            Self::NoConnection => "the connection to the server failed",
+            Self::TimedOut => "the server did not answer in time",
+            Self::Reset => "the connection was reset or closed",
+            Self::Certificate => {
+                "the secure connection failed (its certificate or encryption was not accepted)"
+            }
+        }
+    }
+
+    /// What the user can do about it.
+    #[must_use]
+    pub fn advice(self) -> &'static str {
+        match self {
+            Self::NoName => {
+                "check the network connection or the proxy; providers on this computer still work"
+            }
+            Self::NoConnection => "check the address and the port, and that the server is running",
+            Self::TimedOut => {
+                "the network or the server may be slow; try again, or give the provider a longer time-out"
+            }
+            Self::Reset => "the network or a proxy closed it; try again",
+            Self::Certificate => {
+                "check this computer's clock and, behind a company proxy, that its root certificate is installed"
+            }
+        }
+    }
+
+    /// The whole message for `host`: "cannot reach api.example.com: the
+    /// name does not resolve; check the network connection or the proxy;
+    /// providers on this computer still work".
+    #[must_use]
+    pub fn message(self, host: &str) -> String {
+        format!(
+            "cannot reach {host}: {}; {}",
+            self.sentence(),
+            self.advice()
+        )
+    }
+}
+
+/// The host of `url` as an error may name it: the host alone, from the
+/// address with its secrets hidden (as [`HttpRequest::redacted`] hides
+/// them), never the path, the query or a user name and password written
+/// before an `@`. "the server" when the address cannot be read.
+#[must_use]
+pub fn error_host(url: &str) -> String {
+    match Url::parse(&redact_url(url)) {
+        Ok(u) => u
+            .host
+            .rsplit_once('@')
+            .map_or(u.host.as_str(), |(_, host)| host)
+            .to_owned(),
+        Err(_) => "the server".to_owned(),
+    }
+}
+
 /// Why a request got no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
@@ -181,6 +290,14 @@ pub enum HttpError {
     BadUrl(String),
     /// Connecting, sending or reading failed (with the system's words).
     Io(String),
+    /// The server could not be reached (see [`Reach`]).
+    Unreachable {
+        /// The host alone ([`error_host`]): never the path or the query,
+        /// which can hold a key.
+        host: String,
+        /// Why.
+        why: Reach,
+    },
     /// Stopped by the user.
     Cancelled,
     /// No HTTPS on this system yet.
@@ -195,6 +312,7 @@ impl std::fmt::Display for HttpError {
         match self {
             Self::BadUrl(u) => write!(f, "cannot read the address {u}"),
             Self::Io(e) => f.write_str(e),
+            Self::Unreachable { host, why } => f.write_str(&why.message(host)),
             Self::Cancelled => f.write_str("stopped"),
             Self::Unsupported(e) | Self::Denied(e) => f.write_str(e),
         }
@@ -563,6 +681,83 @@ mod tests {
                 .all(|(k, v)| k == "Content-Type" || v == "••••")
         );
         assert!(!r.url.contains("secret"));
+    }
+
+    #[test]
+    fn an_error_names_the_host_alone() {
+        for (url, want) in [
+            ("https://api.anthropic.com/v1/messages", "api.anthropic.com"),
+            // A key in the query or the path never reaches the host.
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse&key=SECRET-KEY",
+                "generativelanguage.googleapis.com",
+            ),
+            ("https://gw.example.com?key=SECRET-KEY", "gw.example.com"),
+            (
+                "https://gw.example.com/a;key=SECRET-KEY/b",
+                "gw.example.com",
+            ),
+            // A port is not part of the host; nor is a user and password.
+            ("http://127.0.0.1:11434/v1/chat/completions", "127.0.0.1"),
+            (
+                "https://user:SECRET-PW@gw.example.com:8443/v1",
+                "gw.example.com",
+            ),
+            ("http://[::1]:8080/x", "::1"),
+            // Not an address: no part of it is repeated.
+            ("ftp://SECRET-KEY@x", "the server"),
+            ("not an address SECRET-KEY", "the server"),
+        ] {
+            let host = error_host(url);
+            assert_eq!(host, want, "{url}");
+            assert!(!host.contains("SECRET"), "{url}");
+        }
+        // As redacted() hides a query's key, so does the host it gives.
+        let r = HttpRequest::post_json(
+            "https://x.example/v1?key=SECRET-KEY",
+            &serde_json::json!({}),
+        );
+        assert_eq!(error_host(&r.redacted().url), error_host(&r.url));
+    }
+
+    #[test]
+    fn reach_has_one_sentence_each_and_the_error_says_what_to_do() {
+        let sentences: Vec<&str> = Reach::ALL.iter().map(|r| r.sentence()).collect();
+        assert_eq!(
+            sentences,
+            [
+                "the name does not resolve",
+                "the connection to the server failed",
+                "the server did not answer in time",
+                "the connection was reset or closed",
+                "the secure connection failed (its certificate or encryption was not accepted)",
+            ]
+        );
+        // Every case has its own words and its own advice.
+        for (i, a) in Reach::ALL.iter().enumerate() {
+            for b in &Reach::ALL[i + 1..] {
+                assert_ne!(a.sentence(), b.sentence());
+                assert_ne!(a.advice(), b.advice());
+            }
+        }
+        let e = HttpError::Unreachable {
+            host: "api.example.com".to_owned(),
+            why: Reach::NoName,
+        };
+        assert_eq!(
+            e.to_string(),
+            "cannot reach api.example.com: the name does not resolve; check the network \
+             connection or the proxy; providers on this computer still work"
+        );
+        assert_eq!(
+            HttpError::Unreachable {
+                host: "127.0.0.1".to_owned(),
+                why: Reach::TimedOut,
+            }
+            .to_string(),
+            "cannot reach 127.0.0.1: the server did not answer in time; the network or the \
+             server may be slow; try again, or give the provider a longer time-out"
+        );
     }
 
     /// What a form reader makes of one encoded name or value: `+` is a

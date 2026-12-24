@@ -5,6 +5,9 @@
 //! stream — but only before anything was shown (text already on the screen
 //! is not taken back). The wait is the provider's `Retry-After` when it
 //! gives one (at most a minute), else 1, 2, 4, 8 s; Stop ends it at once.
+//! A server that cannot be reached ([`crate::http::Reach`]) is tried again
+//! the same way, except a name that does not resolve, which is tried again
+//! once ([`NO_NAME_RETRIES`]); then the turn is [`TurnError::Offline`].
 //!
 //! The order of a request: the wire format builds it with the provider's
 //! own headers ([`providers::request`]), the sign-in step signs it in
@@ -31,7 +34,7 @@ use crate::chat::{
     Attempt, AttemptOutcome, ChatRequest, Event, Limit, Part, RateLimits, Stop, Turn, Usage,
 };
 use crate::eventstream::Frames;
-use crate::http::{HttpError, Transport};
+use crate::http::{HttpError, Reach, Transport};
 use crate::providers::{self, Auth, Provider};
 use crate::secrets::{Helpers, Redactor, ScrubStream, SecretStore};
 use std::borrow::Cow;
@@ -70,6 +73,16 @@ pub enum TurnError {
     },
     /// The stream broke.
     Stream(String),
+    /// The provider could not be reached (its name does not resolve,
+    /// nothing answers, no answer in time, the connection was reset, or
+    /// the secure connection failed), after the retries that may help.
+    Offline {
+        /// The provider's host alone ([`crate::http::error_host`]): never
+        /// the path or the query of its address, which can hold a key.
+        host: String,
+        /// Why.
+        why: Reach,
+    },
     /// Stopped by the user.
     Cancelled,
 }
@@ -79,10 +92,16 @@ impl std::fmt::Display for TurnError {
         match self {
             Self::SignIn(m) | Self::Network(m) | Self::Stream(m) => f.write_str(m),
             Self::Status { code, message } => write!(f, "{message} (HTTP {code})"),
+            Self::Offline { host, why } => f.write_str(&why.message(host)),
             Self::Cancelled => f.write_str("stopped"),
         }
     }
 }
+
+/// Most retries of a turn whose provider's name does not resolve: one
+/// (a resolver that has just woken up may answer the second time; more
+/// would only delay the message that the network is down).
+pub const NO_NAME_RETRIES: u32 = 1;
 
 /// Statuses worth another try.
 #[must_use]
@@ -239,6 +258,16 @@ pub enum FallbackReason {
     },
     /// The provider could not be reached (no connection, a dropped one, a
     /// time-out). Only another provider can help.
+    ///
+    /// This is where [`TurnError::Offline`] belongs, for every [`Reach`]:
+    /// the M8 stage 2 plan's fallback table puts "network: name not resolved, cannot connect,
+    /// timeout" at "only to a different provider, or a local one", so the
+    /// chain leaves out the provider's id and its address and may go on to
+    /// another provider (one on this computer included). A connection
+    /// reset and a failed secure connection were dropped connections
+    /// ([`TurnError::Network`]) before they had words of their own and
+    /// stay here. Only before anything of the answer was shown; Stop is
+    /// never this (docs/decisions.md, package M8-2a6a).
     Network,
     /// 404: the provider has no such model (or no such address).
     NotFound,
@@ -590,6 +619,10 @@ fn scrub_error(e: TurnError) -> TurnError {
             scrub_string(&mut message);
             TurnError::Status { code, message }
         }
+        TurnError::Offline { mut host, why } => {
+            scrub_string(&mut host);
+            TurnError::Offline { host, why }
+        }
         TurnError::Cancelled => TurnError::Cancelled,
     }
 }
@@ -808,6 +841,8 @@ impl Client<'_> {
     ) -> Result<Turn, Failed> {
         let mut attempt = 0;
         let mut signed_in_again = false;
+        // Retries spent on a name that does not resolve.
+        let mut no_name_retries = 0;
         loop {
             let mut http = providers::request(p, req);
             // A sign-in source that runs a program (the Azure CLI) gives up
@@ -901,6 +936,34 @@ impl Client<'_> {
                     }
                     return Err(Failed {
                         error: TurnError::Network(e),
+                        reason: (!shown).then_some(FallbackReason::Network),
+                    });
+                }
+                // The server could not be reached: tried again like a
+                // dropped connection, except a name that does not resolve
+                // (at most `NO_NAME_RETRIES` times). Then the turn is
+                // offline, and a fallback chain may go on to another
+                // provider (`FallbackReason::Network`, as the M8 stage 2
+                // plan's fallback table says) when nothing was shown. Stop was looked at above,
+                // so a stopped request is never offline.
+                Err(HttpError::Unreachable { host, why }) => {
+                    let name_spent = why == Reach::NoName && no_name_retries >= NO_NAME_RETRIES;
+                    if can_retry && !name_spent {
+                        if why == Reach::NoName {
+                            no_name_retries += 1;
+                        }
+                        on_event(Event::Notice(format!(
+                            "cannot reach {host}: {}; trying again",
+                            why.sentence()
+                        )));
+                        attempt += 1;
+                        if !wait(backoff, cancel) {
+                            return Err(cancelled());
+                        }
+                        continue;
+                    }
+                    return Err(Failed {
+                        error: TurnError::Offline { host, why },
                         reason: (!shown).then_some(FallbackReason::Network),
                     });
                 }
@@ -1041,9 +1104,18 @@ mod tests {
         NO_BACKOFF.with(|b| b.set(true));
     }
 
-    /// One scripted answer: a status (0: the connection drops), headers
-    /// and a body.
+    /// One scripted answer: a status (0: the connection drops; 1, 2, 3:
+    /// the server cannot be reached, see [`UNREACHABLE`]), headers and a
+    /// body.
     type Answer = (u16, Vec<(String, String)>, String);
+
+    /// The scripted statuses that stand for a server that cannot be
+    /// reached, and why.
+    const UNREACHABLE: [(u16, Reach); 3] = [
+        (1, Reach::NoName),
+        (2, Reach::NoConnection),
+        (3, Reach::TimedOut),
+    ];
 
     /// Answers in turn.
     struct Script(Mutex<Vec<Answer>>, Mutex<Vec<HttpRequest>>);
@@ -1059,6 +1131,13 @@ mod tests {
             let (status, headers, body) = self.0.lock().unwrap().remove(0);
             if status == 0 {
                 return Err(HttpError::Io("connection reset".into()));
+            }
+            if let Some((_, why)) = UNREACHABLE.iter().find(|(s, _)| *s == status) {
+                // As a transport names the host: the host alone.
+                return Err(HttpError::Unreachable {
+                    host: crate::http::error_host(&req.url),
+                    why: *why,
+                });
             }
             for c in body.as_bytes().chunks(7) {
                 if !sink(c) {
@@ -3005,6 +3084,265 @@ mod tests {
             r.unwrap_err(),
             TurnError::Network("connection reset".into())
         );
+    }
+
+    #[test]
+    fn an_unresolved_name_is_retried_once() {
+        no_backoff();
+        let store = MemoryStore::default();
+        // The name never resolves: asked twice (one retry), then offline,
+        // with the host alone and the words that say what to do.
+        let (r, events, sent) = chain(
+            &[anthropic(&store)],
+            vec![(1, Vec::new(), String::new()); 6],
+            &store,
+        );
+        assert_eq!(sent.len(), 1 + NO_NAME_RETRIES as usize);
+        assert_eq!(sent.len(), 2);
+        let e = r.unwrap_err();
+        assert_eq!(
+            e,
+            TurnError::Offline {
+                host: "api.anthropic.com".to_owned(),
+                why: Reach::NoName
+            }
+        );
+        assert_eq!(
+            e.to_string(),
+            "cannot reach api.anthropic.com: the name does not resolve; check the network \
+             connection or the proxy; providers on this computer still work"
+        );
+        let retries: Vec<&Event> = events
+            .iter()
+            .filter(|e| matches!(e, Event::Notice(n) if n.contains("trying again")))
+            .collect();
+        assert_eq!(
+            retries,
+            [&Event::Notice(
+                "cannot reach api.anthropic.com: the name does not resolve; trying again"
+                    .to_owned()
+            )]
+        );
+        // The second try resolves: the answer comes.
+        let (r, _, sent) = chain(
+            &[anthropic(&store)],
+            vec![
+                (1, Vec::new(), String::new()),
+                (200, Vec::new(), OK.to_owned()),
+            ],
+            &store,
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(r.unwrap().message.text(), "Hi");
+        // The other reasons are tried again as often as a dropped
+        // connection (1 + MAX_RETRIES).
+        for (status, why) in &UNREACHABLE[1..] {
+            let (r, _, sent) = chain(
+                &[anthropic(&store)],
+                vec![(*status, Vec::new(), String::new()); 6],
+                &store,
+            );
+            assert_eq!(sent.len(), 1 + MAX_RETRIES as usize, "{why:?}");
+            assert_eq!(
+                r.unwrap_err(),
+                TurnError::Offline {
+                    host: "api.anthropic.com".to_owned(),
+                    why: *why
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn offline_falls_back_to_another_provider_only() {
+        // `TurnError::Offline` is `FallbackReason::Network`: "only to a
+        // different provider, or a local one". The same provider's other
+        // model and another id at the same address are skipped; another
+        // provider, and one on this computer, are asked.
+        no_backoff();
+        let store = MemoryStore::default();
+        let a = anthropic(&store);
+        let mut twin = a.clone();
+        twin.id = "anthropic-team".to_owned();
+        store
+            .set(&crate::secrets::key_name("anthropic-team"), "sk-team")
+            .unwrap();
+        for (status, why) in UNREACHABLE {
+            let tries = if why == Reach::NoName {
+                1 + NO_NAME_RETRIES
+            } else {
+                1 + MAX_RETRIES
+            } as usize;
+            let mut script = vec![(status, Vec::new(), String::new()); tries];
+            script.push((200, Vec::new(), OPENAI_OK.to_owned()));
+            let (r, events, sent) = chain(
+                &[
+                    a.clone(),
+                    with_model(&a, "claude-sonnet-5-6"),
+                    twin.clone(),
+                    openai(&store),
+                ],
+                script,
+                &store,
+            );
+            assert_eq!(sent.len(), tries + 1, "{why:?}");
+            assert!(sent[tries].url.ends_with("/responses"), "{why:?}");
+            assert_eq!(
+                switches(&events),
+                [(
+                    "anthropic/claude-opus-5-5".to_owned(),
+                    "openai/gpt-6.2-sol".to_owned(),
+                    "could not be reached".to_owned()
+                )],
+                "{why:?}"
+            );
+            let t = r.unwrap();
+            assert_eq!(t.served.provider, "openai");
+            assert_eq!(
+                t.attempts.iter().map(|a| a.outcome).collect::<Vec<_>>(),
+                [AttemptOutcome::Failed, AttemptOutcome::Answered]
+            );
+        }
+        // A provider on this computer is another provider: asked.
+        let mut local = crate::providers::presets()
+            .into_iter()
+            .find(|x| x.provider.id == "ollama")
+            .unwrap()
+            .provider;
+        local.base_url = "http://127.0.0.1:11434/v1".to_owned();
+        let mut script = vec![(2, Vec::new(), String::new()); 1 + MAX_RETRIES as usize];
+        script.push((
+            200,
+            Vec::new(),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi here\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .to_owned(),
+        ));
+        let (r, events, sent) = chain(&[a.clone(), local], script, &store);
+        assert!(
+            sent.last()
+                .unwrap()
+                .url
+                .starts_with("http://127.0.0.1:11434/")
+        );
+        assert_eq!(switches(&events)[0].1, "ollama/qwen3");
+        assert_eq!(r.unwrap().served.provider, "ollama");
+        // With only the same provider behind it, the offline error stands.
+        let (r, events, sent) = chain(
+            &[a.clone(), with_model(&a, "claude-sonnet-5-6")],
+            vec![(1, Vec::new(), String::new()); 6],
+            &store,
+        );
+        assert_eq!(sent.len(), 2);
+        assert!(switches(&events).is_empty());
+        assert!(
+            matches!(
+                r,
+                Err(TurnError::Offline {
+                    why: Reach::NoName,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_while_unreachable_stays_a_stop() {
+        // Stop pressed while a retry after "cannot reach" is announced:
+        // Cancelled, never Offline, and no fallback is asked.
+        let store = MemoryStore::default();
+        for (status, why) in UNREACHABLE {
+            let (r, switched, sent) = chain_stopped_at_retry(
+                &[anthropic(&store), openai(&store)],
+                vec![(status, Vec::new(), String::new()); 6],
+                &store,
+            );
+            assert_eq!(r.unwrap_err(), TurnError::Cancelled, "{why:?}");
+            assert_eq!(switched, 0);
+            assert_eq!(sent, 1);
+        }
+        // A transport that reports "cannot reach" after Stop was pressed
+        // (the stop broke its wait): still a stop.
+        struct StoppedThenUnreachable;
+        impl Transport for StoppedThenUnreachable {
+            fn send(
+                &self,
+                _: &HttpRequest,
+                _: &mut dyn FnMut(&[u8]) -> bool,
+                cancel: &AtomicBool,
+            ) -> Result<HttpHead, HttpError> {
+                cancel.store(true, Ordering::Relaxed);
+                Err(HttpError::Unreachable {
+                    host: "api.anthropic.com".to_owned(),
+                    why: Reach::TimedOut,
+                })
+            }
+        }
+        let helpers = Helpers::default();
+        let c = Client {
+            transport: &StoppedThenUnreachable,
+            secrets: &store,
+            helpers: &helpers,
+            env: &MapEnv::empty(),
+        };
+        let msgs = [Message::user("hi")];
+        let mut events = Vec::new();
+        let r = c.turn_chain(
+            &[anthropic(&store), openai(&store)],
+            &ChatRequest {
+                model: "claude-opus-5-5",
+                system: "",
+                messages: &msgs,
+                tools: &[],
+                max_output: 100,
+                effort: None,
+            },
+            &AtomicBool::new(false),
+            &mut |e| events.push(e),
+        );
+        assert_eq!(r.unwrap_err(), TurnError::Cancelled);
+        assert!(switches(&events).is_empty());
+    }
+
+    #[test]
+    fn an_offline_error_names_the_host_alone_and_hides_secrets() {
+        no_backoff();
+        let store = MemoryStore::default();
+        // An address with a key in its query: the error names the host,
+        // never the path or the query.
+        let mut p = anthropic(&store);
+        p.base_url = "https://gw.example.com/proxy?key=SECRET-IN-QUERY".to_owned();
+        let (r, _, sent) = chain(&[p], vec![(2, Vec::new(), String::new()); 6], &store);
+        assert!(sent[0].url.contains("SECRET-IN-QUERY"));
+        let e = r.unwrap_err();
+        assert_eq!(
+            e,
+            TurnError::Offline {
+                host: "gw.example.com".to_owned(),
+                why: Reach::NoConnection
+            }
+        );
+        assert!(!e.to_string().contains("SECRET"), "{e}");
+        // A key registered by the sign-in step is scrubbed from the host
+        // too (a provider address that holds it, say).
+        let key = "osk-offline-host-9f8e7d6c5b4a-planted";
+        let mut p = anthropic(&store);
+        store.set(&crate::secrets::key_name(&p.id), key).unwrap();
+        p.base_url = format!("https://{key}.example.com");
+        let (r, _, _) = chain(&[p], vec![(3, Vec::new(), String::new()); 6], &store);
+        let e = r.unwrap_err();
+        assert!(
+            matches!(
+                e,
+                TurnError::Offline {
+                    why: Reach::TimedOut,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(!format!("{e:?}").contains(key), "{e:?}");
+        assert!(!e.to_string().contains(key), "{e}");
     }
 
     /// An "overloaded" error inside an Anthropic stream.

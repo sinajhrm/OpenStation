@@ -1,11 +1,12 @@
 //! The real transport (WinHTTP) against a server on this computer: a
 //! streamed answer arrives in pieces as written, an error status comes
-//! with its body, and Stop ends a silent stream. No internet needed.
+//! with its body, Stop ends a silent stream, a refused port and a silent
+//! server are told apart ([`Reach`]). No internet needed.
 
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ai_core::http::{HttpError, HttpRequest};
+use ai_core::http::{HttpError, HttpRequest, Reach};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -155,12 +156,161 @@ fn stop_ends_a_stream() {
     assert_eq!(r.unwrap_err(), HttpError::Cancelled);
     assert_eq!(got, 1);
     let _ = h.join();
-    // A port nobody listens on: a clear error, not a hang.
+    // A port nobody listens on: a clear error, not a hang
+    // (`refused_port_is_no_connection` says which).
     let req = HttpRequest::post_json("http://127.0.0.1:1/nothing", &serde_json::json!({}));
     let e = ai_core::http::system()
         .send(&req, &mut |_| true, &AtomicBool::new(false))
         .unwrap_err();
-    assert!(matches!(e, HttpError::Io(_)), "{e:?}");
+    assert!(matches!(e, HttpError::Unreachable { .. }), "{e:?}");
+}
+
+#[test]
+fn refused_port_is_no_connection() {
+    assistant_on();
+    // Port 1 (tcpmux), which nothing on a test machine listens on, as in
+    // `stop_ends_a_stream`: a port bound and let go could be taken by
+    // another program before the request reaches it.
+    // A key in the query: the error names the host alone.
+    let req = HttpRequest::post_json(
+        "http://127.0.0.1:1/v1/messages?key=SECRET-IN-QUERY",
+        &serde_json::json!({}),
+    );
+    let started = Instant::now();
+    let e = ai_core::http::system()
+        .send(&req, &mut |_| true, &AtomicBool::new(false))
+        .unwrap_err();
+    assert_eq!(
+        e,
+        HttpError::Unreachable {
+            host: "127.0.0.1".to_owned(),
+            why: Reach::NoConnection
+        }
+    );
+    assert!(!e.to_string().contains("SECRET"), "{e}");
+    assert!(
+        e.to_string()
+            .starts_with("cannot reach 127.0.0.1: the connection to the server failed;"),
+        "{e}"
+    );
+    // Refused at once, not after the connect time-out.
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+// WinHTTP ends a timed-out wait later than asked: on the development PC a
+// time-out of 1 s or 2 s ended after about 4 s, one of 6 s after about 8 s
+// (as if it looked at its clocks every 4 s). The tests below therefore ask
+// for 1 s and accept anything from 0.9 s to well before the server's own
+// limit.
+
+#[test]
+fn a_silent_server_times_out() {
+    assistant_on();
+    // A server that takes the request and never answers; it keeps the
+    // connection until the client gives up (or 20 s pass).
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut buf = [0u8; 4096];
+        while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    let req = HttpRequest {
+        timeout_ms: Some(1_000),
+        ..HttpRequest::post_json(
+            format!("http://127.0.0.1:{port}/v1/messages"),
+            &serde_json::json!({"hello": "world"}),
+        )
+    };
+    let started = Instant::now();
+    let e = ai_core::http::system()
+        .send(&req, &mut |_| true, &AtomicBool::new(false))
+        .unwrap_err();
+    let waited = started.elapsed();
+    assert_eq!(
+        e,
+        HttpError::Unreachable {
+            host: "127.0.0.1".to_owned(),
+            why: Reach::TimedOut
+        }
+    );
+    // Not at once, and long before the server gives up (or the five-minute
+    // default would end it).
+    assert!(waited >= Duration::from_millis(900), "{waited:?}");
+    assert!(waited < Duration::from_secs(15), "{waited:?}");
+    let _ = h.join();
+}
+
+#[test]
+fn a_stream_that_falls_silent_times_out() {
+    assistant_on();
+    // The head arrives, then the body stays silent for 12 s: the same
+    // time-out ends the wait for its first piece.
+    let (port, h) = serve(200, vec!["data: late\n\n"], Duration::from_secs(12));
+    let req = HttpRequest {
+        timeout_ms: Some(1_000),
+        ..HttpRequest::post_json(
+            format!("http://127.0.0.1:{port}/v1/messages"),
+            &serde_json::json!({}),
+        )
+    };
+    let started = Instant::now();
+    let mut got = Vec::new();
+    let e = ai_core::http::system()
+        .send(
+            &req,
+            &mut |c| {
+                got.extend_from_slice(c);
+                true
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    let waited = started.elapsed();
+    assert_eq!(
+        e,
+        HttpError::Unreachable {
+            host: "127.0.0.1".to_owned(),
+            why: Reach::TimedOut
+        }
+    );
+    assert!(got.is_empty());
+    assert!(waited >= Duration::from_millis(900), "{waited:?}");
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+    // The server's late write fails on the closed connection; it is not
+    // waited for.
+    drop(h);
+}
+/// A name that cannot resolve (`.invalid` is reserved as a name that never
+/// does, RFC 6761). It asks this computer's resolver, which may ask the
+/// network, so it runs only with OPENSTATION_TEST_NETWORK=1, like the HTTPS
+/// test below.
+#[test]
+fn unresolvable_name_is_no_name() {
+    if std::env::var("OPENSTATION_TEST_NETWORK").as_deref() != Ok("1") {
+        return;
+    }
+    assistant_on();
+    let req = HttpRequest::post_json(
+        "https://openstation.invalid/v1/messages?key=SECRET-IN-QUERY",
+        &serde_json::json!({}),
+    );
+    let e = ai_core::http::system()
+        .send(&req, &mut |_| true, &AtomicBool::new(false))
+        .unwrap_err();
+    assert_eq!(
+        e,
+        HttpError::Unreachable {
+            host: "openstation.invalid".to_owned(),
+            why: Reach::NoName
+        }
+    );
+    assert!(!e.to_string().contains("SECRET"), "{e}");
 }
 
 /// A signed AWS request is signed over the path as written (a model id's
