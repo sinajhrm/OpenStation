@@ -4,6 +4,7 @@ ENG-2a	eng-2	lib	M	4	done	M8-3a6,M8-5b3b,M6-a1b	codec crate: hashes, checksums, 
 ENG-2b	eng-2	lib	M	6	done	ENG-2a,M6-b2,M8-3a3	codec::http1: one HTTP/1.1 head and body reader for the RWS transport, the mocks and the loopback listener
 ENG-2c	eng-2	app	S	5	done	ENG-2a	App and station-model use codec (PNG checksums, Base64 test helper); no private copy is left
 ENG-2d	eng-2	lib	S	6	open	ENG-2b,ENG-2c,M8-3c1	The MCP server's HTTP/1.1 reader moves to codec::http1 with its row in the table of what each reader accepts
+ENG-2e	eng-2	lib	S	9	open	M3-c11,M4-c7	The shared part of the golden-file helper moves to fuzzkit::golden; the virtual controller's tests keep its names
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	done	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
@@ -64,7 +65,7 @@ M4-b1a	m4-signals-interrupts	lib	M	10	open	M4-a2b	CONNECT, ISignalDI/DO, ITimer,
 M4-b1b	m4-signals-interrupts	lib	S	11	open	M4-b1a	ISleep, IWatch, IDisable, IEnable, queue limits and the not-yet list
 M4-a3a	m4-signals-interrupts	app	M	13	open	M4-a2b,M4-b1a	App I/O model, .ostation io section, io.* commands, facade, goldens, SC-M4-02
 M4-a3b	m4-signals-interrupts	app	M	14	open	M4-a3a,M2-a5	I/O tab for station and backup, through the io.* commands
-M4-b2	m4-signals-interrupts	app	S	15	open	M4-b1b,M4-a3b	Interrupts end to end: trap lines in the I/O tab, trap goldens, SC-M4-03
+M4-b2	m4-signals-interrupts	app	S	15	open	M4-b1b,M4-a3b,ENG-2e	Interrupts end to end: trap lines in the I/O tab, trap goldens, SC-M4-03
 M4-c1	m4-services	lib	S	0	done		controller-api crate, trait vocabulary and ADR (or fallback services module)
 M4-c2	m4-services	lib	L	6	done	M3-c6,M4-a1	Golden capture, then resumable explicit-stack machine, behaviour-preserving
 M4-c3	m4-services	lib	M	7	done	M4-c2	Canonical execution log with integer-microsecond times and source map
@@ -73,7 +74,7 @@ M4-c5	m4-services	app	L	15	open	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trai
 M4-c6	m4-services	app	M	16	open	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
 M4-c7	m4-services	lib	S	8	open	M4-c3,M4-a2b,M4-b1b	A deep recursion of functions in expressions ends with its error in every build and on a small stack
 M4-d1a	northstar	app	M	16	open	M4-c5,M3-b4a,M3-b4b,M4-a3a,M4-a3b	Code-run stations and the one station-run entry point (run_station, station_source)
-M4-d1b	northstar	app	M	17	open	M4-d1a,M4-a3a,M4-a3b,M2-a4	North-star files, builders, expectations checker, sim.expect, CLI script
+M4-d1b	northstar	app	M	17	open	M4-d1a,M4-a3a,M4-a3b,M2-a4,ENG-2e	North-star files, builders, expectations checker, sim.expect, CLI script
 M4-d2	northstar	app	S	18	open	M4-d1b,M4-a1,M4-a2a,M4-a2b,M4-a3a,M4-a3b,M4-c3,M3-c6	PlasmaCut-01 headless complete: goldens, variants, SC-M4-01 in CI
 M4-d3	northstar	app	M	19	open	M4-d2,M2-d3,M4-b1a,M4-b1b,M4-b2,M4-c3,M3-c6	PickAndPlace-01 headless on the IRB 1200: TRAP, retry, SC-M4-04
 M4-e1	northstar	app	M	20	open	M4-c5,M4-a3a,M4-a3b,M4-d2,M4-d3,M2-a5	Demos through the window: live host run, speed override, signal panel, SC-M4-05
