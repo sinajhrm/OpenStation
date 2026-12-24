@@ -1,5 +1,6 @@
 //! Property tests for the parser (docs/testing.md): totality on arbitrary
-//! input, and "no diagnostics ⇒ a module came back".
+//! input, and "no diagnostics ⇒ a module came back"; and a guard on the
+//! grammar's source against the shape that leaked it on every parse.
 
 #![allow(clippy::panic, clippy::expect_used)]
 
@@ -42,4 +43,33 @@ proptest! {
             );
         }
     }
+}
+
+/// The grammar is built on every parse, so it must not hold itself alive.
+/// chumsky 0.14's declared recursive parser keeps a strong handle to itself
+/// (`RecursiveInner::Owned(Rc<..>)`), and used inside the grammar it defines
+/// it formed a reference cycle that leaked the grammar on every call; the
+/// handle `recursive(|p| ..)` passes in is weak. A cheap guard beside the
+/// allocation count of `tests/parse_no_leak.rs` (docs/decisions.md, package
+/// M1-a7).
+#[test]
+fn parser_source_declares_no_recursive_parser() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("parser.rs");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let found: Vec<usize> = source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("Recursive::declare"))
+        .map(|(i, _)| i + 1)
+        .collect();
+    assert!(
+        found.is_empty(),
+        "{} uses `Recursive::declare` at line(s) {found:?}: a declared recursive parser holds \
+         a strong handle to itself and leaks the grammar on every parse; build the inner \
+         grammar inside `recursive(|p| ..)` over the weak handle it passes in",
+        path.display()
+    );
 }

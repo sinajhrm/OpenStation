@@ -26,7 +26,6 @@ use chumsky::error::RichReason;
 use chumsky::input::{Input as _, MappedInput};
 use chumsky::pratt::{infix, left, prefix};
 use chumsky::prelude::*;
-use chumsky::recursive::Recursive;
 use std::fmt;
 
 /// Result of [`parse_module`]: the module (present even after recovered
@@ -568,6 +567,81 @@ fn un_expr(op: UnOp, op_span: Span, operand: Expr) -> Expr {
     }
 }
 
+/// The argument list of a call (procedure call or function call), over the
+/// expression grammar `expr`: possibly empty, `head {, arg | switch}`.
+///
+/// `module_parser` builds it twice, once inside the expression grammar's
+/// `recursive` (over the weak handle it is given) and once after it, so the
+/// grammar holds no strong reference to itself and is freed after every
+/// parse (docs/decisions.md, package M1-a7).
+fn call_args_parser<'s>(
+    ident: impl Parser<'s, PInput<'s>, Ident, PExtra<'s>> + Clone + 's,
+    expr: impl Parser<'s, PInput<'s>, Expr, PExtra<'s>> + Clone + 's,
+) -> Boxed<'s, 's, PInput<'s>, Vec<Arg>, PExtra<'s>> {
+    // `\Name`, `\Name := expr` (optional argument) or `\Name ? param`
+    // (conditional argument) — §3.11, §4.6.
+    let switch_arg = just(PTok::Backslash)
+        .ignore_then(ident.clone())
+        .then(
+            choice((
+                just(PTok::Question)
+                    .ignore_then(expr.clone())
+                    .map(|param| (true, param)),
+                just(PTok::Assign)
+                    .ignore_then(expr.clone())
+                    .map(|value| (false, value)),
+            ))
+            .or_not(),
+        )
+        .map_with(|(name, tail), e| match tail {
+            Some((true, param)) => Arg::Conditional {
+                name,
+                param,
+                span: sp(e.span()),
+            },
+            Some((false, value)) => Arg::Switch {
+                name,
+                value: Some(value),
+                span: sp(e.span()),
+            },
+            None => Arg::Switch {
+                name,
+                value: None,
+                span: sp(e.span()),
+            },
+        })
+        .boxed();
+
+    // Required arguments may carry their parameter's name: `name := expr`.
+    let named_arg = ident
+        .then_ignore(just(PTok::Assign))
+        .then(expr.clone())
+        .map_with(|(name, value), e| Arg::Named {
+            name,
+            value,
+            span: sp(e.span()),
+        });
+
+    // VERIFIED (§3.11, §4.6): a comma precedes every required argument but
+    // is optional before an optional/conditional one — both
+    // `v1000 \V:=1200, z50` and `\Conc, p10` are legal.
+    let first_arg = choice((switch_arg.clone(), named_arg, expr.map(Arg::Positional)));
+    let next_arg = just(PTok::Comma)
+        .ignore_then(first_arg.clone())
+        .or(switch_arg);
+    first_arg
+        .then(next_arg.repeated().collect::<Vec<_>>())
+        .map(|(head, tail)| {
+            let mut args = Vec::with_capacity(1 + tail.len());
+            args.push(head);
+            args.extend(tail);
+            args
+        })
+        .or_not()
+        .map(Option::unwrap_or_default)
+        .boxed()
+}
+
 #[allow(clippy::too_many_lines)] // one grammar, one place; splitting it would scatter the language definition
 fn module_parser<'s>() -> impl Parser<'s, PInput<'s>, Module, PExtra<'s>> {
     let kw = |k: Kw| just(PTok::Kw(k));
@@ -633,8 +707,14 @@ fn module_parser<'s>() -> impl Parser<'s, PInput<'s>, Module, PExtra<'s>> {
 
     // ---- expressions -----------------------------------------------------
 
-    let mut call_args_decl = Recursive::declare();
-
+    // A function call's arguments contain expressions, and expressions
+    // contain function calls. The argument grammar is therefore built twice
+    // from one helper (`call_args_parser`): inside `recursive`, over the
+    // handle the closure receives — a weak reference, so the expression
+    // grammar does not keep itself alive — and after it, over the finished
+    // expression grammar, for procedure calls. A recursive parser declared
+    // first and defined later would hold a strong handle to itself and leak
+    // the whole grammar on every parse (docs/decisions.md, package M1-a7).
     let expr = recursive(|expr| {
         let number = select! {
             // The lexer validated the shape and range; `number_value`
@@ -677,8 +757,7 @@ fn module_parser<'s>() -> impl Parser<'s, PInput<'s>, Module, PExtra<'s>> {
 
         let func_call = ident
             .then(
-                call_args_decl
-                    .clone()
+                call_args_parser(ident, expr.clone())
                     .delimited_by(just(PTok::LParen), just(PTok::RParen)),
             )
             .map_with(|(name, args), e| Expr::Call {
@@ -794,73 +873,9 @@ fn module_parser<'s>() -> impl Parser<'s, PInput<'s>, Module, PExtra<'s>> {
 
     // ---- argument lists ---------------------------------------------------
 
-    // `\Name`, `\Name := expr` (optional argument) or `\Name ? param`
-    // (conditional argument) — §3.11, §4.6.
-    let switch_arg = just(PTok::Backslash)
-        .ignore_then(ident)
-        .then(
-            choice((
-                just(PTok::Question)
-                    .ignore_then(expr.clone())
-                    .map(|param| (true, param)),
-                just(PTok::Assign)
-                    .ignore_then(expr.clone())
-                    .map(|value| (false, value)),
-            ))
-            .or_not(),
-        )
-        .map_with(|(name, tail), e| match tail {
-            Some((true, param)) => Arg::Conditional {
-                name,
-                param,
-                span: sp(e.span()),
-            },
-            Some((false, value)) => Arg::Switch {
-                name,
-                value: Some(value),
-                span: sp(e.span()),
-            },
-            None => Arg::Switch {
-                name,
-                value: None,
-                span: sp(e.span()),
-            },
-        })
-        .boxed();
-
-    // Required arguments may carry their parameter's name: `name := expr`.
-    let named_arg = ident
-        .then_ignore(just(PTok::Assign))
-        .then(expr.clone())
-        .map_with(|(name, value), e| Arg::Named {
-            name,
-            value,
-            span: sp(e.span()),
-        });
-
-    // VERIFIED (§3.11, §4.6): a comma precedes every required argument but
-    // is optional before an optional/conditional one — both
-    // `v1000 \V:=1200, z50` and `\Conc, p10` are legal.
-    let first_arg = choice((
-        switch_arg.clone(),
-        named_arg,
-        expr.clone().map(Arg::Positional),
-    ));
-    let next_arg = just(PTok::Comma)
-        .ignore_then(first_arg.clone())
-        .or(switch_arg.clone());
-    let call_args = first_arg
-        .then(next_arg.repeated().collect::<Vec<_>>())
-        .map(|(head, tail)| {
-            let mut args = Vec::with_capacity(1 + tail.len());
-            args.push(head);
-            args.extend(tail);
-            args
-        })
-        .or_not()
-        .map(Option::unwrap_or_default)
-        .boxed();
-    call_args_decl.define(call_args.clone());
+    // A procedure call's arguments; a function call's are built inside the
+    // expression grammar above, from the same helper.
+    let call_args = call_args_parser(ident, expr.clone());
 
     // ---- statements -------------------------------------------------------
 
