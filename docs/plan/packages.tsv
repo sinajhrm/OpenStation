@@ -18,10 +18,10 @@ M2-a4	m2-display-snap	app	S	3	done	M2-a3	Target RobotWare editable: station.robo
 M2-a5	m2-display-snap	app	M	3	done	M2-a2,M2-a3	Headless window harness, hide/show/hover scenario, Open recent through engine
 M2-a6	m2-display-snap	app	S	2	done	M2-a2	Mesh import scenario with hand-written STL, OBJ, glTF samples (SC-M2-14)
 M2-a7	m2-display-snap	app	M	4	open	M2-a5	Paths & targets tree menu mappers and path.teach command (SC-M2-17)
-M2-a8	m2-display-snap	app	S	3	open	M2-a3	Viewport playback commands playback.seek|play|pause|rewind (SC-M2-18)
+M2-a8	m2-display-snap	app	S	3	done	M2-a3	Viewport playback commands playback.seek|play|pause|rewind (SC-M2-18)
 M2-b1	m2-perf	app	M	2	done	M2-a2	Perf harness first: generated torus, orbit step, vsync switch, perf commands, launcher
-M2-b2	m2-perf	app	M	3	open	M2-b1,M3-b1a,M3-b1b	Mesh caches, sort-based edges, ray query on shared BVH, Arc meshes
-M2-b3	m2-perf	app	S	4	open	M2-b2	Import path: one transform, exact weld, timing, background prewarm, CSR adjacency
+M2-b2	m2-perf	app	M	3	done	M2-b1,M3-b1a,M3-b1b	Mesh caches, sort-based edges, ray query on shared BVH, Arc meshes
+M2-b3	m2-perf	app	S	4	done	M2-b2	Import path: one transform, exact weld, timing, background prewarm, CSR adjacency
 M2-b4	m2-perf	app	M	6	open	M2-b3,M2-c6	App per-frame work, lazy edge upload, background autosave through fsutil::write_atomic
 M2-b5	m2-perf	app	S	7	open	M2-b4	Acceptance run, SC-M2-20 E2E, docs
 M2-b6	m2-perf	app	M	8	open	M2-b5,M2-d3	Station load: measure sample stations and 1M station, fix what misses
@@ -101,8 +101,8 @@ M6-c2	m6-rws	app	M	23	open	M6-c1a,M6-b2,M4-c5,M4-d1a,M4-d1b,M4-d3,M7-a7	E2E SC-M
 M6-c3	m6-rws	app	S	24	open	M6-c2	Live checklist with all-UNVERIFIED test, ADR, reference log, docs
 M6-c4	m6-rws	app	S	25	optional	M6-c3	mDNS discovery and controller.discover (optional, last)
 M7-a1	m7-backup	app	M	0	done		Extraction hardening: safe paths, caps, unique staging, fsutil::write_atomic, .ostation load cap
-M7-a2	m7-backup	lib	M	1	open	M7-a1	Station backup format 1: strict tar, canonical headers, frozen manifest
-M7-a3	m7-backup	lib	M	1	open	M7-a1	Atomic restore engine with marker rule, journal recovery, fault injection
+M7-a2	m7-backup	lib	M	1	done	M7-a1	Station backup format 1: strict tar, canonical headers, frozen manifest
+M7-a3	m7-backup	lib	M	1	done	M7-a1	Atomic restore engine with marker rule, journal recovery, fault injection
 M7-a4	m7-backup	app	M	0	done		Robot base frame read from MOC.cfg; FK sites fixed; SC-M7-22
 M7-a7	m7-backup	app	M	2	open	M7-a1,M7-a3	Transfer package layout, TRANSFER.txt, transfer_list, export.package; before M6-c2
 M7-a5	m7-backup	app	M	8	open	M7-a2,M7-a3,M7-a7,M4-c3	Station backup module, backup.* commands, SC-M7-19 first form, SC-M7-20, SC-M7-21
@@ -111,9 +111,9 @@ M7-a6	m7-backup	app	S	20	open	M7-a5,M4-c3,M4-d2,M4-d3	North-star backup, wipe, r
 M8-2a0	m8-s2	app	S	0	done		Refused turns and server-side fallback turns decoded and handled right
 M8-2a1	m8-s2	app	S	1	done	M8-2a0	Parallel-call fixtures for all four wire formats, Chat Completions decoder hardening
 M8-2a2	m8-s2	app	M	2	done	M8-2a1,M8-3b-1,M8-3a1	Cost per message, per-attempt usage, rate-limit headers, HTTP-date Retry-After
-M8-2a3	m8-s2	app	M	3	open	M8-2a2,M8-3b-2	Budgets per provider with scope combo, bars and footer
-M8-2a4a	m8-s2	app	M	3	open	M8-2a0,M8-2a2,M8-3b-2	Fallback chain in ai-core: FallbackTarget, turn_chain, classification, Event::Fallback
-M8-2a4b	m8-s2	app	M	4	open	M8-2a3,M8-2a4a	Fallback in the assistant: chain, stickiness, ai.fallback, Preferences, SC-M8-03
+M8-2a3	m8-s2	app	M	3	done	M8-2a2,M8-3b-2	Budgets per provider with scope combo, bars and footer
+M8-2a4a	m8-s2	app	M	3	done	M8-2a0,M8-2a2,M8-3b-2	Fallback chain in ai-core: FallbackTarget, turn_chain, classification, Event::Fallback
+M8-2a4b	m8-s2	app	M	4	done	M8-2a3,M8-2a4a	Fallback in the assistant: chain, stickiness, ai.fallback, Preferences, SC-M8-03
 M8-2a5a	m8-s2	app	M	5	open	M8-2a4b	Deferred tool specs and tool references on the four wire formats
 M8-2a5b	m8-s2	app	M	6	open	M8-2a5a	Deferred tool mode in the assistant: tool_search, call_tool, search_tools
 M8-2a5c	m8-s2	app	S	30	optional	M8-2a5b,M8-live-1,M8-live-2a,M8-live-2b,M8-live-3	Optional OpenAI native client tool_search, off by default
@@ -135,7 +135,7 @@ M8-3b-2	m8-s3-clouds	app	M	2	done	M8-3b-1,M8-3a1	SigV4 signer and single sign-in
 M8-3b-3	m8-s3-clouds	lib	S	3	done	M8-3b-1,M8-3b-2	AWS binary event stream decoder and client framing choice
 M8-3b-5a	m8-s3-clouds	lib	M	3	done	M8-3b-1,M8-3b-2	AWS profiles, static keys, credential_process, AWS CLI source, stored pair
 M8-3b-5b	m8-s3-clouds	lib	M	4	done	M8-3b-5a	AWS IAM Identity Center: cache file, refresh, write-back, portal credentials
-M8-3b-5c	m8-s3-clouds	lib	S	5	open	M8-3b-5b,M8-3b-7	One way to run a program for credentials: one limited run in auth/process.rs behind Env::run and Env::run_limited
+M8-3b-5c	m8-s3-clouds	lib	S	5	done	M8-3b-5b,M8-3b-7	One way to run a program for credentials: one limited run in auth/process.rs behind Env::run and Env::run_limited
 M8-3b-4	m8-s3-clouds	lib	M	6	open	M8-3b-2,M8-3b-3,M8-3a4	Bedrock Converse format, Claude via InvokeModel, base_model, URL labels
 M8-3b-6	m8-s3-clouds	lib	M	7	open	M8-3b-1,M8-3b-2,M8-3b-4	Google ADC authorized_user refresh and Vertex Claude and Gemini presets
 M8-3b-7	m8-s3-clouds	lib	S	3	done	M8-3b-2	Azure CLI token source and Azure OpenAI and Foundry presets
@@ -186,7 +186,7 @@ REL-a7	release	app	M	19	open	REL-a5,M2-a5	Accessibility: focus ring, default key
 REL-a3a	release	lib	M	1	done	M1-a2a	Malformed-input harness: fuzzkit generators, station-model and backup tests, examples
 REL-a3b	release	app	M	2	open	REL-a3a	Malformed-input harness: app, mcp and ai-core parsers
 REL-a3c	release	lib	S	3	done	REL-a3a,M1-a3	cargo-fuzz workspaces for station-model and backup plus nightly rows
-REL-a3d	release	lib	S	4	open	REL-a3a,REL-a3c	Import errors without raw dumps: STL (found by the nightly fuzz job), OBJ and glTF alike; the oracle refuses escaped dumps
+REL-a3d	release	lib	S	4	done	REL-a3a,REL-a3c	Import errors without raw dumps: STL (found by the nightly fuzz job), OBJ and glTF alike; the oracle refuses escaped dumps
 REL-a4a	release	app	M	19	open	REL-a3a,REL-a3b,REL-a5	Panic-site census and lock-down of parser modules
 REL-a4b	release	app	M	25	open	REL-a4a,M8-ev1	Actionable error messages: engine errors, task failures, window errors
 REL-a6a	release	lib	S	27	open	M1-a5,REL-b3	Coverage measurement of kine, virtual-controller, backup

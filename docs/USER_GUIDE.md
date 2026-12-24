@@ -605,6 +605,14 @@ you first, in every mode.
 | Command | What it does |
 |---|---|
 | `motion.singularities [wrist=…] [shoulder=…] [elbow=…]` | The linear and circular moves of the last run (the station's, or the open backup's) whose closest approach to a singularity is under the limits: `wrist` in degrees (2), `shoulder` in mm (50), `elbow` in degrees (2). One row per move and kind, in time order, with the time and the closest value; the first line counts them. A backup edited since its run is listed as it ran, and the answer says so. Without a run it says to run `simulate` first. |
+| `playback.seek t=<s>` or `at=<0..1>` | Puts the robot where the last run had it at that moment (`t=` in seconds; `at=0.5` is half the run) and pauses. A `t=` outside the run is taken as its start or end. |
+| `playback.play [rate=…]` | Plays the last run in the 3D view; `rate=2` plays it twice as fast and keeps that speed. It needs the window: a script, the local API or an AI client without the window uses `playback.seek`. |
+| `playback.pause` | Stops playback where it is. |
+| `playback.rewind` | Goes back to the start of the run, paused. |
+
+The `playback.*` commands work the same for a station's run and an opened
+backup's, change nothing in the station and are not undo steps. Without a
+run they say "simulate first".
 
 **Performance** (how fast the 3D view copes with a large part):
 
@@ -612,7 +620,7 @@ you first, in every mode.
 |---|---|
 | `perf.model file=… [triangles=1000000] [indexed=true]` | Writes a generated torus as a binary glTF (`.glb`): at least `triangles` triangles (8 to 20 000 000), with shared vertices (`indexed=true`) or three vertices per triangle (`indexed=false`). It lists the size (`n` quads around each way), the triangles, the vertices and the bytes. Import it like any part to test how OpenStation copes with a large mesh. |
 | `perf.orbit [seconds=3] [modes=…] [out=file.json]` | In the window only: turns the 3D view for `seconds` with no part drawn (the "empty scene" floor), then for `seconds` in each display mode (`modes=` a comma list of `shaded`, `shaded_edges`, `wireframe`, `points`, `bounding_box`; default all), with vsync off while it runs, and reports per mode the frame count, the median, 95th and 99th percentile and longest frame interval, the frames a second at the median and the frames longer than 16.7 ms. Esc stops it. Afterwards vsync, the global display mode and the tool are as before. With `out=` the figures are also written as JSON. Without a window (scripts, the local API, MCP headless) it is refused. |
-| `perf.report` | Lists what this run of OpenStation measured: the last import (from before the file was read to the first frame that drew it, with its phases read, add and draw), the last pick in the 3D view, and the last orbit. |
+| `perf.report` | Lists what this run of OpenStation measured: the last import (from before the file was read to the first frame that drew it), the last pick in the 3D view, and the last orbit. The import is listed with its phases: `read` (the file), `parse` (the reader), `weld` (unindexed glTF only), `convert` (units and axes), `add` (into the station) and, with a renderer, `draw` (the rest until the part was drawn). |
 
 An AI application is asked before `perf.model` runs (it writes a file), and
 `perf.orbit` is never counted as reading. The launcher's `perf` command runs
@@ -773,16 +781,50 @@ When a provider answers 429 (too many requests) and its headers show which
 limit ran out, the notice and the error name it (not for Gemini, which
 sends no such headers).
 
-**Budgets.** In Preferences ▸ AI providers ▸ *Budget*, set dollars per
-chat, per day and per month (0 means no limit).
-- Near the budget (80 %), the panel warns.
-- At the budget, a **Budget reached** card asks before anything more is
+**Budgets.** In Preferences ▸ AI providers ▸ *Budget*, first pick whose
+limits you are setting: **All providers** (every provider's spending
+counts) or one provider (only what that provider spent counts). For the
+choice, set dollars and tokens per chat, per day and per month (0 means no
+limit). Under the fields a bar shows, for each limit set, how much of it is
+used. A request must stay within both the total and the limits of the
+provider that answers it.
+- Near a limit (80 %), the panel warns.
+- At 100 %, a **Budget reached** card names the limit that was reached
+  ("anthropic today: $1.02 of $1.00") and asks before anything more is
   sent: **Go on** for this chat, or **Stop**.
+- Under the input box a small line shows today's spending against the
+  day's limit (the provider's own when it has one) and what this chat has
+  cost, for example "Today $0.42 of $5.00 · this chat $0.12". It turns
+  orange at 80 % and red at 100 %. Days and months are counted in UTC.
 - **Show what was spent** (or `ai.usage path=usage.csv`) gives today's
   and this month's tokens and dollars.
 - Prices are a dated table, in US dollars per million tokens. See it with
   `ai.prices`. To change it, run `ai.prices path=prices.json`, edit the
   file, and keep it beside the settings.
+
+**Fallback models.** Preferences ▸ AI providers: under each provider,
+**Fallback models** lists up to three models tried in order when that
+provider is overloaded, rate limited, out of credit, cannot be reached, has
+no such model, or declines a request. To add one, pick **this provider**
+(another of its models) or another provider you set up, type the model and
+press **Add fallback**; reorder with **Move up** / **Move down** and remove
+with ×. A model on another provider receives the chat's history.
+- Out of credit and "cannot be reached" move only to another provider.
+  Declines of the categories `reasoning_extraction` and `general_harms`
+  never move on: rephrase the request instead.
+- When the chain moves on, a notice in the chat names both models and why
+  (the new model's prompt cache starts cold).
+- After an overload, a rate limit or a network failure, the rest of that
+  request stays on the model that answered, and your next message tries
+  your provider first again.
+- After a decline, the chat stays on the model that answered: the header
+  says "Answering with … after a decline"; **Back to `<provider>`** returns
+  to your own provider from the next message on.
+- A fallback whose provider has reached its budget is left out, and the
+  chat says so. The line under an answer says "fallback from `<model>`:
+  could not answer" or ": declined".
+- Other errors (a wrong key, a bad request, a failed sign-in) are shown as
+  they are.
 
 **Chats** lists your earlier chats. Open one to go on with it.
 **AI ▸ Export chat…** saves the open one as Markdown or JSON.
@@ -791,15 +833,16 @@ chat, per day and per month (0 means no limit).
 
 | Command | What it does |
 |---|---|
-| `ai.provider.add preset=ollama` | Sets up a provider. `ai.provider.list` lists them and the presets. |
+| `ai.provider.add preset=ollama` | Sets up a provider. `ai.provider.list` lists them and the presets. `fallbacks=<list>` takes the same list as `ai.fallback models=`. |
+| `ai.fallback [provider=<id>] [models=<list>] [reset=true]` | A provider's fallback models (default: the default provider). `models=` sets up to three, in order, comma separated, each `model` (the same provider) or `provider:model` (another provider set up; a model name containing `:`, such as `qwen3:8b`, stays whole unless the part before the `:` is a provider's id); `models=` with nothing clears; without `models=` the list is shown. `reset=true` takes the open chat in the Assistant panel back to its own provider after a decline moved it (the window only; it goes alone). |
 | `ai.key provider=anthropic key=…` | Keeps a key. It shows as `key=••••`. |
 | `ai.mode mode=plan` | Chooses what the assistant may change. |
 | `ai.ask text="…"` | Asks the assistant. |
 | `ai.compact focus="the offsets"` | Summarizes the chat now. |
 | `ai.pin text="…"` | Pins a note to the chat. |
 | `ai.stop` | Stops the assistant. |
-| `ai.budget day_usd=5` | Sets a budget. |
-| `ai.usage [days=<n>] [provider=<id>] [path=<file.csv>]` | Tokens and money spent today and this month; one row per day for the last `days` days (7 when not given, at most 400; days with no spending are left out); each provider's rate limits as its last answer reported them, with the time they were reported. `provider=` narrows the totals, the days and the limits to one provider. `path=` writes every turn as CSV. |
+| `ai.budget [provider=<id>] [clear=true] [chat_usd=…] [day_usd=…] [month_usd=…] [chat_tokens=…] [day_tokens=…] [month_tokens=…] [compact_at=…]` | Spending limits per chat, day and month, in US dollars and tokens (0 removes one). Without `provider=` they are the limits for all providers together; with it, that provider's own limits, which count only its spending. `clear=true` removes every limit of that scope first. Warns at 80 %, asks before going on at 100 %. `compact_at` (a percentage or 0 to 1) is when a chat is summarized; it is the same for every provider. |
+| `ai.usage [days=<n>] [provider=<id>] [path=<file.csv>]` | Tokens and money spent today and this month; one row per day for the last `days` days (7 when not given, at most 400; days with no spending are left out); each provider's rate limits as its last answer reported them, with the time they were reported; the budget state of the total and, below it, of each provider with limits of its own. `provider=` narrows the totals, the days and the limits to one provider. `path=` writes every turn as CSV. |
 
 Without a window, `ai.ask` runs the whole exchange and prints it. There,
 Ask works as Plan, because nobody is there to approve.
@@ -1436,6 +1479,20 @@ robot, as for every configuration OpenStation writes.
     `import path=<file>` (one undo step); a file that cannot be read is
     refused with "Import of <file> failed:" and the reason, as in the
     status bar.
+    - **When a part file cannot be read**, OpenStation says what is
+      wrong and where: for an STL file the line that stops looking like
+      a facet, or, for a binary STL file, the triangle count its header
+      states against the file's length; for an OBJ file the line of the
+      bad statement where it can be found; for a glTF file the JSON line
+      and column or the part of the document at fault. Fix the file in
+      the program that wrote it, or export it again.
+    - **Unindexed glTF.** Some exporters write a glTF mesh without
+      vertex indices: three vertices for every triangle, so neighbouring
+      triangles share no vertex. OpenStation welds such a mesh as it
+      reads it: vertices whose coordinates are exactly equal become one
+      vertex. Coordinates are never moved or rounded, and a file without
+      repeated positions keeps its vertex order. Meshes with indices are
+      kept exactly as the file has them.
   - **Exact CAD from STEP or SAT:** a STEP or SAT part keeps its real geometry. Its
     edges are the CAD edges (no triangle diagonals in Shaded + edges or
     Wireframe), and every circular edge (hole rims, bosses, fillets'
@@ -1724,6 +1781,17 @@ robot, as for every configuration OpenStation writes.
   named. Note: this is **not** a RobotWare `.backup` and cannot be
   restored from a FlexPendant; loading the `.mod` onto a controller by
   hand works, and direct transfer arrives with M6.
+
+  Restoring a package is not offered in the window yet; OpenStation's
+  backup library does it as follows. A package can be restored into a new or an empty folder. The
+  restored folder holds a small file `.openstation-restore`; it marks the
+  folder as one OpenStation restored, and only such a folder may later be
+  replaced by a restore. If a restore is interrupted (the computer stops in
+  the middle), OpenStation puts the folder back as it was, or finishes the
+  restore, the next time it restores into the same folder, and tells you
+  which. A folder named `.<name>.osrestore-...` or `.<name>.osold-...` that
+  is left beside it after a crash is never deleted by OpenStation; you can
+  delete it when you no longer need it.
 - **Controller backups** (IRC5, RobotWare 6) — see the next section.
 - **The RAPID toolchain** (M1): lexer, parser, semantic checker, formatter
   and IR lowering, with checks against a chosen target RobotWare
@@ -1935,8 +2003,13 @@ of its motion task (`T_ROB1`).
    `\ < > " | ? *` or a control character, two names that differ only in
    upper and lower case, or a path longer than 240 bytes or deeper than 32
    folders. The message names the file and the reason. Writing as a `.tar`
-   is not affected. A plain-text **change report** is written beside the
-   backup (what changed, where, whether it was simulated after the last
+   is not affected. The folder you write into may be new or empty.
+   OpenStation builds the backup in a hidden folder beside it
+   (`.<name>.osrestore-...`), reads every file back, and only then moves it
+   into place, so the destination never holds half a backup. If a program
+   has a file open in a folder OpenStation must move, the write stops and
+   says so; close the program and try again. A plain-text **change
+   report** is written beside the backup (what changed, where, whether it was simulated after the last
    edit). **Write changed modules only** writes just the edited `.mod` /
    `.sys` files, for loading them one by one on the controller.
 
@@ -2235,6 +2308,20 @@ not built yet).
     **Cancel**).
   - **Pause all**, **Resume**, **Stop all** (stops every computation and
     puts the run playing back at its start).
+- **Playback from the Command line, scripts and AI clients.**
+  `playback.seek t=12.5` (seconds) or `playback.seek at=0.5` (half the run)
+  puts the robot where the last run had it then and pauses; `t=` outside
+  the run is taken as its start or end. `playback.play` plays the run in
+  the 3D view (`rate=2` plays it twice as fast and keeps that speed); it
+  needs the window, so a script, the local API or an AI client without the
+  window uses `playback.seek`. `playback.pause` stops where it is;
+  `playback.rewind` goes back to the start, paused. They work the same for
+  a station's run and an opened backup's, change nothing in the station
+  and are not undo steps. The Play/Pause button, the slider, the **Go**
+  buttons and the Space / Shift+F5 shortcuts send these commands; while
+  you drag the slider the robot follows it, and one `playback.seek` is
+  recorded where you let go. Without a run, Play/Pause and Rewind say
+  "simulate first" in the status bar.
 - **Closest approaches** (Simulation ▸ Run, for a station under Last run
   and for an opened backup in its Run tab; the same section in both):
   where the last run came closest to trouble, each with **Go**, which puts

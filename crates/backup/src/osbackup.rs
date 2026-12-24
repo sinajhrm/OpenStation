@@ -75,9 +75,9 @@
 //! 6. the decoded names pass [`safe_path::check_all`], and geometry files
 //!    are named by their hash.
 //!
-//! The full story of the format's decisions: docs/plan/notes/M7-a2.md
-//! (section "Decisions and assumptions"), which goes into docs/decisions.md
-//! as the entry "Station backup format 1 (`backup::osbackup`)".
+//! The full story of the format's decisions: docs/decisions.md, entry
+//! "Round 6 of the completion plan", section "Station backup format 1:
+//! strict tar, canonical headers, frozen manifest (M7-a2)".
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
