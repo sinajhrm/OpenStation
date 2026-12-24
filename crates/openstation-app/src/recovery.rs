@@ -10,9 +10,21 @@
 //! one's copy (the lock cannot be opened) from one left behind (it can).
 //! Elsewhere a copy counts as left behind once it is an hour old
 //! **[UNVERIFIED]** (no Linux or macOS machine here).
+//!
+//! The window writes the copy on a background thread, from a snapshot of
+//! the station taken on its own thread. A write that finishes after the
+//! work was saved, or after leaving on purpose, must not bring the copy
+//! back: [`Recovery::clear`] moves a generation on, and the background
+//! write goes through [`Recovery::save_if`], which puts the copy in place
+//! only while the generation is still the one taken with the snapshot,
+//! under the same lock as `clear`. The bytes are written and flushed
+//! beside the copy before that lock is taken ([`crate::fsutil::stage`]),
+//! so under it there is only the rename: a Save that lands during an
+//! autosave's write waits for a rename, not for the write.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 /// How often unsaved work is copied.
@@ -34,6 +46,9 @@ pub struct Recovery {
     dir: PathBuf,
     id: String,
     _lock: Option<File>,
+    /// Moves on at every [`Recovery::clear`]; held while the copy is
+    /// renamed into place or removed (not while its bytes are written).
+    generation: Mutex<u64>,
 }
 
 /// Open the lock without sharing (Windows), so a second app cannot.
@@ -59,6 +74,7 @@ impl Recovery {
             dir,
             id: id.to_owned(),
             _lock: lock,
+            generation: Mutex::new(0),
         }
     }
 
@@ -68,19 +84,84 @@ impl Recovery {
         self.dir.join(format!("{}.ostation", self.id))
     }
 
-    /// Write the copy (to a temporary file first, so a crash mid-write
-    /// leaves the last copy whole).
-    ///
-    /// # Errors
-    /// The file system's reason.
-    pub fn save(&self, text: &str) -> Result<(), String> {
-        let tmp = self.dir.join(format!("{}.tmp", self.id));
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, self.path()).map_err(|e| format!("{}: {e}", self.path().display()))
+    /// The generation lock. A thread that panicked while holding it left
+    /// nothing half done that the number could show, so its value is used.
+    fn lock(&self) -> MutexGuard<'_, u64> {
+        self.generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Remove the copy (the work was saved, or left on purpose).
+    /// The generation now: take it with the snapshot a background write
+    /// saves, and hand it to [`Recovery::save_if`].
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        *self.lock()
+    }
+
+    /// Write the copy now, whole or not at all (written and flushed beside
+    /// it, then renamed into place: a crash mid-write leaves the last copy
+    /// as it was).
+    ///
+    /// # Errors
+    /// The file system's reason, with the file it concerns.
+    pub fn save(&self, text: &str) -> Result<(), String> {
+        let staged = self.stage(text)?;
+        let held = self.lock();
+        let result = staged
+            .commit()
+            .map_err(|e| format!("{}: {e}", self.path().display()));
+        drop(held);
+        result
+    }
+
+    /// Write the copy only if nothing cleared it since `generation` was
+    /// taken ([`Recovery::generation`]): a late background write after a
+    /// save, or after leaving on purpose, writes nothing. True when it
+    /// wrote.
+    ///
+    /// The bytes are written beside the copy without the lock; the lock
+    /// is held only to check the generation and rename the file into
+    /// place, so [`Recovery::clear`] on the window's thread never waits
+    /// for a large write.
+    ///
+    /// # Errors
+    /// The file system's reason, with the file it concerns.
+    pub fn save_if(&self, generation: u64, text: &str) -> Result<bool, String> {
+        let staged = self.stage(text)?;
+        self.commit_if(generation, staged)
+    }
+
+    /// The slow half of [`Recovery::save_if`], without the lock.
+    fn stage(&self, text: &str) -> Result<crate::fsutil::Staged, String> {
+        let path = self.path();
+        crate::fsutil::stage(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The quick half of [`Recovery::save_if`]: under the lock, put the
+    /// staged copy in place if the generation is unchanged, else drop it
+    /// (its temporary file goes with it).
+    fn commit_if(&self, generation: u64, staged: crate::fsutil::Staged) -> Result<bool, String> {
+        let held = self.lock();
+        if *held != generation {
+            drop(held);
+            drop(staged);
+            return Ok(false);
+        }
+        let result = staged
+            .commit()
+            .map(|()| true)
+            .map_err(|e| format!("{}: {e}", self.path().display()));
+        drop(held);
+        result
+    }
+
+    /// Remove the copy (the work was saved, or left on purpose), and stop
+    /// any background write started before from writing it again. Waits
+    /// at most for a rename in progress, never for a write.
     pub fn clear(&self) {
+        let mut held = self.lock();
+        *held = held.wrapping_add(1);
         let _ = std::fs::remove_file(self.path());
     }
 
@@ -173,6 +254,92 @@ mod tests {
         me.clear();
         assert!(!me.path().exists());
         drop(other);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The files in `d`, sorted.
+    fn listing(d: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn late_save_after_clear_writes_nothing() {
+        // A temporary folder of the test's own: never the user's autosave
+        // folder.
+        let d = dir("late");
+        let r = Recovery::start(d.clone(), "2001");
+        // A background write takes its generation with its snapshot …
+        let taken = r.generation();
+        // … and while it serialises, the work is saved (or left).
+        r.clear();
+        assert_ne!(r.generation(), taken);
+        assert_eq!(r.save_if(taken, "late copy"), Ok(false));
+        assert!(!r.path().exists());
+        // A write started after that writes.
+        let now = r.generation();
+        assert_eq!(r.save_if(now, "fresh copy"), Ok(true));
+        assert_eq!(std::fs::read_to_string(r.path()).unwrap(), "fresh copy");
+        // A clear removes it; the generation taken before still writes
+        // nothing, the copy stays gone.
+        r.clear();
+        assert_eq!(r.save_if(now, "late again"), Ok(false));
+        assert!(!r.path().exists());
+        // Only the lock is left: no copy, no temporary file.
+        assert_eq!(listing(&d), vec!["2001.lock".to_owned()]);
+        drop(r);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_clear_during_a_background_write_waits_for_no_write() {
+        let d = dir("during");
+        let r = Recovery::start(d.clone(), "2003");
+        r.save("an earlier copy").unwrap();
+        // A background write takes its generation, and its slow half (the
+        // bytes written and flushed beside the copy) holds no lock …
+        let taken = r.generation();
+        let staged = r.stage("late copy").unwrap();
+        assert!(r.generation.try_lock().is_ok());
+        // … so a Save landing now clears at once, and the copy is gone.
+        r.clear();
+        assert!(!r.path().exists());
+        // The write's quick half then finds the generation moved on: the
+        // copy stays gone and its temporary file goes with it.
+        assert_eq!(r.commit_if(taken, staged), Ok(false));
+        assert!(!r.path().exists());
+        assert_eq!(listing(&d), vec!["2003.lock".to_owned()]);
+        drop(r);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_replaces_the_copy_whole_and_leaves_no_temporary_file() {
+        let d = dir("whole");
+        let r = Recovery::start(d.clone(), "2002");
+        r.save("a first copy, longer than the second").unwrap();
+        r.save("second").unwrap();
+        assert_eq!(std::fs::read_to_string(r.path()).unwrap(), "second");
+        assert_eq!(
+            listing(&d),
+            vec!["2002.lock".to_owned(), "2002.ostation".to_owned()]
+        );
+        // A folder where the copy goes: the write fails with a message
+        // naming the file, and the folder is left as it was.
+        r.clear();
+        std::fs::create_dir(r.path()).unwrap();
+        std::fs::write(r.path().join("inside.txt"), "untouched").unwrap();
+        let e = r.save_if(r.generation(), "copy").unwrap_err();
+        assert!(e.contains("2002.ostation"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(r.path().join("inside.txt")).unwrap(),
+            "untouched"
+        );
+        drop(r);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

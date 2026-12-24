@@ -30,8 +30,10 @@ pub mod plan;
 
 use eframe::egui_wgpu::{self, wgpu};
 use eframe::wgpu::util::DeviceExt as _;
-use geometry::{LineVertex, MeshBuffers};
+use geometry::LineVertex;
+use station_model::mesh::Mesh;
 use station_model::scene::DisplayMode;
+use std::sync::Arc;
 
 /// The depth format the application configures eframe with
 /// (`NativeOptions::depth_buffer = 32`).
@@ -106,6 +108,28 @@ impl DrawItem {
     }
 }
 
+/// The meshes whose edges must be built before a frame draws: each mesh
+/// an item draws with edges that the renderer holds without them, once.
+/// `edges_built` answers for a mesh index: `None` when the renderer does
+/// not hold the mesh, `Some(built)` when it does. The renderer asks this
+/// in every frame it uploads ([`SceneRenderer`]), so a mesh's edges are
+/// built the first time they are drawn and a mesh only ever shaded never
+/// builds them.
+#[must_use]
+pub fn edges_to_build(
+    items: &[DrawItem],
+    edges_built: impl Fn(usize) -> Option<bool>,
+) -> Vec<usize> {
+    let mut build: Vec<usize> = items
+        .iter()
+        .filter(|item| item.edges.is_some() && edges_built(item.mesh) == Some(false))
+        .map(|item| item.mesh)
+        .collect();
+    build.sort_unstable();
+    build.dedup();
+    build
+}
+
 /// Everything one frame draws. Assembled on the UI thread without touching
 /// the GPU; consumed by the paint callback.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,8 +141,10 @@ pub struct SceneFrame {
     pub items: Vec<DrawItem>,
     /// World-space colored lines (grid, axes, triads, bounding boxes).
     pub lines: Vec<LineVertex>,
-    /// Meshes the renderer may not have yet, keyed by mesh index.
-    pub new_meshes: Vec<(usize, MeshBuffers)>,
+    /// Meshes the renderer may not have yet, keyed by mesh index: shared
+    /// handles to the station's own meshes, so building the frame copies
+    /// no vertices.
+    pub new_meshes: Vec<(usize, Arc<Mesh>)>,
     /// Drop every resident mesh first (set when a new station replaced
     /// the old one, so stale indices cannot show old geometry).
     pub reset_meshes: bool,
@@ -149,13 +175,38 @@ impl SceneFrame {
 
 /// One mesh resident on the GPU.
 struct MeshGpu {
+    /// The station's mesh, kept to build its edges when they are first
+    /// drawn.
+    mesh: Arc<Mesh>,
     vertices: wgpu::Buffer,
     tri_indices: wgpu::Buffer,
     tri_count: u32,
-    /// Each edge's two ends (24 bytes per edge), one instance each.
-    edge_segments: wgpu::Buffer,
-    edge_count: u32,
+    /// Each edge's two ends (24 bytes per edge), one instance each, and
+    /// how many edges there are: built the first time a frame draws this
+    /// mesh's edges (a mesh only ever shaded never holds them).
+    edges: Option<(wgpu::Buffer, u32)>,
     vertex_count: u32,
+}
+
+impl MeshGpu {
+    /// Its edge segments on the GPU, built now if no frame drew them yet.
+    fn ensure_edges(&mut self, device: &wgpu::Device) {
+        if self.edges.is_some() {
+            return;
+        }
+        let mut segments = geometry::edge_segments(&self.mesh);
+        let count = u32::try_from(segments.len()).unwrap_or(u32::MAX);
+        if segments.is_empty() {
+            // A buffer is never empty; none of it is drawn.
+            segments.push([0.0; 6]);
+        }
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene_mesh_edges"),
+            contents: bytemuck::cast_slice(&segments),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.edges = Some((buffer, count));
+    }
 }
 
 /// The renderer: pipelines plus resident resources. Stored in egui's
@@ -490,44 +541,36 @@ impl SceneRenderer {
         self.meshes.get(id).is_some_and(Option::is_some)
     }
 
-    /// Upload a mesh (idempotent per index). True when it was uploaded now.
-    pub fn upload_mesh(&mut self, device: &wgpu::Device, id: usize, buffers: &MeshBuffers) -> bool {
+    /// Upload a mesh's vertices and triangles (idempotent per index); its
+    /// edges wait until a frame draws them. True when it was uploaded now.
+    pub fn upload_mesh(&mut self, device: &wgpu::Device, id: usize, mesh: &Arc<Mesh>) -> bool {
         if self.has_mesh(id) {
             return false;
         }
         if self.meshes.len() <= id {
             self.meshes.resize_with(id + 1, || None);
         }
+        let positions = geometry::vertex_positions(mesh);
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_mesh_vertices"),
-            contents: bytemuck::cast_slice(&buffers.positions),
+            contents: bytemuck::cast_slice(&positions),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        // The triangles are already the index layout: no copy.
         let tri_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_mesh_tris"),
-            contents: bytemuck::cast_slice(&buffers.tri_indices),
+            contents: bytemuck::cast_slice::<[u32; 3], u8>(mesh.triangles()),
             usage: wgpu::BufferUsages::INDEX,
-        });
-        let mut segments = buffers.edge_segments();
-        let edge_count = segments.len() as u32;
-        if segments.is_empty() {
-            // A buffer is never empty; none of it is drawn.
-            segments.push([0.0; 6]);
-        }
-        let edge_segments = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("scene_mesh_edges"),
-            contents: bytemuck::cast_slice(&segments),
-            usage: wgpu::BufferUsages::VERTEX,
         });
         let slot = self.meshes.get_mut(id);
         if let Some(slot) = slot {
             *slot = Some(MeshGpu {
+                mesh: Arc::clone(mesh),
                 vertices,
                 tri_indices,
-                tri_count: buffers.tri_indices.len() as u32,
-                edge_segments,
-                edge_count,
-                vertex_count: buffers.positions.len() as u32,
+                tri_count: (mesh.triangle_count() * 3) as u32,
+                edges: None,
+                vertex_count: positions.len() as u32,
             });
             return true;
         }
@@ -539,14 +582,28 @@ impl SceneRenderer {
             self.meshes.clear();
         }
         let mut uploaded = false;
-        for (id, buffers) in &frame.new_meshes {
-            uploaded |= self.upload_mesh(device, *id, buffers);
+        for (id, mesh) in &frame.new_meshes {
+            uploaded |= self.upload_mesh(device, *id, mesh);
         }
         if uploaded {
             self.resident.store(
                 resident_stamp(frame.frame_no),
                 std::sync::atomic::Ordering::Release,
             );
+        }
+        // Edges of the meshes this frame draws with edges, the first time
+        // they are drawn (the renderer, not the window, remembers which it
+        // holds, so a dropped frame or a reset cannot lose track).
+        let build = edges_to_build(&frame.items, |id| {
+            self.meshes
+                .get(id)
+                .and_then(Option::as_ref)
+                .map(|m| m.edges.is_some())
+        });
+        for id in build {
+            if let Some(Some(mesh)) = self.meshes.get_mut(id) {
+                mesh.ensure_edges(device);
+            }
         }
 
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&frame.globals));
@@ -629,15 +686,20 @@ impl SceneRenderer {
             if item.edges.is_none() {
                 continue;
             }
-            let Some(mesh) = self.meshes.get(item.mesh).and_then(Option::as_ref) else {
+            let Some((segments, count)) = self
+                .meshes
+                .get(item.mesh)
+                .and_then(Option::as_ref)
+                .and_then(|m| m.edges.as_ref())
+            else {
                 continue;
             };
-            if mesh.edge_count == 0 {
+            if *count == 0 {
                 continue;
             }
             pass.set_bind_group(1, &self.object_bg, &offset_of(i));
-            pass.set_vertex_buffer(0, mesh.edge_segments.slice(..));
-            pass.draw(0..6, 0..mesh.edge_count);
+            pass.set_vertex_buffer(0, segments.slice(..));
+            pass.draw(0..6, 0..*count);
         }
 
         pass.set_pipeline(&self.points);
@@ -714,5 +776,54 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
         if let Some(renderer) = resources.get::<SceneRenderer>() {
             renderer.draw(&self.frame, pass);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(mesh: usize, edges: bool) -> DrawItem {
+        DrawItem {
+            mesh,
+            model: [[0.0; 4]; 4],
+            color: [1.0; 4],
+            mode: if edges {
+                DisplayMode::ShadedEdges
+            } else {
+                DisplayMode::Shaded
+            },
+            depth: 0.0,
+            edges: edges.then_some(EdgeStyle {
+                color: [0.0, 0.0, 0.0, 1.0],
+                width: 1.0,
+                halo: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn edges_are_built_for_meshes_drawn_with_edges_the_first_time_only() {
+        // Mesh 0 and 3 drawn with edges (0 twice), 1 shaded, 2 with edges
+        // already built, 4 with edges but not held by the renderer.
+        let items = [
+            item(3, true),
+            item(0, true),
+            item(1, false),
+            item(2, true),
+            item(0, true),
+            item(4, true),
+        ];
+        let held = |id: usize| match id {
+            0 | 1 | 3 => Some(false),
+            2 => Some(true),
+            _ => None,
+        };
+        assert_eq!(edges_to_build(&items, held), vec![0, 3]);
+        // Once built, the next frame builds nothing.
+        assert!(edges_to_build(&items, |id| (id < 4).then_some(true)).is_empty());
+        // Only shaded: nothing, even though no mesh has edges.
+        let shaded = [item(0, false), item(1, false)];
+        assert!(edges_to_build(&shaded, |_| Some(false)).is_empty());
     }
 }

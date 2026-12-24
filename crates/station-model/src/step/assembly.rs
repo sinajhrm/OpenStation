@@ -271,10 +271,11 @@ pub fn merge_parts(
         positions.extend_from_slice(part.mesh.positions());
         triangles.extend(part.mesh.triangles().iter().map(|t| t.map(|i| i + base)));
         outlined |= part.mesh.outline().is_some();
+        // The part's cached edges, read in place (no copy of the list).
         outline.extend(
             part.mesh
                 .display_edges()
-                .into_iter()
+                .iter()
                 .map(|e| e.map(|i| i + base)),
         );
         circles.extend(part.circles);

@@ -298,7 +298,7 @@ impl Mesh {
     /// ready. Meant for a background thread; each cache is built at most
     /// once whoever asks first.
     pub fn prewarm(&self) {
-        let _ = self.display_edges_shared();
+        let _ = self.display_edges();
         let _ = self.bvh();
     }
 
@@ -371,22 +371,29 @@ impl Mesh {
 
     /// The edges to draw in the edge display modes: the outline when
     /// there is one, otherwise every distinct triangle edge
-    /// ([`Mesh::unique_edges`]). A copy of [`Mesh::display_edges_shared`];
-    /// prefer that one where a borrowed slice will do.
+    /// ([`Mesh::unique_edges`]). Built on first use (it blocks while
+    /// another thread builds them) and then shared by every clone, so a
+    /// call copies nothing.
     #[must_use]
-    pub fn display_edges(&self) -> Vec<[u32; 2]> {
-        self.display_edges_shared().to_vec()
-    }
-
-    /// The edges to draw (see [`Mesh::display_edges`]) without a copy:
-    /// built on first use (it blocks while another thread builds them)
-    /// and then shared by every clone.
-    #[must_use]
-    pub fn display_edges_shared(&self) -> Arc<[[u32; 2]]> {
+    pub fn display_edges(&self) -> Arc<[[u32; 2]]> {
         Arc::clone(self.edges.get_or_init(|| match &self.outline {
             Some(edges) => Arc::from(edges.as_slice()),
             None => Arc::from(self.unique_edges()),
         }))
+    }
+
+    /// The edges to draw if they are already built; never blocks or
+    /// builds.
+    #[must_use]
+    pub fn display_edges_if_built(&self) -> Option<&Arc<[[u32; 2]]>> {
+        self.edges.get()
+    }
+
+    /// The same as [`Mesh::display_edges`] (the name it had while
+    /// `display_edges` still returned a copy).
+    #[must_use]
+    pub fn display_edges_shared(&self) -> Arc<[[u32; 2]]> {
+        self.display_edges()
     }
 
     /// Vertex positions.
@@ -512,10 +519,10 @@ impl Mesh {
         // An outline on either side survives: the side without one
         // contributes all of its triangle edges.
         if self.outline.is_some() || other.outline.is_some() {
-            let mut edges = self.display_edges();
+            let mut edges = self.display_edges().to_vec();
             edges.extend(
                 other
-                    .display_edges_shared()
+                    .display_edges()
                     .iter()
                     .map(|&[a, b]| [a + offset, b + offset]),
             );
@@ -946,11 +953,11 @@ mod tests {
     fn clones_share_caches_and_compare_by_geometry() {
         let m = Mesh::capped_cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), 4.0, 4.0, 12);
         let unbuilt = m.clone();
-        let edges = m.display_edges_shared();
+        let edges = m.display_edges();
         let tree = m.bvh();
         // A clone taken after the build shares both caches.
         let clone = m.clone();
-        assert!(Arc::ptr_eq(&clone.display_edges_shared(), &edges));
+        assert!(Arc::ptr_eq(&clone.display_edges(), &edges));
         assert!(Arc::ptr_eq(&clone.bvh(), &tree));
         // A copy taken before the build has its own (empty) caches and
         // still compares equal, both ways, and prints the same.
@@ -959,30 +966,37 @@ mod tests {
         assert_eq!(m, unbuilt);
         assert_eq!(format!("{unbuilt:?}"), format!("{m:?}"));
         assert!(!format!("{m:?}").contains("edges"));
-        assert_eq!(&unbuilt.display_edges_shared()[..], &edges[..]);
-        assert!(!Arc::ptr_eq(&unbuilt.display_edges_shared(), &edges));
+        assert_eq!(&unbuilt.display_edges()[..], &edges[..]);
+        assert!(!Arc::ptr_eq(&unbuilt.display_edges(), &edges));
         // A scaled copy shares the edges (same vertex pairs), not the tree.
         let scaled = m.scaled(glam::DVec3::splat(2.0)).unwrap();
-        assert!(Arc::ptr_eq(&scaled.display_edges_shared(), &edges));
+        assert!(Arc::ptr_eq(&scaled.display_edges(), &edges));
         assert!(scaled.bvh_if_built().is_none());
         // prewarm builds both caches.
         let fresh = Mesh::cuboid(Vec3::ZERO, Vec3::ONE);
+        assert!(fresh.display_edges_if_built().is_none());
         fresh.prewarm();
         assert!(fresh.bvh_if_built().is_some());
+        assert!(Arc::ptr_eq(
+            fresh.display_edges_if_built().unwrap(),
+            &fresh.display_edges()
+        ));
         // A clone taken right after shares edges that prewarm built.
         let copy = fresh.clone();
+        assert!(Arc::ptr_eq(&copy.display_edges(), &fresh.display_edges()));
+        // Every call hands out the one cached list, under either name:
+        // nothing is copied.
+        assert!(Arc::ptr_eq(&fresh.display_edges(), &fresh.display_edges()));
         assert!(Arc::ptr_eq(
-            &copy.display_edges_shared(),
+            &fresh.display_edges(),
             &fresh.display_edges_shared()
         ));
-        // The copying form gives the same edges.
-        assert_eq!(fresh.display_edges(), fresh.display_edges_shared().to_vec());
     }
 
     #[test]
     fn append_transformed_resets_the_caches() {
         let mut m = Mesh::cuboid(Vec3::ZERO, Vec3::ONE);
-        let edges = m.display_edges_shared();
+        let edges = m.display_edges();
         assert_eq!(edges.len(), 18);
         let _ = m.bvh();
         m.append_transformed(
@@ -991,7 +1005,7 @@ mod tests {
         )
         .unwrap();
         assert!(m.bvh_if_built().is_none());
-        let after = m.display_edges_shared();
+        let after = m.display_edges();
         assert!(!Arc::ptr_eq(&after, &edges));
         assert_eq!(after.len(), 36);
         assert_eq!(&after[..], &m.unique_edges()[..]);
@@ -999,7 +1013,7 @@ mod tests {
         assert_eq!(m.bounds().unwrap().max, Vec3::new(6.0, 1.0, 1.0));
         // Attaching an outline replaces the cached triangle edges.
         let outlined = m.with_outline(vec![[0, 1], [2, 3]]).unwrap();
-        assert_eq!(&outlined.display_edges_shared()[..], &[[0, 1], [2, 3]]);
+        assert_eq!(&outlined.display_edges()[..], &[[0, 1], [2, 3]]);
     }
 
     #[test]

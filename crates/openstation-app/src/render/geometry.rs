@@ -166,54 +166,29 @@ pub fn push_aabb(out: &mut Vec<LineVertex>, aabb: Aabb, pose: Pose, color: [u8; 
     }
 }
 
-/// A mesh converted to the renderer's buffer layout: tightly packed `f32`
-/// positions, triangle indices, and unique-edge line indices.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MeshBuffers {
-    /// Vertex positions, 12 bytes each.
-    pub positions: Vec<[f32; 3]>,
-    /// Triangle-list indices.
-    pub tri_indices: Vec<u32>,
-    /// Line-list indices: a CAD part's real edges, or each unique mesh
-    /// edge once.
-    pub edge_indices: Vec<u32>,
+/// A mesh's vertex positions in the renderer's vertex layout: tightly
+/// packed `f32` triples, 12 bytes each.
+#[must_use]
+pub fn vertex_positions(mesh: &Mesh) -> Vec<[f32; 3]> {
+    mesh.positions().iter().map(|p| p.to_array()).collect()
 }
 
-impl MeshBuffers {
-    /// Build the GPU layout from a station mesh.
-    #[must_use]
-    pub fn from_mesh(mesh: &Mesh) -> Self {
-        let positions = mesh.positions().iter().map(|p| p.to_array()).collect();
-        let tri_indices = mesh.triangles().iter().flatten().copied().collect();
-        // The mesh's cached edges: built once per mesh, shared by clones.
-        let edge_indices = mesh
-            .display_edges_shared()
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
-        Self {
-            positions,
-            tri_indices,
-            edge_indices,
-        }
-    }
-
-    /// The edges as segments (both ends' positions), the renderer's
-    /// per-edge instances: an edge is drawn as a band as wide as its pen.
-    #[must_use]
-    pub fn edge_segments(&self) -> Vec<[f32; 6]> {
-        self.edge_indices
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .filter_map(|[i, j]| {
-                let a = self.positions.get(*i as usize)?;
-                let b = self.positions.get(*j as usize)?;
-                Some([a[0], a[1], a[2], b[0], b[1], b[2]])
-            })
-            .collect()
-    }
+/// A mesh's edges to draw (a CAD part's real edges, or each distinct
+/// triangle edge once: [`Mesh::display_edges`], cached on the mesh) as
+/// segments of both ends' positions, the renderer's per-edge instances: an
+/// edge is drawn as a band as wide as its pen. Built only when an edge of
+/// the mesh is first drawn, so a mesh only ever shaded never pays for it.
+#[must_use]
+pub fn edge_segments(mesh: &Mesh) -> Vec<[f32; 6]> {
+    let positions = mesh.positions();
+    mesh.display_edges()
+        .iter()
+        .filter_map(|&[i, j]| {
+            let a = positions.get(i as usize)?;
+            let b = positions.get(j as usize)?;
+            Some([a.x, a.y, a.z, b.x, b.y, b.z])
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -293,28 +268,79 @@ mod tests {
     }
 
     #[test]
-    fn mesh_buffers_match_the_mesh() {
+    fn vertex_positions_match_the_mesh() {
         let mesh = Mesh::cuboid(Vec3::ZERO, Vec3::ONE);
-        let b = MeshBuffers::from_mesh(&mesh);
-        assert_eq!(b.positions.len(), 8);
-        assert_eq!(b.tri_indices.len(), 36);
-        assert_eq!(b.edge_indices.len(), 18 * 2);
-        assert!(b.tri_indices.iter().all(|&i| i < 8));
+        let v = vertex_positions(&mesh);
+        assert_eq!(v.len(), 8);
+        for (got, p) in v.iter().zip(mesh.positions()) {
+            assert_eq!(*got, p.to_array());
+        }
+        // The triangles go to the GPU as they are: 12 bytes each.
+        assert_eq!(
+            bytemuck::cast_slice::<[u32; 3], u8>(mesh.triangles()).len(),
+            36 * 4
+        );
+    }
+
+    /// The segments as the renderer built them before edges were made
+    /// lazily: every position copied, the edge list flattened into
+    /// indices, then paired. The lazy form must give the same instances,
+    /// in the same order, so the edges drawn do not change.
+    fn segments_the_old_way(mesh: &Mesh, edges: &[[u32; 2]]) -> Vec<[f32; 6]> {
+        let positions: Vec<[f32; 3]> = mesh.positions().iter().map(|p| p.to_array()).collect();
+        let indices: Vec<u32> = edges.iter().flatten().copied().collect();
+        indices
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|[i, j]| {
+                let a = positions.get(*i as usize)?;
+                let b = positions.get(*j as usize)?;
+                Some([a[0], a[1], a[2], b[0], b[1], b[2]])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn edge_segments_from_cached_edges() {
+        // A plain mesh: every distinct triangle edge once.
+        let cube = Mesh::cuboid(Vec3::new(-1.0, 2.0, 0.5), Vec3::new(3.0, 4.0, 7.25));
+        let segs = edge_segments(&cube);
+        assert_eq!(segs.len(), 18);
+        assert_eq!(segs, segments_the_old_way(&cube, &cube.unique_edges()));
+        // They came from the mesh's cache, which a later call (the
+        // renderer's next upload, a clone's) shares rather than rebuilds.
+        let cached = cube.display_edges();
+        assert!(std::sync::Arc::ptr_eq(
+            &cached,
+            &cube.clone().display_edges()
+        ));
+        // A CAD part draws its real edges, not its triangles'.
+        let outlined = Mesh::cuboid(Vec3::ZERO, Vec3::ONE)
+            .with_outline(vec![[0, 1], [1, 2], [6, 7]])
+            .unwrap();
+        let segs = edge_segments(&outlined);
+        assert_eq!(segs.len(), 3);
+        assert_eq!(
+            segs,
+            segments_the_old_way(&outlined, &[[0, 1], [1, 2], [6, 7]])
+        );
+        let p = outlined.positions();
+        assert_eq!(&segs[2][0..3], &p[6].to_array());
+        assert_eq!(&segs[2][3..6], &p[7].to_array());
+        // A round mesh with many shared edges.
+        let cyl = Mesh::capped_cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), 5.0, 9.0, 24);
+        assert_eq!(
+            edge_segments(&cyl),
+            segments_the_old_way(&cyl, &cyl.unique_edges())
+        );
+        // No triangles, no edges.
+        assert!(edge_segments(&Mesh::default()).is_empty());
     }
 
     #[test]
     fn line_vertex_is_pod_sized() {
         // The renderer reads pairs as one 40-byte instance.
         assert_eq!(std::mem::size_of::<LineVertex>(), 20);
-    }
-
-    #[test]
-    fn edge_segments_pair_the_edge_indices() {
-        let mesh = Mesh::cuboid(Vec3::ZERO, Vec3::ONE);
-        let b = MeshBuffers::from_mesh(&mesh);
-        let segs = b.edge_segments();
-        assert_eq!(segs.len(), b.edge_indices.len() / 2);
-        let first = b.positions[b.edge_indices[0] as usize];
-        assert_eq!(&segs[0][0..3], &first);
     }
 }

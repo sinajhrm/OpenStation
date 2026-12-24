@@ -7,7 +7,7 @@ use crate::hook::AppAutomation;
 use crate::i18n::{Text, tr};
 use crate::look::{Pen, Role};
 use crate::program::{self, MoveKind};
-use crate::render::geometry::{self, LineVertex, MeshBuffers};
+use crate::render::geometry::{self, LineVertex};
 use crate::render::plan::{self, EdgeLook, ObjectDraw};
 use crate::render::{DrawItem, EdgeStyle, Globals, SceneCallback, SceneFrame, SceneRenderer};
 use crate::state::{AppState, ClickTool};
@@ -333,7 +333,7 @@ pub struct OpenStationApp {
     /// Leaving unsaved work was answered (Don't save, or it was saved).
     leave_ok: bool,
     /// This run's autosave (none in verification runs).
-    recovery: Option<crate::recovery::Recovery>,
+    recovery: Option<Arc<crate::recovery::Recovery>>,
     /// Work a run that did not end normally left behind, offered once.
     recover_offer: Option<PathBuf>,
     last_autosave: std::time::Instant,
@@ -689,7 +689,7 @@ impl OpenStationApp {
         {
             let r = crate::recovery::Recovery::start(dir, &std::process::id().to_string());
             app.recover_offer = r.left_behind().into_iter().next();
-            app.recovery = Some(r);
+            app.recovery = Some(Arc::new(r));
         }
         if sample_cell {
             app.open_sample_cell();
@@ -1682,9 +1682,17 @@ impl OpenStationApp {
         }
         response.context_menu(|ui| self.viewport_menu(ui));
         // The perf orbit's empty-scene floor measures presenting and pacing,
-        // not the scene's per-frame vertex scans: those wait for the modes.
+        // not the scene's per-frame work: that waits for the modes.
         if !self.perf_blank {
-            self.viewport_marks(rect, vp);
+            // The scripted pointer's marks, only while a step of it still
+            // aims at one (nothing else reads them).
+            if self
+                .demo_pointer
+                .as_ref()
+                .is_some_and(context::DemoPointer::reads_marks)
+            {
+                self.viewport_marks(rect, vp);
+            }
             let _t = crate::perf::span("vp.scene_radius");
             self.state().update_scene_radius();
         }
@@ -1751,6 +1759,7 @@ impl OpenStationApp {
 
     /// The scripted pointer's marks in the 3D view (`rect`; `vp` its size),
     /// timed (the perf check's question A-P8: what makes slow frames slow).
+    /// Called only while the scripted pointer still needs one.
     fn viewport_marks(&mut self, rect: egui::Rect, vp: DVec2) {
         let _marks_t = crate::perf::span("vp.marks");
         // The scripted right-click (`--demo-menu context`) aims at the
@@ -2258,9 +2267,11 @@ impl OpenStationApp {
             }
         }
 
-        // Hand the renderer the meshes it does not hold yet. `sent_meshes`
-        // keeps the per-frame cost at zero once everything is resident; the
-        // renderer additionally ignores repeats.
+        // Hand the renderer the meshes it does not hold yet, as shared
+        // handles (no vertex is copied here, and no edge list is built:
+        // the renderer builds a mesh's edges when it first draws them).
+        // `sent_meshes` keeps the per-frame cost at zero once everything is
+        // resident; the renderer additionally ignores repeats.
         let mesh_count = state
             .station
             .objects()
@@ -2271,9 +2282,9 @@ impl OpenStationApp {
             .unwrap_or(0);
         for id in 0..mesh_count {
             if self.sent_meshes <= id
-                && let Some(mesh) = state.station.mesh(station_model::scene::MeshId(id))
+                && let Some(mesh) = state.station.mesh_arc(station_model::scene::MeshId(id))
             {
-                new_meshes.push((id, MeshBuffers::from_mesh(mesh)));
+                new_meshes.push((id, mesh));
             }
         }
         self.sent_meshes = self.sent_meshes.max(mesh_count);

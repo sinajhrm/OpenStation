@@ -2349,6 +2349,7 @@ work_texts! {
     ThemeNow => "Theme: {}. Click for the next one (the View tab has every theme and accent colour)",
     UntitledStation => "Untitled station",
     AutosaveFailed => "Autosave failed: {}",
+    AutosaveTask => "Autosave",
     StatusBackupWritten => "Wrote the backup to {}.",
     UnsavedTitle => "Unsaved changes",
     UnsavedText => "{} has changes that are not saved. Save them first?",

@@ -2,7 +2,9 @@
 //!
 //! [`write_atomic`] is the one way the app writes a whole file that must
 //! appear complete or not at all (folders that must appear whole go
-//! through the backup crate's restore engine instead).
+//! through the backup crate's restore engine instead); [`stage`] is its
+//! first half, for a caller that decides after the write whether the file
+//! is to be replaced.
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -64,14 +66,62 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
 /// # Errors
 /// The file system's error (the temporary file is gone by then).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage(path, bytes)?.commit()
+}
+
+/// The first half of [`write_atomic`], for a caller that decides only
+/// after the slow part whether the file is to be replaced: `bytes` are
+/// written to a fresh temporary sibling and flushed to disk, and nothing
+/// at `path` changes until [`Staged::commit`]. A [`Staged`] dropped
+/// without a commit removes its temporary file.
+///
+/// # Errors
+/// The file system's error (the temporary file is gone by then).
+pub fn stage(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
     let (temp, mut file) = create_temp(path)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = written.and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    let staged = Staged {
+        temp: Some(temp),
+        path: path.to_path_buf(),
+    };
+    // On failure the drop removes the temporary file.
+    written.map(|()| staged)
+}
+
+/// A whole file written beside its place, waiting to be put there
+/// ([`stage`]).
+#[derive(Debug)]
+pub struct Staged {
+    /// The temporary file, until it was renamed or removed.
+    temp: Option<PathBuf>,
+    path: PathBuf,
+}
+
+impl Staged {
+    /// Rename the temporary file onto the path (a quick step: the bytes
+    /// are already on disk), replacing an existing file.
+    ///
+    /// # Errors
+    /// The file system's error (the temporary file is gone by then).
+    pub fn commit(mut self) -> io::Result<()> {
+        let Some(temp) = self.temp.take() else {
+            return Ok(());
+        };
+        let result = fs::rename(&temp, &self.path);
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
-    result
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = fs::remove_file(temp);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +164,25 @@ mod tests {
         write_atomic(&path, b"").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"");
         assert_eq!(listing(&dir), vec!["program.tar".to_owned()]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_staged_file_changes_nothing_until_committed_and_leaves_nothing_when_dropped() {
+        let dir = scratch("staged");
+        let path = dir.join("copy.ostation");
+        write_atomic(&path, b"old").unwrap();
+        // Staged: the bytes are beside the file, the file is as it was.
+        let staged = stage(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(listing(&dir).len(), 2);
+        staged.commit().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(listing(&dir), vec!["copy.ostation".to_owned()]);
+        // Dropped without a commit: the file stays, no temporary is left.
+        drop(stage(&path, b"never").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(listing(&dir), vec!["copy.ostation".to_owned()]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

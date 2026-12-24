@@ -1777,3 +1777,77 @@ fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
         ]
     );
 }
+
+/// Building a frame hands the renderer the station's own meshes (shared,
+/// no vertex copied) and builds no edge list: the renderer builds a mesh's
+/// edges the first time it draws them, so a part only ever shaded never
+/// pays for them. What is drawn stays the same: the same items.
+#[test]
+fn a_frame_hands_over_the_stations_meshes_without_copies_or_edges() {
+    use glam::DVec3;
+    use station_model::scene::{MeshId, Pose};
+    use station_model::shapes::ShapeSpec;
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    // GIVEN a new part, drawn with edges (the edge display mode).
+    let (id, _) = h
+        .app
+        .automation
+        .state
+        .add_shape(
+            &ShapeSpec::Cylinder {
+                radius: 60.0,
+                height: 200.0,
+            },
+            ObjectKind::Part,
+            Pose::from_translation(DVec3::new(800.0, 300.0, 0.0)),
+        )
+        .unwrap();
+    h.run("display.global mode=shaded_edges").unwrap();
+    let state = &h.app.automation.state;
+    let mesh_id = state.station.object(id).unwrap().mesh.unwrap();
+    let own = state.station.mesh_arc(mesh_id).unwrap();
+    assert!(own.display_edges_if_built().is_none());
+    // WHEN the first frame is built.
+    let frame = h.scene_frame();
+    // THEN every mesh goes over once, as the station's own handle …
+    assert!(frame.new_meshes.len() > 1);
+    for (i, m) in &frame.new_meshes {
+        let station_own = h.app.automation.state.station.mesh_arc(MeshId(*i));
+        assert!(std::sync::Arc::ptr_eq(m, &station_own.unwrap()), "{i}");
+    }
+    let (_, handed) = frame
+        .new_meshes
+        .iter()
+        .find(|(i, _)| *i == mesh_id.0)
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(handed, &own));
+    // … the part is drawn with its edges, yet no edge list was built.
+    let item = frame.items.iter().find(|i| i.mesh == mesh_id.0).unwrap();
+    assert_eq!(item.mode, DisplayMode::ShadedEdges);
+    assert!(item.edges.is_some());
+    assert!(own.display_edges_if_built().is_none());
+    // The renderer builds the part's edges for this frame (it holds every
+    // mesh without edges yet), and not again once they are built.
+    let build = openstation_app::render::edges_to_build(&frame.items, |_| Some(false));
+    assert!(build.contains(&mesh_id.0), "{build:?}");
+    let again = openstation_app::render::edges_to_build(&frame.items, |_| Some(true));
+    assert!(again.is_empty());
+    // The next frame hands nothing over again and draws the same items.
+    let next = h.scene_frame();
+    assert!(next.new_meshes.is_empty());
+    assert_eq!(next.items, frame.items);
+    // Shaded only: no frame asks for any mesh's edges.
+    h.run("display.global mode=shaded").unwrap();
+    let shaded = h.scene_frame();
+    assert!(shaded.items.iter().any(|i| i.mesh == mesh_id.0));
+    let none = openstation_app::render::edges_to_build(&shaded.items, |_| Some(false));
+    assert!(
+        shaded
+            .items
+            .iter()
+            .filter(|i| i.mesh == mesh_id.0)
+            .all(|i| i.edges.is_none())
+    );
+    assert!(!none.contains(&mesh_id.0), "{none:?}");
+}

@@ -173,6 +173,9 @@ pub struct AppState {
     face_cache: HashMap<usize, FaceIndex>,
     /// Edge curves of meshes, by mesh index (paths from edges).
     pub(crate) curve_cache: HashMap<usize, Curves>,
+    /// Objects' exact world bounds, per object for its mesh and pose
+    /// (`AppState::exact_world_bounds`, asked every frame by panels).
+    pub(crate) exact_bounds: std::sync::Mutex<crate::modeling::ExactBoundsCache>,
     /// The station's work frame: the frame the user works in by default —
     /// measurements are read in it, new targets are taught in it (a work
     /// object, the world, or a backup's work object).
@@ -208,6 +211,7 @@ impl Default for AppState {
             target_seq: 0,
             face_cache: HashMap::new(),
             curve_cache: HashMap::new(),
+            exact_bounds: std::sync::Mutex::default(),
             work_frame: crate::align::FrameChoice::World,
             measures: crate::measure::Book::default(),
             collision: crate::collision::CollisionSettings::default(),
@@ -243,6 +247,7 @@ impl AppState {
             target_seq: self.target_seq,
             face_cache: HashMap::new(),
             curve_cache: HashMap::new(),
+            exact_bounds: std::sync::Mutex::default(),
             work_frame: self.work_frame,
             measures: self.measures.clone(),
             collision: self.collision.clone(),

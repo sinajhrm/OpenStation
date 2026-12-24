@@ -689,6 +689,19 @@ impl DemoPointer {
         self.orbit_stop = true;
     }
 
+    /// A step still to come aims at a mark the UI lays out (a turn of the
+    /// view, a wait, typing or a key needs none). Only then are the 3D
+    /// view's marks worked out, which takes the selected part's exact
+    /// bounds: a frame nobody scripts pays nothing for them.
+    pub(super) fn reads_marks(&self) -> bool {
+        self.steps.iter().skip(self.next).any(|s| {
+            !matches!(
+                s,
+                Step::Orbit { .. } | Step::Wait(_) | Step::Type(_) | Step::Key(..)
+            )
+        })
+    }
+
     /// Every event sent (no settling time, unlike [`DemoPointer::done`]).
     pub(super) fn finished(&self) -> bool {
         self.next >= self.steps.len()
@@ -932,4 +945,49 @@ fn clip_items(ui: &mut egui::Ui, cmd: &mut Option<Command>, on: bool) {
     item(ui, cmd, Command::Paste, tw(W::MenuPaste), true);
     item(ui, cmd, Command::Duplicate, tw(W::MenuDuplicate), on);
     ui.separator();
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::ui::Startup;
+    use crate::ui::testkit::Headless;
+
+    #[test]
+    fn only_a_script_step_still_to_come_asks_for_the_3d_views_marks() {
+        // Steps that aim at a mark, until they are sent.
+        let mut hover = DemoPointer::for_menu("hover").unwrap();
+        assert!(hover.reads_marks());
+        hover.next = hover.steps.len();
+        assert!(!hover.reads_marks());
+        // A wait or typing first: the mark step after it still counts.
+        let mut rename = DemoPointer::for_menu("inlinerename").unwrap();
+        rename.next = 1;
+        assert!(rename.reads_marks());
+        rename.next = rename.steps.len() - 1;
+        assert!(!rename.reads_marks());
+        // A turn of the view aims at none.
+        let orbit =
+            DemoPointer::orbit(egui::PointerButton::Primary, egui::Modifiers::NONE, 8.0, 30);
+        assert!(!orbit.reads_marks());
+    }
+
+    #[test]
+    fn a_frame_nobody_scripts_works_out_no_3d_view_marks() {
+        // GIVEN the demo station, no script.
+        let mut h = Headless::new(Startup::default());
+        // WHEN frames are drawn.
+        h.frames(4);
+        // THEN the 3D view's marks (one takes the selected part's exact
+        // bounds) are not worked out …
+        assert!(!h.app.marks.contains_key(MARK_SUBJECT));
+        assert!(!h.app.marks.contains_key(MARK_OTHER));
+        // … until a script aims at one.
+        h.app.demo_pointer = DemoPointer::for_menu("snap");
+        h.frames(1);
+        assert!(h.app.marks.contains_key(MARK_SUBJECT));
+        assert!(h.app.marks.contains_key(MARK_OTHER));
+    }
 }

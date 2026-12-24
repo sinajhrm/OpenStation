@@ -14,6 +14,8 @@ use station_model::mesh::Mesh;
 use station_model::robots::{self, RobotDescription};
 use station_model::scene::{ObjectId, ObjectKind, Pose, Rgba};
 use station_model::shapes::ShapeSpec;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 /// What File ▸ Export geometry wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,79 @@ pub struct GeometryExport {
     pub parts: usize,
     /// Triangles written.
     pub triangles: usize,
+}
+
+/// One object's vertices placed in world, as low and high corners, with
+/// what they were worked out from.
+#[derive(Debug)]
+struct VertexBounds {
+    /// The mesh (by identity; a weak handle, so a mesh the station no
+    /// longer holds is freed, and its address cannot be taken by another
+    /// mesh while this entry remembers it).
+    mesh: Weak<Mesh>,
+    /// The world pose's seven numbers (translation x, y, z; rotation x,
+    /// y, z, w), bit for bit.
+    pose: [u64; 7],
+    lo: DVec3,
+    hi: DVec3,
+}
+
+/// What [`AppState::exact_world_bounds`] remembers: per object, its
+/// vertices' world bounds for one mesh and one world pose. A result cache
+/// per object, not a second copy of any mesh. One entry per object, so a
+/// panel that asks for every part each frame hits after the first frame.
+/// An entry is used only when the object's mesh is the same mesh (not
+/// merely the same index: an undo can give an index to another mesh) and
+/// its world pose is the same to the last bit; otherwise it is worked out
+/// again and replaced. Entries of deleted objects stay until their id is
+/// used again (they hold no mesh). A copy of the state ([`AppState::scratch`])
+/// starts empty.
+#[derive(Debug, Default)]
+pub struct ExactBoundsCache {
+    entries: HashMap<ObjectId, VertexBounds>,
+    /// Times the vertices were walked (a miss).
+    misses: u64,
+}
+
+impl ExactBoundsCache {
+    /// The world bounds of `mesh`'s vertices placed at `world`, for object
+    /// `id`: remembered, or worked out and remembered. Both corners are
+    /// infinite (low +inf, high -inf) for a mesh without vertices.
+    fn vertex_bounds(&mut self, id: ObjectId, mesh: &Arc<Mesh>, world: Pose) -> (DVec3, DVec3) {
+        let t = world.translation;
+        let r = world.rotation;
+        let pose = [t.x, t.y, t.z, r.x, r.y, r.z, r.w].map(f64::to_bits);
+        if let Some(e) = self.entries.get(&id)
+            && e.pose == pose
+            && std::ptr::eq(e.mesh.as_ptr(), Arc::as_ptr(mesh))
+        {
+            return (e.lo, e.hi);
+        }
+        self.misses += 1;
+        let mut lo = DVec3::splat(f64::INFINITY);
+        let mut hi = DVec3::splat(f64::NEG_INFINITY);
+        for p in mesh.positions() {
+            let w = world.transform_point(p.as_dvec3());
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+        self.entries.insert(
+            id,
+            VertexBounds {
+                mesh: Arc::downgrade(mesh),
+                pose,
+                lo,
+                hi,
+            },
+        );
+        (lo, hi)
+    }
+
+    /// How many times the vertices were walked so far.
+    #[must_use]
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
 }
 
 impl AppState {
@@ -412,18 +487,22 @@ impl AppState {
     /// double precision: its mesh vertices placed in world, widened to the
     /// true extent of its full CAD circles (a faceted round falls short of
     /// the real one by up to the chord sag). None without geometry.
+    ///
+    /// The vertex part, which walks every vertex, is remembered per object
+    /// for the mesh and the world pose it was worked out with
+    /// ([`ExactBoundsCache`]), so asking again every frame (the Geometry
+    /// panel, the Align and Move windows) costs nothing until the object
+    /// moves. The answer is the same as working it out again.
     #[must_use]
     pub fn exact_world_bounds(&self, id: ObjectId) -> Option<(DVec3, DVec3)> {
         let world = self.station.world_pose(id)?;
         let mesh_id = self.station.object(id)?.mesh?;
-        let mesh = self.station.mesh(mesh_id)?;
-        let mut lo = DVec3::splat(f64::INFINITY);
-        let mut hi = DVec3::splat(f64::NEG_INFINITY);
-        for p in mesh.positions() {
-            let w = world.transform_point(p.as_dvec3());
-            lo = lo.min(w);
-            hi = hi.max(w);
-        }
+        let mesh = self.station.mesh_arc(mesh_id)?;
+        let (mut lo, mut hi) = self
+            .exact_bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .vertex_bounds(id, &mesh, world);
         for c in self.station.circles(mesh_id) {
             if c.sweep < std::f64::consts::TAU - 1e-6 {
                 continue;
@@ -756,6 +835,140 @@ mod tests {
         // A work object has no geometry to align with.
         let (w, _) = state.add_work_object(Pose::IDENTITY).unwrap();
         assert!(state.align_object(cyl, w, [AxisAlign::Min; 3]).is_err());
+    }
+
+    /// The exact bounds worked out from scratch, as before the cache:
+    /// every vertex placed in world, widened by the full circles.
+    fn exact_bounds_uncached(state: &AppState, id: ObjectId) -> Option<(DVec3, DVec3)> {
+        let world = state.station.world_pose(id)?;
+        let mesh_id = state.station.object(id)?.mesh?;
+        let mesh = state.station.mesh(mesh_id)?;
+        let mut lo = DVec3::splat(f64::INFINITY);
+        let mut hi = DVec3::splat(f64::NEG_INFINITY);
+        for p in mesh.positions() {
+            let w = world.transform_point(p.as_dvec3());
+            lo = lo.min(w);
+            hi = hi.max(w);
+        }
+        for c in state.station.circles(mesh_id) {
+            if c.sweep < std::f64::consts::TAU - 1e-6 {
+                continue;
+            }
+            let centre = world.transform_point(c.centre);
+            let axis = world.rotation * c.axis;
+            let half = (DVec3::ONE - axis * axis).max(DVec3::ZERO).map(f64::sqrt) * c.radius;
+            lo = lo.min(centre - half);
+            hi = hi.max(centre + half);
+        }
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+
+    fn misses(state: &AppState) -> u64 {
+        state.exact_bounds.lock().unwrap().misses()
+    }
+
+    #[test]
+    fn exact_bounds_cache_hits_and_misses_on_pose_change() {
+        let mut state = AppState::new_station(&NewStation {
+            table: true,
+            ..NewStation::default()
+        })
+        .unwrap();
+        // Twenty parts, some round (exact circles widen their bounds).
+        let mut parts = Vec::new();
+        for i in 0..20_u32 {
+            let spec = if i % 2 == 0 {
+                ShapeSpec::Cylinder {
+                    radius: 10.0 + f64::from(i),
+                    height: 50.0,
+                }
+            } else {
+                ShapeSpec::Box {
+                    size: DVec3::new(30.0, 20.0 + f64::from(i), 10.0),
+                }
+            };
+            let at = Pose::from_translation(DVec3::new(100.0 * f64::from(i), -400.0, 0.0));
+            parts.push(state.add_shape(&spec, ObjectKind::Part, at).unwrap().0);
+        }
+        // The first round of questions walks each part's vertices once …
+        let before = misses(&state);
+        for &id in &parts {
+            assert_eq!(
+                state.exact_world_bounds(id),
+                exact_bounds_uncached(&state, id)
+            );
+        }
+        assert_eq!(misses(&state), before + 20);
+        // … asking again (every frame of a panel) walks none, and the
+        // answers are the same to the bit.
+        for _ in 0..3 {
+            for &id in &parts {
+                assert_eq!(
+                    state.exact_world_bounds(id),
+                    exact_bounds_uncached(&state, id)
+                );
+            }
+        }
+        assert_eq!(misses(&state), before + 20);
+        // A part moved: only it is worked out again, at its new place.
+        let moved = parts[3];
+        let (was, _) = state.exact_world_bounds(moved).unwrap();
+        assert!(state.move_object_by(moved, DVec3::new(0.0, 0.0, 25.0), false));
+        let now = state.exact_world_bounds(moved).unwrap();
+        assert_eq!(misses(&state), before + 21);
+        assert_eq!(Some(now), exact_bounds_uncached(&state, moved));
+        assert!((now.0.z - was.z - 25.0).abs() < 1e-9, "{was} {now:?}");
+        assert_eq!(state.exact_world_bounds(moved), Some(now));
+        assert_eq!(misses(&state), before + 21);
+        // A turn (same place, another rotation) misses too.
+        let turned = parts[4];
+        assert!(state.rotate_object_by(turned, DVec3::Z, 30.0, false, Pivot::Origin));
+        assert_eq!(
+            state.exact_world_bounds(turned),
+            exact_bounds_uncached(&state, turned)
+        );
+        assert_eq!(misses(&state), before + 22);
+        // A copy of the state starts with nothing remembered.
+        let copy = state.scratch();
+        assert_eq!(misses(&copy), 0);
+        assert_eq!(
+            copy.exact_world_bounds(turned),
+            state.exact_world_bounds(turned)
+        );
+        assert_eq!(misses(&copy), 1);
+    }
+
+    #[test]
+    fn exact_bounds_cache_tells_meshes_apart_not_indices() {
+        // A station put in place of another (in the same state) numbers its
+        // objects and meshes from the start again: the same object id, mesh
+        // index and pose can then name other geometry. Its bounds must be
+        // the new mesh's, not the remembered ones.
+        let mut state = AppState::default();
+        let at = Pose::from_translation(DVec3::new(500.0, 0.0, 0.0));
+        let cube = |edge: f64| ShapeSpec::Box {
+            size: DVec3::splat(edge),
+        };
+        let (id, _) = state.add_shape(&cube(10.0), ObjectKind::Part, at).unwrap();
+        let first_mesh = state.station.object(id).unwrap().mesh.unwrap();
+        let first = state.exact_world_bounds(id).unwrap();
+        assert!((first.1.x - first.0.x - 10.0).abs() < 1e-9, "{first:?}");
+        state.station = station_model::scene::Station::new();
+        let (again, _) = state.add_shape(&cube(30.0), ObjectKind::Part, at).unwrap();
+        // The same id, mesh index and pose …
+        assert_eq!(again, id);
+        assert_eq!(state.station.object(id).unwrap().mesh, Some(first_mesh));
+        assert_eq!(state.station.world_pose(id), Some(at));
+        // … and yet the 30 mm cube's own bounds.
+        let second = state.exact_world_bounds(id).unwrap();
+        assert_eq!(Some(second), exact_bounds_uncached(&state, id));
+        assert!((second.1.x - second.0.x - 30.0).abs() < 1e-9, "{second:?}");
+        // Scaling gives the part another mesh at the same pose: worked out
+        // again too.
+        state.scale_object(id, DVec3::splat(2.0)).unwrap();
+        let third = state.exact_world_bounds(id).unwrap();
+        assert_eq!(Some(third), exact_bounds_uncached(&state, id));
+        assert!((third.1.x - third.0.x - 60.0).abs() < 1e-9, "{third:?}");
     }
 
     #[test]

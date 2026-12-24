@@ -807,8 +807,11 @@ mod tests {
     }
 
     /// The empty-scene floor measures presenting and pacing: no part drawn,
-    /// and none of the scene's per-frame vertex scans (the scripted-pointer
-    /// marks with the focused part's exact bounds, the Properties size row).
+    /// and none of the scene's per-frame work (the Properties size row).
+    /// The scripted pointer's marks, with the focused part's exact bounds,
+    /// are worked out only while a scripted step still aims at one: the
+    /// orbit aims at none, so no frame of a perf run works them out, as no
+    /// frame of the user's own orbit does.
     #[test]
     fn the_empty_scene_floor_skips_the_scenes_vertex_scans() {
         use crate::ui::Startup;
@@ -825,6 +828,7 @@ mod tests {
                 .iter()
                 .any(|t| t.ends_with(" mm") && t.contains(" × "))
         };
+        // The script's right-click still aims at the selected part.
         assert!(h.app.marks.contains_key(MARK_SUBJECT));
         assert!(size_row(&h), "{:?}", h.texts());
         // WHEN a short orbit runs.
@@ -843,8 +847,10 @@ mod tests {
                 assert!(!h.app.marks.contains_key(MARK_SUBJECT));
                 assert!(!size_row(&h));
             } else if h.app.perf_run.is_some() {
+                // The modes draw the scene as the user's window does: the
+                // panels' work goes on, the orbit needs no marks.
                 mode_frames += 1;
-                assert!(h.app.marks.contains_key(MARK_SUBJECT));
+                assert!(!h.app.marks.contains_key(MARK_SUBJECT));
                 assert!(size_row(&h));
             }
         }
@@ -853,10 +859,12 @@ mod tests {
             "{blank_frames} {mode_frames}"
         );
         assert!(h.app.automation.perf.last_orbit.is_some());
-        // And afterwards they run again.
+        // And afterwards the window works as before, still without marks
+        // nobody aims at.
         h.frames(1);
         assert!(!h.app.perf_blank);
-        assert!(h.app.marks.contains_key(MARK_SUBJECT));
+        assert!(size_row(&h));
+        assert!(!h.app.marks.contains_key(MARK_SUBJECT));
     }
 
     #[test]
