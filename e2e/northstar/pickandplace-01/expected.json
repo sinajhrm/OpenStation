@@ -1,0 +1,42 @@
+{
+  "format": "openstation-expect",
+  "version": 1,
+  "note": "PickAndPlace-01, nominal run. Written by hand, never blessed; see README.md for each number.",
+  "robotware": "6.10.01",
+  "error": null,
+  "final": { "at_target": "pPlaceApp", "tol_mm": 0.001, "tol_deg": 0.001 },
+  "io": [
+    ["doGripper", 0, "program"],
+    ["doFeedReq", 1, "program"], ["diPartPresent", 1, "rule"], ["doFeedReq", 0, "program"],
+    ["doGripper", 1, "program"], ["diPartPresent", 0, "rule"], ["diPartPresent", 1, "rule"], ["diPartPresent", 0, "rule"],
+    ["doGripper", 0, "program"]
+  ],
+  "rule_delays": true,
+  "cycle": { "lower_bound_s": 3.7, "nominal_s": 4.704044, "measured_with": "e424184 (the engine as of that commit; first verified run, package M4-d3)" },
+  "log": {
+    "must_contain_in_order": [
+      "program started: main",
+      "Set doFeedReq := 1",
+      "ERR_WAIT_MAXTIME handled in WaitForPart",
+      "TPWrite: No part yet, waiting again, try 1",
+      "Input diPartPresent := 1 (rule 1",
+      "Set doGripper := 1",
+      "TRAP trSensor for interrupt",
+      "TPWrite: Unexpected sensor signal, count 1",
+      "TRAP trSensor returned",
+      "Set doGripper := 0",
+      "program ended"
+    ],
+    "must_not_contain": ["error:", "unhandled", "is ignored (v1)", "not available in the virtual controller"],
+    "exactly": [
+      ["timed out after 1 s, error ERR_WAIT_MAXTIME", 1],
+      ["error ERR_WAIT_MAXTIME handled in WaitForPart", 1],
+      ["No part yet", 1],
+      ["TPWrite: No part yet, waiting again, try 1", 1],
+      ["TRAP trSensor for interrupt", 2],
+      ["TRAP trSensor returned", 2],
+      ["Unexpected sensor signal", 1],
+      ["TPWrite: Unexpected sensor signal, count 1", 1]
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "format": "openstation-run-report",
+  "version": 1.0,
+  "entry": "main",
+  "speed_pct": 100.0,
+  "cycle_time_s": 4.704044402716007,
+  "final_joints_rad": [0.5295895987820763, 0.7298365037281211, 0.20712776781866982, 4.6865669568948345e-17, 0.6338320552481057, 3.671182252371869],
+  "final_joints_deg": [30.34324888423958, 41.81655139820531, 11.867546915975414, 2.685205070355436e-15, 36.31590168581928, 210.34324888423956],
+  "io": [
+    {"t": 0.0, "signal": "doGripper", "value": 0.0, "source": "program"},
+    {"t": 0.9191736582132604, "signal": "doFeedReq", "value": 1.0, "source": "program"},
+    {"t": 2.4191736582132606, "signal": "diPartPresent", "value": 1.0, "source": "rule 1"},
+    {"t": 2.4191736582132606, "signal": "doFeedReq", "value": 0.0, "source": "program"},
+    {"t": 2.4191736582132606, "signal": "doGripper", "value": 1.0, "source": "program"},
+    {"t": 2.8191736582132605, "signal": "diPartPresent", "value": 0.0, "source": "rule 2"},
+    {"t": 3.2191736582132604, "signal": "diPartPresent", "value": 1.0, "source": "rule 3"},
+    {"t": 3.3191736582132605, "signal": "diPartPresent", "value": 0.0, "source": "rule 4"},
+    {"t": 3.9905956592076164, "signal": "doGripper", "value": 0.0, "source": "program"}
+  ],
+  "error": null
+}

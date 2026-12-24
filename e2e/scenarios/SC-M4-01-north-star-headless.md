@@ -5,7 +5,7 @@
 - `northstar_station_files_match_their_builders`, `northstar_builders_report_what_code_to_station_took`, `northstar_programs_check_clean_for_6_10_01`, `plasmacut_pierce_targets_are_cad_hole_centres_bit_for_bit`, `plasmacut_confs_equal_the_reach_check_walk`, `plasmacut_run_meets_its_expected_json` (package M4-d1b);
 - `sc_m4_01_plasmacut_runs_headless_with_every_assertion`, `northstar_cli_log_equals_in_process_log`, `sc_m4_01_plasmacut_arc_retry_variant`, `sc_m4_01_plasmacut_arc_fails_variant`, `northstar_variant_station_files_match_their_builders` (package M4-d2);
 - the checker itself: the unit tests `expect::tests::*` and `api::tests::sim_expect_without_a_run_fails` in `crates/openstation-app/src/`.
-- Still to come: `sc_m4_04_pickandplace_runs_headless_with_every_assertion` (package M4-d3, scenario SC-M4-04).
+- PickAndPlace-01, the second demo: scenario SC-M4-04 (`e2e/scenarios/SC-M4-04-north-star-pickandplace-headless.md`, package M4-d3).
 **Tags:** M4 north-star headless
 
 ## User goal
@@ -69,7 +69,7 @@ SCENARIO SC-M4-01 (variant arc-fails): the arc never answers on hole 3
 ## Status of each part
 - **PlasmaCut-01, files and checks: built (M4-d1b).** The station files are what `samples::plasmacut_01()` and `plasmacut_01_bare()` save, through the engine commands a user types; `sim.expect` checks every key above.
 - **PlasmaCut-01 complete: built (M4-d2).** The golden log and report (blessed on the development PC in a debug build), the nominal cycle time in `expected.json` (with the commit it was measured on), two runs after fresh opens byte for byte, the separate process (`--script` on a copy of `run.oscmd`) byte for byte, the variants `arc-retry` and `arc-fails` with their station files, scripts and expectations.
-- **PickAndPlace-01: program only.** `PickPlace01.mod` checks clean for 6.10.01 on an IRB 1200 station and Code to Station takes 3 paths, 6 moves, 4 targets and 2 work objects from it; its station, configurations, expectations and run are package M4-d3 (scenario SC-M4-04).
+- **PickAndPlace-01: built (M4-d3), scenario SC-M4-04.** Its station, configurations from the reach walk, expectations, golden log and report and headless run; `PickPlace01.mod` checks clean for 6.10.01 on the IRB 1200 station and Code to Station takes 3 paths, 6 moves, 4 targets and 2 work objects from it.
 - **In CI:** every test above runs in the `check` job on Windows, Linux and macOS; none skips on any of them (the separate process is the program Cargo builds for the tests). The station files hold the plate's tessellated mesh; on a system whose sine and cosine round differently the test passes with a printed note when only mesh coordinates differ (within 1e-4 mm). The golden log and report are held character for character on the machine that wrote them and within 0.002 plus 0.1 % of each number elsewhere (`fuzzkit::golden`); the final joints are within 1e-9 rad of the golden report's on every system. Until a CI run's output is quoted, the other two systems are [UNVERIFIED].
 
 ## What this scenario proves, and what it does not

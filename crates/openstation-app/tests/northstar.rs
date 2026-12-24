@@ -9,7 +9,13 @@
 //! application of its own and in a separate process
 //! (`--script run.oscmd`), and its two failure variants (the arc answers
 //! late once, or never on hole 3) retry once and stop with the timeout's
-//! error.
+//! error. PickAndPlace-01 on the IRB 1200 runs headless too (scenario
+//! SC-M4-04): its station files are what its builders save, the same bytes
+//! build after build; its configurations are the reach walk's; its run
+//! meets its expectations (the first wait times out once, one RETRY, the
+//! interrupt's TRAP writes its line once, during the transfer), matches
+//! its golden log and report, repeats byte for byte, and keeps its I/O order
+//! at 25, 50, 75 and 100 % speed.
 //!
 //! The golden log and report (`golden/`) are held by the workspace's one
 //! golden helper (`fuzzkit::golden`): exactly on the machine that wrote
@@ -701,17 +707,23 @@ fn log_time(t: f64) -> String {
 /// (after its indentation) is, as the log writes a place:
 /// `PlasmaCut01:<line>:<column>`.
 fn place_of(statement: &str) -> String {
-    samples::PLASMACUT01_MOD
-        .lines()
+    place_in(samples::PLASMACUT01_MOD, "PlasmaCut01", statement)
+}
+
+/// Where the first statement of the module `text` (named `module`) that
+/// reads `statement` (after its indentation) is, as the log writes a place:
+/// `<module>:<line>:<column>`.
+fn place_in(text: &str, module: &str, statement: &str) -> String {
+    text.lines()
         .enumerate()
         .find_map(|(i, line)| {
             let col = line.find(statement)?;
             line[..col]
                 .chars()
                 .all(char::is_whitespace)
-                .then(|| format!("PlasmaCut01:{}:{}", i + 1, col + 1))
+                .then(|| format!("{module}:{}:{}", i + 1, col + 1))
         })
-        .unwrap_or_else(|| panic!("PlasmaCut01.mod has no statement {statement}"))
+        .unwrap_or_else(|| panic!("{module}.mod has no statement {statement}"))
 }
 
 /// The golden form of a run report (`simulate report=`): one member per
@@ -1257,5 +1269,537 @@ fn northstar_variant_station_files_match_their_builders() {
             Some("when doTorchOn becomes 0, 0.050 s later set diArcOk to 0"),
             "{rules:#?}"
         );
+    }
+}
+
+// ---- PickAndPlace-01 headless (SC-M4-04) ------------------------------------------
+
+/// A file of the PickAndPlace-01 demo.
+fn pickandplace(file: &str) -> PathBuf {
+    repo()
+        .join("e2e")
+        .join("northstar")
+        .join("pickandplace-01")
+        .join(file)
+}
+
+/// Where the first statement of PickPlace01.mod that reads `statement` is,
+/// as the log writes a place.
+fn pick_place_of(statement: &str) -> String {
+    place_in(samples::PICKPLACE01_MOD, "PickPlace01", statement)
+}
+
+/// A log record's time (`{seconds}.{micros:06}`) in microseconds.
+fn record_micros(r: &Record) -> u64 {
+    let (s, us) = r.time.split_once('.').unwrap();
+    s.parse::<u64>().unwrap() * 1_000_000 + us.parse::<u64>().unwrap()
+}
+
+/// The timed instruction of a run whose text starts with `start`, the
+/// only one.
+fn the_mark<'a>(facts: &'a RunFacts, start: &str) -> &'a expect::MarkFact {
+    let marks: Vec<&expect::MarkFact> = facts
+        .motion
+        .as_ref()
+        .unwrap()
+        .marks
+        .iter()
+        .filter(|m| m.text.starts_with(start))
+        .collect();
+    assert_eq!(marks.len(), 1, "{start}: {marks:#?}");
+    marks[0]
+}
+
+#[test]
+fn northstar_pickandplace_station_files_match_their_builders() {
+    // The builders save the same bytes run to run: two builds in this test
+    // give the same file, byte for byte (no time, counter or folder of the
+    // build enters it).
+    let full = archive::save_text(&samples::pickandplace_01().unwrap()).unwrap();
+    let again = archive::save_text(&samples::pickandplace_01().unwrap()).unwrap();
+    assert_eq!(full.as_bytes(), again.as_bytes());
+    let bare = archive::save_text(&samples::pickandplace_01_bare().unwrap()).unwrap();
+    let bare_again = archive::save_text(&samples::pickandplace_01_bare().unwrap()).unwrap();
+    assert_eq!(bare.as_bytes(), bare_again.as_bytes());
+    assert_ne!(full, bare);
+    compare_or_bless(&pickandplace("station.ostation"), &full);
+    compare_or_bless(&pickandplace("bare.ostation"), &bare);
+
+    // The committed file opens as the station the builder made: the IRB
+    // 1200-7/0.7 of the catalogue at its start joints, the program as
+    // written and run as written, the gripper, the two work objects, the
+    // three signals and the four scripted inputs.
+    let opened = archive::load_file(&pickandplace("station.ostation")).unwrap();
+    let robot = opened.robot.as_ref().unwrap();
+    assert_eq!(robot.description.id, samples::PICKPLACE_ROBOT);
+    assert_eq!(robot.joints[..4], [0.0; 4]);
+    assert!((robot.joints[4] - 30f64.to_radians()).abs() <= 1e-12);
+    assert_eq!(robot.joints[5], 0.0);
+    assert_eq!(
+        robot.tool.as_ref().map(|t| t.name.as_str()),
+        Some("tGripper")
+    );
+    assert_eq!(opened.program.robotware, "6.10.01");
+    assert_eq!(opened.program.runs, program::RunsFrom::Code);
+    assert_eq!(
+        opened.rapid.as_ref().map(|c| c.text.trim_end()),
+        Some(samples::PICKPLACE01_MOD.replace("\r\n", "\n").trim_end())
+    );
+    let signals: Vec<&str> = opened.io.signals.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(signals, ["doGripper", "doFeedReq", "diPartPresent"]);
+    let rules: Vec<String> = opened
+        .io
+        .rules
+        .iter()
+        .map(openstation_app::io::rule_text)
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "when doFeedReq becomes 1, 1.500 s later set diPartPresent to 1",
+            "when doGripper becomes 1, 0.400 s later set diPartPresent to 0",
+            "when doGripper becomes 1, 0.800 s later set diPartPresent to 1",
+            "when doGripper becomes 1, 0.900 s later set diPartPresent to 0",
+        ]
+    );
+    // The cell where the brief puts it: whole millimetres, exactly.
+    let at = |state: &openstation_app::state::AppState, name: &str| {
+        let id = state.object_by_name(name).unwrap();
+        state.station.world_pose(id).unwrap().translation.to_array()
+    };
+    for (name, want) in [
+        (samples::BENCH, [250.0, -400.0, 0.0]),
+        (samples::PICK_NEST, [350.0, -250.0, 100.0]),
+        (samples::PLACE_NEST, [350.0, 200.0, 100.0]),
+        (samples::PHOTO_EYE, [470.0, -200.0, 100.0]),
+        ("wobjPick", [350.0, -250.0, 120.0]),
+        ("wobjPlace", [350.0, 200.0, 120.0]),
+    ] {
+        assert_eq!(at(&opened, name), want, "{name}");
+    }
+    // The gripper picks and places on the nests' top faces (z = 120).
+    for (name, want) in [
+        ("pPick", [400.0, -200.0, 120.0]),
+        ("pPlace", [410.0, 240.0, 120.0]),
+    ] {
+        let t = opened.target_by_name(name).unwrap();
+        let pose = opened.station.target_world_pose(t).unwrap();
+        assert_eq!(pose.translation.to_array(), want, "{name}");
+    }
+
+    // The bare station: the same cell and its signals and scripted inputs,
+    // with no program, no work object and not the program's tool (the robot
+    // keeps New station's default tool).
+    let bare_opened = archive::load_file(&pickandplace("bare.ostation")).unwrap();
+    assert!(
+        bare_opened.rapid.is_none(),
+        "the bare station has no program"
+    );
+    assert_eq!(
+        bare_opened
+            .robot
+            .as_ref()
+            .unwrap()
+            .tool
+            .as_ref()
+            .map(|t| &t.name),
+        Some(&openstation_app::robot::ToolDef::default().name)
+    );
+    assert!(
+        !bare_opened
+            .station
+            .objects()
+            .iter()
+            .any(|o| o.kind == station_model::scene::ObjectKind::WorkObject),
+        "the bare station has no work object"
+    );
+    assert_eq!(bare_opened.io.signals.len(), 3);
+    assert_eq!(bare_opened.io.rules.len(), 4);
+    for name in [
+        samples::BENCH,
+        samples::PICK_NEST,
+        samples::PLACE_NEST,
+        samples::PHOTO_EYE,
+    ] {
+        assert_eq!(at(&bare_opened, name), at(&opened, name), "{name}");
+    }
+}
+
+#[test]
+fn pickandplace_confs_equal_the_reach_check_walk() {
+    let state = samples::pickandplace_01().unwrap();
+    // Code to Station pins a code configuration only where the station's
+    // walk would write another one: none is pinned, so every one the module
+    // writes is the walk's own on the IRB 1200.
+    assert!(state.program.confs.is_empty(), "{:?}", state.program.confs);
+    let written = robtarget_confs(samples::PICKPLACE01_MOD);
+    assert_eq!(
+        written,
+        [
+            ("pPickApp".to_owned(), "-1,0,1,0".to_owned()),
+            ("pPick".to_owned(), "-1,0,1,0".to_owned()),
+            ("pPlaceApp".to_owned(), "0,0,2,0".to_owned()),
+            ("pPlace".to_owned(), "0,0,2,0".to_owned()),
+        ]
+    );
+    let generated =
+        program::generate_source(&state.station, state.robot.as_ref(), &state.program).unwrap();
+    let walked = robtarget_confs(&generated);
+    assert_eq!(walked.len(), 4);
+    for (name, conf) in &written {
+        let theirs = walked.iter().find(|(n, _)| n == name).map(|(_, c)| c);
+        assert_eq!(theirs, Some(conf), "{name}");
+    }
+    // The walk from the station's start joints reaches all six moves as
+    // planned.
+    let report = openstation_app::reach::check_station(&state, None).unwrap();
+    assert!(report.is_clean(), "{}", report.summary());
+    assert_eq!(report.rows.len(), 6);
+    assert_eq!(report.count(openstation_app::reach::Verdict::Ok), 6);
+}
+
+#[test]
+fn sc_m4_04_pickandplace_runs_headless_with_every_assertion() {
+    let dir = scratch("pickandplace");
+    let station = pickandplace("station.ostation");
+
+    // N4 of the brief: the IRB 1200 reaches the layout. The reach check of
+    // the opened station runs first and the test stops with its report if a
+    // move is not reached as planned.
+    let mut probe = AppAutomation::default();
+    engine(
+        &mut probe,
+        &Call::new("open").with("path", station.display()),
+    );
+    let reach = engine(&mut probe, &Call::new("reach.check"));
+    assert!(
+        reach
+            .message
+            .starts_with("6 moves checked: 6 reached as planned")
+            && reach
+                .message
+                .ends_with("0 with a suggestion, 0 out of reach"),
+        "{}",
+        reach.message
+    );
+
+    let first = run_station_file(&station, &dir, "first", false);
+    assert!(
+        first.said.starts_with("ran main: 4.7 s of robot time"),
+        "{}",
+        first.said
+    );
+
+    // Checks 1 to 5 and 8 of the brief, through the committed expectations:
+    // the build, no error, the final pose and configuration on pPlaceApp,
+    // the 9 I/O events in order with their rules' delays, the cycle time
+    // against its bound and its nominal time, the log's texts in order and
+    // their counts (one timeout, one handled error, one retry message, two
+    // deliveries of the interrupt, one unexpected-sensor line).
+    let exp = Expectations::load(&pickandplace("expected.json")).unwrap();
+    assert_eq!(
+        exp.checks(),
+        [
+            "robotware",
+            "error",
+            "final",
+            "io",
+            "rule_delays",
+            "cycle",
+            "log"
+        ]
+    );
+    let cycle = exp.cycle.clone().unwrap();
+    let (Some(lower), Some(nominal)) = (cycle.lower_bound_s, cycle.nominal_s) else {
+        panic!("expected.json holds the cycle's bound and its nominal time: {cycle:?}");
+    };
+    assert!(lower < nominal);
+    assert_eq!(exp.io.as_ref().map(Vec::len), Some(9));
+    let facts = first.facts();
+    let findings = expect::check(&facts, &first.app.state, &exp);
+    assert!(findings.is_empty(), "{findings:#?}");
+    assert!(
+        (facts.cycle_time_s - nominal).abs() <= golden::CLOSE_ABS + golden::CLOSE_REL * nominal,
+        "{} against {nominal}",
+        facts.cycle_time_s
+    );
+    // The same through the engine command, as the script runs it.
+    let mut app = first.app;
+    let said = engine(
+        &mut app,
+        &Call::new("sim.expect").with("path", pickandplace("expected.json").display()),
+    );
+    assert!(said.message.contains("(7 check(s))"), "{}", said.message);
+
+    // The log file is the run's canonical log, with every kind of record
+    // the demo makes.
+    assert_eq!(
+        Some(first.log.as_str()),
+        app.last_exec_log_text().as_deref()
+    );
+    let recs = records(&first.log);
+    let kinds = |kind: &str| recs.iter().filter(|r| r.kind == kind).collect::<Vec<_>>();
+    assert_eq!(recs.first().map(|r| r.kind.as_str()), Some("start"));
+    let end = recs.last().unwrap();
+    assert_eq!(end.kind, "end");
+    assert!(end.text.contains("cycle time"), "{end:?}");
+    assert_eq!(end.time, log_time(facts.cycle_time_s));
+    let moves = kinds("move");
+    assert_eq!(moves.len(), 6, "{moves:#?}");
+    assert!(
+        moves.iter().all(|r| r.text.contains(" s (t=")),
+        "{moves:#?}"
+    );
+    let io = kinds("io");
+    assert_eq!(io.len(), facts.io.len());
+    for (r, e) in io.iter().zip(&facts.io) {
+        assert_eq!(r.time, log_time(e.t_s), "{r:?}");
+        assert!(r.text.contains(&e.signal), "{r:?}");
+        let by_rule = r.text.starts_with("Input ") && r.text.contains("(rule ");
+        assert_eq!(by_rule, e.source == "rule", "{r:?}");
+    }
+    // The waits: the timed-out wait, the wait RETRY ran again (the part came
+    // 1.5 s after the request, 0.5 s into it), the two WaitTime.
+    let waits: Vec<&str> = kinds("wait").iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(waits.len(), 4, "{waits:#?}");
+    assert!(waits[0].starts_with("WaitSignal diPartPresent = 1: timed out after 1 s"));
+    assert!(waits[1].starts_with("WaitSignal diPartPresent = 1: 0.500 s"));
+
+    // Check 8, the error path: one ERR_WAIT_MAXTIME handled in WaitForPart,
+    // its message, then one RETRY (the record of the RETRY statement), which
+    // runs the WaitDI that failed again.
+    let errors = kinds("error");
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].routine, "WaitForPart");
+    assert!(errors[0].text.contains("ERR_WAIT_MAXTIME"), "{errors:#?}");
+    let prints = kinds("print");
+    assert_eq!(
+        prints.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+        [
+            "TPWrite: No part yet, waiting again, try 1",
+            "TPWrite: Unexpected sensor signal, count 1"
+        ]
+    );
+    let retry_at = pick_place_of("RETRY;");
+    let wait_at = pick_place_of("WaitDI diPartPresent, 1");
+    let retries: Vec<usize> = recs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.place == retry_at)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(retries.len(), 1, "{retry_at}");
+    let at = retries[0];
+    assert_eq!(recs[at].kind, "exec");
+    let error_at = recs.iter().position(|r| r.kind == "error").unwrap();
+    let first_print = recs.iter().position(|r| r.kind == "print").unwrap();
+    assert!(error_at < first_print && first_print < at);
+    assert_eq!(
+        (recs[at + 1].kind.as_str(), recs[at + 1].place.as_str()),
+        ("exec", wait_at.as_str())
+    );
+
+    // Check 8, the interrupt: trSensor is delivered twice (the part coming
+    // during the wait, when the TRAP writes nothing, and the stray object),
+    // and exactly one delivery writes "Unexpected sensor signal, count 1":
+    // the second, in the TRAP, during the transfer (after the MoveL to
+    // pPickApp that lifts the part has begun, before the MoveL to pPlace),
+    // while the robot moves, at the time the stray object crosses the beam.
+    let deliveries: Vec<usize> = recs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.kind == "interrupt" && r.text.starts_with("TRAP trSensor for interrupt"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(deliveries.len(), 2, "{:#?}", kinds("interrupt"));
+    assert_eq!(
+        kinds("interrupt")
+            .iter()
+            .filter(|r| r.text.starts_with("TRAP trSensor returned"))
+            .count(),
+        2
+    );
+    let unexpected = recs
+        .iter()
+        .position(|r| r.kind == "print" && r.text.contains("Unexpected sensor signal"))
+        .unwrap();
+    assert_eq!(recs[unexpected].routine, "trSensor");
+    let delivery = deliveries[1];
+    assert!(delivery < unexpected);
+    assert!(
+        recs[delivery + 1..unexpected]
+            .iter()
+            .all(|r| r.routine == "trSensor" && r.kind == "exec"),
+        "{:#?}",
+        &recs[delivery..=unexpected]
+    );
+    let trap_us = record_micros(&recs[unexpected]);
+    assert_eq!(trap_us, record_micros(&recs[delivery]));
+    let us = virtual_controller::execlog::micros_of;
+    let lift = the_mark(&facts, "MoveL pPickApp,");
+    let place = the_mark(&facts, "MoveL pPlace,");
+    assert!(
+        us(lift.t_start) <= trap_us && trap_us <= us(place.t_start),
+        "the TRAP at {trap_us} us, the lift from {} s, the place from {} s",
+        lift.t_start,
+        place.t_start
+    );
+    let moving: Vec<&expect::MarkFact> = facts
+        .motion
+        .as_ref()
+        .unwrap()
+        .marks
+        .iter()
+        .filter(|m| m.text.starts_with("Move") && us(m.t_start) < trap_us && trap_us < us(m.t_end))
+        .collect();
+    assert_eq!(moving.len(), 1, "{moving:#?}");
+    assert!(
+        moving[0].text.starts_with("MoveJ pPlaceApp,"),
+        "{moving:#?}"
+    );
+    // The stray object: the third scripted input, 0.8 s after the grip.
+    let stray = &facts.io[6];
+    assert_eq!(
+        (stray.signal.as_str(), stray.value, stray.rule),
+        ("diPartPresent", 1.0, Some(3))
+    );
+    assert_eq!(us(stray.t_s), trap_us);
+    let grip = &facts.io[4];
+    assert_eq!((grip.signal.as_str(), grip.value), ("doGripper", 1.0));
+    assert!((stray.t_s - grip.t_s - 0.8).abs() <= 1e-9);
+
+    // The golden log and report.
+    let golden_dir = pickandplace("golden");
+    golden::compare_or_bless(&golden_dir.join("run.log"), &first.log);
+    golden::compare_or_bless(
+        &golden_dir.join("report.json"),
+        &report_golden_text(&first.report),
+    );
+    let golden_report =
+        jsonio::parse(&golden::read_golden(&golden_dir.join("report.json"))).unwrap();
+    let golden_joints = report_joints(&golden_report);
+    assert_eq!(golden_joints.len(), 6);
+    for (g, j) in golden_joints.iter().zip(facts.final_joints_rad.unwrap()) {
+        assert!((g - j).abs() <= 1e-9, "{golden_joints:?} against {j}");
+    }
+
+    // The run repeats byte for byte: opened again on the application that
+    // has just run it (open, simulate, open, simulate), in an application
+    // of its own, and in a separate process (`--script` on a copy of
+    // run.oscmd, which ends with sim.expect).
+    let robot_time = |said: &str| said.split(';').next().unwrap_or_default().to_owned();
+    let (said, log, report) = open_and_simulate(&mut app, &station, &dir, "second", false);
+    assert_eq!(robot_time(&said), robot_time(&first.said));
+    assert_eq!(first.log.as_bytes(), log.as_bytes());
+    assert_eq!(first.report.as_bytes(), report.as_bytes());
+    assert_eq!(
+        facts.final_joints_rad,
+        RunFacts::from_app(&app).unwrap().final_joints_rad
+    );
+    let third = run_station_file(&station, &dir, "third", false);
+    assert_eq!(first.log.as_bytes(), third.log.as_bytes());
+    assert_eq!(first.report.as_bytes(), third.report.as_bytes());
+    assert_eq!(facts.final_joints_rad, third.facts().final_joints_rad);
+    let ((code, stdout, stderr), calls) = run_script_in_child(&pickandplace("run.oscmd"), &dir);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains(
+            "the run of main meets e2e/northstar/pickandplace-01/expected.json: robotware, error, \
+             final, io, rule_delays, cycle, log (7 check(s))"
+        ),
+        "stdout:\n{stdout}"
+    );
+    let read = |key: &str| std::fs::read_to_string(calls[1].get(key).unwrap()).unwrap();
+    assert_eq!(read("log").as_bytes(), first.log.as_bytes());
+    assert_eq!(read("report").as_bytes(), first.report.as_bytes());
+
+    // The expectations can fail on this station: without the feeder's
+    // answer the wait times out four times and the run stops with the
+    // timeout's error, which the file finds in the error, the final pose,
+    // the I/O trace and the log.
+    app.state.io.rules.remove(0);
+    engine(
+        &mut app,
+        &Call::new("simulate").with("allow_failure", "true"),
+    );
+    let mut ctx = Ctx {
+        app: &mut app,
+        settings: None,
+    };
+    let err = api::run(
+        &mut ctx,
+        &Call::new("sim.expect").with("path", pickandplace("expected.json").display()),
+    )
+    .unwrap_err();
+    for what in ["error:", "final pose", "I/O event 3", "execution log"] {
+        assert!(err.message.contains(what), "{what}: {}", err.message);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pickandplace_io_order_is_the_same_at_25_50_75_100_percent() {
+    let station = pickandplace("station.ostation");
+    let exp = Expectations::load(&pickandplace("expected.json")).unwrap();
+    // What does not depend on the speed: the build, no error, the end on
+    // pPlaceApp, the complete trace in order with the rules' delays, the
+    // log's texts and counts (the TRAP writes its line once, in the
+    // transfer). The cycle time does.
+    let steady = exp.only(&["robotware", "error", "final", "io", "rule_delays", "log"]);
+    let mut runs: Vec<(u8, RunFacts)> = Vec::new();
+    for pct in [100u8, 75, 50, 25] {
+        let mut app = AppAutomation::default();
+        engine(&mut app, &Call::new("open").with("path", station.display()));
+        engine(
+            &mut app,
+            &Call::new("simulate").with("speed", pct.to_string()),
+        );
+        let facts = RunFacts::from_app(&app).unwrap();
+        let findings = expect::check(&facts, &app.state, &steady);
+        assert!(findings.is_empty(), "{pct} %: {findings:#?}");
+        // The stray object crosses the beam while the robot carries the
+        // part, at every speed: after the lift has begun, before the place.
+        let stray = facts.io[6].t_s;
+        let lift = the_mark(&facts, "MoveL pPickApp,").t_start;
+        let place = the_mark(&facts, "MoveL pPlace,").t_start;
+        assert!(
+            lift < stray && stray < place,
+            "{pct} %: {lift} {stray} {place}"
+        );
+        runs.push((pct, facts));
+    }
+    let (_, full) = &runs[0];
+    let moves = |f: &RunFacts| {
+        f.motion
+            .as_ref()
+            .unwrap()
+            .marks
+            .iter()
+            .filter(|m| m.text.starts_with("Move"))
+            .map(|m| (m.text.clone(), m.t_end - m.t_start))
+            .collect::<Vec<_>>()
+    };
+    let full_moves = moves(full);
+    assert_eq!(full_moves.len(), 6);
+    let mut cycle = full.cycle_time_s;
+    for (pct, facts) in &runs[1..] {
+        // The same I/O events in the same order, from the same sources.
+        assert_eq!(trace_shape(&facts.io), trace_shape(&full.io), "{pct} %");
+        // The waits and the cell do not scale: the part comes 1.5 s after
+        // the request, the photo-eye's three changes 0.4, 0.8 and 0.9 s after
+        // the grip, at every speed.
+        for (later, earlier, gap) in [(2, 1, 1.5), (5, 4, 0.4), (6, 4, 0.8), (7, 4, 0.9)] {
+            let d = facts.io[later].t_s - facts.io[earlier].t_s;
+            assert!((d - gap).abs() <= 1e-9, "{pct} %: {d} against {gap}");
+        }
+        // Every move takes longer than at 100 %, and so does the cycle.
+        let slow = moves(facts);
+        assert_eq!(slow.len(), full_moves.len());
+        for ((a, da), (b, db)) in slow.iter().zip(&full_moves) {
+            assert_eq!(a, b);
+            assert!(da > db, "{pct} %: {a} takes {da} s against {db} s");
+        }
+        assert!(facts.cycle_time_s > cycle, "{pct} %");
+        cycle = facts.cycle_time_s;
     }
 }

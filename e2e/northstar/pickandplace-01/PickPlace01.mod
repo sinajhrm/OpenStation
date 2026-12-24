@@ -3,10 +3,10 @@ MODULE PickPlace01
     PERS tooldata tGripper := [TRUE, [[0, 0, 120], [1, 0, 0, 0]], [0.8, [0, 0, 50], [1, 0, 0, 0], 0, 0, 0]];
     TASK PERS wobjdata wobjPick := [FALSE, TRUE, "", [[350, -250, 120], [1, 0, 0, 0]], [[0, 0, 0], [1, 0, 0, 0]]];
     TASK PERS wobjdata wobjPlace := [FALSE, TRUE, "", [[350, 200, 120], [1, 0, 0, 0]], [[0, 0, 0], [1, 0, 0, 0]]];
-    CONST robtarget pPickApp := [[50, 50, 80], [0, 1, 0, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
-    CONST robtarget pPick := [[50, 50, 0], [0, 1, 0, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
-    CONST robtarget pPlaceApp := [[60, 40, 80], [0, 1, 0, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
-    CONST robtarget pPlace := [[60, 40, 0], [0, 1, 0, 0], [0, 0, 0, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    CONST robtarget pPickApp := [[50, 50, 80], [0, 1, 0, 0], [-1, 0, 1, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    CONST robtarget pPick := [[50, 50, 0], [0, 1, 0, 0], [-1, 0, 1, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    CONST robtarget pPlaceApp := [[60, 40, 80], [0, 1, 0, 0], [0, 0, 2, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    CONST robtarget pPlace := [[60, 40, 0], [0, 1, 0, 0], [0, 0, 2, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
     VAR intnum intSensor;
     VAR bool bExpectPart := FALSE;
     VAR num nUnexpected := 0;

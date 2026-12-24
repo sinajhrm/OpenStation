@@ -9,9 +9,10 @@
 //! `OPENSTATION_BLESS=1` writes them again.
 //!
 //! The demos are synthetic: every name, signal, dimension and timing is
-//! invented for the project (docs/north-star.md). The cell's behaviour
-//! (the arc answers 0.3 s after the torch is switched on, and drops 0.05 s
-//! after it is switched off) is a simulation convention, not a measured
+//! invented for the project (docs/north-star.md). The cells' behaviour
+//! (PlasmaCut-01: the arc answers 0.3 s after the torch is switched on, and
+//! drops 0.05 s after it is switched off; PickAndPlace-01: the feeder, the
+//! photo-eye and a stray object) is a simulation convention, not a measured
 //! cell.
 // ASSUMPTION: A-NS1 - the arc-on (0.3 s) and arc-off (0.05 s) answers of
 // the PlasmaCut-01 cell are invented simulation timings, not the timing of
@@ -32,10 +33,26 @@ use crate::state::AppState;
 pub const PLASMACUT01_MOD: &str =
     include_str!("../../../e2e/northstar/plasmacut-01/PlasmaCut01.mod");
 
-/// The hand-written program of PickAndPlace-01 (its station follows in a
-/// later package).
+/// The hand-written program of PickAndPlace-01 (the authoritative text).
 pub const PICKPLACE01_MOD: &str =
     include_str!("../../../e2e/northstar/pickandplace-01/PickPlace01.mod");
+
+/// The robot of PickAndPlace-01: the IRB 1200-7/0.7 of the catalogue of
+/// verified robots.
+pub const PICKPLACE_ROBOT: &str = "irb1200-7-0.7";
+
+/// The bench of PickAndPlace-01.
+pub const BENCH: &str = "Bench";
+
+/// The nest the part is picked from in PickAndPlace-01.
+pub const PICK_NEST: &str = "PickNest";
+
+/// The nest the part is placed in in PickAndPlace-01.
+pub const PLACE_NEST: &str = "PlaceNest";
+
+/// The photo-eye beside the pick nest in PickAndPlace-01 (drawn only; the
+/// signal it stands for is `diPartPresent`).
+pub const PHOTO_EYE: &str = "PhotoEye";
 
 /// The STEP plate of PlasmaCut-01: the committed sample part, 300 x 200 x
 /// 10 mm with four 30 mm holes (kept equal to its generator by a test of
@@ -286,6 +303,130 @@ fn plasmacut_cell_with(b: &mut Builder, strikes: &[(&str, &str)]) -> Result<(), 
             .with("signal", "diArcOk")
             .with("value", "0"),
     )?;
+    Ok(())
+}
+
+/// PickAndPlace-01 without its program: the robot (IRB 1200-7/0.7, target
+/// RobotWare 6.10.01, start joints 0, 0, 0, 0, 30, 0 degrees), the bench,
+/// the two nests, the photo-eye, the signals `doGripper`, `doFeedReq` and
+/// `diPartPresent` and the four scripted inputs of the cell. No code, no
+/// work object, and New station's default tool in place of the program's
+/// gripper: the start of the station built visually.
+///
+/// # Errors
+/// The command that failed, with its reason.
+pub fn pickandplace_01_bare_built() -> Result<Built, String> {
+    let mut b = Builder::new();
+    pickandplace_cell(&mut b)?;
+    Ok(b.done())
+}
+
+/// [`pickandplace_01_bare_built`]'s station.
+///
+/// # Errors
+/// As [`pickandplace_01_bare_built`].
+pub fn pickandplace_01_bare() -> Result<AppState, String> {
+    pickandplace_01_bare_built().map(|b| b.state)
+}
+
+/// PickAndPlace-01 complete: the bare station, its program
+/// ([`PICKPLACE01_MOD`], taken into the station by `rapid.write`), run as
+/// written (`program.runs from=code`).
+///
+/// # Errors
+/// The command that failed, with its reason.
+pub fn pickandplace_01_built() -> Result<Built, String> {
+    let mut b = Builder::new();
+    pickandplace_cell(&mut b)?;
+    b.run(Call::new("rapid.write").with("text", PICKPLACE01_MOD))?;
+    b.run(Call::new("program.runs").with("from", "code"))?;
+    Ok(b.done())
+}
+
+/// [`pickandplace_01_built`]'s station.
+///
+/// # Errors
+/// As [`pickandplace_01_built`].
+pub fn pickandplace_01() -> Result<AppState, String> {
+    pickandplace_01_built().map(|b| b.state)
+}
+
+/// Make a box of `size` with its low corner at `at` (world) and name it.
+fn named_box(b: &mut Builder, name: &str, size: &str, at: &str) -> Result<(), String> {
+    b.run(
+        Call::new("shape")
+            .with("kind", "box")
+            .with("size", size)
+            .with("at", at),
+    )?;
+    let made = b.last_object()?;
+    b.run(Call::new("rename").with("name", made).with("to", name))?;
+    Ok(())
+}
+
+/// The cell of PickAndPlace-01: everything but the program.
+///
+/// The feeder brings a part 1.5 s after the request; the photo-eye sees it
+/// until the gripper has lifted it out of the beam (0.4 s after the grip);
+/// a stray object crosses the beam 0.8 s to 0.9 s after the grip, which the
+/// program's interrupt reports as unexpected.
+// ASSUMPTION: A-NS6 - the PickAndPlace-01 cell's timings (the part 1.5 s
+// after the request, out of the beam 0.4 s after the grip, the stray object
+// 0.8 s to 0.9 s after it) are invented simulation timings, not any cell's
+// (docs/decisions.md, package M4-d3).
+fn pickandplace_cell(b: &mut Builder) -> Result<(), String> {
+    b.run(
+        Call::new("station.new")
+            .with("name", "PickAndPlace-01")
+            .with("table", "false")
+            .with("robot", PICKPLACE_ROBOT)
+            .with("robotware", "6.10.01"),
+    )?;
+    b.run(Call::new("robot.joints").with("deg", "0,0,0,0,30,0"))?;
+    // The bench: 400 x 800 mm, its top at z = 100, its corner at world
+    // (250, -400); a box has its low corner at `at`.
+    named_box(b, BENCH, "400,800,100", "250,-400,0")?;
+    // The nests: 100 x 100 x 20 mm on the bench, their top at z = 120 and
+    // their corners where the program's work objects are.
+    named_box(b, PICK_NEST, "100,100,20", "350,-250,100")?;
+    named_box(b, PLACE_NEST, "100,100,20", "350,200,100")?;
+    // The photo-eye: a cylinder of radius 10 mm and height 40 mm standing on
+    // the bench beside the pick nest (a cylinder stands on its base centre).
+    b.run(
+        Call::new("shape")
+            .with("kind", "cylinder")
+            .with("radius", "10")
+            .with("height", "40")
+            .with("at", "470,-200,100"),
+    )?;
+    let eye = b.last_object()?;
+    b.run(Call::new("rename").with("name", eye).with("to", PHOTO_EYE))?;
+    for (name, kind) in [
+        ("doGripper", "do"),
+        ("doFeedReq", "do"),
+        ("diPartPresent", "di"),
+    ] {
+        b.run(
+            Call::new("io.signal.add")
+                .with("names", name)
+                .with("type", kind),
+        )?;
+    }
+    for (when, after, value) in [
+        ("doFeedReq", "1.5", "1"),
+        ("doGripper", "0.4", "0"),
+        ("doGripper", "0.8", "1"),
+        ("doGripper", "0.9", "0"),
+    ] {
+        b.run(
+            Call::new("io.react")
+                .with("when", when)
+                .with("becomes", "1")
+                .with("after", after)
+                .with("signal", "diPartPresent")
+                .with("value", value),
+        )?;
+    }
     Ok(())
 }
 

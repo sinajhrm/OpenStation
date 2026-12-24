@@ -1,0 +1,61 @@
+0.000000 1 start main PickPlace01:15:5 program started: main
+0.000000 2 exec main PickPlace01:16:9
+0.000000 3 exec main PickPlace01:17:9
+0.000000 4 exec main PickPlace01:18:9
+0.000000 5 io main PickPlace01:18:9 Set doGripper := 0 (t=0.000 s)
+0.000000 6 exec main PickPlace01:19:9
+0.000000 7 exec Pick PickPlace01:25:9
+0.000000 8 exec Pick PickPlace01:26:9
+0.000000 9 note Pick PickPlace01:26:9 note: a zone between a joint move and a linear or circular move runs as a stop point (OpenStation does not blend mixed corners)
+0.505725 10 move Pick PickPlace01:25:9 MoveJ pPickApp: 0.506 s (t=0.506 s)
+0.919174 11 move Pick PickPlace01:26:9 MoveL pPick: 0.413 s (t=0.919 s)
+0.919174 12 exec Pick PickPlace01:27:9
+0.919174 13 exec WaitForPart PickPlace01:42:9
+0.919174 14 exec WaitForPart PickPlace01:43:9
+0.919174 15 exec WaitForPart PickPlace01:44:9
+0.919174 16 io WaitForPart PickPlace01:44:9 Set doFeedReq := 1 (t=0.919 s)
+0.919174 17 exec WaitForPart PickPlace01:45:9
+1.919174 18 wait WaitForPart PickPlace01:45:9 WaitSignal diPartPresent = 1: timed out after 1 s, error ERR_WAIT_MAXTIME (t=1.919 s)
+1.919174 19 error WaitForPart PickPlace01:45:9 error ERR_WAIT_MAXTIME handled in WaitForPart (t=1.919 s)
+1.919174 20 exec WaitForPart PickPlace01:49:9
+1.919174 21 exec WaitForPart PickPlace01:50:13
+1.919174 22 exec WaitForPart PickPlace01:51:13
+1.919174 23 print WaitForPart PickPlace01:51:13 TPWrite: No part yet, waiting again, try 1
+1.919174 24 exec WaitForPart PickPlace01:52:13
+1.919174 25 exec WaitForPart PickPlace01:45:9
+2.419174 26 io WaitForPart PickPlace01:45:9 Input diPartPresent := 1 (rule 1, t=2.419 s)
+2.419174 27 interrupt trSensor PickPlace01:57:5 TRAP trSensor for interrupt 1 (t=2.419 s)
+2.419174 28 exec trSensor PickPlace01:58:9
+2.419174 29 interrupt trSensor PickPlace01:57:5 TRAP trSensor returned (t=2.419 s)
+2.419174 30 wait WaitForPart PickPlace01:45:9 WaitSignal diPartPresent = 1: 0.500 s (t=2.419 s)
+2.419174 31 exec WaitForPart PickPlace01:46:9
+2.419174 32 io WaitForPart PickPlace01:46:9 Set doFeedReq := 0 (t=2.419 s)
+2.419174 33 exec WaitForPart PickPlace01:47:9
+2.419174 34 exec Pick PickPlace01:28:9
+2.419174 35 io Pick PickPlace01:28:9 Set doGripper := 1 (t=2.419 s)
+2.419174 36 exec Pick PickPlace01:29:9
+2.719174 37 wait Pick PickPlace01:29:9 WaitTime 0.3 s (t=2.719 s)
+2.719174 38 exec Pick PickPlace01:30:9
+2.719174 39 exec main PickPlace01:20:9
+2.719174 40 exec Place PickPlace01:34:9
+3.132622 41 move Pick PickPlace01:30:9 MoveL pPickApp: 0.413 s (t=3.133 s)
+2.819174 42 io Place PickPlace01:34:9 Input diPartPresent := 0 (rule 2, t=2.819 s)
+3.132622 43 exec Place PickPlace01:35:9
+3.577143 44 move Place PickPlace01:34:9 MoveJ pPlaceApp: 0.445 s (t=3.577 s)
+3.990596 45 move Place PickPlace01:35:9 MoveL pPlace: 0.413 s (t=3.991 s)
+3.219174 46 io Place PickPlace01:35:9 Input diPartPresent := 1 (rule 3, t=3.219 s)
+3.219174 47 interrupt trSensor PickPlace01:57:5 TRAP trSensor for interrupt 1 (t=3.219 s)
+3.219174 48 exec trSensor PickPlace01:58:9
+3.219174 49 exec trSensor PickPlace01:59:13
+3.219174 50 exec trSensor PickPlace01:60:13
+3.219174 51 print trSensor PickPlace01:60:13 TPWrite: Unexpected sensor signal, count 1
+3.219174 52 interrupt trSensor PickPlace01:57:5 TRAP trSensor returned (t=3.219 s)
+3.319174 53 io trSensor PickPlace01:57:5 Input diPartPresent := 0 (rule 4, t=3.319 s)
+3.990596 54 exec Place PickPlace01:36:9
+3.990596 55 io Place PickPlace01:36:9 Set doGripper := 0 (t=3.991 s)
+3.990596 56 exec Place PickPlace01:37:9
+4.290596 57 wait Place PickPlace01:37:9 WaitTime 0.3 s (t=4.291 s)
+4.290596 58 exec Place PickPlace01:38:9
+4.704044 59 move Place PickPlace01:38:9 MoveL pPlaceApp: 0.413 s (t=4.704 s)
+4.704044 60 exec main PickPlace01:21:9
+4.704044 61 end main PickPlace01:15:5 program ended: cycle time 4.704 s
