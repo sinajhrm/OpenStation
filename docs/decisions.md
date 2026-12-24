@@ -3828,3 +3828,31 @@ Asked directly; these settle the items the completion plan listed as waiting.
 6. **The tool's turn next to a very short move** (A-M3-3 item 5): kept as built. It stays an assumption until a controller's trace says otherwise.
 
 **The remote.** The repository already held one commit made on GitHub (a `LICENSE` file with the Apache 2.0 text). It was kept: the local commits were placed on top of it and pushed as a fast-forward. Asked whether the project stays "MIT OR Apache-2.0" or becomes Apache-2.0 only, the user answered: **keep it dual-licensed, MIT or Apache-2.0** (Cargo.toml, `LICENSE-MIT`, `LICENSE-APACHE`). The bare `LICENSE` file from that first commit repeated the Apache 2.0 text and is removed, so the repository shows both licences.
+
+---
+
+## Licence audit against the "free for commercial use" rule — 2026-12-23
+
+Full result with every quoted licence sentence: [plan/licences.md](plan/licences.md). It was researched by three agents and re-checked by a fourth against the licence texts and the vendors' terms pages. It reports what the texts say; it is not legal advice.
+
+**What holds.** Cargo.lock lists 441 packages: 12 are this workspace's, 429 are third-party. No crate's only choice is a copyleft licence, and none carries a fee or a field-of-use limit; where an expression offers a choice (for example `Apache-2.0 OR GPL-2.0-only`), the permissive side is taken.
+
+**Corrections to the exception recorded earlier today.** The first wording named OFL-1.1 fonts and "Unicode data". What is really compiled in:
+- Ubuntu Light under the Ubuntu Font Licence 1.0; Hack under MIT plus the Bitstream Vera licence; the UI library's icon font under MIT. The OFL-1.1 font (Noto Emoji) is not compiled in with the features in use.
+- Unicode-3.0 covers code as well as data: the crates `yoke` and `zerofrom`, and part of Rust's own standard library, so no Rust program can avoid it.
+
+All of these allow commercial use at no cost with their notices; a font may not be sold by itself. **The user keeps them** (asked with the corrected facts). The texts go into the third-party notices (package REL-b1b), and the licence test (LIC-1) pins the embedded fonts by hash.
+
+**The Windows build chain.** The Windows program is built for `x86_64-pc-windows-msvc` and statically links Microsoft's C runtime and Windows SDK libraries, fetched by `xwin`. Microsoft's terms tie using them to a Visual Studio licence. The free Community edition covers individuals and open-source projects; a company building a closed-source program would need a paid licence; and the texts do not clearly say the statically linked runtime may be shipped. A trial build for `x86_64-pc-windows-gnu` compiled and passed the tests of two crates, but the app crashed before `main` (the crash ADR-005 recorded).
+- **The user's decision: move off Microsoft's libraries.** Package LIC-3 tries the LLVM/MinGW toolchain (`x86_64-pc-windows-gnullvm`, then the cause of the gnu crash). `rustup target add` for it is allowed.
+- Until that works, the present build stays, on this recorded basis: OpenStation is open source (MIT or Apache-2.0), which the Community terms cover. LIC-2 records what remains.
+
+**Linux.** The windowing library links bindings generated from a KDE protocol description marked LGPL-2.1-or-later, inside a crate that declares MIT. It costs nothing; whether the LGPL reaches generated bindings is a legal question the texts do not answer. **The user keeps Wayland**, with a requirement: it must not stop OpenStation running on any common Linux system. The one build carries both Wayland and X11 and chooses at start (lead note L17 in plan/README.md adds the fallback and a way to force one). Asking the library's maintainers to make that protocol optional is a public post under the user's account; it is drafted and shown to the user before it is sent.
+
+**Applied without asking, because the rule decides them:**
+- The Windows installer uses zlib compression, not NSIS's LZMA module (CPL-1.0).
+- CI caches with `actions/cache` (MIT) in place of the earlier cache action (LGPL-3.0).
+- The managed Python is downloaded on the user's machine and never redistributed by default: its build bundles components beyond the approved PSF licence (one with a source-offer condition on Linux). Carrying it in the transfer archive stays off until that list is approved.
+- The UI library's default window icon (its own logo) is replaced by OpenStation's own in REL-b1a; the icon font's unused logo glyphs get a trademark line in the notices.
+
+**Open for the user:** Linux packaging. An AppImage carries a runtime that statically links an LGPL-2 library; the alternative is to ship a `.deb` and a `.tar.gz` only (quality.md names "AppImage + deb"). Asked when the packaging package (REL-b2) comes up.

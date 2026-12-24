@@ -197,3 +197,6 @@ M8-live-1	m8-live	app	M	26	open	M2-a5,M8-3c1,M8-3c3,M8-ev2	Verification mode, ve
 M8-live-2a	m8-live	app	S	27	open	M8-live-1	Stage 1 PowerShell harness, scripted MCP client self-test, SC-M8-14, CI step
 M8-live-2b	m8-live	app	S	28	with-user	M8-live-2a	Live Claude Code session in print mode with screenshots and evidence
 M8-live-3	m8-live	app	M	29	with-user	M8-live-2b,M8-2a8,M8-3c1,M8-3c3	Live assistant runs with one cloud provider and one local model
+LIC-3	licences	app	M	0	open		A Windows build without Microsoft libraries (LLVM/MinGW): experiment, then the switch
+LIC-1	licences	app	M	0	open		The licence rule as a test: policy file, cargo metadata check, hash-pinned embedded fonts
+LIC-2	licences	app	M	1	open	LIC-1,LIC-3	The Windows build chain on record: ADR, launcher texts, notices (what remains after LIC-3)

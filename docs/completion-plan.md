@@ -48,7 +48,7 @@ Still open for the user:
 | Decision | Recommended | Needed from |
 |---|---|---|
 | Installer choices and names (a per-user Windows installer, unsigned 0.1.0, macOS arm64 first; publisher and maintainer names) | The GitHub account and its no-reply address | REL-b1b, REL-b2 |
-| Whatever the licence audit finds that does not meet the rule (for example the Microsoft libraries the Windows build links) | In `plan/licences.md` when the audit is checked | LIC packages |
+| Linux packaging: an AppImage (its runtime links an LGPL-2 library) or a `.deb` and a `.tar.gz` only | `.deb` and `.tar.gz` | REL-b2 |
 ## The packages
 
 Sizes: S under a day of one agent, M one to two, L several. "App" packages build `openstation-app`; the others build small crates only.
@@ -133,6 +133,16 @@ Sizes: S under a day of one agent, M one to two, L several. "App" packages build
 | REL-a1 … REL-a8b | [release](plan/release.md) | Log file and diagnostics bundle, crash reports, a malformed-input harness for every importer, a panic-site census, actionable error messages, the bundled sample and first run, coverage to 85 % in the core crates, accessibility basics, the scenario audit | "no crash-level bugs", "every feature has a green scenario" |
 | REL-b1a … REL-b4 | same | The Windows program and installer, macOS and Linux packaging, the CI jobs, versioning | installers, version |
 | REL-c1 … REL-c6 | [xplat](plan/xplat.md) | Cross-target lint from the development PC, HTTPS and the key store on macOS and Linux, platform fixes, launcher parity, CI jobs for them | macOS and Linux |
+
+### Licences ([plan/licences.md](plan/licences.md))
+
+The user's rule (2026-12-23): everything used to create the software is free for commercial use or written by the project.
+
+| Packages | What | Closes |
+|---|---|---|
+| LIC-3 | A Windows build that links no Microsoft libraries (the LLVM/MinGW toolchain): an experiment first, then the switch of the launcher, CI and docs | the rule, for the Windows build chain |
+| LIC-1 | The rule as a test: a policy file with the allowed licences and each recorded exception, checked against `cargo metadata`; the embedded fonts pinned by hash | the rule, kept true |
+| LIC-2 | What remains on record for the Windows build chain after LIC-3: the ADR, the texts the launcher shows, the notices | the rule, documented |
 
 ### One package defined here
 
