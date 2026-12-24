@@ -129,7 +129,7 @@ M8-2a6a	m8-s2	lib	S	7	done	M8-3b-4,M8-3c1,M8-3a6	Per-provider timeouts and reach
 M8-2a6	m8-s2	app	M	9	open	M8-2a9,M8-3a6,M8-2a6a	Capped tool results with read_more, ai.result, timeout= and the offline words in the assistant
 M8-2a7	m8-s2	app	M	10	open	M8-2a6,M8-2a9	Allow rules from Spec kind, Apply all, sent-data log, ai.context, @module attachments
 M8-2a10	m8-s2	app	M	11	open	M8-2a7	Models endpoint, model and effort controls, cheaper summaries
-M8-2a11	m8-s2	app	M	12	open	M8-2a10	Headless view through an offscreen wgpu render matching the window picture
+M8-2a11	m8-s2	app	M	12	open	M2-a5	Headless view through an offscreen wgpu render matching the window picture
 M8-3a1	m8-s3-oauth	lib	S	1	done	M8-3b-1	OAuth core: random, PKCE, base64url, form/query, token parsing, claim checks
 M8-3a2	m8-s3-oauth	lib	M	2	done	M8-3a1	Loopback listener, browser opener, discovery, auth-code flow, mock authorization server
 M8-3a3	m8-s3-oauth	lib	S	3	done	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
