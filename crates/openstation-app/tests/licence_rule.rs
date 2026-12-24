@@ -1144,10 +1144,7 @@ fn report(findings: &[Finding]) -> String {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    mcp::sign::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    codec::hex::encode(&codec::hash::sha256(bytes))
 }
 
 /// Problems with the pinned files: a changed file, a crate that is now

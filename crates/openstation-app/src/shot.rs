@@ -40,37 +40,10 @@ impl std::fmt::Display for ShotError {
 
 impl std::error::Error for ShotError {}
 
-/// CRC-32 (ISO-HDLC, as PNG requires), bitwise implementation.
-fn crc32(data: impl IntoIterator<Item = u8>) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let low = crc & 1;
-            crc >>= 1;
-            if low != 0 {
-                crc ^= 0xEDB8_8320;
-            }
-        }
-    }
-    !crc
-}
-
-/// Adler-32 (RFC 1950) over the raw deflate payload.
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for chunk in data.chunks(5552) {
-        for &byte in chunk {
-            a += u32::from(byte);
-            b += a;
-        }
-        a %= MOD;
-        b %= MOD;
-    }
-    (b << 16) | a
-}
+// The checksums come from the shared `codec` crate (decision D11): CRC-32
+// as PNG requires it over a chunk's type and data (two slices, so the
+// iterator form), and Adler-32 (RFC 1950) at the end of the zlib stream.
+use codec::checksum::{adler32, crc32_iter as crc32};
 
 fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -358,6 +331,172 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+
+    /// Every byte value at every place: `width * height * 4` bytes, integer
+    /// arithmetic only.
+    fn pattern(width: usize, height: usize) -> Vec<u8> {
+        (0..width * height * 4)
+            .map(|i| (i * 7 + i / 13) as u8)
+            .collect()
+    }
+
+    /// A picture like the 3D view: a gradient background and a block.
+    fn gradient(w: usize, h: usize) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (100..180).contains(&x) && (60..140).contains(&y);
+                let g = (40 + y / 4) as u8;
+                let px: [u8; 4] = if inside {
+                    [200, 140, 60, 255]
+                } else {
+                    [g, g, g + 8, 255]
+                };
+                rgba.extend_from_slice(&px);
+            }
+        }
+        rgba
+    }
+
+    /// SHA-256 of the bytes as lowercase hex.
+    fn sha256_hex(bytes: &[u8]) -> String {
+        codec::hex::encode(&codec::hash::sha256(bytes))
+    }
+
+    #[test]
+    fn written_bytes_are_pinned() {
+        // The bytes both writers gave before their checksums moved to the
+        // shared `codec` crate (docs/decisions.md, package ENG-2c): whole
+        // files for two small pictures, the SHA-256 of three larger ones.
+        // Pixels, filters and checksums are integer arithmetic, so the
+        // same bytes come out on every system.
+        #[rustfmt::skip]
+        let stored: [u8; 77] = [
+            137, 80, 78, 71, 13, 10, 26, 10,
+            0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0,
+            244, 34, 127, 138,
+            0, 0, 0, 20, 73, 68, 65, 84, 120, 1, 1, 9, 0, 246, 255,
+            0, 1, 2, 3, 4, 250, 251, 252, 253, 10, 19, 3, 249,
+            204, 42, 52, 236,
+            0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        assert_eq!(
+            encode_png(2, 1, &[1, 2, 3, 4, 250, 251, 252, 253]).unwrap(),
+            stored
+        );
+        #[rustfmt::skip]
+        let small: [u8; 80] = [
+            137, 80, 78, 71, 13, 10, 26, 10,
+            0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 0, 2, 8, 6, 0, 0, 0,
+            157, 116, 102, 26,
+            0, 0, 0, 23, 73, 68, 65, 84, 120, 1, 99, 100, 96, 231, 19, 149, 129,
+            2, 198, 144, 152, 228, 44, 89, 40, 7, 0, 38, 189, 3, 107,
+            23, 173, 241, 2,
+            0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        assert_eq!(encode_png_small(3, 2, &pattern(3, 2)).unwrap(), small);
+        assert_eq!(
+            sha256_hex(&encode_png(200, 90, &pattern(200, 90)).unwrap()),
+            "08775076e231dd552cfd35ddf95cf233557b5c10e8e57d6d1e99c58f98ba736a"
+        );
+        assert_eq!(
+            sha256_hex(&encode_png_small(320, 200, &gradient(320, 200)).unwrap()),
+            "e57b0c78576f5948f287ee1fcc7b6458c3a06b486eabbc5c1bf3a3e5c635748a"
+        );
+        assert_eq!(
+            sha256_hex(&encode_png_small(200, 90, &pattern(200, 90)).unwrap()),
+            "07e2d648fdcd456ff40805916c8b26f2ac2d4cb4d46d5270e734a80870bcd154"
+        );
+    }
+
+    /// The chunks of a PNG file, `(type, data)` in order, each one's CRC
+    /// checked.
+    fn chunks_of(png: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        assert_eq!(
+            &png[..8],
+            &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'],
+            "PNG signature"
+        );
+        let mut out = Vec::new();
+        let mut at = 8;
+        while at < png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = png[at + 4..at + 8].try_into().unwrap();
+            let data = png[at + 8..at + 8 + len].to_vec();
+            let crc = u32::from_be_bytes(png[at + 8 + len..at + 12 + len].try_into().unwrap());
+            assert_eq!(
+                crc,
+                codec::checksum::crc32(&png[at + 4..at + 8 + len]),
+                "CRC of {}",
+                String::from_utf8_lossy(&kind)
+            );
+            out.push((kind, data));
+            at += 12 + len;
+        }
+        assert_eq!(at, png.len(), "the last chunk ends the file");
+        out
+    }
+
+    /// The scanlines in a zlib stream of stored deflate blocks, its
+    /// Adler-32 checked.
+    fn unstore(zlib: &[u8]) -> Vec<u8> {
+        assert_eq!(&zlib[..2], &[0x78, 0x01], "zlib header");
+        assert_eq!(u16::from_be_bytes([zlib[0], zlib[1]]) % 31, 0, "FCHECK");
+        let mut raw = Vec::new();
+        let mut at = 2;
+        loop {
+            let last = zlib[at] & 1 == 1;
+            assert_eq!(zlib[at] >> 1, 0, "a stored block");
+            let len = u16::from_le_bytes([zlib[at + 1], zlib[at + 2]]);
+            let nlen = u16::from_le_bytes([zlib[at + 3], zlib[at + 4]]);
+            assert_eq!(nlen, !len, "NLEN is the complement of LEN");
+            raw.extend_from_slice(&zlib[at + 5..at + 5 + usize::from(len)]);
+            at += 5 + usize::from(len);
+            if last {
+                break;
+            }
+        }
+        let adler = u32::from_be_bytes(zlib[at..at + 4].try_into().unwrap());
+        assert_eq!(adler, codec::checksum::adler32(&raw), "Adler-32");
+        assert_eq!(at + 4, zlib.len(), "the Adler-32 ends the stream");
+        raw
+    }
+
+    #[test]
+    fn a_written_screenshot_file_reads_back() {
+        // The `--smoke-shot` path: write_png to a file, read the file the
+        // way an image viewer does (chunks and their CRCs, the zlib stream
+        // and its Adler-32, the scanlines) and get the pixels back. Two
+        // stored blocks, so the block boundary is crossed too.
+        let (w, h) = (200usize, 90usize);
+        let rgba = pattern(w, h);
+        let dir = std::env::temp_dir().join(format!("openstation-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        write_png(&path, w, h, &rgba).unwrap();
+        let png = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let chunks = chunks_of(&png);
+        let kinds: Vec<&[u8; 4]> = chunks.iter().map(|(k, _)| k).collect();
+        assert_eq!(kinds, [b"IHDR", b"IDAT", b"IEND"]);
+        let ihdr = &chunks[0].1;
+        assert_eq!(&ihdr[..4], &(w as u32).to_be_bytes());
+        assert_eq!(&ihdr[4..8], &(h as u32).to_be_bytes());
+        assert_eq!(&ihdr[8..], &[8, 6, 0, 0, 0]);
+        let raw = unstore(&chunks[1].1);
+        let stride = w * 4;
+        assert_eq!(raw.len(), h * (stride + 1));
+        let mut back = Vec::with_capacity(rgba.len());
+        for line in raw.chunks_exact(stride + 1) {
+            assert_eq!(line[0], 0, "filter None");
+            back.extend_from_slice(&line[1..]);
+        }
+        assert_eq!(back, rgba);
+        // The compressed writer's file has valid chunks too.
+        let small = encode_png_small(w, h, &rgba).unwrap();
+        let kinds: Vec<[u8; 4]> = chunks_of(&small).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kinds, [*b"IHDR", *b"IDAT", *b"IEND"]);
+    }
 
     #[test]
     fn known_crc_and_adler_vectors() {

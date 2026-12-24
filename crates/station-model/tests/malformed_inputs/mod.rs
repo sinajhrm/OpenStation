@@ -440,36 +440,42 @@ v 5 5 5
 f -1 -2 -3
 ";
 
-/// Standard Base64 (RFC 4648 §4), for the embedded glTF buffers.
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk.first().copied().unwrap_or(0),
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(char::from(T[((n >> (18 - 6 * i)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+// The embedded glTF buffers below are written out as Base64 text rather
+// than encoded here: this module is also built in the cargo-fuzz workspace
+// (`fuzz/`), which does not have the shared `codec` crate, and no private
+// encoder is kept (decision D11; docs/decisions.md, package ENG-2c).
+// `tests/malformed.rs` checks each text against `codec::base64::encode` of
+// its buffer.
+
+/// The triangle's vertex buffer: three points as little-endian `f32`.
+pub fn triangle_buffer() -> Vec<u8> {
+    f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0])
+}
+
+/// [`triangle_buffer`] as standard Base64 (RFC 4648 section 4).
+pub const TRIANGLE_BUFFER_BASE64: &str = "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIC/";
+
+/// The strip tree's buffer: four points as little-endian `f32`, then the
+/// indices 0 to 3 as little-endian `u16`.
+pub fn strip_tree_buffer() -> Vec<u8> {
+    let mut buf = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]);
+    for i in [0_u16, 1, 2, 3] {
+        buf.extend(i.to_le_bytes());
+    }
+    buf
+}
+
+/// [`strip_tree_buffer`] as standard Base64 (RFC 4648 section 4).
+pub const STRIP_TREE_BUFFER_BASE64: &str =
+    "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAACAPwAAgD8AAAAAAAABAAIAAwA=";
+
 /// One triangle, one node, an embedded buffer (the glTF 2.0 layout of the
 /// importer's own unit test).
 pub fn gltf_triangle() -> String {
-    let buf = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0]);
     format!(
         r#"{{
   "asset": {{"version": "2.0"}},
@@ -482,7 +488,7 @@ pub fn gltf_triangle() -> String {
   "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
                   "min": [0, 0, -1], "max": [1, 0, 0]}}]
 }}"#,
-        base64(&buf)
+        TRIANGLE_BUFFER_BASE64
     )
 }
 
@@ -490,10 +496,6 @@ pub fn gltf_triangle() -> String {
 /// strip with u16 indices and a byte offset: the paths through accessors,
 /// indices and the node tree.
 pub fn gltf_strip_tree() -> String {
-    let mut buf = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]);
-    for i in [0_u16, 1, 2, 3] {
-        buf.extend(i.to_le_bytes());
-    }
     format!(
         r#"{{
   "asset": {{"version": "2.0"}},
@@ -514,7 +516,7 @@ pub fn gltf_strip_tree() -> String {
     {{"bufferView": 1, "componentType": 5123, "count": 4, "type": "SCALAR"}}
   ]
 }}"#,
-        base64(&buf)
+        STRIP_TREE_BUFFER_BASE64
     )
 }
 

@@ -16,6 +16,9 @@ tobj = "4.0.5"
 
 [dev-dependencies]
 proptest = "1"
+# Shared primitives (decision D11): Base64 for the embedded glTF buffers of
+# the tests. Workspace crate, standard library only; tests only.
+codec = { path = "../codec" }
 # OpenStation's own fuzz engine (dev-only workspace crate, std only; decision
 # D12): the malformed-input test and the import_fuzz example (REL-a3a).
 fuzzkit = { path = "../fuzzkit" }

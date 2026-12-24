@@ -1206,28 +1206,12 @@ fn id_token_from(mock: &MockAuth) -> String {
 
 /// The header of a token, as JSON text.
 fn header_of(id_token: &str) -> String {
-    // Read the way a stranger would: base64url by hand, so this does not
-    // lean on the code under test.
+    // Read the way a stranger would: straight from the shared `codec`
+    // crate, whose base64url is pinned by RFC 4648's vectors in its own
+    // tests, not through the sign-in code under test.
     let part = id_token.split('.').next().unwrap();
-    let mut bits = 0u32;
-    let mut have = 0;
-    let mut out = Vec::new();
-    for c in part.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            other => panic!("not base64url: {other}"),
-        };
-        bits = (bits << 6) | u32::from(v);
-        have += 6;
-        if have >= 8 {
-            have -= 8;
-            out.push((bits >> have) as u8);
-        }
-    }
+    let out = codec::base64::decode_url(part)
+        .unwrap_or_else(|| panic!("the token's header is not base64url: {part}"));
     String::from_utf8(out).unwrap()
 }
 

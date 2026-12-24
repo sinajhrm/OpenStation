@@ -18,8 +18,8 @@
 //!
 //! # M7-slice status
 //!
-//! First working slice: [`sha256`] (own FIPS 180-4 implementation, pinned
-//! by the NIST known-answer tests — no external dependency) and
+//! First working slice: [`sha256`] (FIPS 180-4, from the shared `codec`
+//! crate — no external dependency) and
 //! [`package`] — create / verify / restore of a manifest-hashed file
 //! package (`MANIFEST.sha256`, one line per file). Verification names the
 //! exact file a single flipped byte lands in; restore verifies first and
@@ -39,8 +39,8 @@
 //! changed byte. What a station backup holds is the app's choice; the
 //! commands that make and restore one come later in M7.
 //!
-//! Hashes come from the shared `codec` crate (decision D11); the older
-//! private [`sha256`] module stays until it is moved there.
+//! Hashes come from the shared `codec` crate (decision D11); [`sha256`] is
+//! the door that keeps the names `digest` and `hex_digest` for its callers.
 //!
 //! # Controller backups (user decision 2026-12-04, fourth round)
 //!

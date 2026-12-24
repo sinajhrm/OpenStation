@@ -613,6 +613,30 @@ fn gltf_never_panics_on_mutations() {
 }
 
 #[test]
+fn gltf_seed_buffers_are_their_base64() {
+    // The harness writes its embedded buffers out as Base64 text (it is
+    // also built where the shared `codec` crate is not); each text must be
+    // its buffer, and the seeds must import.
+    assert_eq!(
+        codec::base64::encode(&malformed_inputs::triangle_buffer()),
+        malformed_inputs::TRIANGLE_BUFFER_BASE64
+    );
+    assert_eq!(
+        codec::base64::encode(&malformed_inputs::strip_tree_buffer()),
+        malformed_inputs::STRIP_TREE_BUFFER_BASE64
+    );
+    for json in [
+        malformed_inputs::gltf_triangle(),
+        malformed_inputs::gltf_strip_tree(),
+    ] {
+        use station_model::import::{Format, ImportOptions, import_bytes};
+        let options = ImportOptions::defaults_for(Format::Gltf);
+        let imported = import_bytes(Format::Gltf, json.as_bytes(), None, options).unwrap();
+        assert!(imported.mesh.triangle_count() > 0);
+    }
+}
+
+#[test]
 fn gltf_hostile_counts_are_handled() {
     hostile_numbers(Target::Gltf);
     // The binary container's three length fields.
