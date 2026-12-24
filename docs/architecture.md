@@ -38,7 +38,7 @@ Dependency direction: **UI → domain crates, never the reverse.** If you feel t
 - `rapid-core` → `fuzzkit`: the shared fuzz engine, for the RAPID fuzzer in rapid-core's tests and its `rapid_fuzz` example (edge added by M1-a2a; the fuzzer built by M1-a2b; ADR-014).
 - `station-model` → `fuzzkit` and `backup` → `fuzzkit`: the malformed-input tests (`tests/malformed.rs`) and the `import_fuzz` and `backup_fuzz` examples (REL-a3a; decisions.md, "Round 4 of the completion plan").
 
-The cargo-fuzz targets of `crates/rapid-core/fuzz/` are a workspace of their own (`libfuzzer-sys`, CI only); the root workspace does not reach it, and nothing of it is in the shipped program (M1-a3; decisions.md, round 4).
+The cargo-fuzz targets of `crates/rapid-core/fuzz/` are a workspace of their own (`libfuzzer-sys`, CI only); the root workspace does not reach it, and nothing of it is in the shipped program (M1-a3; decisions.md, round 4). The same holds for `crates/station-model/fuzz/` and `crates/backup/fuzz/` (REL-a3c; decisions.md, round 5), each with its own `Cargo.lock` seeded from the root lock.
 
 ## Language abstraction (multi-brand readiness)
 

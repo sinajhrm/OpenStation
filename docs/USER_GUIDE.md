@@ -282,6 +282,8 @@ directly; on macOS and Linux copy and paste work inside OpenStation only
   keep it.
 - A backup's edits are not autosaved: write the backup (Export tab) to
   keep them.
+- A station file larger than 1 GiB is not opened: OpenStation says so
+  instead of reading it, because no station it writes comes near that size.
 
 ### Keyboard shortcuts
 
@@ -604,6 +606,18 @@ you first, in every mode.
 |---|---|
 | `motion.singularities [wrist=…] [shoulder=…] [elbow=…]` | The linear and circular moves of the last run (the station's, or the open backup's) whose closest approach to a singularity is under the limits: `wrist` in degrees (2), `shoulder` in mm (50), `elbow` in degrees (2). One row per move and kind, in time order, with the time and the closest value; the first line counts them. A backup edited since its run is listed as it ran, and the answer says so. Without a run it says to run `simulate` first. |
 
+**Performance** (how fast the 3D view copes with a large part):
+
+| Command | What it does |
+|---|---|
+| `perf.model file=… [triangles=1000000] [indexed=true]` | Writes a generated torus as a binary glTF (`.glb`): at least `triangles` triangles (8 to 20 000 000), with shared vertices (`indexed=true`) or three vertices per triangle (`indexed=false`). It lists the size (`n` quads around each way), the triangles, the vertices and the bytes. Import it like any part to test how OpenStation copes with a large mesh. |
+| `perf.orbit [seconds=3] [modes=…] [out=file.json]` | In the window only: turns the 3D view for `seconds` with no part drawn (the "empty scene" floor), then for `seconds` in each display mode (`modes=` a comma list of `shaded`, `shaded_edges`, `wireframe`, `points`, `bounding_box`; default all), with vsync off while it runs, and reports per mode the frame count, the median, 95th and 99th percentile and longest frame interval, the frames a second at the median and the frames longer than 16.7 ms. Esc stops it. Afterwards vsync, the global display mode and the tool are as before. With `out=` the figures are also written as JSON. Without a window (scripts, the local API, MCP headless) it is refused. |
+| `perf.report` | Lists what this run of OpenStation measured: the last import (from before the file was read to the first frame that drew it, with its phases read, add and draw), the last pick in the 3D view, and the last orbit. |
+
+An AI application is asked before `perf.model` runs (it writes a file), and
+`perf.orbit` is never counted as reading. The launcher's `perf` command runs
+the whole check on the optimized program (see "Setting up and running").
+
 Wherever a command takes `objects=`, an entry can be a name (`*` for any
 run of characters, capitals ignored), `@sel`, `@all`, or `id:<n>`:
 exactly the object with that id. Names need not be unique (a file
@@ -669,6 +683,26 @@ Notes on the providers:
 - *Anthropic (Claude), Console sign-in with ant* uses Anthropic's `ant`
   program instead of a key. Sign in once with `ant auth login`.
 - The dot in front of a provider marks the one new chats use.
+- *Azure OpenAI (Microsoft Foundry)* and *Claude in Microsoft Foundry*
+  reach a model you deployed in your own Azure resource. Pick them under
+  *Add a provider* in Preferences ▸ AI providers (after the other
+  presets), or add them with `ai.provider.add preset=azure-openai` or
+  `preset=foundry-claude`. The presets carry the example resource name
+  `my-resource`, which you replace with your own address: give it with
+  `url=`, for example `ai.provider.add preset=foundry-claude
+  url=https://<your-resource>.services.ai.azure.com/anthropic
+  model=<deployment>`, and the name of your deployment as the model (for
+  Claude, a deployment named after its model, such as `claude-opus-5-5`,
+  also gets thinking and effort). Sign in with a key of the resource (kept
+  in the credential store like any key). Signing in with the Azure CLI
+  instead is possible for now only by writing `{"type": "azure-cli",
+  "resource": "https://ai.azure.com"}` as the provider's sign-in in
+  `ai.json`: after `az login`, OpenStation asks `az account
+  get-access-token --resource https://ai.azure.com` for a token whenever it
+  needs a fresh one. If the CLI's sign-in has run out, the chat says "Run
+  `az login`, then try again."; what the CLI printed is never shown, since
+  it may hold a secret. These two providers have not been tried against a
+  live Azure service yet.
 
 **2. Open the Assistant.** Press **Ctrl+L**, or go to the **AI** ribbon
 tab and click **Assistant**. It opens beside the other panels.
@@ -719,6 +753,26 @@ to see what takes the space.
   - **Pin (kept through summaries)**;
   - **Leave out of the next summary**.
 
+An answer that only ran a command has no Copy or Pin in its menu.
+
+**What each answer cost.** Under each answer a small grey line says what it
+used and cost: the input tokens (input written to the cache counts as
+input), the tokens read from the cache, the output tokens, the cost in US
+dollars and the model that answered. Hover it to see how many input tokens
+were written to the cache, how long the answer took and, when another model
+answered after a decline (Anthropic's server-side fallback), each model's
+attempt with its own cost. When a model has no price in the table, the cost
+is left out of the line and the hover says so (`ai.prices`). The line is
+kept with the chat and goes into the Markdown export.
+
+**Rate limits.** Hover the provider at the top of the panel to see its rate
+limits as its last answer reported them: requests and tokens left, and when
+they fill again (Anthropic and OpenAI send them; Gemini does not). These
+numbers are shown only: OpenStation does not use them to time its retries.
+When a provider answers 429 (too many requests) and its headers show which
+limit ran out, the notice and the error name it (not for Gemini, which
+sends no such headers).
+
 **Budgets.** In Preferences ▸ AI providers ▸ *Budget*, set dollars per
 chat, per day and per month (0 means no limit).
 - Near the budget (80 %), the panel warns.
@@ -745,6 +799,7 @@ chat, per day and per month (0 means no limit).
 | `ai.pin text="…"` | Pins a note to the chat. |
 | `ai.stop` | Stops the assistant. |
 | `ai.budget day_usd=5` | Sets a budget. |
+| `ai.usage [days=<n>] [provider=<id>] [path=<file.csv>]` | Tokens and money spent today and this month; one row per day for the last `days` days (7 when not given, at most 400; days with no spending are left out); each provider's rate limits as its last answer reported them, with the time they were reported. `provider=` narrows the totals, the days and the limits to one provider. `path=` writes every turn as CSV. |
 
 Without a window, `ai.ask` runs the whole exchange and prints it. There,
 Ask works as Plan, because nobody is there to approve.
@@ -843,7 +898,7 @@ open (see the end of this section).
 - a **Name**;
 - the **Robot** (see below);
 - the **RobotWare** release the program is checked against (6.10.01 unless
-  you change it);
+  you change it); it can be changed later on the Controller tab;
 - where the **robot base** stands;
 - whether to **add a table** in front of the robot.
 
@@ -1761,9 +1816,9 @@ of its motion task (`T_ROB1`).
      numbers change; one **Undo** step; listed in the change report).
      Axes 4 and 6 turn more than once around: tick **Also list whole
      turns of axes 4 and 6** to see those variants too. The values come
-     from OpenStation's robot model with the robot base at the world
-     origin (assumption A32): on a cell whose base is moved or turned,
-     check a written configuration on the controller.
+     from OpenStation's robot model with the robot base read from the
+     backup's MOC.cfg (the world origin when it sets none; assumptions
+     A-moc and A32): check a written configuration on the controller.
    - **Auto-configure a whole routine.** Select a routine (in the Program
      browser, or any target or move of it), then Tools → **Auto-configure
      routine** (Ctrl+K), or open **Auto-configure** under the routine's
@@ -1781,7 +1836,7 @@ of its motion task (`T_ROB1`).
      written as numbers. Only safe proposals are pre-selected. Rows where
      OpenStation's robot model cannot stand in the written configuration
      at all are flagged and not pre-selected, because there the model may
-     be what is wrong (assumption A32). **Select suggested / all / none**,
+     be what is wrong (assumptions A-moc and A32: the robot base). **Select suggested / all / none**,
      then **Write N configuration(s)**: only the robconf numbers change,
      in one **Undo** step, listed in the change report. Moves whose start
      or destination is only known while the program runs, or a routine's
@@ -1873,7 +1928,14 @@ of its motion task (`T_ROB1`).
    module files differ from the original; every other file — system
    parameters, configuration, everything — is copied byte for byte.
    Export refuses when the program does not build or an edited module
-   gained an error. A plain-text **change report** is written beside the
+   gained an error. Writing into a folder also refuses, before anything
+   is written, a backup holding a file name Windows cannot store safely: a
+   `:` in a name, a reserved device name such as `CON` or `aux.txt`, a
+   name ending in a period or a space, one of the characters
+   `\ < > " | ? *` or a control character, two names that differ only in
+   upper and lower case, or a path longer than 240 bytes or deeper than 32
+   folders. The message names the file and the reason. Writing as a `.tar`
+   is not affected. A plain-text **change report** is written beside the
    backup (what changed, where, whether it was simulated after the last
    edit). **Write changed modules only** writes just the edited `.mod` /
    `.sys` files, for loading them one by one on the controller.
@@ -1884,10 +1946,18 @@ What is not verified yet, and what to do about it:
   has not been tried on a controller (assumption A29). Restore the
   written backup on a **virtual controller in RobotStudio first**, run
   it there, and only then on the real controller.
-- The robot base is placed at the world origin (assumption A32): the
-  backup's base-frame setting is not read yet. If your robot's base is
-  moved in the controller's configuration, world coordinates shown here
-  are offset by it (work-object coordinates are unaffected).
+- The robot base is placed where the backup's `SYSPAR/MOC.cfg` puts it:
+  the `ROBOT` entry's base frame, read under the attribute names ABB's
+  Additional axes manual lists (assumption A-moc; that table is headed
+  "Parameters for non-ABB robots", and no real MOC.cfg with a moved base
+  has been read yet). When MOC.cfg sets no base frame, the base is at the
+  world origin, which is the default (assumption A32). The Backup panel's
+  notes say which case applies. If your controller has several robots, the
+  first one in MOC.cfg is used; a base moved by a track or another unit is
+  placed where MOC.cfg puts it and does not follow the unit. If a note says
+  MOC.cfg has base-frame settings OpenStation does not read, world
+  coordinates shown here may be offset (work-object coordinates are
+  unaffected).
 - Simulated cycle times use modeled accelerations, not the controller's
   own motion planner, so they are close but not identical to a real run.
 - With **Start from: Robot's pose now**, a run starts from the robot as
@@ -2124,6 +2194,18 @@ Ribbon ▸ **Controller** shows OpenStation's own virtual controller — the
 states are OpenStation's, not a real controller's (connecting to one is
 not built yet).
 
+- **RobotWare** — the RobotWare release the station's program is written
+  and checked for. Type another version (for example `6.16.03` or `8.3`)
+  and press **Enter** or **Apply**: from then on the program is checked
+  against that release (one undo step, saved with the station). Under the
+  card's rows, three short lines say what OpenStation verifies for that
+  version: the language rules, ABB's own instructions and functions, and
+  the options. A text that is not a RobotWare version is refused under the
+  field. With a controller backup open, the card shows the backup's
+  RobotWare as the backup names it, with the same lines, and it cannot be
+  changed there. The command line and scripts do the same with
+  `station.robotware version=6.16.03`; `station.new robotware=…` sets it
+  for a new station.
 - **Motors on/off** — Start needs them on. **Auto/Manual** — Manual caps
   the speed override at 25 % (OpenStation's stand-in for reduced speed).
   **Restart** stops playback, drops the last run, sets the program
@@ -2307,7 +2389,20 @@ Both launchers take the same commands:
 | `check` | the full gate: formatting, clippy with warnings as errors, all tests |
 | `smoke` | start the app, save one screenshot, exit |
 | `doctor` | report what is installed; changes nothing |
+| `perf` | build the optimized app and run the 3D view's performance check with a generated torus of about a million triangles, indexed and unindexed (see below) |
 | `pack` | put everything into `dist/OpenStation-transfer.zip` (`.tar.gz` from `openstation.sh`) for another computer — also done after every successful build of the app; `--offline-sources` adds every Rust library (~470 MB) so it builds without internet |
+
+**The performance check (`perf`).** `perf` builds the optimized program
+and runs the check twice, with an indexed and an unindexed torus of about a
+million triangles: each run writes the model to the temporary folder,
+imports it as File ▸ Import does, turns the view in every display mode with
+vsync off, prints the load time, the figures per mode and the graphics
+adapter, and ends with PASS or FAIL (the budgets: load under 5 s, the
+95th-percentile frame interval at most 16.7 ms in every mode, and an
+empty-scene floor that is not at a display refresh period). Extra arguments
+go to the program, e.g. `openstation.cmd perf -- --triangles 200000`. Close
+OpenStation first if it runs from the same build folder. The figures mean
+something only on a real GPU on an otherwise quiet computer.
 
 What `setup` needs and how it gets it:
 

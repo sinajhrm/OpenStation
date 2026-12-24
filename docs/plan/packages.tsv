@@ -14,12 +14,12 @@ M1-a5	m1-toolchain	lib	S	0	done		Parse budget, regression gate, CI bench job, co
 M2-a1	m2-display-snap	app	S	0	done		Snap face outline for Vertex and Edge-midpoint in the app
 M2-a2	m2-display-snap	app	M	1	done	ENG-1,M2-a1	Display modes: render plan, display.* engine commands, undo, UI wiring
 M2-a3	m2-display-snap	app	M	2	done	M2-a1,M2-a2	Hook display/snap/place-on-ray ops, snap commands, trial_copy, SC-M2-13
-M2-a4	m2-display-snap	app	S	3	open	M2-a3	Target RobotWare editable: station.robotware, Controller card, SC-M2-19
+M2-a4	m2-display-snap	app	S	3	done	M2-a3	Target RobotWare editable: station.robotware, Controller card, SC-M2-19
 M2-a5	m2-display-snap	app	M	3	done	M2-a2,M2-a3	Headless window harness, hide/show/hover scenario, Open recent through engine
 M2-a6	m2-display-snap	app	S	2	done	M2-a2	Mesh import scenario with hand-written STL, OBJ, glTF samples (SC-M2-14)
 M2-a7	m2-display-snap	app	M	4	open	M2-a5	Paths & targets tree menu mappers and path.teach command (SC-M2-17)
 M2-a8	m2-display-snap	app	S	3	open	M2-a3	Viewport playback commands playback.seek|play|pause|rewind (SC-M2-18)
-M2-b1	m2-perf	app	M	2	open	M2-a2	Perf harness first: generated torus, orbit step, vsync switch, perf commands, launcher
+M2-b1	m2-perf	app	M	2	done	M2-a2	Perf harness first: generated torus, orbit step, vsync switch, perf commands, launcher
 M2-b2	m2-perf	app	M	3	open	M2-b1,M3-b1a,M3-b1b	Mesh caches, sort-based edges, ray query on shared BVH, Arc meshes
 M2-b3	m2-perf	app	S	4	open	M2-b2	Import path: one transform, exact weld, timing, background prewarm, CSR adjacency
 M2-b4	m2-perf	app	M	6	open	M2-b3,M2-c6	App per-frame work, lazy edge upload, background autosave through fsutil::write_atomic
@@ -30,7 +30,7 @@ M2-c2	m2-step	lib	S	1	done	M2-c1	B-spline, polyline and surface-curve edges
 M2-c3	m2-step	lib	L	2	done	M2-c1,M2-c2	B-spline faces in the tessellator
 M2-c5	m2-step	lib	L	3	done	M2-c1,M2-c3	Assembly placements read and applied in station-model
 M2-c7	m2-step	lib	S	4	done	M2-c3,M2-c5	Public NIST exporter files as regression evidence
-M2-c8	m2-step	lib	M	5	open	M2-c7	Round faces are refined to the tolerance, not beyond: torus fillets stop becoming tens of thousands of triangles
+M2-c8	m2-step	lib	M	5	done	M2-c7	Round faces are refined to the tolerance, not beyond: torus fillets stop becoming tens of thousands of triangles
 M2-c4	m2-step	lib	S	5	optional	M2-c3,M2-c7	Optional: surfaces of revolution and linear extrusion
 M2-c6	m2-step	app	M	5	open	M2-c3,M2-c5,M2-b3	Station parts per leaf, import as= and import.check, SC-M2-22/23
 M2-d1	m2-robots	lib	S	0	done		Robot catalog in station-model, RobotModel::from_description, IK beyond +-180 degrees
@@ -64,8 +64,8 @@ M4-a3a	m4-signals-interrupts	app	M	13	open	M4-a2b,M4-b1a,M4-c4	App I/O model, .o
 M4-a3b	m4-signals-interrupts	app	M	14	open	M4-a3a,M2-a5	I/O tab for station and backup, through the io.* commands
 M4-b2	m4-signals-interrupts	app	S	15	open	M4-b1b,M4-a3b	Interrupts end to end: trap lines in the I/O tab, trap goldens, SC-M4-03
 M4-c1	m4-services	lib	S	0	done		controller-api crate, trait vocabulary and ADR (or fallback services module)
-M4-c2	m4-services	lib	L	6	open	M3-c6,M4-a1	Golden capture, then resumable explicit-stack machine, behaviour-preserving
-M4-c3	m4-services	lib	M	7	open	M4-c2	Canonical execution log with integer-microsecond times and source map
+M4-c2	m4-services	lib	L	6	done	M3-c6,M4-a1	Golden capture, then resumable explicit-stack machine, behaviour-preserving
+M4-c3	m4-services	lib	M	7	done	M4-c2	Canonical execution log with integer-microsecond times and source map
 M4-c4	m4-services	lib	L	12	open	M4-c3,M4-a2a,M4-a2b,M4-b1a,M4-b1b	Machine services: start/stop, steps, PP moves with rollback, override, watch
 M4-c5	m4-services	app	L	15	open	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trait impl, controller host, controller.* engine commands, simulate speed
 M4-c6	m4-services	app	M	16	open	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
@@ -98,17 +98,17 @@ M6-c1b	m6-rws	app	M	23	open	M6-c1a,M4-c6,M2-a5	Window: Virtual/Real switch, conn
 M6-c2	m6-rws	app	M	23	open	M6-c1a,M6-b2,M4-c5,M4-d1a,M4-d1b,M4-d3,M7-a7	E2E SC-M6-01..03 on the mock, VC-backed north-star, package upload
 M6-c3	m6-rws	app	S	24	open	M6-c2	Live checklist with all-UNVERIFIED test, ADR, reference log, docs
 M6-c4	m6-rws	app	S	25	optional	M6-c3	mDNS discovery and controller.discover (optional, last)
-M7-a1	m7-backup	app	M	0	open		Extraction hardening: safe paths, caps, unique staging, fsutil::write_atomic, .ostation load cap
+M7-a1	m7-backup	app	M	0	done		Extraction hardening: safe paths, caps, unique staging, fsutil::write_atomic, .ostation load cap
 M7-a2	m7-backup	lib	M	1	open	M7-a1	Station backup format 1: strict tar, canonical headers, frozen manifest
 M7-a3	m7-backup	lib	M	1	open	M7-a1	Atomic restore engine with marker rule, journal recovery, fault injection
-M7-a4	m7-backup	app	M	0	open		Robot base frame read from MOC.cfg; FK sites fixed; SC-M7-22
+M7-a4	m7-backup	app	M	0	done		Robot base frame read from MOC.cfg; FK sites fixed; SC-M7-22
 M7-a7	m7-backup	app	M	2	open	M7-a1,M7-a3	Transfer package layout, TRANSFER.txt, transfer_list, export.package; before M6-c2
 M7-a5	m7-backup	app	M	8	open	M7-a2,M7-a3,M7-a7,M4-c3	Station backup module, backup.* commands, SC-M7-19 first form, SC-M7-20, SC-M7-21
 M7-a8	m7-backup	app	S	9	open	M7-a5,M2-a5	Station backup File menu entries, dialogs and Replace question
 M7-a6	m7-backup	app	S	20	open	M7-a5,M4-c3,M4-d2,M4-d3	North-star backup, wipe, restore, hash-identical log (SC-M7-19 full)
 M8-2a0	m8-s2	app	S	0	done		Refused turns and server-side fallback turns decoded and handled right
 M8-2a1	m8-s2	app	S	1	done	M8-2a0	Parallel-call fixtures for all four wire formats, Chat Completions decoder hardening
-M8-2a2	m8-s2	app	M	2	open	M8-2a1,M8-3b-1,M8-3a1	Cost per message, per-attempt usage, rate-limit headers, HTTP-date Retry-After
+M8-2a2	m8-s2	app	M	2	done	M8-2a1,M8-3b-1,M8-3a1	Cost per message, per-attempt usage, rate-limit headers, HTTP-date Retry-After
 M8-2a3	m8-s2	app	M	3	open	M8-2a2,M8-3b-2	Budgets per provider with scope combo, bars and footer
 M8-2a4a	m8-s2	app	M	3	open	M8-2a0,M8-2a2,M8-3b-2	Fallback chain in ai-core: FallbackTarget, turn_chain, classification, Event::Fallback
 M8-2a4b	m8-s2	app	M	4	open	M8-2a3,M8-2a4a	Fallback in the assistant: chain, stickiness, ai.fallback, Preferences, SC-M8-03
@@ -129,14 +129,14 @@ M8-3a6	m8-s3-oauth	lib	M	3	done	M8-3a2	RS256 ID-token signature check for ChatGP
 M8-3a5	m8-s3-oauth	lib	M	7	open	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a5b,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
 M8-3a7	m8-s3-oauth	app	L	12	open	M8-3a5,M8-3b-2,M8-2a8,M8-2a10	App: signin/signout commands, Preferences cards, demo scene, E2E SC-M8-09
 M8-3b-1	m8-s3-clouds	lib	S	0	done		Primitives: crate-private crypto.rs, public timefmt.rs, http::form_urlencode
-M8-3b-2	m8-s3-clouds	app	M	2	open	M8-3b-1,M8-3a1	SigV4 signer and single sign-in step auth::apply with client reorder
-M8-3b-3	m8-s3-clouds	lib	S	3	open	M8-3b-1,M8-3b-2	AWS binary event stream decoder and client framing choice
-M8-3b-5a	m8-s3-clouds	lib	M	3	open	M8-3b-1,M8-3b-2	AWS profiles, static keys, credential_process, AWS CLI source, stored pair
-M8-3b-5b	m8-s3-clouds	lib	M	4	open	M8-3b-5a	AWS IAM Identity Center: cache file, refresh, write-back, portal credentials
+M8-3b-2	m8-s3-clouds	app	M	2	done	M8-3b-1,M8-3a1	SigV4 signer and single sign-in step auth::apply with client reorder
+M8-3b-3	m8-s3-clouds	lib	S	3	done	M8-3b-1,M8-3b-2	AWS binary event stream decoder and client framing choice
+M8-3b-5a	m8-s3-clouds	lib	M	3	done	M8-3b-1,M8-3b-2	AWS profiles, static keys, credential_process, AWS CLI source, stored pair
+M8-3b-5b	m8-s3-clouds	lib	M	4	done	M8-3b-5a	AWS IAM Identity Center: cache file, refresh, write-back, portal credentials
 M8-3b-5c	m8-s3-clouds	lib	S	5	open	M8-3b-5b,M8-3b-7	One way to run a program for credentials: one limited run in auth/process.rs behind Env::run and Env::run_limited
 M8-3b-4	m8-s3-clouds	lib	M	6	open	M8-3b-2,M8-3b-3,M8-3a4	Bedrock Converse format, Claude via InvokeModel, base_model, URL labels
 M8-3b-6	m8-s3-clouds	lib	M	7	open	M8-3b-1,M8-3b-2,M8-3b-4	Google ADC authorized_user refresh and Vertex Claude and Gemini presets
-M8-3b-7	m8-s3-clouds	lib	S	3	open	M8-3b-2	Azure CLI token source and Azure OpenAI and Foundry presets
+M8-3b-7	m8-s3-clouds	lib	S	3	done	M8-3b-2	Azure CLI token source and Azure OpenAI and Foundry presets
 M8-3b-8	m8-s3-clouds	app	M	13	open	M8-3b-4,M8-3b-5b,M8-3b-6,M8-3b-7,M8-3a7	App: cloud engine commands, Preferences fields, SC-M8-04 E2E, docs
 M8-3b-9	m8-s3-clouds	app	S	14	optional	M8-3b-8,M8-3c1	Optional: bedrock-mantle and Claude Platform on AWS presets with workspace field
 M8-4a1	m8-s4-ext	app	M	5	open	M8-3c1	Developer switch and the managed runtime (uv, Python, ruff) with netguard purposes
@@ -183,7 +183,7 @@ REL-a5	release	app	M	18	open	M4-d1a,M4-d1b,REL-a1,M2-a5	Bundled PlasmaCut-01 sam
 REL-a7	release	app	M	19	open	REL-a5,M2-a5	Accessibility: focus ring, default keys for primary actions, no colour-only status
 REL-a3a	release	lib	M	1	done	M1-a2a	Malformed-input harness: fuzzkit generators, station-model and backup tests, examples
 REL-a3b	release	app	M	2	open	REL-a3a	Malformed-input harness: app, mcp and ai-core parsers
-REL-a3c	release	lib	S	3	open	REL-a3a,M1-a3	cargo-fuzz workspaces for station-model and backup plus nightly rows
+REL-a3c	release	lib	S	3	done	REL-a3a,M1-a3	cargo-fuzz workspaces for station-model and backup plus nightly rows
 REL-a3d	release	lib	S	4	open	REL-a3a,REL-a3c	Import errors without raw dumps: STL (found by the nightly fuzz job), OBJ and glTF alike; the oracle refuses escaped dumps
 REL-a4a	release	app	M	19	open	REL-a3a,REL-a3b,REL-a5	Panic-site census and lock-down of parser modules
 REL-a4b	release	app	M	25	open	REL-a4a,M8-ev1	Actionable error messages: engine errors, task failures, window errors

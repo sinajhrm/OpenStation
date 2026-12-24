@@ -1,6 +1,6 @@
 # M7 — Backups & Portability
 
-**Status:** slices done (2026-12-04, extended since) — `backup` crate (SHA-256 manifests, verify and restore with tamper naming), program package export, the controller-backup loop (open, edit, simulate and write back RobotWare 6 backups); open: the north-star restore E2E, the tamper acceptance test linked to this box, a controller restoring an edited backup [UNVERIFIED] (A29), the MOC base frame (A32) — see [../roadmap.md](../roadmap.md) · **Depends on:** M4, M6 · **Blocks:** release
+**Status:** slices done (2026-12-04, extended since) — `backup` crate (SHA-256 manifests, verify and restore with tamper naming), program package export, the controller-backup loop (open, edit, simulate and write back RobotWare 6 backups); open: the north-star restore E2E, the tamper acceptance test linked to this box, a controller restoring an edited backup [UNVERIFIED] (A29), the MOC.cfg names for ABB's own robots and MultiMove (A-moc; since 2026-12-24 the robot base is read from MOC.cfg, M7-a4, and A32 covers only a MOC.cfg that sets no base); 2026-12-24 (round 5): extraction hardening, one path checker before every write of a backup folder or package (M7-a1) — see [../roadmap.md](../roadmap.md) · **Depends on:** M4, M6 · **Blocks:** release
 **Read with:** [../north-star.md](../north-star.md) · [../testing.md](../testing.md) · [../quality.md](../quality.md) (security: archive hardening)
 
 Goal: the user's "downloadable backups usable on other controllers".
