@@ -135,6 +135,13 @@ pub enum Auth {
         /// The service name signed for (`bedrock`).
         service: String,
     },
+    /// A token from the Azure CLI (`az account get-access-token`) for a
+    /// Microsoft Entra resource, sent as `Authorization: Bearer` (Azure
+    /// OpenAI, Claude in Microsoft Foundry); see [`crate::auth::azure`].
+    AzureCli {
+        /// The resource the token is for (`https://ai.azure.com`).
+        resource: String,
+    },
 }
 
 /// Where AWS access keys come from.
@@ -219,6 +226,7 @@ impl Auth {
             } => {
                 json!({"type": "aws", "source": source.id(), "region": region, "service": service})
             }
+            Self::AzureCli { resource } => json!({"type": "azure-cli", "resource": resource}),
         }
     }
 
@@ -242,6 +250,9 @@ impl Auth {
                 },
                 region: text("region"),
                 service: text("service"),
+            },
+            "azure-cli" => Self::AzureCli {
+                resource: text("resource"),
             },
             "stored" => Self::StoredKey(place),
             "env" => Self::EnvKey(
@@ -474,6 +485,27 @@ pub fn presets() -> Vec<Preset> {
             "model",
             Auth::StoredKey(KeyPlace::Bearer),
             "A company gateway (LiteLLM, Portkey), vLLM, llama.cpp, Mistral, xAI, DeepSeek, Groq: its address, model and key.",
+        ),
+        // Company clouds (decisions.md, M8 stage 3). The addresses hold an
+        // example resource name, `my-resource`, which the user replaces
+        // (`auth::azure::openai_base_url` and `foundry_base_url` build them).
+        preset(
+            "Azure OpenAI (Microsoft Foundry)",
+            "azure-openai",
+            Kind::OpenAiResponses,
+            "https://my-resource.openai.azure.com/openai/v1",
+            "my-deployment",
+            Auth::StoredKey(KeyPlace::Header("api-key".to_owned())),
+            "Your resource's name in the address in place of my-resource, and a deployment's name as the model; a key of the resource, or the Azure CLI's sign-in (az login).",
+        ),
+        preset(
+            "Claude in Microsoft Foundry",
+            "foundry-claude",
+            Kind::Anthropic,
+            "https://my-resource.services.ai.azure.com/anthropic",
+            "claude-opus-5-5",
+            Auth::StoredKey(KeyPlace::XApiKey),
+            "Your resource's name in the address in place of my-resource, and the Claude deployment's name as the model; a key of the resource, or the Azure CLI's sign-in (az login).",
         ),
     ];
     for p in &mut v {

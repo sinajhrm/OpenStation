@@ -255,8 +255,15 @@ impl Client<'_> {
         let mut signed_in_again = false;
         loop {
             let mut http = providers::request(p, req);
-            auth::apply(p, &mut http, &self.auth_ctx(cancel))
-                .map_err(|e| TurnError::SignIn(e.to_string()))?;
+            // A sign-in source that runs a program (the Azure CLI) gives up
+            // when Stop is pressed: that is a stop, not a sign-in failure.
+            auth::apply(p, &mut http, &self.auth_ctx(cancel)).map_err(|e| {
+                if cancel.load(Ordering::Relaxed) {
+                    TurnError::Cancelled
+                } else {
+                    TurnError::SignIn(e.to_string())
+                }
+            })?;
             let mut decoder = providers::decoder(p);
             let mut parser = Frames::new(framing);
             let mut raw: Vec<u8> = Vec::new();

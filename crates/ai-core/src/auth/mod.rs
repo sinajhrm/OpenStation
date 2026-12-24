@@ -22,6 +22,7 @@
 //! them (D16).
 
 pub mod aws;
+pub mod azure;
 pub mod ini;
 mod process;
 pub mod sigv4;
@@ -123,6 +124,35 @@ pub trait Env: Send + Sync {
     /// # Errors
     /// The program cannot start.
     fn run(&self, argv: &[String], shell: bool) -> Result<CmdOut, String>;
+
+    /// Run a program directly, never through a shell, within `limits`: it
+    /// is stopped when it runs too long, prints more than the cap or Stop
+    /// is pressed, and the error names the program and the limit, never
+    /// what it printed. On Windows a program named without an extension
+    /// that is not found as an `.exe` is started as the `.cmd` of that
+    /// name (the Azure CLI is `az.cmd` there), which the system runs with
+    /// its arguments quoted for `cmd.exe`.
+    ///
+    /// The default answers as [`Env::run`] without a shell: for
+    /// environments that start no real program ([`MapEnv`]).
+    ///
+    /// # Errors
+    /// The program cannot start, runs too long, prints too much or is
+    /// stopped.
+    fn run_limited(&self, argv: &[String], _limits: &RunLimits<'_>) -> Result<CmdOut, String> {
+        self.run(argv, false)
+    }
+}
+
+/// The limits of a program run by a sign-in source ([`Env::run_limited`]).
+#[derive(Debug, Clone, Copy)]
+pub struct RunLimits<'a> {
+    /// The longest it may run.
+    pub timeout: Duration,
+    /// The most bytes read from each of its two outputs.
+    pub max_output: usize,
+    /// Stop: the program is stopped when this is set.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// The real environment of this process.
@@ -149,6 +179,149 @@ impl Env for SystemEnv {
     fn run(&self, argv: &[String], shell: bool) -> Result<CmdOut, String> {
         // Stopped after a minute; at most 64 KiB of output is read.
         process::run_limited(argv, shell, process::RUN_LIMIT, process::OUTPUT_CAP)
+    }
+
+    fn run_limited(&self, argv: &[String], limits: &RunLimits<'_>) -> Result<CmdOut, String> {
+        run_within(argv, limits)
+    }
+}
+
+/// What the reader of one output of a program sends: `true` for standard
+/// output, and the bytes read (`None`: more than the cap).
+type Output = (bool, Option<Vec<u8>>);
+
+/// [`SystemEnv::run_limited`]: the program started directly (no shell),
+/// each output read by its own thread up to the cap, the end awaited up to
+/// the time limit. When a limit is hit or Stop is pressed the program is
+/// stopped (on Windows the program itself: a `.cmd` program's children may
+/// run on until they end).
+fn run_within(argv: &[String], limits: &RunLimits<'_>) -> Result<CmdOut, String> {
+    use std::process::{Command, Stdio};
+    let Some((program, args)) = argv.split_first() else {
+        return Err("no program to run".to_owned());
+    };
+    let start = |name: &str| {
+        Command::new(name)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let mut child = match start(program) {
+        Ok(child) => child,
+        // ASSUMPTION: the Azure CLI's Windows entry point is `az.cmd` (the
+        // brief's §9); Rust's `Command` looks only for `.exe` when no
+        // extension is given.
+        Err(e)
+            if cfg!(windows)
+                && e.kind() == std::io::ErrorKind::NotFound
+                && Path::new(program).extension().is_none() =>
+        {
+            start(&format!("{program}.cmd"))
+                .map_err(|e| format!("{program} could not start: {e}"))?
+        }
+        Err(e) => return Err(format!("{program} could not start: {e}")),
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<Output>();
+    let pipes: [(bool, Option<Box<dyn std::io::Read + Send>>); 2] = [
+        (
+            true,
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        ),
+        (
+            false,
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        ),
+    ];
+    let cap = limits.max_output;
+    for (is_stdout, pipe) in pipes {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let read = pipe.map_or_else(|| Some(Vec::new()), |p| read_capped(p, cap));
+            let _ = tx.send((is_stdout, read));
+        });
+    }
+    let watched = watch(program, limits, &rx, || {
+        child.try_wait().map(|s| s.map(|s| s.success()))
+    });
+    if watched.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let (status_ok, stdout, stderr) = watched?;
+    Ok(CmdOut {
+        status_ok,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr_first_line: String::from_utf8_lossy(&stderr)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    })
+}
+
+/// Up to `cap` bytes of `r`; `None` when it holds more. A read error ends
+/// the output where it stopped.
+fn read_capped(r: impl std::io::Read, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let _ = r.take(limit).read_to_end(&mut buf);
+    (buf.len() <= cap).then_some(buf)
+}
+
+/// The watch of [`run_within`], apart from the process so it can be tested:
+/// `exited` says whether the program has ended (and with success), the two
+/// outputs arrive whole on `outputs`. The program's success and its two
+/// outputs, or why it was given up.
+fn watch(
+    program: &str,
+    limits: &RunLimits<'_>,
+    outputs: &std::sync::mpsc::Receiver<Output>,
+    mut exited: impl FnMut() -> std::io::Result<Option<bool>>,
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    let started = std::time::Instant::now();
+    let (mut status, mut stdout, mut stderr) = (None, None, None);
+    loop {
+        if limits
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(format!("{program} was stopped"));
+        }
+        if status.is_none() {
+            status = exited().map_err(|e| format!("{program} could not be watched: {e}"))?;
+        }
+        if let (Some(ok), Some(_), Some(_)) = (status, &stdout, &stderr) {
+            return Ok((ok, stdout.unwrap_or_default(), stderr.unwrap_or_default()));
+        }
+        if started.elapsed() >= limits.timeout {
+            return Err(format!(
+                "{program} did not finish within {:?}",
+                limits.timeout
+            ));
+        }
+        match outputs.recv_timeout(Duration::from_millis(10)) {
+            Ok((true, Some(bytes))) => stdout = Some(bytes),
+            Ok((false, Some(bytes))) => stderr = Some(bytes),
+            Ok((_, None)) => {
+                return Err(format!(
+                    "{program} printed more than {} bytes",
+                    limits.max_output
+                ));
+            }
+            // Nothing yet. (The caller keeps a sender, so the channel does
+            // not close while the readers run.)
+            Err(_) => {}
+        }
     }
 }
 
@@ -474,6 +647,7 @@ pub fn apply(p: &Provider, req: &mut HttpRequest, ctx: &AuthCtx<'_>) -> Result<(
                 SignInError::Failed(format!("the request cannot be signed for AWS: {e}"))
             })?;
         }
+        Auth::AzureCli { resource } => azure::apply(p, resource, req, ctx)?,
     }
     Ok(())
 }
@@ -490,6 +664,7 @@ pub fn forget(p: &Provider, ctx: &AuthCtx<'_>) -> bool {
             .creds
             .remove(&aws_cache_key(p, source))
             .is_some_and(|c| c.from_cache_source),
+        Auth::AzureCli { resource } => azure::forget(p, resource, ctx),
         Auth::None | Auth::StoredKey(_) | Auth::EnvKey(..) => false,
     }
 }
@@ -1030,6 +1205,76 @@ mod tests {
                 .unwrap_err()
                 .contains("is not a file name")
         );
+    }
+
+    /// The limits of a program run, without running one: the watch over a
+    /// pretend program and the capped reader.
+    #[test]
+    fn limited_runs_stop_at_the_time_the_cap_and_stop() {
+        use std::sync::mpsc;
+        let limits = |ms: u64, cancel: Option<&'static AtomicBool>| RunLimits {
+            timeout: Duration::from_millis(ms),
+            max_output: 8,
+            cancel,
+        };
+        // Ended with success, both outputs read: its answer.
+        let (tx, rx) = mpsc::channel::<Output>();
+        tx.send((false, Some(b"warn\nmore".to_vec()))).unwrap();
+        tx.send((true, Some(b"{}".to_vec()))).unwrap();
+        let mut polls = 0;
+        let r = watch("az", &limits(5_000, None), &rx, || {
+            polls += 1;
+            Ok((polls > 2).then_some(true))
+        });
+        assert_eq!(r, Ok((true, b"{}".to_vec(), b"warn\nmore".to_vec())));
+        // Ended with an error: said so, with what it printed (the caller
+        // decides what to show).
+        tx.send((true, Some(Vec::new()))).unwrap();
+        tx.send((false, Some(b"e".to_vec()))).unwrap();
+        assert_eq!(
+            watch("az", &limits(5_000, None), &rx, || Ok(Some(false))),
+            Ok((false, Vec::new(), b"e".to_vec()))
+        );
+        // Never ends: given up at the time limit.
+        let started = std::time::Instant::now();
+        let r = watch("az", &limits(60, None), &rx, || Ok(None));
+        assert_eq!(r, Err("az did not finish within 60ms".to_owned()));
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        // Ended, but its outputs never close (a child of it holds them).
+        assert_eq!(
+            watch("az", &limits(40, None), &rx, || Ok(Some(true))),
+            Err("az did not finish within 40ms".to_owned())
+        );
+        // Printed more than the cap: given up at once.
+        tx.send((true, None)).unwrap();
+        assert_eq!(
+            watch("az", &limits(5_000, None), &rx, || Ok(None)),
+            Err("az printed more than 8 bytes".to_owned())
+        );
+        // Stop pressed.
+        static STOP: AtomicBool = AtomicBool::new(true);
+        assert_eq!(
+            watch("az", &limits(5_000, Some(&STOP)), &rx, || Ok(None)),
+            Err("az was stopped".to_owned())
+        );
+        // Cannot be watched.
+        let r = watch("az", &limits(5_000, None), &rx, || {
+            Err(std::io::Error::other("gone"))
+        });
+        assert_eq!(r, Err("az could not be watched: gone".to_owned()));
+        // The reader keeps up to the cap.
+        assert_eq!(read_capped(&b"12345678"[..], 8), Some(b"12345678".to_vec()));
+        assert_eq!(read_capped(&b"123456789"[..], 8), None);
+        assert_eq!(read_capped(&b""[..], 0), Some(Vec::new()));
+        // An environment in memory answers a limited run as it answers a
+        // run, and records it.
+        let env = MapEnv::empty().answer_run(&["az", "x"], CmdOut::default());
+        let argv = vec!["az".to_owned(), "x".to_owned()];
+        assert_eq!(
+            env.run_limited(&argv, &limits(10, None)),
+            Ok(CmdOut::default())
+        );
+        assert_eq!(env.ran(), vec![argv]);
     }
 
     #[test]

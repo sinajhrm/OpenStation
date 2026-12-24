@@ -199,6 +199,9 @@ pub(super) fn provider_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, 
                     Auth::AwsSigV4 { source, region, .. } => {
                         format!("signed for AWS ({}, region {region})", source.id())
                     }
+                    Auth::AzureCli { resource } => {
+                        format!("token from the Azure CLI ({resource})")
+                    }
                 };
                 format!(
                     "{}{} — {} {} at {} ({key}{})",

@@ -2973,6 +2973,7 @@ work_texts! {
     AiPrefKeyEnv => "key from the environment variable {}",
     AiPrefKeyHelper => "token from `{}`",
     AiPrefAwsSigned => "signed for AWS ({}, region {})",
+    AiPrefAzureCli => "token from the Azure CLI ({})",
     AiPrefKey => "API key",
     AiPrefKeyTip => "Kept in the system's credential store (Windows Credential Manager), never in the settings, the station files, chats or logs.",
     AiPrefKeySave => "Keep the key",

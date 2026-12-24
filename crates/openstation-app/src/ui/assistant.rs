@@ -1176,6 +1176,9 @@ impl OpenStationApp {
                     ai_core::providers::Auth::AwsSigV4 { source, region, .. } => {
                         fill(tw(W::AiPrefAwsSigned), &[&source.id(), region])
                     }
+                    ai_core::providers::Auth::AzureCli { resource } => {
+                        fill(tw(W::AiPrefAzureCli), &[resource])
+                    }
                 };
                 ui.label(egui::RichText::new(sign_in).small());
                 if matches!(p.auth, ai_core::providers::Auth::StoredKey(_)) {

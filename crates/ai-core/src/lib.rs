@@ -13,7 +13,8 @@
 //! - [`eventstream`]: AWS binary event streams (Amazon Bedrock's answers);
 //! - [`secrets`]: keys in the OS credential store, token commands;
 //! - [`auth`]: the sign-in step on the finished request (keys, tokens, AWS
-//!   Signature Version 4) and the environment it reads;
+//!   Signature Version 4, the Azure CLI's tokens) and the environment it
+//!   reads;
 //! - [`oauth`]: signing in with OAuth 2.0 (M8 stage 3) — random bytes from
 //!   the system, PKCE, token answers, identity-token claims and the check
 //!   of an identity token's RS256 signature, the browser sign-in with a
