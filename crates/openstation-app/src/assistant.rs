@@ -178,6 +178,10 @@ pub struct MetaWords<'a> {
     pub tokens: &'a str,
     /// The model that declined: `fallback from {}: declined`.
     pub fallback: &'a str,
+    /// The model that could not answer (overloaded, rate limited, out of
+    /// credit, unreachable, not found): `fallback from {}: could not
+    /// answer`.
+    pub fallback_failed: &'a str,
     /// One attempt: model, how it ended, input, output, then the cost part
     /// (`, $0.0021` or nothing): `{} {} ({} in, {} out{})`.
     pub attempt: &'a str,
@@ -195,6 +199,7 @@ impl MetaWords<'static> {
     pub const EXPORT: Self = Self {
         tokens: "{} in, {} cached, {} out",
         fallback: "fallback from {}: declined",
+        fallback_failed: "fallback from {}: could not answer",
         attempt: "{} {} ({} in, {} out{})",
         answered: "answered",
         refused: "refused",
@@ -213,9 +218,12 @@ pub struct TurnMeta {
     pub usage: ai_core::Usage,
     /// What it cost (`None` when an attempt's model has no price).
     pub cost: Option<f64>,
-    /// When another model answered in place of the one asked after it
-    /// declined: the model that declined.
+    /// When another model answered in place of the one asked: the model
+    /// that declined or could not answer.
     pub fallback_from: Option<String>,
+    /// That model could not answer (overloaded, rate limited, out of
+    /// credit, unreachable, not found); `false`: it declined.
+    pub fallback_failed: bool,
     /// How long it took (ms).
     pub ms: u64,
     /// The attempts, when more than one model ran.
@@ -259,18 +267,22 @@ impl TurnMeta {
                 outcome: a.outcome,
             })
             .collect();
-        // A model that declined and handed over to another (Anthropic's
-        // server-side fallback runs only on safety declines).
-        let fallback_from = billed
-            .iter()
-            .find(|a| a.outcome == ai_core::AttemptOutcome::Refused && a.model != turn.served.model)
-            .map(|a| a.model.clone());
+        // The first model that declined (Anthropic's server-side fallback,
+        // or a decline the fallback chain moved on from) or could not
+        // answer (the chain moved on from an overload, a rate limit, …),
+        // when another model wrote the answer.
+        let other = billed.iter().find(|a| {
+            a.outcome != ai_core::AttemptOutcome::Answered
+                && (a.model != turn.served.model
+                    || (!a.provider.is_empty() && a.provider != turn.served.provider))
+        });
         Self {
             provider: turn.served.provider.clone(),
             model: turn.served.model.clone(),
             usage: turn.billed(),
             cost,
-            fallback_from,
+            fallback_from: other.map(|a| a.model.clone()),
+            fallback_failed: other.is_some_and(|a| a.outcome == ai_core::AttemptOutcome::Failed),
             ms,
             attempts: if attempts.len() > 1 {
                 attempts
@@ -309,8 +321,13 @@ impl TurnMeta {
             s.push_str(&self.model);
         }
         if let Some(f) = &self.fallback_from {
+            let template = if self.fallback_failed {
+                words.fallback_failed
+            } else {
+                words.fallback
+            };
             s.push_str(" (");
-            s.push_str(&crate::i18n::fill(words.fallback, &[f]));
+            s.push_str(&crate::i18n::fill(template, &[f]));
             s.push(')');
         }
         s
@@ -357,6 +374,9 @@ impl TurnMeta {
         });
         if let Some(f) = &self.fallback_from {
             v["fallback_from"] = json!(f);
+            if self.fallback_failed {
+                v["fallback_failed"] = json!(true);
+            }
         }
         if !self.attempts.is_empty() {
             v["attempts"] = Value::Array(
@@ -382,6 +402,10 @@ impl TurnMeta {
             usage: usage_from_json(v.get("usage")),
             cost: v.get("cost").and_then(Value::as_f64),
             fallback_from: s(v, "fallback_from"),
+            fallback_failed: v
+                .get("fallback_failed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             ms: v.get("ms").and_then(Value::as_u64).unwrap_or(0),
             attempts: v
                 .get("attempts")
@@ -500,6 +524,19 @@ impl Shown {
     }
 }
 
+/// The model a chat stays on after its own provider's model declined and
+/// a fallback answered ("Send the request to one of the fallback models and
+/// keep the conversation on the model that answered", Anthropic's refusals
+/// reference, read 2026-12-23), until the user goes back (`ai.fallback
+/// reset=true`, the panel's "Back to" button).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sticky {
+    /// The provider's id.
+    pub provider: String,
+    /// The model, as the fallback chain asked for it.
+    pub model: String,
+}
+
 /// A chat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chat {
@@ -529,6 +566,9 @@ pub struct Chat {
     pub usage: ai_core::Usage,
     /// What it cost so far (priced turns).
     pub cost: f64,
+    /// The fallback model it stays on after a decline (none: its own
+    /// provider's model). Saved as `"sticky": {"provider", "model"}`.
+    pub sticky: Option<Sticky>,
 }
 
 impl Chat {
@@ -550,6 +590,7 @@ impl Chat {
             excluded: BTreeSet::new(),
             usage: ai_core::Usage::default(),
             cost: 0.0,
+            sticky: None,
         }
     }
 
@@ -564,7 +605,7 @@ impl Chat {
     /// As JSON (chats are saved so; no secrets in them).
     #[must_use]
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "id": self.id, "title": self.title, "created": self.created, "provider": self.provider,
             "system": self.system, "compact_tools": self.compact_tools,
             "tools": self.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "schema": t.schema})).collect::<Vec<_>>(),
@@ -573,7 +614,11 @@ impl Chat {
             "pins": self.pins, "excluded": self.excluded.iter().collect::<Vec<_>>(),
             "usage": [self.usage.input, self.usage.cache_read, self.usage.cache_write, self.usage.output],
             "cost": self.cost,
-        })
+        });
+        if let Some(s) = &self.sticky {
+            v["sticky"] = json!({"provider": s.provider, "model": s.model});
+        }
+        v
     }
 
     /// A chat saved with [`Chat::to_json`].
@@ -631,6 +676,20 @@ impl Chat {
                 output: n(3),
             },
             cost: v.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+            // Chats saved before fallbacks existed have none.
+            sticky: v.get("sticky").and_then(|s| {
+                let text = |k: &str| {
+                    s.get(k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned)
+                };
+                Some(Sticky {
+                    provider: text("provider")?,
+                    model: text("model")?,
+                })
+            }),
         })
     }
 
@@ -775,6 +834,162 @@ pub fn declined_summary_notice(category: Option<&str>) -> String {
         "the summary was declined: {} (the history stays as it was)",
         category_text(category)
     )
+}
+
+/// What the transcript says when the fallback chain moves on to the next
+/// model: who could not answer and why, who is asked instead (its prompt
+/// cache starts cold: caches are per model), and the start of what the
+/// first model had written before it declined (shown here only, never
+/// kept in the history).
+#[must_use]
+pub fn fallback_notice(
+    from: &(String, String),
+    to: &(String, String),
+    reason: &str,
+    partial: &str,
+) -> String {
+    let mut s = ai_core::client::fallback_words(from, to, reason);
+    s.push_str(" (its cache starts cold)");
+    let said = short(partial, 300);
+    if !said.is_empty() {
+        s.push_str("; not kept from the first answer: ");
+        s.push_str(&said);
+    }
+    s
+}
+
+/// The fallback chain of a request to `p`: `p` itself first, then each of
+/// its fallback models in order, as a provider to ask (a target on the same
+/// provider is `p` with that model; a target on another provider is that
+/// provider as the user set it up, with the target's model). A target whose
+/// provider is not set up, or for which `allowed(provider id)` is false
+/// (its budget is reached), is left out; the second list says which, in
+/// words, for a notice. `p` itself is never left out here (the session's
+/// budget check before the request covers it).
+#[must_use]
+pub fn chain(
+    ai: &AiSettings,
+    p: &Provider,
+    allowed: &dyn Fn(&str) -> bool,
+) -> (Vec<Provider>, Vec<String>) {
+    chain_in(&ai.providers, p, allowed)
+}
+
+/// [`chain`] over a list of providers set up.
+#[must_use]
+pub fn chain_in(
+    providers: &[Provider],
+    p: &Provider,
+    allowed: &dyn Fn(&str) -> bool,
+) -> (Vec<Provider>, Vec<String>) {
+    let mut out = vec![p.clone()];
+    let mut left = Vec::new();
+    for t in p.fallbacks.iter().take(ai_core::providers::MAX_FALLBACKS) {
+        let base = match t.provider.as_deref() {
+            None => Some(p),
+            Some(id) if id.eq_ignore_ascii_case(&p.id) => Some(p),
+            Some(id) => providers.iter().find(|x| x.id.eq_ignore_ascii_case(id)),
+        };
+        let Some(base) = base else {
+            left.push(format!(
+                "{} ({}): no such provider is set up",
+                t.model,
+                t.provider.as_deref().unwrap_or_default()
+            ));
+            continue;
+        };
+        if !allowed(&base.id) {
+            left.push(format!("{} ({}): its budget is reached", t.model, base.id));
+            continue;
+        }
+        let mut e = base.clone();
+        e.model.clone_from(&t.model);
+        // A fallback's own fallbacks are not followed.
+        e.fallbacks = Vec::new();
+        out.push(e);
+    }
+    (out, left)
+}
+
+/// The fallback models of the provider `own` (its id) as `ai.fallback
+/// models=` takes them: `provider:model` each, comma separated (the same
+/// provider by its own id, so a model name with a `:` in it reads back
+/// whole).
+#[must_use]
+pub fn fallback_list(targets: &[ai_core::providers::FallbackTarget], own: &str) -> String {
+    targets
+        .iter()
+        .map(|t| format!("{}:{}", t.provider.as_deref().unwrap_or(own), t.model))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Read `ai.fallback models=` for the provider `own` (its id and model):
+/// comma separated items, each `model` (the same provider) or
+/// `provider:model`. An item is `provider:model` only when the part before
+/// its first `:` is the id of a provider set up or `own`'s id (a provider
+/// being added is not in `providers` yet), so model names with a `:`
+/// (`qwen3:8b`) stay whole. Empty items are skipped; an empty list clears.
+///
+/// # Errors
+/// More than [`ai_core::providers::MAX_FALLBACKS`] models, a provider
+/// without a model, or the provider's own model.
+pub fn parse_fallbacks(
+    text: &str,
+    own: (&str, &str),
+    providers: &[Provider],
+) -> Result<Vec<ai_core::providers::FallbackTarget>, String> {
+    use ai_core::providers::{FallbackTarget, MAX_FALLBACKS};
+    let mut out: Vec<FallbackTarget> = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let set_up = item.split_once(':').and_then(|(id, model)| {
+            let id = id.trim();
+            let known = if id.eq_ignore_ascii_case(own.0) {
+                Some(own.0.to_owned())
+            } else {
+                providers
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(id))
+                    .map(|p| p.id.clone())
+            };
+            known.map(|id| (id, model.trim().to_owned()))
+        });
+        let (provider, model) = match set_up {
+            Some((id, model)) => (Some(id), model),
+            None => (None, item.to_owned()),
+        };
+        if model.is_empty() {
+            return Err(format!(
+                "{item}: give the model after the provider (provider:model)"
+            ));
+        }
+        // The provider's own id names the same provider.
+        let provider = provider.filter(|id| !id.eq_ignore_ascii_case(own.0));
+        if provider.is_none() && model == own.1 {
+            return Err(format!(
+                "{model} is {}'s own model: a fallback must be another model or provider",
+                own.0
+            ));
+        }
+        let t = FallbackTarget { provider, model };
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    if out.len() > MAX_FALLBACKS {
+        return Err(format!(
+            "at most {MAX_FALLBACKS} fallback models (got {})",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// A fallback model in words: `gpt-6.2-sol (openai)`; a model of the same
+/// provider names that provider, `own`.
+#[must_use]
+pub fn fallback_text(t: &ai_core::providers::FallbackTarget, own: &str) -> String {
+    format!("{} ({})", t.model, t.provider.as_deref().unwrap_or(own))
 }
 
 /// The assistant's settings (`ai.json`; no secrets).
@@ -1644,6 +1859,7 @@ mod tests {
         let other = MetaWords {
             tokens: "E {} C {} A {}",
             fallback: "von {}",
+            fallback_failed: "kaputt {}",
             attempt: "[{}|{}|{}|{}{}]",
             answered: "ok",
             refused: "nein",
@@ -1818,5 +2034,166 @@ mod tests {
         assert_eq!(old.budgets.total.day_usd, Some(2.0));
         assert!(old.budgets.per_provider.is_empty());
         assert_eq!(old.compact_at, Some(0.7));
+    }
+
+    /// Two providers set up (the Anthropic and OpenAI presets) and
+    /// Anthropic's fallbacks: another of its models, OpenAI, a provider
+    /// that is not set up.
+    fn chain_providers() -> (Vec<Provider>, Provider) {
+        use ai_core::providers::FallbackTarget;
+        let presets = ai_core::providers::presets();
+        let of = |id: &str| {
+            presets
+                .iter()
+                .find(|p| p.provider.id == id)
+                .unwrap()
+                .provider
+                .clone()
+        };
+        let mut anthropic = of("anthropic");
+        let openai = of("openai");
+        anthropic.fallbacks = vec![
+            FallbackTarget {
+                provider: None,
+                model: "claude-sonnet-5-6".into(),
+            },
+            FallbackTarget {
+                provider: Some("OpenAI".into()),
+                model: "gpt-6.2-mini".into(),
+            },
+            FallbackTarget {
+                provider: Some("nobody".into()),
+                model: "m".into(),
+            },
+        ];
+        (vec![anthropic.clone(), openai], anthropic)
+    }
+
+    #[test]
+    fn chain_follows_the_fallback_models() {
+        let (providers, anthropic) = chain_providers();
+        let (chain, left) = chain_in(&providers, &anthropic, &|_| true);
+        let ids: Vec<(&str, &str)> = chain
+            .iter()
+            .map(|p| (p.id.as_str(), p.model.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("anthropic", "claude-opus-5-5"),
+                ("anthropic", "claude-sonnet-5-6"),
+                ("openai", "gpt-6.2-mini"),
+            ],
+            "the primary, then each fallback on its own provider"
+        );
+        // Another provider is that provider as set up (its address and
+        // wire format), with the fallback's model; a fallback's own
+        // fallbacks are not followed.
+        assert_eq!(chain[2].kind, ai_core::providers::Kind::OpenAiResponses);
+        assert_eq!(chain[2].base_url, providers[1].base_url);
+        assert!(chain[1].fallbacks.is_empty() && chain[2].fallbacks.is_empty());
+        assert_eq!(chain[0], anthropic, "the primary as it is");
+        assert_eq!(left, ["m (nobody): no such provider is set up"]);
+    }
+
+    #[test]
+    fn over_budget_provider_is_left_out_of_the_chain() {
+        let (providers, anthropic) = chain_providers();
+        // OpenAI's budget is reached; Anthropic's too, but the primary is
+        // never left out here (the session's own check covers it).
+        let (chain, left) = chain_in(&providers, &anthropic, &|id| id != "openai");
+        assert_eq!(chain.len(), 2);
+        assert!(chain.iter().all(|p| p.id == "anthropic"));
+        assert_eq!(
+            left,
+            [
+                "gpt-6.2-mini (openai): its budget is reached",
+                "m (nobody): no such provider is set up",
+            ]
+        );
+        let (chain, _) = chain_in(&providers, &anthropic, &|_| false);
+        assert_eq!(chain, [anthropic], "every fallback over its budget");
+    }
+
+    #[test]
+    fn fallback_lists_read_and_write() {
+        let (providers, anthropic) = chain_providers();
+        let own = (anthropic.id.as_str(), anthropic.model.as_str());
+        let t = parse_fallbacks(
+            " claude-sonnet-5-6, openai:gpt-6.2-sol,,qwen3:8b ",
+            own,
+            &providers,
+        )
+        .unwrap();
+        assert_eq!(
+            t.iter()
+                .map(|x| (x.provider.as_deref(), x.model.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (None, "claude-sonnet-5-6"),
+                (Some("openai"), "gpt-6.2-sol"),
+                // `qwen3` is no provider set up: the whole item is a model.
+                (None, "qwen3:8b"),
+            ]
+        );
+        // Written back with every provider named, it reads the same.
+        let text = fallback_list(&t, "anthropic");
+        assert_eq!(
+            text,
+            "anthropic:claude-sonnet-5-6,openai:gpt-6.2-sol,anthropic:qwen3:8b"
+        );
+        assert_eq!(parse_fallbacks(&text, own, &providers).unwrap(), t);
+        assert!(parse_fallbacks("", own, &providers).unwrap().is_empty());
+        let e = parse_fallbacks("a,b,c,d", own, &providers).unwrap_err();
+        assert!(e.contains("at most 3"), "{e}");
+        let e = parse_fallbacks("claude-opus-5-5", own, &providers).unwrap_err();
+        assert!(e.contains("own model"), "{e}");
+        let e = parse_fallbacks("anthropic:claude-opus-5-5", own, &providers).unwrap_err();
+        assert!(e.contains("own model"), "{e}");
+        let e = parse_fallbacks("openai:", own, &providers).unwrap_err();
+        assert!(e.contains("give the model"), "{e}");
+        // The same model twice is kept once.
+        assert_eq!(
+            parse_fallbacks("m1, anthropic:m1", own, &providers)
+                .unwrap()
+                .len(),
+            1
+        );
+        // A provider being added (`ai.provider.add … fallbacks=`) is not in
+        // the list yet: its own id still names it, and its own model is
+        // still refused.
+        let fresh = ("local-fb", "llama3");
+        assert_eq!(
+            parse_fallbacks("local-fb:qwen3:8b", fresh, &providers).unwrap(),
+            [ai_core::providers::FallbackTarget {
+                provider: None,
+                model: "qwen3:8b".to_owned(),
+            }]
+        );
+        let e = parse_fallbacks("local-fb:llama3", fresh, &providers).unwrap_err();
+        assert!(e.contains("own model"), "{e}");
+    }
+
+    #[test]
+    fn sticky_chats_round_trip_and_old_chats_have_none() {
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut chat = Chat::new(&p);
+        let v = chat.to_json();
+        assert!(v.get("sticky").is_none(), "nothing written when not sticky");
+        assert_eq!(Chat::from_json(&v).unwrap().sticky, None);
+        chat.sticky = Some(Sticky {
+            provider: "openai".into(),
+            model: "gpt-6.2-sol".into(),
+        });
+        let v = chat.to_json();
+        assert_eq!(
+            v["sticky"],
+            json!({"provider": "openai", "model": "gpt-6.2-sol"})
+        );
+        assert_eq!(Chat::from_json(&v).unwrap(), chat);
+        // A broken entry reads as none.
+        let mut broken = v.clone();
+        broken["sticky"] = json!({"provider": "openai"});
+        assert_eq!(Chat::from_json(&broken).unwrap().sticky, None);
     }
 }

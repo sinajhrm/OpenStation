@@ -30,7 +30,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 /// Commands the window runs itself (an open chat is here).
-pub(super) const WINDOW_COMMANDS: [&str; 9] = [
+pub(super) const WINDOW_COMMANDS: [&str; 10] = [
     "ai.ask",
     "ai.new",
     "ai.stop",
@@ -40,6 +40,7 @@ pub(super) const WINDOW_COMMANDS: [&str; 9] = [
     "ai.chat.open",
     "ai.chat.export",
     "ai.test",
+    "ai.fallback",
 ];
 
 /// What the ribbon's AI tab asks for.
@@ -93,6 +94,10 @@ pub(super) struct AssistUi {
     /// The spending read from disk for the budget bars while no chat is
     /// open, and when (read again every few seconds).
     prefs_ledger: Option<(std::time::Instant, ai_core::usage::Ledger)>,
+    /// Preferences: the fallback model being added to each provider (by
+    /// its id): on which provider (none: the same) and the model typed.
+    /// One row per provider, as every provider's row is drawn each frame.
+    fallback_new: std::collections::BTreeMap<String, (Option<String>, String)>,
 }
 
 /// How often Preferences read the spending again from disk while no chat
@@ -138,6 +143,12 @@ impl OpenStationApp {
                 .transport
                 .get_or_insert_with(|| Arc::from(ai_core::http::system())),
         )
+    }
+
+    /// The transport the chats started from now on use (window tests give
+    /// a scripted provider: no network).
+    pub(super) fn set_assistant_transport(&mut self, t: Arc<dyn Transport>) {
+        self.assist.transport = Some(t);
     }
 
     fn assist_wake(&self) -> assistant::Wake {
@@ -296,6 +307,42 @@ impl OpenStationApp {
                         crate::api::run(&mut ctx, call)
                     }
                 }
+            }
+            // reset=true takes the open chat back to its own provider; the
+            // fallback models themselves are the engine's (settings), and
+            // the open chat takes them at once.
+            "ai.fallback" => {
+                let reset = call.get("reset").is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "true" | "yes" | "on" | "1"
+                    )
+                });
+                if reset {
+                    if call.get("models").is_some() {
+                        return Err(ApiError::new(
+                            "reset=true goes alone: set the fallback models in a second ai.fallback",
+                        ));
+                    }
+                    let s = self.open_session()?;
+                    let primary = format!("{} ({})", s.provider.model, s.provider.id);
+                    return Ok(Outcome::say(if s.reset_fallback() {
+                        fill(tw(W::AssistBackDone), &[&primary])
+                    } else {
+                        fill(tw(W::AssistBackAlready), &[&primary])
+                    }));
+                }
+                let r = {
+                    let mut ctx = crate::api::Ctx {
+                        app: &mut self.automation,
+                        settings: Some(&mut self.settings),
+                    };
+                    crate::api::run(&mut ctx, call)
+                };
+                if let Some(s) = self.assist.session.as_mut() {
+                    s.retune(&self.settings.ai);
+                }
+                r
             }
             "ai.test" => {
                 let p = self
@@ -611,9 +658,33 @@ impl OpenStationApp {
         let current = s.provider.id.clone();
         let model = s.provider.model.clone();
         let mut provider_tip = fill(tw(W::AssistProviderTip), &[&model]);
+        if !s.provider.fallbacks.is_empty() {
+            let chain: Vec<String> = s
+                .provider
+                .fallbacks
+                .iter()
+                .map(|t| assistant::fallback_text(t, &current))
+                .collect();
+            provider_tip.push('\n');
+            provider_tip.push_str(&fill(tw(W::AssistFallbackTip), &[&chain.join(", ")]));
+        }
         if let Some(l) = s.limits(&current) {
             provider_tip.push('\n');
             provider_tip.push_str(&fill(tw(W::AssistLimitsTip), &[&current, &l.describe()]));
+        }
+        // The chat stays on a fallback model after a decline.
+        let sticky = s.chat.sticky.as_ref().map(|st| {
+            (
+                format!("{} ({})", st.model, st.provider),
+                st.provider.clone(),
+            )
+        });
+        if let Some((_, id)) = &sticky
+            && *id != current
+            && let Some(l) = s.limits(id)
+        {
+            provider_tip.push('\n');
+            provider_tip.push_str(&fill(tw(W::AssistLimitsTip), &[id, &l.describe()]));
         }
         let empty = s.chat.history.is_empty();
         let busy = s.busy();
@@ -651,6 +722,22 @@ impl OpenStationApp {
                 }
             });
         });
+        if let Some((who, _)) = &sticky {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(fill(tw(W::AssistStickyLine), &[who]))
+                        .small()
+                        .color(ui.visuals().warn_fg_color),
+                );
+                if ui
+                    .small_button(fill(tw(W::AssistBackTo), &[&current]))
+                    .on_hover_text(fill(tw(W::AssistBackToTip), &[&model, &current]))
+                    .clicked()
+                {
+                    calls.push(Call::new("ai.fallback").with("reset", "true"));
+                }
+            });
+        }
         let mut mode = self.settings.ai.mode;
         let before = mode;
         super::kit::segmented(
@@ -1181,7 +1268,10 @@ impl OpenStationApp {
         let now = ai_core::usage::now();
         let ledger = s.ledger();
         let chat = s.chat.id.as_str();
-        let id = s.provider.id.as_str();
+        // The provider that serves the next request (a fallback the chat
+        // stays on, else its own).
+        let serving = s.serving().0;
+        let id = serving.as_str();
         let budgets = &self.settings.ai.budgets;
         let own = budgets
             .of(id)
@@ -1390,6 +1480,132 @@ impl OpenStationApp {
         }
     }
 
+    /// Preferences: a provider's fallback models, in order (earlier,
+    /// later, remove), and a row to add one (up to three): the same
+    /// provider or another one set up, and the model. Every change is an
+    /// `ai.fallback provider=… models=…` call.
+    fn fallback_prefs(&mut self, ui: &mut egui::Ui, p: &ai_core::Provider, calls: &mut Vec<Call>) {
+        use ai_core::providers::MAX_FALLBACKS;
+        let providers = &self.settings.ai.providers;
+        let known = |t: &ai_core::providers::FallbackTarget| {
+            t.provider
+                .as_ref()
+                .is_none_or(|id| providers.iter().any(|x| x.id.eq_ignore_ascii_case(id)))
+        };
+        // A model on a provider no longer set up (a hand-edited ai.json) is
+        // skipped by the chain and dropped at the next change here.
+        let set = |list: Vec<ai_core::providers::FallbackTarget>| {
+            let list: Vec<_> = list.into_iter().filter(|t| known(t)).collect();
+            Call::new("ai.fallback")
+                .with("provider", &p.id)
+                .with("models", assistant::fallback_list(&list, &p.id))
+        };
+        ui.label(egui::RichText::new(tw(W::AiPrefFallbacks)).small())
+            .on_hover_text(tw(W::AiPrefFallbacksTip));
+        let n = p.fallbacks.len();
+        for (i, t) in p.fallbacks.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let text = format!("{}. {}", i + 1, assistant::fallback_text(t, &p.id));
+                if known(t) {
+                    ui.label(egui::RichText::new(text).small());
+                } else {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .small()
+                            .color(ui.visuals().error_fg_color),
+                    )
+                    .on_hover_text(tw(W::AiPrefFallbackUnknown));
+                }
+                let mut list = p.fallbacks.clone();
+                if ui
+                    .add_enabled(i > 0, egui::Button::new(tw(W::RowUp)).small())
+                    .clicked()
+                {
+                    list.swap(i, i - 1);
+                    calls.push(set(list.clone()));
+                }
+                if ui
+                    .add_enabled(i + 1 < n, egui::Button::new(tw(W::RowDown)).small())
+                    .clicked()
+                {
+                    list.swap(i, i + 1);
+                    calls.push(set(list.clone()));
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text(tw(W::AiPrefFallbackRemove))
+                    .clicked()
+                {
+                    let mut left = p.fallbacks.clone();
+                    left.remove(i);
+                    calls.push(set(left));
+                }
+            });
+        }
+        if n >= MAX_FALLBACKS {
+            return;
+        }
+        let others: Vec<(String, String)> = providers
+            .iter()
+            .filter(|x| x.id != p.id)
+            .map(|x| (x.id.clone(), x.model.clone()))
+            .collect();
+        // Rows of providers no longer set up go.
+        self.assist
+            .fallback_new
+            .retain(|id, _| providers.iter().any(|x| &x.id == id));
+        let same = tw(W::AiPrefFallbackSame);
+        let (on, model) = self.assist.fallback_new.entry(p.id.clone()).or_default();
+        // A provider picked earlier and since removed: back to the same.
+        if on
+            .as_ref()
+            .is_some_and(|id| !others.iter().any(|(x, _)| x == id))
+        {
+            *on = None;
+        }
+        ui.horizontal(|ui| {
+            let before = on.clone();
+            egui::ComboBox::from_id_salt(("ai_fallback_on", p.id.as_str()))
+                .selected_text(on.clone().unwrap_or_else(|| same.to_owned()))
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(on, None, same);
+                    for (id, _) in &others {
+                        ui.selectable_value(on, Some(id.clone()), id.as_str());
+                    }
+                })
+                .response
+                .on_hover_text(tw(W::AiPrefFallbackOnTip));
+            // Another provider picked: its own model to start from.
+            if *on != before
+                && let Some((_, m)) = others.iter().find(|(id, _)| Some(id) == on.as_ref())
+            {
+                m.clone_into(model);
+            }
+            ui.add(
+                egui::TextEdit::singleline(model)
+                    .hint_text(tw(W::AiPrefFallbackModel))
+                    .desired_width(150.0),
+            );
+            if ui
+                .add_enabled(
+                    !model.trim().is_empty(),
+                    egui::Button::new(tw(W::AiPrefFallbackAdd)),
+                )
+                .on_hover_text(tw(W::AiPrefFallbacksTip))
+                .clicked()
+            {
+                let mut list = p.fallbacks.clone();
+                list.push(ai_core::providers::FallbackTarget {
+                    provider: on.clone(),
+                    model: model.trim().to_owned(),
+                });
+                calls.push(set(list));
+                model.clear();
+            }
+        });
+    }
+
     /// Preferences, AI providers (the assistant's): presets, keys, models,
     /// a test, the budget. Every change through the engine (`ai.*`).
     #[allow(clippy::too_many_lines)]
@@ -1511,6 +1727,7 @@ impl OpenStationApp {
                             .wrap(),
                     );
                 }
+                self.fallback_prefs(ui, &p, &mut calls);
             });
         }
         ui.horizontal(|ui| {
@@ -1699,6 +1916,7 @@ fn meta_words() -> assistant::MetaWords<'static> {
     assistant::MetaWords {
         tokens: tw(W::AssistMetaTokens),
         fallback: tw(W::AssistMetaFallback),
+        fallback_failed: tw(W::AssistMetaFallbackFailed),
         attempt: tw(W::AssistMetaAttempt),
         answered: tw(W::AssistMetaAnswered),
         refused: tw(W::AssistMetaRefused),

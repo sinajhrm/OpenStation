@@ -3099,6 +3099,23 @@ work_texts! {
     AssistFooterTodayOf => "{} today {}",
     AssistFooterChat => "this chat {}",
     AssistFooterTip => "Spending against your limits: a warning at 80 %, a question before going on at 100 %. Set them in Preferences > AI providers (ai.budget).",
+    // Fallback models (M8-2a4b): the line under an answer, the panel's
+    // header and Preferences' rows per provider.
+    AssistMetaFallbackFailed => "fallback from {}: could not answer",
+    AssistFallbackTip => "Fallback models, in order: {}",
+    AssistStickyLine => "Answering with {} after a decline",
+    AssistBackTo => "Back to {}",
+    AssistBackToTip => "Ask {} ({}) again from the next message on (ai.fallback reset=true)",
+    AssistBackDone => "The chat goes back to {}.",
+    AssistBackAlready => "The chat is already on {}.",
+    AiPrefFallbacks => "Fallback models",
+    AiPrefFallbacksTip => "Tried in order when this provider is overloaded, rate limited, out of credit, unreachable, has no such model, or declines. After a decline the chat stays on the model that answered until you go back. A model on another provider gets the chat's history. At most 3 (ai.fallback).",
+    AiPrefFallbackUnknown => "This provider is not set up: the model is skipped.",
+    AiPrefFallbackRemove => "Remove this fallback model",
+    AiPrefFallbackSame => "this provider",
+    AiPrefFallbackOnTip => "Which provider: this one (another of its models) or another provider set up",
+    AiPrefFallbackModel => "model",
+    AiPrefFallbackAdd => "Add fallback",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

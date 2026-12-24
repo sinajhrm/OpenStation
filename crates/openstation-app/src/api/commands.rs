@@ -1564,6 +1564,11 @@ pub(super) static SPECS: &[Spec] = &[
                 "the small tool set (models with little context)",
             ),
             opt("default", Kind::Bool, "use it for new chats"),
+            opt(
+                "fallbacks",
+                Kind::Text,
+                "up to 3 models to try when it cannot answer or declines: model or provider:model, comma-separated",
+            ),
         ],
         edits: false,
         kind: CmdKind::Setting,
@@ -1803,6 +1808,30 @@ pub(super) static SPECS: &[Spec] = &[
         // It reports, but path= writes a file: not `Read`.
         kind: CmdKind::Setting,
         run: super::assistcmds::prices,
+    },
+    Spec {
+        name: "ai.fallback",
+        summary: "A provider's fallback models, tried in order when it is overloaded, rate limited, out of credit, unreachable or declines (models= sets them, empty clears; none: lists them); reset=true takes the open chat back to its own provider",
+        params: &[
+            opt(
+                "provider",
+                Kind::Text,
+                "the provider (default: the default one)",
+            ),
+            opt(
+                "models",
+                Kind::Text,
+                "up to 3, in order: model (the same provider) or provider:model, comma-separated; empty clears",
+            ),
+            opt(
+                "reset",
+                Kind::Bool,
+                "the open chat goes back to its own provider after a decline moved it (the window)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::assistcmds::fallback,
     },
 ];
 

@@ -77,7 +77,7 @@ Ask OpenStation's own assistant, with any provider, to "put Path_10 on the table
 - A live chat with a real provider (cloud or local) [UNVERIFIED]: no key or local model server was available. HTTPS itself was checked: a request without a key to api.anthropic.com got the expected 401.
 - A real refusal and a real server-side fallback handover [UNVERIFIED]: only streams built from the documented shapes exercise them (the fallback feature is in beta).
 - The window moving the declined words into the input box: the session side and the text helper are tested, the panel itself was not driven.
-- Tool search; a fallback model for providers other than Anthropic.
+- Tool search. (A fallback model for every provider is SC-M8-03.)
 - Rate-limit headers and `usage.iterations` from a live provider [UNVERIFIED]: read from the documented names and shapes only; Gemini documents no rate-limit headers, so none are shown for it.
 - Parallel tool calls from a live OpenAI, Chat Completions server or Gemini stream [UNVERIFIED]: the fixtures are built from the documented shapes because no provider documents a stream with two calls; whether Gemini sends the two parts in one chunk or two, and whether local servers ever leave out `index`, is not documented (both handled).
 - Sign-in beyond keys, environment variables and token commands (OAuth, device code, cloud accounts): stage 3.

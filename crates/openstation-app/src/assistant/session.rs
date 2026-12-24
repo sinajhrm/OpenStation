@@ -2,6 +2,18 @@
 //! round in between, budgets checked before every request, compaction
 //! when the context fills.
 //!
+//! Each turn runs over the provider's fallback chain
+//! ([`ai_core::Client::turn_chain`], built by [`super::chain_in`] with the
+//! providers over their budget left out before the worker starts). After
+//! the chain moved on for an overload, a rate limit, the network or a
+//! missing model, the rest of the request stays on the model that answered
+//! (caches are per model: flipping back inside a tool loop pays a cold
+//! cache each time); the next message tries the chat's own provider first
+//! again. After a decline the whole chat stays on the model that answered
+//! ([`super::Sticky`], saved with the chat) until the user goes back
+//! (`ai.fallback reset=true`). Rules and sources: docs/decisions.md,
+//! package M8-2a4b.
+//!
 //! The caller runs the tools — the window through its change and question
 //! cards ([`crate::agent`] with a window), scripts and `ai.ask` at once —
 //! and gives each result back with [`Session::give`]; the next turn starts
@@ -10,7 +22,7 @@
 //! arrives), scripts wait.
 
 use super::{
-    Chat, Shown, TurnMeta, apply_summary, attempt_costs, record_turn, should_compact,
+    Chat, Shown, Sticky, TurnMeta, apply_summary, attempt_costs, record_turn, should_compact,
     summary_request, window,
 };
 use crate::settings::PermissionMode;
@@ -20,7 +32,7 @@ use ai_core::client::TurnError;
 use ai_core::http::Transport;
 use ai_core::providers::Provider;
 use ai_core::secrets::{Helpers, SecretStore};
-use ai_core::usage::{BudgetState, Budgets, Ledger, PriceTable};
+use ai_core::usage::{Budget, BudgetState, Budgets, Ledger, PriceTable};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,6 +174,18 @@ pub struct Session {
     limits: BTreeMap<String, ai_core::RateLimits>,
     /// Where they are kept for `ai.usage` (none in memory).
     limits_path: Option<PathBuf>,
+    /// The providers set up, as the settings had them at the last
+    /// [`Session::retune`]: the fallback chain's other providers.
+    providers: Vec<Provider>,
+    /// The model (provider id, model) the rest of this request stays on
+    /// after the fallback chain moved on for an overload, a rate limit,
+    /// the network or a missing model; cleared by the next message.
+    request_sticky: Option<(String, String)>,
+    /// The fallback chain's switches (from, to) in the request running now.
+    switches: Vec<((String, String), (String, String))>,
+    /// The fallback models left out of the chain that the transcript
+    /// already named in this request.
+    left_said: Vec<String>,
 }
 
 impl Session {
@@ -213,6 +237,10 @@ impl Session {
             budget_ok: false,
             limits: BTreeMap::new(),
             limits_path: ai.limits_path(),
+            providers: ai.providers.clone(),
+            request_sticky: None,
+            switches: Vec::new(),
+            left_said: Vec::new(),
         }
     }
 
@@ -261,12 +289,53 @@ impl Session {
         &self.ledger
     }
 
-    /// The budgets and the settings changed (Preferences, `ai.budget`).
+    /// The budgets and the settings changed (Preferences, `ai.budget`,
+    /// `ai.fallback`): the next request measures against the new limits
+    /// and runs over the provider's fallback models as set now (its model
+    /// and the rest stay as the chat began).
     pub fn retune(&mut self, ai: &super::AiSettings) {
         if self.budgets != ai.budgets {
             self.budgets.clone_from(&ai.budgets);
         }
         self.compact_at = ai.compact_share();
+        if self.providers != ai.providers {
+            self.providers.clone_from(&ai.providers);
+        }
+        if let Some(p) = ai.provider(Some(&self.provider.id))
+            && p.fallbacks != self.provider.fallbacks
+        {
+            self.provider.fallbacks.clone_from(&p.fallbacks);
+        }
+    }
+
+    /// The provider id and model the next request goes to first: the one
+    /// this request stays on after a fallback, else the one the chat stays
+    /// on after a decline, else the chat's own.
+    #[must_use]
+    pub fn serving(&self) -> (String, String) {
+        self.request_sticky
+            .clone()
+            .or_else(|| {
+                self.chat
+                    .sticky
+                    .as_ref()
+                    .map(|s| (s.provider.clone(), s.model.clone()))
+            })
+            .unwrap_or_else(|| (self.provider.id.clone(), self.provider.model.clone()))
+    }
+
+    /// Back to the chat's own provider and model after a fallback
+    /// (`ai.fallback reset=true`): `false` when the chat was on them.
+    pub fn reset_fallback(&mut self) -> bool {
+        let was = self.chat.sticky.take().is_some() | self.request_sticky.take().is_some();
+        if was {
+            self.chat.transcript.push(Shown::Notice(format!(
+                "back to {} ({})",
+                self.provider.model, self.provider.id
+            )));
+            self.save();
+        }
+        was
     }
 
     /// How full the context is: tokens (corrected by what the provider
@@ -283,17 +352,95 @@ impl Session {
     }
 
     /// Where spending stands for this chat's next request: the limits for
-    /// all providers together and those of the provider that serves it,
-    /// the worse of the two (its words name the scope: "anthropic today:
-    /// …" when the provider's own limit decides).
+    /// all providers together and those of the provider that serves it
+    /// (the chat's own, or the one it stays on after a fallback), the
+    /// worse of the two (its words name the scope: "anthropic today: …"
+    /// when the provider's own limit decides).
     #[must_use]
     pub fn budget_state(&self) -> BudgetState {
         self.budgets.check(
             &self.ledger,
             &self.chat.id,
-            &self.provider.id,
+            &self.serving().0,
             ai_core::usage::now(),
         )
+    }
+
+    /// The fallback chain of the next request: the provider that serves
+    /// it first (see [`Session::serving`]), then the fallback models after
+    /// it. A fallback whose provider is over its budget is left out (and
+    /// named once per request in the transcript). After the user went on
+    /// past a budget (this chat), the serving provider stays in and only a
+    /// provider's own limits leave it out: the total is what the user went
+    /// past.
+    fn chain(&mut self) -> Vec<Provider> {
+        let now = ai_core::usage::now();
+        let (serving_id, serving_model) = self.serving();
+        let budgets = if self.budget_ok {
+            Budgets {
+                total: Budget::default(),
+                per_provider: self.budgets.per_provider.clone(),
+            }
+        } else {
+            self.budgets.clone()
+        };
+        let (mut chain, left, gone) = {
+            let (ledger, chat, ok) = (&self.ledger, self.chat.id.as_str(), self.budget_ok);
+            let allowed = |id: &str| {
+                (ok && id.eq_ignore_ascii_case(&serving_id))
+                    || !matches!(budgets.check(ledger, chat, id, now), BudgetState::Over(_))
+            };
+            let (mut chain, left) = super::chain_in(&self.providers, &self.provider, &allowed);
+            let mut gone = false;
+            let own = chain
+                .first()
+                .is_some_and(|e| e.id == serving_id && e.model == serving_model);
+            if !own {
+                match chain.iter().position(|e| {
+                    e.id.eq_ignore_ascii_case(&serving_id) && e.model == serving_model
+                }) {
+                    // On a fallback of the chain: it and the ones after it.
+                    Some(i) => {
+                        chain.drain(..i);
+                    }
+                    // On a model the chain does not list (the model a
+                    // decline recommended, or a fallback since removed):
+                    // that model on its provider, then the fallbacks.
+                    None => {
+                        let base = chain
+                            .iter()
+                            .chain(self.providers.iter())
+                            .find(|e| e.id.eq_ignore_ascii_case(&serving_id))
+                            .cloned();
+                        match base {
+                            Some(mut e) => {
+                                e.model = serving_model;
+                                e.fallbacks = Vec::new();
+                                chain[0] = e;
+                            }
+                            // Its provider is gone: back to the chat's own.
+                            None => gone = true,
+                        }
+                    }
+                }
+            }
+            (chain, left, gone)
+        };
+        if gone {
+            self.chat.sticky = None;
+            self.request_sticky = None;
+        }
+        if chain.is_empty() {
+            chain.push(self.provider.clone());
+        }
+        if !left.is_empty() && left != self.left_said {
+            self.chat.transcript.push(Shown::Notice(format!(
+                "left out of the fallback models: {}",
+                left.join("; ")
+            )));
+            self.left_said = left;
+        }
+        chain
     }
 
     /// The user writes: `@` mentions are described, the station comes
@@ -327,6 +474,10 @@ impl Session {
         self.asked = Some(asked);
         self.declined = None;
         self.summary_declined = false;
+        // A new request tries the chat's own provider (or the one it stays
+        // on after a decline) first again.
+        self.request_sticky = None;
+        self.left_said.clear();
         if self.chat.title.is_empty() {
             self.chat.title = super::short(text, 60);
         }
@@ -469,11 +620,19 @@ impl Session {
             Event::Thinking(t) => self.live.thinking.push_str(&t),
             Event::ToolCall { name, .. } => self.live.tools.push(name),
             Event::Notice(n) => self.live.notice = Some(n),
-            // Shown as a notice for now: the session does not run the
-            // fallback chain yet (the client's `turn_chain`; the assistant's
-            // use of it is a later package, M8-2a4b).
+            // The chain moves on: what the model that declined had written
+            // leaves the live answer (it is never kept) and the transcript
+            // says who is asked instead.
             Event::Fallback { from, to, reason } => {
-                self.live.notice = Some(ai_core::client::fallback_words(&from, &to, &reason));
+                let partial = std::mem::take(&mut self.live.text);
+                self.live.thinking.clear();
+                self.live.tools.clear();
+                self.chat
+                    .transcript
+                    .push(Shown::Notice(super::fallback_notice(
+                        &from, &to, &reason, &partial,
+                    )));
+                self.switches.push((from, to));
             }
         }
     }
@@ -528,9 +687,13 @@ impl Session {
         }
     }
 
+    /// Start the worker: one turn over `chain` (its first entry asked with
+    /// `max_output` and `effort`, each fallback with its own).
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &mut self,
         job: Job,
+        chain: Vec<Provider>,
         system: String,
         history: Vec<Message>,
         tools: Vec<ai_core::ToolSpec>,
@@ -540,7 +703,7 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let estimate = ai_core::context::breakdown(&system, &tools, &history).total();
-        let p = self.provider.clone();
+        self.switches.clear();
         let transport = Arc::clone(&self.transport);
         let secrets = self.secrets;
         let helpers = Arc::clone(&self.helpers);
@@ -556,15 +719,16 @@ impl Session {
                     helpers: &helpers,
                     env: env.as_ref(),
                 };
+                let model = chain.first().map(|p| p.model.clone()).unwrap_or_default();
                 let req = ai_core::ChatRequest {
-                    model: &p.model,
+                    model: &model,
                     system: &system,
                     messages: &history,
                     tools: &tools,
                     max_output,
                     effort,
                 };
-                let r = client.turn(&p, &req, &stop, &mut |e| {
+                let r = client.turn_chain(&chain, &req, &stop, &mut |e| {
                     let _ = tx.send(Msg::Event(e));
                     wake();
                 });
@@ -595,13 +759,20 @@ impl Session {
             notice: self.live.notice.take(),
             ..Live::default()
         };
+        let chain = self.chain();
+        let (max_output, effort) = chain
+            .first()
+            .map_or((self.provider.max_output, self.provider.effort), |p| {
+                (p.max_output, p.effort)
+            });
         self.spawn(
             Job::Turn,
+            chain,
             self.chat.system.clone(),
             self.chat.history.clone(),
             self.chat.tools.clone(),
-            self.provider.max_output,
-            self.provider.effort,
+            max_output,
+            effort,
         );
     }
 
@@ -610,8 +781,11 @@ impl Session {
         // it follows the summary word for word (see `done`), so that it can
         // still be lifted out if that answer is declined.
         let req = self.without_asked(|chat| summary_request(chat, focus));
+        // The summary goes to the model that serves the chat now, alone.
+        let serving: Vec<Provider> = self.chain().into_iter().take(1).collect();
         self.spawn(
             Job::Summary(then_turn),
+            serving,
             ai_core::context::COMPACT_SYSTEM.to_owned(),
             req,
             Vec::new(),
@@ -621,6 +795,7 @@ impl Session {
     }
 
     fn done(&mut self, work: Work, r: Result<Turn, TurnError>) -> Step {
+        let switches = std::mem::take(&mut self.switches);
         let turn = match r {
             Ok(t) => t,
             Err(TurnError::Cancelled) => {
@@ -633,7 +808,11 @@ impl Session {
             Err(e) => {
                 self.keep_partial();
                 self.asked = None;
-                let m = format!("{}: {e}", self.provider.id);
+                // The error is the last provider's the chain asked.
+                let last = switches
+                    .last()
+                    .map_or_else(|| self.serving().0, |(_, to)| to.0.clone());
+                let m = format!("{last}: {e}");
                 self.chat.transcript.push(Shown::Notice(m.clone()));
                 self.phase = Phase::Idle;
                 self.live = Live::default();
@@ -703,6 +882,9 @@ impl Session {
         if let ai_core::Stop::Refusal { category, .. } = &turn.stop {
             return self.refused(&turn, category.as_deref(), cost);
         }
+        if let Some((_, to)) = switches.last() {
+            self.stay_on(&turn, to);
+        }
         self.asked = None;
         self.chat.take_turn(&turn, Some(meta));
         let calls: Vec<(String, String, mcp::Value)> = turn
@@ -768,6 +950,28 @@ impl Session {
         self.phase = Phase::Idle;
         self.save();
         Step::Finished
+    }
+
+    /// The fallback chain moved on and `to` (provider id, model as asked)
+    /// answered: when a model declined on the way (an attempt of the turn
+    /// was refused), the chat stays on `to` until the user goes back
+    /// ("keep the conversation on the model that answered", Anthropic's
+    /// refusals reference, read 2026-12-23); else only the rest of this
+    /// request does.
+    fn stay_on(&mut self, turn: &Turn, to: &(String, String)) {
+        let declined = turn
+            .attempts
+            .iter()
+            .any(|a| a.outcome == ai_core::AttemptOutcome::Refused);
+        if declined {
+            self.chat.sticky = Some(Sticky {
+                provider: to.0.clone(),
+                model: to.1.clone(),
+            });
+            self.request_sticky = None;
+        } else {
+            self.request_sticky = Some(to.clone());
+        }
     }
 
     /// Keep the rate limits a turn reported: for the header and, beside

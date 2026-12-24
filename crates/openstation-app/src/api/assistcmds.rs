@@ -154,9 +154,14 @@ pub(super) fn provider_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, A
     p.compact_tools = a.flag_or("compact", p.compact_tools)?;
     ai_core::http::Url::parse(&p.base_url).map_err(|e| ApiError::new(e.to_string()))?;
     let make_default = a.flag_or("default", false)?;
+    let fallbacks = a.text("fallbacks").map(str::to_owned);
     let id = p.id.clone();
     let local = p.is_local();
     with_ai(ctx, true, |ai| {
+        if let Some(list) = &fallbacks {
+            p.fallbacks = assistant::parse_fallbacks(list, (&p.id, &p.model), &ai.providers)
+                .map_err(|e| ApiError::new(format!("fallbacks=: {e}")))?;
+        }
         ai.providers.retain(|x| !x.id.eq_ignore_ascii_case(&id));
         ai.providers.push(p);
         if make_default || ai.default.is_none() {
@@ -246,6 +251,14 @@ pub(super) fn provider_remove(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome
         let _ = ai.secrets().delete(&secrets::key_name(&id));
         let had_budget = ai.budgets.of(&id).is_some();
         ai.budgets.set(&id, ai_core::usage::Budget::default());
+        // Nobody falls back to a provider that is gone.
+        for other in &mut ai.providers {
+            other.fallbacks.retain(|t| {
+                t.provider
+                    .as_deref()
+                    .is_none_or(|p| !p.eq_ignore_ascii_case(&id))
+            });
+        }
         if ai
             .default
             .as_deref()
@@ -752,6 +765,74 @@ pub(super) fn prices(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiErro
                     "; table written to {p} (edit it, save as prices.json beside the settings)"
                 ))
             ),
+            rows,
+            reloaded: false,
+        })
+    })
+}
+
+/// `ai.fallback`: a provider's fallback models (`models=`: set them, empty
+/// clears; without it: list them). `reset=true` is for the open chat in the
+/// window, which runs it itself.
+pub(super) fn fallback(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    if a.flag_or("reset", false)? {
+        return Err(ApiError::new(
+            "reset=true takes the open chat in the Assistant panel (the OpenStation window) back to its own provider",
+        ));
+    }
+    let id = a.text("provider").map(str::to_owned);
+    // `models=` given empty clears (`text` would read it as not given).
+    let models = a.call().get("models").map(|m| m.trim().to_owned());
+    with_ai(ctx, models.is_some(), |ai| {
+        let want = id.clone().or_else(|| ai.default.clone());
+        let at = ai
+            .providers
+            .iter()
+            .position(|p| want.as_deref().is_none_or(|w| p.id.eq_ignore_ascii_case(w)))
+            .ok_or_else(|| match &id {
+                Some(i) => ApiError::new(format!(
+                    "there is no provider {i} (ai.provider.list shows them)"
+                )),
+                None => ApiError::new("no provider is set up (ai.provider.add)"),
+            })?;
+        if let Some(list) = &models {
+            let p = &ai.providers[at];
+            let targets = assistant::parse_fallbacks(list, (&p.id, &p.model), &ai.providers)
+                .map_err(ApiError::new)?;
+            ai.providers[at].fallbacks = targets;
+        }
+        let p = &ai.providers[at];
+        let rows: Vec<String> = p
+            .fallbacks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut row = format!("{}. {}", i + 1, assistant::fallback_text(t, &p.id));
+                if let Some(other) = &t.provider
+                    && !ai
+                        .providers
+                        .iter()
+                        .any(|x| x.id.eq_ignore_ascii_case(other))
+                {
+                    row.push_str(" — no such provider is set up: it is skipped");
+                }
+                row
+            })
+            .collect();
+        Ok(Outcome {
+            message: match (p.fallbacks.is_empty(), models.is_some()) {
+                (true, true) => format!("{} has no fallback models now", p.id),
+                (true, false) => format!(
+                    "{} has no fallback models (ai.fallback provider={} models=…)",
+                    p.id, p.id
+                ),
+                (false, true) => format!(
+                    "{} falls back to {} model(s) when it cannot answer or declines",
+                    p.id,
+                    p.fallbacks.len()
+                ),
+                (false, false) => format!("{}'s fallback models, in order", p.id),
+            },
             rows,
             reloaded: false,
         })

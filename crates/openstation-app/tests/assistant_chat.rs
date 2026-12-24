@@ -10,6 +10,13 @@
 //! run either. Two tool calls in one turn run and go back in their order on
 //! every wire format (Anthropic, OpenAI Responses, OpenAI Chat Completions,
 //! Gemini).
+//!
+//! E2E SC-M8-03 (the tests at the end): a provider's fallback models. An
+//! overloaded provider hands the request to its fallback, the rest of the
+//! request stays there and the next message tries the provider first again;
+//! a decline moves the whole chat to the fallback that answered until
+//! `ai.fallback reset=true`; a fallback over its budget is left out; the
+//! `ai.fallback` command.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -1976,4 +1983,508 @@ fn each_answer_shows_its_cost_and_the_limits() {
     let e = run("ai.usage days=401").unwrap_err();
     assert!(e.message.contains("at most 400"), "{}", e.message);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// SC-M8-03: fallback models.
+
+/// SC-M8-03's two providers, both at local addresses never reached with
+/// keys in memory: Anthropic (the default), whose fallback is OpenAI's
+/// `gpt-6.2-sol`, and OpenAI (Responses).
+fn with_fallback() -> (AiSettings, ai_core::Provider, ai_core::Provider) {
+    let (mut ai, mut anthropic) = setup();
+    let (_, openai) = setup_kind(Kind::OpenAiResponses);
+    anthropic.fallbacks = vec![ai_core::providers::FallbackTarget {
+        provider: Some(openai.id.clone()),
+        model: "gpt-6.2-sol".into(),
+    }];
+    ai.providers = vec![anthropic.clone(), openai.clone()];
+    (ai, anthropic, openai)
+}
+
+/// Where each request went, in order.
+fn urls(t: &Scripted) -> Vec<String> {
+    t.urls.lock().unwrap().clone()
+}
+
+/// The transcript's notices.
+fn notices(s: &Session) -> Vec<String> {
+    s.chat
+        .transcript
+        .iter()
+        .filter_map(|x| match x {
+            assistant::Shown::Notice(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The meta lines of the transcript's answers, in order.
+fn metas(s: &Session) -> Vec<assistant::TurnMeta> {
+    s.chat
+        .transcript
+        .iter()
+        .filter_map(|x| match x {
+            assistant::Shown::Assistant { meta, .. } => meta.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn overload_falls_back_for_the_request() {
+    // GIVEN Anthropic with the fallback openai:gpt-6.2-sol, Anthropic
+    // overloaded for its first try and every retry (529, `retry-after-ms:
+    // 0`), then OpenAI calling a tool and answering, then Anthropic again.
+    let (ai, anthropic, openai) = with_fallback();
+    let mut answers = vec![busy(); 5];
+    answers.push(answer(turn_responses(
+        "",
+        &[("call_a", "find", json!({"text": "the table"}))],
+    )));
+    answers.push(answer(turn_responses("The table is a fixture.", &[])));
+    answers.push(answer(turn("Claude again: the plate is on it.", None)));
+    let t = Scripted::new(answers);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &anthropic, &t);
+    // WHEN the user asks.
+    s.send(&mut app, "Where is the table?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    // THEN Anthropic was asked five times (the first try and four retries),
+    // then OpenAI for the first round and, without asking Anthropic again,
+    // for the round after the tool.
+    let u = urls(&t);
+    assert_eq!(u.len(), 7, "{u:?}");
+    assert!(u[..5].iter().all(|x| x.ends_with("/v1/messages")), "{u:?}");
+    assert!(u[5..].iter().all(|x| x.ends_with("/responses")), "{u:?}");
+    // A notice names both models and why.
+    let n = notices(&s);
+    assert!(
+        n.iter().any(|x| x.contains("claude-opus-5-5 (anthropic)")
+            && x.contains("overloaded (HTTP 529)")
+            && x.contains("gpt-6.2-sol (openai)")
+            && x.contains("cache starts cold")),
+        "{n:?}"
+    );
+    // The tool ran and its result went to OpenAI.
+    assert!(s.chat.transcript.iter().any(
+        |x| matches!(x, assistant::Shown::Tool { name, result, .. } if name == "find" && !result.is_empty())
+    ));
+    let seen = t.seen.lock().unwrap().clone();
+    assert!(seen[6]["input"].to_string().contains("call_a"));
+    assert!(matches!(s.chat.transcript.last(),
+        Some(assistant::Shown::Assistant { text, .. }) if text == "The table is a fixture."));
+    // The answers name OpenAI and the model that could not answer; the
+    // ledger has OpenAI's attempts.
+    let m = metas(&s);
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert_eq!(
+        (m[0].provider.as_str(), m[0].model.as_str()),
+        ("openai", "gpt-6.2-sol")
+    );
+    assert_eq!(m[0].fallback_from.as_deref(), Some("claude-opus-5-5"));
+    assert!(m[0].fallback_failed);
+    assert!(
+        m[0].line()
+            .ends_with("gpt-6.2-sol (fallback from claude-opus-5-5: could not answer)"),
+        "{}",
+        m[0].line()
+    );
+    assert_eq!(
+        m[1].fallback_from, None,
+        "the second round asked OpenAI first"
+    );
+    let openai_entries = s
+        .ledger()
+        .entries()
+        .iter()
+        .filter(|e| e.provider == openai.id && e.model == "gpt-6.2-sol")
+        .count();
+    assert_eq!(openai_entries, 2);
+    // The request stayed on OpenAI; the chat itself did not move.
+    assert_eq!(s.serving(), (openai.id.clone(), "gpt-6.2-sol".to_owned()));
+    assert_eq!(s.chat.sticky, None);
+    // WHEN the user writes again, THEN Anthropic is asked first.
+    s.send(&mut app, "And the plate?").unwrap();
+    assert_eq!(s.serving().0, anthropic.id);
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    let u = urls(&t);
+    assert_eq!(u.len(), 8);
+    assert!(u[7].ends_with("/v1/messages"), "{u:?}");
+    assert!(matches!(s.chat.transcript.last(),
+        Some(assistant::Shown::Assistant { text, .. }) if text.starts_with("Claude again")));
+}
+
+#[test]
+fn sticky_for_the_request_then_primary_again() {
+    // GIVEN Anthropic answering the first round with a tool call, then
+    // overloaded: OpenAI takes the second round (another tool call) and,
+    // without Anthropic being asked again, the third.
+    let (ai, anthropic, _) = with_fallback();
+    let mut answers = vec![answer(turn(
+        "Let me look.",
+        Some(("toolu_1", "find", json!({"text": "the table"}))),
+    ))];
+    answers.extend(vec![busy(); 5]);
+    answers.push(answer(turn_responses(
+        "",
+        &[("call_b", "describe", json!({"name": "Table"}))],
+    )));
+    answers.push(answer(turn_responses("Done.", &[])));
+    answers.push(answer(turn("Hello again.", None)));
+    let t = Scripted::new(answers);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &anthropic, &t);
+    s.send(&mut app, "Look at the table, then describe it.")
+        .unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    let u = urls(&t);
+    let kinds: Vec<&str> = u
+        .iter()
+        .map(|x| {
+            if x.ends_with("/responses") {
+                "openai"
+            } else {
+                "anthropic"
+            }
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "anthropic",
+            "anthropic",
+            "anthropic",
+            "anthropic",
+            "anthropic",
+            "anthropic",
+            "openai",
+            "openai"
+        ]
+    );
+    // The fallback got the whole history so far: the request, Anthropic's
+    // tool call and its result.
+    let seen = t.seen.lock().unwrap().clone();
+    let input = seen[6]["input"].to_string();
+    assert!(
+        input.contains("toolu_1") && input.contains("Look at the table"),
+        "{input}"
+    );
+    // THEN the next message goes to Anthropic again.
+    s.send(&mut app, "Thanks.").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    assert!(urls(&t)[8].ends_with("/v1/messages"));
+    assert_eq!(s.chat.sticky, None);
+}
+
+#[test]
+fn a_decline_moves_the_chat_to_the_fallback() {
+    // GIVEN the same chain and an Anthropic decline (category `cyber`; no
+    // server-side fallbacks: the address is local, not the Claude API).
+    let (ai, anthropic, openai) = with_fallback();
+    let t = Scripted::new(vec![
+        answer(turn_refused("I will look", None, Some("cyber"))),
+        answer(turn_responses("The table is a fixture.", &[])),
+        answer(turn_responses("The plate is on it.", &[])),
+        answer(turn("Claude here again.", None)),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &anthropic, &t);
+    // WHEN the user asks.
+    s.send(&mut app, "Where is the table?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    // THEN OpenAI got the request without the declined turn.
+    let u = urls(&t);
+    assert!(
+        u[0].ends_with("/v1/messages") && u[1].ends_with("/responses"),
+        "{u:?}"
+    );
+    let seen = t.seen.lock().unwrap().clone();
+    let input = seen[1]["input"].to_string();
+    assert!(input.contains("Where is the table?"), "{input}");
+    assert!(
+        !input.contains("I will look"),
+        "the declined turn was sent: {input}"
+    );
+    // The answer is in the history, the user's words stay (nothing to give
+    // back), and the transcript says what happened, with the start of the
+    // declined answer, which is not kept.
+    assert_eq!(s.chat.history.len(), 2);
+    assert_eq!(s.chat.history[1].text(), "The table is a fixture.");
+    assert_eq!(s.declined, None);
+    let n = notices(&s);
+    assert!(
+        n.iter().any(|x| x.contains("declined (cyber)")
+            && x.contains("gpt-6.2-sol (openai)")
+            && x.contains("not kept from the first answer: I will look")),
+        "{n:?}"
+    );
+    let m = metas(&s);
+    assert_eq!(m[0].fallback_from.as_deref(), Some("claude-opus-5-5"));
+    assert!(!m[0].fallback_failed, "it declined");
+    // The declined attempt is paid for: one ledger entry per provider.
+    let providers: Vec<&str> = s
+        .ledger()
+        .entries()
+        .iter()
+        .map(|e| e.provider.as_str())
+        .collect();
+    assert_eq!(providers, [anthropic.id.as_str(), openai.id.as_str()]);
+    // The chat stays on the model that answered.
+    assert_eq!(
+        s.chat.sticky,
+        Some(assistant::Sticky {
+            provider: openai.id.clone(),
+            model: "gpt-6.2-sol".into()
+        })
+    );
+    // WHEN the user writes again, THEN OpenAI is asked first.
+    s.send(&mut app, "And the plate?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    assert!(urls(&t)[2].ends_with("/responses"));
+    assert_eq!(
+        s.chat.sticky.as_ref().map(|x| x.provider.as_str()),
+        Some("openai")
+    );
+    // UNTIL the user goes back (ai.fallback reset=true in the window).
+    assert!(s.reset_fallback());
+    assert!(!s.reset_fallback(), "nothing left to reset");
+    assert!(
+        notices(&s)
+            .iter()
+            .any(|x| x == "back to claude-opus-5-5 (anthropic)")
+    );
+    s.send(&mut app, "Who is this?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    assert!(urls(&t)[3].ends_with("/v1/messages"));
+}
+
+#[test]
+fn refusal_switch_sticks_for_the_chat_until_reset() {
+    // Settings in a folder of their own (the chats are saved there); both
+    // providers sign in with nothing, so no key is involved.
+    let dir = std::env::temp_dir().join(format!(
+        "openstation-fallback-{}-{}",
+        std::process::id(),
+        mcp::random_hex()
+    ));
+    let mut ai = AiSettings::load(Some(dir.clone()));
+    let (_, mut anthropic, openai) = with_fallback();
+    anthropic.auth = ai_core::Auth::None;
+    let mut openai = openai;
+    openai.auth = ai_core::Auth::None;
+    ai.providers = vec![anthropic.clone(), openai.clone()];
+    let t = Scripted::new(vec![
+        answer(turn_refused("", None, Some("cyber"))),
+        answer(turn_responses("The table is a fixture.", &[])),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &anthropic, &t);
+    s.send(&mut app, "Where is the table?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    let id = s.chat.id.clone();
+    drop(s);
+    // The kept chat holds where it stays, and opened again it goes on
+    // there.
+    let load = || {
+        assistant::load_chats(&ai.chats_dir().unwrap())
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap()
+    };
+    let kept = load();
+    assert_eq!(
+        kept.sticky,
+        Some(assistant::Sticky {
+            provider: openai.id.clone(),
+            model: "gpt-6.2-sol".into()
+        })
+    );
+    let t2 = Scripted::new(vec![
+        answer(turn_responses("Still OpenAI.", &[])),
+        answer(turn("Claude again.", None)),
+    ]);
+    let mut again = Session::resume(&ai, kept, anthropic.clone(), t2.clone(), Arc::new(|| {}));
+    assert_eq!(again.serving().0, openai.id);
+    again.send(&mut app, "And the plate?").unwrap();
+    assert!(matches!(drive(&mut again, &mut app), Step::Finished));
+    assert!(urls(&t2)[0].ends_with("/responses"));
+    // Going back is saved too.
+    assert!(again.reset_fallback());
+    assert_eq!(load().sticky, None);
+    again.send(&mut app, "Who is this?").unwrap();
+    assert!(matches!(drive(&mut again, &mut app), Step::Finished));
+    assert!(urls(&t2)[1].ends_with("/v1/messages"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn over_budget_provider_is_left_out_of_the_chain() {
+    use openstation_app::api::{self, Call, Ctx};
+    // GIVEN the chain, an OpenAI day limit of $0.01 set through the engine
+    // and $0.02 of OpenAI spending today, and Anthropic overloaded.
+    let (ai, anthropic, openai) = with_fallback();
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = ai;
+    let mut app = AppAutomation::new(AppState::demo());
+    {
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        api::run(
+            &mut ctx,
+            &Call::parse(&format!("ai.budget provider={} day_usd=0.01", openai.id)).unwrap(),
+        )
+        .unwrap();
+    }
+    let t = Scripted::new(vec![busy(); 5]);
+    let mut s = session(&settings.ai, &anthropic, &t).with_ledger(spent_today(&openai.id, 0.02));
+    // WHEN the user asks.
+    s.send(&mut app, "Where is the table?").unwrap();
+    // THEN OpenAI is never asked: the request fails on Anthropic's error,
+    // and the transcript names the fallback that was left out, and why.
+    let step = drive(&mut s, &mut app);
+    assert!(
+        matches!(&step, Step::Failed(e) if e.starts_with("anthropic: ")),
+        "{step:?}"
+    );
+    let u = urls(&t);
+    assert_eq!(u.len(), 5);
+    assert!(u.iter().all(|x| x.ends_with("/v1/messages")), "{u:?}");
+    let n = notices(&s);
+    assert!(
+        n.iter()
+            .any(|x| x
+                == "left out of the fallback models: gpt-6.2-sol (openai): its budget is reached"),
+        "{n:?}"
+    );
+    // AND with OpenAI's limit lifted, the same failure hands over to it.
+    {
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        api::run(
+            &mut ctx,
+            &Call::parse(&format!("ai.budget provider={} clear=true", openai.id)).unwrap(),
+        )
+        .unwrap();
+    }
+    let t2 = {
+        let mut a = vec![busy(); 5];
+        a.push(answer(turn_responses("Here.", &[])));
+        Scripted::new(a)
+    };
+    let mut s = session(&settings.ai, &anthropic, &t2).with_ledger(spent_today(&openai.id, 0.02));
+    s.send(&mut app, "Where is the table?").unwrap();
+    assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+    assert!(urls(&t2)[5].ends_with("/responses"));
+}
+
+#[test]
+fn the_fallback_command_sets_lists_and_clears() {
+    use openstation_app::api::{self, Call, Ctx};
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut run = |line: &str| {
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap())
+    };
+    run("ai.provider.add preset=anthropic id=claude-fb").unwrap();
+    run("ai.provider.add preset=openai id=gpt-fb").unwrap();
+    // Set: another model of the same provider, then another provider.
+    let set =
+        run("ai.fallback provider=claude-fb models=claude-sonnet-5-6,gpt-fb:gpt-6.2-sol").unwrap();
+    assert!(set.message.contains("2 model(s)"), "{}", set.message);
+    assert_eq!(
+        set.rows,
+        [
+            "1. claude-sonnet-5-6 (claude-fb)",
+            "2. gpt-6.2-sol (gpt-fb)"
+        ]
+    );
+    // Listed without models=; the default provider is the first added.
+    let list = run("ai.fallback").unwrap();
+    assert_eq!(list.rows, set.rows);
+    // Refused: too many, the provider's own model, an unknown provider.
+    let e = run("ai.fallback provider=claude-fb models=a,b,c,d").unwrap_err();
+    assert!(e.message.contains("at most 3"), "{}", e.message);
+    let e = run("ai.fallback provider=claude-fb models=claude-opus-5-5").unwrap_err();
+    assert!(e.message.contains("own model"), "{}", e.message);
+    let e = run("ai.fallback provider=nobody models=x").unwrap_err();
+    assert!(
+        e.message.contains("there is no provider nobody"),
+        "{}",
+        e.message
+    );
+    // Going back needs the open chat in the window.
+    let e = run("ai.fallback reset=true").unwrap_err();
+    assert!(e.message.contains("Assistant panel"), "{}", e.message);
+    // A refused change left the list as it was.
+    assert_eq!(run("ai.fallback provider=claude-fb").unwrap().rows.len(), 2);
+    // ai.provider.add takes the same list.
+    run("ai.provider.add preset=ollama id=local-fb fallbacks=claude-fb:claude-haiku-5-5,qwen3:8b")
+        .unwrap();
+    let local = settings_provider(&mut run, "local-fb");
+    assert_eq!(
+        local,
+        ["1. claude-haiku-5-5 (claude-fb)", "2. qwen3:8b (local-fb)"]
+    );
+    // A provider added with its own id before a model (the form
+    // `ai.fallback` lists): the id names it, and its own model is refused.
+    run("ai.provider.add preset=ollama id=local-fb2 fallbacks=local-fb2:qwen3:8b").unwrap();
+    assert_eq!(
+        settings_provider(&mut run, "local-fb2"),
+        ["1. qwen3:8b (local-fb2)"]
+    );
+    let e = run("ai.provider.add preset=ollama id=local-fb3 model=m1 fallbacks=local-fb3:m1")
+        .unwrap_err();
+    assert!(e.message.contains("own model"), "{}", e.message);
+    // Removing a provider takes it out of the others' fallbacks.
+    run("ai.provider.remove id=gpt-fb").unwrap();
+    assert_eq!(
+        run("ai.fallback provider=claude-fb").unwrap().rows,
+        ["1. claude-sonnet-5-6 (claude-fb)"]
+    );
+    // Empty clears.
+    let cleared = run("ai.fallback provider=claude-fb models=").unwrap();
+    assert!(
+        cleared.message.contains("no fallback models now"),
+        "{}",
+        cleared.message
+    );
+    assert!(cleared.rows.is_empty());
+    drop(run);
+    let p = settings.ai.provider(Some("claude-fb")).unwrap();
+    assert!(p.fallbacks.is_empty());
+    let local = settings.ai.provider(Some("local-fb")).unwrap();
+    assert_eq!(local.fallbacks.len(), 2);
+    // What ai.json keeps.
+    let v = settings.ai.to_json();
+    let kept = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "local-fb")
+        .unwrap()["fallbacks"]
+        .clone();
+    assert_eq!(
+        kept,
+        json!([{"provider": "claude-fb", "model": "claude-haiku-5-5"}, {"model": "qwen3:8b"}])
+    );
+}
+
+/// The rows `ai.fallback provider=<id>` lists.
+fn settings_provider(
+    run: &mut dyn FnMut(
+        &str,
+    )
+        -> Result<openstation_app::api::Outcome, openstation_app::api::ApiError>,
+    id: &str,
+) -> Vec<String> {
+    run(&format!("ai.fallback provider={id}")).unwrap().rows
 }

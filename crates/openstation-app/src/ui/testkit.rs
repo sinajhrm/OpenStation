@@ -59,6 +59,9 @@ pub struct Headless {
     shapes: Vec<egui::epaint::ClippedShape>,
     /// The window's size for the next frames ([`SIZE`] unless set).
     size: egui::Vec2,
+    /// Input events for the next frame ([`Headless::click_at`],
+    /// [`Headless::type_text`]).
+    events: Vec<egui::Event>,
 }
 
 impl Headless {
@@ -84,6 +87,7 @@ impl Headless {
             t: 0.0,
             shapes: Vec::new(),
             size: SIZE,
+            events: Vec::new(),
         }
     }
 
@@ -194,7 +198,9 @@ impl Headless {
     /// [`Headless::set_size`] changed it).
     pub fn frames(&mut self, n: usize) {
         for _ in 0..n {
-            self.frame_with(Vec::new());
+            // The events queued for the next frame go with it.
+            let events = std::mem::take(&mut self.events);
+            self.frame_with(events);
         }
     }
 
@@ -285,6 +291,13 @@ impl Headless {
         self.app.set_budget_scope(scope);
     }
 
+    /// Give the Assistant panel this transport for the chats it starts
+    /// from now on (a scripted provider: no network), as the verification
+    /// scenes bring their own.
+    pub fn use_assistant_transport(&mut self, t: std::sync::Arc<dyn ai_core::http::Transport>) {
+        self.app.set_assistant_transport(t);
+    }
+
     /// The assistant is still at work and not waiting for the user.
     #[must_use]
     pub fn assistant_settling(&self) -> bool {
@@ -331,6 +344,52 @@ impl Headless {
         };
         self.app
             .build_frame(DVec2::new(f64::from(size.x), f64::from(size.y)))
+    }
+
+    /// The centres of the texts equal to `text` the last frame drew where
+    /// they can be seen (inside their clip rectangle), in drawing order:
+    /// later layers (an open combo box's list, a menu) come last.
+    #[must_use]
+    pub fn text_centres(&self, text: &str) -> Vec<egui::Pos2> {
+        fn walk(shape: &egui::Shape, clip: egui::Rect, text: &str, out: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    let c = t.galley.rect.translate(t.pos.to_vec2()).center();
+                    if clip.contains(c) {
+                        out.push(c);
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, text, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &self.shapes {
+            walk(&clipped.shape, clipped.clip_rect, text, &mut out);
+        }
+        out
+    }
+
+    /// A click of the primary button at `at` with real pointer events:
+    /// the pointer moves there, presses and lets go, one frame each.
+    pub fn click_at(&mut self, at: egui::Pos2) {
+        self.events.push(egui::Event::PointerMoved(at));
+        self.frames(1);
+        for pressed in [true, false] {
+            self.events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            self.frames(1);
+        }
+    }
+
+    /// Type `text` into what has the keyboard (one frame).
+    pub fn type_text(&mut self, text: &str) {
+        self.events.push(egui::Event::Text(text.to_owned()));
+        self.frames(1);
     }
 
     /// Every text the last frame drew (labels, menu entries, the status

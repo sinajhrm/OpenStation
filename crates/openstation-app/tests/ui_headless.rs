@@ -876,3 +876,257 @@ fn sc_m8_02_budget_footer_and_bars_for_every_source() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A scripted provider for the window: each request gets the next stream
+/// (status 200), and where it went is kept.
+struct Scripted {
+    answers: std::sync::Mutex<Vec<String>>,
+    urls: std::sync::Mutex<Vec<String>>,
+}
+
+impl ai_core::http::Transport for Scripted {
+    fn send(
+        &self,
+        req: &ai_core::http::HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<ai_core::http::HttpHead, ai_core::http::HttpError> {
+        self.urls.lock().unwrap().push(req.url.clone());
+        let body = self.answers.lock().unwrap().remove(0);
+        sink(body.as_bytes());
+        Ok(ai_core::http::HttpHead {
+            status: 200,
+            headers: Vec::new(),
+        })
+    }
+}
+
+/// SC-M8-03 in the window, with the demo station and with an opened
+/// backup: after Anthropic declines and its fallback (OpenAI) answers, the
+/// Assistant panel's header says the chat answers with the fallback and
+/// offers "Back to anthropic", which `ai.fallback reset=true` (the
+/// button's command) takes away; Preferences lists the provider's fallback
+/// models with the row to add one.
+#[test]
+fn sc_m8_03_fallback_header_and_preferences_for_every_source() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    // Streams built from the documented event shapes (Anthropic's refusal
+    // reference, OpenAI's Responses streaming events); not captured.
+    let declined = [
+        r#"{"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":1}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":null}},"usage":{"output_tokens":3}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]
+    .iter()
+    .map(|d| format!("data: {d}\n\n"))
+    .collect::<String>();
+    let answered = [
+        r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[],"usage":null}}"#,
+        r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"The table is a fixture."}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"The table is a fixture.","annotations":[]}]}],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":0},"output_tokens":40,"total_tokens":1040}}}"#,
+    ]
+    .iter()
+    .map(|d| format!("data: {d}\n\n"))
+    .collect::<String>();
+    let sticky = fill(tw(W::AssistStickyLine), &["gpt-6.2-sol (openai)"]);
+    let back = fill(tw(W::AssistBackTo), &["anthropic"]);
+    let dir = scratch("assistant-fallback");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        // GIVEN the window (tall enough to lay everything out) with a
+        // scripted provider, the demo station or the synthetic backup
+        // open, and Anthropic set up with OpenAI's gpt-6.2-sol as its
+        // fallback, both at local addresses and signing in with nothing.
+        let t = std::sync::Arc::new(Scripted {
+            answers: std::sync::Mutex::new(vec![declined.clone(), answered.clone()]),
+            urls: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 6000.0));
+        h.use_assistant_transport(t.clone());
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9 auth=none")
+            .unwrap();
+        h.run("ai.provider.add preset=openai url=http://127.0.0.1:9/v1 auth=none")
+            .unwrap();
+        h.run("ai.fallback provider=anthropic models=openai:gpt-6.2-sol")
+            .unwrap();
+        // WHEN the user asks and Anthropic declines.
+        h.run("ai.ask text=\"Where is the table?\"").unwrap();
+        let mut frames = 0;
+        h.frames(2);
+        while h.assistant_settling() && frames < 2000 {
+            h.frames(1);
+            frames += 1;
+        }
+        h.frames(3);
+        // THEN OpenAI answered and the header says the chat stays on it,
+        // with the way back.
+        let u = t.urls.lock().unwrap().clone();
+        assert_eq!(u.len(), 2, "{u:?}");
+        assert!(u[0].ends_with("/v1/messages") && u[1].ends_with("/responses"));
+        let texts = h.texts();
+        assert!(
+            texts.contains(&"The table is a fixture.".to_owned()),
+            "{texts:#?}"
+        );
+        assert!(
+            texts.contains(&sticky) && texts.contains(&back),
+            "backup open: {with_backup}; {sticky:?} / {back:?} not in {texts:#?}"
+        );
+        // WHEN the user goes back (the button's command), THEN the line
+        // goes and a second time says there is nothing to go back from.
+        let r = h.run("ai.fallback reset=true").unwrap();
+        assert_eq!(
+            r.message,
+            fill(tw(W::AssistBackDone), &["claude-opus-5-5 (anthropic)"])
+        );
+        h.frames(2);
+        let texts = h.texts();
+        assert!(
+            !texts.contains(&sticky) && !texts.contains(&back),
+            "{texts:#?}"
+        );
+        assert_eq!(
+            h.run("ai.fallback reset=true").unwrap().message,
+            fill(tw(W::AssistBackAlready), &["claude-opus-5-5 (anthropic)"])
+        );
+        // AND Preferences lists Anthropic's fallback model with the row to
+        // add another.
+        h.show_ai_preferences(None);
+        h.frames(4);
+        let texts = h.texts();
+        for want in [
+            tw(W::AiPrefFallbacks),
+            "1. gpt-6.2-sol (openai)",
+            tw(W::AiPrefFallbackAdd),
+        ] {
+            assert!(
+                texts.iter().any(|t| t == want),
+                "backup open: {with_backup}; {want:?} not in {texts:#?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The model hint of the fallback row whose provider combo box is at
+/// `combo` (the text field right of it, on the same line).
+fn fallback_model_field(h: &Headless, combo: eframe::egui::Pos2) -> eframe::egui::Pos2 {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let hints = h.text_centres(tw(W::AiPrefFallbackModel));
+    *hints
+        .iter()
+        .find(|p| (p.y - combo.y).abs() < 6.0 && p.x > combo.x)
+        .unwrap_or_else(|| panic!("no model field beside {combo:?} in {hints:?}"))
+}
+
+/// SC-M8-03, Preferences by pointer and keyboard, with the demo station and
+/// with an opened backup: with two providers set up (neither with a fallback
+/// yet, so both draw their add row every frame), the user types a model into
+/// Anthropic's row and presses Add fallback, then picks Anthropic in
+/// OpenAI's provider combo box (its model comes in) and presses Add
+/// fallback there. Each row keeps what was typed or picked, and each press
+/// is the `ai.fallback` the settings show.
+#[test]
+fn sc_m8_03_preferences_add_fallback_rows_by_pointer() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let anthropic_model = ai_core::providers::presets()
+        .into_iter()
+        .find(|p| p.provider.id == "anthropic")
+        .unwrap()
+        .provider
+        .model;
+    let dir = scratch("assistant-fallback-rows");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        // GIVEN Preferences at AI providers (tall enough to lay everything
+        // out) with Anthropic and OpenAI set up, in that order.
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 6000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9 auth=none")
+            .unwrap();
+        h.run("ai.provider.add preset=openai url=http://127.0.0.1:9/v1 auth=none")
+            .unwrap();
+        h.show_ai_preferences(None);
+        h.frames(4);
+        let combos = h.text_centres(tw(W::AiPrefFallbackSame));
+        assert_eq!(combos.len(), 2, "one add row per provider: {combos:?}");
+        // WHEN the user clicks Anthropic's model field and types a model.
+        let typed_shown = h.text_centres("claude-sonnet-5-6").len();
+        let field = fallback_model_field(&h, combos[0]);
+        h.click_at(field);
+        h.type_text("claude-sonnet-5-6");
+        h.frames(2);
+        // THEN it stays typed (OpenAI's row, drawn the same frames, leaves
+        // it alone).
+        assert_eq!(
+            h.text_centres("claude-sonnet-5-6").len(),
+            typed_shown + 1,
+            "backup open: {with_backup}; {:#?}",
+            h.texts()
+        );
+        // WHEN the user presses Anthropic's Add fallback.
+        let adds = h.text_centres(tw(W::AiPrefFallbackAdd));
+        assert_eq!(adds.len(), 2, "{adds:?}");
+        h.click_at(adds[0]);
+        h.frames(2);
+        // THEN Anthropic falls back to that model, of its own.
+        assert_eq!(
+            h.run("ai.fallback provider=anthropic").unwrap().rows,
+            ["1. claude-sonnet-5-6 (anthropic)"],
+            "backup open: {with_backup}"
+        );
+        assert!(h.text_centres("1. claude-sonnet-5-6 (anthropic)").len() == 1);
+        // WHEN the user opens OpenAI's provider combo box and picks
+        // Anthropic (the list opens above the window: its entry comes
+        // last), then presses OpenAI's Add fallback.
+        let combos = h.text_centres(tw(W::AiPrefFallbackSame));
+        assert_eq!(combos.len(), 2, "{combos:?}");
+        let model_shown = h.text_centres(&anthropic_model).len();
+        h.click_at(combos[1]);
+        h.frames(2);
+        let entry = *h
+            .text_centres("anthropic")
+            .last()
+            .unwrap_or_else(|| panic!("no anthropic entry in {:#?}", h.texts()));
+        h.click_at(entry);
+        h.frames(2);
+        // THEN Anthropic's own model came into OpenAI's row.
+        assert_eq!(
+            h.text_centres(&anthropic_model).len(),
+            model_shown + 1,
+            "backup open: {with_backup}; {:#?}",
+            h.texts()
+        );
+        let adds = h.text_centres(tw(W::AiPrefFallbackAdd));
+        assert_eq!(adds.len(), 2, "{adds:?}");
+        h.click_at(adds[1]);
+        h.frames(2);
+        // AND OpenAI falls back to Anthropic's model; Anthropic's list is
+        // as it was.
+        assert_eq!(
+            h.run("ai.fallback provider=openai").unwrap().rows,
+            [format!("1. {anthropic_model} (anthropic)")],
+            "backup open: {with_backup}"
+        );
+        assert_eq!(
+            h.run("ai.fallback provider=anthropic").unwrap().rows,
+            ["1. claude-sonnet-5-6 (anthropic)"]
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
