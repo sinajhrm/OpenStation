@@ -654,8 +654,10 @@ fn judge_package(src: &Path, dest: &Path) -> Result<(), String> {
     result
 }
 
-/// A package refusal names the manifest line, the path at fault, or the
-/// package (or a file in it).
+/// A package refusal names the manifest line, the path or entry at fault,
+/// or the package (or a file in it). "entry "<name>" is not a safe file
+/// name here (why)" is the wording of `safe_path::message`; a very long
+/// name is shown by its start and its length.
 fn check_package_message(pkg: &Path, message: &str) -> Result<(), String> {
     if message.trim().is_empty() {
         return Err("an empty error message".to_owned());
@@ -663,8 +665,15 @@ fn check_package_message(pkg: &Path, message: &str) -> Result<(), String> {
     if message.contains("panicked") || message.contains("unwrap") {
         return Err(format!("a debug artefact in: {message:?}"));
     }
+    if message.chars().count() > 600 {
+        return Err(format!(
+            "a package error of {} characters: nobody reads that",
+            message.chars().count()
+        ));
+    }
     let says_where = message.contains("manifest line ")
         || message.starts_with("path ")
+        || message.starts_with("entry \"")
         || message.contains(&pkg.display().to_string());
     if says_where {
         Ok(())

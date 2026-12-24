@@ -96,11 +96,13 @@ impl std::fmt::Display for PackageError {
             ),
             Self::BadManifestLine { line, text } => write!(
                 f,
-                "manifest line {line} is not '<sha256 hex>  <path>': {text:?}"
+                "manifest line {line} is not '<sha256 hex>  <path>': {}",
+                quoted(text)
             ),
             Self::UnsafePath(p) => write!(
                 f,
-                "path {p:?} is not a safe relative path inside the package"
+                "path {} is not a safe relative path inside the package",
+                quoted(p)
             ),
             Self::PathRefused { path, problem } => {
                 write!(f, "{}", safe_path::message(path, problem))
@@ -127,6 +129,18 @@ impl std::fmt::Display for PackageError {
 }
 
 impl std::error::Error for PackageError {}
+
+/// A piece of a file quoted for a message: whole when it is short,
+/// otherwise its first 96 characters and its length. A damaged manifest
+/// can hold a line of any length, and a sentence that long helps nobody.
+fn quoted(text: &str) -> String {
+    const SHOWN_CHARS: usize = 96;
+    if text.chars().count() <= SHOWN_CHARS {
+        return format!("{text:?}");
+    }
+    let start: String = text.chars().take(SHOWN_CHARS).collect();
+    format!("{start:?}... ({} bytes long)", text.len())
+}
 
 fn io_err(path: &Path, e: &std::io::Error) -> PackageError {
     PackageError::Io {
@@ -485,6 +499,37 @@ mod tests {
         let err = restore(&pkg, &pkg).unwrap_err();
         assert!(matches!(err, PackageError::DestinationExists(_)));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_long_manifest_line_is_quoted_by_its_start_and_its_length() {
+        let short = PackageError::BadManifestLine {
+            line: 3,
+            text: "not a manifest line".to_owned(),
+        };
+        assert_eq!(
+            short.to_string(),
+            "manifest line 3 is not '<sha256 hex>  <path>': \"not a manifest line\""
+        );
+        let long = PackageError::BadManifestLine {
+            line: 7,
+            text: "x".repeat(50_000),
+        };
+        assert_eq!(
+            long.to_string(),
+            format!(
+                "manifest line 7 is not '<sha256 hex>  <path>': {:?}... (50000 bytes long)",
+                "x".repeat(96)
+            )
+        );
+        let own = PackageError::UnsafePath("y".repeat(300));
+        assert_eq!(
+            own.to_string(),
+            format!(
+                "path {:?}... (300 bytes long) is not a safe relative path inside the package",
+                "y".repeat(96)
+            )
+        );
     }
 
     #[test]

@@ -135,12 +135,25 @@ impl fmt::Display for PathProblem {
     }
 }
 
+/// How many characters of a refused name a message shows. A name can be
+/// tens of thousands of characters long (that is one way to be refused),
+/// and a sentence that long helps nobody.
+const SHOWN_NAME_CHARS: usize = 96;
+
 /// The sentence for a refused path, naming the path and the reason, for
 /// example `entry "RAPID/x.mod:hidden" is not a safe file name here (a ':'
-/// would write a hidden stream on Windows)`.
+/// would write a hidden stream on Windows)`. A name longer than
+/// 96 characters is shown by its start and its length.
 #[must_use]
 pub fn message(path: &str, problem: &PathProblem) -> String {
-    format!("entry {path:?} is not a safe file name here ({problem})")
+    if path.chars().count() <= SHOWN_NAME_CHARS {
+        return format!("entry {path:?} is not a safe file name here ({problem})");
+    }
+    let start: String = path.chars().take(SHOWN_NAME_CHARS).collect();
+    format!(
+        "entry {start:?}... ({} bytes long) is not a safe file name here ({problem})",
+        path.len()
+    )
 }
 
 /// The superscript digits one, two and three of ISO 8859-1, which Windows
@@ -427,6 +440,31 @@ mod tests {
             msg,
             "entry \"RAPID/x.mod:hidden\" is not a safe file name here \
              (a ':' would write a hidden stream on Windows)"
+        );
+    }
+
+    #[test]
+    fn a_very_long_name_is_shown_by_its_start_and_its_length() {
+        // 96 characters are shown in full, one more is cut.
+        let fits = "a".repeat(96);
+        let whole = message(&fits, &PathProblem::Colon);
+        assert!(whole.contains(&format!("entry {fits:?} is not")), "{whole}");
+        let long = "a/".repeat(10_000);
+        let msg = message(&long, &PathProblem::Colon);
+        let start = "a/".repeat(48);
+        assert_eq!(
+            msg,
+            format!(
+                "entry {start:?}... (20000 bytes long) is not a safe file name here \
+                 (a ':' would write a hidden stream on Windows)"
+            )
+        );
+        // Characters, not bytes, are counted, so a name is never cut inside one.
+        let wide = "é".repeat(200);
+        let cut = message(&wide, &PathProblem::Colon);
+        assert!(
+            cut.starts_with(&format!("entry {:?}... (400 bytes long)", "é".repeat(96))),
+            "{cut}"
         );
     }
 
