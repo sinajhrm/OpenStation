@@ -7,6 +7,7 @@ M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	done	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
 M1-a3	m1-toolchain	lib	S	2	open	M1-a2b	Nightly CI fuzzing: stable-fuzz job and cargo-fuzz targets
+M1-a7	m1-toolchain	lib	S	3	open	M1-a3	The parser frees its grammar: no leak on every parse (found by the nightly cargo-fuzz job); allocation-count test
 M1-a4	m1-toolchain	lib	M	0	done		Builtin argument checks from RW6 Syntax blocks: single signature table
 M1-a6	m1-toolchain	app	S	1	done	M1-a4	E2E SC-M1-01: builtin argument checks in station and backup
 M1-a5	m1-toolchain	lib	S	0	done		Parse budget, regression gate, CI bench job, coverage script

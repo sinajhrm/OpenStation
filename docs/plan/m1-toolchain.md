@@ -303,6 +303,16 @@ Runs in CI: `stable-fuzz` nightly on ubuntu-latest and windows-latest; `fuzz` ni
 
 Docs: decisions.md dependency line for `libfuzzer-sys` (licence, CI-only, separate workspace) if approved; milestone box line; progress.md; CHANGELOG.
 
+### M1-a7 - the parser frees its grammar: no leak on every parse (S, small crates only; added by the lead 2026-12-23)
+
+- **What the nightly cargo-fuzz job found** (run 51496045080, the first run in which the targets were built): LeakSanitizer stopped the `parse` target with 72 leaked allocations (17 352 bytes) and the `roundtrip` target with twice that; the `lex` target ran its 60 s clean. The leak is per parse call: about 1.9 KB in eight allocations each time.
+- **Cause (the lead's reading of the code; confirm it first):** `parser.rs` builds the grammar on every call and ties call arguments and expressions together with `Recursive::declare()` at the top of the expression section and `.define(call_args.clone())` after it. The handle used inside the expression grammar is a strong one, so the grammar holds itself alive and is never freed. Every parse in the app (each build of each module, the editor's checks) loses that memory.
+- **The job:** no strong cycle. For example, build the call-argument grammar from an expression grammar in one helper that is used both inside `recursive(|expr| …)`, where `expr` is the weak handle, and after it for the statement grammar. Any shape is fine as long as no `declare` / `define` pair holds itself. The grammar accepts and refuses exactly what it did and gives the same diagnostics: every existing test of `rapid-core` passes unchanged (corpus, golden files, the diagnostics snapshot, the round trips, `fuzz_smoke`).
+- **Test:** `crates/rapid-core/tests/parse_no_leak.rs`, a test binary of its own with a counting global allocator that hands every call on to the system allocator: after a warm-up, the number of live allocations after 200 more runs of parse, check and lowering on a corpus file equals the number after one. It must fail on the code as it is today (quote that run). The counting allocator needs `unsafe`: allowed in this one test file, with the allow attribute and its reason at the top and a `// SAFETY:` comment on each block (docs/conventions.md), and recorded in the notes for docs/decisions.md. A second, cheap guard: a test that reads `src/parser.rs` and fails when it finds `Recursive::declare`.
+- **Measure:** the parse benchmark before and after (a short local run of `cargo bench -p rapid-core --bench parse_bench`, other builds are running on the PC): the change must not cost more than the CI gate's 20 %.
+- **CI:** the integrator starts the nightly `fuzz` job by hand. M1's box "Fuzz targets run clean for 60 s" is ticked on that job's clean run of the three targets, not before.
+- **Depends on:** M1-a3.
+
 ### M1-a4 - Builtin argument checks from the RW6 Syntax blocks: the single signature table (M)
 
 Small crate only (rapid-core); the app E2E is M1-a6. No package dependency. Absorbs the data half of M5-b1 (D31, C11, F21): M5-b1 then adds only palette metadata on top of the public types and depends on this package.
