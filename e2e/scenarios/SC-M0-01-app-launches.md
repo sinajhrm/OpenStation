@@ -10,10 +10,18 @@ SCENARIO SC-M0-01: Application shell launches and exits cleanly
   TAGS:  M0 app-shell
 ```
 
-Automation: the `e2e-smoke` job in `.github/workflows/ci.yml` runs this on all
-three OSes (Linux under `xvfb-run` with software Vulkan).
+Automation: the "App smoke run" steps at the end of the `check` job in
+`.github/workflows/ci.yml` run this on all three OSes (Linux under `xvfb-run`
+with software Vulkan), on the program that job has just built. Until
+2026-12-23 they were a job of their own (`e2e-smoke`, shown as `app-smoke`).
+On the development PC: `openstation.cmd smoke`.
 
-Status (2026-12-03): implemented; **[UNVERIFIED] in CI** — no GitHub remote
-yet (deferred by the user), and the local dev machine cannot run wgpu-linked
-binaries on the windows-gnu toolchain (see `docs/progress.md`, toolchain
-incident).
+Status (2026-12-23): **verified in CI on Windows, macOS and Linux.** CI run
+51475565364 (commit 8fcb641): the job `app-smoke` printed
+"smoke: window opened and closed cleanly" on `windows-latest`, `macos-latest`
+and `ubuntu-latest`. Linux ran under a virtual X display with Mesa's software
+Vulkan driver, so a real Linux desktop session (X11 or Wayland) is still
+[UNVERIFIED]. On Windows it has also passed locally since 2026-12-03.
+
+Earlier status (2026-12-03): implemented; [UNVERIFIED] in CI — there was no
+GitHub remote yet.

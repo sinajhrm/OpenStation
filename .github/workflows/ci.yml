@@ -12,6 +12,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Every job builds from scratch on a fresh machine, so incremental data is
+  # never used again, and full debug information only fills the runner's
+  # disk (the fourth run ended on Linux with "No space left on device").
+  # Line tables keep the file and the line of a panic.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check:
@@ -29,17 +35,18 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      # actions/cache is MIT-licensed (docs/plan/licences.md).
-      - name: Cache cargo
+      # actions/cache is MIT-licensed (docs/plan/licences.md). Only what cargo
+      # downloads is kept between runs. The build folder is not: it is several
+      # gigabytes, and packing it is what filled the disk in the fourth run.
+      - name: Cache cargo downloads
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-downloads-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-downloads-${{ runner.os }}-
 
       - name: Format check
         run: cargo fmt --all --check
@@ -55,44 +62,20 @@ jobs:
         # first failing crate's.
         run: cargo test --workspace --locked --no-fail-fast
 
-  # SC-M0-01: the real app opens its window, renders, and exits cleanly.
-  e2e-smoke:
-    name: app-smoke (${{ matrix.os }})
-    needs: check
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      # actions/cache is MIT-licensed (docs/plan/licences.md).
-      - name: Cache cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-
+      # SC-M0-01: the real app opens its window, renders, and exits cleanly.
+      # It runs here, on the program the Build step made, so the app is not
+      # built a second time in a job of its own.
       - name: Install headless display + software Vulkan (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb mesa-vulkan-drivers libxkbcommon-x11-0
 
-      - name: Smoke run (Linux, virtual display)
+      - name: App smoke run (Linux, virtual display)
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo run --locked -p openstation-app -- --smoke
 
-      - name: Smoke run (Windows / macOS)
+      - name: App smoke run (Windows / macOS)
         if: runner.os != 'Linux'
         run: cargo run --locked -p openstation-app -- --smoke
 
@@ -127,20 +110,18 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      # actions/cache is MIT-licensed (docs/plan/licences.md). Its own key:
-      # this job builds optimized code, the check job does not. Criterion's
-      # results are left out; every run measures both commits afresh.
-      - name: Cache cargo
+      # The same downloads cache as the check job (actions/cache is
+      # MIT-licensed, docs/plan/licences.md). Nothing built is kept: every
+      # run measures both commits afresh.
+      - name: Cache cargo downloads
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target
-            !target/criterion
-          key: cargo-bench-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-bench-${{ runner.os }}-
+          key: cargo-downloads-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-downloads-${{ runner.os }}-
 
       # No comparison when there is nothing comparable to compare with. The
       # budget check below runs either way.
