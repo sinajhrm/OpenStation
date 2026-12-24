@@ -1005,3 +1005,128 @@ fn target_snap_places_station_and_backup_targets() {
     assert_eq!(moves_of(&app, "Seam_1").len(), 7);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn robot_models_lists_the_catalog() {
+    let mut app = AppAutomation::new(AppState::demo());
+    let out = run(&mut app, "robot.models");
+    let catalog = station_model::robots::catalog();
+    assert_eq!(out.rows.len(), catalog.len());
+    assert_eq!(out.rows.len(), 6);
+    assert_eq!(out.message, "6 robot models this build carries");
+    for (row, d) in out.rows.iter().zip(catalog) {
+        assert!(
+            row.starts_with(&format!("{}: ABB {}, ", d.id, d.name)),
+            "{row}"
+        );
+        assert!(row.contains("shape approximate"), "{row}");
+        assert!(
+            row.contains(&format!(
+                "source {} rev {}",
+                d.source.document, d.source.revision
+            )),
+            "{row}"
+        );
+    }
+    // The demo's robot is the IRB 4600-40/2.55: only its row is current.
+    let current: Vec<&String> = out
+        .rows
+        .iter()
+        .filter(|r| r.ends_with(", current"))
+        .collect();
+    assert_eq!(current.len(), 1, "{:?}", out.rows);
+    assert!(current[0].starts_with("irb4600-40-2.55: "), "{current:?}");
+    assert!(
+        out.rows[0].starts_with(
+            "irb1200-7-0.7: ABB IRB 1200-7/0.7, 7 kg, 0.7 m, IRC5, source 3HAC046982-001 rev V"
+        ),
+        "{}",
+        out.rows[0]
+    );
+    // It only reads: nothing goes on the undo list.
+    assert_eq!(app.state.journal.undo_len(), 0);
+    // With a backup open and no station robot, the backup's robot is current.
+    let dir = scratch("robot-models-backup");
+    let backup = dir.join("SampleCell");
+    write_sample_backup(&backup).unwrap();
+    run(&mut app, &format!("open path=\"{}\"", backup.display()));
+    app.state.robot = None;
+    let out = run(&mut app, "robot.models");
+    let current: Vec<&String> = out
+        .rows
+        .iter()
+        .filter(|r| r.ends_with(", current"))
+        .collect();
+    assert_eq!(current.len(), 1, "{:?}", out.rows);
+    assert!(current[0].starts_with("irb4600-40-2.55: "));
+    // A backup whose robot line names no catalog robot: its 3D robot is
+    // only a stand-in, so no row is current and the message names it.
+    let other = dir.join("OtherRobot");
+    write_sample_backup(&other).unwrap();
+    let info = other.join("BACKINFO").join("backinfo.txt");
+    let text = std::fs::read_to_string(&info).unwrap();
+    assert!(text.contains("IRB 4600-40/2.55 Type C"));
+    std::fs::write(
+        &info,
+        text.replace("IRB 4600-40/2.55 Type C", "IRB 6700-200/2.60 Type B"),
+    )
+    .unwrap();
+    run(&mut app, &format!("open path=\"{}\"", other.display()));
+    assert!(app.state.robot.is_some(), "the stand-in robot is drawn");
+    let out = run(&mut app, "robot.models");
+    assert_eq!(out.rows.len(), 6);
+    assert!(
+        out.rows.iter().all(|r| !r.ends_with(", current")),
+        "{:?}",
+        out.rows
+    );
+    assert_eq!(
+        out.message,
+        "6 robot models this build carries; the open backup's robot \
+         IRB 6700-200/2.60 Type B is none of them"
+    );
+    let cell = app.state.cell.as_ref().unwrap();
+    assert_eq!(
+        cell.robot_label(),
+        "IRB 6700-200/2.60 Type B (not modelled; the virtual controller cannot run it)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn station_new_takes_a_robot() {
+    let mut app = AppAutomation::new(AppState::demo());
+    // By id, by name (quoted: it has a space), and the default.
+    let out = run(&mut app, "station.new name=Small robot=irb1200-5-0.9");
+    assert_eq!(out.message, "new station Small with an ABB IRB 1200-5/0.9");
+    assert!(out.reloaded);
+    let robot = app.state.robot.as_ref().unwrap();
+    assert_eq!(robot.description.id, "irb1200-5-0.9");
+    assert!(app.state.object_by_name("IRB1200").is_ok());
+    assert!(app.state.object_by_name("IRB4600").is_err());
+    run(
+        &mut app,
+        "station.new name=Named robot=\"IRB 4600-20/2.50\"",
+    );
+    assert_eq!(
+        app.state.robot.as_ref().unwrap().description.id,
+        "irb4600-20-2.50"
+    );
+    run(&mut app, "station.new name=Plain");
+    assert_eq!(
+        app.state.robot.as_ref().unwrap().description.id,
+        "irb4600-40-2.55"
+    );
+    // An unknown robot is refused with the ids this build carries, and the
+    // station stays as it was.
+    let said = fails(&mut app, "station.new name=Big robot=irb6700");
+    assert!(said.contains("'irb6700'"), "{said}");
+    for d in station_model::robots::catalog() {
+        assert!(said.contains(d.id), "{said}");
+    }
+    assert_eq!(app.state.station_name.as_deref(), Some("Plain"));
+    assert_eq!(
+        app.state.robot.as_ref().unwrap().description.id,
+        "irb4600-40-2.55"
+    );
+}

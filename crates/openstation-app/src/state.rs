@@ -257,7 +257,7 @@ impl AppState {
     #[must_use]
     pub fn from_backup(cell: ImportedCell) -> Self {
         let mut fresh = Self::default();
-        fresh.robot = robot::spawn_irb4600(&mut fresh.station, cell.base).ok();
+        fresh.robot = robot::spawn_robot(&mut fresh.station, cell.robot_desc, cell.base).ok();
         fresh.cell = Some(cell);
         fresh
     }
@@ -367,10 +367,12 @@ impl AppState {
         }
     }
 
-    /// Drive the robot to its all-zero calibration pose.
+    /// Drive the robot to its description's home position (all axes 0
+    /// for every robot of the catalog: the calibration pose).
     pub fn robot_home(&mut self) {
         if let Some(robot) = &mut self.robot {
-            robot.set_joints(&mut self.station, [0.0; 6]);
+            let home = robot.home();
+            robot.set_joints(&mut self.station, home);
         }
     }
 

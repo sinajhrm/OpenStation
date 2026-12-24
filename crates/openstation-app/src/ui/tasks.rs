@@ -153,7 +153,14 @@ impl OpenStationApp {
         // What the command reads besides the backup: the selection and the
         // robot (a seed for configurations).
         let selection = self.automation.state.selection.clone();
-        let robot_joints = self.automation.state.robot.as_ref().map(|r| r.joints);
+        // The copy gets the same robot (a station file may keep another
+        // robot than its linked backup's) in the same pose.
+        let robot_now = self
+            .automation
+            .state
+            .robot
+            .as_ref()
+            .map(|r| (r.description, r.joints));
         let call = call.clone();
         // What it is: the command as typed (shortened).
         let text = call.to_text();
@@ -167,8 +174,8 @@ impl OpenStationApp {
             let mut cell = cell;
             // The copy reports into the task's progress bar.
             cell.set_progress(Some(progress));
-            if let Some(j) = robot_joints {
-                state.robot = crate::robot::spawn_irb4600(&mut state.station, cell.base).ok();
+            if let Some((desc, j)) = robot_now {
+                state.robot = crate::robot::spawn_robot(&mut state.station, desc, cell.base).ok();
                 if let Some(r) = state.robot.as_mut() {
                     r.set_joints(&mut state.station, j);
                 }

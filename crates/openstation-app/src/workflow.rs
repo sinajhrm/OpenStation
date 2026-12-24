@@ -623,8 +623,15 @@ impl AppState {
             );
         let module = self.program.module_name.clone();
         let module_file = format!("{module}.mod");
-        // The one robot model OpenStation carries (modeling::RobotChoice).
-        let robot = crate::imported::MODELED_ROBOT;
+        // The station's robot, named as product specifications and backups
+        // name it (what `ImportedCell::open` matches when the package is
+        // reopened).
+        let robot = self
+            .robot
+            .as_ref()
+            .map_or(station_model::robots::IRB4600_40_255.name, |r| {
+                r.description.name
+            });
         let index = crlf(&format!(
             "# OpenStation program package: the program only, not a controller system backup.\n\
              # Load {module}.pgf on the controller (see README.txt); do not restore this as a backup.\n\

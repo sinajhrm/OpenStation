@@ -132,10 +132,15 @@ pub(super) static SPECS: &[Spec] = &[
     // in every mode and are never tried on a copy.
     Spec {
         name: "station.new",
-        summary: "A new empty station with the verified robot",
+        summary: "A new empty station with a robot of the catalog (robot.models)",
         params: &[
             opt("name", Kind::Text, "its name"),
             opt("table", Kind::Bool, "a table in front of the robot"),
+            opt(
+                "robot",
+                Kind::Text,
+                "the robot: an id or name from robot.models (default irb4600-40-2.55)",
+            ),
         ],
         edits: true,
         kind: CmdKind::File,
@@ -950,6 +955,14 @@ pub(super) static SPECS: &[Spec] = &[
         edits: false,
         kind: CmdKind::Controller,
         run: robot_home,
+    },
+    Spec {
+        name: "robot.models",
+        summary: "The robot models this build carries, with their sources; current marks the one in use",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: robot_models,
     },
     Spec {
         name: "settings.trace",
@@ -1956,16 +1969,27 @@ fn redo(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
 // ---- Files ------------------------------------------------------------------
 
 fn station_new(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let defaults = crate::modeling::NewStation::default();
+    let robot = match a.text("robot") {
+        Some(key) => station_model::robots::find(key)
+            .ok_or_else(|| ApiError::new(crate::archive::unknown_robot_model(key)))?,
+        None => defaults.robot,
+    };
     let spec = crate::modeling::NewStation {
         name: a.text("name").unwrap_or("Station_1").to_owned(),
         table: a.flag_or("table", false)?,
-        ..crate::modeling::NewStation::default()
+        robot,
+        ..defaults
     };
     let fresh = AppState::new_station(&spec)?;
     ctx.app.state = fresh;
     ctx.app.last_sim = None;
     Ok(Outcome {
-        message: format!("new station {}", spec.name),
+        message: format!(
+            "new station {} with an {}",
+            spec.name,
+            crate::modeling::robot_name(robot)
+        ),
         rows: Vec::new(),
         reloaded: true,
     })
@@ -3380,6 +3404,66 @@ fn robot_joints(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
 fn robot_home(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
     state(ctx).robot_home();
     Ok(Outcome::say("the robot is at its all-zero pose"))
+}
+
+/// One row per robot of the catalog: id, name, payload, reach, controller,
+/// the product specification its numbers come from, that its shape is an
+/// approximation, and `current` on the robot in use (the station's, else
+/// an opened backup's). A backup whose robot line names no catalog robot
+/// marks no row: its 3D robot is only a stand-in, and the message names
+/// the backup's robot.
+fn robot_models(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+    let s = state(ctx);
+    let unmodelled = s.cell.as_ref().filter(|c| !c.robot_modeled);
+    let current = match unmodelled {
+        // The station robot of a backup that is not modelled is the
+        // stand-in spawned from that backup: not the robot in use.
+        Some(c) => s
+            .robot
+            .as_ref()
+            .map(|r| r.description.id)
+            .filter(|id| *id != c.robot_desc.id),
+        None => s
+            .robot
+            .as_ref()
+            .map(|r| r.description.id)
+            .or_else(|| s.cell.as_ref().map(|c| c.robot_desc.id)),
+    };
+    let catalog = crate::modeling::robot_choices();
+    let rows = catalog
+        .iter()
+        .map(|d| {
+            let mut row = format!(
+                "{}: {}, {} kg, {} m, {}, source {} rev {}, shape approximate",
+                d.id,
+                crate::modeling::robot_name(d),
+                d.payload_kg,
+                d.reach_m,
+                d.controller,
+                d.source.document,
+                d.source.revision
+            );
+            if current == Some(d.id) {
+                row.push_str(", current");
+            }
+            row
+        })
+        .collect();
+    let mut message = crate::paths::fill(
+        crate::i18n::tw(crate::i18n::WorkText::RobotModelsTitle),
+        &[&catalog.len()],
+    );
+    if let Some(c) = unmodelled {
+        message.push_str(&crate::paths::fill(
+            crate::i18n::tw(crate::i18n::WorkText::RobotModelsBackupOther),
+            &[&c.robot_type.as_deref().unwrap_or("?")],
+        ));
+    }
+    Ok(Outcome {
+        message,
+        rows,
+        reloaded: false,
+    })
 }
 
 fn settings_trace(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {

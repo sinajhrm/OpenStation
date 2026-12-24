@@ -468,7 +468,14 @@ impl OpenStationApp {
             });
         });
         if let Some(p) = &run.profile {
-            let model = RobotModel::irb4600_40_255();
+            // The model the plan was made with: a backup routine's cell
+            // robot, a station path's station robot.
+            let state = &self.automation.state;
+            let model = match (run.key, state.cell.as_ref(), state.robot.as_ref()) {
+                (OptKey::Backup(_), Some(cell), _) => cell.robot().clone(),
+                (_, _, Some(robot)) => robot.model.clone(),
+                _ => RobotModel::irb4600_40_255(),
+            };
             kit::card(ui, tw(W::OptJointsTitle), |ui| {
                 joint_chart(ui, &run.plan, p, &model);
             });

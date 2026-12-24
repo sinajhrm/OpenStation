@@ -7,8 +7,8 @@
 //! round-trip via [`crate::jsonio`]), which is what makes the archive
 //! verifiable inside a hashed package (`backup` crate).
 //!
-//! The robot is stored as its base pose + joints and respawned on load
-//! (its link geometry is generated, not data). v1 boundary: objects
+//! The robot is stored as its catalog model, base pose, joints and tool
+//! and respawned on load (its link geometry is generated, not data). v1 boundary: objects
 //! attached to the robot (tools) are not archivable yet and refuse the
 //! save with a clear message.
 
@@ -18,6 +18,7 @@ use crate::robot;
 use crate::state::AppState;
 use glam::{DQuat, DVec3, Vec3};
 use station_model::mesh::{CircleFeature, Mesh};
+use station_model::robots::{self, RobotDescription};
 use station_model::scene::{DisplayMode, ObjectId, ObjectKind, Pose, Rgba, TargetId};
 use std::collections::HashMap;
 use std::path::Path;
@@ -41,7 +42,30 @@ pub const FORMAT: &str = "ostation";
 /// `at`, the number of the path's moves before the call, and `path`, the
 /// callee's name). Written only by stations that have calls; the others
 /// are still written as version 3, byte for byte as before.
-pub const VERSION: f64 = 4.0;
+///
+/// Version 5 ([`V_ROBOT_MODEL`]): the robot may be any robot of the
+/// catalog (`station_model::robots`); `robot.model` holds its id, for
+/// example `irb1200-7-0.7`. Written only by stations whose robot is not
+/// the IRB 4600-40/2.55; that robot keeps writing the model string older
+/// files wrote (`IRB4600-40/2.55`), so its stations keep their version
+/// and their exact bytes, and an older build refuses a station with
+/// another robot instead of showing the wrong one.
+///
+/// A file is written with the lowest version that holds its content; a
+/// later format change adds its own condition above the others in
+/// `save_text` (highest version first).
+pub const VERSION: f64 = V_ROBOT_MODEL;
+/// The version that added path calls, instructions, process tags, given
+/// configurations and the program's own speeds.
+const V4: f64 = 4.0;
+/// The version that added robots other than the IRB 4600-40/2.55.
+pub const V_ROBOT_MODEL: f64 = 5.0;
+/// Every version this build reads.
+const READABLE_VERSIONS: [f64; 5] = [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL];
+/// The model string station files have always written for the
+/// IRB 4600-40/2.55 (one of its aliases in the catalog); still written for
+/// it, so its stations keep their bytes.
+const LEGACY_MODEL: &str = "IRB4600-40/2.55";
 /// The oldest version this build still reads.
 const OLDEST_VERSION: f64 = 1.0;
 
@@ -78,6 +102,41 @@ fn schema(msg: impl Into<String>) -> ArchiveError {
 }
 
 // ---- Saving --------------------------------------------------------------
+
+/// The `robot.model` a station file holds for `robot`: its catalog id,
+/// except the IRB 4600-40/2.55, which keeps the string older files wrote.
+fn model_string(robot: &robot::RobotInstance) -> &'static str {
+    if robot.description.id == robots::DEFAULT_ID {
+        LEGACY_MODEL
+    } else {
+        robot.description.id
+    }
+}
+
+/// The robot a station file's `robot.model` names: an id, name or alias of
+/// the catalog. A file without one holds the IRB 4600-40/2.55 (every file
+/// before the catalog wrote its string; a missing one is read leniently).
+///
+/// # Errors
+/// [`ArchiveError::Schema`] naming the model and the robots this build
+/// carries.
+fn robot_from_model(model: Option<&str>) -> Result<&'static RobotDescription, ArchiveError> {
+    let Some(model) = model else {
+        return Ok(&robots::IRB4600_40_255);
+    };
+    robots::find(model).ok_or_else(|| schema(unknown_robot_model(model)))
+}
+
+/// The sentence for a robot model this build does not carry, listing the
+/// ids it does.
+#[must_use]
+pub fn unknown_robot_model(model: &str) -> String {
+    let ids: Vec<&str> = robots::catalog().iter().map(|d| d.id).collect();
+    crate::paths::fill(
+        crate::i18n::tw(crate::i18n::WorkText::UnknownRobotModel),
+        &[&model, &ids.join(", ")],
+    )
+}
 
 /// Serialize the state to `.ostation` JSON text.
 ///
@@ -230,7 +289,7 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
                 .map(|o| o.local_pose)
                 .unwrap_or(Pose::IDENTITY);
             Json::Obj(vec![
-                ("model".to_owned(), Json::Str("IRB4600-40/2.55".to_owned())),
+                ("model".to_owned(), Json::Str(model_string(r).to_owned())),
                 ("base".to_owned(), pose_json(base_pose)),
                 (
                     "joints".to_owned(),
@@ -346,17 +405,25 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
             Json::Obj(fields)
         })
         .collect();
-    // Calls, instructions and given configurations need version 4: an older build
-    // refuses the file instead of dropping them without a word.
-    let version = if state
+    // The lowest version that holds the content, so an older build refuses
+    // the file instead of dropping something without a word: a robot other
+    // than the IRB 4600-40/2.55 needs version 5; calls, instructions, given
+    // configurations and the program's own speeds need version 4.
+    let other_robot = state
+        .robot
+        .as_ref()
+        .is_some_and(|r| r.description.id != robots::DEFAULT_ID);
+    let v4_content = state
         .program
         .paths
         .iter()
         .any(|p| !p.calls.is_empty() || !p.instructions.is_empty() || p.process.is_some())
         || !state.program.confs.is_empty()
-        || !state.program.speeds.is_empty()
-    {
-        VERSION
+        || !state.program.speeds.is_empty();
+    let version = if other_robot {
+        V_ROBOT_MODEL
+    } else if v4_content {
+        V4
     } else {
         3.0
     };
@@ -508,7 +575,7 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
         )));
     }
     let version = doc.get("version").and_then(Json::num).unwrap_or(0.0);
-    if ![1.0, 2.0, 3.0, VERSION].contains(&version) {
+    if !READABLE_VERSIONS.contains(&version) {
         return Err(schema(format!(
             "station format version {version} is not supported by this build \
              (expected {OLDEST_VERSION} to {VERSION})"
@@ -676,7 +743,15 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
                 .num()
                 .ok_or_else(|| schema(format!("robot.joints[{i}] is not a number")))?;
         }
-        let mut instance = robot::spawn_irb4600(station, base)
+        let model = match r.get("model") {
+            None | Some(Json::Null) => None,
+            Some(m) => Some(
+                m.str()
+                    .ok_or_else(|| schema("robot.model is not a robot model's name"))?,
+            ),
+        };
+        let desc = robot_from_model(model)?;
+        let mut instance = robot::spawn_robot(station, desc, base)
             .map_err(|e| schema(format!("robot could not be respawned: {e:?}")))?;
         instance.set_joints(station, joints);
         if let Some(t) = r.get("tool").filter(|t| !t.is_null()) {
@@ -893,6 +968,19 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
                     .collect();
                 if !edits.is_empty() {
                     cell.restore_module_texts(&edits);
+                }
+                // The station keeps the robot it was saved with; the
+                // backup's own runs use the backup's robot, as always.
+                if let Some(robot) = state.robot.as_ref()
+                    && (!cell.robot_modeled || robot.description.id != cell.robot_desc.id)
+                {
+                    state.load_notes.push(crate::paths::fill(
+                        crate::i18n::tw(crate::i18n::WorkText::LinkedBackupOtherRobot),
+                        &[
+                            &crate::modeling::robot_name(robot.description),
+                            &cell.robot_label(),
+                        ],
+                    ));
                 }
                 state.cell = Some(cell);
             }
@@ -1445,6 +1533,195 @@ mod tests {
             "{a}"
         );
         assert_eq!(a, b.unwrap());
+    }
+
+    fn station_with(robot: &'static RobotDescription) -> AppState {
+        AppState::new_station(&crate::modeling::NewStation {
+            robot,
+            ..crate::modeling::NewStation::default()
+        })
+        .unwrap()
+    }
+
+    fn version_of(text: &str) -> f64 {
+        jsonio::parse(text)
+            .unwrap()
+            .get("version")
+            .and_then(Json::num)
+            .unwrap()
+    }
+
+    fn model_of(text: &str) -> Option<String> {
+        jsonio::parse(text)
+            .unwrap()
+            .get("robot")
+            .and_then(|r| r.get("model"))
+            .and_then(Json::str)
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn irb1200_station_round_trips_at_the_robot_model_version() {
+        let mut state = station_with(&robots::IRB1200_7_07);
+        state.set_robot_joint(1, 0.5);
+        state.set_robot_joint(2, -3.2);
+        let text = save_text(&state).unwrap();
+        assert_eq!(version_of(&text), V_ROBOT_MODEL);
+        assert_eq!(model_of(&text).as_deref(), Some("irb1200-7-0.7"));
+        let loaded = load_text(&text).unwrap();
+        let (a, b) = (
+            state.robot.as_ref().unwrap(),
+            loaded.robot.as_ref().unwrap(),
+        );
+        assert_eq!(b.description.id, "irb1200-7-0.7");
+        assert_eq!(b.model, a.model);
+        // Axis 3 below -180 degrees (the IRB 1200 goes to -200) survives.
+        assert_eq!(b.joints, a.joints);
+        assert!(b.joints[2] < -std::f64::consts::PI);
+        assert!(loaded.object_by_name("IRB1200_link6").is_ok());
+        assert_eq!(save_text(&loaded).unwrap(), text);
+    }
+
+    #[test]
+    fn irb4600_40_255_station_still_writes_old_model_string() {
+        // No calls: version 3, as before the catalog.
+        let mut state = AppState::demo();
+        let text = save_text(&state).unwrap();
+        assert_eq!(version_of(&text), 3.0);
+        assert!(text.contains("\"model\":\"IRB4600-40/2.55\""), "{text}");
+        // A path call: version 4 (V4), not the newest version.
+        let i = state.add_path();
+        state.add_call(i, 0, None).unwrap();
+        let text = save_text(&state).unwrap();
+        assert_eq!(version_of(&text), V4);
+        assert_ne!(V4, VERSION);
+        assert_eq!(model_of(&text).as_deref(), Some(LEGACY_MODEL));
+        let loaded = load_text(&text).unwrap();
+        assert_eq!(
+            loaded.robot.as_ref().unwrap().description.id,
+            robots::DEFAULT_ID
+        );
+        // The legacy string is the catalog's alias for this robot.
+        assert_eq!(
+            robots::find(LEGACY_MODEL).map(|d| d.id),
+            Some(robots::DEFAULT_ID)
+        );
+    }
+
+    #[test]
+    fn irb4600_variant_station_uses_the_robot_model_version() {
+        let state = station_with(&robots::IRB4600_20_250);
+        let text = save_text(&state).unwrap();
+        assert_eq!(version_of(&text), V_ROBOT_MODEL);
+        assert_eq!(model_of(&text).as_deref(), Some("irb4600-20-2.50"));
+        let loaded = load_text(&text).unwrap();
+        let robot = loaded.robot.as_ref().unwrap();
+        assert_eq!(robot.description.id, "irb4600-20-2.50");
+        // Same object names as every IRB 4600.
+        assert!(loaded.object_by_name("IRB4600").is_ok());
+        // A robot other than the default wins over version-4 content.
+        let mut state = station_with(&robots::IRB1200_5_09);
+        let i = state.add_path();
+        state.add_call(i, 0, None).unwrap();
+        assert_eq!(version_of(&save_text(&state).unwrap()), V_ROBOT_MODEL);
+    }
+
+    #[test]
+    fn loader_accepts_every_listed_version() {
+        // A literal list, not READABLE_VERSIONS: dropping an old version
+        // from the constant must fail here.
+        for version in [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL] {
+            let text = format!("{{\"format\":\"ostation\",\"version\":{version}}}");
+            assert!(load_text(&text).is_ok(), "version {version}");
+        }
+        assert_eq!(READABLE_VERSIONS, [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL]);
+        assert_eq!(VERSION, V_ROBOT_MODEL);
+        let newer = V_ROBOT_MODEL + 1.0;
+        let text = format!("{{\"format\":\"ostation\",\"version\":{newer}}}");
+        let Err(err) = load_text(&text) else {
+            panic!("a newer version must be refused");
+        };
+        let err = err.to_string();
+        assert!(err.contains(&format!("version {newer}")), "{err}");
+        assert!(err.contains("not supported by this build"), "{err}");
+    }
+
+    #[test]
+    fn unknown_robot_model_is_refused() {
+        let text = save_text(&station_with(&robots::IRB1200_7_07)).unwrap();
+        let bad = text.replace("\"model\":\"irb1200-7-0.7\"", "\"model\":\"irb9999\"");
+        assert_ne!(bad, text);
+        let Err(err) = load_text(&bad) else {
+            panic!("an unknown robot model must be refused");
+        };
+        let err = err.to_string();
+        assert!(matches!(load_text(&bad), Err(ArchiveError::Schema(_))));
+        assert!(err.contains("'irb9999'"), "{err}");
+        assert!(err.contains("not one this build carries"), "{err}");
+        // The sentence lists what the build carries.
+        for d in robots::catalog() {
+            assert!(err.contains(d.id), "{err}");
+        }
+        // A model that is not text is refused too.
+        let bad = text.replace("\"model\":\"irb1200-7-0.7\"", "\"model\":12");
+        assert!(load_text(&bad).is_err());
+    }
+
+    #[test]
+    fn missing_model_means_irb4600_40_255() {
+        let text = save_text(&AppState::demo()).unwrap();
+        let without = text.replace("\"model\":\"IRB4600-40/2.55\",", "");
+        assert_ne!(without, text);
+        assert!(!without.contains("\"model\""));
+        let loaded = load_text(&without).unwrap();
+        let robot = loaded.robot.as_ref().unwrap();
+        assert_eq!(robot.description.id, robots::DEFAULT_ID);
+        assert_eq!(robot.model, kine::model::RobotModel::irb4600_40_255());
+        // Saved again, the file names the robot as files always did.
+        assert_eq!(save_text(&loaded).unwrap(), text);
+    }
+
+    #[test]
+    fn linked_backup_with_another_robot_adds_a_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-archive-linked-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backup = dir.join("SampleCell");
+        crate::imported::write_sample_backup(&backup).unwrap();
+        // An IRB 1200 station linked to the sample backup (an IRB 4600).
+        let mut state = station_with(&robots::IRB1200_7_07);
+        state.cell = Some(crate::imported::ImportedCell::open(&backup).unwrap());
+        let loaded = load_text(&save_text(&state).unwrap()).unwrap();
+        assert_eq!(
+            loaded.robot.as_ref().unwrap().description.id,
+            "irb1200-7-0.7"
+        );
+        let cell = loaded.cell.as_ref().unwrap();
+        assert_eq!(cell.robot_desc.id, robots::DEFAULT_ID);
+        assert!(
+            loaded.load_notes.iter().any(|n| n
+                == "The station's robot is ABB IRB 1200-7/0.7; the linked backup's robot is \
+                    ABB IRB 4600-40/2.55. The station's robot is kept."),
+            "{:?}",
+            loaded.load_notes
+        );
+        // The same robot on both sides: no note.
+        let mut same = AppState::demo();
+        same.cell = Some(crate::imported::ImportedCell::open(&backup).unwrap());
+        let loaded = load_text(&save_text(&same).unwrap()).unwrap();
+        assert!(
+            !loaded
+                .load_notes
+                .iter()
+                .any(|n| n.contains("robot is kept")),
+            "{:?}",
+            loaded.load_notes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

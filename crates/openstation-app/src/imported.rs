@@ -36,14 +36,24 @@ use rapid_core::lexer::Span;
 use rapid_core::target::Target;
 use rapid_core::task::{self, TaskImage, TaskModule};
 use rapid_core::{check, lower, parser};
+use station_model::robots::{self, RobotDescription};
 use station_model::scene::Pose;
 use virtual_controller::exec::{self, ExecOptions, RunReport, TrajSample};
 use virtual_controller::inspect::{self, MotionStep, Operand, ProgramOutline, Step};
 use virtual_controller::sysdata;
 use virtual_controller::value::{self, Value};
 
-/// The robot type OpenStation models (`kine::model`), as backups name it.
-pub const MODELED_ROBOT: &str = "IRB 4600-40/2.55";
+/// The names of every robot OpenStation models (the catalog,
+/// `station_model::robots`), as product specifications and backups name
+/// them: `IRB 1200-7/0.7, IRB 1200-5/0.9, ...`.
+#[must_use]
+pub fn modeled_robots() -> String {
+    robots::catalog()
+        .iter()
+        .map(|d| d.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Default response time of simulated cell inputs (assumption A30): how
 /// long a `WaitDI` on an input nothing in the program drives waits before
@@ -130,8 +140,9 @@ impl fmt::Display for CellError {
             ),
             Self::RobotMismatch(robot) => write!(
                 f,
-                "the backup's robot is {robot}; OpenStation models the {MODELED_ROBOT} only, \
-                 so it will not simulate or check reach for this cell"
+                "the backup's robot is {robot}; OpenStation models only the {}, so it will \
+                 not simulate or check reach for this cell",
+                modeled_robots()
             ),
             Self::Encoding(module) => write!(
                 f,
@@ -1125,8 +1136,13 @@ pub struct ImportedCell {
     target: Option<Target>,
     /// The robot type line from the index.
     pub robot_type: Option<String>,
-    /// The robot is the one OpenStation models (or the index names none).
+    /// The robot is one OpenStation models (or the index names none).
     pub robot_modeled: bool,
+    /// The catalog robot the cell is shown and simulated with: the one the
+    /// robot type line names, else the IRB 4600-40/2.55 (as before the
+    /// catalog; with a line that names no catalog robot `robot_modeled` is
+    /// false and nothing is simulated).
+    pub robot_desc: &'static RobotDescription,
     robot: RobotModel,
     /// The robot base in world coordinates.
     pub base: Pose,
@@ -1262,14 +1278,21 @@ impl ImportedCell {
             }
         };
         let robot_type = info.robot_type().map(str::to_owned);
-        let robot_modeled = match robot_type.as_deref() {
-            Some(t) => t.contains(MODELED_ROBOT),
+        // ASSUMPTION: A41 - a backup names its robot by the product
+        // specification's designation followed by a revision suffix
+        // (`robots::for_product_line`); seen for the IRB 4600-40/2.55 only.
+        let (robot_desc, robot_modeled) = match robot_type.as_deref() {
+            Some(t) => match robots::for_product_line(t) {
+                Some(d) => (d, true),
+                None => (&robots::IRB4600_40_255, false),
+            },
             None => {
                 notes.push(format!(
                     "The backup's index names no robot type; the cell is simulated as an \
-                     {MODELED_ROBOT}."
+                     {}.",
+                    robots::IRB4600_40_255.name
                 ));
-                true
+                (&robots::IRB4600_40_255, true)
             }
         };
         // ASSUMPTION: A32 — the robot base frame coincides with the world
@@ -1280,7 +1303,7 @@ impl ImportedCell {
              read — assumption A32)."
                 .to_owned(),
         );
-        let robot = RobotModel::irb4600_40_255();
+        let robot = RobotModel::from_description(robot_desc);
         let base = Pose::IDENTITY;
         let build = build(&modules, target.as_ref(), &robot);
         let io = backup
@@ -1305,6 +1328,7 @@ impl ImportedCell {
             target,
             robot_type,
             robot_modeled,
+            robot_desc,
             robot,
             base,
             modules,
@@ -1326,6 +1350,21 @@ impl ImportedCell {
     #[must_use]
     pub fn robot(&self) -> &RobotModel {
         &self.robot
+    }
+
+    /// The backup's robot as the user should read it: the catalog name
+    /// when its robot line names a catalog robot, else the line itself
+    /// marked as not modelled (the 3D robot is then only a stand-in).
+    #[must_use]
+    pub fn robot_label(&self) -> String {
+        if self.robot_modeled {
+            crate::modeling::robot_name(self.robot_desc)
+        } else {
+            crate::paths::fill(
+                crate::i18n::tw(crate::i18n::WorkText::BackupRobotNotModelled),
+                &[&self.robot_type.as_deref().unwrap_or("?")],
+            )
+        }
     }
 
     /// The program's signal instructions checked against EIO.cfg: per
@@ -4363,6 +4402,109 @@ mod tests {
         assert_eq!(b.routines[1].calls, ["TorchOn", "TorchOff"]);
         assert_eq!(b.routines[3].signals, ["doTorch"]);
         assert_eq!(b.routines[3].waits, 1);
+    }
+
+    /// The sample backup with its robot line, and optionally its table and
+    /// home, rewritten.
+    fn sample_with_robot(tag: &str, line: &str, near: bool) -> (PathBuf, ImportedCell) {
+        let root = scratch(tag);
+        let backup = root.join("SampleCell");
+        write_sample_backup(&backup).unwrap();
+        let rewrite = |file: &str, from: &str, to: &str| {
+            let path = backup.join(file);
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{file} must hold {from}");
+            fs::write(&path, text.replace(from, to)).unwrap();
+        };
+        rewrite("BACKINFO/backinfo.txt", "IRB 4600-40/2.55 Type C", line);
+        if near {
+            rewrite(
+                "RAPID/TASK1/PROGMOD/MainModule.mod",
+                "[[1300,-250,500],[1,0,0,0]]",
+                "[[150,-200,100],[1,0,0,0]]",
+            );
+            rewrite(
+                "RAPID/TASK1/SYSMOD/Service.sys",
+                "[[1100,0,1300],[0,0,1,0]",
+                "[[350,0,500],[0,0,1,0]",
+            );
+        }
+        let cell = ImportedCell::open(&backup).unwrap();
+        (root, cell)
+    }
+
+    #[test]
+    fn backup_robot_line_selects_the_model() {
+        let (_root, mut cell) = sample_with_robot("irb1200", "IRB 1200-7/0.7", true);
+        assert!(cell.build.is_clean(), "{:#?}", cell.build.diagnostics);
+        assert_eq!(cell.robot_desc.id, "irb1200-7-0.7");
+        assert!(cell.robot_modeled);
+        assert_eq!(cell.robot_label(), "ABB IRB 1200-7/0.7");
+        assert_eq!(cell.robot().name, "IRB 1200-7/0.7");
+        assert_eq!(
+            *cell.robot(),
+            RobotModel::from_description(&robots::IRB1200_7_07)
+        );
+        // Every programmed target is within this robot's reach with the
+        // torch: an in-limit IK solution for the flange under it.
+        let tool = cell
+            .build
+            .tools
+            .iter()
+            .find(|t| t.name == "tTorch")
+            .unwrap()
+            .tframe;
+        for t in &cell.build.targets {
+            let flange = t.world.unwrap().compose(tool.inverse());
+            let solutions = ik::solve_flange(cell.robot(), &flange).unwrap();
+            assert!(!solutions.solutions.is_empty(), "{} out of reach", t.name);
+        }
+        let reach = cell.preflight().unwrap();
+        assert!(
+            reach
+                .iter()
+                .all(|r| !matches!(r, Reach::Unreachable | Reach::Unknown)),
+            "{reach:?}"
+        );
+        // The whole program runs on the IRB 1200.
+        let report = cell.simulate(&RunSettings::default()).unwrap();
+        assert!(report.error.is_none(), "{:#?}", report.log);
+        assert_eq!(cell.insights.as_ref().unwrap().stats.moves, 8);
+        // The same program at the IRB 4600's table is out of an IRB 1200's
+        // reach: the robot matters.
+        let (_far, mut far) = sample_with_robot("irb1200-far", "IRB 1200-7/0.7", false);
+        assert!(far.robot_modeled);
+        let ran = far.simulate(&RunSettings::default()).unwrap();
+        assert!(ran.error.is_some(), "the far table cannot be reached");
+    }
+
+    #[test]
+    fn unknown_robot_line_still_refuses_simulation() {
+        let (_root, mut cell) = sample_with_robot("irb6700", "IRB 6700-200/2.60 Type B", false);
+        assert!(!cell.robot_modeled);
+        // The user reads the backup's own robot line, never the stand-in's
+        // name.
+        let label = cell.robot_label();
+        assert!(
+            label.starts_with("IRB 6700-200/2.60 Type B (not modelled"),
+            "{label}"
+        );
+        assert!(!label.contains("4600"), "{label}");
+        assert_eq!(cell.robot_desc.id, robots::DEFAULT_ID);
+        assert_eq!(*cell.robot(), RobotModel::irb4600_40_255());
+        // The 3D robot is the IRB 4600-40/2.55, as before the catalog.
+        let state = crate::state::AppState::from_backup(cell.clone());
+        assert_eq!(
+            state.robot.as_ref().unwrap().description.id,
+            robots::DEFAULT_ID
+        );
+        let err = cell.simulate(&RunSettings::default()).unwrap_err();
+        assert!(matches!(err, CellError::RobotMismatch(_)), "{err}");
+        let text = err.to_string();
+        assert!(text.contains("IRB 6700-200/2.60 Type B"), "{text}");
+        for d in robots::catalog() {
+            assert!(text.contains(d.name), "{text}");
+        }
     }
 
     #[test]

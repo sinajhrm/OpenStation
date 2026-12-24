@@ -1,12 +1,13 @@
 //! Robot instances in the station: approximate link geometry, and link
 //! poses driven by `kine` forward kinematics.
 //!
-//! The link meshes are **visual approximations** — cylinders, frustums
-//! and boxes proportioned after the dimension drawing (3HAC032885-001
-//! rev AK p. 16: base 676×511, axis heights 495 / 1590 / 1765, wrist
-//! center at 1445, flange face at 1580), not CAD. The kinematics
-//! underneath (joint axes, limits, speeds) is the verified `kine` model;
-//! only the cosmetic shells are approximate, which
+//! Every robot of the catalog (`station_model::robots`) can stand in a
+//! station. The link meshes are **visual approximations** generated from
+//! the robot's description (`station_model::robots::shells`: cylinders,
+//! frustums and boxes proportioned after the product specification's
+//! dimension drawing), not CAD. The kinematics underneath (joint axes,
+//! limits, speeds) is the verified `kine` model built from the same
+//! description; only the cosmetic shells are approximate, which
 //! `docs/milestones/m2-3d-station.md` allows when marked.
 
 use glam::{Mat4, Vec3};
@@ -14,6 +15,7 @@ use kine::fk;
 use kine::ik::{self, IkSolution};
 use kine::model::RobotModel;
 use station_model::mesh::Mesh;
+use station_model::robots::{self, RobotDescription};
 use station_model::scene::{ObjectId, ObjectKind, Pose, Rgba, SceneError, Station};
 
 /// ABB-style arm orange (cosmetic only).
@@ -133,7 +135,10 @@ impl ToolDef {
 /// the current joint values.
 #[derive(Clone)]
 pub struct RobotInstance {
-    /// The verified kinematic model.
+    /// Which robot of the catalog this is (its id is what a station file
+    /// saves).
+    pub description: &'static RobotDescription,
+    /// The verified kinematic model, built from [`Self::description`].
     pub model: RobotModel,
     /// The base object (kind [`ObjectKind::Robot`]); posing it moves the
     /// whole robot.
@@ -189,79 +194,22 @@ fn merge(parts: Vec<Mesh>) -> Mesh {
     mesh
 }
 
-/// The seven visual shells (base + links 1–6), modeled at the zero pose in
-/// robot-base coordinates, so [`fk::link_transforms`] poses them directly.
-/// Anchor dimensions follow the p. 16 drawing (base 676×511, axis heights
-/// 495 / 1590 / 1765, wrist at 1445, flange face at 1580); radii and
-/// everything else are approximate shell.
-#[allow(clippy::too_many_lines)]
-fn link_shells() -> [Mesh; 7] {
-    let b = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| {
-        Mesh::cuboid(Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1))
-    };
-    let cyl = |p0: [f32; 3], p1: [f32; 3], r: f32| {
-        Mesh::capped_cylinder(Vec3::from(p0), Vec3::from(p1), r, r, 28)
-    };
-    let taper = |p0: [f32; 3], r0: f32, p1: [f32; 3], r1: f32| {
-        Mesh::capped_cylinder(Vec3::from(p0), Vec3::from(p1), r0, r1, 28)
-    };
-    [
-        // Base: foot casting + pedestal up to the axis-1 joint.
-        merge(vec![
-            b(-338.0, -255.5, 0.0, 338.0, 255.5, 120.0),
-            taper([0.0, 0.0, 110.0], 240.0, [0.0, 0.0, 390.0], 195.0),
-        ]),
-        // Link 1 (turns about Z): turret + the axis-2 housing at
-        // (175, 0, 495), bridged by a carrier block.
-        merge(vec![
-            cyl([0.0, 0.0, 385.0], [0.0, 0.0, 560.0], 185.0),
-            cyl([175.0, -190.0, 495.0], [175.0, 190.0, 495.0], 140.0),
-            b(-40.0, -165.0, 400.0, 300.0, 165.0, 585.0),
-        ]),
-        // Link 2 (swings about Y at z = 495): its own axis-2 hub, the
-        // tapered lower arm, and the axis-3 hub.
-        merge(vec![
-            cyl([175.0, -155.0, 495.0], [175.0, 155.0, 495.0], 105.0),
-            taper([175.0, 0.0, 495.0], 115.0, [175.0, 0.0, 1590.0], 90.0),
-            cyl([175.0, -135.0, 1590.0], [175.0, 135.0, 1590.0], 95.0),
-        ]),
-        // Link 3 (about Y at z = 1590): elbow housing + riser to the
-        // axis-4 line and the first piece of the tube.
-        merge(vec![
-            cyl([175.0, -150.0, 1590.0], [175.0, 150.0, 1590.0], 110.0),
-            taper([175.0, 0.0, 1590.0], 100.0, [430.0, 0.0, 1765.0], 82.0),
-            cyl([300.0, 0.0, 1765.0], [460.0, 0.0, 1765.0], 86.0),
-        ]),
-        // Link 4 (rolls about X): upper-arm tube + the wrist yoke fork.
-        merge(vec![
-            taper([430.0, 0.0, 1765.0], 84.0, [1350.0, 0.0, 1765.0], 66.0),
-            b(1300.0, -98.0, 1705.0, 1452.0, -58.0, 1825.0),
-            b(1300.0, 58.0, 1705.0, 1452.0, 98.0, 1825.0),
-        ]),
-        // Link 5 (bends about Y at the wrist (1445, 0, 1765)): tilting
-        // drum between the fork arms + stub toward the flange.
-        merge(vec![
-            cyl([1445.0, -56.0, 1765.0], [1445.0, 56.0, 1765.0], 80.0),
-            cyl([1445.0, 0.0, 1765.0], [1552.0, 0.0, 1765.0], 58.0),
-        ]),
-        // Link 6 (turns about X): hub + flange disc, face at x = 1580.
-        merge(vec![
-            cyl([1552.0, 0.0, 1765.0], [1566.0, 0.0, 1765.0], 45.0),
-            cyl([1566.0, 0.0, 1765.0], [1580.0, 0.0, 1765.0], 62.5),
-        ]),
-    ]
-}
-
-/// Spawn an IRB 4600-40/2.55 at `base_pose`: one base object plus six link
-/// children, ready to jog.
+/// Spawn the robot `desc` at `base_pose`: one base object named
+/// `desc.object_name` plus six link children `<object_name>_link1` to
+/// `_link6`, drawn with the description's approximate shells
+/// ([`robots::shells`]), at the zero pose, ready to jog.
 ///
 /// # Errors
 /// [`SceneError`] if an object could not be added (practically unreachable:
 /// all meshes are added first).
-pub fn spawn_irb4600(station: &mut Station, base_pose: Pose) -> Result<RobotInstance, SceneError> {
-    let model = RobotModel::irb4600_40_255();
-    let mut shells = link_shells().into_iter();
-    // `link_shells` always yields 7 meshes; the fallback is unreachable.
+pub fn spawn_robot(
+    station: &mut Station,
+    desc: &'static RobotDescription,
+    base_pose: Pose,
+) -> Result<RobotInstance, SceneError> {
+    let model = RobotModel::from_description(desc);
+    let mut shells = robots::shells(desc).into_iter();
+    // `shells` always yields 7 meshes; the fallback is unreachable.
     let mut next_mesh = |st: &mut Station| {
         let mesh = shells
             .next()
@@ -269,7 +217,12 @@ pub fn spawn_irb4600(station: &mut Station, base_pose: Pose) -> Result<RobotInst
         st.add_mesh(mesh)
     };
     let base_mesh = next_mesh(station);
-    let base = station.add_object("IRB4600", ObjectKind::Robot, base_pose, Some(base_mesh))?;
+    let base = station.add_object(
+        desc.object_name,
+        ObjectKind::Robot,
+        base_pose,
+        Some(base_mesh),
+    )?;
     if let Some(obj) = station.object_mut(base) {
         obj.display.color = GRAPHITE;
     }
@@ -277,7 +230,7 @@ pub fn spawn_irb4600(station: &mut Station, base_pose: Pose) -> Result<RobotInst
     for (i, link) in links.iter_mut().enumerate() {
         let mesh = next_mesh(station);
         let id = station.add_object(
-            format!("IRB4600_link{}", i + 1),
+            format!("{}_link{}", desc.object_name, i + 1),
             ObjectKind::RobotLink,
             Pose::IDENTITY,
             Some(mesh),
@@ -289,6 +242,7 @@ pub fn spawn_irb4600(station: &mut Station, base_pose: Pose) -> Result<RobotInst
         *link = id;
     }
     let instance = RobotInstance {
+        description: desc,
         model,
         base,
         links,
@@ -300,7 +254,22 @@ pub fn spawn_irb4600(station: &mut Station, base_pose: Pose) -> Result<RobotInst
     Ok(instance)
 }
 
+/// Spawn an IRB 4600-40/2.55 at `base_pose` ([`spawn_robot`] with the
+/// catalog's default robot).
+///
+/// # Errors
+/// As [`spawn_robot`].
+pub fn spawn_irb4600(station: &mut Station, base_pose: Pose) -> Result<RobotInstance, SceneError> {
+    spawn_robot(station, &robots::IRB4600_40_255, base_pose)
+}
+
 impl RobotInstance {
+    /// The description's home position (rad), axes 1 to 6.
+    #[must_use]
+    pub fn home(&self) -> [f64; 6] {
+        self.description.home_deg.map(f64::to_radians)
+    }
+
     /// Write the FK link transforms into the link objects' local poses.
     pub fn sync_links(&self, station: &mut Station) {
         let t = fk::link_transforms(&self.model, &self.joints);
@@ -464,6 +433,65 @@ mod tests {
         }
         let f = robot.flange_world(&s).unwrap();
         assert!((f.translation - DVec3::new(1580.0, 0.0, 1765.0)).length() < 1e-9);
+    }
+
+    #[test]
+    fn spawn_every_catalog_model() {
+        for desc in robots::catalog() {
+            let mut s = Station::new();
+            let mut robot = spawn_robot(&mut s, desc, Pose::IDENTITY).unwrap();
+            assert_eq!(robot.description.id, desc.id);
+            assert_eq!(robot.model, RobotModel::from_description(desc));
+            // Seven objects: the base and its six links, named after the
+            // description.
+            assert_eq!(s.objects().len(), 7, "{}", desc.id);
+            let base = s.object(robot.base).unwrap();
+            assert_eq!(base.name, desc.object_name);
+            assert_eq!(base.kind, ObjectKind::Robot);
+            for (i, link) in robot.links.iter().enumerate() {
+                let obj = s.object(*link).unwrap();
+                assert_eq!(obj.name, format!("{}_link{}", desc.object_name, i + 1));
+                assert_eq!(obj.kind, ObjectKind::RobotLink);
+                assert_eq!(obj.parent, Some(robot.base));
+            }
+            // The flange at the zero pose is the model's.
+            let f = robot.flange_world(&s).unwrap();
+            assert!(
+                (f.translation - robot.model.flange_zero.translation).length() < 1e-9,
+                "{}: {:?}",
+                desc.id,
+                f.translation
+            );
+            // The shells are the description's: the base shell's bounds
+            // are those of the generated base shell.
+            let mesh = s.mesh(base.mesh.unwrap()).unwrap();
+            assert_eq!(
+                mesh.bounds(),
+                robots::shells(desc)[0].bounds(),
+                "{}",
+                desc.id
+            );
+            // Joints clamp to this model's own ranges.
+            robot.set_joints(&mut s, [10.0; 6]);
+            for (i, axis) in desc.axes.iter().enumerate() {
+                assert!(
+                    (robot.joints[i] - axis.max_deg.to_radians()).abs() < 1e-12,
+                    "{} axis {}",
+                    desc.id,
+                    i + 1
+                );
+            }
+            robot.set_joints(&mut s, [-10.0; 6]);
+            for (i, axis) in desc.axes.iter().enumerate() {
+                assert!(
+                    (robot.joints[i] - axis.min_deg.to_radians()).abs() < 1e-12,
+                    "{} axis {}",
+                    desc.id,
+                    i + 1
+                );
+            }
+            assert_eq!(robot.home(), desc.home_deg.map(f64::to_radians));
+        }
     }
 
     #[test]

@@ -3532,3 +3532,157 @@ fn sc_m7_12_tree_ranges_bulk_properties_move_preview_conf_ghosts_and_runs() {
         TraceMode::UntilCleared
     );
 }
+
+#[test]
+fn sc_m2_21_a_station_with_an_irb_1200_from_the_catalog() {
+    use glam::DVec3;
+    use openstation_app::api::{self, ApiError, Call, Ctx, Outcome};
+    use openstation_app::jsonio::{self, Json};
+
+    let engine = |app: &mut AppAutomation, line: &str| -> Result<Outcome, ApiError> {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap())
+    };
+    let ok = |app: &mut AppAutomation, line: &str| -> Outcome {
+        engine(app, line).unwrap_or_else(|e| panic!("{line}: {}", e.message))
+    };
+    let current = |out: &Outcome| -> Vec<String> {
+        out.rows
+            .iter()
+            .filter(|r| r.ends_with(", current"))
+            .cloned()
+            .collect()
+    };
+
+    // GIVEN a fresh app (no station robot, no user settings).
+    let mut app = AppAutomation::default();
+
+    // WHEN the engine lists the robot models, THEN six rows come back and
+    // the IRB 1200-7/0.7 row names its specification and its approximate
+    // shape.
+    let models = ok(&mut app, "robot.models");
+    assert_eq!(models.rows.len(), 6, "{:?}", models.rows);
+    let row = models
+        .rows
+        .iter()
+        .find(|r| r.starts_with("irb1200-7-0.7: "))
+        .unwrap();
+    assert!(row.contains("ABB IRB 1200-7/0.7"), "{row}");
+    assert!(row.contains("3HAC046982-001 rev V"), "{row}");
+    assert!(row.contains("approximate"), "{row}");
+
+    // WHEN a new station is made with the IRB 1200 and a table, THEN the
+    // robot, its six links and the table are entities, the robot stands at
+    // the world origin and its flange is at (433, 0, 791.1) (a1 + d4 + d6,
+    // d1 + a2 + a3; PS IRB 1200 p. 23), and its row is now current.
+    let out = ok(
+        &mut app,
+        "station.new name=PickCell robot=irb1200-7-0.7 table=true",
+    );
+    assert_eq!(
+        out.message,
+        "new station PickCell with an ABB IRB 1200-7/0.7"
+    );
+    let names = entity_names(&app);
+    for name in [
+        "IRB1200",
+        "IRB1200_link1",
+        "IRB1200_link2",
+        "IRB1200_link3",
+        "IRB1200_link4",
+        "IRB1200_link5",
+        "IRB1200_link6",
+        "Table",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.starts_with("IRB4600")), "{names:?}");
+    assert_eq!(world_translation(&app, "IRB1200"), [0.0; 3]);
+    let robot = app.state.robot.as_ref().unwrap();
+    let flange = robot.flange_world(&app.state.station).unwrap();
+    assert!(
+        (flange.translation - DVec3::new(433.0, 0.0, 791.1)).length() < 1e-9,
+        "{:?}",
+        flange.translation
+    );
+    let models = ok(&mut app, "robot.models");
+    assert_eq!(current(&models).len(), 1, "{:?}", models.rows);
+    assert!(current(&models)[0].starts_with("irb1200-7-0.7: "));
+
+    // WHEN the axes go to the table's Pos3 (axis 2 +90, axis 3 -83), THEN
+    // the wrist centre (82 mm behind the flange along the flange's Z) is at
+    // X 703, Z 398 (PS IRB 1200 p. 57, the table rounds to 1 mm and the
+    // stretched axis-3 angle to 1 degree).
+    ok(&mut app, "robot.joints deg=0,90,-83,0,30,0");
+    let robot = app.state.robot.as_ref().unwrap();
+    let flange = robot.flange_world(&app.state.station).unwrap();
+    let wrist = flange.translation - flange.rotation * DVec3::new(0.0, 0.0, 82.0);
+    assert!((wrist.x - 703.0).abs() <= 1.5, "{wrist:?}");
+    assert!(wrist.y.abs() < 1e-9, "{wrist:?}");
+    assert!((wrist.z - 398.0).abs() <= 1.5, "{wrist:?}");
+
+    // WHEN axes beyond this robot's ranges are asked for, THEN they stop at
+    // its limits: axis 2 at +135, axis 4 at +270 (PS IRB 1200 p. 56).
+    ok(&mut app, "robot.joints deg=0,140,0,300,0,0");
+    let joints = joints_deg(&app, "IRB1200");
+    let want = [0.0, 135.0, 0.0, 270.0, 0.0, 0.0];
+    for (got, want) in joints.iter().zip(want) {
+        assert!((got - want).abs() < 1e-9, "{joints:?}");
+    }
+
+    // WHEN the station is saved and opened again, THEN the file is at the
+    // robot-model version and names the robot by its id, and the robot
+    // comes back with its name and axes.
+    let dir = scratch("sc-m2-21");
+    let path = dir.join("PickCell.ostation");
+    ok(&mut app, &format!("save path=\"{}\"", path.display()));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let doc = jsonio::parse(&text).unwrap();
+    assert_eq!(
+        doc.get("version").and_then(Json::num),
+        Some(archive::V_ROBOT_MODEL)
+    );
+    assert_eq!(
+        doc.get("robot")
+            .and_then(|r| r.get("model"))
+            .and_then(Json::str),
+        Some("irb1200-7-0.7")
+    );
+    let mut reopened = AppAutomation::default();
+    reopened.load_station(&path).unwrap();
+    assert!(entity_names(&reopened).iter().any(|n| n == "IRB1200"));
+    assert_eq!(
+        reopened.state.robot.as_ref().unwrap().description.id,
+        "irb1200-7-0.7"
+    );
+    let again = joints_deg(&reopened, "IRB1200");
+    for (a, b) in again.iter().zip(&joints) {
+        assert!((a - b).abs() < 1e-9, "{again:?} vs {joints:?}");
+    }
+
+    // WHEN a copy naming a robot this build does not carry is opened, THEN
+    // it is refused with the unknown-model sentence and the open station
+    // stays.
+    let bad = dir.join("Unknown.ostation");
+    std::fs::write(
+        &bad,
+        text.replace("\"model\":\"irb1200-7-0.7\"", "\"model\":\"irb9999\""),
+    )
+    .unwrap();
+    let names_before = entity_names(&reopened);
+    let err = reopened.load_station(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("robot model 'irb9999' is not one this build carries"),
+        "{err}"
+    );
+    assert!(err.contains("irb1200-7-0.7"), "{err}");
+    assert_eq!(entity_names(&reopened), names_before);
+    assert_eq!(
+        reopened.state.robot.as_ref().unwrap().description.id,
+        "irb1200-7-0.7"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

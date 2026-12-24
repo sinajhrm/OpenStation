@@ -11,6 +11,7 @@ use crate::robot;
 use crate::state::AppState;
 use glam::{DQuat, DVec3};
 use station_model::mesh::Mesh;
+use station_model::robots::{self, RobotDescription};
 use station_model::scene::{ObjectId, ObjectKind, Pose, Rgba};
 use station_model::shapes::ShapeSpec;
 
@@ -80,27 +81,33 @@ impl AppState {
     }
 }
 
-/// A robot the New station dialog offers: only models whose kinematics
-/// and limits this build carries from the manufacturer's data
-/// (`kine::RobotModel`, docs/references.md). No other model is listed
-/// until its data is verified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RobotChoice {
-    /// ABB IRB 4600-40/2.55 (`RobotModel::irb4600_40_255`).
-    Irb4600_40_255,
+/// The robots the New station dialog and `station.new` offer: the
+/// catalog (`station_model::robots`), only models whose kinematics and
+/// limits this build carries from the manufacturer's product
+/// specifications (docs/references.md). No other model is listed until its
+/// data is verified.
+#[must_use]
+pub fn robot_choices() -> &'static [RobotDescription] {
+    robots::catalog()
 }
 
-impl RobotChoice {
-    /// Every model offered.
-    pub const ALL: [Self; 1] = [Self::Irb4600_40_255];
+/// How a robot is named in the windows: maker and designation, for
+/// example `ABB IRB 1200-7/0.7`.
+#[must_use]
+pub fn robot_name(desc: &RobotDescription) -> String {
+    format!("{} {}", desc.maker, desc.name)
+}
 
-    /// The name shown.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Irb4600_40_255 => "ABB IRB 4600-40/2.55",
-        }
-    }
+/// A robot as the New station dialog lists it: its name, payload and
+/// reach, for example `ABB IRB 1200-7/0.7 (7 kg, 0.7 m)`.
+#[must_use]
+pub fn robot_label(desc: &RobotDescription) -> String {
+    format!(
+        "{} ({} kg, {} m)",
+        robot_name(desc),
+        desc.payload_kg,
+        desc.reach_m
+    )
 }
 
 /// What File ▸ New station asks for.
@@ -108,8 +115,8 @@ impl RobotChoice {
 pub struct NewStation {
     /// The station's name.
     pub name: String,
-    /// The robot.
-    pub robot: RobotChoice,
+    /// The robot, from the catalog ([`robot_choices`]).
+    pub robot: &'static RobotDescription,
     /// The RobotWare release programs are checked against.
     pub robotware: String,
     /// Where the robot's base stands (world, mm).
@@ -124,7 +131,7 @@ impl Default for NewStation {
     fn default() -> Self {
         Self {
             name: "Station_1".to_owned(),
-            robot: RobotChoice::Irb4600_40_255,
+            robot: &robots::IRB4600_40_255,
             robotware: "6.10.01".to_owned(),
             base: DVec3::ZERO,
             // An empty station: parts are made or imported next.
@@ -134,9 +141,41 @@ impl Default for NewStation {
     }
 }
 
-/// Where the optional table goes, relative to the robot base: 1.6 m in
-/// front (+X), 800 × 600 mm, top 720 mm up (the demo station's table).
-const TABLE_AT: DVec3 = DVec3::new(1600.0, 0.0, 720.0);
+/// Where New station's optional table goes for a robot: a box standing on
+/// the floor in front of the robot (+X).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableLayout {
+    /// The centre of the table's top, relative to the robot base (mm).
+    pub centre_top: DVec3,
+    /// The top's size along X and Y (mm).
+    pub size_xy: (f64, f64),
+}
+
+/// The table New station places in front of `desc`, sized and placed so
+/// the robot reaches its top with the default tool pointing down.
+///
+/// The IRB 4600 family keeps the demo station's table: 1.6 m in front,
+/// 800 × 600 mm, top 720 mm up. The IRB 1200 family's table is smaller
+/// and closer: centre 400 mm in front, 300 × 400 mm, top 250 mm up (its
+/// front edge at x = 250 clears the base, which ends 105 mm in front of
+/// axis 1, and its top is below the 399.1 mm shoulder).
+// ASSUMPTION: the table layout per family is OpenStation's choice, not ABB
+// data (docs/decisions.md); `new_station_table_is_reachable_for_every_model`
+// proves the robot reaches it.
+#[must_use]
+pub fn table_layout(desc: &RobotDescription) -> TableLayout {
+    if desc.family == robots::IRB1200_7_07.family {
+        TableLayout {
+            centre_top: DVec3::new(400.0, 0.0, 250.0),
+            size_xy: (300.0, 400.0),
+        }
+    } else {
+        TableLayout {
+            centre_top: DVec3::new(1600.0, 0.0, 720.0),
+            size_xy: (800.0, 600.0),
+        }
+    }
+}
 
 /// How one world axis lines up in [`AppState::align_object`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,25 +239,24 @@ impl AppState {
         state.station_name = Some(name.to_owned());
         state.program.robotware = spec.robotware.trim().to_owned();
         let base = Pose::from_translation(spec.base);
-        state.robot = match spec.robot {
-            RobotChoice::Irb4600_40_255 => robot::spawn_irb4600(&mut state.station, base)
-                .map_err(|e| e.to_string())
-                .map(Some)?,
-        };
-        if let Some(robot) = state.robot.as_mut() {
-            robot.set_tool(&mut state.station, spec.tool.clone())?;
-        }
+        let mut robot =
+            robot::spawn_robot(&mut state.station, spec.robot, base).map_err(|e| e.to_string())?;
+        robot.set_tool(&mut state.station, spec.tool.clone())?;
+        state.robot = Some(robot);
         if spec.table {
+            let layout = table_layout(spec.robot);
+            let (sx, sy) = layout.size_xy;
+            let top = layout.centre_top.z;
             let mesh = state.station.add_mesh(Mesh::cuboid(
-                glam::Vec3::new(-400.0, -300.0, -720.0),
-                glam::Vec3::new(400.0, 300.0, 0.0),
+                DVec3::new(-sx / 2.0, -sy / 2.0, -top).as_vec3(),
+                DVec3::new(sx / 2.0, sy / 2.0, 0.0).as_vec3(),
             ));
             let id = state
                 .station
                 .add_object(
                     "Table",
                     ObjectKind::Fixture,
-                    Pose::from_translation(spec.base + TABLE_AT),
+                    Pose::from_translation(spec.base + layout.centre_top),
                     Some(mesh),
                 )
                 .map_err(|e| e.to_string())?;
@@ -546,6 +584,91 @@ mod tests {
             ..NewStation::default()
         };
         assert!(AppState::new_station(&unnamed).is_err());
+    }
+
+    #[test]
+    fn robot_choices_are_the_catalog() {
+        let ids: Vec<&str> = robot_choices().iter().map(|d| d.id).collect();
+        let catalog: Vec<&str> = robots::catalog().iter().map(|d| d.id).collect();
+        assert_eq!(ids, catalog);
+        assert_eq!(ids.len(), 6);
+        assert!(ids.contains(&"irb1200-7-0.7") && ids.contains(&"irb4600-40-2.55"));
+        // The default is the robot stations had before the catalog.
+        assert_eq!(NewStation::default().robot.id, robots::DEFAULT_ID);
+        assert_eq!(
+            robot_label(&robots::IRB1200_7_07),
+            "ABB IRB 1200-7/0.7 (7 kg, 0.7 m)"
+        );
+    }
+
+    #[test]
+    fn irb4600_table_is_unchanged() {
+        for desc in robots::catalog().iter().filter(|d| d.family == "IRB 4600") {
+            let layout = table_layout(desc);
+            assert_eq!(
+                layout.centre_top,
+                DVec3::new(1600.0, 0.0, 720.0),
+                "{}",
+                desc.id
+            );
+            assert_eq!(layout.size_xy, (800.0, 600.0), "{}", desc.id);
+        }
+        // The default station's table: x 1200..2000, y -300..300, z 0..720.
+        let state = AppState::new_station(&NewStation {
+            table: true,
+            ..NewStation::default()
+        })
+        .unwrap();
+        let table = state.object_by_name("Table").unwrap();
+        let b = state.station.world_bounds(table).unwrap();
+        assert_eq!(b.min, glam::Vec3::new(1200.0, -300.0, 0.0));
+        assert_eq!(b.max, glam::Vec3::new(2000.0, 300.0, 720.0));
+    }
+
+    #[test]
+    fn new_station_table_is_reachable_for_every_model() {
+        use std::f64::consts::PI;
+        for desc in robots::catalog() {
+            let mut state = AppState::new_station(&NewStation {
+                robot: desc,
+                table: true,
+                ..NewStation::default()
+            })
+            .unwrap();
+            assert_eq!(state.robot.as_ref().unwrap().description.id, desc.id);
+            let table = state.object_by_name("Table").unwrap();
+            let b = state.station.world_bounds(table).unwrap();
+            let top = f64::from(b.max.z);
+            let (x0, x1) = (f64::from(b.min.x), f64::from(b.max.x));
+            let (y0, y1) = (f64::from(b.min.y), f64::from(b.max.y));
+            let centre = DVec3::new((x0 + x1) / 2.0, (y0 + y1) / 2.0, top);
+            let mut points = vec![centre];
+            if desc.family == "IRB 1200" {
+                points.extend([
+                    DVec3::new(x0, y0, top),
+                    DVec3::new(x0, y1, top),
+                    DVec3::new(x1, y0, top),
+                    DVec3::new(x1, y1, top),
+                ]);
+            }
+            for p in points {
+                // The default tool, Z pointing down into the table.
+                let target = Pose {
+                    translation: p,
+                    rotation: DQuat::from_rotation_x(PI),
+                };
+                let robot = state.robot.as_mut().unwrap();
+                let flange = robot.flange_for_target(target);
+                let reached = robot.move_to_flange_world(&mut state.station, &flange);
+                assert!(reached.is_ok(), "{} at {p:?}: {reached:?}", desc.id);
+                let tcp = state.robot.as_ref().unwrap().tcp_world(&state.station);
+                assert!(
+                    (tcp.unwrap().translation - p).length() < 1e-6,
+                    "{} at {p:?}",
+                    desc.id
+                );
+            }
+        }
     }
 
     #[test]

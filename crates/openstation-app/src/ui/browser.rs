@@ -396,6 +396,18 @@ impl OpenStationApp {
                     .weak(),
             );
         }
+        // The robot and its links: which robot of the catalog, and that its
+        // shape is an approximation.
+        if matches!(kind, ObjectKind::Robot | ObjectKind::RobotLink)
+            && let Some(robot) = state.robot.as_ref()
+        {
+            ui.label(crate::modeling::robot_label(robot.description));
+            ui.label(
+                egui::RichText::new(crate::i18n::tw(crate::i18n::WorkText::RobotShapeApprox))
+                    .small()
+                    .weak(),
+            );
+        }
         let mut scale_by: Option<DVec3> = None;
         egui::Grid::new(("props_card", id.0))
             .num_columns(2)

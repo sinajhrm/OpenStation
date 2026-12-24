@@ -7,7 +7,7 @@ use super::shell::fill;
 use super::{BrowserTab, Focus, OpenStationApp, ProgramTab, StationTab, Tool};
 use crate::align::FrameChoice;
 use crate::i18n::{Text, WorkText as W, tr, tw};
-use crate::modeling::{NewStation, RobotChoice};
+use crate::modeling::{NewStation, robot_choices, robot_label, robot_name};
 use crate::program::{self, MoveKind, ProgramRow, StepRef};
 use crate::selection::SelKey;
 use crate::state::AppState;
@@ -19,9 +19,10 @@ use station_model::toolpath::{Lead, LeadKind, Side};
 
 /// The `--demo-work` scenes: the New station window, the Geometry tab,
 /// edges picked with the path previewed, the path made and simulated.
-pub const DEMO_WORK: [&str; 12] = [
-    "optimize", "frame3", "new", "geometry", "edges", "path", "tool", "target", "pattern",
-    "export", "calls", "reach",
+/// `newlist` is the New station window with its robot list open.
+pub const DEMO_WORK: [&str; 13] = [
+    "optimize", "frame3", "new", "newlist", "geometry", "edges", "path", "tool", "target",
+    "pattern", "export", "calls", "reach",
 ];
 
 /// The UI state of the work features (new station, paths, geometry, paths
@@ -38,6 +39,9 @@ pub(super) struct WorkUi {
     pub selected_row: Option<usize>,
     /// The New station window, open when set.
     pub new_station: Option<NewStation>,
+    /// `--demo-work newlist`: hold the window's robot list open for a
+    /// verification screenshot.
+    pub demo_robot_list: bool,
     /// Why the last New station attempt failed.
     pub new_station_error: Option<String>,
     /// The Geometry tab.
@@ -65,8 +69,9 @@ pub(super) struct WorkUi {
 impl OpenStationApp {
     /// Set up a `--demo-work` scene (see [`DEMO_WORK`]).
     pub(super) fn demo_work(&mut self, name: &str) {
-        if name == "new" {
+        if name == "new" || name == "newlist" {
             self.open_new_station();
+            self.work.demo_robot_list = name == "newlist";
             return;
         }
         let spec = NewStation {
@@ -223,10 +228,12 @@ impl OpenStationApp {
             .map(|t| super::programming::ToolFields::load(Some(t)));
         self.work.new_station = Some(spec);
         self.work.new_station_error = None;
+        self.work.demo_robot_list = false;
     }
 
     /// The New station window.
     pub(super) fn new_station_window(&mut self, ctx: &egui::Context) {
+        let demo_list = self.work.demo_robot_list;
         let Some(spec) = self.work.new_station.as_mut() else {
             return;
         };
@@ -247,14 +254,24 @@ impl OpenStationApp {
                         ui.add(egui::TextEdit::singleline(&mut spec.name).desired_width(240.0));
                         ui.end_row();
                         ui.label(tw(W::NewStationRobot));
-                        egui::ComboBox::from_id_salt("new_station_robot")
-                            .selected_text(spec.robot.label())
+                        let combo = egui::ComboBox::from_id_salt("new_station_robot")
+                            .selected_text(robot_label(spec.robot))
                             .width(240.0)
                             .show_ui(ui, |ui| {
-                                for r in RobotChoice::ALL {
-                                    ui.selectable_value(&mut spec.robot, r, r.label());
+                                for r in robot_choices() {
+                                    if ui
+                                        .selectable_label(spec.robot.id == r.id, robot_label(r))
+                                        .clicked()
+                                    {
+                                        spec.robot = r;
+                                    }
                                 }
                             });
+                        if demo_list {
+                            // egui keeps a combo box's list open under its
+                            // button id + "popup"; shown from the next frame.
+                            egui::Popup::open_id(ui.ctx(), combo.response.id.with("popup"));
+                        }
                         ui.end_row();
                         ui.label("");
                         ui.label(
@@ -262,6 +279,9 @@ impl OpenStationApp {
                                 .small()
                                 .weak(),
                         );
+                        ui.end_row();
+                        ui.label("");
+                        ui.label(egui::RichText::new(tw(W::RobotShapeApprox)).small().weak());
                         ui.end_row();
                         ui.label(tw(W::NewStationRobotWare));
                         ui.add(
@@ -332,7 +352,7 @@ impl OpenStationApp {
                     self.browser_tab = BrowserTab::Station;
                     self.status = fill(
                         tw(W::StatusNewStation),
-                        &[&spec.name.trim(), &spec.robot.label()],
+                        &[&spec.name.trim(), &robot_name(spec.robot)],
                     );
                     self.work.new_station = None;
                 }

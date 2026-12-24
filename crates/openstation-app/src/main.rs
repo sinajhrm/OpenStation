@@ -44,9 +44,9 @@
 //!   pointer events before a `--smoke-shot`: the right-click menu on the
 //!   selection, File ▸ Open recent, the hover highlight on another part,
 //!   or right-click ▸ Hide;
-//! - --demo-work <new|geometry|edges|path|calls|reach|…> (dev) sets up a
-//!   scene of the station-building features for a --smoke-shot: the New
-//!   station window, the Geometry tab on a new station with shapes, edges
+//! - --demo-work <new|newlist|geometry|edges|path|calls|reach|…> (dev) sets
+//!   up a scene of the station-building features for a --smoke-shot: the
+//!   New station window (newlist: with its robot list open), the Geometry tab on a new station with shapes, edges
 //!   picked with the path previewed, that path made and simulated, a
 //!   second path to drop it on (calls), or main run with its reach check
 //!   (reach); --demo-menu dragcall drags the next-to-last path onto the

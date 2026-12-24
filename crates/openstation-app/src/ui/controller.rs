@@ -250,6 +250,15 @@ impl OpenStationApp {
             .as_ref()
             .map_or("tool0", |r| r.tool_name())
             .to_owned();
+        // The robot the virtual controller runs: a backup's own (its robot
+        // line when the catalog has no such robot), else the station's.
+        let robot_name = match state.cell.as_ref() {
+            Some(c) => c.robot_label(),
+            None => state
+                .robot
+                .as_ref()
+                .map_or_else(String::new, |r| crate::modeling::robot_name(r.description)),
+        };
         let running = self.playing || self.cell_ui.is_running();
         kit::card(ui, tw(W::VcTitle), |ui| {
             egui::Grid::new("vc_info")
@@ -260,7 +269,7 @@ impl OpenStationApp {
                     ui.strong(&robotware);
                     ui.end_row();
                     ui.label(tw(W::VcRobot));
-                    ui.strong(crate::imported::MODELED_ROBOT);
+                    ui.strong(&robot_name);
                     ui.end_row();
                     ui.label(tw(W::VcTask));
                     ui.strong("T_ROB1");
