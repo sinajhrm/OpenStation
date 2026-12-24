@@ -659,7 +659,7 @@ E2E: **SC-M7-19 "Backup, wipe, restore: the north-star demo runs with a hash-ide
   6. it is restored again to a **different** folder: hash C.
 - THEN:
   - A == B == C;
-  - `sim.expect path=e2e/northstar/<demo>/expected.json` passes on the restored station (all checks, including the golden hash; requested by the north-star brief);
+  - `sim.expect path=e2e/northstar/<demo>/expected.json` passes on the restored station (all checks; requested by the north-star brief). A log's hash is compared only with a hash taken in the same test run, as A, B and C are: no stored hash is met on every system (north-star brief, "Golden files across machines"; lead note L28);
   - final joints and I/O trace are equal;
   - no log line contains the workspace path;
   - the restored station's RAPID equals `rapid/` in the archive;
