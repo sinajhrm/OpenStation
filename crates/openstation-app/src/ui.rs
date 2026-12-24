@@ -22,6 +22,8 @@ use viewport::gizmo::{Handle, Mode, Steps};
 use viewport::snap::SnapMode;
 
 mod aiskills;
+// The assistant's subagents' rows and their scene (M8-5b1).
+mod aiagents;
 mod aiwin;
 mod align;
 mod assistant;
@@ -1007,6 +1009,10 @@ impl OpenStationApp {
             // The assistant loads a skill; Preferences at Skills (M8-5a1).
             Some("aiskills") if app.automation.state.cell.is_none() => {
                 app.skills_demo();
+            }
+            // The assistant asks two subagents at once (M8-5b1).
+            Some("aiagents") if app.automation.state.cell.is_none() => {
+                app.agents_demo();
             }
             Some(m @ ("plate" | "platemenu" | "platealign")) => {
                 app.run_command(&cc.egui_ctx, shell::Command::AddStepPlate);

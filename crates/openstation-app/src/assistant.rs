@@ -42,6 +42,9 @@ pub mod sent_log;
 pub mod extras;
 pub mod frontmatter;
 pub mod skills;
+// Subagents: read-only helpers on trial copies, the shared ledger (M8-5b1).
+pub mod agents;
+pub use agents::{Helper, SharedLedger, run_helper};
 pub use reach::Unreachable;
 pub use session::{CLIENT, Live, MAX_TURNS, Phase, Session, Step, Wake, run_tool_headless};
 
@@ -827,6 +830,21 @@ pub enum Shown {
         /// Tokens after.
         after: u64,
     },
+    /// A subagent's run (M8-5b1): a read-only helper that worked on a copy
+    /// of the station. Saved as `{"agent": kind, "task", "steps",
+    /// "summary", "failed"}`.
+    Agent {
+        /// Its kind (the definition's name).
+        kind: String,
+        /// What it was asked.
+        task: String,
+        /// Its tool calls so far, one short line each.
+        steps: Vec<String>,
+        /// Its answer (empty while it runs).
+        summary: String,
+        /// It failed or was stopped.
+        failed: bool,
+    },
 }
 
 impl Shown {
@@ -867,6 +885,15 @@ impl Shown {
             } => json!({"tool": name, "args": args, "result": result, "failed": failed}),
             Self::Notice(t) => json!({"notice": t}),
             Self::Compacted { before, after } => json!({"compacted": [before, after]}),
+            Self::Agent {
+                kind,
+                task,
+                steps,
+                summary,
+                failed,
+            } => {
+                json!({"agent": kind, "task": task, "steps": steps, "summary": summary, "failed": failed})
+            }
         }
     }
 
@@ -899,6 +926,32 @@ impl Shown {
         }
         if let Some(t) = s("notice") {
             return Some(Self::Notice(t));
+        }
+        if let Some(kind) = s("agent") {
+            let summary = s("summary").unwrap_or_default();
+            let failed = v.get("failed").and_then(Value::as_bool).unwrap_or(false);
+            // A row kept while its subagent still ran: subagents are not
+            // kept, so it never finishes (not shown as working forever).
+            let unfinished = summary.is_empty() && !failed;
+            return Some(Self::Agent {
+                kind,
+                task: s("task").unwrap_or_default(),
+                steps: v
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                summary: if unfinished {
+                    agents::CLOSED.to_owned()
+                } else {
+                    summary
+                },
+                failed: failed || unfinished,
+            });
         }
         let c = v.get("compacted")?.as_array()?;
         Some(Self::Compacted {
@@ -1785,6 +1838,34 @@ impl AiSettings {
         )
     }
 
+    /// The spending ledger every session of this process records into and
+    /// measures its budgets against (M8-5b1): one per ledger file, loaded
+    /// once while any session holds it, so a chat, its subagents and its
+    /// summaries are counted together ([`agents::shared_ledger_at`]). In
+    /// memory: a ledger of its own each time.
+    #[must_use]
+    pub fn shared_ledger(&self) -> agents::SharedLedger {
+        agents::shared_ledger_at(
+            self.where_
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.join("ai-usage.jsonl"))),
+        )
+    }
+
+    /// The user's own subagent definitions (`<profile>/agents`; none in
+    /// memory).
+    #[must_use]
+    pub fn agents_dir(&self) -> Option<PathBuf> {
+        self.profile_dir().map(|d| d.join("agents"))
+    }
+
+    /// Every subagent definition these settings offer: the built-in ones
+    /// and the user's ([`agents::scan`]).
+    #[must_use]
+    pub fn agent_catalog(&self) -> agents::Catalog {
+        agents::scan(self.agents_dir().as_deref())
+    }
+
     /// Where the providers' last reported rate limits are kept
     /// (`ai-limits.json`; none in memory).
     #[must_use]
@@ -2097,6 +2178,17 @@ pub fn summary_request(chat: &Chat, focus: Option<&str>) -> Vec<Message> {
                 if *failed { " (failed)" } else { "" }
             )),
             Shown::Compacted { .. } => s.push_str("(earlier summarized)\n"),
+            Shown::Agent {
+                kind,
+                task,
+                summary,
+                failed,
+                ..
+            } => s.push_str(&format!(
+                "A read-only helper ({kind}) was asked: {task}{}: {}\n",
+                if *failed { " (failed)" } else { "" },
+                short(summary, 1_000)
+            )),
             _ => {}
         }
     }
@@ -2467,6 +2559,9 @@ pub fn ask_headless_with(
     loop {
         match s.poll(true, on_event) {
             Step::Tools(calls) => {
+                // The round's subagents start on copies of the station as
+                // it is now (M8-5b1).
+                s.start_agents(app);
                 for (i, tc) in calls {
                     // A change an allow rule covers runs in Ask as in Auto.
                     let m = allow::call_mode(mode, &ai.allow, s.apply_all(), &tc);
@@ -2602,6 +2697,22 @@ fn markdown_raw(chat: &Chat) -> String {
             Shown::Compacted { before, after } => s.push_str(&format!(
                 "---\n_compacted: about {before} tokens became {after}_\n\n"
             )),
+            Shown::Agent {
+                kind,
+                task,
+                steps,
+                summary,
+                failed,
+            } => {
+                s.push_str(&format!(
+                    "> helper `{kind}`{}: {task}\n",
+                    if *failed { " (failed)" } else { "" }
+                ));
+                for step in steps {
+                    s.push_str(&format!("> - {step}\n"));
+                }
+                s.push_str(&format!("> {}\n\n", summary.replace('\n', "\n> ")));
+            }
         }
     }
     s

@@ -9,15 +9,18 @@
 //! without it answers "there is no tool" for them. They are answered at
 //! once, from the session's skill catalog and the chat's history.
 //!
-//! Now: `skill` and `skill_read` (docs/decisions.md, package M8-5a1).
+//! Now: `skill` and `skill_read` (docs/decisions.md, package M8-5a1), and
+//! `agent` (package M8-5b1), which answers later: the session starts the
+//! subagent and gives its answer when it ends ([`agent_args`]).
 
+use super::agents::AGENT_TOOL;
 use super::skills::{self, Catalog, SKILL_READ_TOOL, SKILL_TOOL};
 use super::{CALL_TOOL, Chat};
 use mcp::{ToolResult, Value};
 
 /// The names of the assistant's extra tools: no engine command may take
 /// one as its tool name.
-pub const EXTRA_TOOLS: [&str; 2] = [SKILL_TOOL, SKILL_READ_TOOL];
+pub const EXTRA_TOOLS: [&str; 3] = [SKILL_TOOL, SKILL_READ_TOOL, AGENT_TOOL];
 
 /// One of the assistant's extra tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +29,8 @@ pub enum Extra {
     Skill,
     /// Read a file of a loaded skill.
     SkillRead,
+    /// Ask a subagent (answered when it ends).
+    Agent,
 }
 
 /// The extra tool a tool name names.
@@ -34,6 +39,19 @@ pub fn route(name: &str) -> Option<Extra> {
     match name {
         SKILL_TOOL => Some(Extra::Skill),
         SKILL_READ_TOOL => Some(Extra::SkillRead),
+        AGENT_TOOL => Some(Extra::Agent),
+        _ => None,
+    }
+}
+
+/// The arguments of a model's `agent` call, directly or through
+/// `call_tool`, when the chat offers the tool (`None`: no such call; a
+/// call whose `call_tool` arguments cannot be read gives an empty object,
+/// which the session refuses in words).
+#[must_use]
+pub fn agent_args(name: &str, input: &Value, chat: &Chat) -> Option<Value> {
+    match routed(name, input, chat)? {
+        (Extra::Agent, args) => Some(args.unwrap_or_else(|_| Value::Object(mcp::Map::new()))),
         _ => None,
     }
 }
@@ -81,6 +99,10 @@ pub fn answer_now(
     round: &[(String, String, ToolResult)],
 ) -> Option<(Extra, ToolResult)> {
     let (extra, args) = routed(name, input, chat)?;
+    // A subagent answers later ([`agent_args`]).
+    if extra == Extra::Agent {
+        return None;
+    }
     let args = match args {
         Ok(a) => a,
         Err(e) => return Some((extra, ToolResult::error(e))),
@@ -90,6 +112,7 @@ pub fn answer_now(
         match extra {
             Extra::Skill => load(&args, chat, catalog, round),
             Extra::SkillRead => read(&args, chat, catalog, round),
+            Extra::Agent => return None,
         },
     ))
 }

@@ -691,6 +691,27 @@ impl Headless {
         self.app.assist.skills.rows.clone()
     }
 
+    /// Start the subagents scene (`--demo-menu aiagents`: in Auto mode the
+    /// assistant asks two subagents in one turn, a scripted provider, no
+    /// network) in the demo station.
+    pub fn start_agents_demo(&mut self) {
+        self.app.agents_demo();
+    }
+
+    /// The open chat's subagent rows as the panel draws them, one line each
+    /// (`Subagent <kind>: <task> | <n> tool calls | <status>`).
+    #[must_use]
+    pub fn agent_rows(&self) -> Vec<String> {
+        self.app.assistant_agent_rows()
+    }
+
+    /// How many of the open chat's subagents run now (their threads; those
+    /// waiting for a place are not counted).
+    #[must_use]
+    pub fn agents_running(&self) -> usize {
+        self.app.assistant_agents_running()
+    }
+
     /// The assistant is still at work and not waiting for the user.
     #[must_use]
     pub fn assistant_settling(&self) -> bool {

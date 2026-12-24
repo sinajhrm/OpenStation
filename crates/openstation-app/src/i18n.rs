@@ -3573,6 +3573,14 @@ work_texts! {
     AiPrefKeyKeeping => "keeping the key in the key store…",
     AiPrefKeyForgetting => "forgetting the key in the key store…",
     KeyStoreCancelled => "{}: cancelled before the key store was asked; nothing changed",
+    // The assistant's subagents (M8-5b1): their rows in the Assistant
+    // panel, `ai.agent.run` in the window.
+    AssistAgentRow => "Subagent {}: {}",
+    AssistAgentRunning => "working on a copy of the station",
+    AssistAgentSteps => "{} tool calls",
+    AssistAgentFailed => "did not finish: {}",
+    AssistAgentTip => "A read-only helper: it worked on a copy of the station and changed nothing. Click to show its tool calls.",
+    AssistAgentStarted => "subagent {} started in the chat (it works on a copy of the station; the chat waits for it, Stop ends it)",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

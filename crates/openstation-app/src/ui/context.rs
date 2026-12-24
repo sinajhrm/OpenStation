@@ -464,7 +464,9 @@ impl OpenStationApp {
 /// (station or backup), a value watched.
 /// `aiskills`: the assistant loads a built-in skill (its tool row in the
 /// panel) and Preferences open at Skills.
-pub const DEMO_MENUS: [&str; 53] = [
+/// `aiagents`: in Auto mode the assistant asks two subagents in one turn;
+/// both rows work at once and each answers.
+pub const DEMO_MENUS: [&str; 54] = [
     "context",
     "recent",
     "hover",
@@ -518,6 +520,7 @@ pub const DEMO_MENUS: [&str; 53] = [
     "viewref",
     "controller",
     "aiskills",
+    "aiagents",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays

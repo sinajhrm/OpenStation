@@ -2409,6 +2409,32 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::skillcmds::folder,
     },
+    // ---- The assistant's subagents (M8-5b1): `super::agentcmds`
+    Spec {
+        name: "ai.agent.list",
+        summary: "The assistant's subagents (read-only helpers): built in and yours, each with its tools, with what could not be read",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::agentcmds::list,
+    },
+    Spec {
+        name: "ai.agent.run",
+        summary: "Ask a subagent: it works on a copy of the station in Plan mode, changes nothing and answers (the window: in the open chat, which waits for it; otherwise here)",
+        params: &[
+            req("kind", Kind::Text, "the subagent (ai.agent.list)"),
+            req("task", Kind::Text, "what it should find out, whole"),
+            opt(
+                "provider",
+                Kind::Text,
+                "the provider it asks (the default one; the window: the open chat's)",
+            ),
+        ],
+        edits: false,
+        // It spends money: the user's own setting, never reading.
+        kind: CmdKind::Setting,
+        run: super::agentcmds::run,
+    },
     // ---- Collisions (M3): `super::collisioncmds`
     Spec {
         name: "collision.check",

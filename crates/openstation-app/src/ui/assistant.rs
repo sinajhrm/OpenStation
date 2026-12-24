@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 /// Commands the window runs itself (an open chat is here). A documented
 /// name stands beside its older one ([`crate::api::DOCUMENTED_NAMES`]).
-pub(super) const WINDOW_COMMANDS: [&str; 18] = [
+pub(super) const WINDOW_COMMANDS: [&str; 19] = [
     "ai.ask",
     "ai.chat.new",
     "ai.new",
@@ -51,6 +51,8 @@ pub(super) const WINDOW_COMMANDS: [&str; 18] = [
     "ai.sent",
     "ai.context",
     "ai.skill.use",
+    // M8-5b1: a subagent in the open chat.
+    "ai.agent.run",
 ];
 
 /// The window's commands that would reach a provider: refused while "Use
@@ -748,6 +750,10 @@ impl OpenStationApp {
                     &[&name, &s.provider.id],
                 )))
             }
+            // A subagent in the open chat (a new one when none is
+            // open): its row in the panel shows its steps and its answer
+            // (M8-5b1). It works on its own thread, never this one.
+            "ai.agent.run" => self.assist_agent_run(call),
             "ai.provider.test" | "ai.test" => {
                 let p = self
                     .settings
@@ -796,10 +802,14 @@ impl OpenStationApp {
     /// The assistant is still at work and not waiting for the user (a
     /// verification picture waits for it).
     pub(super) fn assistant_settling(&self) -> bool {
-        self.assist.session.as_ref().is_some_and(|s| match s.phase {
-            Phase::Answering | Phase::Compacting => true,
-            Phase::Tools => self.ai_cards_waiting() == 0,
-            Phase::Idle | Phase::Budget(_) => false,
+        self.assist.session.as_ref().is_some_and(|s| {
+            // Subagents still at work (M8-5b1).
+            s.agents_busy()
+                || match s.phase {
+                    Phase::Answering | Phase::Compacting => true,
+                    Phase::Tools => self.ai_cards_waiting() == 0,
+                    Phase::Idle | Phase::Budget(_) => false,
+                }
         })
     }
 
@@ -958,6 +968,11 @@ impl OpenStationApp {
         }
         match step {
             Step::Tools(calls) => {
+                // The round's subagents start on copies of the station as
+                // it is now, on threads of their own (M8-5b1).
+                if let Some(s) = self.assist.session.as_mut() {
+                    s.start_agents(&self.automation);
+                }
                 for (i, tc) in calls {
                     // Ask, unless "Apply all in this chat" or an allow rule
                     // covers the change (M8-2a7).
@@ -1644,6 +1659,24 @@ impl OpenStationApp {
                     })
                     .response
                 }
+                // A subagent's collapsible row (M8-5b1).
+                Shown::Agent {
+                    kind,
+                    task,
+                    steps,
+                    summary,
+                    failed,
+                } => super::aiagents::agent_row(
+                    ui,
+                    i,
+                    &super::aiagents::AgentRow {
+                        kind,
+                        task,
+                        steps,
+                        summary,
+                        failed: *failed,
+                    },
+                ),
             };
             if left_out {
                 ui.label(egui::RichText::new(tw(W::AssistLeftOut)).small().weak());
@@ -1997,7 +2030,8 @@ impl OpenStationApp {
             return;
         };
         let now = ai_core::usage::now();
-        let ledger = s.ledger();
+        let ledger_held = s.ledger();
+        let ledger = &*ledger_held;
         let chat = s.chat.id.as_str();
         // The provider that serves the next request (a fallback the chat
         // stays on, else its own).
@@ -2022,6 +2056,9 @@ impl OpenStationApp {
                 }
             },
         };
+        // Let go of the shared ledger before the budget is read again below
+        // (a lock is taken once at a time).
+        drop(ledger_held);
         let this_chat = if s.chat.cost == 0.0 && s.chat.usage.total() > 0 {
             fill(tw(W::AssistTokens), &[&short_tokens(s.chat.usage.total())])
         } else {
@@ -2043,10 +2080,17 @@ impl OpenStationApp {
 
     /// The spending the budget bars measure: the open chat's (up to
     /// date), else the ledger on disk read again every few seconds.
-    fn prefs_ledger(&mut self) -> &ai_core::usage::Ledger {
+    fn with_prefs_ledger<R>(&mut self, f: impl FnOnce(&ai_core::usage::Ledger) -> R) -> R {
+        // The open chat's is the process's shared ledger (M8-5b1): held
+        // only while `f` reads it.
         if let Some(s) = self.assist.session.as_ref() {
-            return s.ledger();
+            return f(&s.ledger());
         }
+        f(self.prefs_ledger())
+    }
+
+    /// The ledger on disk, read again every few seconds (no chat open).
+    fn prefs_ledger(&mut self) -> &ai_core::usage::Ledger {
         if self
             .assist
             .prefs_ledger
@@ -2182,7 +2226,7 @@ impl OpenStationApp {
             .map(|s| s.chat.id.clone())
             .unwrap_or_default();
         let now = ai_core::usage::now();
-        let gauges = b.gauges(self.prefs_ledger(), &chat, scope.as_deref(), now);
+        let gauges = self.with_prefs_ledger(|l| b.gauges(l, &chat, scope.as_deref(), now));
         if gauges.is_empty() {
             ui.label(egui::RichText::new(tw(W::AiPrefBudgetNone)).small().weak());
         }
@@ -3125,6 +3169,85 @@ fn meta_line(ui: &mut egui::Ui, m: &assistant::TurnMeta) {
         .on_hover_text(tip.join("\n"));
 }
 
+// ---- Subagents in the window (M8-5b1) ---------------------------------------
+
+impl OpenStationApp {
+    /// `ai.agent.run` in the window: the subagent joins the open chat (a new
+    /// chat when none is open) and runs on a copy of the station, on a
+    /// thread of its own; its row in the panel shows its steps and answer.
+    /// The chat waits for it: a new message is refused until it ends (the
+    /// chat counts as busy), and Stop ends it.
+    fn assist_agent_run(&mut self, call: &Call) -> Result<Outcome, ApiError> {
+        if !self.settings.ai_enabled() {
+            return Err(ApiError::new(tw(W::AiOff)));
+        }
+        let kind = call
+            .get("kind")
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| ApiError::new("ai.agent.run needs kind=…"))?
+            .to_owned();
+        let task = call
+            .get("task")
+            .ok_or_else(|| ApiError::new("ai.agent.run needs task=…"))?
+            .to_owned();
+        let want = call.get("provider").map(str::to_owned);
+        let fresh = self.assist.session.as_ref().is_none_or(|s| {
+            want.as_deref()
+                .is_some_and(|w| !s.provider.id.eq_ignore_ascii_case(w))
+        });
+        if fresh {
+            self.assist_new(want.as_deref())?;
+        }
+        self.focus_dock_panel(super::dock::DockPanel::Assistant);
+        let Some(s) = self.assist.session.as_mut() else {
+            return Err(ApiError::new(tw(W::AssistNoProviderCmd)));
+        };
+        s.retune(&self.settings.ai);
+        s.run_agent(&self.automation, &kind, &task)
+            .map_err(ApiError::new)?;
+        Ok(Outcome::say(fill(tw(W::AssistAgentStarted), &[&kind])))
+    }
+
+    /// How many of the open chat's subagents run now (the window test).
+    pub(super) fn assistant_agents_running(&self) -> usize {
+        self.assist
+            .session
+            .as_ref()
+            .map_or(0, assistant::Session::agents_running)
+    }
+
+    /// The open chat's subagent rows, one line each (the window test).
+    pub(super) fn assistant_agent_rows(&self) -> Vec<String> {
+        let Some(s) = self.assist.session.as_ref() else {
+            return Vec::new();
+        };
+        s.chat
+            .transcript
+            .iter()
+            .filter_map(|x| match x {
+                Shown::Agent {
+                    kind,
+                    task,
+                    steps,
+                    summary,
+                    failed,
+                } => Some(
+                    super::aiagents::AgentRow {
+                        kind,
+                        task,
+                        steps,
+                        summary,
+                        failed: *failed,
+                    }
+                    .line(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// What a transcript entry says (Copy, Pin).
 fn shown_text(s: &Shown) -> String {
     match s {
@@ -3134,6 +3257,13 @@ fn shown_text(s: &Shown) -> String {
             name, args, result, ..
         } => format!("{name} {args}: {result}"),
         Shown::Compacted { before, after } => format!("compacted {before} -> {after}"),
+        // A subagent's row (M8-5b1).
+        Shown::Agent {
+            kind,
+            task,
+            summary,
+            ..
+        } => format!("{kind}: {task}\n{summary}"),
     }
 }
 

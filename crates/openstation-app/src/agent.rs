@@ -115,6 +115,32 @@ pub fn is_reading(spec: &Spec) -> bool {
     spec.kind == CmdKind::Read && !hidden(spec.name)
 }
 
+/// The two commands that run the virtual controller without changing the
+/// station, which a read-only helper may run besides the reading ones
+/// ([`helper_may_run`]).
+pub const HELPER_RUNS: [&str; 2] = ["simulate", "reach.check"];
+
+/// A command a read-only helper (a subagent of the built-in assistant,
+/// working on a trial copy of the station in Plan mode) may run: every
+/// reading command ([`is_reading`]) and, by name, the two that run the
+/// virtual controller on the copy and change nothing of the user's
+/// ([`HELPER_RUNS`]: `simulate`, and `reach.check`, whose `apply=true` only
+/// proposes in Plan). A call that names a file ([`names_files`]) is refused
+/// all the same: a read-only run writes no file. `is_reading` itself stays
+/// the kind's rule (docs/decisions.md, package M8-5b1).
+#[must_use]
+pub fn helper_may_run(spec: &Spec) -> bool {
+    is_reading(spec) || HELPER_RUNS.contains(&spec.name)
+}
+
+/// A tool call's arguments name a file ([`names_files`]), read as the tool
+/// layer reads them (argument names in any case). Arguments the tool layer
+/// would refuse name none: such a call is refused there.
+#[must_use]
+pub fn args_name_files(spec: &Spec, args: &Map<String, Value>) -> bool {
+    to_call(spec, args).is_ok_and(|c| names_files(spec, &c))
+}
+
 /// A command whose change is tried on a copy first ([`CmdKind::Edit`]):
 /// what it would change is known before the user's mode decides, and it is
 /// what a change card shows.
@@ -1768,6 +1794,72 @@ mod tests {
             let n = call(&mut app, &plan, &tc(&tool_name(s.name), json!({})));
             assert!(matches!(n, Next::Run { .. }), "{}: {n:?}", s.name);
         }
+    }
+
+    /// The read-only rule of M8 stage 5's helpers (subagents): every
+    /// reading command, and by name `simulate` and `reach.check`, which run
+    /// the virtual controller on a trial copy; never a command that writes
+    /// a file, a setting, the view or the station.
+    #[test]
+    fn is_reading_matches_the_known_lists() {
+        for name in [
+            "overview",
+            "find",
+            "describe",
+            "program.check",
+            "rapid.read",
+            "measure.list",
+        ] {
+            assert!(is_reading(spec(name)), "{name}");
+            assert!(helper_may_run(spec(name)), "{name}");
+        }
+        // `simulate` and `reach.check` are not reading (they run the virtual
+        // controller; `reach.check apply=true` changes the station), but a
+        // helper may run them on its copy.
+        for name in HELPER_RUNS {
+            assert!(!is_reading(spec(name)), "{name}");
+            assert!(helper_may_run(spec(name)), "{name}");
+        }
+        let mut never = vec![
+            "save",
+            "export.program",
+            "export.backup",
+            "measure.export",
+            "ai.usage",
+            "settings.trace",
+            "view.lines",
+            "frame.work",
+            "open",
+            "align",
+        ];
+        // The commands of later packages, each when it exists.
+        for later in [
+            "controller.start",
+            "collision.live",
+            "display.global",
+            "snap.mode",
+        ] {
+            if api::specs().iter().any(|s| s.name == later) {
+                never.push(later);
+            }
+        }
+        for name in never {
+            assert!(!is_reading(spec(name)), "{name}");
+            assert!(!helper_may_run(spec(name)), "{name}");
+        }
+        // Nothing hidden from AI clients, whatever its kind.
+        for s in api::specs().iter().filter(|s| helper_may_run(s)) {
+            assert!(spec_of(&tool_name(s.name)).is_some(), "{}", s.name);
+            assert!(!always_asks(s), "{}", s.name);
+        }
+        // A call that names a file is refused to a helper by its runner:
+        // the rule that sees it is `names_files`.
+        let sim = spec("simulate");
+        assert!(names_files(
+            sim,
+            &Call::new("simulate").with("log", "x.txt")
+        ));
+        assert!(!names_files(sim, &Call::new("simulate")));
     }
 
     #[test]

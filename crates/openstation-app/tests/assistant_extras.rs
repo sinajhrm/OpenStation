@@ -520,3 +520,979 @@ fn sc_m8_05_slash_uses_a_skill_with_no_chat_open() {
     );
     assert!(text.contains("ARGUMENTS: Path_10"), "{text}");
 }
+
+// ---- Subagents (M8-5b1) -----------------------------------------------------
+//
+// E2E SC-M8-07, the subagents part: read-only helpers on copies of the
+// station, their spending in the one shared ledger under the chat that
+// asked, several at once, the chat's Stop ending them.
+
+/// An Anthropic turn with several tool calls (the documented event shapes).
+fn turn_calls(calls: &[(&str, &str, Value)]) -> String {
+    let mut s = String::from(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":1}}}\n\n",
+    );
+    for (i, (id, name, input)) in calls.iter().enumerate() {
+        s.push_str(&format!("event: content_block_start\ndata: {}\n\n", json!({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}})));
+        s.push_str(&format!("event: content_block_delta\ndata: {}\n\n", json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}})));
+        s.push_str(&format!(
+            "event: content_block_stop\ndata: {}\n\n",
+            json!({"type": "content_block_stop", "index": i})
+        ));
+    }
+    s.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":40}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+    s
+}
+
+/// One request a [`Router`] answered: whose (a subagent's marker, or
+/// `main`), when it began and ended, and its body.
+#[derive(Clone)]
+struct Served {
+    who: String,
+    start: std::time::Instant,
+    end: std::time::Instant,
+    body: Value,
+}
+
+/// A scripted provider for a chat and its subagents: a subagent's request
+/// (its system prompt says it is one) holding a marker gets that marker's
+/// next answer after `delay`; every other request the chat's next answer.
+/// A delay ends early when the request is cancelled.
+struct Router {
+    main: Mutex<Vec<String>>,
+    helpers: Mutex<Vec<(String, Vec<String>)>>,
+    delay: std::time::Duration,
+    served: Mutex<Vec<Served>>,
+    cancelled: AtomicBool,
+}
+
+impl Router {
+    fn new(main: Vec<String>, helpers: Vec<(&str, Vec<String>)>, delay_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            main: Mutex::new(main),
+            helpers: Mutex::new(
+                helpers
+                    .into_iter()
+                    .map(|(m, a)| (m.to_owned(), a))
+                    .collect(),
+            ),
+            delay: std::time::Duration::from_millis(delay_ms),
+            served: Mutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
+        })
+    }
+
+    fn served(&self) -> Vec<Served> {
+        self.served.lock().unwrap().clone()
+    }
+
+    fn of(&self, who: &str) -> Vec<Served> {
+        self.served().into_iter().filter(|s| s.who == who).collect()
+    }
+}
+
+impl Transport for Router {
+    fn send(
+        &self,
+        req: &HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        cancel: &AtomicBool,
+    ) -> Result<HttpHead, HttpError> {
+        use std::sync::atomic::Ordering;
+        let start = std::time::Instant::now();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let text = String::from_utf8_lossy(&req.body).into_owned();
+        let helper = body["system"]
+            .to_string()
+            .contains(assistant::agents::HELPER_INTRO);
+        let (who, answer) = if helper {
+            let mut h = self.helpers.lock().unwrap();
+            let Some((m, answers)) = h.iter_mut().find(|(m, _)| text.contains(m.as_str())) else {
+                return Err(HttpError::Io("no script for this subagent".to_owned()));
+            };
+            if answers.is_empty() {
+                return Err(HttpError::Io("the subagent's script has ended".to_owned()));
+            }
+            (m.clone(), answers.remove(0))
+        } else {
+            let mut q = self.main.lock().unwrap();
+            if q.is_empty() {
+                return Err(HttpError::Io("the script has ended".to_owned()));
+            }
+            ("main".to_owned(), q.remove(0))
+        };
+        if helper {
+            let until = start + self.delay;
+            while std::time::Instant::now() < until {
+                if cancel.load(Ordering::Relaxed) {
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    return Err(HttpError::Cancelled);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        sink(answer.as_bytes());
+        self.served.lock().unwrap().push(Served {
+            who,
+            start,
+            end: std::time::Instant::now(),
+            body,
+        });
+        Ok(HttpHead {
+            status: 200,
+            headers: Vec::new(),
+        })
+    }
+}
+
+/// Run a session's exchange without a window, as `ai.ask` does: the round's
+/// subagents started, every engine call run in `mode`; until it waits for
+/// the user (the step that ended it).
+fn drive(s: &mut Session, app: &mut AppAutomation, mode: PermissionMode) -> Step {
+    loop {
+        match s.poll(true, &mut |_| {}) {
+            Step::Tools(calls) => {
+                s.start_agents(app);
+                for (i, tc) in calls {
+                    let r = assistant::run_tool_headless(app, mode, &tc);
+                    s.give(i, r);
+                }
+            }
+            Step::Progress => {}
+            Step::Nothing if s.busy() => {}
+            other => return other,
+        }
+    }
+}
+
+/// The subagent rows of a transcript: (kind, steps, summary, failed).
+fn agent_rows(chat: &assistant::Chat) -> Vec<(String, Vec<String>, String, bool)> {
+    chat.transcript
+        .iter()
+        .filter_map(|x| match x {
+            Shown::Agent {
+                kind,
+                steps,
+                summary,
+                failed,
+                ..
+            } => Some((kind.clone(), steps.clone(), summary.clone(), *failed)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ledger's entries kept in `profile` (read from its file).
+fn ledger_entries(profile: &Path) -> Vec<ai_core::usage::Entry> {
+    ai_core::usage::Ledger::load(Some(profile.join("ai-usage.jsonl")))
+        .entries()
+        .to_vec()
+}
+
+#[test]
+fn helper_chats_are_not_saved_and_bill_the_parent() {
+    let profile = scratch("helper-bills-parent");
+    let (ai, p) = settings(&profile);
+    let t = Router::new(
+        vec![
+            turn(
+                "",
+                Some((
+                    "t1",
+                    "agent",
+                    json!({"kind": "explore", "task": "LOOKUP-1: which paths are there?"}),
+                )),
+            ),
+            turn("There is one path, Path_10.", None),
+        ],
+        vec![("LOOKUP-1", vec![turn("One path: Path_10.", None)])],
+        0,
+    );
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Which paths are there?").unwrap();
+    assert!(matches!(
+        drive(&mut s, &mut app, PermissionMode::Ask),
+        Step::Finished
+    ));
+    // The subagent's answer went back to the chat's model, marked.
+    let main = t.of("main");
+    assert_eq!(main.len(), 2);
+    let result = &last_results(&main[1].body)[0];
+    assert!(result.starts_with("One path: Path_10."), "{result}");
+    assert!(
+        result.contains("worked on a copy; changed nothing"),
+        "{result}"
+    );
+    // Its row: kind, answer, not failed.
+    let rows = agent_rows(&s.chat);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "explore");
+    assert_eq!(rows[0].2, "One path: Path_10.");
+    assert!(!rows[0].3);
+    // No chat of its own in ai-chats: the chat's file and its sent-data log
+    // only.
+    let mut files: Vec<String> = std::fs::read_dir(profile.join("ai-chats"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            format!("{}.json", s.chat.id),
+            format!("{}.sent.jsonl", s.chat.id)
+        ]
+    );
+    assert_eq!(
+        assistant::load_chats(&profile.join("ai-chats")).len(),
+        1,
+        "only the chat is kept"
+    );
+    // Every ledger entry is the chat's: its two turns and the subagent's.
+    let entries = ledger_entries(&profile);
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert!(entries.iter().all(|e| e.chat == s.chat.id), "{entries:?}");
+    // The subagent's request is a line of the chat's sent-data log.
+    let sent = s.sent_lines();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(
+        sent.iter()
+            .filter(|l| l.contains("\"job\":\"subagent\""))
+            .count(),
+        1,
+        "{sent:?}"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn subagent_tools_pass_is_reading() {
+    let profile = scratch("helper-tools");
+    let (ai, p) = settings(&profile);
+    // The subagent tries a file, a save, a setting and a command not given
+    // to it; then answers.
+    let t = Router::new(
+        Vec::new(),
+        vec![(
+            "TOOLS-1",
+            vec![
+                turn("", Some(("s1", "simulate", json!({"log": "run-log.txt"})))),
+                turn("", Some(("s2", "save", json!({})))),
+                turn("", Some(("s3", "settings_trace", json!({"mode": "stays"})))),
+                turn("", Some(("s4", "simulate", json!({})))),
+                // The file argument named in another case: the same rule
+                // (the tool layer reads argument names in any case).
+                turn("", Some(("s5", "simulate", json!({"LOG": "run-log.txt"})))),
+                turn("Ran main once.", None),
+            ],
+        )],
+        0,
+    );
+    let c = ai.agent_catalog();
+    let def = c.find("reach-check").unwrap();
+    let mut copy = assistant::agents::station_copy(&AppAutomation::new(AppState::demo()));
+    let mut steps = Vec::new();
+    let h = assistant::Helper {
+        system: assistant::agents::system_for(def),
+        tools: assistant::agents::helper_specs(def),
+        bill_to: "chat-parent",
+        ledger: ai.shared_ledger(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        max_turns: def.max_turns,
+        sent: assistant::sent_log::SentLog::default(),
+    };
+    let answer = assistant::run_helper(
+        &mut copy,
+        &ai,
+        t.clone(),
+        &p,
+        "TOOLS-1: run main.",
+        h,
+        &mut |s| steps.push(s.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(answer, "Ran main once.");
+    assert_eq!(steps.len(), 5, "{steps:?}");
+    let served = t.of("TOOLS-1");
+    assert_eq!(served.len(), 6);
+    // Its tools: the definition's and read_more, nothing that writes.
+    let tools: Vec<&str> = served[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    for never in [
+        "save",
+        "export_program",
+        "export_backup",
+        "settings_trace",
+        "view",
+        "agent",
+    ] {
+        assert!(!tools.contains(&never), "{never} in {tools:?}");
+    }
+    assert!(tools.contains(&"simulate") && tools.contains(&"reach_check"));
+    let said = |i: usize| last_results(&served[i].body)[0].clone();
+    assert!(
+        said(1).contains("a read-only run cannot write files"),
+        "{}",
+        said(1)
+    );
+    assert!(!profile.join("run-log.txt").exists());
+    assert!(
+        said(2).contains("a subagent may only read: save"),
+        "{}",
+        said(2)
+    );
+    assert!(
+        said(3).contains("a subagent may only read: settings_trace"),
+        "{}",
+        said(3)
+    );
+    // `simulate` itself runs, on the copy.
+    assert!(!said(4).contains("may only read"), "{}", said(4));
+    assert!(copy.last_sim.is_some(), "the copy ran main");
+    assert!(
+        said(5).contains("a read-only run cannot write files"),
+        "{}",
+        said(5)
+    );
+    assert!(!profile.join("run-log.txt").exists());
+    // Billed to the parent chat.
+    assert!(
+        ledger_entries(&profile)
+            .iter()
+            .all(|e| e.chat == "chat-parent")
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn subagent_works_on_a_copy_and_changes_nothing() {
+    let profile = scratch("helper-copy");
+    let (ai, p) = settings(&profile);
+    let t = Router::new(
+        vec![
+            turn(
+                "",
+                Some((
+                    "t1",
+                    "agent",
+                    json!({"kind": "explore", "task": "COPY-1: align Target_10 onto wobj_plate"}),
+                )),
+            ),
+            turn("The helper could not change anything.", None),
+        ],
+        vec![(
+            "COPY-1",
+            vec![
+                turn(
+                    "",
+                    Some((
+                        "m1",
+                        "align",
+                        json!({"targets": "Target_10", "to": "wobj_plate", "offset": 50}),
+                    )),
+                ),
+                turn("It was not applied: I only read.", None),
+            ],
+        )],
+        0,
+    );
+    let mut app = AppAutomation::new(AppState::demo());
+    let before = openstation_app::agent::Snapshot::take(&app.state);
+    let undo = app.state.journal.undo_len();
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Align Target_10 onto the plate.").unwrap();
+    // Auto: the chat may change the station, its subagent never.
+    assert!(matches!(
+        drive(&mut s, &mut app, PermissionMode::Auto),
+        Step::Finished
+    ));
+    let helper = t.of("COPY-1");
+    assert_eq!(helper.len(), 2);
+    let tried = &last_results(&helper[1].body)[0];
+    assert!(tried.contains("Plan mode: not applied"), "{tried}");
+    // The user's station, and its undo history, are as they were.
+    assert_eq!(openstation_app::agent::Snapshot::take(&app.state), before);
+    assert_eq!(app.state.journal.undo_len(), undo);
+    let result = &last_results(&t.of("main")[1].body)[0];
+    assert!(
+        result.contains("worked on a copy; changed nothing"),
+        "{result}"
+    );
+    let rows = agent_rows(&s.chat);
+    assert_eq!(rows[0].1.len(), 1, "{:?}", rows[0].1);
+    assert!(rows[0].1[0].starts_with("align "), "{:?}", rows[0].1);
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn two_subagents_run_at_once_and_share_the_budget() {
+    let profile = scratch("helpers-budget");
+    let (mut ai, p) = settings(&profile);
+    // Each turn of the script uses a little over 1 000 tokens: the chat's
+    // first turn and the two subagents' together pass 3 000, none alone
+    // and no two together do.
+    ai.budgets.total.chat_tokens = Some(3_000);
+    let t = Router::new(
+        vec![
+            turn_calls(&[
+                (
+                    "a1",
+                    "agent",
+                    json!({"kind": "reach-check", "task": "BUDGET-A: check Path_10"}),
+                ),
+                (
+                    "a2",
+                    "agent",
+                    json!({"kind": "rapid-draft", "task": "BUDGET-B: draft a routine"}),
+                ),
+            ]),
+            turn("Never asked: the budget is reached.", None),
+        ],
+        vec![
+            ("BUDGET-A", vec![turn("Path_10 is reachable.", None)]),
+            ("BUDGET-B", vec![turn("PROC Main() ENDPROC", None)]),
+        ],
+        300,
+    );
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Check and draft.").unwrap();
+    let end = drive(&mut s, &mut app, PermissionMode::Auto);
+    // Both ran at the same time: their requests overlap.
+    let (a, b) = (t.of("BUDGET-A"), t.of("BUDGET-B"));
+    assert_eq!((a.len(), b.len()), (1, 1));
+    assert!(
+        a[0].start < b[0].end && b[0].start < a[0].end,
+        "the two subagents ran one after the other"
+    );
+    // The chat's budget counted its subagents: its next request waits.
+    assert!(matches!(end, Step::Budget(_)), "{end:?}");
+    assert_eq!(t.of("main").len(), 1, "the third request of the chat went");
+    let entries = ledger_entries(&profile);
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|e| e.chat == s.chat.id));
+    // Without the subagents' spending the chat alone stays far below.
+    let one = entries[0].usage.total();
+    assert!(one < 3_000 / 2, "{one}");
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn stop_cancels_subagents() {
+    let profile = scratch("helpers-stop");
+    let (ai, p) = settings(&profile);
+    let t = Router::new(
+        vec![turn(
+            "",
+            Some((
+                "t1",
+                "agent",
+                json!({"kind": "explore", "task": "SLOW-1: look at everything"}),
+            )),
+        )],
+        vec![("SLOW-1", vec![turn("Never seen.", None)])],
+        20_000,
+    );
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Look at everything.").unwrap();
+    let Step::Tools(calls) = until_still(&mut s) else {
+        panic!("no round");
+    };
+    assert!(calls.is_empty(), "the agent call is the session's own");
+    s.start_agents(&app);
+    assert!(s.agents_busy());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    s.stop();
+    assert!(!s.busy() && !s.agents_busy());
+    let rows = agent_rows(&s.chat);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].2, "stopped by the user");
+    assert!(rows[0].3);
+    // The call is answered "stopped" in the history.
+    let last = s.chat.history.last().unwrap();
+    assert!(
+        last.parts
+            .iter()
+            .any(|p| matches!(p, ai_core::chat::Part::ToolResult { is_error: true, .. })),
+        "{last:?}"
+    );
+    // The subagent's own request ends too.
+    let mut ended = false;
+    for _ in 0..200 {
+        if t.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            ended = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(ended, "the subagent's request was not cancelled");
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// E2E SC-M8-07 (e2e/scenarios/SC-M8-07-subagents-hooks.md), the subagents
+/// part: GIVEN Auto mode, WHEN the model calls `agent kind=reach-check` and
+/// `agent kind=rapid-draft` in one turn, THEN both run at once, each returns
+/// a summary, the station's undo history is unchanged, and the ledger has
+/// both runs under the chat's id.
+#[test]
+fn sc_m8_07_two_subagents_in_one_turn_summarize_on_copies() {
+    let profile = scratch("sc-m8-07");
+    let (ai, p) = settings(&profile);
+    let t = Router::new(
+        vec![
+            turn_calls(&[
+                (
+                    "a1",
+                    "agent",
+                    json!({"kind": "reach-check", "task": "SC-A: is every target of Path_10 reachable?"}),
+                ),
+                (
+                    "a2",
+                    "agent",
+                    json!({"kind": "rapid-draft", "task": "SC-B: draft a routine calling Path_10 twice"}),
+                ),
+            ]),
+            turn("Reachable, and the draft is ready.", None),
+        ],
+        vec![
+            (
+                "SC-A",
+                vec![turn("Every target of Path_10 is reachable.", None)],
+            ),
+            (
+                "SC-B",
+                vec![turn("PROC Twice() Path_10; Path_10; ENDPROC", None)],
+            ),
+        ],
+        250,
+    );
+    let mut app = AppAutomation::new(AppState::demo());
+    let undo = app.state.journal.undo_len();
+    let chat = assistant::ask_headless(
+        &mut app,
+        &ai,
+        t.clone(),
+        &p,
+        "Check Path_10 and draft a routine.",
+        PermissionMode::Auto,
+        10,
+        &mut |_| {},
+    )
+    .unwrap();
+    let (a, b) = (t.of("SC-A"), t.of("SC-B"));
+    assert!(
+        a[0].start < b[0].end && b[0].start < a[0].end,
+        "not at once"
+    );
+    let rows = agent_rows(&chat);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+        ["reach-check", "rapid-draft"]
+    );
+    assert_eq!(rows[0].2, "Every target of Path_10 is reachable.");
+    assert_eq!(rows[1].2, "PROC Twice() Path_10; Path_10; ENDPROC");
+    assert!(rows.iter().all(|r| !r.3));
+    // Both summaries went back to the chat's model in one round.
+    let results = last_results(&t.of("main")[1].body);
+    assert_eq!(results.len(), 2);
+    assert!(results[0].starts_with("Every target of Path_10 is reachable."));
+    assert!(results[1].starts_with("PROC Twice()"));
+    assert_eq!(app.state.journal.undo_len(), undo, "the station changed");
+    let entries = ledger_entries(&profile);
+    assert_eq!(entries.len(), 4, "two chat turns and two subagents");
+    assert!(entries.iter().all(|e| e.chat == chat.id));
+    // The chat's export shows the subagents.
+    let md = assistant::markdown(&chat);
+    assert!(md.contains("> helper `reach-check`"), "{md}");
+    // A kept chat reads its rows back.
+    let kept = assistant::Chat::from_json(&chat.to_json()).unwrap();
+    assert_eq!(agent_rows(&kept), rows);
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// E2E SC-M8-07, the window half (the real window driven frame by frame, no
+/// GPU): the `aiagents` scene shows two subagent rows working at once, each
+/// with its answer, and the chat going on; `ai.agent.run` asks one in the
+/// chat, a third row with its answer.
+#[test]
+fn sc_m8_07_the_window_shows_two_subagent_rows() {
+    use openstation_app::ui::{Startup, testkit::Headless};
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    h.start_agents_demo();
+    let mut both = false;
+    let mut at_once = false;
+    for _ in 0..1500 {
+        h.frames(1);
+        let rows = h.agent_rows();
+        // Both rows working and both threads running (a subagent waiting
+        // for a place shows the same text, so the threads are counted).
+        if rows.len() == 2
+            && rows
+                .iter()
+                .all(|r| r.ends_with("| working on a copy of the station"))
+            && h.agents_running() == 2
+        {
+            at_once = true;
+        }
+        both = rows.len() == 2 && rows.iter().all(|r| !r.contains("working on a copy"));
+        if both && !h.assistant_settling() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let rows = h.agent_rows();
+    assert!(both, "{rows:?}");
+    assert!(at_once, "the two rows never worked at the same time");
+    assert!(
+        rows[0].starts_with("Subagent reach-check: Is every target of Path_10 reachable"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[0].ends_with("| All targets of Path_10 are reachable; main runs without errors."),
+        "{rows:?}"
+    );
+    assert!(rows[1].starts_with("Subagent rapid-draft:"), "{rows:?}");
+    // The panel draws them.
+    let texts = h.texts();
+    assert!(
+        texts.iter().any(|t| t.starts_with("Subagent reach-check:")),
+        "{texts:?}"
+    );
+    // A kind that does not exist is refused in words.
+    let e = h.run("ai.agent.run kind=nope task=x").unwrap_err();
+    assert!(
+        e.message.contains("there is no subagent nope"),
+        "{}",
+        e.message
+    );
+    // ai.agent.run in the chat: a third row, its answer shown there and
+    // never sent to the model (the scene's model has no turn left: asking
+    // it would end in "the script has ended").
+    let said = h
+        .run("ai.agent.run kind=explore task=\"Is every target of Path_10 reachable? Asked by the user.\"")
+        .unwrap();
+    assert!(
+        said.message.starts_with("subagent explore started"),
+        "{}",
+        said.message
+    );
+    assert_eq!(h.agent_rows().len(), 3);
+    let mut answered = false;
+    for _ in 0..1500 {
+        h.frames(1);
+        let rows = h.agent_rows();
+        answered = rows.len() == 3 && !rows[2].contains("working on a copy");
+        if answered && !h.assistant_settling() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let rows = h.agent_rows();
+    assert!(answered, "{rows:?}");
+    assert!(
+        rows[2].starts_with(
+            "Subagent explore: Is every target of Path_10 reachable? Asked by the user."
+        ),
+        "{rows:?}"
+    );
+    assert!(
+        rows[2].ends_with("| All targets of Path_10 are reachable; main runs without errors."),
+        "{rows:?}"
+    );
+    let texts = h.texts();
+    assert!(
+        !texts.iter().any(|t| t.contains("the script has ended")),
+        "the model was asked again: {texts:?}"
+    );
+}
+
+/// "At most 3; a 4th waits" (the brief): four `agent` calls in one turn,
+/// slow answers; three requests overlap, never four, and the fourth starts
+/// only once one of the first three has ended.
+#[test]
+fn at_most_three_subagents_run_at_once() {
+    let profile = scratch("helpers-cap");
+    let (ai, p) = settings(&profile);
+    let calls: Vec<(String, Value)> = (1..=4)
+        .map(|n| {
+            (
+                format!("c{n}"),
+                json!({"kind": "explore", "task": format!("CAP-{n}: look at Path_10")}),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str, Value)> = calls
+        .iter()
+        .map(|(id, input)| (id.as_str(), "agent", input.clone()))
+        .collect();
+    let t = Router::new(
+        vec![turn_calls(&refs), turn("All four looked.", None)],
+        (1..=4)
+            .map(|n| {
+                let m: &'static str = ["CAP-1", "CAP-2", "CAP-3", "CAP-4"][n - 1];
+                (m, vec![turn(&format!("Answer {n}."), None)])
+            })
+            .collect(),
+        300,
+    );
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Look four times.").unwrap();
+    let mut most = 0;
+    let end = loop {
+        match s.poll(true, &mut |_| {}) {
+            Step::Tools(calls) => {
+                s.start_agents(&app);
+                for (i, tc) in calls {
+                    let r = assistant::run_tool_headless(&mut app, PermissionMode::Auto, &tc);
+                    s.give(i, r);
+                }
+            }
+            Step::Progress => {}
+            Step::Nothing if s.busy() => {}
+            other => break other,
+        }
+        most = most.max(s.agents_running());
+    };
+    assert!(matches!(end, Step::Finished), "{end:?}");
+    assert_eq!(most, 3, "threads at once");
+    let helpers: Vec<Served> = t.served().into_iter().filter(|x| x.who != "main").collect();
+    assert_eq!(helpers.len(), 4);
+    // The most requests in flight at one moment (each request's start).
+    let overlap = helpers
+        .iter()
+        .map(|a| {
+            helpers
+                .iter()
+                .filter(|b| b.start <= a.start && a.start < b.end)
+                .count()
+        })
+        .max()
+        .unwrap();
+    assert_eq!(overlap, 3, "requests in flight at once");
+    let last = helpers.iter().max_by_key(|x| x.start).unwrap();
+    let first_end = helpers
+        .iter()
+        .filter(|x| x.who != last.who)
+        .map(|x| x.end)
+        .min()
+        .unwrap();
+    assert!(last.start >= first_end, "the fourth did not wait");
+    // Every answer went back in one round.
+    let results = last_results(&t.of("main")[1].body);
+    assert_eq!(results.len(), 4);
+    for (n, r) in results.iter().enumerate() {
+        assert!(r.starts_with(&format!("Answer {}.", n + 1)), "{r}");
+    }
+    assert_eq!(assistant::agents::MAX_AT_ONCE, 3);
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// "Budget Over inside a subagent ends it with 'budget reached' as its
+/// result" (the brief): the chat's budget is passed while its subagent
+/// works; the subagent's next request does not go, its row and its call's
+/// result say why.
+#[test]
+fn a_budget_reached_inside_a_subagent_ends_it() {
+    let profile = scratch("helper-budget-over");
+    let (mut ai, p) = settings(&profile);
+    // Each turn uses a little over 1 000 tokens: the chat's turn and the
+    // subagent's first stay below 1 500, its second would not.
+    ai.budgets.total.chat_tokens = Some(1_500);
+    let t = Router::new(
+        vec![
+            turn(
+                "",
+                Some((
+                    "t1",
+                    "agent",
+                    json!({"kind": "explore", "task": "OVER-1: look at everything"}),
+                )),
+            ),
+            turn("Never asked.", None),
+        ],
+        vec![(
+            "OVER-1",
+            vec![
+                turn("", Some(("o1", "overview", json!({})))),
+                turn("Never asked either.", None),
+            ],
+        )],
+        0,
+    );
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Look at everything.").unwrap();
+    let end = drive(&mut s, &mut app, PermissionMode::Auto);
+    assert!(matches!(end, Step::Budget(_)), "{end:?}");
+    assert_eq!(
+        t.of("OVER-1").len(),
+        1,
+        "the subagent's second request went"
+    );
+    assert_eq!(t.of("main").len(), 1);
+    let rows = agent_rows(&s.chat);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].3, "{rows:?}");
+    assert!(rows[0].2.starts_with("budget reached"), "{rows:?}");
+    // The call's result, kept in the history for the chat's next request.
+    let result = s
+        .chat
+        .history
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .find_map(|p| match p {
+            ai_core::chat::Part::ToolResult {
+                parts, is_error, ..
+            } => Some((parts.clone(), *is_error)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(result.1);
+    let text = match result.0.first() {
+        Some(ai_core::chat::Part::Text(t)) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        text.starts_with("the subagent explore did not finish: budget reached"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// `ai.agent.run` without a window (`agents::run_detached`): the subagent
+/// answers from a copy of the station, its spending billed to a fresh
+/// `agent-<time>-<hex>` id that is no chat, its requests in that id's
+/// sent-data log.
+#[test]
+fn a_subagent_asked_without_a_window_bills_a_fresh_id() {
+    let profile = scratch("helper-detached");
+    let (ai, p) = settings(&profile);
+    let t = Router::new(
+        Vec::new(),
+        vec![(
+            "ALONE-1",
+            vec![
+                turn("", Some(("d1", "overview", json!({})))),
+                turn("One path, Path_10.", None),
+            ],
+        )],
+        0,
+    );
+    let app = AppAutomation::new(AppState::demo());
+    let undo = app.state.journal.undo_len();
+    let mut steps = Vec::new();
+    let (id, answer) = assistant::agents::run_detached(
+        &app,
+        &ai,
+        t.clone(),
+        &p,
+        "explore",
+        "ALONE-1: which paths are there?",
+        &mut |s| steps.push(s.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(answer, "One path, Path_10.");
+    assert_eq!(steps, ["overview"]);
+    // agent-<seconds>-<six hex digits>
+    let parts: Vec<&str> = id.split('-').collect();
+    assert_eq!(parts.len(), 3, "{id}");
+    assert_eq!(parts[0], "agent", "{id}");
+    assert!(
+        !parts[1].is_empty() && parts[1].chars().all(|c| c.is_ascii_digit()),
+        "{id}"
+    );
+    assert!(
+        parts[2].len() == 6 && parts[2].chars().all(|c| c.is_ascii_hexdigit()),
+        "{id}"
+    );
+    let entries = ledger_entries(&profile);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(entries.iter().all(|e| e.chat == id), "{entries:?}");
+    // Its requests are lines of its own sent-data log; no chat is kept.
+    let chats = profile.join("ai-chats");
+    assert!(chats.join(format!("{id}.sent.jsonl")).is_file());
+    assert!(assistant::load_chats(&chats).is_empty());
+    assert_eq!(app.state.journal.undo_len(), undo);
+    // Another run, another id.
+    let t2 = Router::new(Vec::new(), vec![("ALONE-2", vec![turn("Again.", None)])], 0);
+    let (id2, _) = assistant::agents::run_detached(
+        &app,
+        &ai,
+        t2,
+        &p,
+        "explore",
+        "ALONE-2: again",
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_ne!(id, id2);
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// A chat kept while one of its subagents still ran (the window closed, the
+/// program ended) reads that row back as not finished, never as working.
+#[test]
+fn a_row_kept_while_its_subagent_ran_reads_back_as_not_finished() {
+    let profile = scratch("helper-reopened");
+    let (ai, p) = settings(&profile);
+    let t = Router::new(
+        vec![turn(
+            "",
+            Some((
+                "t1",
+                "agent",
+                json!({"kind": "explore", "task": "OPEN-1: look slowly"}),
+            )),
+        )],
+        vec![("OPEN-1", vec![turn("Never seen.", None)])],
+        20_000,
+    );
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = Session::new(&ai, p.clone(), t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Look slowly.").unwrap();
+    let Step::Tools(_) = until_still(&mut s) else {
+        panic!("no round");
+    };
+    s.start_agents(&app);
+    assert!(s.agents_busy());
+    // Kept now, as the window keeps it, then closed.
+    s.save();
+    let id = s.chat.id.clone();
+    let running = agent_rows(&s.chat);
+    assert_eq!(running[0].2, "", "the row is still working");
+    drop(s);
+    let kept = assistant::load_chats(&profile.join("ai-chats"))
+        .into_iter()
+        .find(|c| c.id == id)
+        .unwrap();
+    let rows = agent_rows(&kept);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].3, "{rows:?}");
+    assert_eq!(rows[0].2, assistant::agents::CLOSED);
+    // Opened again: the same, and the chat is not busy.
+    let again = Session::resume(&ai, kept, p, t.clone(), Arc::new(|| {}));
+    assert!(!again.agents_busy());
+    assert_eq!(agent_rows(&again.chat)[0].2, assistant::agents::CLOSED);
+    // A finished row reads back as it was.
+    let done = Shown::Agent {
+        kind: "explore".to_owned(),
+        task: "t".to_owned(),
+        steps: Vec::new(),
+        summary: "Done.".to_owned(),
+        failed: false,
+    };
+    let mut chat = again.chat.clone();
+    chat.transcript = vec![done.clone()];
+    let back = assistant::Chat::from_json(&chat.to_json()).unwrap();
+    assert_eq!(back.transcript, vec![done]);
+    let _ = std::fs::remove_dir_all(&profile);
+}

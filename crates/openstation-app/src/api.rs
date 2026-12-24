@@ -51,6 +51,9 @@ pub use skillcmds::row as skill_row;
 // Keeping and forgetting kept keys in parts, for the window's background
 // path (REL-c3b).
 mod keystore;
+// The assistant's subagents (M8-5b1).
+mod agentcmds;
+pub use agentcmds::row as agent_row;
 
 pub(crate) use backupcmds::{
     Ending as BackupEnding, OpenMark, finish as backup_finish, plan as backup_plan,

@@ -33,6 +33,8 @@ use ai_core::http::Transport;
 use ai_core::providers::Provider;
 use ai_core::secrets::{Helpers, SecretStore};
 use ai_core::usage::{Budget, BudgetState, Budgets, Ledger, PriceTable};
+// Subagents and the shared ledger (M8-5b1).
+use super::agents::{self, SharedLedger, ledger_of};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,7 +169,9 @@ pub struct Session {
     helpers: Arc<Helpers>,
     env: Arc<dyn Env>,
     wake: Wake,
-    ledger: Ledger,
+    /// The spending every session of the process records into and checks
+    /// its budgets against (M8-5b1).
+    ledger: SharedLedger,
     prices: PriceTable,
     budgets: Budgets,
     compact_at: f64,
@@ -221,6 +225,34 @@ pub struct Session {
     /// The open round's results (by call id) an extra tool answered that go
     /// to the model whole ([`super::extras::uncapped`]).
     whole: Vec<String>,
+    // ---- Subagents (M8-5b1) ----
+    /// Whom this session's spending is billed to and whose budget it
+    /// checks: a helper's parent chat (none: the chat's own id).
+    bill_to: Option<String>,
+    /// A helper session (a subagent): its requests are logged as such.
+    helper: bool,
+    /// The subagent definitions read when the session began: what the
+    /// `agent` tool offers.
+    agents: Arc<agents::Catalog>,
+    /// The chat's subagents.
+    jobs: agents::Jobs,
+}
+
+/// What a session is made of besides its chat (M8-5b1: a helper session is
+/// made of its parent's).
+struct Parts {
+    secrets: Arc<dyn SecretStore>,
+    helpers: Arc<Helpers>,
+    env: Arc<dyn Env>,
+    ledger: SharedLedger,
+    prices: PriceTable,
+    budgets: Budgets,
+    compact_at: f64,
+    chats_dir: Option<PathBuf>,
+    limits_path: Option<PathBuf>,
+    providers: Vec<Provider>,
+    skills: Arc<super::skills::Catalog>,
+    agents: Arc<agents::Catalog>,
 }
 
 /// The run's log: how a turn of the assistant ended, never what it said
@@ -260,6 +292,10 @@ impl Session {
         // (fixed with the chat's other tools).
         let skill_tools = super::skills::tool_specs(&s.skills);
         s.chat.tools.extend(skill_tools);
+        // The subagent tool too, in every tool mode (M8-5b1).
+        if let Some(t) = agents::tool_spec(&s.agents) {
+            s.chat.tools.push(t);
+        }
         s
     }
 
@@ -272,9 +308,69 @@ impl Session {
         transport: Arc<dyn Transport>,
         wake: Wake,
     ) -> Self {
+        let parts = Parts {
+            secrets: ai.secrets(),
+            helpers: Arc::new(Helpers::default()),
+            env: ai.env(),
+            ledger: ai.shared_ledger(),
+            prices: ai.prices(),
+            budgets: ai.budgets.clone(),
+            compact_at: ai.compact_share(),
+            chats_dir: ai.chats_dir(),
+            limits_path: ai.limits_path(),
+            providers: ai.providers.clone(),
+            skills: Arc::new(ai.skill_catalog()),
+            agents: Arc::new(ai.agent_catalog()),
+        };
+        Self::from_parts(parts, chat, provider, transport, wake)
+    }
+
+    /// A helper's session (a subagent, M8-5b1): `h`'s system prompt and
+    /// tools, the parent's sign-in, prices, budgets and providers, the
+    /// shared ledger, spending billed to the parent chat, its requests in
+    /// the parent's sent-data log, never kept as a chat, no skills and no
+    /// subagents of its own.
+    pub(super) fn for_helper(
+        env: &agents::HelperEnv,
+        provider: Provider,
+        h: &agents::Helper<'_>,
+        wake: Wake,
+    ) -> Self {
+        let mut chat = Chat::with_mode(&provider, super::ToolMode::Full);
+        chat.system.clone_from(&h.system);
+        chat.tools.clone_from(&h.tools);
+        let parts = Parts {
+            secrets: Arc::clone(&env.secrets),
+            helpers: Arc::clone(&env.helpers),
+            env: Arc::clone(&env.env),
+            ledger: Arc::clone(&h.ledger),
+            prices: env.prices.clone(),
+            budgets: env.budgets.clone(),
+            compact_at: 0.8,
+            chats_dir: None,
+            limits_path: None,
+            providers: env.providers.clone(),
+            skills: Arc::new(super::skills::Catalog::default()),
+            agents: Arc::new(agents::Catalog::default()),
+        };
+        let mut s = Self::from_parts(parts, chat, provider, Arc::clone(&env.transport), wake);
+        s.bill_to = Some(h.bill_to.to_owned());
+        s.helper = true;
+        s.sent = h.sent.clone();
+        s.max_turns = u32::try_from(h.max_turns.max(1)).unwrap_or(u32::MAX);
+        s
+    }
+
+    fn from_parts(
+        p: Parts,
+        chat: Chat,
+        provider: Provider,
+        transport: Arc<dyn Transport>,
+        wake: Wake,
+    ) -> Self {
         let (native, _) =
-            super::chain_defers(&super::chain_in(&ai.providers, &provider, &|_| true).0);
-        let sent = super::sent_log::SentLog::for_chat(ai.chats_dir().as_deref(), &chat.id);
+            super::chain_defers(&super::chain_in(&p.providers, &provider, &|_| true).0);
+        let sent = super::sent_log::SentLog::for_chat(p.chats_dir.as_deref(), &chat.id);
         Self {
             apply_all: false,
             sent,
@@ -289,15 +385,15 @@ impl Session {
             asked: None,
             summary_declined: false,
             transport,
-            secrets: ai.secrets(),
-            helpers: Arc::new(Helpers::default()),
-            env: ai.env(),
+            secrets: p.secrets,
+            helpers: p.helpers,
+            env: p.env,
             wake,
-            ledger: ai.ledger(),
-            prices: ai.prices(),
-            budgets: ai.budgets.clone(),
-            compact_at: ai.compact_share(),
-            chats_dir: ai.chats_dir(),
+            ledger: p.ledger,
+            prices: p.prices,
+            budgets: p.budgets,
+            compact_at: p.compact_at,
+            chats_dir: p.chats_dir,
             meter: ai_core::context::Meter::default(),
             work: None,
             results: Vec::new(),
@@ -305,17 +401,239 @@ impl Session {
             turns_left: MAX_TURNS,
             budget_ok: false,
             limits: BTreeMap::new(),
-            limits_path: ai.limits_path(),
-            providers: ai.providers.clone(),
+            limits_path: p.limits_path,
+            providers: p.providers,
             request_sticky: None,
             switches: Vec::new(),
             left_said: Vec::new(),
             unreachable: None,
             retry_asked: None,
-            skills: Arc::new(ai.skill_catalog()),
+            skills: p.skills,
             pending_skill: None,
             whole: Vec::new(),
+            bill_to: None,
+            helper: false,
+            agents: p.agents,
+            jobs: agents::Jobs::default(),
         }
+    }
+
+    // ---- Subagents (M8-5b1) -------------------------------------------------
+
+    /// The subagent definitions this session offers (read when it began).
+    #[must_use]
+    pub fn agents(&self) -> &agents::Catalog {
+        &self.agents
+    }
+
+    /// Subagents of this chat waiting or running.
+    #[must_use]
+    pub fn agents_busy(&self) -> bool {
+        self.jobs.busy()
+    }
+
+    /// How many of this chat's subagents run now (at most
+    /// [`agents::MAX_AT_ONCE`]; the others wait for a place).
+    #[must_use]
+    pub fn agents_running(&self) -> usize {
+        self.jobs.running()
+    }
+
+    /// The id this session's spending is billed to and its budget checked
+    /// for: the chat's own, or a helper's parent chat.
+    #[must_use]
+    pub fn billed(&self) -> &str {
+        self.bill_to.as_deref().unwrap_or(&self.chat.id)
+    }
+
+    /// Measure against and record into this shared ledger (the window's,
+    /// another chat's).
+    #[must_use]
+    pub fn with_shared_ledger(mut self, ledger: SharedLedger) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// The ledger this session records into (its subagents' too).
+    #[must_use]
+    pub fn shared_ledger(&self) -> SharedLedger {
+        Arc::clone(&self.ledger)
+    }
+
+    /// What this chat's subagents are made of.
+    fn helper_env(&self) -> agents::HelperEnv {
+        agents::HelperEnv {
+            secrets: Arc::clone(&self.secrets),
+            helpers: Arc::clone(&self.helpers),
+            env: Arc::clone(&self.env),
+            prices: self.prices.clone(),
+            budgets: self.budgets.clone(),
+            providers: self.providers.clone(),
+            provider: self.provider.clone(),
+            transport: Arc::clone(&self.transport),
+            ledger: Arc::clone(&self.ledger),
+            sent: self.sent.clone(),
+            bill_to: self.billed().to_owned(),
+        }
+    }
+
+    /// Start the subagents the model asked for in this round, each on a
+    /// copy of `app` as it is now, on threads of their own (at most
+    /// [`agents::MAX_AT_ONCE`] at once; the others wait for a place). Whoever
+    /// runs a round's tools calls this when [`Step::Tools`] comes (the
+    /// window, `ai.ask`); their answers come back by themselves through
+    /// [`Session::poll`].
+    pub fn start_agents(&mut self, app: &crate::hook::AppAutomation) {
+        if self.jobs.needs_copies() {
+            let env = self.helper_env();
+            self.jobs.start(app, env, Arc::clone(&self.wake));
+        }
+    }
+
+    /// The user asks a subagent (`ai.agent.run` in the window): it runs on
+    /// a copy of `app` in the chat, its row in the transcript; its answer is
+    /// shown there and never sent to the model. The chat is busy until it
+    /// ends ([`Session::busy`]): a message waits, Stop ends it.
+    ///
+    /// # Errors
+    /// No such subagent in this chat, or no task.
+    pub fn run_agent(
+        &mut self,
+        app: &crate::hook::AppAutomation,
+        kind: &str,
+        task: &str,
+    ) -> Result<(), String> {
+        let def = self.agents.find(kind).cloned().ok_or_else(|| {
+            format!(
+                "there is no subagent {} (they are {})",
+                kind.trim(),
+                self.agents.names()
+            )
+        })?;
+        let task = task.trim();
+        if task.is_empty() {
+            return Err("say what the subagent should find out (task=…)".to_owned());
+        }
+        let shown = self.chat.transcript.len();
+        self.chat.transcript.push(Shown::Agent {
+            kind: def.name.clone(),
+            task: task.to_owned(),
+            steps: Vec::new(),
+            summary: String::new(),
+            failed: false,
+        });
+        self.jobs.queue(None, shown, def, task.to_owned());
+        self.start_agents(app);
+        Ok(())
+    }
+
+    /// The model's `agent` calls of a round: each becomes the call's row
+    /// in the transcript and waits for its copy ([`Session::start_agents`]).
+    /// `calls`: the round's index of each, its arguments; `first_row`: the
+    /// transcript row of the round's first call.
+    fn queue_agents(&mut self, calls: Vec<(usize, mcp::Value)>, first_row: usize) {
+        for (i, args) in calls {
+            let kind = args
+                .get("kind")
+                .and_then(mcp::Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let task = args
+                .get("task")
+                .and_then(mcp::Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let row = first_row + i;
+            let refused = match self.agents.find(&kind) {
+                None => Some(format!(
+                    "there is no subagent {kind}: the kinds are {}",
+                    self.agents.names()
+                )),
+                Some(_) if task.is_empty() => {
+                    Some("agent needs task: what the subagent should find out, whole".to_owned())
+                }
+                Some(_) => None,
+            };
+            if let Some(why) = refused {
+                if let Some(slot) = self.results.get_mut(i) {
+                    slot.2 = mcp::ToolResult::error(why);
+                }
+                if let Some(g) = self.given.get_mut(i) {
+                    *g = true;
+                }
+                continue;
+            }
+            let Some(def) = self.agents.find(&kind).cloned() else {
+                continue;
+            };
+            if let Some(slot) = self.chat.transcript.get_mut(row) {
+                *slot = Shown::Agent {
+                    kind: def.name.clone(),
+                    task: task.clone(),
+                    steps: Vec::new(),
+                    summary: String::new(),
+                    failed: false,
+                };
+            }
+            self.jobs.queue(Some(i), row, def, task);
+        }
+    }
+
+    /// The chat's subagents' news: their tool lines into their rows, an
+    /// answer into its row and to the round's call (the next turn starts
+    /// when the round's last result is in). `wait`: wait a little for news
+    /// (nothing else is coming). `true` when something changed.
+    fn agents_tick(&mut self, wait: bool) -> bool {
+        if !self.jobs.busy() {
+            return false;
+        }
+        let news = self.jobs.news(wait);
+        if news.is_empty() {
+            return false;
+        }
+        let mut done = false;
+        for n in news {
+            match n {
+                agents::News::Step { shown, line } => {
+                    if let Some(Shown::Agent { steps, .. }) = self.chat.transcript.get_mut(shown)
+                        && steps.len() < agents::MAX_STEPS
+                    {
+                        steps.push(line);
+                    }
+                }
+                agents::News::Done {
+                    round,
+                    shown,
+                    kind,
+                    result,
+                } => {
+                    done = true;
+                    let r = agents::tool_result(&kind, &result);
+                    if let Some(Shown::Agent {
+                        summary, failed, ..
+                    }) = self.chat.transcript.get_mut(shown)
+                    {
+                        *summary = match &result {
+                            Ok(t) => super::short(t.trim(), agents::MAX_ANSWER),
+                            Err(e) => e.clone(),
+                        };
+                        *failed = result.is_err();
+                    }
+                    if let Some(i) = round {
+                        self.give(i, r);
+                    }
+                }
+            }
+        }
+        // Kept once no round is open: a chat saved in the middle of a round
+        // would hold calls without their results. (A row still running when
+        // the chat is kept reads back as not finished: `Shown::from_json`.)
+        if done && self.results.is_empty() {
+            self.save();
+        }
+        true
     }
 
     /// The skills this session answers from (read when it began).
@@ -537,21 +855,22 @@ impl Session {
         matches!(
             self.phase,
             Phase::Answering | Phase::Compacting | Phase::Tools
-        )
+        ) || self.jobs.busy()
     }
 
     /// Spend from this ledger (tests and verification scenes give one
     /// that holds earlier turns; the session records into it).
     #[must_use]
     pub fn with_ledger(mut self, ledger: Ledger) -> Self {
-        self.ledger = ledger;
+        self.ledger = Arc::new(std::sync::Mutex::new(ledger));
         self
     }
 
-    /// The spending this session measures its budgets against.
-    #[must_use]
-    pub fn ledger(&self) -> &Ledger {
-        &self.ledger
+    /// The spending this session measures its budgets against (shared with
+    /// the process's other sessions and this chat's subagents; hold it only
+    /// to read).
+    pub fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        ledger_of(&self.ledger)
     }
 
     /// The budgets and the settings changed (Preferences, `ai.budget`,
@@ -640,9 +959,14 @@ impl Session {
     /// when the provider's own limit decides).
     #[must_use]
     pub fn budget_state(&self) -> BudgetState {
+        // A ledger a panic left locked cannot be trusted: no request goes
+        // until the user says so (never a panic).
+        let Ok(ledger) = self.ledger.lock() else {
+            return BudgetState::Over("the usage ledger could not be read".to_owned());
+        };
         self.budgets.check(
-            &self.ledger,
-            &self.chat.id,
+            &ledger,
+            self.billed(),
             &self.serving().0,
             ai_core::usage::now(),
         )
@@ -667,10 +991,11 @@ impl Session {
             self.budgets.clone()
         };
         let (mut chain, left, gone) = {
-            let (ledger, chat, ok) = (&self.ledger, self.chat.id.as_str(), self.budget_ok);
+            let ledger = ledger_of(&self.ledger);
+            let (chat, ok) = (self.billed(), self.budget_ok);
             let allowed = |id: &str| {
                 (ok && id.eq_ignore_ascii_case(&serving_id))
-                    || !matches!(budgets.check(ledger, chat, id, now), BudgetState::Over(_))
+                    || !matches!(budgets.check(&ledger, chat, id, now), BudgetState::Over(_))
             };
             let (mut chain, left) = super::chain_in(&self.providers, &self.provider, &allowed);
             let mut gone = false;
@@ -885,6 +1210,17 @@ impl Session {
             w.cancel.store(true, Ordering::Relaxed);
             self.keep_partial();
         }
+        // The chat's subagents end too (M8-5b1); their calls are answered
+        // "stopped" with the round's other calls below.
+        for (_, shown) in self.jobs.stop() {
+            if let Some(Shown::Agent {
+                summary, failed, ..
+            }) = self.chat.transcript.get_mut(shown)
+            {
+                agents::STOPPED.clone_into(summary);
+                *failed = true;
+            }
+        }
         if self.phase == Phase::Tools {
             self.close_round("The user stopped this before it ran.");
         }
@@ -926,7 +1262,9 @@ impl Session {
     /// News from the worker: streamed events (to `on_event` too), then
     /// the turn's end. `block`: wait for the next news.
     pub fn poll(&mut self, block: bool, on_event: &mut dyn FnMut(&Event)) -> Step {
-        let mut progress = false;
+        // The chat's subagents first (M8-5b1): waited for a little when
+        // nothing else is coming.
+        let mut progress = self.agents_tick(block && self.work.is_none());
         loop {
             let Some(work) = self.work.as_ref() else {
                 return match &self.phase {
@@ -1073,8 +1411,10 @@ impl Session {
         // Every provider request of this one writes its line of the chat's
         // sent-data log first (M8-2a7).
         let request = super::sent_log::Request::new(
-            &self.chat.id,
+            self.billed(),
             match job {
+                // A subagent's requests are lines of its chat's log (M8-5b1).
+                _ if self.helper => "subagent",
                 Job::Turn => "turn",
                 Job::Summary(_) => "summary",
             },
@@ -1234,7 +1574,14 @@ impl Session {
         }
         // Each attempt is billed at its own model's prices.
         let costs = attempt_costs(&self.prices, &turn);
-        let cost = record_turn(&mut self.ledger, &self.prices, &self.chat.id, &turn);
+        // Into the shared ledger, under the chat that pays (a helper's
+        // parent chat).
+        let cost = record_turn(
+            &mut ledger_of(&self.ledger),
+            &self.prices,
+            self.billed(),
+            &turn,
+        );
         let ms = u64::try_from(work.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let meta = TurnMeta::of(&turn, cost, &costs, ms);
         self.keep_limits(&turn);
@@ -1313,6 +1660,10 @@ impl Session {
         self.given = Vec::with_capacity(calls.len());
         self.whole.clear();
         let mut run = Vec::new();
+        // The transcript row of the round's first call (`take_turn` added a
+        // row per call, last), and the round's subagent calls (M8-5b1).
+        let first_row = self.chat.transcript.len().saturating_sub(calls.len());
+        let mut agent_calls: Vec<(usize, mcp::Value)> = Vec::new();
         for (i, (id, name, input)) in calls.into_iter().enumerate() {
             // A tool search is the assistant's own: answered here, at once,
             // from the chat's deferred tools (it changes nothing).
@@ -1346,6 +1697,14 @@ impl Session {
                 self.given.push(true);
                 continue;
             }
+            // A subagent (M8-5b1): it runs on a copy of the station on a
+            // thread of its own; its answer comes when it ends.
+            if let Some(args) = super::extras::agent_args(&name, &input, &self.chat) {
+                self.results.push((id, name, mcp::ToolResult::text("")));
+                self.given.push(false);
+                agent_calls.push((i, args));
+                continue;
+            }
             match super::tool_call(&name, &input) {
                 Ok(tc) => {
                     self.results.push((id, name, mcp::ToolResult::text("")));
@@ -1359,10 +1718,13 @@ impl Session {
             }
         }
         self.phase = Phase::Tools;
-        if run.is_empty() {
+        self.queue_agents(agent_calls, first_row);
+        if run.is_empty() && self.given.iter().all(|g| *g) {
             self.finish_round();
             return Step::Progress;
         }
+        // Possibly no engine call at all: the caller still starts the
+        // round's subagents ([`Session::start_agents`]).
         Step::Tools(run)
     }
 

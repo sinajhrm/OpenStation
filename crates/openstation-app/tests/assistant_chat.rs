@@ -602,8 +602,8 @@ fn the_small_tool_set_runs_any_command_by_its_text() {
     let seen = t.seen.lock().unwrap();
     assert_eq!(
         seen[0]["tools"].as_array().unwrap().len(),
-        8,
-        "command + five + read_more + skill"
+        9,
+        "command + five + read_more + skill + agent"
     );
     assert!(matches!(
         chat.transcript.last(),
@@ -2279,13 +2279,17 @@ fn a_decline_moves_the_chat_to_the_fallback() {
     assert_eq!(m[0].fallback_from.as_deref(), Some("claude-opus-5-5"));
     assert!(!m[0].fallback_failed, "it declined");
     // The declined attempt is paid for: one ledger entry per provider.
-    let providers: Vec<&str> = s
-        .ledger()
+    // (The ledger is shared with the process's other sessions: held while
+    // read.)
+    let ledger = s.ledger();
+    let providers: Vec<&str> = ledger
         .entries()
         .iter()
         .map(|e| e.provider.as_str())
         .collect();
     assert_eq!(providers, [anthropic.id.as_str(), openai.id.as_str()]);
+    drop(providers);
+    drop(ledger);
     // The chat stays on the model that answered.
     assert_eq!(
         s.chat.sticky,
@@ -2582,8 +2586,9 @@ fn tool_names(body: &Value) -> Vec<String> {
 
 /// The always-loaded tools of the deferred mode (`read_more`, the
 /// assistant's tool for long results, in every mode; `skill`, its tool that
-/// loads a skill, in every mode while a skill can be loaded, M8-5a1).
-const LOADED: [&str; 10] = [
+/// loads a skill, in every mode while a skill can be loaded, M8-5a1;
+/// `agent`, its tool that asks a subagent, in every mode, M8-5b1).
+const LOADED: [&str; 11] = [
     "tool_search",
     "call_tool",
     "overview",
@@ -2594,6 +2599,7 @@ const LOADED: [&str; 10] = [
     "preview",
     "read_more",
     "skill",
+    "agent",
 ];
 
 #[test]
@@ -2624,8 +2630,8 @@ fn deferred_request_marks_every_engine_tool_but_the_core() {
     let tools = seen[0]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        openstation_app::agent::tools().len() + 4,
-        "every engine tool, the three of the assistant and its skill tool"
+        openstation_app::agent::tools().len() + 5,
+        "every engine tool, the three of the assistant, its skill and agent tools"
     );
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
