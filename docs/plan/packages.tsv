@@ -17,7 +17,7 @@ M2-a3	m2-display-snap	app	M	2	done	M2-a1,M2-a2	Hook display/snap/place-on-ray op
 M2-a4	m2-display-snap	app	S	3	done	M2-a3	Target RobotWare editable: station.robotware, Controller card, SC-M2-19
 M2-a5	m2-display-snap	app	M	3	done	M2-a2,M2-a3	Headless window harness, hide/show/hover scenario, Open recent through engine
 M2-a6	m2-display-snap	app	S	2	done	M2-a2	Mesh import scenario with hand-written STL, OBJ, glTF samples (SC-M2-14)
-M2-a7	m2-display-snap	app	M	4	open	M2-a5	Paths & targets tree menu mappers and path.teach command (SC-M2-17)
+M2-a7	m2-display-snap	app	M	4	done	M2-a5	Paths & targets tree menu mappers and path.teach command (SC-M2-17)
 M2-a8	m2-display-snap	app	S	3	done	M2-a3	Viewport playback commands playback.seek|play|pause|rewind (SC-M2-18)
 M2-b1	m2-perf	app	M	2	done	M2-a2	Perf harness first: generated torus, orbit step, vsync switch, perf commands, launcher
 M2-b2	m2-perf	app	M	3	done	M2-b1,M3-b1a,M3-b1b	Mesh caches, sort-based edges, ray query on shared BVH, Arc meshes
@@ -44,11 +44,11 @@ M3-c6	m3-tests-motion	lib	L	4	done	M3-c4,M3-c3	Fly-by on joint moves: plan_joint
 M3-a1	m3-tests-motion	lib	S	1	done	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
 M3-a3	m3-tests-motion	lib	S	2	done	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
 M3-c10	m3-tests-motion	lib	M	5	done	M3-a3,M3-c6	Reorientation near a reversal keeps the tool's angular acceleration within the planning value; M3-a3's known-open flag goes
-M3-c11	m3-tests-motion	lib	S	6	open	M3-c8,M3-c10	The time of a singularity minimum that a move holds is the first moment it is reached; the close hold of the golden files compares those times again
+M3-c11	m3-tests-motion	lib	S	6	done	M3-c8,M3-c10	The time of a singularity minimum that a move holds is the first moment it is reached; the close hold of the golden files compares those times again
 M3-a2	m3-tests-motion	lib	S	6	done	M3-c1,M3-c2,M3-c6,M3-c10	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
 M3-c7	m3-tests-motion	app	S	3	done	M3-c1,M3-c2,M3-c3	Motion E2E scenarios SC-M3-10, SC-M3-11, SC-M3-12 through the app
 M3-c8	m3-tests-motion	app	M	4	done	M3-c4	Singularity reporting in both Run tabs, motion.singularities, SC-M3-13
-M3-c9	m3-tests-motion	app	S	5	open	M3-c6	Joint fly-by E2E scenario SC-M3-15 through the app
+M3-c9	m3-tests-motion	app	S	5	done	M3-c6	Joint fly-by E2E scenario SC-M3-15 through the app
 M3-c5	m3-tests-motion	lib	M	13	optional	M4-c4,M3-c3,M3-c4	SingArea \Wrist interpolation (not scheduled; only if later approved)
 M3-b1a	m3-collision	lib	S	0	done		station-model BVH with AABB and nearest queries, cached on Mesh
 M3-b1b	m3-collision	lib	M	1	done	M3-b1a	kine::collide shapes, signed-volumes GJK, TriMesh over the shared BVH
@@ -57,8 +57,8 @@ M3-b3	m3-collision	app	M	4	open	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.r
 M3-b4a	m3-collision	app	M	5	open	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
 M3-b4b	m3-collision	app	M	6	open	M3-b4a,M2-a5	Window: contact highlight, live check, event log, matrix editor, post-run check
 M4-a1	m4-signals-interrupts	lib	M	5	done	M3-c6	Error model, ERR table, retry limit, TPWrite fix and the D3 ADR
-M4-a2a	m4-signals-interrupts	lib	M	8	open	M4-a1,M4-c2,M4-c3	Signal matrix, scripted inputs, outputs, blocked waits and motion on the machine
-M4-a2b	m4-signals-interrupts	lib	S	9	open	M4-a2a	Wait options (MaxTime, TimeFlag, ErrorNumber, TimeOutSignal) and WaitUntil polling
+M4-a2a	m4-signals-interrupts	lib	M	8	done	M4-a1,M4-c2,M4-c3	Signal matrix, scripted inputs, outputs, blocked waits and motion on the machine
+M4-a2b	m4-signals-interrupts	lib	S	9	done	M4-a2a	Wait options (MaxTime, TimeFlag, ErrorNumber, TimeOutSignal) and WaitUntil polling
 M4-b1a	m4-signals-interrupts	lib	M	10	open	M4-a2b	CONNECT, ISignalDI/DO, ITimer, IDelete; TRAP delivery as pushed activations
 M4-b1b	m4-signals-interrupts	lib	S	11	open	M4-b1a	ISleep, IWatch, IDisable, IEnable, queue limits and the not-yet list
 M4-a3a	m4-signals-interrupts	app	M	13	open	M4-a2b,M4-b1a,M4-c4	App I/O model, .ostation io section, io.* commands, facade, goldens, SC-M4-02
@@ -126,7 +126,7 @@ M8-2a11	m8-s2	app	M	12	open	M8-2a10	Headless view through an offscreen wgpu rend
 M8-3a1	m8-s3-oauth	lib	S	1	done	M8-3b-1	OAuth core: random, PKCE, base64url, form/query, token parsing, claim checks
 M8-3a2	m8-s3-oauth	lib	M	2	done	M8-3a1	Loopback listener, browser opener, discovery, auth-code flow, mock authorization server
 M8-3a3	m8-s3-oauth	lib	S	3	done	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
-M8-3a4	m8-s3-oauth	lib	M	5	open	M8-3a2,M8-3b-2,M8-2a4a,M8-2a4b	Chunked token store, token cache with cross-process lock, OAuth arm of auth::apply, sign-out
+M8-3a4	m8-s3-oauth	lib	M	5	done	M8-3a2,M8-3b-2,M8-2a4a,M8-2a4b	Chunked token store, token cache with cross-process lock, OAuth arm of auth::apply, sign-out
 M8-3a6	m8-s3-oauth	lib	M	3	done	M8-3a2	RS256 ID-token signature check for ChatGPT, own bignum, JWKS fetch
 M8-3a5	m8-s3-oauth	lib	M	7	open	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a5b,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
 M8-3a7	m8-s3-oauth	app	L	12	open	M8-3a5,M8-3b-2,M8-2a8,M8-2a10	App: signin/signout commands, Preferences cards, demo scene, E2E SC-M8-09

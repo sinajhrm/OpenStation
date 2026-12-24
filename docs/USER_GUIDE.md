@@ -358,6 +358,12 @@ example Speed ▸ v500 on twelve selected moves sets all twelve, Spin Z ▸
 +90° turns every selected target. With a mixed selection the 3D view's
 menu offers what they share (Move / rotate…, Align…, Fit, Copy, Delete).
 
+**Earlier in main / Later in main** (a station's path menu) move the path
+one place in the order `main` calls the paths; with several paths
+selected they all move one place at once (one undo step). A path that is
+already first (or last) stays. In the Command line: `path.order
+paths=Path_20 up=true` (or `down=true`, or `to=1` to put them first).
+
 **Properties of several:** with several things selected the Properties
 tab shows what they share, "(mixed)" where they differ, and changes all
 of them at once (one undo step) — **Rename 3…** renames them all (see
@@ -711,6 +717,8 @@ Notes on the providers:
   `az login`, then try again."; what the CLI printed is never shown, since
   it may hold a secret. These two providers have not been tried against a
   live Azure service yet.
+- A provider set up for OAuth sign-in shows "OAuth sign-in" in the
+  provider list; signing in and out from the window comes later.
 
 **2. Open the Assistant.** Press **Ctrl+L**, or go to the **AI** ribbon
 tab and click **Assistant**. It opens beside the other panels.
@@ -1286,6 +1294,16 @@ shows its pose in its work object (read only) above the Move button.
   **Teach MoveL**. This makes a new target where the flange is and adds it
   as a move. It is one undo step, which takes the target away too.
 
+  Teach is also a command: `path.teach path=Path_10 kind=j` adds a MoveJ
+  to a new target where the robot's TCP is now, at the end of Path_10
+  (`name=` names the target, `wobj=` picks the work object, `step=`,
+  `before=` or `after=` puts the move elsewhere, `speed=` and `zone=`
+  replace the defaults). With a controller backup open, `path.teach
+  path=Seam_1` writes a new robtarget with the robot's configuration into
+  the routine, like the move it goes next to (`tool=` and `wobj=` change
+  that). The Teach buttons and Ctrl+T / Ctrl+Shift+T run this command, so
+  the Command line shows what they did.
+
 ### A path along part edges (tool P)
 
 1. Press **P** (or **Edges** in the toolbar, or **From edges…**). Edges
@@ -1753,6 +1771,34 @@ robot, as for every configuration OpenStation writes.
   long-jump recovery (`LONG_JMP_ALL_ERR`), and `TRYNEXT` after an error in
   the condition of an `IF`, `WHILE`, `FOR` or `TEST` statement (the
   program stops with a message saying so; `RETRY` works there).
+- **Signals in a simulated run.** A simulated program can set outputs
+  with `Set`, `Reset`, `InvertDO`, `SetDO` (also `\SDelay` and `\Sync`),
+  `PulseDO` (also `\High` and `\PLength`), `SetAO` and `SetGO`, read
+  signals in expressions (`IF diPart = 1 THEN ...`) and with `DInput`,
+  `DOutput`, `AInput`, `AOutput`, `GInput` and `GOutput`, and wait for a
+  signal with `WaitDI` and `WaitDO`. A wait ends at the moment the signal
+  changes. When nothing in the run can change the awaited signal, the run
+  stops with "would wait forever"; a backup's run answers such waits after
+  its response time (0.5 s unless changed), and the trace marks those
+  values as simulated. `ErrWrite` messages appear in the log with their
+  number (80001, 80002 with `\W`, 80003 with `\I`); `Break` is noted in the
+  log and the run goes on. A station's hook instructions and process
+  templates may use these instructions too. The I/O tab, scripted inputs
+  set up from the window and the `io.*` commands come later; until then
+  nothing new can be set up from the window.
+- **Waiting with a time limit.** `WaitDI`, `WaitDO` and `WaitUntil` accept
+  `\MaxTime`. When the time runs out, the routine's error handler gets
+  `ERR_WAIT_MAXTIME` (use `RETRY` to wait again, `TRYNEXT` to go on); with
+  `\TimeFlag:=flag` the flag becomes TRUE instead and the program goes on,
+  and with `\ErrorNumber:=err` the variable receives `ERR_WAIT_MAXTIME`
+  (it is 0 when the wait ended in time). `\TimeOutSignal:=doX` sets `doX`
+  to 0 when the wait begins and to 1 when it times out. `WaitUntil` checks
+  its condition at once and then every 0.1 s (or every `\PollRate`, at
+  least 0.004 s), so it ends at the first check after the condition became
+  true. The FlexPendant message options (`\Visualize` and the others) are
+  not shown. A wait whose signal the simulated cell answers automatically
+  (a backup's response time, 0.5 s unless changed) times out first when
+  its `\MaxTime` is shorter than the response time.
 - **The RAPID tab** (Properties panel, "Program", **RAPID** tab): the
   module text itself, prefilled from your rows. Edit it freely —
   including instructions the rows cannot express yet, like `Set` or
@@ -2331,8 +2377,9 @@ not built yet).
   the arm nearest stretched straight or folded flat (the elbow
   singularity); each axis nearest its limit. Under them, **Moves near a
   singularity**: every MoveL/MoveC whose closest approach is under 2°
-  (wrist), 50 mm (shoulder) or 2° (elbow), with its closest value. These
-  limits are OpenStation's choice, not ABB's; joint moves are not listed,
+  (wrist), 50 mm (shoulder) or 2° (elbow), with its closest value. When a
+  move stays at its closest distance for a while, the time shown is the
+  first moment it gets there. These limits are OpenStation's choice, not ABB's; joint moves are not listed,
   because interpolating the axes passes a singular posture without
   trouble. The run log says the same in one note per move and kind, and
   `motion.singularities` lists the same moves (with limits of your own if
