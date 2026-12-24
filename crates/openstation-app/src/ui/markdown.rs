@@ -13,7 +13,9 @@
 //! A code block has Copy; a RAPID block (its fence says `rapid`, or its text
 //! starts with `MODULE`) has "Open in Code tab" as well, which hands the
 //! text to the Code tab's editor: a window action that changes nothing in
-//! the station, so it has no engine command.
+//! the station, so it has no engine command. A code block keeps its lines
+//! (a wrapped RAPID statement would read as two) and scrolls sideways when
+//! a line is wider than the panel.
 
 use eframe::egui;
 use std::collections::HashMap;
@@ -337,7 +339,7 @@ impl MdView {
         }
         let entry = self.entries.get_mut(&k)?;
         entry.used = self.frame;
-        paint(ui, &entry.blocks)
+        paint(ui, k, &entry.blocks)
     }
 }
 
@@ -440,6 +442,9 @@ fn lay_out(ui: &egui::Ui, blocks: &[Block], look: Look) -> Vec<Laid> {
                 for s in &mut job.sections {
                     s.format.font_id = egui::FontId::monospace(look.size * 0.92);
                 }
+                // Code keeps its lines: a wrapped RAPID statement would
+                // read as two. The block scrolls sideways instead.
+                job.wrap.max_width = f32::INFINITY;
                 Laid::Code {
                     galley: painter.layout_job(job),
                     lang: lang.clone(),
@@ -453,11 +458,12 @@ fn lay_out(ui: &egui::Ui, blocks: &[Block], look: Look) -> Vec<Laid> {
     out
 }
 
-/// Paint what was laid out (cheap: no text is laid out here).
-fn paint(ui: &mut egui::Ui, blocks: &[Laid]) -> Option<MdAct> {
+/// Paint what was laid out (cheap: no text is laid out here); `answer` is
+/// the answer's key, which keeps each code block's sideways scroll apart.
+fn paint(ui: &mut egui::Ui, answer: u64, blocks: &[Laid]) -> Option<MdAct> {
     use crate::i18n::{WorkText as W, tw};
     let mut act = None;
-    for b in blocks {
+    for (i, b) in blocks.iter().enumerate() {
         match b {
             Laid::Text {
                 galley,
@@ -508,7 +514,13 @@ fn paint(ui: &mut egui::Ui, blocks: &[Laid]) -> Option<MdAct> {
                                 act = Some(MdAct::OpenInCode(text.clone()));
                             }
                         });
-                        ui.add(egui::Label::new(Arc::clone(galley)).selectable(true));
+                        // Lines longer than the panel scroll sideways.
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("md_code", answer, i))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(Arc::clone(galley)).selectable(true));
+                            });
                     });
             }
             Laid::Rule => {
@@ -625,6 +637,35 @@ mod tests {
             })
             .collect();
         assert_eq!(offers, [true, false]);
+    }
+
+    /// In a narrow panel a paragraph wraps, but a code block keeps one row
+    /// per line: its long lines scroll sideways instead.
+    #[test]
+    fn code_lines_are_not_wrapped_in_a_narrow_panel() {
+        let text = "A paragraph long enough to wrap more than once in a panel this narrow.\n\n\
+                    ```rapid\nMoveL Offs(pTable, 100, 200, 50), v1000, z10, tTorch\\WObj:=wTable;\nENDPROC\n```";
+        let ctx = egui::Context::default();
+        let mut rows = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let look = Look {
+                width: 120.0,
+                size: 13.0,
+                text: egui::Color32::WHITE,
+                strong: egui::Color32::WHITE,
+            };
+            let laid = lay_out(ui, &parse(text), look);
+            let count = |l: &Laid| match l {
+                Laid::Text { galley, .. } | Laid::Code { galley, .. } => galley.rows.len(),
+                Laid::Rule => 0,
+            };
+            rows = Some((count(&laid[0]), count(&laid[1])));
+        });
+        // Nothing draws the font textures here.
+        out.textures_delta.clear();
+        let (paragraph, code) = rows.unwrap();
+        assert!(paragraph > 1, "the paragraph has {paragraph} rows");
+        assert_eq!(code, 2, "one row per line of code");
     }
 
     /// Multi-byte characters are never split by the span reader.
