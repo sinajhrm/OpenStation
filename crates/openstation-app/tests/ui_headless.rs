@@ -1,0 +1,253 @@
+//! The window driven without a window ([`openstation_app::ui::testkit`]):
+//! real frames, real egui pointer events through the real menus, no GPU
+//! and nothing of the user's touched. The window-test level of
+//! `docs/testing.md`, before screenshots.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use openstation_app::i18n::{EditText as E, Text, fill, te, tr};
+use openstation_app::render::SceneFrame;
+use openstation_app::ui::Startup;
+use openstation_app::ui::testkit::Headless;
+use station_model::scene::{DisplayMode, ObjectKind};
+use std::path::PathBuf;
+
+/// A fresh, empty scratch directory unique to this test.
+fn scratch(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("openstation-ui-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The index of a part's mesh in the station.
+fn mesh_of(h: &Headless, name: &str) -> usize {
+    let s = &h.app.automation.state;
+    let id = s.object_by_name(name).unwrap();
+    s.station.object(id).unwrap().mesh.unwrap().0
+}
+
+fn items_of(frame: &SceneFrame, mesh: usize) -> Vec<DisplayMode> {
+    frame
+        .items
+        .iter()
+        .filter(|i| i.mesh == mesh)
+        .map(|i| i.mode)
+        .collect()
+}
+
+fn visible(h: &Headless, name: &str) -> bool {
+    let s = &h.app.automation.state;
+    let id = s.object_by_name(name).unwrap();
+    s.station.object(id).unwrap().display.visible
+}
+
+#[test]
+fn the_window_runs_frames_headless() {
+    let mut h = Headless::new(Startup::default());
+    h.frames(10);
+    // The window laid itself out: the menu bar, and the 3D view saying it
+    // has no renderer (no GPU here); the status bar greets.
+    assert_eq!(h.status(), tr(Text::StatusReady));
+    let texts = h.texts();
+    assert!(texts.iter().any(|t| t == te(E::MenuFile)), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t == tr(Text::RendererMissing)),
+        "{texts:?}"
+    );
+    // Nothing of the user's: Open recent is in memory.
+    assert_eq!(h.app.automation.recent.store(), None);
+    // The demo station is loaded and nothing is on the undo list.
+    assert!(h.app.automation.state.object_by_name("Plate").is_ok());
+    assert_eq!(h.app.automation.state.journal.undo_len(), 0);
+}
+
+#[test]
+fn display_mode_change_reaches_the_frame() {
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    let plate = mesh_of(&h, "Plate");
+    let before = h.scene_frame();
+    assert_eq!(items_of(&before, plate), [DisplayMode::Shaded]);
+
+    // WHEN the plate is set to Bounding box as a window control sets it.
+    h.run("display.set objects=Plate mode=bounding_box")
+        .unwrap();
+    h.frames(1);
+    let boxed = h.scene_frame();
+    // THEN the very next frame draws no mesh for it, but its box: the 12
+    // edges of an axis-aligned box, two line vertices each.
+    assert!(items_of(&boxed, plate).is_empty(), "{:?}", boxed.items);
+    assert_eq!(boxed.lines.len(), before.lines.len() + 12 * 2);
+    assert_eq!(boxed.items.len(), before.items.len() - 1);
+
+    // WHEN every part is drawn as points.
+    h.run("display.global mode=points").unwrap();
+    h.frames(1);
+    let points = h.scene_frame();
+    // THEN every mesh is drawn as points, the plate too (the global mode
+    // wins over its own), and its box is gone.
+    assert!(!points.items.is_empty());
+    assert!(
+        points.items.iter().all(|i| i.mode == DisplayMode::Points),
+        "{:?}",
+        points.items.iter().map(|i| i.mode).collect::<Vec<_>>()
+    );
+    assert_eq!(items_of(&points, plate), [DisplayMode::Points]);
+    assert_eq!(points.lines.len(), before.lines.len());
+
+    // AND back to each part's own mode: the plate's box again.
+    h.run("display.global mode=own").unwrap();
+    let own = h.scene_frame();
+    assert!(items_of(&own, plate).is_empty());
+    assert_eq!(own.lines.len(), boxed.lines.len());
+}
+
+#[test]
+fn sc_m2_15_right_click_hide_and_hover_in_the_window() {
+    // GIVEN the demo station with the plate selected, parts only
+    // selectable (what `--demo-menu hide` sets up), and the robot turned
+    // out of the way (A4).
+    let mut h = Headless::new(Startup {
+        demo_menu: Some("hide".to_owned()),
+        ..Startup::default()
+    });
+    h.run("robot.joints deg=-90,0,0,0,0,0").unwrap();
+    let steps = h.app.automation.state.journal.undo_len();
+    assert!(visible(&h, "Plate"));
+
+    // WHEN the pointer right-clicks the plate and clicks Hide in its menu.
+    assert!(h.run_demo("hide", 600), "the hide script did not finish");
+
+    // THEN the plate is hidden, in one undo step, and the status bar names it.
+    assert!(!visible(&h, "Plate"));
+    assert!(visible(&h, "Table"));
+    assert_eq!(h.app.automation.state.journal.undo_len(), steps + 1);
+    assert_eq!(h.status(), fill(te(E::CtxHidden), &["Plate"]));
+
+    // GIVEN a fresh window, the robot turned out of the way.
+    let mut h = Headless::new(Startup::default());
+    h.run("robot.joints deg=-90,0,0,0,0,0").unwrap();
+    // WHEN the pointer rests over the first part that is not selected.
+    assert!(h.run_demo("hover", 600), "the hover script did not finish");
+    // THEN what the window highlights is what a pick at that pixel hits,
+    // and it is a part or a fixture (A6: the table or the plate on it).
+    let (pixel, size) = h.pointer_in_view().unwrap();
+    let state = &h.app.automation.state;
+    let hit = state
+        .hit_at(pixel, size)
+        .expect("something under the pointer");
+    let object = state.station.object(hit.object).unwrap();
+    assert!(
+        matches!(object.kind, ObjectKind::Part | ObjectKind::Fixture),
+        "{:?}",
+        object.kind
+    );
+    assert_eq!(h.hovered_name(), Some(object.name.as_str()));
+}
+
+#[test]
+fn sc_m2_16_open_recent_in_the_file_menu_and_through_the_window() {
+    let dir = scratch("sc-m2-16-window");
+    // GIVEN two saved stations A and B.
+    let a = dir.join("station_a.ostation");
+    let b = dir.join("station_b.ostation");
+    let mut state = openstation_app::state::AppState::demo();
+    openstation_app::archive::save_file(&state, &a).unwrap();
+    state.station.global_mode = Some(DisplayMode::Wireframe);
+    openstation_app::archive::save_file(&state, &b).unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+
+    // WHEN both are opened as the window opens them, then File > Open
+    // recent is opened with the pointer.
+    h.run(&format!("open path=\"{}\"", a.display())).unwrap();
+    h.run(&format!("open path=\"{}\"", b.display())).unwrap();
+    assert!(
+        h.run_demo("recent", 600),
+        "the recent script did not finish"
+    );
+
+    // THEN the menu lists B, then A, numbered as recent.list numbers them.
+    let texts = h.texts();
+    assert!(
+        texts.iter().any(|t| t == "1  station_b.ostation"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "2  station_a.ostation"),
+        "{texts:?}"
+    );
+    let listed = h.run("recent.list").unwrap();
+    assert_eq!(listed.rows.len(), 2, "{:?}", listed.rows);
+    assert!(listed.rows[0].starts_with("1  ") && listed.rows[0].ends_with("station_b.ostation"));
+
+    // WHEN the second is opened from the list: the window opens A its own
+    // way (the window's sentence, not the engine's "opened …").
+    let out = h.run("recent.open n=2").unwrap();
+    let loaded = tr(Text::StatusStationLoaded).replacen("{}", &a.display().to_string(), 1);
+    assert_eq!(out.message, loaded);
+    assert_eq!(h.status(), loaded);
+    assert_eq!(
+        h.app.automation.state.station_path.as_deref(),
+        Some(a.as_path())
+    );
+    assert_eq!(h.app.automation.state.station.global_mode, None);
+
+    // WHEN B's file is gone and the list's second entry (now B) is opened:
+    // refused, named, and taken off the list; A stays open.
+    std::fs::remove_file(&b).unwrap();
+    let err = h.run("recent.open n=2").unwrap_err();
+    assert!(
+        err.message.contains("station_b.ostation"),
+        "{}",
+        err.message
+    );
+    assert_eq!(h.status(), err.message);
+    assert_eq!(h.app.automation.recent.paths().len(), 1);
+    assert_eq!(
+        h.app.automation.state.station_path.as_deref(),
+        Some(a.as_path())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_station_that_does_not_load_is_refused_by_the_window_as_headless() {
+    use openstation_app::api::{self, Call, Ctx};
+    let dir = scratch("open-corrupt");
+    // GIVEN a station file that is there but is not a station.
+    let bad = dir.join("broken.ostation");
+    std::fs::write(&bad, "not a station file\n").unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.app.automation.recent.add(&bad).unwrap();
+
+    // WHEN the window opens it from Open recent, and by its path.
+    let from_recent = h.run("recent.open n=1").unwrap_err();
+    // THEN it is refused with the status bar's sentence, naming the file,
+    // and the demo station stays open.
+    assert_eq!(h.status(), from_recent.message);
+    assert!(
+        from_recent.message.contains(&bad.display().to_string()),
+        "{}",
+        from_recent.message
+    );
+    assert_eq!(h.app.automation.state.station_path, None);
+    assert!(h.app.automation.state.object_by_name("Plate").is_ok());
+    let by_path = h
+        .run(&format!("open path=\"{}\"", bad.display()))
+        .unwrap_err();
+    assert_eq!(by_path.message, from_recent.message);
+
+    // AND the engine without a window refuses the same call too.
+    let mut app =
+        openstation_app::hook::AppAutomation::new(openstation_app::state::AppState::demo());
+    app.recent.add(&bad).unwrap();
+    let mut ctx = Ctx {
+        app: &mut app,
+        settings: None,
+    };
+    assert!(api::run(&mut ctx, &Call::parse("recent.open n=1").unwrap()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

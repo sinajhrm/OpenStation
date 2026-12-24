@@ -659,6 +659,12 @@ impl DemoPointer {
         self.next >= self.steps.len() && self.sent_at.is_none_or(|t| now - t >= MENU_SETTLE_S)
     }
 
+    /// Where the script put the pointer last (screen points), once it has
+    /// moved it.
+    pub(super) fn at(&self) -> Option<egui::Pos2> {
+        self.at
+    }
+
     /// The script drags the Opacity slider: Properties keeps its Display
     /// section open for it.
     pub(super) fn drags_opacity(&self) -> bool {

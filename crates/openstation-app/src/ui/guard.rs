@@ -125,7 +125,10 @@ impl OpenStationApp {
                 return;
             }
             Pending::Run(cmd) => self.run_command(ctx, cmd),
-            Pending::Open(path) => self.open_any(&path),
+            Pending::Open(path) => {
+                // A failure is in the status bar.
+                self.open_any(&path);
+            }
         }
         self.leave_ok = false;
     }

@@ -923,8 +923,10 @@ impl CellUi {
 
 impl OpenStationApp {
     /// Open a controller backup (folder or `.tar`) as the station; it goes
-    /// on File ▸ Open recent.
-    pub(super) fn open_backup(&mut self, path: &Path) {
+    /// on File ▸ Open recent. False when it failed at once (the status bar
+    /// says why); a read started in the background is true and reports
+    /// when it is done.
+    pub(super) fn open_backup(&mut self, path: &Path) -> bool {
         // Read and built in the background (a large backup takes a
         // while); verification runs open it at once.
         if self.smoke == super::SmokeMode::Off {
@@ -942,11 +944,13 @@ impl OpenStationApp {
                     }
                 })
             });
-            return;
+            return true;
         }
-        if self.load_backup(path) {
+        let opened = self.load_backup(path);
+        if opened {
             self.remember(path);
         }
+        opened
     }
 
     /// Open a controller backup as the station; whether it opened.

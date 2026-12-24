@@ -104,7 +104,7 @@ pub fn tried_on_copy(spec: &Spec) -> bool {
 fn destructive(command: &str) -> bool {
     command.contains("delete")
         || command.contains("uncall")
-        || matches!(command, "open" | "station.new")
+        || matches!(command, "open" | "recent.open" | "station.new")
 }
 
 /// The engine command a tool runs.
@@ -1117,7 +1117,7 @@ mod tests {
     /// The commands that asked in every mode when that was a list of names
     /// in this file, before commands declared a kind. A package that adds
     /// a File command adds its name here.
-    const FILE_COMMANDS: [&str; 8] = [
+    const FILE_COMMANDS: [&str; 11] = [
         "open",
         "save",
         "import",
@@ -1126,6 +1126,9 @@ mod tests {
         "export.program",
         "export.geometry",
         "measure.export",
+        "recent.list",
+        "recent.open",
+        "recent.clear",
     ];
 
     fn spec(name: &str) -> &'static Spec {
@@ -1185,6 +1188,42 @@ mod tests {
         }
         assert_eq!(Snapshot::take(&app.state), before);
         assert!(app.previews.is_empty());
+    }
+
+    #[test]
+    fn recent_commands_always_ask() {
+        // The recent files' paths can name customers or projects: even in
+        // Auto an AI client's call waits for the user, and none of them
+        // runs or reads the list before that.
+        let mut app = AppAutomation::new(AppState::demo());
+        app.recent
+            .add(std::path::Path::new("customer_cell.ostation"))
+            .unwrap();
+        let auto = Env {
+            mode: PermissionMode::Auto,
+            window: true,
+        };
+        for (name, args) in [
+            ("recent.list", json!({})),
+            ("recent.open", json!({"n": 1})),
+            ("recent.clear", json!({})),
+        ] {
+            let n = call(&mut app, &auto, &tc(&tool_name(name), args));
+            let Next::Approve(Approval { files: true, .. }) = n else {
+                panic!("{name} in Auto: {n:?}")
+            };
+            assert!(always_asks(spec(name)), "{name}");
+            assert!(!is_reading(spec(name)), "{name}");
+            assert!(!tried_on_copy(spec(name)), "{name}");
+        }
+        assert_eq!(app.recent.paths().len(), 1, "nothing ran");
+        // Opening one replaces the station, as `open` does; the client is
+        // told so. Listing and clearing do not.
+        let hint = |name: &str| tool_of(spec(name))["annotations"]["destructiveHint"].clone();
+        assert_eq!(hint("recent.open"), json!(true));
+        assert_eq!(hint("open"), json!(true));
+        assert_eq!(hint("recent.list"), json!(false));
+        assert_eq!(hint("recent.clear"), json!(false));
     }
 
     #[test]

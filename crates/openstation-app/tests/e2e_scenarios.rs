@@ -3865,3 +3865,218 @@ fn sc_m1_01_builtin_arguments_are_checked_against_the_manual() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Run one engine command as a script or a client does (no window).
+fn engine(app: &mut AppAutomation, line: &str) -> Result<openstation_app::api::Outcome, String> {
+    use openstation_app::api::{self, Call, Ctx};
+    let call = Call::parse(line).map_err(|e| e.message)?;
+    let mut ctx = Ctx {
+        app,
+        settings: None,
+    };
+    api::run(&mut ctx, &call).map_err(|e| e.message)
+}
+
+/// SC-M2-15, the engine half: hide, show everything, show only. The
+/// right-click Hide and the hover highlight in the window are
+/// `tests/ui_headless.rs::sc_m2_15_right_click_hide_and_hover_in_the_window`.
+#[test]
+fn sc_m2_15_hide_show_only_and_show_everything() {
+    use station_model::scene::ObjectKind;
+
+    let visible = |app: &AppAutomation, name: &str| display_of(app, name).visible;
+    let robot_shown = |app: &AppAutomation| {
+        let objects = app.state.station.objects();
+        let robot: Vec<_> = objects
+            .iter()
+            .filter(|o| matches!(o.kind, ObjectKind::Robot | ObjectKind::RobotLink))
+            .collect();
+        assert!(robot.len() >= 7, "the robot and its links");
+        robot.iter().all(|o| o.display.visible)
+    };
+
+    // GIVEN the demo station, the robot turned out of a view from above
+    // the plate (A4).
+    let mut app = AppAutomation::new(AppState::demo());
+    engine(&mut app, "robot.joints deg=-90,0,0,0,0,0").unwrap();
+    let steps = |app: &AppAutomation| app.state.journal.undo_len();
+    let at_first = steps(&app);
+
+    // WHEN the plate is hidden.
+    let out = engine(&mut app, "object.hide objects=Plate").unwrap();
+    // THEN it reports hidden, in one undo step; the table stays.
+    assert_eq!(out.message, "hid 1 part");
+    assert!(!visible(&app, "Plate") && visible(&app, "Table"));
+    assert!(display_of(&app, "Plate").drawn.hidden);
+    assert_eq!(steps(&app), at_first + 1);
+    // AND a hidden part is not hit: a free target cast down through the
+    // plate's middle lands on the table under it (z = 720; the plate's top
+    // is at 730). A ray/triangle point: within 1e-9 mm.
+    let out = engine(
+        &mut app,
+        "target.snap at=1600,0,730 mode=free name=pThrough",
+    )
+    .unwrap();
+    assert!(out.message.contains("on Table"), "{}", out.message);
+    let [x, y, z] = world_translation(&app, "pThrough");
+    assert!((x - 1600.0).abs() < 1e-9 && y.abs() < 1e-9, "{x} {y}");
+    assert!((z - 720.0).abs() < 1e-9, "{z}");
+    engine(&mut app, "undo").unwrap();
+    assert_eq!(steps(&app), at_first + 1);
+
+    // WHEN everything is shown.
+    let out = engine(&mut app, "object.show").unwrap();
+    // THEN all is visible and it says how many it showed; one undo step.
+    assert_eq!(out.message, "showed 1 part");
+    assert!(visible(&app, "Plate") && visible(&app, "Table"));
+    assert_eq!(steps(&app), at_first + 2);
+
+    // WHEN only the table is shown.
+    let out = engine(&mut app, "display.show-only objects=Table").unwrap();
+    // THEN the table, the robot and the work object stay, the plate goes;
+    // one undo step.
+    assert!(out.message.contains("hid 1 part"), "{}", out.message);
+    assert!(visible(&app, "Table") && visible(&app, "wobj_plate"));
+    assert!(robot_shown(&app));
+    assert!(!visible(&app, "Plate"));
+    assert_eq!(steps(&app), at_first + 3);
+
+    // WHEN everything is shown again, and that is undone.
+    let out = engine(&mut app, "object.show").unwrap();
+    assert_eq!(out.message, "showed 1 part");
+    assert!(visible(&app, "Plate"));
+    assert_eq!(steps(&app), at_first + 4);
+    engine(&mut app, "undo").unwrap();
+    // THEN undo goes back to "only the table".
+    assert!(!visible(&app, "Plate") && visible(&app, "Table"));
+    assert_eq!(steps(&app), at_first + 3);
+    // AND showing what is shown changes nothing and records nothing.
+    engine(&mut app, "object.show").unwrap();
+    let out = engine(&mut app, "object.show").unwrap();
+    assert_eq!(out.message, "showed 0 parts");
+    assert_eq!(steps(&app), at_first + 4);
+}
+
+/// SC-M2-16: Open recent through the engine, with the list kept in a file.
+/// The File menu showing the same list is
+/// `tests/ui_headless.rs::sc_m2_16_open_recent_in_the_file_menu_and_through_the_window`.
+#[test]
+fn sc_m2_16_open_recent_lists_opens_and_forgets() {
+    use openstation_app::recent::RecentFiles;
+
+    let dir = scratch("sc-m2-16");
+    let store = dir.join("settings").join("recent.txt");
+    let stored = || -> Vec<PathBuf> {
+        std::fs::read_to_string(&store)
+            .unwrap_or_default()
+            .lines()
+            .map(PathBuf::from)
+            .collect()
+    };
+    let target_names = |app: &AppAutomation| -> Vec<String> {
+        app.state
+            .station
+            .targets()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    };
+
+    // GIVEN two saved stations A and B, each with a target of its own.
+    let a = dir.join("station_a.ostation");
+    let b = dir.join("station_b.ostation");
+    for (path, target) in [(&a, "pA"), (&b, "pB")] {
+        let mut maker = AppAutomation::new(AppState::demo());
+        engine(
+            &mut maker,
+            &format!("target.create name={target} at=10,20,30"),
+        )
+        .unwrap();
+        archive::save_file(&maker.state, path).unwrap();
+    }
+    // AND a facade whose Open recent is kept in a scratch file.
+    let mut app = AppAutomation::new(AppState::demo());
+    app.recent = RecentFiles::load(store.clone());
+
+    // WHEN A, then B, are opened.
+    engine(&mut app, &format!("open path=\"{}\"", a.display())).unwrap();
+    engine(&mut app, &format!("open path=\"{}\"", b.display())).unwrap();
+    // THEN the list is B, A: newest first, numbered, and in the file.
+    let out = engine(&mut app, "recent.list").unwrap();
+    assert_eq!(
+        out.rows,
+        [format!("1  {}", b.display()), format!("2  {}", a.display())]
+    );
+    assert_eq!(
+        out.message,
+        "2 recent files, newest first (recent.open n=… opens one)"
+    );
+    assert_eq!(stored(), [b.clone(), a.clone()]);
+
+    // WHEN the second is opened.
+    let out = engine(&mut app, "recent.open n=2").unwrap();
+    // THEN it is A, as `open` would load it, and A is on top.
+    assert!(out.reloaded);
+    assert_eq!(out.message, format!("opened {}", a.display()));
+    let names = target_names(&app);
+    assert!(names.iter().any(|n| n == "pA"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "pB"), "{names:?}");
+    assert_eq!(app.state.station_path.as_deref(), Some(a.as_path()));
+    assert_eq!(stored(), [a.clone(), b.clone()]);
+
+    // WHEN B's file is deleted and the second entry (now B) is opened.
+    std::fs::remove_file(&b).unwrap();
+    let err = engine(&mut app, "recent.open n=2").unwrap_err();
+    // THEN it is refused, named, and taken off the list and its file; A
+    // stays open.
+    assert_eq!(
+        err,
+        format!(
+            "{} is no longer there; it was taken off Open recent.",
+            b.display()
+        )
+    );
+    assert_eq!(app.recent.paths(), std::slice::from_ref(&a));
+    assert_eq!(stored(), std::slice::from_ref(&a));
+    assert_eq!(app.state.station_path.as_deref(), Some(a.as_path()));
+    // AND a number past the list's end is refused with what it takes.
+    let err = engine(&mut app, "recent.open n=2").unwrap_err();
+    assert!(err.contains("from 1 to 1"), "{err}");
+    let err = engine(&mut app, "recent.open n=0").unwrap_err();
+    assert!(err.contains("from 1 to 1"), "{err}");
+
+    // WHEN the list is cleared.
+    let out = engine(&mut app, "recent.clear").unwrap();
+    // THEN it is empty, and so is its file.
+    assert_eq!(out.message, "Open recent cleared (1 file taken off)");
+    assert!(app.recent.paths().is_empty());
+    assert_eq!(std::fs::read_to_string(&store).unwrap(), "");
+    let err = engine(&mut app, "recent.open n=1").unwrap_err();
+    assert!(err.contains("Open recent is empty"), "{err}");
+    assert_eq!(
+        engine(&mut app, "recent.list").unwrap().message,
+        "Open recent is empty"
+    );
+
+    // AND a station saved under a new name goes on top, as one opened does.
+    let c = dir.join("station_c.ostation");
+    engine(&mut app, &format!("save path=\"{}\"", c.display())).unwrap();
+    assert_eq!(stored(), std::slice::from_ref(&c));
+
+    // AND an imported part goes on top too; opening it from the list
+    // imports it again, as File > Open recent does, and the station stays.
+    let part = mesh_sample("cube_stl.stl");
+    engine(&mut app, &format!("import path=\"{}\"", part.display())).unwrap();
+    assert_eq!(stored().len(), 2);
+    assert!(stored()[0].ends_with("cube_stl.stl"), "{:?}", stored());
+    let parts_before = entity_names(&app).len();
+    let out = engine(&mut app, "recent.open n=1").unwrap();
+    assert_eq!(
+        out.message,
+        "imported cube_stl (12 triangles, 0 exact circles)"
+    );
+    assert!(!out.reloaded);
+    assert_eq!(entity_names(&app).len(), parts_before + 1);
+    assert_eq!(app.state.station_path.as_deref(), Some(c.as_path()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

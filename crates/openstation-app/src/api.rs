@@ -27,10 +27,12 @@ pub mod commands;
 mod displaycmds;
 mod inspect;
 mod measuring;
+mod recentcmds;
 mod refs;
 mod renaming;
 mod snapcmds;
 
+pub(crate) use recentcmds::{path_to_open as recent_path_to_open, remember as remember_recent};
 pub(crate) use refs::{glob, object_list};
 pub(crate) use renaming::{items as rename_items, plan as rename_preview};
 pub(crate) use snapcmds::word_of as snap_word;
@@ -806,21 +808,24 @@ mod tests {
         }
         assert_eq!(
             files_that_edit,
-            ["station.new", "open", "import"],
+            ["station.new", "open", "import", "recent.open"],
             "the File commands that also change the station (edits: true)"
         );
         // The kinds the plan names for commands that exist today.
         for s in specs() {
             let n = s.name;
-            let expected = if matches!(n, "help" | "get" | "find" | "describe" | "overview")
+            // Open recent first: `recent.list` shows the user's file paths,
+            // so it asks like the other File commands (not Read).
+            let expected = if matches!(n, "open" | "save" | "import" | "station.new")
+                || n.starts_with("export.")
+                || n.starts_with("recent.")
+            {
+                CmdKind::File
+            } else if matches!(n, "help" | "get" | "find" | "describe" | "overview")
                 || n.ends_with(".list")
                 || n.ends_with(".read")
             {
                 CmdKind::Read
-            } else if matches!(n, "open" | "save" | "import" | "station.new")
-                || n.starts_with("export.")
-            {
-                CmdKind::File
             } else if n.starts_with("settings.")
                 || matches!(
                     n,

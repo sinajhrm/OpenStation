@@ -493,30 +493,33 @@ impl OpenStationApp {
     }
 
     /// Open whatever a path names: a backup (folder or `.tar`), a station
-    /// file, or a part to import.
-    pub(super) fn open_any(&mut self, path: &Path) {
+    /// file, or a part to import. False when it failed at once (the status
+    /// bar says why); waiting for the unsaved-work question, or a read
+    /// started in the background, is true.
+    pub(super) fn open_any(&mut self, path: &Path) -> bool {
         let replaces = crate::state::is_backup_path(path)
             || path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("ostation"));
         if replaces && self.ask_first(super::guard::Pending::Open(path.to_path_buf())) {
-            return;
+            return true;
         }
-        if crate::state::is_backup_path(path) {
+        let opened = if crate::state::is_backup_path(path) {
             self.cell_ui.open_path = path.display().to_string();
-            self.open_backup(path);
+            self.open_backup(path)
         } else if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("ostation"))
         {
-            self.load_station_file(path);
+            self.load_station_file(path)
         } else {
-            self.import_file(path);
-        }
+            self.import_file(path)
+        };
         self.focus = Focus::None;
         if let Some(id) = self.automation.state.selected {
             self.focus = Focus::Object(id);
         }
+        opened
     }
 
     pub(super) fn set_tool(&mut self, tool: Tool) {
@@ -834,7 +837,7 @@ impl OpenStationApp {
                 }
             };
         let mut ribbon_change: Option<super::ribbon::RibbonTab> = None;
-        let mut open_recent: Option<PathBuf> = None;
+        let mut open_recent: Option<usize> = None;
         let mut clear_recent = false;
         let mut global_display: Option<Option<station_model::scene::DisplayMode>> = None;
         let mut recent_rect = None;
@@ -850,7 +853,7 @@ impl OpenStationApp {
                 );
                 item(ui, &mut cmd, Command::Open, te(E::MenuOpen), true);
                 let recent = ui.menu_button(te(E::MenuRecent), |ui| {
-                    let paths = self.recent.paths();
+                    let paths = self.automation.recent.paths();
                     if paths.is_empty() {
                         ui.add_enabled(false, egui::Button::new(te(E::RecentEmpty)));
                     }
@@ -859,12 +862,13 @@ impl OpenStationApp {
                             || p.display().to_string(),
                             |n| n.to_string_lossy().into_owned(),
                         );
+                        // Numbered as recent.list numbers them.
                         if ui
                             .button(format!("{}  {name}", i + 1))
                             .on_hover_text(p.display().to_string())
                             .clicked()
                         {
-                            open_recent = Some(p.clone());
+                            open_recent = Some(i + 1);
                         }
                     }
                     ui.separator();
@@ -1155,29 +1159,19 @@ impl OpenStationApp {
         if let Some(mode) = global_display {
             self.set_global_display(mode);
         }
-        if let Some(p) = open_recent {
-            self.open_recent(&p);
+        // Open recent through the engine (`recent.open`, `recent.clear`):
+        // a file that is gone leaves the list and the status bar says so.
+        if let Some(n) = open_recent {
+            let _ = self.run_call(&crate::api::Call::new("recent.open").with("n", n));
         }
         if clear_recent {
-            let saved = self.recent.clear();
-            self.note_recent(saved);
-        }
-    }
-
-    /// Open a file from Open recent; one that is gone leaves the list.
-    fn open_recent(&mut self, path: &Path) {
-        if path.exists() {
-            self.open_any(path);
-        } else {
-            self.status = fill(te(E::RecentMissing), &[&path.display()]);
-            let saved = self.recent.remove(path);
-            self.note_recent(saved);
+            let _ = self.run_call(&crate::api::Call::new("recent.clear"));
         }
     }
 
     /// Put a file that opened (or was saved) at the top of Open recent.
     pub(super) fn remember(&mut self, path: &Path) {
-        let saved = self.recent.add(path);
+        let saved = self.automation.recent.add(path);
         self.note_recent(saved);
     }
 

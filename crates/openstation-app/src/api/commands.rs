@@ -175,6 +175,37 @@ pub(super) static SPECS: &[Spec] = &[
         run: import,
     },
     Spec {
+        name: "recent.list",
+        summary: "The files opened or saved last (File > Open recent), newest first, numbered",
+        params: &[],
+        edits: false,
+        // Not Read: the paths can name customers or projects, so an AI
+        // client always asks the user first.
+        kind: CmdKind::File,
+        run: super::recentcmds::list,
+    },
+    Spec {
+        name: "recent.open",
+        summary: "Open a file of Open recent as open does; one that is gone leaves the list",
+        params: &[req(
+            "n",
+            Kind::Integer,
+            "which: 1 is the newest (recent.list numbers them)",
+        )],
+        // It replaces the station, as `open` does.
+        edits: true,
+        kind: CmdKind::File,
+        run: super::recentcmds::open,
+    },
+    Spec {
+        name: "recent.clear",
+        summary: "Empty Open recent",
+        params: &[],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::recentcmds::clear,
+    },
+    Spec {
         name: "export.backup",
         summary: "Write the opened backup with its edited modules (folder or .tar)",
         params: &[req("path", Kind::File, "where")],
@@ -1997,11 +2028,19 @@ fn station_new(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
 
 fn open(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let path = Path::new(a.need("path")?);
+    open_path(ctx, path)
+}
+
+/// Open a station or backup (`open`, `recent.open`); the file goes on top
+/// of Open recent.
+pub(super) fn open_path(ctx: &mut Ctx<'_>, path: &Path) -> Result<Outcome, ApiError> {
     ctx.app
         .load_station(path)
         .map_err(|e| ApiError::new(e.to_string()))?;
+    let mut message = format!("opened {}", path.display());
+    super::remember_recent(&mut ctx.app.recent, path, &mut message);
     Ok(Outcome {
-        message: format!("opened {}", path.display()),
+        message,
         rows: Vec::new(),
         reloaded: true,
     })
@@ -2019,11 +2058,18 @@ fn save(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     crate::archive::save_file(s, &path).map_err(|e| ApiError::new(e.to_string()))?;
     s.station_path = Some(path.clone());
     s.mark_saved();
-    Ok(Outcome::say(format!("saved {}", path.display())))
+    let mut message = format!("saved {}", path.display());
+    super::remember_recent(&mut ctx.app.recent, &path, &mut message);
+    Ok(Outcome::say(message))
 }
 
 fn import(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
-    let path = Path::new(a.need("path")?);
+    import_path(ctx, Path::new(a.need("path")?))
+}
+
+/// Import a part file (`import`, `recent.open` on a part); the file goes
+/// on top of Open recent.
+pub(super) fn import_path(ctx: &mut Ctx<'_>, path: &Path) -> Result<Outcome, ApiError> {
     // The same sentence as the window's import: it names the file, then
     // says what is wrong with it.
     let part = state(ctx).import_path(path).map_err(|e| {
@@ -2032,10 +2078,13 @@ fn import(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
             &[&path.display().to_string(), &e.to_string()],
         ))
     })?;
-    Ok(Outcome::say(format!(
+    let mut message = format!(
         "imported {} ({} triangles, {} exact circles)",
         part.name, part.triangles, part.circles
-    )))
+    );
+    // As File ▸ Import does: the part file goes on top of Open recent.
+    super::remember_recent(&mut ctx.app.recent, path, &mut message);
+    Ok(Outcome::say(message))
 }
 
 fn export_backup(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {

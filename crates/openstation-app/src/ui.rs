@@ -61,6 +61,8 @@ mod simman;
 mod simview;
 mod snapview;
 mod tasks;
+#[doc(hidden)]
+pub mod testkit;
 mod tree;
 mod treesel;
 mod work;
@@ -163,6 +165,11 @@ pub enum SmokeMode {
     Smoke,
     /// Like `Smoke`, but save a PNG screenshot first (`--smoke-shot`).
     Shot(PathBuf),
+    /// Driven by a test without a window ([`testkit::Headless`]): like the
+    /// other verification runs, settings, recent files and templates are in
+    /// memory, and there is no autosave, no system clipboard and no local
+    /// API; the app never asks to close and takes no screenshot.
+    Headless,
 }
 
 /// Screenshot request progress for [`SmokeMode::Shot`].
@@ -275,8 +282,6 @@ pub struct OpenStationApp {
     /// Where named widgets were laid out this frame (for the scripted
     /// pointer).
     marks: std::collections::HashMap<&'static str, egui::Rect>,
-    /// File ▸ Open recent.
-    recent: crate::recent::RecentFiles,
     /// Theme, accent, interface size and the user's shortcuts.
     settings: crate::settings::Settings,
     /// What the pointer is over in the 3D view, and where it was picked.
@@ -538,8 +543,11 @@ impl OpenStationApp {
         };
         let mut state = AppState::demo();
         state.station.global_mode = demo_mode;
+        let mut automation = AppAutomation::new(state);
+        // File ▸ Open recent and the `recent.*` commands share the list.
+        automation.recent = recent;
         let mut app = Self {
-            automation: AppAutomation::new(state),
+            automation,
             smoke,
             frames: 0,
             shot_state: Arc::new(AtomicU8::new(SHOT_IDLE)),
@@ -584,7 +592,6 @@ impl OpenStationApp {
                 .as_deref()
                 .and_then(context::DemoPointer::for_menu),
             marks: std::collections::HashMap::new(),
-            recent,
             settings,
             hover: None,
             hover_at: None,
@@ -980,8 +987,9 @@ impl OpenStationApp {
         }
     }
 
-    /// Replace the whole app state with a station loaded from `path`.
-    fn load_station_file(&mut self, path: &std::path::Path) {
+    /// Replace the whole app state with a station loaded from `path`;
+    /// whether it loaded (the status bar says what happened either way).
+    fn load_station_file(&mut self, path: &std::path::Path) -> bool {
         match crate::archive::load_file(path) {
             Ok(mut state) => {
                 state.station_path = Some(path.to_path_buf());
@@ -1006,11 +1014,13 @@ impl OpenStationApp {
                 }
                 self.status = msg;
                 self.remember(path);
+                true
             }
             Err(e) => {
                 self.status = tr(Text::StatusStationLoadFailed)
                     .replacen("{}", &path.display().to_string(), 1)
                     .replacen("{}", &e.to_string(), 1);
+                false
             }
         }
     }
@@ -2252,7 +2262,8 @@ impl OpenStationApp {
     fn drive_smoke(&mut self, ctx: &egui::Context) {
         self.frames = self.frames.saturating_add(1);
         match &self.smoke {
-            SmokeMode::Off => {}
+            // The test owns the frames: nothing to close or capture.
+            SmokeMode::Off | SmokeMode::Headless => {}
             SmokeMode::Smoke => {
                 if self.frames >= 2 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2330,8 +2341,10 @@ impl OpenStationApp {
         }
     }
 
-    /// Import a mesh or exact-CAD file into the station.
-    fn import_file(&mut self, path: &std::path::Path) {
+    /// Import a mesh or exact-CAD file into the station. False when it
+    /// failed at once (the status bar says why); a read started in the
+    /// background is true and reports when it is done.
+    fn import_file(&mut self, path: &std::path::Path) -> bool {
         // Read in the background (a large STEP or SAT takes a while);
         // verification runs read it at once.
         if self.smoke == SmokeMode::Off {
@@ -2356,7 +2369,7 @@ impl OpenStationApp {
                     })
                 },
             );
-            return;
+            return true;
         }
         let result = self.state().import_path(path);
         let ok = result.is_ok();
@@ -2364,6 +2377,7 @@ impl OpenStationApp {
         if ok {
             self.remember(path);
         }
+        ok
     }
 
     fn report_import(

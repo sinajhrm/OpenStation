@@ -10,6 +10,7 @@
 - **Unit** — per crate; at least 85% line coverage on `rapid-core`, `kine`, `virtual-controller`, `backup` (cargo-llvm-cov in CI, gate from M2 onward).
 - **Integration** — crate APIs, file I/O, mock RWS conversations, archive round-trips.
 - **E2E** — drive the actual application through the M0 test-automation hook (see [architecture.md](architecture.md)); headless-capable; runs on all three OSes in CI.
+- **Window** — what only the window does (menus, right-click menus, hover, the File menu, what the 3D view is handed to draw) is driven with `openstation_app::ui::testkit::Headless`: the real window, real egui events, no GPU and no native window (`crates/openstation-app/tests/ui_headless.rs`). Screenshots come after it, for what it cannot reach (pixels, native windows); a package that needs more adds a method to `Headless`, not a second harness.
 
 ## Property-based tests (proptest)
 

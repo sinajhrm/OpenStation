@@ -97,12 +97,15 @@ impl OpenStationApp {
         self.finish_display_drag();
         let result = match call.name.to_ascii_lowercase().as_str() {
             "open" => match call.get("path") {
-                Some(p) => {
-                    self.open_any(std::path::Path::new(p));
-                    Ok(Outcome::say(self.status.clone()))
-                }
+                Some(p) => self.open_in_window(std::path::Path::new(p)),
                 None => Err(ApiError::new("open needs path=…")),
             },
+            // Open recent opens as `open` does here; which file, and a file
+            // that is gone, are the engine's (`recent.open`).
+            "recent.open" => {
+                crate::api::recent_path_to_open(&mut self.automation.recent, call.get("n"))
+                    .and_then(|path| self.open_in_window(&path))
+            }
             n if super::assistant::WINDOW_COMMANDS.contains(&n) => self.assistant_call(call),
             "simulate"
                 if call
@@ -123,6 +126,19 @@ impl OpenStationApp {
         };
         self.after_call(call, &result);
         result
+    }
+
+    /// `open` and `recent.open` in the window: opened its own way, the
+    /// status bar's sentence the answer. A file that failed to load at once
+    /// is refused with that sentence, as the engine refuses it headless; a
+    /// read started in the background (or the unsaved-work question)
+    /// answers with what the status bar says now.
+    fn open_in_window(&mut self, path: &std::path::Path) -> Result<Outcome, ApiError> {
+        if self.open_any(path) {
+            Ok(Outcome::say(self.status.clone()))
+        } else {
+            Err(ApiError::new(self.status.clone()))
+        }
     }
 
     /// After a command ran (here or in the background): shown in the

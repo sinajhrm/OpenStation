@@ -5,6 +5,12 @@
 //! user's settings folder ([`default_store`]). Nothing else is stored. A
 //! missing or unreadable file is an empty list, and a failed save leaves
 //! the list in memory: the menu must never stop the app.
+//!
+//! The list belongs to [`crate::hook::AppAutomation::recent`], so the
+//! File menu, the engine's `recent.*` commands and `open` / `save` /
+//! `import` share it. Only the window, run normally, keeps it in the
+//! user's file; everywhere else (scripts, the local API, MCP headless,
+//! tests, trial copies) it is in memory.
 
 use std::path::{Path, PathBuf};
 
@@ -88,6 +94,12 @@ impl RecentFiles {
         &self.paths
     }
 
+    /// The file the list is kept in (`None`: in memory only).
+    #[must_use]
+    pub fn store(&self) -> Option<&Path> {
+        self.store.as_deref()
+    }
+
     /// Put `path` first (made absolute; an older entry for it moves up).
     ///
     /// # Errors
@@ -164,6 +176,8 @@ mod tests {
         let store = dir.join("settings").join("recent.txt");
         let mut list = RecentFiles::load(store.clone());
         assert!(list.paths().is_empty());
+        assert_eq!(list.store(), Some(store.as_path()));
+        assert_eq!(RecentFiles::in_memory().store(), None);
         let file = |i: usize| dir.join(format!("part{i}.step"));
         for i in 0..12 {
             list.add(&file(i)).unwrap();

@@ -57,10 +57,15 @@ pub struct AppAutomation {
     pub templates: Vec<crate::process::ProcessTemplate>,
     /// Changes tried on a copy (`preview`), waiting for `apply`.
     pub previews: Vec<crate::agent::Preview>,
+    /// File ▸ Open recent: what `open`, `save` and `import` put on top and
+    /// the `recent.*` commands read. In memory unless the window, run
+    /// normally, loads the user's list into it.
+    pub recent: crate::recent::RecentFiles,
 }
 
 impl AppAutomation {
-    /// Wrap existing state (the UI constructs the demo station first).
+    /// Wrap existing state (the UI constructs the demo station first). The
+    /// recent-files list is in memory: nothing here touches the user's.
     #[must_use]
     pub fn new(state: AppState) -> Self {
         Self {
@@ -69,6 +74,7 @@ impl AppAutomation {
             clip: None,
             templates: Vec::new(),
             previews: Vec::new(),
+            recent: crate::recent::RecentFiles::in_memory(),
         }
     }
 
@@ -85,7 +91,9 @@ impl AppAutomation {
     ///   name a template;
     /// - `previews`: copied, since `apply` is itself tried on a copy and
     ///   must find the change it applies;
-    /// - `last_sim`: none: a trial is not a run of the program.
+    /// - `last_sim`: none: a trial is not a run of the program;
+    /// - `recent`: an empty list in memory, so nothing tried on a copy
+    ///   reads or writes the user's Open recent.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -94,6 +102,7 @@ impl AppAutomation {
             clip: self.clip.clone(),
             templates: self.templates.clone(),
             previews: self.previews.clone(),
+            recent: crate::recent::RecentFiles::in_memory(),
         }
     }
 }
@@ -1439,6 +1448,39 @@ mod tests {
         assert_eq!(app.state.journal.undo_len(), undo_before);
         assert_eq!((app.templates.len(), app.previews.len()), (1, 1));
         assert!(app.clip.is_some() && app.last_sim.is_some());
+    }
+
+    #[test]
+    fn trial_copy_has_an_in_memory_recent_list() {
+        use crate::api::{Call, Ctx, run};
+        let dir =
+            std::env::temp_dir().join(format!("openstation-hook-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("recent.txt");
+        let mut app = AppAutomation::new(AppState::demo());
+        // A fresh facade's list is in memory.
+        assert_eq!(app.recent.store(), None);
+        // One kept in a file, with a station on it.
+        app.recent = crate::recent::RecentFiles::load(store.clone());
+        let station = dir.join("cell.ostation");
+        app.recent.add(&station).unwrap();
+        let stored = std::fs::read_to_string(&store).unwrap();
+
+        let mut copy = app.trial_copy();
+        // The copy's list is empty and in memory: nothing tried on it sees
+        // the user's paths or writes their file.
+        assert!(copy.recent.paths().is_empty());
+        assert_eq!(copy.recent.store(), None);
+        let mut ctx = Ctx {
+            app: &mut copy,
+            settings: None,
+        };
+        run(&mut ctx, &Call::parse("recent.clear").unwrap()).unwrap();
+        let out = run(&mut ctx, &Call::parse("recent.list").unwrap()).unwrap();
+        assert!(out.rows.is_empty(), "{:?}", out.rows);
+        assert_eq!(app.recent.paths(), [std::path::absolute(&station).unwrap()]);
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), stored);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
