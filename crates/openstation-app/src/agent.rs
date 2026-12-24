@@ -1603,11 +1603,22 @@ mod tests {
         }
         // The user's own switches are never offered, so never reading for
         // an AI client, whatever their kind.
-        for name in ["ai.provider.list", "ai.chat.list", "ai.usage", "mcp.mode"] {
+        for name in [
+            "ai.provider.list",
+            "ai.chat.list",
+            "ai.usage",
+            "ai.result",
+            "mcp.mode",
+        ] {
             assert!(!is_reading(spec(name)), "{name}");
             assert!(spec_of(&tool_name(name)).is_none(), "{name}");
         }
         assert_eq!(spec("ai.provider.list").kind, CmdKind::Read);
+        // `ai.result` writes a file the user names, as `ai.chat.export`
+        // does: a setting of the user's, never a File command (AI clients
+        // never see it), never Read.
+        assert_eq!(spec("ai.result").kind, CmdKind::Setting);
+        assert_eq!(spec("ai.result").kind, spec("ai.chat.export").kind);
         // A reading command is always one of the tools, and runs at once
         // in every mode, Plan too.
         let mut app = AppAutomation::new(AppState::demo());

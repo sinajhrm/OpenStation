@@ -158,11 +158,17 @@ pub(super) fn provider_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, A
         p.context_window = Some(n.max(1000.0) as u64);
     }
     p.compact_tools = a.flag_or("compact", p.compact_tools)?;
+    if let Some(n) = a.num("timeout")? {
+        p.timeout_s = timeout_s(n)?;
+    }
     ai_core::http::Url::parse(&p.base_url).map_err(|e| ApiError::new(e.to_string()))?;
     let make_default = a.flag_or("default", false)?;
     let fallbacks = a.text("fallbacks").map(str::to_owned);
     let id = p.id.clone();
     let local = p.is_local();
+    let waits = p
+        .timeout_s
+        .map(|s| format!(" (waits up to {s} s for an answer)"));
     with_ai(ctx, true, |ai| {
         if let Some(list) = &fallbacks {
             p.fallbacks = assistant::parse_fallbacks(list, (&p.id, &p.model), &ai.providers)
@@ -174,14 +180,35 @@ pub(super) fn provider_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, A
             ai.default = Some(id.clone());
         }
         Ok(Outcome::say(format!(
-            "provider {id} set up{}",
+            "provider {id} set up{}{}",
             if local {
                 " (on this computer or network: nothing leaves it)"
             } else {
                 ""
-            }
+            },
+            waits.as_deref().unwrap_or("")
         )))
     })
+}
+
+/// The most seconds `ai.provider.add timeout=` takes.
+// ASSUMPTION: an OpenStation choice: an hour without a byte of the answer is
+// a connection that will not come back.
+const MAX_TIMEOUT_S: u32 = 3_600;
+
+/// `timeout=` in seconds: a whole number from 1 to [`MAX_TIMEOUT_S`], or 0
+/// for the default (`None`: 300 s, 600 s for a provider on this computer;
+/// `ai_core::providers::timeout_ms`).
+fn timeout_s(n: f64) -> Result<Option<u32>, ApiError> {
+    if !(0.0..=f64::from(MAX_TIMEOUT_S)).contains(&n) || n.fract() != 0.0 {
+        return Err(ApiError::new(format!(
+            "timeout= is the seconds a provider may take to answer: a whole number from 1 to \
+             {MAX_TIMEOUT_S}, or 0 for the default ({} s, {} s for a provider on this computer)",
+            providers::DEFAULT_TIMEOUT_S,
+            providers::LOCAL_TIMEOUT_S
+        )));
+    }
+    Ok((n > 0.0).then_some(n as u32))
 }
 
 /// `ai.provider.list`.
@@ -223,7 +250,7 @@ pub(super) fn provider_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, 
                     Auth::OAuth(_) => "OAuth sign-in".to_owned(),
                 };
                 format!(
-                    "{}{} — {} {} at {} ({key}{})",
+                    "{}{} — {} {} at {} ({key}{}{})",
                     p.id,
                     if ai.default.as_deref() == Some(p.id.as_str()) {
                         " (default)"
@@ -233,7 +260,9 @@ pub(super) fn provider_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, 
                     p.kind.id(),
                     p.model,
                     p.base_url,
-                    if p.is_local() { ", local" } else { "" }
+                    if p.is_local() { ", local" } else { "" },
+                    p.timeout_s
+                        .map_or_else(String::new, |s| format!(", waits up to {s} s"))
                 )
             })
             .collect();
@@ -431,7 +460,9 @@ pub(super) fn test(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
             &std::sync::atomic::AtomicBool::new(false),
             &mut |_| {},
         )
-        .map_err(|e| ApiError::new(format!("{}: {e}", p.id)))?;
+        // A server that cannot be reached is said as the Assistant panel
+        // says it.
+        .map_err(|e| ApiError::new(assistant::reach::failure_words(&p.id, &e)))?;
     Ok(Outcome {
         message: format!(
             "{} answers ({} ms): {}",
@@ -562,6 +593,27 @@ pub(super) fn chat_export(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, Ap
         let text = assistant::chat_text(c, form);
         std::fs::write(&path, text).map_err(|e| ApiError::new(format!("{path}: {e}")))?;
         Ok(Outcome::say(format!("chat written to {path}")))
+    })
+}
+
+/// `ai.result`: write a tool result the assistant kept whole when it cut it
+/// (`handle=` as the cut result named it) to a file. The window writes the
+/// open chat's from memory; this reads the kept chat.
+pub(super) fn result(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.need("id")?.to_owned();
+    let handle = a.need("handle")?.to_owned();
+    let path = a.need("path")?.to_owned();
+    with_ai(ctx, false, |ai| {
+        let dir = ai
+            .chats_dir()
+            .ok_or_else(|| ApiError::new("chats are not kept in this run"))?;
+        let mut chat = assistant::load_chats(&dir)
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| ApiError::new(format!("there is no chat {id} (ai.chat.list)")))?;
+        assistant::results::write(&mut chat.stash, &id, &handle, &path)
+            .map(Outcome::say)
+            .map_err(ApiError::new)
     })
 }
 
@@ -850,6 +902,16 @@ pub(super) fn fallback(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiEr
     if a.flag_or("reset", false)? {
         return Err(ApiError::new(
             "reset=true takes the open chat in the Assistant panel (the OpenStation window) back to its own provider",
+        ));
+    }
+    if a.text("use").is_some() {
+        return Err(ApiError::new(
+            "use= sends the open chat's waiting request again to that provider, in the Assistant panel (the OpenStation window)",
+        ));
+    }
+    if a.text("model").is_some() {
+        return Err(ApiError::new(
+            "model= goes with use=: the model the open chat's waiting request goes to",
         ));
     }
     let id = a.text("provider").map(str::to_owned);

@@ -1906,6 +1906,11 @@ pub(super) static SPECS: &[Spec] = &[
                 Kind::Text,
                 "up to 3 models to try when it cannot answer or declines: model or provider:model, comma-separated",
             ),
+            opt(
+                "timeout",
+                Kind::Integer,
+                "seconds its answer may keep a turn waiting, 1 to 3600 (0 or none: 300, or 600 on this computer)",
+            ),
         ],
         edits: false,
         kind: CmdKind::Setting,
@@ -2126,6 +2131,24 @@ pub(super) static SPECS: &[Spec] = &[
         run: super::assistcmds::chat_export,
     },
     Spec {
+        name: "ai.result",
+        summary: "Write a long tool result the assistant cut (and kept whole) to a file, by its handle",
+        params: &[
+            req("id", Kind::Text, "the chat (ai.chat.list)"),
+            req(
+                "handle",
+                Kind::Text,
+                "the handle the cut result named (r1, r2 ...)",
+            ),
+            req("path", Kind::File, "where"),
+        ],
+        edits: false,
+        // It writes a file the user names, like `ai.chat.export` (see the
+        // note above `mcp.serve`).
+        kind: CmdKind::Setting,
+        run: super::assistcmds::result,
+    },
+    Spec {
         name: "ai.chat.delete",
         summary: "Delete a kept chat",
         params: &[req("id", Kind::Text, "the chat")],
@@ -2191,7 +2214,7 @@ pub(super) static SPECS: &[Spec] = &[
     },
     Spec {
         name: "ai.fallback",
-        summary: "A provider's fallback models, tried in order when it is overloaded, rate limited, out of credit, unreachable or declines (models= sets them, empty clears; none: lists them); reset=true takes the open chat back to its own provider",
+        summary: "A provider's fallback models, tried in order when it is overloaded, rate limited, out of credit, unreachable or declines (models= sets them, empty clears; none: lists them); reset=true takes the open chat back to its own provider; use=<id> (model=) asks another provider in the open chat now",
         params: &[
             opt(
                 "provider",
@@ -2207,6 +2230,16 @@ pub(super) static SPECS: &[Spec] = &[
                 "reset",
                 Kind::Bool,
                 "the open chat goes back to its own provider after a decline moved it (the window)",
+            ),
+            opt(
+                "use",
+                Kind::Text,
+                "the open chat's waiting request goes again now to this provider, the rest of the request with it (the window offers one on this computer when a provider cannot be reached)",
+            ),
+            opt(
+                "model",
+                Kind::Text,
+                "the model use= asks (default: that provider's own model; the window's offer names the one it offers)",
             ),
         ],
         edits: false,

@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 /// Commands the window runs itself (an open chat is here). A documented
 /// name stands beside its older one ([`crate::api::DOCUMENTED_NAMES`]).
-pub(super) const WINDOW_COMMANDS: [&str; 13] = [
+pub(super) const WINDOW_COMMANDS: [&str; 14] = [
     "ai.ask",
     "ai.chat.new",
     "ai.new",
@@ -45,6 +45,7 @@ pub(super) const WINDOW_COMMANDS: [&str; 13] = [
     "ai.provider.test",
     "ai.test",
     "ai.fallback",
+    "ai.result",
 ];
 
 /// The window's commands that would reach a provider: refused while "Use
@@ -599,6 +600,33 @@ impl OpenStationApp {
                         "true" | "yes" | "on" | "1"
                     )
                 });
+                // use=<provider> sends the open chat's waiting request again
+                // to that provider now (the panel offers one on this computer
+                // when a provider cannot be reached), with model= the model
+                // it offers (else the provider's own). It reaches a provider:
+                // refused while "Use the assistant" is off.
+                if let Some(to) = call.get("use").map(str::trim).filter(|t| !t.is_empty()) {
+                    if reset || call.get("models").is_some() {
+                        return Err(ApiError::new(
+                            "use= goes alone: reset= and models= are for a second ai.fallback",
+                        ));
+                    }
+                    if !self.settings.ai_enabled() {
+                        return Err(ApiError::new(tw(W::AiOff)));
+                    }
+                    let to = to.to_owned();
+                    let model = call
+                        .get("model")
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_owned);
+                    let ai = self.settings.ai.clone();
+                    let s = self.open_session()?;
+                    s.retune(&ai);
+                    let (id, model) = s.retry_with(&to, model.as_deref()).map_err(ApiError::new)?;
+                    self.focus_dock_panel(super::dock::DockPanel::Assistant);
+                    return Ok(Outcome::say(fill(tw(W::AssistAskingLocal), &[&model, &id])));
+                }
                 if reset {
                     if call.get("models").is_some() {
                         return Err(ApiError::new(
@@ -625,6 +653,33 @@ impl OpenStationApp {
                     s.retune(&self.settings.ai);
                 }
                 r
+            }
+            // The open chat's kept results are written from memory (they
+            // may be newer than the kept file); another chat's by the engine.
+            "ai.result" => {
+                let (Some(id), Some(handle), Some(path)) =
+                    (call.get("id"), call.get("handle"), call.get("path"))
+                else {
+                    let mut ctx = crate::api::Ctx {
+                        app: &mut self.automation,
+                        settings: Some(&mut self.settings),
+                    };
+                    // `run_call` writes this call's log lines.
+                    return crate::api::run_unlogged(&mut ctx, call);
+                };
+                match self.assist.session.as_mut().filter(|s| s.chat.id == id) {
+                    Some(s) => assistant::results::write(&mut s.chat.stash, id, handle, path)
+                        .map(Outcome::say)
+                        .map_err(ApiError::new),
+                    None => {
+                        let mut ctx = crate::api::Ctx {
+                            app: &mut self.automation,
+                            settings: Some(&mut self.settings),
+                        };
+                        // `run_call` writes this call's log lines.
+                        crate::api::run_unlogged(&mut ctx, call)
+                    }
+                }
             }
             "ai.provider.test" | "ai.test" => {
                 let p = self
@@ -673,6 +728,14 @@ impl OpenStationApp {
             Phase::Tools => self.ai_cards_waiting() == 0,
             Phase::Idle | Phase::Budget(_) => false,
         })
+    }
+
+    /// The open chat's id and the handles of the results it keeps whole.
+    pub(super) fn assistant_open_chat(&self) -> Option<(String, Vec<String>)> {
+        self.assist
+            .session
+            .as_ref()
+            .map(|s| (s.chat.id.clone(), s.chat.stash.handles()))
     }
 
     /// The Assistant panel is on the screen, in front in its dock.
@@ -1017,6 +1080,8 @@ impl OpenStationApp {
             provider_tip.push('\n');
             provider_tip.push_str(&fill(tw(W::AssistLimitsTip), &[id, &l.describe()]));
         }
+        // The last request reached no provider: its words, and the offer.
+        let unreachable = s.unreachable().cloned();
         let empty = s.chat.history.is_empty();
         let busy = s.busy();
         let instructions = s.chat.instructions.clone();
@@ -1118,6 +1183,30 @@ impl OpenStationApp {
                     .clicked()
                 {
                     calls.push(Call::new("ai.fallback").with("reset", "true"));
+                }
+            });
+        }
+        if let Some(u) = &unreachable {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(&u.words)
+                        .small()
+                        .color(ui.visuals().warn_fg_color),
+                );
+                if let Some((id, model)) = &u.local
+                    && ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(fill(tw(W::AssistAskLocal), &[id])).small(),
+                        )
+                        .on_hover_text(fill(tw(W::AssistAskLocalTip), &[model, id]))
+                        .clicked()
+                {
+                    calls.push(
+                        Call::new("ai.fallback")
+                            .with("use", id)
+                            .with("model", model),
+                    );
                 }
             });
         }
@@ -2627,7 +2716,7 @@ fn test_provider(
             &std::sync::atomic::AtomicBool::new(false),
             &mut |_| {},
         )
-        .map_err(|e| format!("{}: {e}", p.id))?;
+        .map_err(|e| assistant::reach::failure_words(&p.id, &e))?;
     Ok(fill(
         tw(W::AiPrefTested),
         &[

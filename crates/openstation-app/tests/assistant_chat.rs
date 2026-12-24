@@ -16,7 +16,12 @@
 //! instructions (`ai.instructions`, in the window): in the chat's first
 //! message, a change as a note with the next one, the system prompt never
 //! changed; the documented names `ai.chat.new` and `ai.provider.test` run
-//! the same commands as `ai.new` and `ai.test`.
+//! the same commands as `ai.new` and `ai.test`. A long tool result goes to
+//! the model cut, with a handle, and the model reads on with `read_more`
+//! (`ai.result` writes it to a file); a provider's `timeout=` reaches its
+//! requests; a provider that cannot be reached is said in words, and the
+//! panel offers a provider on this computer, which answers the same request
+//! in the same chat.
 //!
 //! E2E SC-M8-03 (the tests at the end): a provider's fallback models. An
 //! overloaded provider hands the request to its fallback, the rest of the
@@ -43,11 +48,13 @@ use std::sync::{Arc, Mutex};
 /// ([`busy`]) so that no test waits through the real backoff.
 type Answer = (u16, Vec<(String, String)>, String);
 
-/// Answers in turn, recording each request: its body and where it went.
+/// Answers in turn, recording each request: its body, where it went and how
+/// long it may wait.
 struct Scripted {
     answers: Mutex<Vec<Answer>>,
     seen: Mutex<Vec<Value>>,
     urls: Mutex<Vec<String>>,
+    timeouts: Mutex<Vec<Option<u32>>>,
 }
 
 impl Scripted {
@@ -57,6 +64,7 @@ impl Scripted {
             answers: Mutex::new(answers),
             seen: Mutex::new(Vec::new()),
             urls: Mutex::new(Vec::new()),
+            timeouts: Mutex::new(Vec::new()),
         })
     }
 
@@ -92,6 +100,7 @@ impl Transport for Scripted {
             .unwrap()
             .push(serde_json::from_slice(&req.body).unwrap());
         self.urls.lock().unwrap().push(req.url.clone());
+        self.timeouts.lock().unwrap().push(req.timeout_ms);
         let (status, headers, body) = self.answers.lock().unwrap().remove(0);
         for c in body.as_bytes().chunks(11) {
             sink(c);
@@ -593,8 +602,8 @@ fn the_small_tool_set_runs_any_command_by_its_text() {
     let seen = t.seen.lock().unwrap();
     assert_eq!(
         seen[0]["tools"].as_array().unwrap().len(),
-        6,
-        "command + five"
+        7,
+        "command + five + read_more"
     );
     assert!(matches!(
         chat.transcript.last(),
@@ -2571,8 +2580,9 @@ fn tool_names(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The always-loaded tools of the deferred mode.
-const LOADED: [&str; 8] = [
+/// The always-loaded tools of the deferred mode (`read_more`, the
+/// assistant's tool for long results, in every mode).
+const LOADED: [&str; 9] = [
     "tool_search",
     "call_tool",
     "overview",
@@ -2581,6 +2591,7 @@ const LOADED: [&str; 8] = [
     "view",
     "apply",
     "preview",
+    "read_more",
 ];
 
 #[test]
@@ -2604,14 +2615,15 @@ fn deferred_request_marks_every_engine_tool_but_the_core() {
     )
     .unwrap();
     assert_eq!(chat.tool_mode, assistant::ToolMode::Deferred);
-    // THEN every tool goes in full, every engine tool but the eight loaded
-    // ones with `defer_loading: true`, the eight without it.
+    // THEN every tool goes in full, every engine tool but the six loaded
+    // ones with `defer_loading: true`; those and the assistant's three
+    // without it.
     let seen = t.seen.lock().unwrap();
     let tools = seen[0]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        openstation_app::agent::tools().len() + 2,
-        "every engine tool and the two of the assistant"
+        openstation_app::agent::tools().len() + 3,
+        "every engine tool and the three of the assistant"
     );
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -3778,4 +3790,630 @@ fn settings_provider(
     id: &str,
 ) -> Vec<String> {
     run(&format!("ai.fallback provider={id}")).unwrap().rows
+}
+
+// ---------------------------------------------------------------------------
+// SC-M8-02: long tool results cut with a handle, a provider's time-out, a
+// provider that cannot be reached.
+
+/// The text of the last tool result a request (Anthropic's form) sends back.
+fn last_tool_result_text(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|m| {
+            m["content"]
+                .as_array()?
+                .iter()
+                .rev()
+                .find(|b| b["type"] == "tool_result")
+                .cloned()
+        })
+        .map(|b| {
+            b["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|x| x["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// The handle and the character a cut result's note says to read on from.
+fn note_of(text: &str) -> Option<(String, usize)> {
+    const CALL: &str = "Call read_more with handle=";
+    let rest = &text[text.rfind(CALL)? + CALL.len()..];
+    let (handle, rest) = rest.split_once(" and from=")?;
+    let from = rest.split_once(' ')?.0.parse().ok()?;
+    Some((handle.to_owned(), from))
+}
+
+/// A piece of a cut result as sent, without its note (after exactly one
+/// line end).
+fn piece_of(text: &str) -> &str {
+    let at = text
+        .rfind("\n... cut: ")
+        .or_else(|| text.rfind("\n(the end of "))
+        .unwrap_or_else(|| panic!("no note at the end of {text:?}"));
+    &text[..at]
+}
+
+/// A model that reads a long result to its end, as the notes say: first it
+/// calls `first` (a tool and its arguments); then, while the last tool
+/// result ends with a note naming a handle and where to read on, it calls
+/// `read_more` with them; then it answers. Anthropic's stream format; every
+/// request is recorded.
+struct FollowsNotes {
+    first: (String, Value),
+    seen: Mutex<Vec<Value>>,
+}
+
+impl Transport for FollowsNotes {
+    fn send(
+        &self,
+        req: &HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        _: &AtomicBool,
+    ) -> Result<HttpHead, HttpError> {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let n = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(body.clone());
+            seen.len()
+        };
+        let answer = if n == 1 {
+            turn(
+                "Let me read it.",
+                Some(("toolu_1", &self.first.0, self.first.1.clone())),
+            )
+        } else {
+            match note_of(&last_tool_result_text(&body)) {
+                Some((handle, from)) => turn(
+                    "",
+                    Some((
+                        &format!("toolu_{n}"),
+                        assistant::results::READ_MORE,
+                        json!({"handle": handle, "from": from}),
+                    )),
+                ),
+                None => turn("I have read all of it.", None),
+            }
+        };
+        for c in answer.as_bytes().chunks(11) {
+            sink(c);
+        }
+        Ok(HttpHead {
+            status: 200,
+            headers: Vec::new(),
+        })
+    }
+}
+
+/// SC-M8-02, a long result: a module of more than 40 000 characters read
+/// with `rapid.read`, with the demo station (its program) and with an opened
+/// backup (one of its modules).
+#[test]
+fn a_huge_rapid_read_is_cut_and_read_on() {
+    use openstation_app::api::{self, Call, Ctx};
+    use openstation_app::assistant::results::{READ_MORE, RESULT_CAP};
+    let dir = scratch("huge-result");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    // Settings in a folder of their own (the chats are kept there), a key
+    // store of their own; the provider signs in with nothing.
+    let mut ai = own_store(Some(dir.join("settings")));
+    let mut p = ai_core::providers::presets().remove(0).provider;
+    p.base_url = "http://127.0.0.1:9".into();
+    p.auth = ai_core::Auth::None;
+    ai.providers.push(p.clone());
+    let run = |app: &mut AppAutomation, call: &Call| {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        api::run(&mut ctx, call).unwrap_or_else(|e| panic!("{call}: {e}"))
+    };
+    for with_backup in [false, true] {
+        let mut app = AppAutomation::new(AppState::demo());
+        let mut module = None;
+        if with_backup {
+            run(
+                &mut app,
+                &Call::new("open").with("path", backup.to_string_lossy().as_ref()),
+            );
+            let list = run(&mut app, &Call::new("rapid.read"));
+            module = Some(list.rows[0].split(" (").next().unwrap().to_owned());
+        }
+        let read = match &module {
+            Some(m) => Call::new("rapid.read").with("module", m),
+            None => Call::new("rapid.read"),
+        };
+        // GIVEN the module with 500 comment lines more (it builds as before).
+        let mut lines = run(&mut app, &read).rows;
+        lines.splice(
+            1..1,
+            (0..500).map(|i| format!("! padding line {i:04} {}", "-".repeat(60))),
+        );
+        let big = lines.join("\n");
+        let write = match &module {
+            Some(m) => Call::new("rapid.write")
+                .with("module", m)
+                .with("text", &big),
+            None => Call::new("rapid.write").with("text", &big),
+        };
+        run(&mut app, &write);
+        let whole = {
+            let o = run(&mut app, &read);
+            let mut s = o.message;
+            for r in o.rows {
+                s.push('\n');
+                s.push_str(&r);
+            }
+            s
+        };
+        assert!(whole.chars().count() > 2 * RESULT_CAP, "{}", whole.len());
+        // WHEN the model reads it and goes on as the notes say.
+        let args = match &module {
+            Some(m) => json!({"module": m}),
+            None => json!({}),
+        };
+        let t = Arc::new(FollowsNotes {
+            first: ("rapid_read".to_owned(), args),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut s = Session::new(&ai, p.clone(), t.clone(), Arc::new(|| {}));
+        s.send(&mut app, "Read the module and check it.").unwrap();
+        assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+        // THEN the first result went cut, at most the cap, with a handle.
+        let seen = t.seen.lock().unwrap().clone();
+        let first = last_tool_result_text(&seen[1]);
+        assert!(
+            first.contains("Call read_more with handle=r1 and from="),
+            "backup open: {with_backup}; {}",
+            &first[first.len().saturating_sub(200)..]
+        );
+        assert!(piece_of(&first).chars().count() <= RESULT_CAP);
+        // Each read_more gave the next piece, at most the cap; together they
+        // are the whole result, and the last says it is the end.
+        let mut rebuilt = piece_of(&first).to_owned();
+        for body in &seen[2..] {
+            let text = last_tool_result_text(body);
+            assert!(piece_of(&text).chars().count() <= RESULT_CAP);
+            rebuilt.push_str(piece_of(&text));
+        }
+        assert_eq!(rebuilt, whole, "backup open: {with_backup}");
+        let last = last_tool_result_text(seen.last().unwrap());
+        assert!(
+            last.ends_with(&format!(
+                "(the end of r1: {} characters in all)",
+                whole.chars().count()
+            )),
+            "{last}"
+        );
+        // At least three pieces (more than twice the cap): the cut result
+        // and a read for each request after it but the last.
+        assert!(seen.len() >= 4, "backup open: {with_backup}");
+        let reads = seen.len() - 2;
+        // read_more is one of the chat's tools, the same bytes in every
+        // request; the transcript shows the reads.
+        let bytes = |b: &Value| serde_json::to_string(&b["tools"]).unwrap();
+        assert!(seen.iter().all(|b| bytes(b) == bytes(&seen[0])));
+        assert!(
+            seen[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["name"] == READ_MORE)
+        );
+        assert_eq!(
+            s.chat
+                .transcript
+                .iter()
+                .filter(|x| matches!(x, assistant::Shown::Tool { name, .. } if name == READ_MORE))
+                .count(),
+            reads
+        );
+        // The chat keeps the whole result; ai.result writes it to a file,
+        // from the kept chat.
+        assert_eq!(s.chat.stash.handles(), ["r1"]);
+        let out = dir.join(format!("r1-{with_backup}.txt"));
+        let mut settings = openstation_app::settings::Settings::in_memory();
+        settings.ai = ai.clone();
+        let line = format!(
+            "ai.result id={} handle=r1 path=\"{}\"",
+            s.chat.id,
+            out.display()
+        );
+        let said = {
+            let mut ctx = Ctx {
+                app: &mut app,
+                settings: Some(&mut settings),
+            };
+            api::run(&mut ctx, &Call::parse(&line).unwrap()).unwrap()
+        };
+        assert!(
+            said.message
+                .starts_with(&format!("result r1 of chat {} written to ", s.chat.id))
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), whole);
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        let e = api::run(
+            &mut ctx,
+            &Call::parse(&format!("ai.result id={} handle=r2 path=x.txt", s.chat.id)).unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("there is no result r2"), "{}", e.message);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-M8-02, a long result in the window, with the demo station and with an
+/// opened backup: the open chat keeps it whole, and `ai.result` writes it
+/// from the chat in memory (the settings live in memory here: there is no
+/// kept chat file the engine could read it from).
+#[test]
+fn the_open_chat_writes_its_kept_result_from_memory() {
+    use openstation_app::api::Call;
+    use openstation_app::assistant::results::RESULT_CAP;
+    let dir = scratch("window-result");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h =
+            openstation_app::ui::testkit::Headless::new(openstation_app::ui::Startup::default());
+        h.frames(2);
+        let mut module = None;
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+            let list = h.run("rapid.read").unwrap();
+            module = Some(list.rows[0].split(" (").next().unwrap().to_owned());
+        }
+        let read = match &module {
+            Some(m) => Call::new("rapid.read").with("module", m),
+            None => Call::new("rapid.read"),
+        };
+        // GIVEN the module with 500 comment lines more.
+        let mut lines = h.call(&read).unwrap().rows;
+        lines.splice(
+            1..1,
+            (0..500).map(|i| format!("! padding line {i:04} {}", "-".repeat(60))),
+        );
+        let big = lines.join("\n");
+        let write = match &module {
+            Some(m) => Call::new("rapid.write")
+                .with("module", m)
+                .with("text", &big),
+            None => Call::new("rapid.write").with("text", &big),
+        };
+        h.call(&write).unwrap();
+        let whole = {
+            let o = h.call(&read).unwrap();
+            let mut s = o.message;
+            for r in o.rows {
+                s.push('\n');
+                s.push_str(&r);
+            }
+            s
+        };
+        assert!(whole.chars().count() > 2 * RESULT_CAP);
+        let t = Arc::new(FollowsNotes {
+            first: (
+                "rapid_read".to_owned(),
+                match &module {
+                    Some(m) => json!({"module": m}),
+                    None => json!({}),
+                },
+            ),
+            seen: Mutex::new(Vec::new()),
+        });
+        h.use_assistant_transport(t.clone());
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9 auth=none")
+            .unwrap();
+        h.run("ai.enable").unwrap();
+        // WHEN the model reads it in the panel, to its end.
+        h.run("ai.ask text=\"Read the module.\"").unwrap();
+        settle(&mut h);
+        let seen = t.seen.lock().unwrap().len();
+        assert!(seen >= 4, "backup open: {with_backup}: {seen} requests");
+        // THEN the open chat keeps it whole, and ai.result writes it from
+        // memory.
+        let (id, handles) = h.assistant_open_chat().unwrap();
+        assert_eq!(handles, ["r1"], "backup open: {with_backup}");
+        let out = dir.join(format!("window-r1-{with_backup}.txt"));
+        let o = h
+            .call(
+                &Call::new("ai.result")
+                    .with("id", &id)
+                    .with("handle", "r1")
+                    .with("path", out.to_string_lossy().as_ref()),
+            )
+            .unwrap();
+        assert!(
+            o.message
+                .starts_with(&format!("result r1 of chat {id} written to ")),
+            "{}",
+            o.message
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), whole);
+        // A handle the chat does not keep: in words.
+        let e = h
+            .call(
+                &Call::new("ai.result")
+                    .with("id", &id)
+                    .with("handle", "r2")
+                    .with("path", out.to_string_lossy().as_ref()),
+            )
+            .unwrap_err();
+        assert!(e.message.contains("there is no result r2"), "{}", e.message);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ai.provider.add timeout=`: kept with the provider, listed, and every
+/// request of a chat with it waits that long; 0 is the default.
+#[test]
+fn provider_add_takes_a_timeout() {
+    use openstation_app::api::{self, Call, Ctx};
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = own_store(None);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut run = |line: &str| {
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap())
+    };
+    let o = run(
+        "ai.provider.add preset=anthropic url=https://api.example.invalid auth=none timeout=45",
+    )
+    .unwrap();
+    assert_eq!(
+        o.message,
+        "provider anthropic set up (waits up to 45 s for an answer)"
+    );
+    let rows = run("ai.provider.list").unwrap().rows;
+    assert!(rows[0].ends_with(", waits up to 45 s)"), "{}", rows[0]);
+    // What is not a time-out is refused, in words, and changes nothing.
+    for bad in ["timeout=-1", "timeout=1.5", "timeout=3601"] {
+        let e = run(&format!("ai.provider.add preset=ollama {bad}")).unwrap_err();
+        assert!(
+            e.message
+                .contains("a whole number from 1 to 3600, or 0 for the default (300 s, 600 s"),
+            "{bad}: {}",
+            e.message
+        );
+    }
+    // 0, or none: the default.
+    run("ai.provider.add preset=ollama timeout=0").unwrap();
+    let rows = run("ai.provider.list").unwrap().rows;
+    assert!(!rows[1].contains("waits up to"), "{}", rows[1]);
+    let anthropic = settings.ai.provider(Some("anthropic")).cloned().unwrap();
+    let ollama = settings.ai.provider(Some("ollama")).cloned().unwrap();
+    assert_eq!((anthropic.timeout_s, ollama.timeout_s), (Some(45), None));
+    // Kept in the settings file's form.
+    let back = AiSettings::from_json(&settings.ai.to_json());
+    assert_eq!(
+        back.provider(Some("anthropic")).unwrap().timeout_s,
+        Some(45)
+    );
+    // Each request of a chat waits that long (the local one, set to the
+    // default, ten minutes).
+    let mut app = AppAutomation::new(AppState::demo());
+    for (p, body, want) in [
+        (anthropic, turn("Hello.", None), 45_000),
+        (ollama, turn_chat("Hello.", &[]), 600_000),
+    ] {
+        let t = Scripted::ok(vec![body]);
+        let mut s = session(&settings.ai, &p, &t);
+        s.send(&mut app, "Hi").unwrap();
+        assert!(matches!(until_still(&mut s), Step::Finished));
+        assert_eq!(*t.timeouts.lock().unwrap(), [Some(want)], "{}", p.id);
+    }
+}
+
+/// Every request to `host` finds that its name does not resolve; the others
+/// go to `inner`. Records the requests to `host` and their time-outs.
+struct Unresolved {
+    host: String,
+    inner: Arc<Scripted>,
+    tried: Mutex<Vec<Option<u32>>>,
+}
+
+impl Transport for Unresolved {
+    fn send(
+        &self,
+        req: &HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        cancel: &AtomicBool,
+    ) -> Result<HttpHead, HttpError> {
+        if req.url.starts_with(&format!("https://{}/", self.host)) {
+            self.tried.lock().unwrap().push(req.timeout_ms);
+            return Err(HttpError::Unreachable {
+                host: self.host.clone(),
+                why: ai_core::http::Reach::NoName,
+            });
+        }
+        self.inner.send(req, sink, cancel)
+    }
+}
+
+/// SC-M8-02, a provider that cannot be reached, in the window with the demo
+/// station and with an opened backup: the words say which host and what to
+/// do, the panel offers the provider on this computer, and its button sends
+/// the same request there, in the same chat.
+#[test]
+fn an_unreachable_provider_offers_the_local_one() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    let dir = scratch("unreachable");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let words = "Cannot reach api.example.invalid: the name does not resolve. Check the network \
+                 connection or the proxy; providers on this computer still work.";
+    let offer = fill(tw(W::AssistAskLocal), &["ollama"]);
+    let ollama_model = ai_core::providers::presets()
+        .into_iter()
+        .find(|x| x.provider.id == "ollama")
+        .unwrap()
+        .provider
+        .model;
+    for with_backup in [false, true] {
+        // GIVEN a cloud provider whose name does not resolve (the default)
+        // and Ollama on this computer, set up from the Command line.
+        let local = Scripted::ok(vec![
+            turn_chat("The table is 600 mm from the robot.", &[]),
+            turn_chat("The robot stands at the origin.", &[]),
+        ]);
+        let t = Arc::new(Unresolved {
+            host: "api.example.invalid".to_owned(),
+            inner: local.clone(),
+            tried: Mutex::new(Vec::new()),
+        });
+        let mut h =
+            openstation_app::ui::testkit::Headless::new(openstation_app::ui::Startup::default());
+        h.use_assistant_transport(t.clone());
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.run(
+            "ai.provider.add preset=anthropic url=https://api.example.invalid auth=none timeout=45",
+        )
+        .unwrap();
+        h.run("ai.provider.add preset=ollama url=http://127.0.0.1:9/v1")
+            .unwrap();
+        h.run("ai.enable").unwrap();
+        // WHEN the user asks.
+        h.run("ai.ask text=\"Where is the table?\"").unwrap();
+        settle(&mut h);
+        // THEN the name was tried twice (a name that does not resolve is
+        // tried once more), each with the provider's time-out; the status
+        // bar and the panel say which host and what to do; the panel offers
+        // Ollama, and nothing went there yet.
+        assert_eq!(
+            *t.tried.lock().unwrap(),
+            [Some(45_000), Some(45_000)],
+            "backup open: {with_backup}"
+        );
+        assert_eq!(h.status(), words, "backup open: {with_backup}");
+        h.frames(3);
+        let texts = h.texts();
+        assert!(texts.iter().any(|x| x == words), "{texts:#?}");
+        assert!(
+            texts.contains(&offer),
+            "backup open: {with_backup}; {texts:#?}"
+        );
+        assert!(local.seen.lock().unwrap().is_empty());
+        // WHEN the user presses the offer.
+        assert!(h.click_text(&offer), "backup open: {with_backup}");
+        settle(&mut h);
+        // THEN it ran as `ai.fallback use=ollama model=<the model offered>`
+        // (shown in the Command line); the same request went to Ollama and
+        // that model, with its words and the station, at Ollama's own
+        // time-out; its answer is in the chat and the offer is gone.
+        assert!(
+            h.console_commands().iter().any(|c| {
+                c.starts_with("ai.fallback use=ollama model=") && c.contains(&ollama_model)
+            }),
+            "{:?}",
+            h.console_commands()
+        );
+        let seen = local.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "backup open: {with_backup}");
+        assert_eq!(seen[0]["model"], ollama_model.as_str());
+        assert!(local.urls.lock().unwrap()[0].ends_with("/v1/chat/completions"));
+        assert_eq!(*local.timeouts.lock().unwrap(), [Some(600_000)]);
+        let sent = seen[0]["messages"].to_string();
+        assert!(sent.contains("Where is the table?") && sent.contains("<station>"));
+        h.frames(3);
+        let texts = h.texts();
+        assert!(!texts.contains(&offer), "backup open: {with_backup}");
+        assert!(
+            texts
+                .iter()
+                .any(|x| x.contains("The table is 600 mm from the robot.")),
+            "{texts:#?}"
+        );
+        // The window's refusals of `use=`, each in words: nothing waits for
+        // an answer now; use= goes alone; model= goes with use=.
+        for (line, want) in [
+            (
+                "ai.fallback use=ollama",
+                "no request of this chat waits for an answer",
+            ),
+            ("ai.fallback use=ollama reset=true", "use= goes alone"),
+            ("ai.fallback model=small", "model= goes with use="),
+        ] {
+            let e = h.run(line).unwrap_err();
+            assert!(e.message.contains(want), "{line}: {}", e.message);
+        }
+        // WHEN the user asks again: the chat's own provider first again;
+        // while it works, use= waits.
+        h.run("ai.ask text=\"And the robot?\"").unwrap();
+        let e = h.run("ai.fallback use=ollama").unwrap_err();
+        assert!(e.message.contains("still working"), "{}", e.message);
+        settle(&mut h);
+        assert_eq!(h.status(), words, "backup open: {with_backup}");
+        assert_eq!(local.seen.lock().unwrap().len(), 1);
+        // WHEN it goes to a model of its own choosing (the panel names the
+        // model it offers, a fallback model of the chat's provider among
+        // them): THEN that model gets the request, and the chat says so.
+        let o = h.run("ai.fallback use=ollama model=small").unwrap();
+        assert_eq!(
+            o.message,
+            fill(tw(W::AssistAskingLocal), &["small", "ollama"])
+        );
+        settle(&mut h);
+        let seen = local.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "backup open: {with_backup}");
+        assert_eq!(seen[1]["model"], "small");
+        assert!(seen[1]["messages"].to_string().contains("And the robot?"));
+        h.frames(3);
+        let texts = h.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|x| x.contains("asking small (ollama) instead")),
+            "{texts:#?}"
+        );
+        // `ai.provider.test` against the provider that cannot be reached
+        // says the same words (in the status bar, when its answer is in).
+        assert_ne!(h.status(), words);
+        h.run("ai.provider.test provider=anthropic").unwrap();
+        let mut frames = 0;
+        while h.status() != words && frames < 2000 {
+            h.frames(1);
+            frames += 1;
+        }
+        assert_eq!(h.status(), words, "backup open: {with_backup}");
+        // With "Use the assistant" off, use= is refused.
+        h.run("ai.enable on=false").unwrap();
+        let e = h.run("ai.fallback use=ollama").unwrap_err();
+        assert_eq!(e.message, tw(W::AiOff));
+        // Without a window, `use=` is refused: it is for the open chat.
+        let mut settings = openstation_app::settings::Settings::in_memory();
+        let mut app = AppAutomation::new(AppState::demo());
+        let mut ctx = openstation_app::api::Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        let e = openstation_app::api::run(
+            &mut ctx,
+            &openstation_app::api::Call::parse("ai.fallback use=ollama").unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("Assistant panel"), "{}", e.message);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

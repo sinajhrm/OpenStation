@@ -29,7 +29,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub mod pictures;
+pub mod reach;
+pub mod results;
 mod session;
+pub use reach::Unreachable;
 pub use session::{CLIENT, Live, MAX_TURNS, Phase, Session, Step, Wake, run_tool_headless};
 
 /// The assistant's system prompt: the same for every chat (so providers
@@ -63,9 +66,9 @@ pub const TOOL_SEARCH: &str = "tool_search";
 pub const CALL_TOOL: &str = "call_tool";
 
 /// The names of the assistant's own tools (handled by the assistant, never
-/// by the engine), now and planned (`read_more` reads the rest of a long
-/// result): no engine command may take one as its tool name.
-pub const ASSISTANT_TOOLS: [&str; 3] = [TOOL_SEARCH, CALL_TOOL, "read_more"];
+/// by the engine; [`results::READ_MORE`] reads on in a long result that was
+/// cut): no engine command may take one as its tool name.
+pub const ASSISTANT_TOOLS: [&str; 3] = [TOOL_SEARCH, CALL_TOOL, results::READ_MORE];
 
 /// The engine tools the deferred mode always sends in full: the station
 /// tools a chat starts its work with.
@@ -170,9 +173,18 @@ fn search_specs() -> [ToolSpec; 2] {
     ]
 }
 
-/// The tools of a chat in `mode`, in a fixed order.
+/// The tools of a chat in `mode`, in a fixed order: those of the mode, then
+/// [`results::READ_MORE`] (in every mode: a long result is cut, and read on
+/// with it).
 #[must_use]
 pub fn tools(mode: ToolMode) -> Vec<ToolSpec> {
+    let mut v = mode_tools(mode);
+    v.push(results::read_more_spec());
+    v
+}
+
+/// The tools of `mode` itself.
+fn mode_tools(mode: ToolMode) -> Vec<ToolSpec> {
     let all = crate::agent::tools();
     match mode {
         ToolMode::Full => return all.iter().map(engine_spec).collect(),
@@ -948,6 +960,9 @@ pub struct Chat {
     /// The instructions as the model last got them: a change goes with the
     /// next message as a note.
     pub instructions_sent: String,
+    /// The tool results that were cut, kept whole for `read_more` and
+    /// `ai.result` ([`results::ResultStore`]). Saved as `"stash"`.
+    pub stash: results::ResultStore,
 }
 
 impl Chat {
@@ -986,6 +1001,7 @@ impl Chat {
             sticky: None,
             instructions: String::new(),
             instructions_sent: String::new(),
+            stash: results::ResultStore::default(),
         }
     }
 
@@ -1049,6 +1065,10 @@ impl Chat {
         }
         if !self.instructions_sent.is_empty() {
             v["instructions_sent"] = json!(self.instructions_sent);
+        }
+        // Only when a result was cut: other chats save as before.
+        if !self.stash.is_empty() {
+            v["stash"] = self.stash.to_json();
         }
         v
     }
@@ -1137,6 +1157,8 @@ impl Chat {
             // Chats saved before per-chat instructions have none.
             instructions: s("instructions").unwrap_or_default(),
             instructions_sent: s("instructions_sent").unwrap_or_default(),
+            // Chats saved before results were cut keep none.
+            stash: results::ResultStore::from_json(v.get("stash")),
         })
     }
 
@@ -2844,7 +2866,9 @@ mod tests {
         assert!(c.tools.len() > 60, "the full set");
         let small = tools(ToolMode::Compact);
         assert_eq!(small[0].name, COMMAND_TOOL);
-        assert!(small.iter().any(|t| t.name == "find") && small.len() == 6);
+        // `command`, five station tools and `read_more`.
+        assert!(small.iter().any(|t| t.name == "find") && small.len() == 7);
+        assert_eq!(small[6].name, results::READ_MORE);
         let tc = tool_call(
             COMMAND_TOOL,
             &json!({"text": "align paths=Path_10 to=Table.top offset=50"}),
@@ -3394,7 +3418,11 @@ mod tests {
     fn deferred_mode_loads_the_core_and_defers_the_rest() {
         let engine = crate::agent::tools();
         let d = tools(ToolMode::Deferred);
-        assert_eq!(d.len(), engine.len() + 2, "every engine tool and the two");
+        assert_eq!(
+            d.len(),
+            engine.len() + 3,
+            "every engine tool and the assistant's three"
+        );
         assert_eq!(d, tools(ToolMode::Deferred), "a fixed order");
         let loaded: BTreeSet<&str> = d
             .iter()
@@ -3404,7 +3432,7 @@ mod tests {
         let want: BTreeSet<&str> = LOADED_TOOLS
             .iter()
             .copied()
-            .chain([TOOL_SEARCH, CALL_TOOL])
+            .chain(ASSISTANT_TOOLS)
             .collect();
         assert_eq!(loaded, want);
         assert!(d.iter().any(|t| t.name == "align" && t.deferred));
@@ -3836,5 +3864,46 @@ mod tests {
             let e = tool_call(CALL_TOOL, &input).unwrap_err();
             assert!(e.contains(says), "{input}: {e}");
         }
+    }
+
+    #[test]
+    fn stash_survives_save_and_load() {
+        // A chat in a folder of its own, no key anywhere.
+        let dir = scratch("stash");
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut c = Chat::new(&p);
+        assert!(c.tools.iter().any(|t| t.name == results::READ_MORE));
+        // A chat with nothing cut saves no stash.
+        assert!(c.to_json().get("stash").is_none());
+        // 26 000 characters, more than the cap.
+        let long: String = (0..1000)
+            .map(|i| format!("row {i:04} of a long answer\n"))
+            .collect();
+        assert!(long.len() > results::RESULT_CAP);
+        let sent = results::cap_result(mcp::ToolResult::text(long.clone()), &mut c.stash);
+        assert!(
+            sent.content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("handle=r1 ")
+        );
+        save_chat(&dir, &c).unwrap();
+        let back = load_chats(&dir).into_iter().find(|x| x.id == c.id).unwrap();
+        assert_eq!(back.stash, c.stash);
+        let mut stash = back.stash;
+        assert_eq!(stash.get("r1"), Some(long.as_str()));
+        // The next cut result gets the next handle, after the reload too.
+        let again = results::cap_result(mcp::ToolResult::text(long.clone()), &mut stash);
+        assert!(
+            again.content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("handle=r2 ")
+        );
+        // A chat saved before results were cut loads with none.
+        let mut old = c.to_json();
+        old.as_object_mut().unwrap().remove("stash");
+        assert!(Chat::from_json(&old).unwrap().stash.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -553,6 +553,13 @@ impl Headless {
         self.app.assistant_settling()
     }
 
+    /// The open chat's id and the handles of the results it keeps whole
+    /// (`None`: no chat is open).
+    #[must_use]
+    pub fn assistant_open_chat(&self) -> Option<(String, Vec<String>)> {
+        self.app.assistant_open_chat()
+    }
+
     /// The status bar's sentence.
     #[must_use]
     pub fn status(&self) -> &str {

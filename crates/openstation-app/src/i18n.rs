@@ -3446,6 +3446,13 @@ work_texts! {
     MdCopied => "the code block is copied",
     MdOpenCode => "Open in Code tab",
     MdOpenCodeTip => "Open this RAPID in the Code tab's editor (the module shown there, or the module of the same name), to check it before you apply it",
+    // A provider that cannot be reached (M8-2a6): the words of the panel,
+    // the status bar and `ai.provider.test` (the host, ai-core's sentence,
+    // its advice), and the offer of a provider on this computer.
+    AssistUnreachable => "Cannot reach {}: {}. {}.",
+    AssistAskLocal => "Ask {} instead",
+    AssistAskLocalTip => "Send this request again to {} on {}, on this computer, in this chat; the rest of the request stays there (ai.fallback use=)",
+    AssistAskingLocal => "this request goes again to {} ({})",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

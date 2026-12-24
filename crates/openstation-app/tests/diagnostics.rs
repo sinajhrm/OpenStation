@@ -574,6 +574,11 @@ fn the_windows_own_branches_refuse_and_log_as_the_engine_does() {
         );
         assert_ne!(h.status(), tw(W::AiOff), "{what}");
         h.frames(2);
+        // A kept result of a chat that is not open: the window hands the
+        // call to the engine, which refuses it (M8-2a6's branch).
+        h.type_line_without_waiting("ai.result id=nochat handle=r1 path=result.txt");
+        assert!(h.status().contains("chat"), "{what}: {}", h.status());
+        h.frames(2);
         let since = lines_since(&start);
         for (want, n) in [
             ("DEBUG api: simulate (?)", 1),
@@ -584,6 +589,8 @@ fn the_windows_own_branches_refuse_and_log_as_the_engine_does() {
             ("WARN  api: open (?) failed", 1),
             ("DEBUG api: ai.ask (text, ?)", 1),
             ("WARN  api: ai.ask (text, ?) failed", 1),
+            ("DEBUG api: ai.result (id, handle, path)", 1),
+            ("WARN  api: ai.result (id, handle, path) failed", 1),
         ] {
             assert_eq!(
                 count_ending(&since, want),

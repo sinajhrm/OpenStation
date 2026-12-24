@@ -199,6 +199,13 @@ pub struct Session {
     /// ([`super::chain_defers`]; before the first request, the chain as
     /// set up): what [`Session::request_tools`] shows the meter.
     native: bool,
+    /// The last request reached no provider of its chain: the words, and a
+    /// provider on this computer to offer ([`Session::unreachable`]).
+    unreachable: Option<super::Unreachable>,
+    /// That request's words while it waits to go again
+    /// ([`Session::retry_with`]), so that a decline then can still give
+    /// them back.
+    retry_asked: Option<Asked>,
 }
 
 /// The run's log: how a turn of the assistant ended, never what it said
@@ -280,7 +287,82 @@ impl Session {
             request_sticky: None,
             switches: Vec::new(),
             left_said: Vec::new(),
+            unreachable: None,
+            retry_asked: None,
         }
+    }
+
+    /// The last request reached no provider of its chain (the network, a
+    /// server down): what the panel says, and the provider on this computer
+    /// it offers ([`Session::retry_with`]). Cleared by the next request.
+    #[must_use]
+    pub fn unreachable(&self) -> Option<&super::Unreachable> {
+        self.unreachable.as_ref()
+    }
+
+    /// Send the request that is waiting for an answer again, now, to
+    /// `provider` (`ai.fallback use=`; the panel offers a provider on this
+    /// computer after [`Session::unreachable`]): the same history in the
+    /// same chat, to `model` (`ai.fallback model=`: the panel names the
+    /// model it offered, which may be a fallback model of the chat's
+    /// provider) or else the provider's own, and the rest of the request
+    /// stays on it (the next message tries the chat's own provider first
+    /// again). The provider id and model asked.
+    ///
+    /// # Errors
+    /// The chat is busy, no request waits for an answer, or there is no
+    /// such provider.
+    pub fn retry_with(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Result<(String, String), String> {
+        if self.busy() {
+            return Err("the assistant is still working: stop it or wait".to_owned());
+        }
+        let p = self
+            .providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(provider.trim()))
+            .ok_or_else(|| {
+                format!(
+                    "there is no provider {} (ai.provider.list shows them)",
+                    provider.trim()
+                )
+            })?;
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map_or_else(|| p.model.clone(), str::to_owned);
+        let to = (p.id.clone(), model);
+        // A request waits when the history ends with the user's side: words,
+        // or the results of a round.
+        if self
+            .chat
+            .history
+            .last()
+            .is_none_or(|m| m.role != Role::User)
+        {
+            return Err("no request of this chat waits for an answer: ask first".to_owned());
+        }
+        self.chat
+            .transcript
+            .push(Shown::Notice(format!("asking {} ({}) instead", to.1, to.0)));
+        self.unreachable = None;
+        self.asked = self.retry_asked.take();
+        self.request_sticky = Some(to.clone());
+        self.left_said.clear();
+        if matches!(self.phase, Phase::Budget(_)) {
+            self.phase = Phase::Idle;
+        }
+        log::info!(
+            target: "ai",
+            "assistant request sent again ({}, {})",
+            to.0,
+            to.1
+        );
+        self.next();
+        Ok(to)
     }
 
     /// The rate limits `provider` reported at its last answer in this
@@ -581,6 +663,8 @@ impl Session {
         self.asked = Some(asked);
         self.declined = None;
         self.declined_pictures.clear();
+        self.unreachable = None;
+        self.retry_asked = None;
         self.summary_declined = false;
         // A new request tries the chat's own provider (or the one it stays
         // on after a decline) first again.
@@ -957,12 +1041,28 @@ impl Session {
             }
             Err(e) => {
                 self.keep_partial();
-                self.asked = None;
                 // The error is the last provider's the chain asked.
                 let last = switches
                     .last()
                     .map_or_else(|| self.serving().0, |(_, to)| to.0.clone());
-                let m = format!("{last}: {e}");
+                let m = super::reach::failure_words(&last, &e);
+                // No provider of the chain could be reached: the words, and
+                // a provider on this computer the request did not try.
+                if let TurnError::Offline { host, why } = &e {
+                    let mut tried = vec![self.provider.id.clone(), self.serving().0];
+                    for (from, to) in &switches {
+                        tried.push(from.0.clone());
+                        tried.push(to.0.clone());
+                    }
+                    self.unreachable = Some(super::Unreachable {
+                        host: host.clone(),
+                        why: *why,
+                        words: m.clone(),
+                        local: super::reach::local_offer(&self.providers, &self.provider, &tried),
+                    });
+                    self.retry_asked = self.asked.take();
+                }
+                self.asked = None;
                 self.chat.transcript.push(Shown::Notice(m.clone()));
                 self.phase = Phase::Idle;
                 self.live = Live::default();
@@ -971,6 +1071,7 @@ impl Session {
             }
         };
         let mut turn = turn;
+        self.unreachable = None;
         // A turn the client did not settle (it always does) still names
         // who answered.
         if turn.served.provider.is_empty() {
@@ -1061,6 +1162,14 @@ impl Session {
             // from the chat's deferred tools (it changes nothing).
             if name == super::TOOL_SEARCH {
                 let r = super::tool_search_result(&self.chat.tools, &input);
+                self.results.push((id, name, r));
+                self.given.push(true);
+                continue;
+            }
+            // Reading on in a cut result is the assistant's own too: from
+            // the chat's kept results, at once.
+            if name == super::results::READ_MORE {
+                let r = super::results::read_more(&mut self.chat.stash, &input);
                 self.results.push((id, name, r));
                 self.given.push(true);
                 continue;
@@ -1219,6 +1328,7 @@ impl Session {
     fn finish_round(&mut self) {
         let results = std::mem::take(&mut self.results);
         self.given.clear();
+        let results = self.capped(results);
         self.chat.take_results(results);
         self.phase = Phase::Idle;
         if self.turns_left <= 1 {
@@ -1243,8 +1353,35 @@ impl Session {
         let results = std::mem::take(&mut self.results);
         self.given.clear();
         if !results.is_empty() {
+            let results = self.capped(results);
             self.chat.take_results(results);
         }
+    }
+
+    /// A round's results as they go to the model: each long one cut, its
+    /// whole text kept for `read_more` ([`super::results::cap_result`]),
+    /// once per result as the round ends. `read_more`'s own answers are
+    /// pieces already. A chat begun before `read_more` existed does not
+    /// declare it, and its results go whole as before.
+    fn capped(
+        &mut self,
+        results: Vec<(String, String, mcp::ToolResult)>,
+    ) -> Vec<(String, String, mcp::ToolResult)> {
+        use super::results::{READ_MORE, cap_result};
+        if !self.chat.tools.iter().any(|t| t.name == READ_MORE) {
+            return results;
+        }
+        results
+            .into_iter()
+            .map(|(id, name, r)| {
+                let r = if name == READ_MORE {
+                    r
+                } else {
+                    cap_result(r, &mut self.chat.stash)
+                };
+                (id, name, r)
+            })
+            .collect()
     }
 }
 
