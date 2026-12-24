@@ -92,11 +92,10 @@ impl HttpRequest {
         let mut r = self.clone();
         let mut is_form = false;
         for (k, v) in &mut r.headers {
-            let k = k.to_ascii_lowercase();
-            if k == "content-type" {
+            if k.eq_ignore_ascii_case("content-type") {
                 is_form = v.trim().to_ascii_lowercase().starts_with(FORM_TYPE);
             }
-            if k == "authorization" || k.contains("key") || k.contains("token") {
+            if is_secret_header(k) {
                 *v = HIDDEN.to_owned();
             }
         }
@@ -113,6 +112,16 @@ pub(crate) const FORM_TYPE: &str = "application/x-www-form-urlencoded";
 
 /// What stands in the place of a hidden value.
 const HIDDEN: &str = "••••";
+
+/// A header of this name carries a secret: `Authorization`, and every name
+/// with `key` or `token` in it (`x-api-key`, `x-goog-api-key`,
+/// `x-amz-security-token` …), names compared without case. The one rule
+/// for both [`HttpRequest::redacted`] (which hides their values) and
+/// [`send_following`] (which refuses a request that has one).
+pub(crate) fn is_secret_header(name: &str) -> bool {
+    let k = name.to_ascii_lowercase();
+    k == "authorization" || k.contains("key") || k.contains("token")
+}
 
 /// A parameter of this name holds a secret: a key, a token, a password, a
 /// sign-in code (`code`, `device_code`, `user_code`), a PKCE verifier, or a
@@ -301,7 +310,8 @@ pub enum HttpError {
     },
     /// Stopped by the user.
     Cancelled,
-    /// No HTTPS on this system yet.
+    /// No HTTPS on this system yet, or a request the sender does not send
+    /// (one [`send_following`] refuses, a redirect from `https` to `http`).
     Unsupported(String),
     /// The network guard refused the request before anything was sent
     /// (the assistant is off, say); the text is its sentence.
@@ -615,6 +625,254 @@ pub fn fetch(
     result.map(|head| (head, body))
 }
 
+/// A status that asks the client to go to the address in `Location`: 301,
+/// 302, 303, 307 and 308 (RFC 9110 §15.4, "Redirection 3xx"). The other
+/// codes of that section are not followed: 300 Multiple Choices, 304 Not
+/// Modified, 305 Use Proxy and 306 (Unused).
+#[must_use]
+pub fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// How much of a redirect's own body [`send_following`] holds back from
+/// its sink (64 KiB): a redirect's body is a line of HTML at most.
+const REDIRECT_BODY_KEEP: usize = 64 * 1024;
+
+/// Where a `Location` answered to a request for `base` points, as an
+/// absolute `http(s)://` address; `None` when it does not point anywhere
+/// this client goes (empty, holding a space or a control character, only a
+/// fragment, or with another scheme such as `ftp:`).
+///
+/// An absolute `http://` or `https://` address is taken as it is (the
+/// scheme in lowercase); `//host/path` takes the scheme of `base`; `/path`
+/// its scheme, host and port; `?query` its path too; any other text is
+/// resolved against the folder of `base`'s path, and `.` and `..` segments
+/// are removed (RFC 3986 §5.2). A fragment is dropped: it is never sent.
+pub(crate) fn resolve_location(base: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.chars().any(|c| c.is_control() || c == ' ') {
+        return None;
+    }
+    let loc = loc.split('#').next().unwrap_or_default();
+    if loc.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = loc.split_once("://")
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        let absolute = format!("{}://{rest}", scheme.to_ascii_lowercase());
+        return Url::parse(&absolute).is_ok().then_some(absolute);
+    }
+    // Another scheme ("ftp:", "file:", "mailto:"): letters, digits, "+",
+    // "-" or "." before the first ":", ahead of any "/" or "?".
+    let first_stop = loc.find(['/', '?']).unwrap_or(loc.len());
+    if let Some(colon) = loc[..first_stop].find(':') {
+        let scheme = &loc[..colon];
+        if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        {
+            return None;
+        }
+    }
+    let b = Url::parse(base).ok()?;
+    let scheme = if b.secure { "https" } else { "http" };
+    if let Some(rest) = loc.strip_prefix("//") {
+        let absolute = format!("{scheme}://{rest}");
+        return Url::parse(&absolute).is_ok().then_some(absolute);
+    }
+    let host = if b.host.contains(':') {
+        format!("[{}]", b.host)
+    } else {
+        b.host.clone()
+    };
+    let default_port = if b.secure { 443 } else { 80 };
+    let authority = if b.port == default_port {
+        host
+    } else {
+        format!("{host}:{}", b.port)
+    };
+    let base_path = b.path.split('?').next().unwrap_or("/");
+    let merged = if loc.starts_with('/') {
+        loc.to_owned()
+    } else if loc.starts_with('?') {
+        format!("{base_path}{loc}")
+    } else {
+        let folder = base_path.rfind('/').map_or("/", |i| &base_path[..=i]);
+        format!("{folder}{loc}")
+    };
+    let (path, query) = match merged.find('?') {
+        Some(i) => merged.split_at(i),
+        None => (merged.as_str(), ""),
+    };
+    let absolute = format!("{scheme}://{authority}{}{query}", remove_dot_segments(path));
+    Url::parse(&absolute).is_ok().then_some(absolute)
+}
+
+/// A path (starting with `/`) without its `.` and `..` segments, as RFC
+/// 3986 §5.2.4 removes them: `/a/b/../c/./d` is `/a/c/d`; a `..` above the
+/// root stays at the root.
+fn remove_dot_segments(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').collect();
+    let last = segments.len().saturating_sub(1);
+    let mut out: Vec<&str> = Vec::new();
+    for (i, s) in segments.iter().enumerate().skip(1) {
+        match *s {
+            "." | ".." => {
+                if *s == ".." {
+                    out.pop();
+                }
+                // "/a/b/.." names the folder "/a/", with its slash.
+                if i == last {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// Why [`send_following`] will not send `req`: it carries something a
+/// redirect must not take elsewhere, or asks for something a fresh `GET`
+/// would not repeat.
+fn refuse_to_follow(req: &HttpRequest) -> Result<(), HttpError> {
+    let refuse = |why: String| {
+        Err(HttpError::Unsupported(format!(
+            "{why}, so it is not sent through redirects (each next address gets a plain GET \
+             with no headers); the request was not sent"
+        )))
+    };
+    if !req.method.eq_ignore_ascii_case("GET") {
+        return refuse(format!(
+            "the request is a {} and not a GET",
+            shown_text(&req.method)
+        ));
+    }
+    if !req.body.is_empty() {
+        return refuse("the request has a body".to_owned());
+    }
+    if let Some((name, _)) = req.headers.iter().find(|(k, _)| is_secret_header(k)) {
+        return refuse(format!(
+            "the request has the header {}, which can carry a secret",
+            shown_text(name)
+        ));
+    }
+    Ok(())
+}
+
+/// Send a `GET` and follow its redirects, one request per hop, at most
+/// `hops` of them; the first answer that is not a redirect
+/// ([`is_redirect`]) is returned, its body given to `sink` as with
+/// [`Transport::send`].
+///
+/// No transport follows a redirect by itself: every hop goes through
+/// `transport.send`, so the network guard is asked (and records) every
+/// host the chain reaches, with the request's own purpose. Only a request
+/// that carries nothing secret may be followed: a `GET` with no body and no
+/// header that [`HttpRequest::redacted`] would hide; any other is refused
+/// before anything is sent. Each next request is built from scratch: a
+/// `GET` of the address the `Location` names (resolved against the address
+/// just asked when it is relative), with no headers and no body, the same
+/// purpose and the same time-out. A `Location` on another host or port is
+/// followed (the guard checks it); one from `https` to `http` is not.
+///
+/// Up to 64 KiB of each answer's body is held back until its status is
+/// known, so the body of a redirect is not given to `sink`. A longer body
+/// goes on to `sink` as it arrives (the held bytes first, once, then each
+/// piece in order): when such an answer turns out to be a redirect, its
+/// body, from the first byte, has already reached `sink` by the time the
+/// [`HttpError::Io`] below is returned.
+///
+/// # Errors
+/// What [`Transport::send`] gives for a hop; [`HttpError::Unsupported`]
+/// for a request that may not be followed and for a redirect from `https`
+/// to `http`; [`HttpError::Io`] for a chain longer than `hops`, a redirect
+/// with no usable `Location`, or one whose body is longer than 64 KiB.
+/// Each sentence names the address the chain stopped at, with its secret
+/// parameters hidden.
+pub fn send_following(
+    transport: &dyn Transport,
+    req: &HttpRequest,
+    hops: u32,
+    sink: &mut dyn FnMut(&[u8]) -> bool,
+    cancel: &AtomicBool,
+) -> Result<HttpHead, HttpError> {
+    refuse_to_follow(req)?;
+    let mut current = req.clone();
+    let mut followed = 0u32;
+    loop {
+        if followed > 0 && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(HttpError::Cancelled);
+        }
+        // The body is held back until it is known not to be a redirect's
+        // (the status comes with the end of the answer); past 64 KiB it is
+        // not a redirect's, and goes on to the sink as it arrives.
+        let mut held: Vec<u8> = Vec::new();
+        let mut passed = false;
+        let head = transport.send(
+            &current,
+            &mut |chunk| {
+                if passed {
+                    return sink(chunk);
+                }
+                if held.len() + chunk.len() <= REDIRECT_BODY_KEEP {
+                    held.extend_from_slice(chunk);
+                    return true;
+                }
+                passed = true;
+                let earlier = std::mem::take(&mut held);
+                (earlier.is_empty() || sink(&earlier)) && sink(chunk)
+            },
+            cancel,
+        )?;
+        if !is_redirect(head.status) {
+            if !passed && !held.is_empty() && !sink(&held) {
+                return Err(HttpError::Cancelled);
+            }
+            return Ok(head);
+        }
+        let here = shown_text(&redact_url(&current.url));
+        if passed {
+            return Err(HttpError::Io(format!(
+                "{here} answered HTTP {} with a body longer than 64 KiB; the redirect was \
+                 not followed",
+                head.status
+            )));
+        }
+        if followed >= hops {
+            return Err(HttpError::Io(format!(
+                "{here} redirects again after {hops} redirects; stopped there"
+            )));
+        }
+        let next = head
+            .header("location")
+            .and_then(|l| resolve_location(&current.url, l))
+            .ok_or_else(|| {
+                HttpError::Io(format!(
+                    "{here} answered HTTP {} without an address OpenStation can follow",
+                    head.status
+                ))
+            })?;
+        if Url::parse(&current.url)?.secure && !Url::parse(&next)?.secure {
+            return Err(HttpError::Unsupported(format!(
+                "{here} redirects from https to http ({}); OpenStation does not follow that",
+                shown_text(&redact_url(&next))
+            )));
+        }
+        current = HttpRequest {
+            method: "GET".to_owned(),
+            url: next,
+            headers: Vec::new(),
+            body: Vec::new(),
+            purpose: req.purpose,
+            timeout_ms: req.timeout_ms,
+        };
+        followed += 1;
+    }
+}
+
 /// The transport of this system: WinHTTP on Windows, the system's `curl`
 /// program elsewhere ([`crate::curl::Curl::system`], which starts nothing
 /// until a request is sent).
@@ -649,7 +907,7 @@ impl Transport for Unavailable {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1035,6 +1293,134 @@ mod tests {
         let json = serde_json::json!({"code": "SECRET-CODE"});
         let r = HttpRequest::post_json("https://x.example/keys", &json).redacted();
         assert_eq!(r.body, serde_json::to_vec(&json).unwrap());
+    }
+
+    #[test]
+    fn redirect_statuses_are_the_five_that_point_somewhere() {
+        let followed: Vec<u16> = (100..600).filter(|&s| is_redirect(s)).collect();
+        assert_eq!(followed, [301, 302, 303, 307, 308]);
+    }
+
+    #[test]
+    fn a_location_is_resolved_against_the_address_asked() {
+        let base = "https://github.com/astral-sh/uv/releases/download/0.14.0/uv.zip?x=1";
+        for (location, want) in [
+            // Absolute: as it is, the scheme in lowercase; another host or
+            // port is allowed here (the guard checks it).
+            (
+                "https://release-assets.example/a/b?sig=1",
+                Some("https://release-assets.example/a/b?sig=1"),
+            ),
+            (
+                "HTTPS://Other.example:8443/f",
+                Some("https://Other.example:8443/f"),
+            ),
+            ("http://plain.example/f", Some("http://plain.example/f")),
+            // Scheme-relative, absolute path, query only, relative path.
+            ("//cdn.example/f.zip", Some("https://cdn.example/f.zip")),
+            (
+                "/elsewhere/f.zip",
+                Some("https://github.com/elsewhere/f.zip"),
+            ),
+            (
+                "?y=2",
+                Some("https://github.com/astral-sh/uv/releases/download/0.14.0/uv.zip?y=2"),
+            ),
+            (
+                "next.zip",
+                Some("https://github.com/astral-sh/uv/releases/download/0.14.0/next.zip"),
+            ),
+            (
+                "../../latest/./f.zip?a=b",
+                Some("https://github.com/astral-sh/uv/releases/latest/f.zip?a=b"),
+            ),
+            ("../../../../../../../f", Some("https://github.com/f")),
+            (
+                "sub/..",
+                Some("https://github.com/astral-sh/uv/releases/download/0.14.0/"),
+            ),
+            // The fragment is dropped; surrounding spaces are trimmed.
+            ("  /f#part  ", Some("https://github.com/f")),
+            // Nowhere this client goes.
+            ("", None),
+            ("   ", None),
+            ("#only-a-fragment", None),
+            ("/with space", None),
+            ("/line\r\nX-Injected: 1", None),
+            ("ftp://files.example/f", None),
+            ("file:///etc/passwd", None),
+            ("mailto:a@example.com", None),
+            ("https://", None),
+        ] {
+            assert_eq!(
+                resolve_location(base, location).as_deref(),
+                want,
+                "{location:?}"
+            );
+        }
+        // A port that is not the default, and an IPv6 host, are kept.
+        assert_eq!(
+            resolve_location("http://127.0.0.1:8123/a/b", "c").as_deref(),
+            Some("http://127.0.0.1:8123/a/c")
+        );
+        assert_eq!(
+            resolve_location("http://[::1]:9000/a", "/z").as_deref(),
+            Some("http://[::1]:9000/z")
+        );
+        // A colon after the first "/" is part of a path, not a scheme.
+        assert_eq!(
+            resolve_location("http://h.example/a/", "b/c:d").as_deref(),
+            Some("http://h.example/a/b/c:d")
+        );
+    }
+
+    #[test]
+    fn only_a_request_with_nothing_secret_is_followed() {
+        let get = HttpRequest {
+            method: "GET".to_owned(),
+            url: "https://x.example/f".to_owned(),
+            ..HttpRequest::default()
+        };
+        assert_eq!(refuse_to_follow(&get), Ok(()));
+        // Harmless headers are fine.
+        assert_eq!(
+            refuse_to_follow(&get.clone().header("Accept", "*/*")),
+            Ok(())
+        );
+        let refused = |r: &HttpRequest| match refuse_to_follow(r) {
+            Err(HttpError::Unsupported(why)) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        // Every header the redaction hides (the same rule), with its value
+        // never shown.
+        for name in [
+            "Authorization",
+            "x-api-key",
+            "X-Goog-Api-Key",
+            "x-amz-security-token",
+            "api-key",
+        ] {
+            assert!(is_secret_header(name), "{name}");
+            let why = refused(&get.clone().header(name, "SECRET-VALUE"));
+            assert!(why.contains(name), "{why}");
+            assert!(!why.contains("SECRET"), "{why}");
+            assert!(why.ends_with("the request was not sent"), "{why}");
+        }
+        assert!(!is_secret_header("Accept"));
+        assert!(!is_secret_header("Content-Type"));
+        // A body, and any method but GET.
+        let with_body = HttpRequest {
+            body: b"x".to_vec(),
+            ..get.clone()
+        };
+        assert!(refused(&with_body).starts_with("the request has a body"));
+        for method in ["POST", "HEAD", ""] {
+            let r = HttpRequest {
+                method: method.to_owned(),
+                ..get.clone()
+            };
+            assert!(refused(&r).contains("not a GET"), "{method:?}");
+        }
     }
 
     /// A transport that answers with fixed chunks and counts how many the

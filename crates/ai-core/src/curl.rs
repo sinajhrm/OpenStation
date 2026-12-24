@@ -18,6 +18,11 @@
 //! - The answer's head and body come on curl's standard output (`include`);
 //!   the head is read by `codec::http1` (`HeadParser`) and the body goes to
 //!   the caller's sink as it arrives.
+//! - No redirect is followed: the configuration has no `location` option
+//!   and `-q` keeps a `.curlrc` that could add one out, so a 3xx answer is
+//!   handed back as it came, as WinHTTP hands it back
+//!   ([`crate::http::send_following`] follows one hop by hop through the
+//!   network guard; docs/decisions.md, package M8-3c5).
 //! - Stop is looked at every 100 ms, also while the server is silent; Stop,
 //!   a sink that wants no more, and every error end curl (killed and waited
 //!   for: no curl is left running after a request).
@@ -1060,6 +1065,9 @@ mod tests {
             ]
         );
         assert!(!text.contains("dump-header"));
+        // No redirect is followed (`location`, `location-trusted`): the
+        // whole list is above, and a 3xx must come back as it came.
+        assert!(!lines.iter().any(|l| l.starts_with("location")), "{text}");
         // No body, no data line; an empty header value keeps its header.
         let req = HttpRequest {
             method: "GET".to_owned(),

@@ -235,9 +235,10 @@ const OWN_USAGE_LIMIT: &str = "You have reached your specified API usage limits"
 ///
 /// Never a reason: other 400s, 401, 403 and the other statuses (setup
 /// errors a fallback would hide), a failed sign-in, Stop, an unreadable
-/// address or a system without HTTPS, and a decline of the categories
-/// `reasoning_extraction` or `general_harms`. Rules and sources:
-/// docs/decisions.md, package M8-2a4a.
+/// address, an address answered with a redirect (a wrong address, like an
+/// unreadable one; docs/decisions.md, package M8-3c5) or a system without
+/// HTTPS, and a decline of the categories `reasoning_extraction` or
+/// `general_harms`. Rules and sources: docs/decisions.md, package M8-2a4a.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FallbackReason {
     /// Rate limited (429, a ramp limit included).
@@ -354,6 +355,27 @@ pub fn fallback_words(from: &(String, String), to: &(String, String), reason: &s
         "{} ({}) {reason}; asking {} ({}) instead",
         from.1, from.0, to.1, to.0
     )
+}
+
+/// What a provider turn answered with a redirect says (before " (HTTP
+/// 302)"): the host the redirect points to, never its path or query (they
+/// can hold a key), and what to do. `from` is the address asked, against
+/// which a relative `Location` is read.
+fn redirect_words(from: &str, location: Option<&str>) -> String {
+    let fix = "correct the provider's address in Preferences";
+    let Some(to) = location.and_then(|l| crate::http::resolve_location(from, l)) else {
+        return format!(
+            "the provider's address answers with a redirect that names no address; \
+             nothing more was sent; {fix}"
+        );
+    };
+    let host = crate::http::error_host(&to);
+    let place = if host == crate::http::error_host(from) {
+        format!("another address on {host}")
+    } else {
+        host
+    };
+    format!("the provider's address redirects to {place}; nothing was sent there; {fix}")
 }
 
 /// A turn of one provider that failed, and whether the chain may go on.
@@ -1021,6 +1043,16 @@ impl Client<'_> {
                         }
                         Err(e) => return Err(broke(e)),
                     }
+                }
+                // A redirect: nothing is sent where it points (no transport
+                // follows one), and the chain ends here like an address
+                // that cannot be read: the provider's address is wrong for
+                // every model, and only the user can correct it.
+                Ok(head) if crate::http::is_redirect(head.status) => {
+                    return Err(Failed::end(TurnError::Status {
+                        code: head.status,
+                        message: redirect_words(&http.url, head.header("location")),
+                    }));
                 }
                 Ok(head) => {
                     let mut message = providers::error_message(&raw);
@@ -2597,6 +2629,75 @@ mod tests {
         assert!(!FallbackReason::Overloaded { code: Some(529) }.other_provider_only());
         assert!(!FallbackReason::RateLimited.other_provider_only());
         assert!(!FallbackReason::NotFound.other_provider_only());
+    }
+
+    #[test]
+    fn a_redirected_provider_turn_names_the_host_and_sends_nothing_there() {
+        let store = MemoryStore::default();
+        let (a, o) = (anthropic(&store), openai(&store));
+        let at = |location: Option<&str>, status: u16| -> Vec<Answer> {
+            let headers = location
+                .map(|l| vec![("Location".to_owned(), l.to_owned())])
+                .unwrap_or_default();
+            vec![
+                (status, headers, "<html>moved</html>".to_owned()),
+                // What a client that followed, retried or fell back would
+                // be given next.
+                (200, Vec::new(), OPENAI_OK.to_owned()),
+                (200, Vec::new(), OK.to_owned()),
+            ]
+        };
+        // Another host, its key in the query: the host alone is named,
+        // nothing goes there, and the chain ends with the first provider.
+        let (r, events, sent) = chain(
+            &[a.clone(), o.clone()],
+            at(
+                Some("https://elsewhere.example/v1/messages?key=SECRET-IN-LOCATION"),
+                302,
+            ),
+            &store,
+        );
+        let e = r.unwrap_err();
+        let TurnError::Status { code, message } = &e else {
+            panic!("expected the redirect's status, got {e:?}");
+        };
+        assert_eq!(*code, 302);
+        assert_eq!(
+            message,
+            "the provider's address redirects to elsewhere.example; nothing was sent there; \
+             correct the provider's address in Preferences"
+        );
+        assert!(e.to_string().ends_with("(HTTP 302)"), "{e}");
+        assert!(!e.to_string().contains("SECRET"), "{e}");
+        assert_eq!(sent.len(), 1, "one request, to the provider's own address");
+        assert!(sent[0].url.starts_with(&a.base_url), "{}", sent[0].url);
+        assert!(switches(&events).is_empty(), "no other model is asked");
+        // A relative address (a 307) points at the same host.
+        let (r, _, sent) = chain(
+            &[a.clone(), o.clone()],
+            at(Some("/v2/messages"), 307),
+            &store,
+        );
+        assert_eq!(
+            r.unwrap_err(),
+            TurnError::Status {
+                code: 307,
+                message: "the provider's address redirects to another address on \
+                          api.anthropic.com; nothing was sent there; correct the provider's \
+                          address in Preferences"
+                    .to_owned(),
+            }
+        );
+        assert_eq!(sent.len(), 1);
+        // No Location at all (a 301): said so, still one request.
+        let (r, _, sent) = chain(&[a, o], at(None, 301), &store);
+        let e = r.unwrap_err();
+        assert!(
+            matches!(&e, TurnError::Status { code: 301, message }
+                if message.contains("names no address") && message.contains("Preferences")),
+            "{e:?}"
+        );
+        assert_eq!(sent.len(), 1);
     }
 
     #[test]

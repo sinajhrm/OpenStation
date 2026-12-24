@@ -706,24 +706,28 @@ impl Runtime {
         let req = uv_download_request(asset);
         let mut body = Vec::new();
         let mut too_big = false;
-        let head = http
-            .send(
-                &req,
-                &mut |chunk| {
-                    if body.len() + chunk.len() > MAX_DOWNLOAD {
-                        too_big = true;
-                        return false;
-                    }
-                    body.extend_from_slice(chunk);
-                    true
-                },
-                p.cancel_flag(),
-            )
-            .map_err(|e| match e {
-                ai_core::http::HttpError::Cancelled => ExtError::Cancelled,
-                ai_core::http::HttpError::Denied(s) => ExtError::Denied(s),
-                other => ExtError::Download(format!("downloading {} failed: {other}", req.url)),
-            })?;
+        // GitHub answers a release address with a redirect to another host,
+        // and no transport follows one: each hop is its own request through
+        // the network guard (docs/decisions.md, package M8-3c5).
+        let head = ai_core::http::send_following(
+            http,
+            &req,
+            5,
+            &mut |chunk| {
+                if body.len() + chunk.len() > MAX_DOWNLOAD {
+                    too_big = true;
+                    return false;
+                }
+                body.extend_from_slice(chunk);
+                true
+            },
+            p.cancel_flag(),
+        )
+        .map_err(|e| match e {
+            ai_core::http::HttpError::Cancelled => ExtError::Cancelled,
+            ai_core::http::HttpError::Denied(s) => ExtError::Denied(s),
+            other => ExtError::Download(format!("downloading {} failed: {other}", req.url)),
+        })?;
         if p.cancelled() {
             return Err(ExtError::Cancelled);
         }

@@ -14,15 +14,30 @@ use windows_sys::Win32::Networking::WinHttp::{
     ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR, ERROR_WINHTTP_NAME_NOT_RESOLVED,
     ERROR_WINHTTP_SECURE_FAILURE, ERROR_WINHTTP_TIMEOUT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
-    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RAW_HEADERS_CRLF,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 
 /// The WinHTTP transport.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WinHttp;
+
+/// The redirect policy every request gets: never follow. WinHTTP follows
+/// redirects by itself unless told otherwise (its default, "All redirects
+/// are followed, except those that originate from a secure (https) URL to
+/// an unsecure (http) URL"), which would ask the network guard about the
+/// first host only and carry a provider's key header to wherever the
+/// redirect points. Microsoft's option flags page
+/// (<https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags>,
+/// `WINHTTP_OPTION_REDIRECT_POLICY`, "can be set on a session or request
+/// handle"): `WINHTTP_OPTION_REDIRECT_POLICY_NEVER` "Redirects are never
+/// followed. The 30x status is returned to the application." A caller that
+/// expects a redirect follows it itself, hop by hop through the guard
+/// ([`crate::http::send_following`]; docs/decisions.md, package M8-3c5).
+const NO_REDIRECTS: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
 
 /// A WinHTTP handle, closed when dropped.
 struct Handle(*mut core::ffi::c_void);
@@ -179,6 +194,23 @@ impl Transport for WinHttp {
         });
         if request.0.is_null() {
             return Err(fail("cannot open the request"));
+        }
+        // No redirect is followed: the answer is handed back as it came
+        // (see `NO_REDIRECTS`). Without it the request is not sent.
+        let policy: u32 = NO_REDIRECTS;
+        // SAFETY: valid request handle; the buffer is one u32 (a DWORD, the
+        // option's data type), its size given in bytes, and it outlives the
+        // call.
+        let ok = unsafe {
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&raw const policy).cast::<core::ffi::c_void>(),
+                4,
+            )
+        };
+        if ok == 0 {
+            return Err(fail("cannot switch off WinHTTP's own redirects"));
         }
         let mut head_text = String::new();
         for (k, v) in &req.headers {

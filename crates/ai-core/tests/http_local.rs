@@ -6,7 +6,9 @@
 //! ends a stream (also a silent one, through curl), a refused port and a
 //! silent server are told apart ([`Reach`]), big and non-ASCII bodies
 //! arrive exactly, and `{}[]` in an address are sent, not globbed. No
-//! internet needed.
+//! transport follows a redirect; `send_following` follows one hop by hop,
+//! each hop through the transport and the network guard. No internet
+//! needed.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,11 +18,11 @@
 )]
 
 use ai_core::curl::Curl;
-use ai_core::http::{HttpError, HttpRequest, Reach, Transport};
+use ai_core::http::{HttpError, HttpHead, HttpRequest, Reach, Transport, send_following};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Provider requests are allowed in this test process (for the network
@@ -630,6 +632,648 @@ fn brackets_and_braces_reach_the_server_unchanged_through(name: &str, t: &dyn Tr
         line.to_owned()
     };
     assert_eq!(line, format!("GET {target} HTTP/1.1"), "{name}");
+}
+
+/// What a [`Site`] answers: status, headers, body.
+type Page = (u16, Vec<(String, String)>, String);
+
+/// A `Location` header.
+fn loc(to: &str) -> (String, String) {
+    ("Location".to_owned(), to.to_owned())
+}
+
+/// A server on this computer that answers every request by its path, each
+/// connection on a thread of its own, until it is dropped. It counts the
+/// connections it accepted and keeps the head of every request.
+struct Site {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    heads: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Site {
+    fn start(answer: impl Fn(&str) -> Page + Send + Sync + 'static) -> Self {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let answer = Arc::new(answer);
+        let (a, h, s) = (Arc::clone(&accepted), Arc::clone(&heads), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                match l.accept() {
+                    Ok((conn, _)) => {
+                        a.fetch_add(1, Ordering::SeqCst);
+                        conn.set_nonblocking(false).unwrap();
+                        let (h, answer) = (Arc::clone(&h), Arc::clone(&answer));
+                        std::thread::spawn(move || Self::serve_one(conn, &h, answer.as_ref()));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            accepted,
+            heads,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn serve_one(
+        conn: std::net::TcpStream,
+        heads: &Mutex<Vec<String>>,
+        answer: &(dyn Fn(&str) -> Page + Send + Sync),
+    ) {
+        let mut r = BufReader::new(conn.try_clone().unwrap());
+        let mut head = String::new();
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if line.to_ascii_lowercase().starts_with("content-length:") {
+                len = line[15..].trim().parse().unwrap();
+            }
+            if line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).unwrap();
+        let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
+        heads.lock().unwrap().push(head);
+        let (status, headers, text) = answer(&path);
+        let reason = match status {
+            200 => "OK",
+            301 => "Moved Permanently",
+            302 => "Found",
+            307 => "Temporary Redirect",
+            _ => "Other",
+        };
+        let mut w = conn;
+        let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+        for (k, v) in headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        ));
+        let _ = w.write_all(out.as_bytes());
+        close_after_answer(w);
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// The heads of the requests asked so far, in order.
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
+    }
+
+    /// The first line of each request asked so far.
+    fn request_lines(&self) -> Vec<String> {
+        self.heads()
+            .iter()
+            .map(|h| h.lines().next().unwrap_or_default().to_owned())
+            .collect()
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A plain GET of `url` for a provider (nothing secret in it).
+fn get(url: String) -> HttpRequest {
+    HttpRequest {
+        method: "GET".to_owned(),
+        url,
+        purpose: netguard::Purpose::AiProvider,
+        ..HttpRequest::default()
+    }
+}
+
+/// No transport follows a redirect: a provider's request with its key,
+/// answered with 302, comes back as 302 with its `Location` and its own
+/// body, and the address it points to (a second server, which counts the
+/// connections it accepts) is never asked. Had WinHTTP followed (its
+/// default), the key would have gone there too.
+#[test]
+fn a_redirect_is_handed_back() {
+    each(a_redirect_is_handed_back_through);
+}
+
+fn a_redirect_is_handed_back_through(name: &str, t: &dyn Transport) {
+    let target = Site::start(|_| (200, Vec::new(), "you followed".to_owned()));
+    let to = target.url("/file");
+    let to_for_start = to.clone();
+    let start = Site::start(move |_| {
+        (
+            302,
+            vec![loc(&to_for_start)],
+            "<html>moved</html>".to_owned(),
+        )
+    });
+    let req = HttpRequest::post_json(start.url("/v1/messages"), &serde_json::json!({"q": 1}))
+        .header("x-api-key", "KEY-FOR-THIS-SERVER-ONLY");
+    let mut body = Vec::new();
+    let head = t
+        .send(
+            &req,
+            &mut |c| {
+                body.extend_from_slice(c);
+                true
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    eprintln!("{name}: answered HTTP {}", head.status);
+    assert_eq!(head.status, 302, "{name}");
+    assert_eq!(head.header("location"), Some(to.as_str()), "{name}");
+    assert_eq!(String::from_utf8(body).unwrap(), "<html>moved</html>");
+    assert_eq!(start.accepted(), 1, "{name}");
+    assert_eq!(start.request_lines(), ["POST /v1/messages HTTP/1.1"]);
+    assert_eq!(
+        target.accepted(),
+        0,
+        "{name}: the address the redirect points to was asked"
+    );
+}
+
+/// Two hops, one `Location` relative to the address just asked and one
+/// absolute on another port, each a fresh GET without the first request's
+/// headers; the file arrives, and no redirect's own body reaches the sink.
+#[test]
+fn send_following_reaches_the_file() {
+    each(send_following_reaches_the_file_through);
+}
+
+fn send_following_reaches_the_file_through(name: &str, t: &dyn Transport) {
+    let file = Site::start(|_| (200, Vec::new(), "the file".to_owned()));
+    let file_url = file.url("/downloads/uv.zip");
+    let start = Site::start(move |path| match path {
+        "/start" => (302, vec![loc("hop")], "<html>moved</html>".to_owned()),
+        _ => (
+            301,
+            vec![loc(&file_url)],
+            "<html>moved again</html>".to_owned(),
+        ),
+    });
+    let req = get(start.url("/start")).header("X-Trace", "first-request-only");
+    let mut body = Vec::new();
+    let head = send_following(
+        t,
+        &req,
+        5,
+        &mut |c| {
+            body.extend_from_slice(c);
+            true
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(head.status, 200, "{name}");
+    assert_eq!(String::from_utf8(body).unwrap(), "the file", "{name}");
+    assert_eq!(
+        start.request_lines(),
+        ["GET /start HTTP/1.1", "GET /hop HTTP/1.1"],
+        "{name}"
+    );
+    assert_eq!(
+        file.request_lines(),
+        ["GET /downloads/uv.zip HTTP/1.1"],
+        "{name}"
+    );
+    // The first request's header went to the first address only.
+    let traced = |h: &String| h.to_ascii_lowercase().contains("x-trace:");
+    let heads: Vec<String> = start.heads().into_iter().chain(file.heads()).collect();
+    assert_eq!(
+        heads.iter().map(traced).collect::<Vec<_>>(),
+        [true, false, false],
+        "{name}: {heads:?}"
+    );
+}
+
+/// A chain longer than its hops ends with a sentence that names the
+/// address it stopped at, after exactly 1 + hops requests.
+#[test]
+fn send_following_stops_after_its_hops() {
+    each(send_following_stops_after_its_hops_through);
+}
+
+fn send_following_stops_after_its_hops_through(name: &str, t: &dyn Transport) {
+    let site = Site::start(|_| (302, vec![loc("/again")], String::new()));
+    let mut body = Vec::new();
+    let e = send_following(
+        t,
+        &get(site.url("/first")),
+        2,
+        &mut |c| {
+            body.extend_from_slice(c);
+            true
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(
+        e,
+        HttpError::Io(format!(
+            "\"{}\" redirects again after 2 redirects; stopped there",
+            site.url("/again")
+        )),
+        "{name}"
+    );
+    assert_eq!(
+        site.request_lines(),
+        [
+            "GET /first HTTP/1.1",
+            "GET /again HTTP/1.1",
+            "GET /again HTTP/1.1"
+        ],
+        "{name}"
+    );
+    assert!(body.is_empty(), "{name}");
+}
+
+/// Every hop goes through the transport, so the network guard is asked
+/// for each host and port the chain reaches, in order, with the first
+/// request's purpose.
+#[test]
+fn every_hop_asks_the_guard() {
+    each(every_hop_asks_the_guard_through);
+}
+
+fn every_hop_asks_the_guard_through(name: &str, t: &dyn Transport) {
+    let second = Site::start(|_| (200, Vec::new(), "ok".to_owned()));
+    let second_url = second.url("/f");
+    let first = Site::start(move |_| (307, vec![loc(&second_url)], String::new()));
+    let req = HttpRequest {
+        purpose: netguard::Purpose::SignIn,
+        ..get(first.url("/s"))
+    };
+    // The guard's list is one per process and other tests of this binary
+    // (and this test's run with the other transport) may have used these
+    // port numbers before the two servers took them. Both ports are held
+    // from here on, so only attempts recorded after this snapshot are this
+    // test's.
+    let ours = || -> Vec<(u16, netguard::Purpose, bool)> {
+        netguard::attempts()
+            .iter()
+            .filter_map(|a| match &a.reach {
+                netguard::Reach::Connect { host, port }
+                    if host == "127.0.0.1" && (*port == first.port || *port == second.port) =>
+                {
+                    Some((*port, a.purpose, a.allowed))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let before = ours().len();
+    let head = send_following(t, &req, 5, &mut |_| true, &AtomicBool::new(false)).unwrap();
+    assert_eq!(head.status, 200, "{name}");
+    let seen = ours();
+    assert_eq!(
+        seen.get(before..).unwrap_or_default(),
+        [
+            (first.port, netguard::Purpose::SignIn, true),
+            (second.port, netguard::Purpose::SignIn, true),
+        ],
+        "{name}: {seen:?} (the first {before} from before)"
+    );
+}
+
+/// A body that shows where every byte belongs: `len` bytes of numbered
+/// lines, so a byte lost, doubled or moved changes the text.
+fn numbered(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 16);
+    let mut i = 0u32;
+    while out.len() < len {
+        out.extend_from_slice(format!("{i:07}\n").as_bytes());
+        i += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+/// One answer of [`InPieces`]: a status, an optional `Location`, and the
+/// pieces of the body.
+type PiecesAnswer = (u16, Option<&'static str>, Vec<Vec<u8>>);
+
+/// Answers of a status, an optional `Location` and a body given to the
+/// sink in the pieces listed; keeps every request. Sends nothing anywhere.
+struct InPieces {
+    answers: Mutex<Vec<PiecesAnswer>>,
+    sent: Mutex<Vec<HttpRequest>>,
+}
+
+impl InPieces {
+    fn new(answers: Vec<PiecesAnswer>) -> Self {
+        Self {
+            answers: Mutex::new(answers),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Transport for InPieces {
+    fn send(
+        &self,
+        req: &HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        _: &AtomicBool,
+    ) -> Result<HttpHead, HttpError> {
+        self.sent.lock().unwrap().push(req.clone());
+        let (status, location, pieces) = self.answers.lock().unwrap().remove(0);
+        for p in &pieces {
+            if !sink(p) {
+                return Err(HttpError::Cancelled);
+            }
+        }
+        Ok(HttpHead {
+            status,
+            headers: location.map(|l| vec![loc(l)]).unwrap_or_default(),
+        })
+    }
+}
+
+/// A body past the 64 KiB `send_following` holds back: the pieces held so
+/// far reach the sink once, before the piece that passed the limit, and
+/// every later piece as it comes, so the file arrives exact and in order
+/// (pieces of 20 000 bytes: three are held, the fourth passes; and one
+/// first piece larger than 64 KiB by itself). A redirect with such a body
+/// is not followed; what passed the limit has reached the sink by then.
+#[test]
+fn send_following_passes_a_large_body_on_in_order() {
+    let idle = AtomicBool::new(false);
+    let file = numbered(300_000);
+    for piece in [20_000usize, 70_000] {
+        let pieces: Vec<Vec<u8>> = file.chunks(piece).map(<[u8]>::to_vec).collect();
+        let t = InPieces::new(vec![
+            (302, Some("/file"), vec![b"<html>moved</html>".to_vec()]),
+            (200, None, pieces),
+        ]);
+        let mut body = Vec::new();
+        let mut calls = 0usize;
+        let head = send_following(
+            &t,
+            &get("http://files.example/start".to_owned()),
+            5,
+            &mut |c| {
+                calls += 1;
+                body.extend_from_slice(c);
+                true
+            },
+            &idle,
+        )
+        .unwrap();
+        assert_eq!(head.status, 200, "pieces of {piece}");
+        assert_eq!(body.len(), file.len(), "pieces of {piece}");
+        assert!(body == file, "pieces of {piece}: the bytes differ");
+        // Held pieces go to the sink in one call, then one call per piece.
+        let held = 65_536 / piece;
+        let want = if held == 0 {
+            file.len().div_ceil(piece)
+        } else {
+            1 + file.len().div_ceil(piece) - held
+        };
+        assert_eq!(calls, want, "pieces of {piece}");
+        assert_eq!(t.sent.lock().unwrap().len(), 2, "pieces of {piece}");
+    }
+
+    let big = numbered(100_000);
+    let t = InPieces::new(vec![(
+        302,
+        Some("/elsewhere"),
+        big.chunks(20_000).map(<[u8]>::to_vec).collect(),
+    )]);
+    let mut body = Vec::new();
+    let e = send_following(
+        &t,
+        &get("http://files.example/start?token=SECRET".to_owned()),
+        5,
+        &mut |c| {
+            body.extend_from_slice(c);
+            true
+        },
+        &idle,
+    )
+    .unwrap_err();
+    assert_eq!(
+        e,
+        HttpError::Io(
+            "\"http://files.example/start?token=\u{2022}\u{2022}\u{2022}\u{2022}\" answered \
+             HTTP 302 with a body longer than 64 KiB; the redirect was not followed"
+                .to_owned()
+        )
+    );
+    assert_eq!(t.sent.lock().unwrap().len(), 1, "the redirect was followed");
+    assert!(
+        body == big,
+        "what passed the limit reached the sink in order"
+    );
+}
+
+/// The same through the real transports: a file of 300 000 bytes behind a
+/// redirect arrives exact, and a redirect whose body is longer than 64 KiB
+/// is not followed (the address it names is never asked).
+#[test]
+fn send_following_passes_a_large_body_on_through_a_server() {
+    each(send_following_passes_a_large_body_on_through_a_server_through);
+}
+
+fn send_following_passes_a_large_body_on_through_a_server_through(name: &str, t: &dyn Transport) {
+    let file = String::from_utf8(numbered(300_000)).unwrap();
+    let served = file.clone();
+    let site = Site::start(move |path| match path {
+        "/start" => (302, vec![loc("/file")], "<html>moved</html>".to_owned()),
+        "/big-redirect" => (302, vec![loc("/never")], "x".repeat(100_000)),
+        _ => (200, Vec::new(), served.clone()),
+    });
+    let mut body = Vec::new();
+    let head = send_following(
+        t,
+        &get(site.url("/start")),
+        5,
+        &mut |c| {
+            body.extend_from_slice(c);
+            true
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(head.status, 200, "{name}");
+    assert!(body == file.as_bytes(), "{name}: the bytes differ");
+
+    let e = send_following(
+        t,
+        &get(site.url("/big-redirect")),
+        5,
+        &mut |_| true,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, HttpError::Io(why) if why.contains("a body longer than 64 KiB")),
+        "{name}: {e:?}"
+    );
+    assert_eq!(
+        site.request_lines(),
+        [
+            "GET /start HTTP/1.1",
+            "GET /file HTTP/1.1",
+            "GET /big-redirect HTTP/1.1"
+        ],
+        "{name}"
+    );
+}
+
+/// Scripted answers, each a status, a `Location` and a body; keeps every
+/// request it was given. Sends nothing anywhere.
+struct Scripted {
+    answers: Mutex<Vec<(u16, Option<&'static str>, &'static str)>>,
+    sent: Mutex<Vec<HttpRequest>>,
+}
+
+impl Scripted {
+    fn new(answers: Vec<(u16, Option<&'static str>, &'static str)>) -> Self {
+        Self {
+            answers: Mutex::new(answers),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn sent(&self) -> Vec<HttpRequest> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl Transport for Scripted {
+    fn send(
+        &self,
+        req: &HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        _: &AtomicBool,
+    ) -> Result<HttpHead, HttpError> {
+        self.sent.lock().unwrap().push(req.clone());
+        let (status, location, body) = self.answers.lock().unwrap().remove(0);
+        if !sink(body.as_bytes()) {
+            return Err(HttpError::Cancelled);
+        }
+        Ok(HttpHead {
+            status,
+            headers: location.map(|l| vec![loc(l)]).unwrap_or_default(),
+        })
+    }
+}
+
+/// The rule, without a server: from https to http is never followed (and
+/// the sentence hides the address's secret parameters); to https on
+/// another host is, and so is from http to https; a request that carries a
+/// key is refused before anything is sent.
+#[test]
+fn send_following_refuses_to_leave_https() {
+    let idle = AtomicBool::new(false);
+    let t = Scripted::new(vec![(302, Some("http://plain.example/f.zip"), "")]);
+    let e = send_following(
+        &t,
+        &get("https://secure.example/start?token=SECRET-IN-QUERY".to_owned()),
+        5,
+        &mut |_| true,
+        &idle,
+    )
+    .unwrap_err();
+    let HttpError::Unsupported(why) = &e else {
+        panic!("expected a refusal, got {e:?}");
+    };
+    assert_eq!(
+        why,
+        "\"https://secure.example/start?token=\u{2022}\u{2022}\u{2022}\u{2022}\" redirects from \
+         https to http (\"http://plain.example/f.zip\"); OpenStation does not follow that"
+    );
+    assert_eq!(t.sent().len(), 1);
+
+    // https to https on another host, and http to https: followed, each a
+    // bare GET with the first request's purpose.
+    let t = Scripted::new(vec![
+        (308, Some("https://other.example/f"), "moved"),
+        (200, None, "file"),
+    ]);
+    let mut body = Vec::new();
+    let head = send_following(
+        &t,
+        &get("https://secure.example/start".to_owned()).header("Accept", "*/*"),
+        5,
+        &mut |c| {
+            body.extend_from_slice(c);
+            true
+        },
+        &idle,
+    )
+    .unwrap();
+    assert_eq!((head.status, body.as_slice()), (200, &b"file"[..]));
+    let sent = t.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[1],
+        HttpRequest {
+            method: "GET".to_owned(),
+            url: "https://other.example/f".to_owned(),
+            purpose: netguard::Purpose::AiProvider,
+            ..HttpRequest::default()
+        }
+    );
+    let t = Scripted::new(vec![
+        (303, Some("https://secure.example/f"), ""),
+        (200, None, ""),
+    ]);
+    let head = send_following(
+        &t,
+        &get("http://plain.example/f".to_owned()),
+        5,
+        &mut |_| true,
+        &idle,
+    )
+    .unwrap();
+    assert_eq!(head.status, 200);
+
+    // A key header: nothing is sent at all.
+    let t = Scripted::new(Vec::new());
+    let e = send_following(
+        &t,
+        &get("https://secure.example/f".to_owned()).header("x-api-key", "SECRET-KEY"),
+        5,
+        &mut |_| true,
+        &idle,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, HttpError::Unsupported(why) if why.contains("x-api-key") && !why.contains("SECRET")),
+        "{e:?}"
+    );
+    assert!(t.sent().is_empty());
 }
 
 /// HTTPS through the system (certificates, proxy): one request with no
