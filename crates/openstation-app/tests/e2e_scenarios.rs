@@ -1173,22 +1173,6 @@ fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 
 // ---- Station backups (M7-a5): SC-M7-19 (first form), SC-M7-20, SC-M7-21
 
-/// The canonical execution log of the app's last run: the virtual
-/// controller's `ExecLog::canonical_text` over the module that ran.
-fn canonical_log(app: &AppAutomation) -> String {
-    let sim = app.last_sim.as_ref().unwrap();
-    let module = match &app.state.cell {
-        Some(cell) => cell.build.module.clone().unwrap(),
-        None => {
-            openstation_app::program::build_source(sim.source.clone(), &app.state.program.robotware)
-                .unwrap()
-                .module
-                .unwrap()
-        }
-    };
-    sim.report.exec_log.canonical_text(&module, None)
-}
-
 /// One run of `main` through the engine's `simulate`: the hash of its
 /// canonical log, the log itself, its report log, final joints and I/O
 /// trace.
@@ -1200,12 +1184,51 @@ type RunSeen = (
     Vec<(f64, String, String)>,
 );
 
-fn run_seen(app: &mut AppAutomation) -> RunSeen {
-    engine(app, "simulate").unwrap();
-    let text = canonical_log(app);
+// ---- SC-M7-19 on the north-star stations (M7-a6) ---------------------------
+
+/// The repository's root.
+fn repo_root() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+/// The committed folder of a north-star demo: `e2e/northstar/<demo>`.
+fn northstar_dir(demo: &str) -> PathBuf {
+    repo_root().join("e2e").join("northstar").join(demo)
+}
+
+/// One run of `main` through the engine's `simulate`, which writes the
+/// run's canonical execution log and its JSON report into `logs` as
+/// `<name>.log` and `<name>.json`. The hash is the SHA-256 of the canonical
+/// log (`AppAutomation::last_exec_log_text`, the text
+/// `controller.execlog hash=true` hashes); the log file the engine wrote
+/// must be that text and the report's `log_sha256` that hash.
+fn run_seen(app: &mut AppAutomation, logs: &std::path::Path, name: &str) -> RunSeen {
+    use openstation_app::jsonio::{self, Json};
+    let log = logs.join(format!("{name}.log"));
+    let report_file = logs.join(format!("{name}.json"));
+    engine(
+        app,
+        &format!(
+            "simulate log=\"{}\" report=\"{}\"",
+            log.display(),
+            report_file.display()
+        ),
+    )
+    .unwrap();
+    let text = app.last_exec_log_text().unwrap();
+    let hash = backup::sha256::hex_digest(text.as_bytes());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), text, "{name}");
+    let written = jsonio::parse(&std::fs::read_to_string(&report_file).unwrap()).unwrap();
+    assert_eq!(
+        written.get("log_sha256").and_then(Json::str),
+        Some(hash.as_str()),
+        "{name}"
+    );
     let report = &app.last_sim.as_ref().unwrap().report;
     (
-        backup::sha256::hex_digest(text.as_bytes()),
+        hash,
         text,
         report.log.clone(),
         report.final_joints,
@@ -1217,19 +1240,85 @@ fn run_seen(app: &mut AppAutomation) -> RunSeen {
     )
 }
 
+/// `sim.expect` with a north-star demo's committed `expected.json` on the
+/// app's last run: it must meet every check the file holds.
+fn northstar_expect_passes(app: &mut AppAutomation, demo: &str, what: &str) {
+    use openstation_app::expect::Expectations;
+    let expected = northstar_dir(demo).join("expected.json");
+    let checks = Expectations::load(&expected).unwrap().checks();
+    let said = engine(app, &format!("sim.expect path=\"{}\"", expected.display()))
+        .unwrap_or_else(|e| panic!("{demo} ({what}): {e}"));
+    assert!(
+        said.message.contains(" meets ")
+            && said
+                .message
+                .ends_with(&format!("({} check(s))", checks.len())),
+        "{demo} ({what}): {}",
+        said.message
+    );
+}
+
+/// PlasmaCut-01's whole-millimetre hole centres in world (work object
+/// (1200, -400, 700) plus each robtarget: the plate corner (1450, -100,
+/// 700) plus the hole, exactly).
+const PIERCE_CENTRES: [(&str, [f64; 3]); 4] = [
+    ("pH1", [1510.0, -45.0, 710.0]),
+    ("pH2", [1600.0, -50.0, 710.0]),
+    ("pH3", [1690.0, -45.0, 710.0]),
+    ("pH4", [1600.0, 50.0, 710.0]),
+];
+
+/// The north-star check 7 on an opened PlasmaCut-01 station: each pierce
+/// target stands on the centre of its hole's top rim from the plate's CAD
+/// circles, bit for bit, and on the whole-millimetre centre; and the
+/// expectations' own pierce check finds nothing.
+fn plasmacut_check_7(app: &AppAutomation, what: &str) {
+    use openstation_app::expect::{self, Expectations, RunFacts};
+    use openstation_app::samples;
+    let state = &app.state;
+    let plate = state.object_by_name(samples::PLASMA_PLATE).unwrap();
+    let pose = state.station.world_pose(plate).unwrap();
+    let mesh = state.station.object(plate).unwrap().mesh.unwrap();
+    let circles = state.station.circles(mesh);
+    for (name, want) in PIERCE_CENTRES {
+        let t = state.target_by_name(name).unwrap();
+        let at = state.station.target_world_pose(t).unwrap().translation;
+        assert_eq!(at.to_array(), want, "{what}: {name}");
+        let top = circles
+            .iter()
+            .map(|c| pose.transform_point(c.centre))
+            .filter(|c| (c.x - want[0]).abs() < 1.0 && (c.y - want[1]).abs() < 1.0)
+            .max_by(|p, q| p.z.total_cmp(&q.z))
+            .unwrap_or_else(|| panic!("{what}: no CAD circle under {name}"));
+        assert_eq!(at.to_array(), top.to_array(), "{what}: {name}");
+    }
+    let exp = Expectations::load(&northstar_dir("plasmacut-01").join("expected.json"))
+        .unwrap()
+        .only(&["pierce"]);
+    assert_eq!(exp.pierce.as_ref().map(Vec::len), Some(4), "{what}");
+    let facts = RunFacts::from_app(app).unwrap();
+    let found = expect::check(&facts, state, &exp);
+    assert!(found.is_empty(), "{what}: {found:#?}");
+}
+
 #[test]
 fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
     use openstation_app::station_backup;
     let dir = scratch("sc-m7-19");
-    // Two workspaces: the demo station, and a station linked to the
-    // synthetic sample controller backup kept inside its workspace.
-    for case in ["demo", "linked"] {
+    // The committed north-star files are only read: their bytes before the
+    // test, to hold them to at its end.
+    let committed = tree(&repo_root().join("e2e").join("northstar"));
+    // The workspaces: the demo station; a station linked to the synthetic
+    // sample controller backup kept inside its workspace; and each
+    // north-star station, copied from its committed file.
+    for case in ["demo", "linked", "plasmacut-01", "pickandplace-01"] {
+        let northstar = case.contains('-');
         let ws = dir.join(format!("ws-{case}"));
         std::fs::create_dir_all(&ws).unwrap();
         let station_file = ws.join("station.ostation");
         if case == "demo" {
             archive::save_file(&AppState::demo(), &station_file).unwrap();
-        } else {
+        } else if case == "linked" {
             let cell = ws.join("Cell_1");
             openstation_app::imported::write_sample_backup(&cell).unwrap();
             let mut maker = AppAutomation::default();
@@ -1239,7 +1328,13 @@ fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
                 &format!("save path=\"{}\"", station_file.display()),
             )
             .unwrap();
+        } else {
+            std::fs::copy(northstar_dir(case).join("station.ostation"), &station_file).unwrap();
         }
+        // The runs' log files and reports go beside the workspaces, never
+        // into them.
+        let logs = dir.join(format!("logs-{case}"));
+        std::fs::create_dir_all(&logs).unwrap();
 
         // WHEN the station is opened and run: hash A.
         let mut app = AppAutomation::default();
@@ -1249,7 +1344,14 @@ fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
         )
         .unwrap();
         assert_eq!(app.state.cell.is_some(), case == "linked");
-        let a = run_seen(&mut app);
+        let a = run_seen(&mut app, &logs, "a");
+        if northstar {
+            // The run backed up is the north-star run.
+            northstar_expect_passes(&mut app, case, "before the backup");
+        }
+        if case == "plasmacut-01" {
+            plasmacut_check_7(&app, "before the backup");
+        }
         // A station backup is written outside the workspace.
         let file = dir.join(format!("{case}.osbackup"));
         engine(
@@ -1279,7 +1381,7 @@ fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
         )
         .unwrap();
         assert_eq!(fresh.state.cell.is_some(), case == "linked", "{case}");
-        let b = run_seen(&mut fresh);
+        let b = run_seen(&mut fresh, &logs, "b");
         // And into a different folder: hash C.
         let elsewhere = dir.join(format!("elsewhere-{case}"));
         let mut third = AppAutomation::new(AppState::default());
@@ -1292,7 +1394,7 @@ fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
             ),
         )
         .unwrap();
-        let c = run_seen(&mut third);
+        let c = run_seen(&mut third, &logs, "c");
 
         // THEN A == B == C (hashes taken in this test run), and the logs,
         // final joints and I/O traces are equal.
@@ -1307,15 +1409,36 @@ fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
         assert_eq!(a.3, c.3, "{case}");
         assert_eq!(a.4, b.4, "{case}");
         assert_eq!(a.4, c.4, "{case}");
-        // No log line holds a workspace path.
-        for (path, (_, text, log, _, _)) in [(&ws, &b), (&elsewhere, &c)] {
+        if northstar {
+            // The north-star run: its expectations hold on both restored
+            // stations, all of their checks (the north-star brief's request).
+            northstar_expect_passes(&mut fresh, case, "restored in place");
+            northstar_expect_passes(&mut third, case, "restored elsewhere");
+            assert!(!a.4.is_empty(), "{case}: the run changed no signal");
+        }
+        if case == "plasmacut-01" {
+            // Check 7 on both restored stations: the pierce targets on the
+            // CAD hole centres, bit for bit.
+            for (restored, what) in [
+                (&fresh, "restored in place"),
+                (&third, "restored elsewhere"),
+            ] {
+                plasmacut_check_7(restored, what);
+            }
+        }
+        // No log line of any of the three runs holds either workspace path
+        // (the canonical log, as the engine wrote it to its file too, and
+        // the report log).
+        for path in [&ws, &elsewhere] {
             let shown = path.display().to_string();
             let slashed = shown.replace('\\', "/");
-            for line in text.lines().chain(log.iter().map(String::as_str)) {
-                assert!(
-                    !line.contains(&shown) && !line.contains(&slashed),
-                    "{case}: {line}"
-                );
+            for (_, text, log, _, _) in [&a, &b, &c] {
+                for line in text.lines().chain(log.iter().map(String::as_str)) {
+                    assert!(
+                        !line.contains(&shown) && !line.contains(&slashed),
+                        "{case}: {line}"
+                    );
+                }
             }
         }
         // The restored station's RAPID is the archive's rapid/.
@@ -1333,6 +1456,22 @@ fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
             given.sort();
             assert_eq!(given, saved, "{case}");
         }
+        if northstar {
+            // And that RAPID is the demo's hand-written module, as the
+            // station runs it (its code as written).
+            let module = if case == "plasmacut-01" {
+                openstation_app::samples::PLASMACUT01_MOD
+            } else {
+                openstation_app::samples::PICKPLACE01_MOD
+            };
+            assert_eq!(saved.len(), 1, "{case}: {saved:?}");
+            let text = String::from_utf8(saved[0].1.clone()).unwrap();
+            assert_eq!(
+                text.trim_end(),
+                module.replace("\r\n", "\n").trim_end(),
+                "{case}"
+            );
+        }
         // The linked case: the controller backup came from the archive, not
         // from the wiped workspace.
         if case == "linked" {
@@ -1342,6 +1481,13 @@ fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
             );
         }
     }
+    // The committed north-star files are as they were, byte for byte: the
+    // test worked on copies in its scratch folder and wrote nothing there.
+    assert!(committed.keys().any(|k| k.ends_with("expected.json")));
+    assert!(
+        tree(&repo_root().join("e2e").join("northstar")) == committed,
+        "a committed north-star file changed during the test"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
