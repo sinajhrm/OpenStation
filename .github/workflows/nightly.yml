@@ -16,6 +16,15 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: Which jobs to run (a run started by hand may leave one out)
+        type: choice
+        default: all
+        options:
+          - all
+          - stable-fuzz
+          - fuzz
 
 permissions:
   contents: read
@@ -42,6 +51,7 @@ jobs:
   # replayed from the log with `--replay`.
   stable-fuzz:
     name: stable-fuzz rapid-core (${{ matrix.os }})
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'stable-fuzz'
     strategy:
       fail-fast: false
       matrix:
@@ -115,6 +125,7 @@ jobs:
   # timeout) without editing the steps.
   fuzz:
     name: cargo-fuzz ${{ matrix.crate }} (ubuntu-latest)
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'fuzz'
     strategy:
       fail-fast: false
       matrix:
@@ -173,8 +184,12 @@ jobs:
       - name: Check the fuzz workspace's lock file
         run: cargo fetch --locked --manifest-path fuzz/Cargo.toml
 
+      # `+nightly`: rust-toolchain.toml at the root pins stable for every
+      # cargo call inside the checkout, and the fuzz build needs nightly. The
+      # other steps stay on stable, so the format check here agrees with the
+      # one in ci.yml.
       - name: Build the fuzz targets
-        run: cargo fuzz build --fuzz-dir "$PWD/fuzz"
+        run: cargo +nightly fuzz build --fuzz-dir "$PWD/fuzz"
 
       - name: Fuzz each target for 60 s
         env:
@@ -195,7 +210,7 @@ jobs:
             done
             echo "::group::cargo fuzz run $t ($(ls "$corpus" | wc -l) seed files)"
             status=0
-            cargo fuzz run --fuzz-dir "$PWD/fuzz" "$t" "$corpus" -- \
+            cargo +nightly fuzz run --fuzz-dir "$PWD/fuzz" "$t" "$corpus" -- \
               -max_total_time=60 -timeout="$INPUT_TIMEOUT" -dict="$PWD/$DICT" 2>&1 | tee "$RUNNER_TEMP/fuzz-$t.log" || status=$?
             echo "::endgroup::"
             {
