@@ -1262,6 +1262,112 @@ pub fn recursion_in_a_function() -> ModuleIr {
     module(vec![var_num("x", 0.0)], vec![main, deeper])
 }
 
+/// A function that calls itself `depth` times in its return expression and
+/// then returns: `x := Down(depth)`, where `Down(k)` is `Down(k - 1) + 1`
+/// above zero and `0` at zero, so `x` ends at `depth`; then
+/// `TPWrite "x=" \Num:=x`. The deepest activation is at call depth
+/// `depth + 1`.
+pub fn recursion_that_returns(depth: f64) -> ModuleIr {
+    const DOWN: usize = 1;
+    let main = procedure(
+        "main",
+        vec![
+            assign(data(0), call_fn(DOWN, vec![num(depth)])),
+            tpwrite_num("x=", load(data(0))),
+        ],
+    );
+    let k = || load(SlotRef::Param(0));
+    let down = function(
+        "Down",
+        &["k"],
+        vec![
+            jump_if_not(bin(BinOpIr::Gt, k(), num(0.0)), 2),
+            ret(Some(bin(
+                BinOpIr::Add,
+                call_fn(DOWN, vec![bin(BinOpIr::Sub, k(), num(1.0))]),
+                num(1.0),
+            ))),
+            ret(Some(num(0.0))),
+        ],
+    );
+    module(vec![var_num("x", -1.0)], vec![main, down])
+}
+
+/// Like [`recursion_in_a_function`], with the recursive call inside
+/// `wraps` additions of its own return expression:
+/// `RETURN 1 + (1 + (... + Deeper(k + 1)))`. Each operator around the call
+/// makes the interpreter's frames of one level larger, so the stack per
+/// level grows with `wraps`; the call depth limit ends the run.
+pub fn recursion_inside_operators(wraps: usize) -> ModuleIr {
+    const DEEPER: usize = 1;
+    let main = procedure(
+        "main",
+        vec![assign(data(0), call_fn(DEEPER, vec![num(0.0)]))],
+    );
+    let mut value = call_fn(
+        DEEPER,
+        vec![bin(BinOpIr::Add, load(SlotRef::Param(0)), num(1.0))],
+    );
+    for _ in 0..wraps {
+        value = bin(BinOpIr::Add, num(1.0), value);
+    }
+    let deeper = function("Deeper", &["k"], vec![ret(Some(value))]);
+    module(vec![var_num("x", 0.0)], vec![main, deeper])
+}
+
+/// A function that calls itself twice in its return expression:
+/// `x := Tree(depth)`, where `Tree(k)` is `Tree(k - 1) + Tree(k - 1) + 1`
+/// above zero and `0` at zero, so `x` ends at `2^depth - 1` after
+/// `2^(depth + 1) - 1` calls, at most `depth + 1` of them inside one
+/// another; then `TPWrite "x=" \Num:=x`.
+pub fn branching_recursion(depth: f64) -> ModuleIr {
+    const TREE: usize = 1;
+    let main = procedure(
+        "main",
+        vec![
+            assign(data(0), call_fn(TREE, vec![num(depth)])),
+            tpwrite_num("x=", load(data(0))),
+        ],
+    );
+    let k = || load(SlotRef::Param(0));
+    let child = || call_fn(TREE, vec![bin(BinOpIr::Sub, k(), num(1.0))]);
+    let tree = function(
+        "Tree",
+        &["k"],
+        vec![
+            jump_if_not(bin(BinOpIr::Gt, k(), num(0.0)), 2),
+            ret(Some(bin(
+                BinOpIr::Add,
+                bin(BinOpIr::Add, child(), child()),
+                num(1.0),
+            ))),
+            ret(Some(num(0.0))),
+        ],
+    );
+    module(vec![var_num("x", -1.0)], vec![main, tree])
+}
+
+/// A function whose body raises error 5 and whose error handler returns
+/// the function of the next number: the recursion runs inside the error
+/// handlers, one deeper each time, until the call depth limit ends the
+/// run.
+pub fn recursion_in_a_handler() -> ModuleIr {
+    const DEEPER: usize = 1;
+    let main = procedure(
+        "main",
+        vec![assign(data(0), call_fn(DEEPER, vec![num(0.0)]))],
+    );
+    let deeper = with_handler(
+        function("Deeper", &["k"], vec![raise(Some(num(5.0)))]),
+        Vec::new(),
+        vec![ret(Some(call_fn(
+            DEEPER,
+            vec![bin(BinOpIr::Add, load(SlotRef::Param(0)), num(1.0))],
+        )))],
+    );
+    module(vec![var_num("x", 0.0)], vec![main, deeper])
+}
+
 /// Waits in a loop that never ends: the run's time limit ends it. Run it
 /// with a small [`ExecOptions::max_virtual_s`].
 pub fn waits_without_end() -> ModuleIr {

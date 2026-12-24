@@ -28,12 +28,13 @@ use virtual_controller::execlog::{
 };
 use virtual_controller::machine::{Machine, MachineState};
 
-/// Run `test` on a thread with a 16 MiB stack: `recursion-in-a-function`
-/// nests the interpreter 128 function calls deep, which a debug build
-/// cannot do on the 2 MiB stack of a test thread.
-fn on_a_deep_stack(test: impl FnOnce() + Send + 'static) {
+/// Run `test` on a thread with a 512 KiB stack, in every build:
+/// `recursion-in-a-function` nests 128 function calls, and the nest has to
+/// leave this thread's stack for one of its own to get there
+/// (docs/decisions.md, package M4-c7).
+fn on_a_small_stack(test: impl FnOnce() + Send + 'static) {
     let outcome = std::thread::Builder::new()
-        .stack_size(16 << 20)
+        .stack_size(512 << 10)
         .spawn(test)
         .expect("a thread for the test")
         .join();
@@ -324,7 +325,7 @@ fn records_name_the_routine_and_instruction_they_belong_to() {
 
 #[test]
 fn report_log_is_the_non_exec_records_in_order() {
-    on_a_deep_stack(|| {
+    on_a_small_stack(|| {
         let robot = common::robot();
         let mut programs = common::programs();
         programs.push(Program {
@@ -367,7 +368,7 @@ fn report_log_is_the_non_exec_records_in_order() {
 
 #[test]
 fn canonical_text_is_identical_across_chunkings_and_wall_delays() {
-    on_a_deep_stack(|| {
+    on_a_small_stack(|| {
         let robot = Arc::new(common::robot());
         for program in common::main_programs() {
             let whole = execute(&program.module, &robot, &program.opts);
@@ -673,7 +674,7 @@ fn source_map_locates_and_inverts() {
 
 #[test]
 fn canonical_text_has_no_wall_clock_path_or_address() {
-    on_a_deep_stack(|| {
+    on_a_small_stack(|| {
         let robot = Arc::new(common::robot());
         let start_folder = std::env::current_dir().unwrap();
         let folders = [

@@ -52,10 +52,17 @@
 //! stack of its own, and nothing can look at the run in between (its waits
 //! and paths take their time step by step without an observer, the events
 //! on the way applied in order). Each
-//! such call nests the interpreter once more on the thread's own stack: a
+//! such call nests the interpreter once more on the thread's stack: a
 //! function that calls itself down to the call depth limit of 128 needs
-//! about 340 KiB of it in an optimized build and about 2.2 MiB in a debug
-//! build (measured on Windows x86-64).
+//! about 0.9 MiB of stack in an optimized build and about 3.9 MiB in a
+//! debug build (measured on Windows x86-64), and more when the call sits
+//! inside operators of its own expression. So only the first few levels
+//! of such a nest run on the caller's stack; a call deeper than that
+//! continues on a thread of its own with room for the whole depth, while
+//! the caller waits, and the depth limit ends it with its error on any
+//! thread, for recursions with up to about 50 operators around the call
+//! in a debug build and 130 in an optimized one (`Engine::call_function`,
+//! `NEST_STACK_BYTES`).
 //!
 //! # The end of a run
 //!
@@ -92,6 +99,49 @@ use std::sync::atomic::Ordering;
 
 /// How deep calls may nest before the run stops.
 const MAX_CALL_DEPTH: usize = 128;
+
+// Stack per function call nested in an expression, measured on Windows
+// x86-64 (2026-12-24) by the address of a local in `call_function` at each
+// level: at most about 30.1 KiB in a debug build and 6.8 KiB in an
+// optimized one (a returning recursion `Down(k - 1) + 1`; a call in a
+// RETURN alone, also inside an error handler, takes about 20.5 KiB and
+// 5.8 KiB, measured as 2.6 MiB and 0.74 MiB over the whole depth). The
+// whole depth of 128 at the larger figures is about 3.9 MiB and 0.9 MiB.
+// A level takes more when the recursive call sits inside operators of its
+// own expression (`1 + (1 + Deeper(k + 1))`): about 9 KiB more per
+// operator in a debug build and 0.9 KiB in an optimized one (from the
+// operator counts at which the whole depth overflowed, see
+// `NEST_STACK_BYTES`). A build whose frames grow
+// past the sizes below fails `deep_function_recursion_ends_with_an_error`
+// or `a_recursion_inside_operators_ends_with_the_depth_error` (a stack
+// overflow) (docs/decisions.md, package M4-c7).
+
+/// How many functions called in expressions may run inside one another on
+/// the caller's own stack. Deeper, the nest moves to a thread of its own
+/// ([`Engine::call_function`]); a nest that stays this shallow never
+/// starts one. These levels take about 120 KiB of the caller's stack in a
+/// debug build (4 levels of the 30.1 KiB above) and about 110 KiB in an
+/// optimized one (16), so a 512 KiB thread has room for them and for the
+/// run around them; each operator around the call adds about 4 x 9 KiB
+/// or 16 x 0.9 KiB to that.
+const NEST_ON_CALLER: usize = if cfg!(debug_assertions) { 4 } else { 16 };
+
+/// The stack of the thread a deep nest moves to: the whole call depth of
+/// 128 levels at up to 512 KiB a level in a debug build (64 MiB) and
+/// 128 KiB in an optimized one (16 MiB). Measured on Windows x86-64, that
+/// holds a recursion with about 50 (debug) and 130 (optimized) operators
+/// around the recursive call (52 and 130 ran to the depth error, 56 and
+/// 140 overflowed). The space is only reserved: pages are taken as the
+/// nest reaches them, so a larger reservation costs nothing until it is
+/// used (on Windows x86-64, 50 threads of 64 MiB took 2.7 MB of memory,
+/// and a thread of 16 MiB starts as fast as one of 2 MiB). A 32-bit
+/// system, with less address space, reserves 8 MiB and 2 MiB.
+const NEST_STACK_BYTES: usize = match (cfg!(target_pointer_width = "64"), cfg!(debug_assertions)) {
+    (true, true) => 64 << 20,
+    (true, false) => 16 << 20,
+    (false, true) => 8 << 20,
+    (false, false) => 2 << 20,
+};
 
 /// What a blocked activation waits for.
 #[derive(Clone, Debug)]
@@ -595,7 +645,112 @@ impl Engine {
     /// routine to its return on a stack of its own (S10: nothing can pause
     /// in there), write the by-reference parameters back. Returns the
     /// function's value (`None` when it ended without one).
+    ///
+    /// Each such call inside another nests the interpreter once more on
+    /// the thread's stack. The first [`NEST_ON_CALLER`] levels stay there;
+    /// a call deeper than that moves to a thread of its own
+    /// ([`call_function_on_nest_stack`](Self::call_function_on_nest_stack))
+    /// and the caller waits for it, so the depth limit ends a deep
+    /// recursion with its error on any thread, in every build.
+    ///
+    /// A move costs a thread start, and a function that runs at the last
+    /// level on the caller's stack starts one for each call it makes past
+    /// it. So once a function's call has moved, its later calls in the same
+    /// outermost evaluation move at once from any level below the first
+    /// ([`Engine::nest_moved`]): a recursion that branches (`F(k - 1) +
+    /// F(k - 2)`) then starts about one thread per level of the caller's
+    /// share instead of one per call past it. A nest that never gets past
+    /// the caller's share starts no thread.
     pub(crate) fn call_function(
+        &mut self,
+        idx: usize,
+        args: &[ArgIr],
+        caller: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<Option<Value>, Flow> {
+        if !self.on_nest_stack
+            && (self.fn_nest >= NEST_ON_CALLER
+                || (self.fn_nest > 0
+                    && !self.nest_moved.is_empty()
+                    && self.nest_moved.contains(&idx)))
+        {
+            return self.call_function_on_nest_stack(idx, args, caller, depth, span);
+        }
+        self.fn_nest += 1;
+        let result = self.call_function_here(idx, args, caller, depth, span);
+        self.fn_nest -= 1;
+        if self.fn_nest == 0 && !self.nest_moved.is_empty() {
+            // The outermost evaluation is over: the next one starts on the
+            // caller's stack again.
+            self.nest_moved.clear();
+        }
+        result
+    }
+
+    /// [`call_function`](Self::call_function) on a thread of its own whose
+    /// stack holds the whole call depth ([`NEST_STACK_BYTES`]): the rest of
+    /// the nest runs there while this thread waits, and its value or error
+    /// comes back here. The engine and the caller's frame are lent to that
+    /// thread for the call, so everything the nest does happens to the run
+    /// as it would here, in the same order.
+    ///
+    /// A thread that cannot be started ends the run with an error that
+    /// says so (the run cannot go deeper without risking the process).
+    fn call_function_on_nest_stack(
+        &mut self,
+        idx: usize,
+        args: &[ArgIr],
+        caller: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<Option<Value>, Flow> {
+        let nest = self.fn_nest;
+        if !self.nest_moved.contains(&idx) {
+            self.nest_moved.push(idx);
+        }
+        self.on_nest_stack = true;
+        #[cfg(test)]
+        {
+            self.nest_threads += 1;
+        }
+        let ran = std::thread::scope(|scope| {
+            let engine = &mut *self;
+            let caller = &mut *caller;
+            let spawned = std::thread::Builder::new()
+                .name("vc-function-nest".to_owned())
+                .stack_size(NEST_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    engine.fn_nest += 1;
+                    let result = engine.call_function_here(idx, args, caller, depth, span);
+                    engine.fn_nest -= 1;
+                    result
+                });
+            match spawned {
+                Ok(handle) => handle.join().unwrap_or_else(|_| {
+                    Err(fatal(
+                        "internal: the evaluation of function calls nested this deep \
+                         stopped unexpectedly",
+                        span,
+                    ))
+                }),
+                Err(why) => Err(fatal(
+                    format!(
+                        "function calls nest {nest} deep here and the computer could \
+                         not start a thread to go deeper ({why}); the run stops"
+                    ),
+                    span,
+                )),
+            }
+        });
+        self.on_nest_stack = false;
+        // Also after a panic on that thread, which left its own count up.
+        self.fn_nest = nest;
+        ran
+    }
+
+    /// [`call_function`](Self::call_function) on the current thread.
+    fn call_function_here(
         &mut self,
         idx: usize,
         args: &[ArgIr],
@@ -2001,15 +2156,17 @@ fn first_micro_at_or_after(seconds: f64) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        Machine, MachineState, WaitKind, first_micro_at_or_after, horizon_s, may_run, poll_instant,
-        polls_passed, seconds_at,
+        Machine, MachineState, NEST_ON_CALLER, WaitKind, first_micro_at_or_after, horizon_s,
+        may_run, poll_instant, polls_passed, seconds_at,
     };
     use crate::exec::ExecOptions;
     use crate::io::{IoRule, IoSetup, Trigger};
+    use crate::value::Value;
     use kine::model::RobotModel;
     use program_ir::ir::{
-        Body, ExprIr, Instr, InstrKind, LitIr, ModuleIr, Name, Place, RoutineIr, RoutineKindIr,
-        SlotRef, Span,
+        ArgIr, BinOpIr, Body, Callee, DataIr, ExprIr, Instr, InstrKind, LitIr, ModuleIr, Name,
+        Optionality, ParamIr, PassMode, Place, RoutineIr, RoutineKindIr, SlotRef, Span, Storage,
+        TypeRef,
     };
     use std::sync::Arc;
 
@@ -2137,6 +2294,184 @@ mod tests {
             report.log.last().map(String::as_str),
             Some("program ended: cycle time 2.500 s")
         );
+    }
+
+    /// `main`: `x := Down(n)` for each `n` of `ns` in turn; `Down(k)` is
+    /// `Down(k - 1) + 1` above zero and `0` at zero, so each assignment
+    /// runs `n + 1` functions inside one another. With `branches` 2,
+    /// `Down(k)` is `Down(k - 1) + Down(k - 1) + 1` (`x` ends at
+    /// `2^n - 1`, after `2^(n + 1) - 1` calls).
+    fn returning_recursion(ns: &[f64], branches: usize) -> ModuleIr {
+        let span = Span::default();
+        let k = || ExprIr::Load {
+            place: Place {
+                base: SlotRef::Param(0),
+                projections: Vec::new(),
+                span,
+            },
+        };
+        let bin = |op, lhs, rhs| ExprIr::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            span,
+        };
+        let down = |arg| ExprIr::CallFunction {
+            callee: Callee::Routine(1),
+            args: vec![ArgIr::Positional(arg)],
+            span,
+        };
+        let instr = |kind| Instr { kind, span };
+        let assign = |n| {
+            instr(InstrKind::Assign {
+                place: Place {
+                    base: SlotRef::ModuleData(0),
+                    projections: Vec::new(),
+                    span,
+                },
+                value: down(lit(n)),
+            })
+        };
+        let mut value = down(bin(BinOpIr::Sub, k(), lit(1.0)));
+        for _ in 1..branches {
+            value = bin(BinOpIr::Add, value, down(bin(BinOpIr::Sub, k(), lit(1.0))));
+        }
+        let routine = |name: &str, kind, params, instrs| RoutineIr {
+            name: Name::new(name.to_lowercase(), name),
+            local: false,
+            kind,
+            params,
+            slots: Vec::new(),
+            body: Body { instrs },
+            backward: None,
+            error_handler: None,
+            undo: None,
+            span,
+        };
+        let main = routine(
+            "main",
+            RoutineKindIr::Procedure,
+            Vec::new(),
+            ns.iter().map(|&n| assign(n)).collect(),
+        );
+        let down_fn = routine(
+            "Down",
+            RoutineKindIr::Function(TypeRef::Num),
+            vec![ParamIr {
+                name: Name::new("k", "k"),
+                ty: TypeRef::Num,
+                mode: PassMode::ByValue,
+                optionality: Optionality::Required,
+                dims: None,
+                span,
+            }],
+            vec![
+                instr(InstrKind::JumpIfNot {
+                    cond: bin(BinOpIr::Gt, k(), lit(0.0)),
+                    to: 2,
+                }),
+                instr(InstrKind::Return {
+                    value: Some(bin(BinOpIr::Add, value, lit(1.0))),
+                }),
+                instr(InstrKind::Return {
+                    value: Some(lit(0.0)),
+                }),
+            ],
+        );
+        ModuleIr {
+            name: Name::new("m", "M"),
+            attributes: Vec::new(),
+            aliases: Vec::new(),
+            records: Vec::new(),
+            data: vec![DataIr {
+                name: Name::new("x", "x"),
+                local: false,
+                task: false,
+                storage: Storage::Variable,
+                ty: TypeRef::Num,
+                dims: Vec::new(),
+                init: Some(lit(-1.0)),
+                span,
+            }],
+            routines: vec![main, down_fn],
+            span,
+        }
+    }
+
+    #[test]
+    fn only_a_nest_deeper_than_the_callers_share_moves_to_a_thread() {
+        // (threads the run started, nest count and flag after the run, x,
+        // the run's error), for `x := Down(n)` once per `n` of `ns`
+        let run_with = |ns: &[usize], branches: usize| {
+            #[allow(clippy::cast_precision_loss)]
+            let ns: Vec<f64> = ns.iter().map(|&n| n as f64).collect();
+            let module = returning_recursion(&ns, branches);
+            let mut machine = Machine::new(
+                Arc::new(module),
+                Arc::new(RobotModel::irb4600_40_255()),
+                ExecOptions::default(),
+            );
+            machine.advance_to_end();
+            let x = match machine.core.module_data.first() {
+                Some(Some(Value::Num(x))) => *x,
+                other => panic!("x is not a number: {other:?}"),
+            };
+            let error = match machine.state() {
+                MachineState::Ended { error } => error.as_ref().map(|e| e.message.clone()),
+                other => panic!("the run has not ended: {other:?}"),
+            };
+            assert!(machine.core.nest_moved.is_empty());
+            (
+                machine.core.nest_threads,
+                machine.core.fn_nest,
+                machine.core.on_nest_stack,
+                x,
+                error,
+            )
+        };
+        let run = |n: usize, times: usize| run_with(vec![n; times].as_slice(), 1);
+        // Exactly as many functions inside one another as stay on the
+        // caller's stack: no thread.
+        let shallow = NEST_ON_CALLER - 1;
+        #[allow(clippy::cast_precision_loss)]
+        let want = shallow as f64;
+        assert_eq!(run(shallow, 1), (0, 0, false, want, None));
+        assert_eq!(run(shallow, 3), (0, 0, false, want, None));
+        // One more: the deepest call moves to a thread, once per nest.
+        #[allow(clippy::cast_precision_loss)]
+        let want = NEST_ON_CALLER as f64;
+        assert_eq!(run(NEST_ON_CALLER, 1), (1, 0, false, want, None));
+        assert_eq!(run(NEST_ON_CALLER, 2), (2, 0, false, want, None));
+        // A shallow nest after a deep one, in the next evaluation, stays
+        // on the caller's stack again.
+        #[allow(clippy::cast_precision_loss)]
+        let want = shallow as f64;
+        assert_eq!(
+            run_with(&[NEST_ON_CALLER, shallow], 1),
+            (1, 0, false, want, None)
+        );
+        // The thread holds the whole depth: no second move however deep.
+        assert_eq!(run(127, 1), (1, 0, false, 127.0, None));
+        // A recursion that branches one level past the caller's share:
+        // 2^NEST_ON_CALLER calls are made from the last level that stays
+        // on the caller's stack. The first of them moves; after it, every
+        // later call of Down moves at once, also from the levels above, so
+        // the run starts one thread for each level of the caller's share
+        // and one more (instead of one per call: 16 in a debug build,
+        // 65 536 in an optimized one).
+        let n = NEST_ON_CALLER + 1;
+        #[allow(clippy::cast_precision_loss)]
+        let want = ((1_u64 << n) - 1) as f64;
+        #[allow(clippy::cast_possible_truncation)]
+        let threads = (NEST_ON_CALLER + 1) as u32;
+        assert_eq!(run_with(&[n], 2), (threads, 0, false, want, None));
+        // Twice in a row: the second evaluation starts on the caller's
+        // stack again and moves the same way.
+        assert_eq!(run_with(&[n, n], 2), (2 * threads, 0, false, want, None));
+        // The limit's error comes back from the thread, and the count and
+        // the flag are back where they were.
+        let depth = Some("call depth exceeded 128 — unbounded recursion?".to_owned());
+        assert_eq!(run(128, 1), (1, 0, false, -1.0, depth));
     }
 
     #[test]

@@ -1301,11 +1301,13 @@ fn a_stop_during_a_long_wait_on_events_ends_it_there() {
 
 // ---- The M4-c2 golden files ------------------------------------------------------
 
-/// Run `test` on a thread with a large stack (one golden program nests the
-/// interpreter 128 function calls deep).
-fn on_a_deep_stack(test: impl FnOnce() + Send + 'static) {
+/// Run `test` on a thread with a 512 KiB stack, in every build: one golden
+/// program nests 128 function calls, and the nest has to leave this
+/// thread's stack for one of its own to get there (docs/decisions.md,
+/// package M4-c7).
+fn on_a_small_stack(test: impl FnOnce() + Send + 'static) {
     let outcome = std::thread::Builder::new()
-        .stack_size(16 << 20)
+        .stack_size(512 << 10)
         .spawn(test)
         .expect("a thread for the test")
         .join();
@@ -1316,7 +1318,7 @@ fn on_a_deep_stack(test: impl FnOnce() + Send + 'static) {
 
 #[test]
 fn motion_and_waittime_without_events_keep_the_m4_c2_goldens() {
-    on_a_deep_stack(|| {
+    on_a_small_stack(|| {
         // Every golden program, with a scripted input queued for a time
         // after its end: the queue is never empty while it waits or moves,
         // so every wait and every path is ended by the time step choosing

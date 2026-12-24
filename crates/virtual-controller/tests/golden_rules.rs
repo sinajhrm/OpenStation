@@ -328,8 +328,12 @@ fn fixed_place_formats() -> Vec<(String, u32, String, String)> {
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         for (n, line) in text.lines().enumerate() {
-            // The tests of a file follow its code.
-            if line.trim() == "#[cfg(test)]" {
+            // The tests of a file follow its code, and their module starts
+            // at an attribute in the first column. An indented one marks a
+            // field or a block of the code that exists only under test:
+            // the code goes on after it (stopping there once hid every
+            // format of exec.rs below a test-only field).
+            if line == "#[cfg(test)]" {
                 break;
             }
             let mut rest = line;

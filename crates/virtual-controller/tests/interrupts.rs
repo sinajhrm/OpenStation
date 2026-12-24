@@ -1039,6 +1039,82 @@ fn trap_ending_on_a_zoned_move_returns_when_the_robot_has_finished() {
     }
 }
 
+// ---- Functions nested deep inside a trap routine (M4-c7) ---------------------------
+
+/// Run `module` with no I/O setup on a thread with a 512 KiB stack, in
+/// every build: deeper than a few levels, a nest of functions called in
+/// expressions continues on a thread of its own (docs/decisions.md,
+/// package M4-c7).
+fn run_on_a_small_stack(module: ModuleIr) -> RunReport {
+    std::thread::Builder::new()
+        .stack_size(512 << 10)
+        .spawn(move || run(&module, IoSetup::default()))
+        .expect("a thread for the run")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[test]
+fn a_trap_routine_computes_a_deep_recursion_on_a_small_stack() {
+    // A trap routine is an activation pushed on the machine's stack; a
+    // function it calls in an expression nests like any other, here 101
+    // functions inside one another, and the value comes back to the trap
+    // routine, which returns into main's wait.
+    let m = program(
+        "VAR intnum ir;\nVAR num x := 0;",
+        r#"  CONNECT ir WITH tr;
+  ITimer \Single, 0.1, ir;
+  WaitTime 0.5;
+  TPWrite "after "\Num:=x;"#,
+        r#"TRAP tr
+  x := Down(100);
+  TPWrite "trap "\Num:=x;
+ENDTRAP
+FUNC num Down(num k)
+  IF k > 0 THEN
+    RETURN Down(k - 1) + 1;
+  ENDIF
+  RETURN 0;
+ENDFUNC"#,
+    );
+    let report = run_on_a_small_stack(m);
+    assert_clean(&report);
+    assert_eq!(tp_lines(&report), ["trap 100", "after 100"]);
+    assert_eq!(traps(&report), [(1, 0.1, 0.1)]);
+    assert_eq!(report.cycle_time_s, 0.5);
+}
+
+#[test]
+fn a_deep_recursion_in_a_trap_routine_ends_with_the_depth_error() {
+    // The depth limit counts the trap routine like a call: under main (0)
+    // and the trap routine (1), 127 activations of Deeper fit (2 to 128),
+    // and the next call is refused with the limit's error, which ends the
+    // run (it is no error a handler can take).
+    let m = program(
+        "VAR intnum ir;\nVAR num x := 0;",
+        r#"  CONNECT ir WITH tr;
+  ITimer \Single, 0.1, ir;
+  WaitTime 0.5;
+  TPWrite "not reached";"#,
+        r"TRAP tr
+  x := Deeper(0);
+ENDTRAP
+FUNC num Deeper(num k)
+  RETURN Deeper(k + 1);
+ENDFUNC",
+    );
+    let report = run_on_a_small_stack(m);
+    assert_eq!(
+        error_of(&report),
+        "call depth exceeded 128 — unbounded recursion?"
+    );
+    assert!(tp_lines(&report).is_empty(), "{:#?}", report.log);
+    assert_eq!(traps(&report), [(1, 0.1, 0.1)]);
+    // main's CONNECT, ITimer and WaitTime, the trap routine's assignment
+    // and the RETURN of each of the 127 activations of Deeper.
+    assert_eq!(report.instructions, 3 + 1 + 127);
+}
+
 // ---- IDelete and ITimer ------------------------------------------------------------
 
 #[test]

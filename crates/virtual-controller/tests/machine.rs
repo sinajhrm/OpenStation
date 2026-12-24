@@ -65,14 +65,16 @@ fn micros_up(s: f64) -> u64 {
     us
 }
 
-/// Run `test` on a thread with a 16 MiB stack, for the tests that run
-/// every golden program: `recursion-in-a-function` nests the interpreter
-/// 128 function calls deep, which a debug build cannot do on the 2 MiB
-/// stack of a test thread (see
-/// `deep_function_recursion_ends_with_an_error`).
-fn on_a_deep_stack(test: impl FnOnce() + Send + 'static) {
+/// The stack the deep-recursion tests and the tests that run every golden
+/// program use, in every build: `recursion-in-a-function` nests 128
+/// function calls, and only the first few of them may stay on the
+/// caller's stack (see `deep_function_recursion_ends_with_an_error`).
+const SMALL_STACK: usize = 512 << 10;
+
+/// Run `test` on a thread with a [`SMALL_STACK`] and pass its failure on.
+fn on_a_small_stack(test: impl FnOnce() + Send + 'static) {
     let outcome = std::thread::Builder::new()
-        .stack_size(16 << 20)
+        .stack_size(SMALL_STACK)
         .spawn(test)
         .expect("a thread for the test")
         .join();
@@ -150,7 +152,7 @@ fn program(name: &str) -> Program {
 
 #[test]
 fn machine_matches_golden_for_every_program() {
-    on_a_deep_stack(every_program_matches_its_golden_file);
+    on_a_small_stack(every_program_matches_its_golden_file);
 }
 
 fn every_program_matches_its_golden_file() {
@@ -195,7 +197,7 @@ fn every_program_matches_its_golden_file() {
 
 #[test]
 fn the_golden_programs_do_what_their_names_say() {
-    on_a_deep_stack(every_program_does_what_its_name_says);
+    on_a_small_stack(every_program_does_what_its_name_says);
 }
 
 fn every_program_does_what_its_name_says() {
@@ -372,7 +374,7 @@ fn every_program_does_what_its_name_says() {
 
 #[test]
 fn advance_in_chunks_gives_identical_results() {
-    on_a_deep_stack(every_program_in_every_chunking);
+    on_a_small_stack(every_program_in_every_chunking);
 }
 
 fn every_program_in_every_chunking() {
@@ -917,7 +919,7 @@ fn motion_marks_hold_the_moves_alone() {
 
 #[test]
 fn execute_shared_gives_the_report_of_execute() {
-    on_a_deep_stack(every_program_shared);
+    on_a_small_stack(every_program_shared);
 }
 
 fn every_program_shared() {
@@ -960,51 +962,167 @@ fn a_machine_can_run_on_another_thread() {
     assert_same_report(&report, &whole, "finished on another thread");
 }
 
+/// Run `module` with the default options on a thread with `stack` bytes of
+/// stack, through `execute` and through a machine advanced in 16 667 µs
+/// steps; the two reports must be the same run. Returns the report.
+fn run_on_a_stack(module: ModuleIr, stack: usize) -> RunReport {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let robot = Arc::new(common::robot());
+            let opts = ExecOptions::default();
+            let whole = execute(&module, &robot, &opts);
+            let chunked = run_chunked(&module, &robot, &opts, Chunking::Every(16_667), |_| {});
+            assert_same_report(&chunked, &whole, "advanced in steps");
+            whole
+        })
+        .expect("a thread for the run")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 #[test]
 fn deep_function_recursion_ends_with_an_error() {
     // A function that calls itself in its return expression nests the
     // interpreter once per call (a function in an expression runs to its
     // return inside the instruction that holds the expression), up to the
-    // call depth limit of 128. Measured on Windows x86-64 (2026-12-23):
-    // the whole depth needs about 340 KiB of stack in an optimized build
-    // and about 2.2 MiB in a debug build. So an optimized build has room
-    // on a 1 MiB stack (the main thread's on Windows); a debug build needs
-    // more than the 2 MiB of a spawned thread, here as before the machine.
-    let stack = if cfg!(debug_assertions) {
-        8 << 20
-    } else {
-        1 << 20
-    };
-    let deeper = program("recursion-in-a-function");
-    let robot = common::robot();
-    let report = std::thread::Builder::new()
-        .stack_size(stack)
-        .spawn(move || execute(&deeper.module, &robot, &deeper.opts))
-        .expect("a thread for the run")
-        .join()
-        .expect("the run returns");
+    // call depth limit of 128. The whole depth needs about 2.6 MiB of
+    // stack in a debug build and 0.74 MiB in an optimized one (Windows
+    // x86-64, 2026-12-24): more than this 512 KiB thread has, in both
+    // (without the move below, both builds overflow it). Only the first
+    // levels stay on it; the rest of the nest continues on a thread of its
+    // own, and the limit ends the run with its error here, in every build
+    // (docs/decisions.md, package M4-c7).
+    let report = run_on_a_stack(common::recursion_in_a_function(), SMALL_STACK);
     let error = report.error.expect("the recursion has no end");
     assert_eq!(
         error.message,
         "call depth exceeded 128 — unbounded recursion?"
     );
+    // main's assignment and the RETURN of each of the 128 activations of
+    // Deeper; the 129th call is refused.
     assert_eq!(report.instructions, 129);
-    assert_eq!(report.log.len(), 2, "{:#?}", report.log);
+    assert_eq!(
+        report.log,
+        [
+            "program started: main",
+            "error: call depth exceeded 128 — unbounded recursion?"
+        ]
+    );
 
     // Procedures that call themselves do not nest the interpreter at all:
-    // their activations are on the machine's stack. A small stack is
+    // their activations are on the machine's stack. A smaller stack is
     // enough in every build.
-    let down = program("recursion-in-a-procedure");
-    let robot = common::robot();
-    let report = std::thread::Builder::new()
-        .stack_size(256 << 10)
-        .spawn(move || execute(&down.module, &robot, &down.opts))
-        .expect("a thread for the run")
-        .join()
-        .expect("the run returns");
+    let report = run_on_a_stack(common::recursion_in_a_procedure(), 256 << 10);
     assert_eq!(
         report.error.map(|e| e.message).as_deref(),
         Some("call depth exceeded 128 — unbounded recursion?")
     );
     assert_eq!(report.instructions, 257);
+}
+
+#[test]
+fn a_returning_recursion_of_depth_100_computes_its_result_on_a_small_stack() {
+    // x := Down(100), Down(k) = Down(k - 1) + 1: 101 functions inside one
+    // another, deeper than the caller's stack holds; the value comes back
+    // from the thread the nest continued on.
+    let report = run_on_a_stack(common::recursion_that_returns(100.0), SMALL_STACK);
+    assert!(report.error.is_none(), "{:#?}", report.log);
+    assert_eq!(
+        report.log,
+        [
+            "program started: main",
+            "TPWrite: x=100",
+            "program ended: cycle time 0.000 s"
+        ]
+    );
+    // main's two instructions, and the test and the RETURN of each of the
+    // 101 activations of Down.
+    assert_eq!(report.instructions, 2 + 2 * 101);
+    // The same program at depths around the point where the nest leaves
+    // the caller's stack (4 levels in a debug build, 16 in an optimized
+    // one) and at the call depth limit: Down(127) is the deepest that
+    // fits under main.
+    for depth in [3_u32, 4, 5, 15, 16, 17, 127] {
+        let report = run_on_a_stack(
+            common::recursion_that_returns(f64::from(depth)),
+            SMALL_STACK,
+        );
+        assert!(report.error.is_none(), "depth {depth}: {:#?}", report.log);
+        assert_eq!(
+            report.log.get(1).map(String::as_str),
+            Some(format!("TPWrite: x={depth}").as_str())
+        );
+        assert_eq!(report.instructions, u64::from(2 + 2 * (depth + 1)));
+    }
+    let report = run_on_a_stack(common::recursion_that_returns(128.0), SMALL_STACK);
+    assert_eq!(
+        report.error.map(|e| e.message).as_deref(),
+        Some("call depth exceeded 128 — unbounded recursion?")
+    );
+}
+
+#[test]
+fn a_recursion_inside_error_handlers_fails_at_depth_128_on_a_small_stack() {
+    // Each activation of Deeper raises error 5 and its handler returns
+    // Deeper(k + 1): the nest grows through the error handlers. The 128
+    // activations the limit allows each handle their error; the 129th
+    // call is refused, and an error of the depth limit is no error a
+    // handler can take (it ends the run).
+    let report = run_on_a_stack(common::recursion_in_a_handler(), SMALL_STACK);
+    assert_eq!(
+        report.error.map(|e| e.message).as_deref(),
+        Some("call depth exceeded 128 — unbounded recursion?")
+    );
+    let handled = report
+        .log
+        .iter()
+        .filter(|l| *l == "error 5 handled in Deeper (t=0.000 s)")
+        .count();
+    assert_eq!(handled, 128, "{:#?}", report.log);
+    assert_eq!(report.log.len(), 1 + 128 + 1, "{:#?}", report.log);
+    // main's assignment, and the RAISE and the handler's RETURN of each
+    // of the 128 activations.
+    assert_eq!(report.instructions, 1 + 2 * 128);
+}
+
+#[test]
+fn a_recursion_inside_operators_ends_with_the_depth_error() {
+    // The recursive call inside 24 additions of its own return expression:
+    // each operator around it makes a level's frames larger (about 9 KiB
+    // in a debug build and 0.9 KiB in an optimized one, Windows x86-64),
+    // so the whole depth needs about 30 MiB and 3.6 MiB. The thread the
+    // nest moves to holds that (with 8 MiB and 2 MiB, the sizes before,
+    // it overflowed in both builds). The caller's share of a debug build
+    // is 4 such levels, about 1 MiB: this test's thread has 2 MiB, the
+    // stack of a thread the standard library starts.
+    let report = run_on_a_stack(common::recursion_inside_operators(24), 2 << 20);
+    assert_eq!(
+        report.log,
+        [
+            "program started: main",
+            "error: call depth exceeded 128 — unbounded recursion?"
+        ]
+    );
+    assert_eq!(report.instructions, 129);
+}
+
+#[test]
+fn a_branching_recursion_computes_its_result_on_a_small_stack() {
+    // Tree(k) = Tree(k - 1) + Tree(k - 1) + 1: many calls past the
+    // caller's share of the nest (4 levels in a debug build, 16 in an
+    // optimized one), each moved to a thread or run on one; the value is
+    // the same as without any move.
+    for depth in [5_u32, 10, 17] {
+        let report = run_on_a_stack(common::branching_recursion(f64::from(depth)), SMALL_STACK);
+        assert!(report.error.is_none(), "depth {depth}: {:#?}", report.log);
+        let want = (1_u64 << depth) - 1;
+        assert_eq!(
+            report.log.get(1).map(String::as_str),
+            Some(format!("TPWrite: x={want}").as_str())
+        );
+        // main's two instructions; the test of each call and the RETURN.
+        let calls = (1_u64 << (depth + 1)) - 1;
+        assert_eq!(report.instructions, 2 + 2 * calls);
+    }
 }

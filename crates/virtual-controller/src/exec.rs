@@ -912,6 +912,19 @@ pub(crate) struct Engine {
     /// Empty stacks kept for the functions that expressions call
     /// ([`Engine::call_function`]): each call takes one and gives it back.
     pub(crate) spare_stacks: Vec<Vec<Activation>>,
+    /// How many functions called in expressions are running inside one
+    /// another on the thread's stack right now ([`Engine::call_function`]).
+    pub(crate) fn_nest: usize,
+    /// Whether this nest already runs on the thread of its own that a deep
+    /// nest moves to (it holds the whole call depth: no second move).
+    pub(crate) on_nest_stack: bool,
+    /// The routines whose calls moved to a thread of their own in the
+    /// current outermost evaluation: their later calls in it move at once
+    /// (`Engine::call_function`). Emptied when the outermost call returns.
+    pub(crate) nest_moved: Vec<usize>,
+    /// How many threads deep nests have moved to in this run.
+    #[cfg(test)]
+    pub(crate) nest_threads: u32,
     /// The interrupts the program connected and ordered, and the queue of
     /// interrupts waiting for their trap routine (`interrupts.rs`).
     pub(crate) interrupts: Interrupts,
@@ -973,6 +986,11 @@ impl Engine {
             retries: 0,
             next_booked: rapid_sys::FIRST_BOOKED_ERRNO,
             spare_stacks: Vec::new(),
+            fn_nest: 0,
+            on_nest_stack: false,
+            nest_moved: Vec::new(),
+            #[cfg(test)]
+            nest_threads: 0,
             interrupts: Interrupts::default(),
             traps: Vec::new(),
         }
