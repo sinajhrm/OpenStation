@@ -81,6 +81,20 @@ pub(crate) const ERROR: &str = r#"<?xml version="1.0" encoding="UTF-8"?><html xm
 /// The code element of [`ERROR`].
 pub(crate) const ERROR_CODE: &str = r#"<span class="code">{code}</span>"#;
 
+/// Index page, "Error handling": the answer of `/rw/retcode`, which
+/// "returns a list of all the defined internal error codes with their
+/// description"; `{!items}` is one [`RETCODE`] for each code.
+// ASSUMPTION: the manual prints no document for `/rw/retcode`. The mock
+// answers the pattern every resource follows (index, "Representation"),
+// with one item for each code that holds the code's number, its name and
+// its description as the properties `code`, `name` and `description`. The
+// class `rw-retcode-li`, the title and the three property names are
+// OpenStation's guess. Live controller checklist.
+pub(crate) const RETCODES: &str = r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>rw</title><base href="{base}/rw/retcode/"/></head><body><div class="state"><a href="" rel="self"/><ul>{!items}</ul></div></body></html>"#;
+
+/// One return code of [`RETCODES`]; the shape is the same guess.
+pub(crate) const RETCODE: &str = r#"<li class="rw-retcode-li" title="{code}"><span class="code">{code}</span><span class="name">{name}</span><span class="description">{description}</span></li>"#;
+
 /// Page `ctrl_identity_get_page`. The example's `ctrl-id` ("available only
 /// for RC") is left out: the mock is not a real controller.
 pub(crate) const IDENTITY: &str = r#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>controller</title><base href="{base}/ctrl/identity/" /></head><body><div class="state"><a href="" rel="self"></a><ul><li class="ctrl-identity-info" title="identity"><span class="ctrl-name">{ctrl-name}</span><span class="ctrl-type">{ctrl-type}</span><span class="ctrl-mac">00:00:00:00:00:00</span><span class="ctrl-level">System Level</span></li></ul></div></body></html>"#;
@@ -307,11 +321,12 @@ mod tests {
             (EVENT_EXEC, "rap-ctrlexecstate-ev"),
             (EVENT_PP, "rap-pp-ev"),
             (EVENT_SIGNAL, "ios-signalstate-ev"),
+            (RETCODE, "rw-retcode-li"),
         ] {
             let doc = xhtml::parse(template.as_bytes()).unwrap();
             assert!(doc.item(class).is_some(), "no {class} in {template}");
         }
-        for template in [ERROR, TASKS, MODULES, SIGNALS, ELOG, EVENT] {
+        for template in [ERROR, TASKS, MODULES, SIGNALS, ELOG, EVENT, RETCODES] {
             let text = fill(
                 template,
                 &[("items", ""), ("next", ""), ("list", ""), ("code", "")],

@@ -16,7 +16,7 @@ use super::fixtures as fx;
 use super::{ElogRow, Exchange, Fault, MockOptions, RmmpScript, RmmpState};
 use crate::digest;
 use crate::error::{
-    SYS_CTRL_E_EXEC_STATE, SYS_CTRL_E_INVALIDARG, SYS_CTRL_E_MASTER_REJECT,
+    RETCODES, SYS_CTRL_E_EXEC_STATE, SYS_CTRL_E_INVALIDARG, SYS_CTRL_E_MASTER_REJECT,
     SYS_CTRL_E_MAX_LIMIT_REACHED, SYS_CTRL_E_MODE_REJECT, SYS_CTRL_E_NO_SUCH_REQUEST,
     SYS_CTRL_E_RAPID_SYNTAX_ERROR, SYS_CTRL_E_RESOURCE_HELD, SYS_CTRL_E_RESOURCE_NOT_HELD,
     SYS_CTRL_S_GRANTED, SYS_CTRL_S_PENDING,
@@ -70,6 +70,12 @@ const MAX_LOG: usize = 20_000;
 
 /// Challenges whose nonce is still accepted.
 const MAX_NONCES: usize = 256;
+
+/// Ended sessions whose cookies are still told apart from unknown ones.
+const MAX_ENDED: usize = 64;
+
+/// Return codes a test can add to the ones the mock knows.
+const MAX_RETCODES: usize = 256;
 
 /// The WebSocket subprotocol of RobotWare 6 subscriptions (index,
 /// Subscriptions: "the Websocket subprotocol should be configured as
@@ -260,6 +266,11 @@ pub(crate) struct MockState {
     nonces: VecDeque<String>,
     sessions: BTreeMap<u64, Session>,
     next_session: u64,
+    /// The `-http-session-` values of sessions that [`MockState::end_sessions`]
+    /// ended.
+    ended: VecDeque<String>,
+    /// Return codes added by a test: number, name, description.
+    retcodes: Vec<(i64, String, String)>,
     files: BTreeMap<String, Vec<u8>>,
     modules: Vec<Module>,
     pointer: Option<Pointer>,
@@ -318,6 +329,8 @@ impl MockState {
             nonces: VecDeque::new(),
             sessions: BTreeMap::new(),
             next_session: 1,
+            ended: VecDeque::new(),
+            retcodes: Vec::new(),
             files: BTreeMap::new(),
             modules: Vec::new(),
             pointer: None,
@@ -436,6 +449,32 @@ impl MockState {
 
     pub(crate) fn set_base_frame(&mut self, frame: [f64; 7]) {
         self.base_frame = frame;
+    }
+
+    /// Ends every session, with what each held, and remembers their
+    /// cookies as ended.
+    pub(crate) fn end_sessions(&mut self) {
+        let ids: Vec<u64> = self.sessions.keys().copied().collect();
+        for id in ids {
+            if let Some(session) = self.sessions.get(&id) {
+                if self.ended.len() >= MAX_ENDED {
+                    self.ended.pop_front();
+                }
+                self.ended.push_back(session.token.clone());
+            }
+            // The answer is the logout's own; nobody asked here.
+            let _ = self.logout(id);
+        }
+    }
+
+    /// Adds a return code to the ones `GET /rw/retcode` knows, or replaces
+    /// the one of that number.
+    pub(crate) fn add_retcode(&mut self, code: i64, name: &str, description: &str) {
+        self.retcodes.retain(|(known, _, _)| *known != code);
+        if self.retcodes.len() < MAX_RETCODES {
+            self.retcodes
+                .push((code, name.to_string(), description.to_string()));
+        }
     }
 
     // ---- Time ----------------------------------------------------------------
@@ -584,6 +623,14 @@ impl MockState {
         let session = match self.session_of(req) {
             Some(session) => session,
             None => {
+                if self.carries_ended_session(req) {
+                    // OpenStation mock choice: 503 for the cookies of a
+                    // session that has ended. The manual answers 503 to a
+                    // request that fails "to send the cookie" (index,
+                    // Cookie Management) and does not say what a cookie
+                    // of a removed session gets (docs/plan/m6-rws.md, R19).
+                    return Outcome::Reply(self.refuse(503, None, "this session has ended (mock)"));
+                }
                 if !self.signed(req) {
                     return Outcome::Reply(self.challenge());
                 }
@@ -698,25 +745,20 @@ impl MockState {
     /// ("A session is maintained using cookies (-http-session- and
     /// ABBCX)") must be those of one session.
     fn session_of(&self, req: &Req) -> Option<u64> {
-        let mut token = None;
-        let mut abbcx = None;
-        for (name, value) in &req.headers {
-            if !name.eq_ignore_ascii_case("Cookie") {
-                continue;
-            }
-            for pair in value.split(';') {
-                match pair.trim().split_once('=') {
-                    Some(("-http-session-", value)) => token = Some(value),
-                    Some(("ABBCX", value)) => abbcx = Some(value),
-                    _ => {}
-                }
-            }
-        }
+        let (token, abbcx) = session_cookies(req);
         let (token, abbcx) = (token?, abbcx?);
         self.sessions
             .iter()
             .find(|(_, s)| s.token == token && s.abbcx == abbcx)
             .map(|(id, _)| *id)
+    }
+
+    /// Whether the request carries the session cookie of a session that
+    /// [`MockState::end_sessions`] ended.
+    fn carries_ended_session(&self, req: &Req) -> bool {
+        session_cookies(req)
+            .0
+            .is_some_and(|token| self.ended.iter().any(|ended| ended == token))
     }
 
     /// The 401 that asks for credentials.
@@ -854,6 +896,7 @@ impl MockState {
                 ],
             ),
             ("GET", ["rw", "system"], None) => self.system(),
+            ("GET", ["rw", "retcode"], None) => either(self.retcode_doc(&query)),
 
             ("GET", ["rw", "panel", "ctrlstate"], None) => {
                 self.doc(fx::CTRLSTATE, &[("ctrlstate", self.ctrlstate.as_str())])
@@ -879,11 +922,17 @@ impl MockState {
                     ("cycle", self.cycle.as_str()),
                 ],
             ),
-            ("POST", ["rw", "rapid", "execution"], Some("start")) => {
-                either(self.start(&fields, now))
-            }
+            ("POST", ["rw", "rapid", "execution"], Some("start")) => either(
+                self.may_run(session)
+                    .and_then(|()| self.start(&fields, now)),
+            ),
             ("POST", ["rw", "rapid", "execution"], Some("stop")) => either(self.stop(&fields)),
-            ("POST", ["rw", "rapid", "execution"], Some("resetpp")) => self.reset_pp(),
+            ("POST", ["rw", "rapid", "execution"], Some("resetpp")) => {
+                match self.may_run(session) {
+                    Ok(()) => self.reset_pp(),
+                    Err(refusal) => refusal,
+                }
+            }
 
             ("GET", ["rw", "rapid", "tasks"], None) => self.tasks(),
             ("GET", ["rw", "rapid", "modules"], None) => {
@@ -896,9 +945,10 @@ impl MockState {
                 either(self.unload_module(session, task, &fields))
             }
             ("GET", ["rw", "rapid", "tasks", task, "pcp"], None) => either(self.pointers(task)),
-            ("POST", ["rw", "rapid", "tasks", task, "pcp"], Some("set-pp-routine")) => {
-                either(self.set_pp_routine(task, &fields))
-            }
+            ("POST", ["rw", "rapid", "tasks", task, "pcp"], Some("set-pp-routine")) => either(
+                self.may_run(session)
+                    .and_then(|()| self.set_pp_routine(task, &fields)),
+            ),
 
             ("PUT", ["fileservice", place @ ..], None) => either(self.upload(place, &req.body)),
             ("DELETE", ["fileservice", place @ ..], None) => either(self.delete_file(place)),
@@ -995,6 +1045,48 @@ impl MockState {
         )
     }
 
+    /// `GET /rw/retcode`: "returns a list of all the defined internal
+    /// error codes with their description", and `GET
+    /// /rw/retcode?code={error-code}` one of them (index, Error handling).
+    /// The mock knows the codes of the manual's table (page
+    /// `common_return_codes`) and the ones a test added.
+    fn retcode_doc(&self, query: &[(String, String)]) -> Result<Reply, Reply> {
+        let item = |code: i64, name: &str, description: &str| {
+            fx::fill(
+                fx::RETCODE,
+                &[
+                    ("code", code.to_string().as_str()),
+                    ("name", name),
+                    ("description", description),
+                ],
+            )
+        };
+        let added = self
+            .retcodes
+            .iter()
+            .map(|(code, name, description)| (*code, name.as_str(), description.as_str()));
+        let table = RETCODES
+            .iter()
+            .filter(|known| !self.retcodes.iter().any(|(code, _, _)| *code == known.code))
+            .map(|known| (known.code, known.name, known.description));
+        let mut all = added.chain(table);
+        let items = match field(query, "code") {
+            None => all
+                .map(|(code, name, description)| item(code, name, description))
+                .collect::<String>(),
+            Some(text) => {
+                let wanted = text.parse::<i64>().ok();
+                match all.find(|(code, _, _)| Some(*code) == wanted) {
+                    Some((code, name, description)) => item(code, name, description),
+                    // OpenStation mock choice: 400 with
+                    // SYS_CTRL_E_INVALIDARG for a code it does not know.
+                    None => return Err(self.invalid(&format!("no return code {text} (mock)"))),
+                }
+            }
+        };
+        Ok(self.doc(fx::RETCODES, &[("items", items.as_str())]))
+    }
+
     // ---- Panel -----------------------------------------------------------------
 
     fn is_auto(&self) -> bool {
@@ -1058,6 +1150,21 @@ impl MockState {
     }
 
     // ---- Execution ---------------------------------------------------------------
+
+    /// Whether this client may start the program or move its pointer.
+    /// Always, unless [`Fault::ExecutionNeedsMastership`] is acted out:
+    /// then only with mastership of the rapid domain.
+    fn may_run(&self, session: u64) -> Result<(), Reply> {
+        if self.has_fault(|f| matches!(f, Fault::ExecutionNeedsMastership)) {
+            // OpenStation mock choice: the same refusal as for a load
+            // without mastership. The manual names no mastership for
+            // start, resetpp or set-pp-routine (docs/plan/m6-rws.md, R2);
+            // the fault lets the client's retry be tested.
+            self.holds_rapid(session)
+        } else {
+            Ok(())
+        }
+    }
 
     fn exec_text(&self) -> &'static str {
         if self.run.is_some() {
@@ -1272,6 +1379,10 @@ impl MockState {
             return Err(self.invalid(&format!(
                 "rapid load: module {name} is already loaded and replace is not true (mock)"
             )));
+        }
+        if self.has_fault(|f| matches!(f, Fault::LoadDropsModule)) {
+            // The answer says the load worked, and nothing was loaded.
+            return Ok(Reply::empty(204));
         }
         // OpenStation mock choice: a file called `.sys` is listed as a
         // system module, any other as a program module.
@@ -1502,6 +1613,17 @@ impl MockState {
                 Ok(Reply::empty(204))
             }
             "release" => {
+                if self.has_fault(|f| matches!(f, Fault::RefuseRelease)) {
+                    // OpenStation mock choice: 403 with
+                    // SYS_CTRL_E_MODE_REJECT, and nothing is given back.
+                    // The manual lists 403 among the errors of a release
+                    // and not when a controller sends it.
+                    return Err(self.refuse(
+                        403,
+                        Some(SYS_CTRL_E_MODE_REJECT),
+                        "mastership cannot be given back now (mock)",
+                    ));
+                }
                 let mine: Vec<&'static str> = wanted
                     .into_iter()
                     .filter(|d| self.mastership.get(d) == Some(&session))
@@ -2121,6 +2243,26 @@ impl MockState {
         ];
         Outcome::WebSocket { reply, group: id }
     }
+}
+
+/// The values of the two session cookies a request carries:
+/// `-http-session-` and `ABBCX`.
+fn session_cookies(req: &Req) -> (Option<&str>, Option<&str>) {
+    let mut token = None;
+    let mut abbcx = None;
+    for (name, value) in &req.headers {
+        if !name.eq_ignore_ascii_case("Cookie") {
+            continue;
+        }
+        for pair in value.split(';') {
+            match pair.trim().split_once('=') {
+                Some(("-http-session-", value)) => token = Some(value),
+                Some(("ABBCX", value)) => abbcx = Some(value),
+                _ => {}
+            }
+        }
+    }
+    (token, abbcx)
 }
 
 fn is_form(req: &Req) -> bool {

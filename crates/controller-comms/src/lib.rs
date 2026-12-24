@@ -28,9 +28,18 @@
 //! # Status
 //!
 //! The client is being built in steps (`docs/milestones/m6-controller-comms.md`).
-//! What exists so far carries a request to a controller and signs in; the
-//! typed operations (load a module, start, stop) are not written yet:
+//! What exists so far signs in to a RobotWare 6 controller and asks it for
+//! each thing OpenStation needs, one request at a time. The event stream
+//! (the WebSocket of a subscription), the worker thread and RobotWare 7 are
+//! not written yet, and nothing has been run against a real controller:
 //!
+//! - [`client`]: [`Rws`], the typed client: identity and version, the
+//!   panel, tasks, modules and pointers, file upload and module load under
+//!   mastership (with remote access in manual mode), program pointer,
+//!   start and stop, speed and motors, signals, the event log, the robot's
+//!   axes and base frame, subscriptions, logout;
+//! - [`dialect`]: a controller's [`Address`], and the paths and headers of
+//!   RobotWare 6 ([`Dialect`]);
 //! - [`error`]: [`RwsError`], whose `Display` is the message for the user,
 //!   and the controller's return codes with their names;
 //! - [`xhtml`]: the reader for RWS answers and events;
@@ -48,7 +57,9 @@
 //! - the one place that opens a socket, behind a [`Gate`] (private);
 //! - hashes and base64 for sign-in and the WebSocket handshake (private).
 
+pub mod client;
 pub mod cookies;
+pub mod dialect;
 pub mod digest;
 pub mod error;
 pub mod form;
@@ -58,7 +69,15 @@ pub mod mock;
 mod net;
 pub mod xhtml;
 
+pub use client::{
+    BaseFrame, Clock, Config, Cycle, ElogKind, ElogMessage, EventKind, ExecState, Execution, Hello,
+    Identity, MastershipGuard, ModuleInfo, ModuleKind, ModuleLoad, PageRef, Panel, Pointer,
+    Pointers, Position, Priority, Privilege, RemoteAccess, RemotePath, ReportedCycle, RmmpPoll,
+    Rws, Signal, SignalKind, SignalPage, SignalPath, StopMode, Subscription, SystemClock,
+    SystemInfo, TaskExecState, TaskInfo, TaskState, decode_events, events_of,
+};
 pub use cookies::CookieJar;
+pub use dialect::{Address, Dialect, Domain, Scheme};
 pub use digest::{Auth, Secret, Session};
 pub use error::{CtrlState, Doing, NotAllowed, OpMode, RwsError};
 pub use http::{Limits, Phase, Request, Response, TcpTransport, Transport, TransportError};

@@ -7,18 +7,29 @@
 //! tests can stand on it. Where the mock's answer is its own choice (the
 //! manual does not say what a controller does), the test says so: such a
 //! test proves nothing about a controller.
+//!
+//! The second half drives the typed client (`Rws`) against the mock: one
+//! test for each request it makes, then each failure with the exact
+//! message a person gets. They prove that the client sends what the manual
+//! documents and reads what the manual shows; whether a controller agrees
+//! is for the live controller checklist.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use controller_comms::digest::{DigestState, cnonce, digest_header};
 use controller_comms::xhtml::{self, Doc};
 use controller_comms::{
-    Doing, ElogRow, Fault, Gate, MockController, MockOptions, Phase, Request, Response, RmmpScript,
-    RmmpState, RwsError, Secret, Session, TcpTransport, Transport, TransportError, form,
+    BaseFrame, Config, CtrlState, Cycle, Dialect, Doing, Domain, ElogKind, ElogRow, EventKind,
+    Exchange, ExecState, Execution, Fault, Gate, Hello, MockController, MockOptions, ModuleInfo,
+    ModuleKind, ModuleLoad, NotAllowed, OpMode, PageRef, Panel, Phase, Pointer, Pointers, Position,
+    Priority, Privilege, RemoteAccess, RemotePath, ReportedCycle, Request, Response, RmmpScript,
+    RmmpState, Rws, RwsError, Secret, Session, Signal, SignalKind, SignalPath, StopMode,
+    TaskExecState, TaskState, TcpTransport, Transport, TransportError, decode_events, form,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -2334,4 +2345,2192 @@ fn mock_refuses_what_is_not_a_request() {
     let mut client = Client::new(&mock);
     assert_eq!(client.get("/rw/panel/%zz").status, 400);
     assert_eq!(client.get("/rw/panel/opmode?action=%zz").status, 400);
+}
+
+// ==== The typed client ============================================================
+
+const RESET_PP: &str = "/rw/rapid/execution?action=resetpp";
+const STOP: &str = "/rw/rapid/execution?action=stop";
+const PP_ROUTINE: &str = "/rw/rapid/tasks/T_ROB1/pcp?action=set-pp-routine";
+const TAKE_RAPID: &str = "POST /rw/mastership/rapid?action=request 204";
+const GIVE_RAPID: &str = "POST /rw/mastership/rapid?action=release 204";
+/// A release the mock refuses ([`Fault::RefuseRelease`]).
+const KEPT_RAPID: &str = "POST /rw/mastership/rapid?action=release 403";
+
+fn address(mock: &MockController) -> String {
+    format!("127.0.0.1:{}", mock.port())
+}
+
+fn config(mock: &MockController) -> Config {
+    Config::new(address(mock), USER, Secret::new(PASSWORD))
+}
+
+fn try_connect(mock: &MockController, config: Config) -> Result<(Rws, Hello), RwsError> {
+    Rws::connect(config, Box::new(connection(mock)))
+}
+
+/// A typed client, signed in to the mock. Signing in is three requests:
+/// the challenge, the identity, the system.
+fn rws(mock: &MockController) -> Rws {
+    try_connect(mock, config(mock)).unwrap().0
+}
+
+/// The log lines from line `from` on.
+fn log_from(mock: &MockController, from: usize) -> Vec<String> {
+    mock.log()[from..].to_vec()
+}
+
+/// The latest request to `target`.
+fn last_exchange(mock: &MockController, target: &str) -> Exchange {
+    mock.exchanges()
+        .into_iter()
+        .rev()
+        .find(|exchange| exchange.target == target)
+        .unwrap_or_else(|| panic!("no request to {target}"))
+}
+
+fn count(mock: &MockController, line: &str) -> usize {
+    mock.log().iter().filter(|l| *l == line).count()
+}
+
+fn station_file() -> RemotePath {
+    RemotePath::home("Station.mod").unwrap()
+}
+
+/// [`STATION`] as a module to send and load.
+fn station_load(file: &RemotePath) -> ModuleLoad<'_> {
+    ModuleLoad {
+        task: "T_ROB1",
+        file,
+        module: "Station",
+        bytes: STATION.as_bytes(),
+        unload: &[],
+        replace: true,
+    }
+}
+
+fn never() -> AtomicBool {
+    AtomicBool::new(false)
+}
+
+fn load_station(rws: &mut Rws) {
+    let file = station_file();
+    rws.upload_and_load(&station_load(&file), &never()).unwrap();
+}
+
+/// The sentence of a request that was held back before anything was sent.
+fn held_back(result: Result<impl std::fmt::Debug, RwsError>) -> String {
+    match result {
+        Err(RwsError::NotAllowed {
+            reason: NotAllowed::NotSent(text),
+        }) => text,
+        other => panic!("not held back: {other:?}"),
+    }
+}
+
+fn place(line: u32, col: u32) -> Position {
+    Position { line, col }
+}
+
+// ---- Who and what --------------------------------------------------------------------
+
+/// `GET /ctrl/identity`: signing in reads it, and it reads the same again.
+#[test]
+fn identity() {
+    let mock = mock_with(|o| o.ctrl_name = "Cell-7 <A&B>".to_string());
+    let (mut rws, hello) = try_connect(&mock, config(&mock)).unwrap();
+    assert_eq!(hello.identity.name, "Cell-7 <A&B>");
+    assert_eq!(
+        hello.identity.ctrl_type.as_deref(),
+        Some("Virtual Controller")
+    );
+    // "available only for RC": the mock has none.
+    assert_eq!(hello.identity.id, None);
+    assert_eq!(hello.identity.mac.as_deref(), Some("00:00:00:00:00:00"));
+    assert_eq!(hello.identity.level.as_deref(), Some("System Level"));
+    assert_eq!(hello.dialect, Dialect::Rw6);
+    assert_eq!(
+        mock.log(),
+        [
+            "GET /ctrl/identity 401",
+            "GET /ctrl/identity 200",
+            "GET /rw/system 200"
+        ]
+    );
+    assert_eq!(mock.sessions(), 1);
+    assert_eq!(rws.identity().unwrap(), hello.identity);
+    assert_eq!(rws.address(), address(&mock));
+}
+
+/// `GET /rw/system`: the RobotWare version, its name, the system id and
+/// the options.
+#[test]
+fn system_version() {
+    let mock = mock();
+    let (mut rws, hello) = try_connect(&mock, config(&mock)).unwrap();
+    assert_eq!(hello.system.rwversion, "6.10.0100");
+    assert_eq!(hello.system.rwversionname.as_deref(), Some("6.10.01.00"));
+    assert_eq!(hello.system.name.as_deref(), Some("6.10.0100"));
+    assert_eq!(
+        hello.system.sysid.as_deref(),
+        Some("{00000000-0000-0000-0000-000000000000}")
+    );
+    assert_eq!(hello.system.options, ["RobotWare Base", "English"]);
+    assert_eq!(rws.system().unwrap(), hello.system);
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/system 200")
+    );
+}
+
+/// `GET /rw/panel/ctrlstate`, `/opmode` and `/speedratio`: the panel, as
+/// it stands and after the key switch and the motors change. A word the
+/// manual does not list is kept, not refused.
+#[test]
+fn panel_state() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let from = mock.log().len();
+    assert_eq!(
+        rws.panel().unwrap(),
+        Panel {
+            ctrlstate: CtrlState::MotorOn,
+            opmode: OpMode::Auto,
+            speed_ratio: 100,
+        }
+    );
+    assert_eq!(
+        log_from(&mock, from),
+        [
+            "GET /rw/panel/ctrlstate 200",
+            "GET /rw/panel/opmode 200",
+            "GET /rw/panel/speedratio 200"
+        ]
+    );
+    mock.set_panel("MANR", "motoroff");
+    let manual = rws.panel().unwrap();
+    assert_eq!(
+        (manual.ctrlstate, manual.opmode),
+        (CtrlState::MotorOff, OpMode::ManR)
+    );
+    mock.set_panel("AUTO", "guardstop");
+    assert_eq!(rws.ctrl_state().unwrap(), CtrlState::GuardStop);
+    assert_eq!(rws.op_mode().unwrap(), OpMode::Auto);
+    mock.set_panel("SERVICE", "standby");
+    assert_eq!(
+        rws.op_mode().unwrap(),
+        OpMode::Unknown("SERVICE".to_string())
+    );
+    assert_eq!(
+        rws.ctrl_state().unwrap(),
+        CtrlState::Unknown("standby".to_string())
+    );
+}
+
+/// `GET /rw/rapid/execution`: stopped, running after a start, stopped
+/// again when the run is over; and the cycle.
+#[test]
+fn execution_state() {
+    let mock = mock_with(|o| o.run_ms = 1500);
+    let mut rws = rws(&mock);
+    // The cycle of the manual's example document.
+    assert_eq!(
+        rws.execution().unwrap(),
+        Execution {
+            state: ExecState::Stopped,
+            cycle: ReportedCycle::Forever,
+        }
+    );
+    load_station(&mut rws);
+    rws.reset_pp().unwrap();
+    rws.start(Cycle::Once).unwrap();
+    assert_eq!(
+        rws.execution().unwrap(),
+        Execution {
+            state: ExecState::Running,
+            cycle: ReportedCycle::Once,
+        }
+    );
+    eventually("the run ends", || !mock.is_running());
+    assert_eq!(rws.execution().unwrap().state, ExecState::Stopped);
+}
+
+/// `GET /rw/rapid/tasks`: the task, whether it moves a robot, and its
+/// words as the program is started and stopped.
+#[test]
+fn tasks() {
+    let mock = mock_with(|o| o.run_ms = 5000);
+    let mut rws = rws(&mock);
+    let listed = rws.tasks().unwrap();
+    assert_eq!(listed.len(), 1);
+    let task = &listed[0];
+    assert_eq!(task.name, "T_ROB1");
+    assert_eq!(task.kind, "norm");
+    assert_eq!(task.state, TaskState::Linked);
+    assert_eq!(task.exec, TaskExecState::Ready);
+    assert_eq!(task.active, "On");
+    assert_eq!(task.motiontask, "TRUE");
+    assert!(task.is_motion_task());
+
+    load_station(&mut rws);
+    rws.reset_pp().unwrap();
+    rws.start(Cycle::Once).unwrap();
+    assert_eq!(rws.tasks().unwrap()[0].exec, TaskExecState::Started);
+    rws.stop(StopMode::Stop).unwrap();
+    assert_eq!(rws.tasks().unwrap()[0].exec, TaskExecState::Stopped);
+}
+
+/// `GET /rw/rapid/modules?task=`: the system modules, then what was
+/// loaded; an unknown task is the controller's refusal, and a name that is
+/// no task name is not sent at all.
+#[test]
+fn modules() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let module = |name: &str, kind: ModuleKind| ModuleInfo {
+        name: name.to_string(),
+        kind,
+    };
+    assert_eq!(
+        rws.modules("T_ROB1").unwrap(),
+        [
+            module("user", ModuleKind::System),
+            module("BASE", ModuleKind::System)
+        ]
+    );
+    load_station(&mut rws);
+    assert_eq!(
+        rws.modules("T_ROB1").unwrap(),
+        [
+            module("user", ModuleKind::System),
+            module("BASE", ModuleKind::System),
+            module("Station", ModuleKind::Program)
+        ]
+    );
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/rapid/modules?task=T_ROB1 200")
+    );
+
+    assert_eq!(
+        rws.modules("T_ROB9").unwrap_err().to_string(),
+        "The controller refused to list the modules of task T_ROB9 (HTTP 404). Controller says: \
+         no task T_ROB9 (mock)"
+    );
+    let sent = mock.log().len();
+    for bad in ["", "T ROB1", "T_ROB1&x=1", "../T_ROB1", "1st"] {
+        let text = held_back(rws.modules(bad));
+        assert!(text.contains("is not a task name."), "{bad:?}: {text}");
+    }
+    assert_eq!(mock.log().len(), sent, "a bad name was sent");
+}
+
+/// `GET /rw/rapid/tasks/{task}/pcp`: no pointer before one is set, then
+/// the module, the routine and the place of the program pointer.
+#[test]
+fn pointers() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    assert_eq!(
+        rws.pointers("T_ROB1").unwrap(),
+        Pointers {
+            program: None,
+            motion: None,
+        }
+    );
+    load_station(&mut rws);
+    rws.reset_pp().unwrap();
+    let read = rws.pointers("T_ROB1").unwrap();
+    assert_eq!(
+        read.program,
+        Some(Pointer {
+            module: "Station".to_string(),
+            routine: "main".to_string(),
+            begin: place(3, 5),
+            end: place(3, 34),
+        })
+    );
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/rapid/tasks/T_ROB1/pcp 200")
+    );
+    assert_eq!(
+        rws.pointers("T_ROB9").unwrap_err().to_string(),
+        "The controller refused to give the program pointer of task T_ROB9 (HTTP 404). \
+         Controller says: no task T_ROB9 (mock)"
+    );
+}
+
+/// The manual's example document gives the motion pointer's end as
+/// `begposition` (the program pointer has `endposition`) and spells the
+/// module `modulemame`. The mock sends it so, and the client reads it.
+#[test]
+fn pointers_motionpointer_begposition() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    load_station(&mut rws);
+    rws.pp_to_routine("T_ROB1", "Station", "other").unwrap();
+
+    // What is on the wire: the motion pointer has no `endposition`.
+    let mut raw = Client::new(&mock);
+    let wire = doc(&raw.get("/rw/rapid/tasks/T_ROB1/pcp"));
+    let motion = wire
+        .items
+        .iter()
+        .find(|item| item.title.as_deref() == Some("motionpointer"))
+        .unwrap();
+    assert_eq!(motion.span("endposition"), None);
+    assert_eq!(motion.span("begposition"), Some("8,10"));
+    assert_eq!(motion.span("modulename"), None);
+    assert_eq!(motion.span("modulemame"), Some("Station"));
+
+    let read = rws.pointers("T_ROB1").unwrap();
+    let want = Pointer {
+        module: "Station".to_string(),
+        routine: "other".to_string(),
+        begin: place(8, 5),
+        end: place(8, 10),
+    };
+    assert_eq!(read.motion, Some(want.clone()));
+    assert_eq!(read.program, Some(want));
+}
+
+// ---- Files, modules, mastership ----------------------------------------------------------
+
+/// `PUT /fileservice/$home/{file}`: the bytes arrive as they are, and a
+/// second upload overwrites the first.
+#[test]
+fn upload_put() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let file = station_file();
+    rws.upload(&file, STATION.as_bytes()).unwrap();
+    assert_eq!(
+        mock.files().get("$home/Station.mod").map(Vec::as_slice),
+        Some(STATION.as_bytes())
+    );
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("PUT /fileservice/$home/Station.mod 201")
+    );
+    // ISO Latin-1 bytes and CRLF line ends, as a module file is stored:
+    // byte for byte, not as text.
+    let latin1: &[u8] = b"MODULE Station\r\n  ! gr\xf6\xdfe \xe9\r\nENDMODULE\r\n";
+    rws.upload(&file, latin1).unwrap();
+    assert_eq!(
+        mock.files().get("$home/Station.mod").map(Vec::as_slice),
+        Some(latin1)
+    );
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("PUT /fileservice/$home/Station.mod 200")
+    );
+    assert_eq!(mock.files().len(), 1);
+
+    let sent = mock.log().len();
+    assert_eq!(
+        held_back(rws.upload(&file, b"")),
+        "Not sent: the file Station.mod would be empty."
+    );
+    assert_eq!(mock.log().len(), sent);
+}
+
+/// `POST /rw/rapid/tasks/{task}?action=loadmod` and `...=unloadmod`, under
+/// mastership of the rapid domain: the form fields as the manual names
+/// them, the module path spelled `$HOME/...`.
+#[test]
+fn load_and_unload() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    rws.upload(&station_file(), STATION.as_bytes()).unwrap();
+    let unload = "/rw/rapid/tasks/T_ROB1?action=unloadmod";
+    {
+        let mut guard = rws.mastership(Domain::Rapid).unwrap();
+        guard
+            .load_module("T_ROB1", "$HOME/Station.mod", true)
+            .unwrap();
+        assert_eq!(mock.loaded("T_ROB1"), ["Station"]);
+        let sent = last_exchange(&mock, LOAD);
+        assert_eq!(sent.status, Some(204));
+        assert_eq!(
+            sent.form,
+            [
+                pair("modulepath", "$HOME/Station.mod"),
+                pair("replace", "true")
+            ]
+        );
+        // Written `$home/...`, it goes out as the page writes a module
+        // path all the same.
+        guard
+            .load_module("T_ROB1", "$home/Station.mod", true)
+            .unwrap();
+        assert_eq!(
+            last_exchange(&mock, LOAD).field("modulepath"),
+            Some("$HOME/Station.mod")
+        );
+        // Without `replace`, a module that is loaded stays.
+        let kept = guard
+            .load_module("T_ROB1", "$HOME/Station.mod", false)
+            .unwrap_err();
+        assert_eq!(last_exchange(&mock, LOAD).field("replace"), Some("false"));
+        assert_eq!(
+            kept.to_string(),
+            "The controller refused to load module Station into T_ROB1: SYS_CTRL_E_INVALIDARG \
+             (-1073445879): An argument specified by the client is not valid for this type of \
+             operation. Controller says: rapid load: module Station is already loaded and \
+             replace is not true (mock)"
+        );
+
+        guard.unload_module("T_ROB1", "Station").unwrap();
+        assert!(mock.loaded("T_ROB1").is_empty());
+        let sent = last_exchange(&mock, unload);
+        assert_eq!(sent.status, Some(204));
+        assert_eq!(sent.form, [pair("module", "Station")]);
+        assert_eq!(
+            guard
+                .unload_module("T_ROB1", "Station")
+                .unwrap_err()
+                .to_string(),
+            "The controller refused to unload module Station from task T_ROB1 (HTTP 404). \
+             Controller says: no module Station is loaded (mock)"
+        );
+        guard.release().unwrap();
+    }
+    // "Rapid Mastership Required": without it the controller refuses.
+    assert_eq!(
+        rws.load_module("T_ROB1", "$HOME/Station.mod", true)
+            .unwrap_err()
+            .to_string(),
+        "The controller refused to load module Station into T_ROB1: SYS_CTRL_E_MASTER_REJECT \
+         (-1073445859): The user does not have required mastership for the operation. \
+         Controller says: this needs mastership of the rapid domain (mock)"
+    );
+    // A path outside the home folder, or a task that is no name, is not
+    // sent.
+    let sent = mock.log().len();
+    for (task, path) in [
+        ("T_ROB1", "$HOME/../Station.mod"),
+        ("T_ROB1", "/hd0a/Station.mod"),
+        ("T_ROB1", "$HOME/Station.exe"),
+        ("T ROB1", "$HOME/Station.mod"),
+    ] {
+        held_back(rws.load_module(task, path, true));
+    }
+    held_back(rws.unload_module("T_ROB1", "Sta tion"));
+    assert_eq!(mock.log().len(), sent);
+}
+
+/// `POST /rw/mastership/{domain}?action=request` and `...=release`: the
+/// guard gives the mastership back when it is released, when it goes out
+/// of scope, and when an error leaves through `?`.
+#[test]
+fn mastership_guard_releases_on_drop() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    {
+        let guard = rws.mastership(Domain::Rapid).unwrap();
+        assert!(mock.mastership_held("rapid"));
+        assert!(!mock.mastership_held("motion"));
+        assert_eq!(guard.domain(), Domain::Rapid);
+        assert_eq!(mock.log().last().map(String::as_str), Some(TAKE_RAPID));
+    }
+    assert!(!mock.mastership_held("rapid"));
+    assert_eq!(mock.log().last().map(String::as_str), Some(GIVE_RAPID));
+
+    // Released by hand, it is not released a second time at the end.
+    let guard = rws.mastership(Domain::Motion).unwrap();
+    assert!(mock.mastership_held("motion"));
+    guard.release().unwrap();
+    assert!(!mock.mastership_held("motion"));
+    assert_eq!(
+        count(&mock, "POST /rw/mastership/motion?action=release 204"),
+        1
+    );
+    assert_eq!(
+        mock.log()
+            .iter()
+            .filter(|line| line.contains("action=release"))
+            .count(),
+        2
+    );
+
+    // An error on the way out releases too.
+    fn fails(rws: &mut Rws) -> Result<(), RwsError> {
+        let mut guard = rws.mastership(Domain::Rapid)?;
+        guard.unload_module("T_ROB1", "Nothing")?;
+        guard.release()
+    }
+    let error = fails(&mut rws).unwrap_err();
+    assert!(
+        matches!(error, RwsError::Controller { status: 404, .. }),
+        "{error:?}"
+    );
+    assert!(!mock.mastership_held("rapid"));
+    assert_eq!(mock.log().last().map(String::as_str), Some(GIVE_RAPID));
+
+    // All three domains by their names.
+    for (domain, word) in [
+        (Domain::Cfg, "cfg"),
+        (Domain::Motion, "motion"),
+        (Domain::Rapid, "rapid"),
+    ] {
+        let guard = rws.mastership(domain).unwrap();
+        assert!(mock.mastership_held(word), "{word}");
+        guard.release().unwrap();
+        assert!(!mock.mastership_held(word), "{word}");
+    }
+}
+
+// ---- Remote access in manual mode -----------------------------------------------------------
+
+/// `POST /users/rmmp`, `GET /users/rmmp/poll` with `GET /users/rmmp`, and
+/// `POST /users/rmmp?action=cancel`.
+#[test]
+fn rmmp_request_poll_cancel() {
+    let mock = mock_with(|o| {
+        o.opmode = "MANR";
+        o.rmmp = RmmpScript::NeverAnswer;
+    });
+    let mut rws = rws(&mock);
+
+    // Nothing asked: the manual's own poll example.
+    let nothing = rws.rmmp_poll().unwrap();
+    assert_eq!(nothing.access, RemoteAccess::None);
+    assert_eq!(nothing.code, Some(NO_SUCH_REQUEST));
+    assert_eq!(nothing.status.as_deref(), Some("NO SUCH REQUEST"));
+    assert_eq!(nothing.http_status, 200);
+    assert_eq!(nothing.privilege, "none");
+    assert_eq!(nothing.held_by_me, Some(true));
+
+    rws.rmmp_request(Privilege::Modify).unwrap();
+    let asked = last_exchange(&mock, "/users/rmmp");
+    assert_eq!(asked.method, "POST");
+    // "ACCEPTED(202)".
+    assert_eq!(asked.status, Some(202));
+    assert_eq!(asked.form, [pair("privilege", "modify")]);
+
+    let from = mock.log().len();
+    let pending = rws.rmmp_poll().unwrap();
+    assert_eq!(pending.access, RemoteAccess::Pending);
+    assert_eq!(pending.privilege, "pending modify");
+    // The poll keeps the request alive; the privilege tells how it stands.
+    assert_eq!(
+        log_from(&mock, from),
+        ["GET /users/rmmp/poll 200", "GET /users/rmmp 200"]
+    );
+
+    rws.rmmp_cancel().unwrap();
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("POST /users/rmmp?action=cancel 204")
+    );
+    assert_eq!(rws.rmmp_poll().unwrap().access, RemoteAccess::None);
+
+    rws.rmmp_request(Privilege::Exec).unwrap();
+    assert_eq!(
+        last_exchange(&mock, "/users/rmmp").form,
+        [pair("privilege", "exec")]
+    );
+    assert_eq!(rws.rmmp_poll().unwrap().access, RemoteAccess::Pending);
+    rws.rmmp_cancel().unwrap();
+    // With nothing to cancel, the controller says so.
+    assert_eq!(
+        rws.rmmp_cancel().unwrap_err().to_string(),
+        "The controller refused to withdraw the request for remote access in manual mode (HTTP \
+         400): SYS_CTRL_E_NO_SUCH_REQUEST (-1073445870): No request active for the given user. \
+         Controller says: this client has no request for remote access to cancel (mock)"
+    );
+}
+
+/// `POST /users`: the four fields, with the session's user and
+/// `ulocale=remote`.
+#[test]
+fn register_remote() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    rws.register_remote("OpenStation", "Cell 7 & more").unwrap();
+    let sent = last_exchange(&mock, "/users");
+    assert_eq!(sent.method, "POST");
+    assert_eq!(sent.status, Some(201));
+    assert_eq!(
+        sent.form,
+        [
+            pair("username", USER),
+            pair("application", "OpenStation"),
+            pair("location", "Cell 7 & more"),
+            pair("ulocale", "remote")
+        ]
+    );
+    let before = mock.log().len();
+    let long = "x".repeat(65);
+    for (app, location) in [
+        ("", "x"),
+        ("x", "  "),
+        ("x", "a\r\nb"),
+        (long.as_str(), "x"),
+    ] {
+        let text = held_back(rws.register_remote(app, location));
+        assert!(text.starts_with("Not sent: the "), "{text}");
+    }
+    assert_eq!(mock.log().len(), before);
+}
+
+/// The whole flow in manual mode, with the person at the FlexPendant
+/// saying yes: registered, asked, polled, and the grant read from the
+/// privilege of `GET /users/rmmp`; then mastership, the load, the release
+/// and the look at the module list. A second module asks nobody again.
+///
+/// OpenStation mock choice: that mastership in manual mode needs remote
+/// access first is the mock's reading of "In manual mode, mastership can be
+/// gained after getting RMMP".
+#[test]
+fn rmmp_granted_via_privilege() {
+    let mock = mock_with(|o| {
+        o.opmode = "MANR";
+        o.rmmp = RmmpScript::GrantAfter(Duration::ZERO);
+    });
+    let mut rws = rws(&mock);
+    let from = mock.log().len();
+    load_station(&mut rws);
+    assert_eq!(mock.loaded("T_ROB1"), ["Station"]);
+    assert_eq!(
+        log_from(&mock, from),
+        [
+            "GET /rw/rapid/execution 200",
+            "PUT /fileservice/$home/Station.mod 201",
+            "GET /rw/panel/opmode 200",
+            "GET /users/rmmp 200",
+            "POST /users 201",
+            "POST /users/rmmp 202",
+            "GET /users/rmmp/poll 200",
+            "GET /users/rmmp 200",
+            TAKE_RAPID,
+            "POST /rw/rapid/tasks/T_ROB1?action=loadmod 204",
+            GIVE_RAPID,
+            "GET /rw/rapid/modules?task=T_ROB1 200",
+        ]
+    );
+    assert_eq!(
+        last_exchange(&mock, "/users/rmmp").method,
+        "GET",
+        "the privilege was read last"
+    );
+    let granted = rws.rmmp_poll().unwrap();
+    assert_eq!(granted.access, RemoteAccess::Granted);
+    assert_eq!(granted.privilege, "modify");
+    assert!(!mock.mastership_held("rapid"));
+
+    // The access is still there: no second question at the FlexPendant.
+    let second = RemotePath::home("Second.mod").unwrap();
+    let from = mock.log().len();
+    rws.upload_and_load(
+        &ModuleLoad {
+            task: "T_ROB1",
+            file: &second,
+            module: "Second",
+            bytes: b"MODULE Second\nENDMODULE\n",
+            unload: &[],
+            replace: true,
+        },
+        &never(),
+    )
+    .unwrap();
+    assert_eq!(mock.loaded("T_ROB1"), ["Station", "Second"]);
+    let after = log_from(&mock, from);
+    assert!(after.contains(&"GET /users/rmmp 200".to_string()));
+    assert!(!after.iter().any(|line| line.starts_with("POST /users")));
+
+    // The controller removes the session, and the access with it. The
+    // client signs in again by itself, and the new session registers and
+    // asks anew.
+    mock.end_sessions();
+    let from = mock.log().len();
+    load_station(&mut rws);
+    let anew = log_from(&mock, from);
+    let times = |line: &str| anew.iter().filter(|l| *l == line).count();
+    assert_eq!(times("POST /users 201"), 1, "{anew:?}");
+    assert_eq!(times("POST /users/rmmp 202"), 1, "{anew:?}");
+    assert_eq!(
+        anew.last().map(String::as_str),
+        Some("GET /rw/rapid/modules?task=T_ROB1 200")
+    );
+}
+
+/// The person at the FlexPendant says no (or the request runs out): the
+/// load ends with a message that says so and carries the poll's own code
+/// and text. Nothing is loaded, and no mastership was asked for.
+#[test]
+fn rmmp_denied_message() {
+    let mock = mock_with(|o| {
+        o.opmode = "MANR";
+        o.rmmp = RmmpScript::DenyAfter(Duration::ZERO);
+    });
+    let mut rws = rws(&mock);
+    let file = station_file();
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The controller refused remote access in manual mode: it was denied on the FlexPendant, \
+         or nobody answered there in time (HTTP 200): SYS_CTRL_E_NO_SUCH_REQUEST (-1073445870): \
+         No request active for the given user. Controller says: NO SUCH REQUEST"
+    );
+    assert!(mock.loaded("T_ROB1").is_empty());
+    assert!(
+        !mock.log().iter().any(|line| line.contains("mastership")),
+        "{:?}",
+        mock.log()
+    );
+    assert_eq!(count(&mock, "POST /users/rmmp 202"), 1);
+}
+
+/// The user cancels while OpenStation waits for the FlexPendant: the wait
+/// ends at once, the request is withdrawn, and nothing is loaded. A cancel
+/// before the start sends nothing at all.
+#[test]
+fn rmmp_cancelled_by_user() {
+    let mock = mock_with(|o| {
+        o.opmode = "MANR";
+        o.rmmp = RmmpScript::NeverAnswer;
+    });
+    let mut rws = rws(&mock);
+    let file = station_file();
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            eventually("the client waits for the FlexPendant", || {
+                count(&mock, "GET /users/rmmp/poll 200") > 0
+            });
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error = rws
+            .upload_and_load(&station_load(&file), &cancel)
+            .unwrap_err();
+        assert_eq!(error, RwsError::Cancelled);
+        assert_eq!(
+            error.to_string(),
+            "Cancelled before the controller finished."
+        );
+        // Not the two minutes it would wait, nor one poll interval more
+        // than once.
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "the cancel took {:?}",
+            started.elapsed()
+        );
+    });
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("POST /users/rmmp?action=cancel 204")
+    );
+    assert_eq!(rws.rmmp_poll().unwrap().access, RemoteAccess::None);
+    assert!(mock.loaded("T_ROB1").is_empty());
+    assert!(!mock.log().iter().any(|line| line.contains("mastership")));
+
+    let from = mock.log().len();
+    assert_eq!(
+        rws.upload_and_load(&station_load(&file), &cancel),
+        Err(RwsError::Cancelled)
+    );
+    assert!(log_from(&mock, from).is_empty(), "a cancelled load sent");
+}
+
+// ---- Running ---------------------------------------------------------------------------------
+
+/// `POST /rw/rapid/execution?action=resetpp`: "Data Params None"; the
+/// pointer is at `main` afterwards. Without a `main` the controller's
+/// refusal is the message.
+#[test]
+fn reset_pp() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    assert_eq!(
+        rws.reset_pp().unwrap_err().to_string(),
+        "The controller refused to set the program pointer to main (HTTP 400): \
+         SYS_CTRL_E_INVALIDARG (-1073445879): An argument specified by the client is not valid \
+         for this type of operation. Controller says: no loaded module has a routine main (mock)"
+    );
+    load_station(&mut rws);
+    let from = mock.log().len();
+    rws.reset_pp().unwrap();
+    // One request, without mastership: the manual names none for it.
+    assert_eq!(
+        log_from(&mock, from),
+        ["POST /rw/rapid/execution?action=resetpp 204"]
+    );
+    assert!(last_exchange(&mock, RESET_PP).form.is_empty());
+    let pointer = rws.pointers("T_ROB1").unwrap().program.unwrap();
+    assert_eq!(
+        (pointer.routine.as_str(), pointer.begin),
+        ("main", place(3, 5))
+    );
+}
+
+/// `POST /rw/rapid/tasks/{task}/pcp?action=set-pp-routine`: `module` and
+/// `routine`, the two fields the page marks Required, and nothing else.
+/// Outside automatic mode the controller's refusal is the message.
+#[test]
+fn pp_to_routine() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    load_station(&mut rws);
+    rws.pp_to_routine("T_ROB1", "Station", "other").unwrap();
+    let sent = last_exchange(&mock, PP_ROUTINE);
+    assert_eq!(sent.status, Some(204));
+    assert_eq!(
+        sent.form,
+        [pair("module", "Station"), pair("routine", "other")]
+    );
+    assert_eq!(
+        rws.pointers("T_ROB1").unwrap().program,
+        Some(Pointer {
+            module: "Station".to_string(),
+            routine: "other".to_string(),
+            begin: place(8, 5),
+            end: place(8, 10),
+        })
+    );
+
+    // "Controller needs to be in auto mode." (the answer is the mock's
+    // choice, R15).
+    mock.set_panel("MANR", "motoron");
+    assert_eq!(
+        rws.pp_to_routine("T_ROB1", "Station", "main")
+            .unwrap_err()
+            .to_string(),
+        "The controller refused to set the program pointer to routine main of module Station \
+         (HTTP 403): SYS_CTRL_E_MODE_REJECT (-1073445860): The operation is not allowed in \
+         current operation mode. For example, a remote user may not be allowed to perform the \
+         operation in manual mode. Controller says: the program pointer can be set to a routine \
+         in automatic mode only (mock)"
+    );
+    let sent = mock.log().len();
+    held_back(rws.pp_to_routine("T ROB1", "Station", "main"));
+    held_back(rws.pp_to_routine("T_ROB1", "Sta/tion", "main"));
+    held_back(rws.pp_to_routine("T_ROB1", "Station", "main()"));
+    assert_eq!(mock.log().len(), sent);
+}
+
+/// `POST /rw/rapid/execution?action=start`: exactly the six fields the
+/// page marks "Required", in its order, with the values OpenStation
+/// starts a program with; only the cycle changes.
+#[test]
+fn start_form_fields_exact() {
+    let mock = mock_with(|o| o.run_ms = 5000);
+    let mut rws = rws(&mock);
+    load_station(&mut rws);
+    rws.reset_pp().unwrap();
+    for (cycle, word) in [
+        (Cycle::Once, "once"),
+        (Cycle::Forever, "forever"),
+        (Cycle::AsIs, "asis"),
+    ] {
+        rws.start(cycle).unwrap();
+        let sent = last_exchange(&mock, START);
+        assert_eq!(sent.method, "POST");
+        assert_eq!(sent.status, Some(204));
+        assert_eq!(
+            sent.form,
+            [
+                pair("regain", "continue"),
+                pair("execmode", "continue"),
+                pair("cycle", word),
+                pair("condition", "none"),
+                pair("stopatbp", "disabled"),
+                pair("alltaskbytsp", "false")
+            ],
+            "{word}"
+        );
+        assert!(mock.is_running(), "{word}");
+        rws.stop(StopMode::Stop).unwrap();
+        assert!(!mock.is_running(), "{word}");
+    }
+    // The motors are off: the controller's refusal, in its words (the
+    // answer is the mock's choice, R15).
+    mock.set_panel("AUTO", "motoroff");
+    assert_eq!(
+        rws.start(Cycle::Once).unwrap_err().to_string(),
+        "The controller refused to start the program (HTTP 400): SYS_CTRL_E_EXEC_STATE \
+         (-1073442809): Operation is illegal in current execution state. Controller says: start \
+         needs the motors on (mock)"
+    );
+}
+
+/// `POST /rw/rapid/execution?action=stop`: each of the four stop modes
+/// under its word, with the page's default for `usetsp`.
+#[test]
+fn stop_modes() {
+    let mock = mock_with(|o| o.run_ms = 5000);
+    let mut rws = rws(&mock);
+    load_station(&mut rws);
+    rws.reset_pp().unwrap();
+    for (mode, word) in [
+        (StopMode::Stop, "stop"),
+        (StopMode::Cycle, "cycle"),
+        (StopMode::Instruction, "instr"),
+        (StopMode::Quick, "qstop"),
+    ] {
+        rws.start(Cycle::Forever).unwrap();
+        assert!(mock.is_running(), "{word}");
+        rws.stop(mode).unwrap();
+        assert!(!mock.is_running(), "{word}");
+        let sent = last_exchange(&mock, STOP);
+        assert_eq!(sent.status, Some(204));
+        assert_eq!(
+            sent.form,
+            [pair("stopmode", word), pair("usetsp", "normal")],
+            "{word}"
+        );
+    }
+    // A stop with nothing running is fine.
+    rws.stop(StopMode::Stop).unwrap();
+}
+
+/// `POST /rw/panel/speedratio?action=setspeedratio` and `GET
+/// /rw/panel/speedratio`. Over 100 is not sent; outside automatic mode the
+/// controller's refusal is the message.
+#[test]
+fn speed_ratio_set_and_read() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let set = "/rw/panel/speedratio?action=setspeedratio";
+    for pct in [37, 0, 100] {
+        rws.set_speed_ratio(pct).unwrap();
+        assert_eq!(mock.speed_ratio(), pct);
+        assert_eq!(rws.speed_ratio().unwrap(), pct);
+        let sent = last_exchange(&mock, set);
+        assert_eq!(sent.status, Some(204));
+        assert_eq!(sent.form, [pair("speed-ratio", &pct.to_string())]);
+    }
+    let sent = mock.log().len();
+    assert_eq!(
+        held_back(rws.set_speed_ratio(101)),
+        "Not sent: 101 is not a speed ratio. The speed ratio is a whole number from 0 to 100."
+    );
+    assert_eq!(mock.log().len(), sent);
+
+    // "Only supported in auto mode." (the answer is the mock's choice,
+    // R15).
+    mock.set_panel("MANR", "motoron");
+    assert_eq!(
+        rws.set_speed_ratio(50).unwrap_err().to_string(),
+        "The controller refused to set the speed ratio to 50 % (HTTP 403): \
+         SYS_CTRL_E_MODE_REJECT (-1073445860): The operation is not allowed in current \
+         operation mode. For example, a remote user may not be allowed to perform the operation \
+         in manual mode. Controller says: the speed ratio can be set in automatic mode only \
+         (mock)"
+    );
+    assert_eq!(mock.speed_ratio(), 100);
+}
+
+/// `POST /rw/panel/ctrlstate?action=setctrlstate`: `ctrl-state` is
+/// `motoroff` or `motoron`.
+#[test]
+fn motors_on_off() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let set = "/rw/panel/ctrlstate?action=setctrlstate";
+    rws.set_motors(false).unwrap();
+    assert_eq!(rws.ctrl_state().unwrap(), CtrlState::MotorOff);
+    let sent = last_exchange(&mock, set);
+    assert_eq!(sent.status, Some(204));
+    assert_eq!(sent.form, [pair("ctrl-state", "motoroff")]);
+    rws.set_motors(true).unwrap();
+    assert_eq!(rws.ctrl_state().unwrap(), CtrlState::MotorOn);
+    assert_eq!(
+        last_exchange(&mock, set).form,
+        [pair("ctrl-state", "motoron")]
+    );
+}
+
+/// The manual names no mastership for resetpp, set-pp-routine and start
+/// (R2), so they go out without. When a controller answers "the user does
+/// not have required mastership", the client takes mastership of the
+/// program, sends the request once more, and gives the mastership back.
+///
+/// OpenStation mock choice: the refusal is the mock's (a fault made for
+/// this test); it shows the client's answer to it, nothing about a
+/// controller.
+#[test]
+fn retry_with_mastership_on_master_reject() {
+    let mock = mock_with(|o| o.run_ms = 5000);
+    let mut rws = rws(&mock);
+    load_station(&mut rws);
+    mock.inject(Fault::ExecutionNeedsMastership);
+
+    type Action = fn(&mut Rws) -> Result<(), RwsError>;
+    let actions: [(&str, Action); 3] = [
+        (RESET_PP, |rws| rws.reset_pp()),
+        (PP_ROUTINE, |rws| {
+            rws.pp_to_routine("T_ROB1", "Station", "main")
+        }),
+        (START, |rws| rws.start(Cycle::Once)),
+    ];
+    for (target, action) in actions {
+        let from = mock.log().len();
+        action(&mut rws).unwrap();
+        assert_eq!(
+            log_from(&mock, from),
+            [
+                format!("POST {target} 403"),
+                TAKE_RAPID.to_string(),
+                format!("POST {target} 204"),
+                GIVE_RAPID.to_string(),
+            ],
+            "{target}"
+        );
+        assert!(!mock.mastership_held("rapid"), "{target}");
+    }
+    assert!(mock.is_running(), "the start did not start");
+    rws.stop(StopMode::Stop).unwrap();
+
+    // The request worked the second time and the controller refuses to
+    // take the mastership back: the request's own result is reported.
+    // (The refused release is a fault of the mock made for this.)
+    mock.inject(Fault::RefuseRelease);
+    let from = mock.log().len();
+    rws.reset_pp().unwrap();
+    assert_eq!(
+        log_from(&mock, from),
+        [
+            format!("POST {RESET_PP} 403"),
+            TAKE_RAPID.to_string(),
+            format!("POST {RESET_PP} 204"),
+            KEPT_RAPID.to_string(),
+        ]
+    );
+    assert!(mock.mastership_held("rapid"));
+    // Without the fault the mock takes it back, and the rest starts from
+    // a client that holds nothing.
+    mock.clear_faults();
+    rws.mastership(Domain::Rapid).unwrap().release().unwrap();
+    assert!(!mock.mastership_held("rapid"));
+    mock.inject(Fault::ExecutionNeedsMastership);
+
+    // Someone else holds the mastership: that refusal is the message, and
+    // the request is not sent a second time.
+    mock.inject(Fault::MastershipHeld);
+    let from = mock.log().len();
+    assert_eq!(
+        rws.reset_pp().unwrap_err().to_string(),
+        "The controller refused the mastership request (HTTP 403): SYS_CTRL_E_RESOURCE_HELD \
+         (-1073445862): Requested resource is held by someone else. Controller says: mastership \
+         is held by another client (mock)"
+    );
+    assert_eq!(
+        log_from(&mock, from),
+        [
+            "POST /rw/rapid/execution?action=resetpp 403",
+            "POST /rw/mastership/rapid?action=request 403"
+        ]
+    );
+
+    // A refusal for another reason (the wrong mode) is not answered with
+    // mastership: one request, and its own message.
+    mock.clear_faults();
+    mock.set_panel("MANR", "motoron");
+    let from = mock.log().len();
+    let error = rws.pp_to_routine("T_ROB1", "Station", "main").unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RwsError::Controller {
+                status: 403,
+                code: Some(MODE_REJECT),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(log_from(&mock, from), [format!("POST {PP_ROUTINE} 403")]);
+}
+
+// ---- Signals, event log, motion ----------------------------------------------------------------
+
+/// `GET /rw/iosystem/signals` in pages: `start` and `limit`, and the
+/// `rel="next"` link followed until the list ends.
+#[test]
+fn signals_paged_rel_next() {
+    let mock = mock();
+    for n in 0..450 {
+        mock.add_signal("Virtual1", "Board2", &format!("sig{n:03}"), "DI", "0");
+    }
+    let mut rws = rws(&mock);
+
+    let page = rws.signals(0, 3).unwrap();
+    assert_eq!(
+        page.signals
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Virtual1/Board1/do1",
+            "Virtual1/Board1/di1",
+            "Virtual1/Board2/sig000"
+        ]
+    );
+    assert_eq!(page.next, Some(PageRef { start: 3, limit: 3 }));
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/iosystem/signals?start=0&limit=3 200")
+    );
+    let second = rws.signals(3, 3).unwrap();
+    assert_eq!(second.signals[0].name, "sig001");
+    assert_eq!(second.next, Some(PageRef { start: 6, limit: 3 }));
+    let last = rws.signals(450, 200).unwrap();
+    assert_eq!(last.signals.len(), 2);
+    assert_eq!(last.next, None);
+
+    // The whole list: the first page as the controller cuts it (200 on
+    // the mock), then each next link.
+    let from = mock.log().len();
+    let all = rws.all_signals().unwrap();
+    assert_eq!(all.len(), 452);
+    assert_eq!(
+        all[0],
+        Signal {
+            path: "Virtual1/Board1/do1".to_string(),
+            name: "do1".to_string(),
+            kind: SignalKind::Do,
+            lvalue: "0".to_string(),
+            lstate: Some("not simulated".to_string()),
+            pvalue: None,
+            quality: None,
+        }
+    );
+    assert_eq!(all[1].kind, SignalKind::Di);
+    assert_eq!(all[451].name, "sig449");
+    let names: std::collections::BTreeSet<&str> = all.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(names.len(), 452, "a signal came twice");
+    assert_eq!(
+        log_from(&mock, from),
+        [
+            "GET /rw/iosystem/signals 200",
+            "GET /rw/iosystem/signals?start=200&limit=200 200",
+            "GET /rw/iosystem/signals?start=400&limit=200 200"
+        ]
+    );
+
+    let sent = mock.log().len();
+    assert_eq!(
+        held_back(rws.signals(0, 0)),
+        "Not sent: a page of the signal list has at least one signal."
+    );
+    assert_eq!(mock.log().len(), sent);
+}
+
+/// `POST /rw/iosystem/signals/{network}/{device}/{signal}?action=set`
+/// with `lvalue` and nothing else, and `GET` of the same signal.
+#[test]
+fn set_signal_lvalue() {
+    let mock = mock();
+    mock.add_signal("Virtual1", "Board1", "ao1", "AO", "0");
+    let mut rws = rws(&mock);
+    let do1 = SignalPath::parse("Virtual1/Board1/do1").unwrap();
+    rws.set_signal(&do1, "1").unwrap();
+    assert_eq!(mock.signal("Virtual1/Board1/do1").as_deref(), Some("1"));
+    let sent = last_exchange(&mock, "/rw/iosystem/signals/Virtual1/Board1/do1?action=set");
+    assert_eq!(sent.status, Some(204));
+    assert_eq!(sent.form, [pair("lvalue", "1")]);
+    assert_eq!(
+        rws.signal(&do1).unwrap(),
+        Signal {
+            path: "Virtual1/Board1/do1".to_string(),
+            name: "do1".to_string(),
+            kind: SignalKind::Do,
+            lvalue: "1".to_string(),
+            lstate: Some("not simulated".to_string()),
+            pvalue: Some("1".to_string()),
+            quality: Some("1".to_string()),
+        }
+    );
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/iosystem/signals/Virtual1/Board1/do1 200")
+    );
+    let ao1 = SignalPath::new("Virtual1", "Board1", "ao1").unwrap();
+    rws.set_signal(&ao1, "2.5").unwrap();
+    assert_eq!(rws.signal(&ao1).unwrap().lvalue, "2.5");
+    assert_eq!(rws.signal(&ao1).unwrap().kind, SignalKind::Ao);
+
+    // What is not a number is not sent.
+    let before = mock.log().len();
+    for bad in ["", "on", "1 ", "1&mode=pulse", "NaN", "0x1"] {
+        let text = held_back(rws.set_signal(&do1, bad));
+        assert!(text.contains("is not a signal value."), "{bad:?}: {text}");
+    }
+    assert_eq!(mock.log().len(), before);
+    // A number the signal cannot take, and a signal that does not exist,
+    // are the controller's refusals ("a request of a non-existing
+    // IO-signal will return the HTTP error 400").
+    assert_eq!(
+        rws.set_signal(&do1, "2").unwrap_err().to_string(),
+        "The controller refused to set signal Virtual1/Board1/do1 to 2 (HTTP 400): \
+         SYS_CTRL_E_INVALIDARG (-1073445879): An argument specified by the client is not valid \
+         for this type of operation. Controller says: 2 is not a value of signal \
+         Virtual1/Board1/do1 (mock)"
+    );
+    let nowhere = SignalPath::parse("Virtual1/Board1/nope").unwrap();
+    assert_eq!(
+        rws.signal(&nowhere).unwrap_err().to_string(),
+        "The controller refused to read signal Virtual1/Board1/nope (HTTP 400): \
+         SYS_CTRL_E_INVALIDARG (-1073445879): An argument specified by the client is not valid \
+         for this type of operation. Controller says: no signal Virtual1/Board1/nope (mock)"
+    );
+}
+
+/// `GET /rw/elog/{domain}`: the messages oldest first, only the newer
+/// ones with `since`, and the texts with a language.
+#[test]
+fn elog_since() {
+    let mock = mock();
+    let row = |msgtype: u8, code: u32, title: &str| ElogRow {
+        msgtype,
+        code,
+        src_name: "MC0".to_string(),
+        tstamp: format!("2026-01-01 T 10:00:0{msgtype}"),
+        title: title.to_string(),
+        desc: format!("{title}, described"),
+    };
+    mock.push_elog(0, row(1, 10010, "Motors off"));
+    mock.push_elog(0, row(2, 10011, "Motors on"));
+    mock.push_elog(0, row(3, 10125, "Program stopped"));
+    mock.push_elog(1, row(1, 20000, "Another domain"));
+    let mut rws = rws(&mock);
+
+    // The mock lists the newest first, as the manual's example does; the
+    // client hands them back in the order they happened.
+    let all = rws.elog(0, None, None).unwrap();
+    assert_eq!(all.iter().map(|m| m.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(
+        all.iter().map(|m| m.kind.clone()).collect::<Vec<_>>(),
+        [ElogKind::StateChange, ElogKind::Warning, ElogKind::Error]
+    );
+    assert_eq!(all[2].code, Some(10125));
+    assert_eq!(all[2].src_name.as_deref(), Some("MC0"));
+    assert_eq!(all[2].tstamp.as_deref(), Some("2026-01-01 T 10:00:03"));
+    // "only when lang parameter is provided".
+    assert_eq!(all[2].title, None);
+    assert_eq!(all[2].desc, None);
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/elog/0 200")
+    );
+
+    let newer = rws.elog(0, Some(2), Some("en")).unwrap();
+    assert_eq!(newer.len(), 1);
+    assert_eq!(newer[0].seq, 3);
+    assert_eq!(newer[0].title.as_deref(), Some("Program stopped"));
+    assert_eq!(newer[0].desc.as_deref(), Some("Program stopped, described"));
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/elog/0?lang=en&elogseqnum=2 200")
+    );
+    assert!(rws.elog(0, Some(3), None).unwrap().is_empty());
+    let other = rws.elog(1, None, None).unwrap();
+    assert_eq!(
+        other.iter().map(|m| m.code).collect::<Vec<_>>(),
+        [Some(20000)]
+    );
+    assert!(rws.elog(7, None, None).unwrap().is_empty());
+
+    let sent = mock.log().len();
+    for bad in ["", "e", "en&x=1", "e n", "english-language"] {
+        let text = held_back(rws.elog(0, None, Some(bad)));
+        assert!(
+            text.contains("is not a language of the event log."),
+            "{text}"
+        );
+    }
+    assert_eq!(mock.log().len(), sent);
+}
+
+/// `GET /rw/motionsystem/mechunits/{mechunit}/jointtarget`: the six robot
+/// axes.
+#[test]
+fn joints() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    assert_eq!(rws.joints("ROB_1").unwrap(), [0.0; 6]);
+    let pose = [10.5, -20.25, 30.0, 0.0, 45.125, -90.0];
+    mock.set_joints(pose);
+    assert_eq!(rws.joints("ROB_1").unwrap(), pose);
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/motionsystem/mechunits/ROB_1/jointtarget 200")
+    );
+    let sent = mock.log().len();
+    let text = held_back(rws.joints("ROB 1/../x"));
+    assert!(text.contains("is not a mechanical unit name."), "{text}");
+    assert_eq!(mock.log().len(), sent);
+}
+
+/// `GET /rw/motionsystem/mechunits/{mechunit}/baseframe`: `x y z q1 q2 q3
+/// q4`.
+#[test]
+fn base_frame() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    assert_eq!(
+        rws.base_frame("ROB_1").unwrap(),
+        BaseFrame {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            q1: 1.0,
+            q2: 0.0,
+            q3: 0.0,
+            q4: 0.0,
+        }
+    );
+    mock.set_base_frame([1250.0, -300.5, 12.25, 0.5, 0.5, -0.5, 0.5]);
+    assert_eq!(
+        rws.base_frame("ROB_1").unwrap(),
+        BaseFrame {
+            x: 1250.0,
+            y: -300.5,
+            z: 12.25,
+            q1: 0.5,
+            q2: 0.5,
+            q3: -0.5,
+            q4: 0.5,
+        }
+    );
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /rw/motionsystem/mechunits/ROB_1/baseframe 200")
+    );
+    held_back(rws.base_frame(""));
+}
+
+// ---- Subscriptions ------------------------------------------------------------------------------
+
+/// `POST /subscription` and `DELETE /subscription/{group}`: the body as
+/// the manual writes it, the group, the path of the WebSocket, and the
+/// values at the time. The WebSocket opens with the session's cookies and
+/// carries events the client's decoder reads.
+#[test]
+fn subscribe_and_unsubscribe() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let medium = |resource: &str| (resource.to_string(), Priority::Medium);
+    let resources = vec![
+        medium("/rw/rapid/execution;ctrlexecstate"),
+        medium("/rw/panel/ctrlstate"),
+        medium("/rw/panel/opmode"),
+        medium("/rw/panel/speedratio"),
+        medium("/rw/rapid/tasks/T_ROB1/pcp;programpointerchange"),
+        (
+            "/rw/iosystem/signals/Virtual1/Board1/do1;state".to_string(),
+            Priority::High,
+        ),
+    ];
+    let subscription = rws.subscribe(&resources).unwrap();
+    assert_eq!(subscription.group, "1");
+    // The mock's Location is ws://127.0.0.1:<port>/poll/1; only its path
+    // is kept.
+    assert_eq!(subscription.ws_path, "/poll/1");
+    // The pointer is not among the first values: it is not set.
+    assert_eq!(
+        subscription.initial,
+        [
+            EventKind::Exec(ExecState::Stopped),
+            EventKind::Ctrl(CtrlState::MotorOn),
+            EventKind::OpMode(OpMode::Auto),
+            EventKind::Speed(100),
+            EventKind::Signal {
+                path: "Virtual1/Board1/do1".to_string(),
+                lvalue: "0".to_string(),
+            },
+        ]
+    );
+    let sent = last_exchange(&mock, "/subscription");
+    assert_eq!(sent.status, Some(201));
+    assert_eq!(
+        sent.form[..6],
+        [
+            pair("resources", "1"),
+            pair("1", "/rw/rapid/execution;ctrlexecstate"),
+            pair("1-p", "1"),
+            pair("resources", "2"),
+            pair("2", "/rw/panel/ctrlstate"),
+            pair("2-p", "1"),
+        ]
+    );
+    assert_eq!(
+        sent.form[15..],
+        [
+            pair("resources", "6"),
+            pair("6", "/rw/iosystem/signals/Virtual1/Board1/do1;state"),
+            pair("6-p", "2"),
+        ]
+    );
+
+    let cookies = rws.session().cookies().header().unwrap();
+    let location = format!("ws://{}{}", mock.addr(), subscription.ws_path);
+    let mut ws = Ws::open(&mock, &location, &cookies);
+    let next_events = |ws: &mut Ws| match ws.next(WAIT) {
+        Got::Text(text) => decode_events(text.as_bytes()).unwrap(),
+        other => panic!("no event came: {other:?}"),
+    };
+    // "On subscription an empty initial event will be generated": it is
+    // no event for OpenStation.
+    assert!(next_events(&mut ws).is_empty());
+    rws.set_speed_ratio(40).unwrap();
+    assert_eq!(next_events(&mut ws), [EventKind::Speed(40)]);
+    mock.set_panel("MANR", "motoroff");
+    assert_eq!(next_events(&mut ws), [EventKind::OpMode(OpMode::ManR)]);
+    assert_eq!(next_events(&mut ws), [EventKind::Ctrl(CtrlState::MotorOff)]);
+
+    rws.unsubscribe(&subscription.group).unwrap();
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("DELETE /subscription/1 200")
+    );
+    assert_eq!(ws.next(WAIT), Got::Close(1000));
+    assert_eq!(
+        rws.unsubscribe("1").unwrap_err().to_string(),
+        "The controller refused to end the subscription (HTTP 404). Controller says: no \
+         subscription group 1 (mock)"
+    );
+
+    // A high priority where the manual allows none is the controller's
+    // refusal.
+    assert_eq!(
+        rws.subscribe(&[("/rw/panel/opmode".to_string(), Priority::High)])
+            .unwrap_err()
+            .to_string(),
+        "The controller refused the subscription to its events (HTTP 400): \
+         SYS_CTRL_E_INVALIDARG (-1073445879): An argument specified by the client is not valid \
+         for this type of operation. Controller says: /rw/panel/opmode takes priority 0 or 1 \
+         only (mock)"
+    );
+    // What is not sent: no resource, more than 64 of high priority, a
+    // resource that is no path, a group id that is none.
+    let before = mock.log().len();
+    held_back(rws.subscribe(&[]));
+    let many: Vec<(String, Priority)> = (0..65)
+        .map(|n| {
+            (
+                format!("/rw/iosystem/signals/V/B/s{n};state"),
+                Priority::High,
+            )
+        })
+        .collect();
+    assert_eq!(
+        held_back(rws.subscribe(&many)),
+        "Not sent: 65 resources of high priority are more than the 64 Robot Web Services takes \
+         in one subscription."
+    );
+    held_back(rws.subscribe(&[("rw/panel/opmode".to_string(), Priority::Low)]));
+    held_back(rws.subscribe(&[("/rw/panel/op mode".to_string(), Priority::Low)]));
+    held_back(rws.unsubscribe("1/../2"));
+    held_back(rws.unsubscribe(""));
+    assert_eq!(mock.log().len(), before);
+}
+
+/// The manual's page of the program pointer event calls its class
+/// `rap-pp-ev` in the example and `rap-pcp-ev` in its list of resources:
+/// both are read. The mock's own event, over a WebSocket, reads the same.
+#[test]
+fn pp_event_both_class_names() {
+    let event = |class: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><html \
+             xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Event</title><base \
+             href=\"http://localhost/\"/></head><body><div class=\"state\"><a \
+             href=\"subscription/4\" rel=\"group\"/><ul><li class=\"{class}\" title=\"pp\"><a \
+             href=\"/rw/rapid/tasks/T_ROB1/pcp;programpointerchange\" rel=\"self\"/><span \
+             class=\"module-name\">MainModule</span><span \
+             class=\"routine-name\">routine1</span><span class=\"BegPosLine\">3</span><span \
+             class=\"BegPosCol\">3</span><span class=\"EndPosLine\">3</span><span \
+             class=\"EndPosCol\">122</span></li></ul></div></body></html>"
+        )
+    };
+    let want = EventKind::ProgramPointer(Pointer {
+        module: "MainModule".to_string(),
+        routine: "routine1".to_string(),
+        begin: place(3, 3),
+        end: place(3, 122),
+    });
+    for class in ["rap-pp-ev", "rap-pcp-ev"] {
+        assert_eq!(
+            decode_events(event(class).as_bytes()).unwrap(),
+            std::slice::from_ref(&want),
+            "{class}"
+        );
+    }
+    // Another class is not a pointer event.
+    assert!(
+        decode_events(event("rap-pointer-ev").as_bytes())
+            .unwrap()
+            .is_empty()
+    );
+
+    let mock = mock();
+    let mut rws = rws(&mock);
+    load_station(&mut rws);
+    let subscription = rws
+        .subscribe(&[(
+            "/rw/rapid/tasks/T_ROB1/pcp;programpointerchange".to_string(),
+            Priority::Medium,
+        )])
+        .unwrap();
+    assert!(subscription.initial.is_empty());
+    let cookies = rws.session().cookies().header().unwrap();
+    let location = format!("ws://{}{}", mock.addr(), subscription.ws_path);
+    let mut ws = Ws::open(&mock, &location, &cookies);
+    rws.reset_pp().unwrap();
+    let mut seen = Vec::new();
+    while seen.is_empty() {
+        match ws.next(WAIT) {
+            Got::Text(text) => seen = decode_events(text.as_bytes()).unwrap(),
+            other => panic!("no pointer event came: {other:?}"),
+        }
+    }
+    assert_eq!(
+        seen,
+        [EventKind::ProgramPointer(Pointer {
+            module: "Station".to_string(),
+            routine: "main".to_string(),
+            begin: place(3, 5),
+            end: place(3, 34),
+        })]
+    );
+}
+
+// ---- The session ---------------------------------------------------------------------------------
+
+/// `GET /logout`: the session is gone from the controller.
+#[test]
+fn logout_ends_session() {
+    let mock = mock();
+    let rws = rws(&mock);
+    assert_eq!(mock.sessions(), 1);
+    rws.logout().unwrap();
+    assert_eq!(
+        mock.log().last().map(String::as_str),
+        Some("GET /logout 204")
+    );
+    assert_eq!(mock.sessions(), 0);
+}
+
+/// A 503 in a running session: the cookies are dropped, the client signs
+/// in again, once, and the request is repeated (R19). A second 503 is "no
+/// free session", and it is not tried a third time.
+///
+/// OpenStation mock choice: 503 for the cookies of a session the mock has
+/// ended is the mock's answer; it shows the client's handling of a 503,
+/// nothing about a controller.
+#[test]
+fn relogin_once_on_503_then_session_limit() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    mock.end_sessions();
+    assert_eq!(mock.sessions(), 0);
+
+    let from = mock.log().len();
+    assert_eq!(rws.execution().unwrap().state, ExecState::Stopped);
+    assert_eq!(
+        log_from(&mock, from),
+        [
+            "GET /rw/rapid/execution 503",
+            "GET /rw/rapid/execution 401",
+            "GET /rw/rapid/execution 200"
+        ]
+    );
+    assert_eq!(mock.sessions(), 1);
+    // The new session carries on by its cookies alone.
+    let from = mock.log().len();
+    rws.execution().unwrap();
+    assert_eq!(log_from(&mock, from), ["GET /rw/rapid/execution 200"]);
+
+    mock.inject(Fault::SessionsFull);
+    let from = mock.log().len();
+    let error = rws.execution().unwrap_err();
+    assert_eq!(
+        error,
+        RwsError::SessionLimit {
+            addr: address(&mock)
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "The controller has no free Robot Web Services session (HTTP 503). Close other RWS \
+         clients or wait 5 minutes for idle sessions to end."
+    );
+    assert_eq!(
+        log_from(&mock, from),
+        ["GET /rw/rapid/execution 503", "GET /rw/rapid/execution 503"]
+    );
+    // When the controller has room again, the next request signs in by
+    // itself.
+    mock.clear_faults();
+    assert_eq!(rws.execution().unwrap().state, ExecState::Stopped);
+}
+
+/// A return code that is not in OpenStation's table is asked for at `GET
+/// /rw/retcode?code=`, once, and its description goes into the message.
+///
+/// The shape of that answer is OpenStation's guess (the manual prints
+/// none), and the mock answers in the guessed shape: this shows that the
+/// client asks once and keeps the answer, nothing about a controller.
+#[test]
+fn retcode_lookup_for_unknown_code() {
+    const ODD: i64 = -1_073_436_000;
+    const ODDER: i64 = -1_073_436_001;
+    let mock = mock();
+    mock.add_retcode(
+        ODD,
+        "SYS_CTRL_E_MOCK_ONLY",
+        "The module file could not be opened (mock).",
+    );
+    let mut rws = rws(&mock);
+    rws.upload(&station_file(), STATION.as_bytes()).unwrap();
+    let mut guard = rws.mastership(Domain::Rapid).unwrap();
+    let refuse = |code: i64| {
+        mock.clear_faults();
+        mock.inject(Fault::RefuseLoad {
+            code,
+            msg: "rapid load: refused (mock)".to_string(),
+        });
+    };
+    let refused_load = "POST /rw/rapid/tasks/T_ROB1?action=loadmod 400";
+
+    refuse(ODD);
+    let from = mock.log().len();
+    let error = guard
+        .load_module("T_ROB1", "$HOME/Station.mod", true)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The controller refused to load module Station into T_ROB1: code -1073436000: The \
+         module file could not be opened (mock). Controller says: rapid load: refused (mock)"
+    );
+    assert_eq!(
+        log_from(&mock, from),
+        [refused_load, "GET /rw/retcode?code=-1073436000 200"]
+    );
+    // The same code again: the description is remembered, not asked for.
+    let from = mock.log().len();
+    let again = guard
+        .load_module("T_ROB1", "$HOME/Station.mod", true)
+        .unwrap_err();
+    assert_eq!(again, error);
+    assert_eq!(log_from(&mock, from), [refused_load]);
+
+    // A code of the built-in table is never asked for.
+    refuse(RAPID_SYNTAX_ERROR);
+    let from = mock.log().len();
+    guard
+        .load_module("T_ROB1", "$HOME/Station.mod", true)
+        .unwrap_err();
+    assert_eq!(log_from(&mock, from), [refused_load]);
+
+    // A code the controller cannot describe either: the message goes
+    // without, and that too is asked only once.
+    refuse(ODDER);
+    let from = mock.log().len();
+    let bare = guard
+        .load_module("T_ROB1", "$HOME/Station.mod", true)
+        .unwrap_err();
+    assert_eq!(
+        bare.to_string(),
+        "The controller refused to load module Station into T_ROB1: code -1073436001. \
+         Controller says: rapid load: refused (mock)"
+    );
+    assert_eq!(
+        log_from(&mock, from),
+        [refused_load, "GET /rw/retcode?code=-1073436001 400"]
+    );
+    let from = mock.log().len();
+    guard
+        .load_module("T_ROB1", "$HOME/Station.mod", true)
+        .unwrap_err();
+    assert_eq!(log_from(&mock, from), [refused_load]);
+}
+
+/// A load that the controller answers 204 and does not do (R17): the
+/// module list is looked at afterwards, and a module that is not there is
+/// reported. The name is compared without regard to case.
+///
+/// OpenStation mock choice: the lost load is a fault of the mock made for
+/// this test.
+#[test]
+fn load_verifies_module_listed() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let file = station_file();
+    mock.inject(Fault::LoadDropsModule);
+    let from = mock.log().len();
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Unexpected answer from the controller: it took module Station for task T_ROB1 without \
+         an error, but its module list does not show Station afterwards. Look at the \
+         controller's event log for what went wrong with the module."
+    );
+    assert_eq!(
+        log_from(&mock, from)[3..],
+        [
+            TAKE_RAPID,
+            "POST /rw/rapid/tasks/T_ROB1?action=loadmod 204",
+            GIVE_RAPID,
+            "GET /rw/rapid/modules?task=T_ROB1 200"
+        ]
+    );
+    assert!(!mock.mastership_held("rapid"));
+
+    mock.clear_faults();
+    // The module is `Station` in the file and in the list.
+    let shouted = ModuleLoad {
+        module: "STATION",
+        ..station_load(&file)
+    };
+    rws.upload_and_load(&shouted, &never()).unwrap();
+    assert_eq!(mock.loaded("T_ROB1"), ["Station"]);
+    // A name the file does not hold is not in the list either.
+    let misnamed = ModuleLoad {
+        module: "Elsewhere",
+        ..station_load(&file)
+    };
+    let error = rws.upload_and_load(&misnamed, &never()).unwrap_err();
+    assert!(
+        matches!(&error, RwsError::Protocol(text) if text.contains("does not show Elsewhere")),
+        "{error:?}"
+    );
+}
+
+/// A refused load, or a refused unload before it, gives the mastership
+/// back: the release is the last request, and nothing stays locked. And
+/// the other way round: a release the controller refuses changes nothing
+/// about what is reported of the load.
+#[test]
+fn mastership_released_on_load_error() {
+    let mock = mock_with(|o| o.run_ms = 5000);
+    let mut rws = rws(&mock);
+    let file = station_file();
+    mock.inject(Fault::RefuseLoad {
+        code: RAPID_SYNTAX_ERROR,
+        msg: "rapid load: syntax error in module (mock)".to_string(),
+    });
+    let from = mock.log().len();
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert!(
+        matches!(error, RwsError::Controller { status: 400, .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        log_from(&mock, from),
+        [
+            "GET /rw/rapid/execution 200",
+            "PUT /fileservice/$home/Station.mod 201",
+            "GET /rw/panel/opmode 200",
+            TAKE_RAPID,
+            "POST /rw/rapid/tasks/T_ROB1?action=loadmod 400",
+            GIVE_RAPID,
+        ]
+    );
+    assert!(!mock.mastership_held("rapid"));
+    assert!(mock.loaded("T_ROB1").is_empty());
+
+    // An unload that fails stops the walk before the load, and releases.
+    mock.clear_faults();
+    let unload = ["Missing".to_string()];
+    let with_unload = ModuleLoad {
+        unload: &unload,
+        ..station_load(&file)
+    };
+    let from = mock.log().len();
+    let error = rws.upload_and_load(&with_unload, &never()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The controller refused to unload module Missing from task T_ROB1 (HTTP 404). \
+         Controller says: no module Missing is loaded (mock)"
+    );
+    assert_eq!(
+        log_from(&mock, from)[3..],
+        [
+            TAKE_RAPID,
+            "POST /rw/rapid/tasks/T_ROB1?action=unloadmod 404",
+            GIVE_RAPID
+        ]
+    );
+    assert!(!mock.mastership_held("rapid"));
+
+    // With the module to unload in place, the same call unloads, loads
+    // and releases.
+    load_station(&mut rws);
+    let unload = ["Station".to_string()];
+    let swap = ModuleLoad {
+        unload: &unload,
+        replace: false,
+        ..station_load(&file)
+    };
+    let from = mock.log().len();
+    rws.upload_and_load(&swap, &never()).unwrap();
+    assert_eq!(
+        log_from(&mock, from)[3..],
+        [
+            TAKE_RAPID,
+            "POST /rw/rapid/tasks/T_ROB1?action=unloadmod 204",
+            "POST /rw/rapid/tasks/T_ROB1?action=loadmod 204",
+            GIVE_RAPID,
+            "GET /rw/rapid/modules?task=T_ROB1 200"
+        ]
+    );
+    assert_eq!(mock.loaded("T_ROB1"), ["Station"]);
+
+    // `replace` goes out as the caller gives it. Without it, and without
+    // unloading first, a module that is loaded is the controller's to
+    // refuse, and the mastership is given back all the same.
+    let keep = ModuleLoad {
+        replace: false,
+        ..station_load(&file)
+    };
+    let from = mock.log().len();
+    let error = rws.upload_and_load(&keep, &never()).unwrap_err();
+    assert_eq!(last_exchange(&mock, LOAD).field("replace"), Some("false"));
+    assert_eq!(
+        error.to_string(),
+        "The controller refused to load module Station into T_ROB1: SYS_CTRL_E_INVALIDARG \
+         (-1073445879): An argument specified by the client is not valid for this type of \
+         operation. Controller says: rapid load: module Station is already loaded and replace is \
+         not true (mock)"
+    );
+    assert_eq!(
+        log_from(&mock, from)[3..],
+        [
+            TAKE_RAPID,
+            "POST /rw/rapid/tasks/T_ROB1?action=loadmod 400",
+            GIVE_RAPID
+        ]
+    );
+    rws.upload_and_load(&station_load(&file), &never()).unwrap();
+    assert_eq!(last_exchange(&mock, LOAD).field("replace"), Some("true"));
+
+    // A controller that refuses to take the mastership back after a load
+    // that worked: the module is loaded and listed, and that is what is
+    // reported. An error here would make a caller send the module again.
+    //
+    // OpenStation mock choice: the refused release is a fault of the mock
+    // made for this test.
+    mock.inject(Fault::RefuseRelease);
+    let from = mock.log().len();
+    rws.upload_and_load(&station_load(&file), &never()).unwrap();
+    assert_eq!(
+        log_from(&mock, from)[3..],
+        [
+            TAKE_RAPID,
+            "POST /rw/rapid/tasks/T_ROB1?action=loadmod 204",
+            KEPT_RAPID,
+            "GET /rw/rapid/modules?task=T_ROB1 200"
+        ]
+    );
+    assert_eq!(mock.loaded("T_ROB1"), ["Station"]);
+    assert!(mock.mastership_held("rapid"));
+    // A load that is refused keeps its own error, not the release's.
+    mock.inject(Fault::RefuseLoad {
+        code: RAPID_SYNTAX_ERROR,
+        msg: "rapid load: syntax error in module (mock)".to_string(),
+    });
+    let from = mock.log().len();
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RwsError::Controller {
+                status: 400,
+                code: Some(RAPID_SYNTAX_ERROR),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        log_from(&mock, from)[3..],
+        [
+            TAKE_RAPID,
+            "POST /rw/rapid/tasks/T_ROB1?action=loadmod 400",
+            KEPT_RAPID
+        ]
+    );
+    // Once the mock takes it back again, the next load leaves nothing
+    // held. (That a second request by the holder is accepted is the
+    // mock's behaviour.)
+    mock.clear_faults();
+    load_station(&mut rws);
+    assert!(!mock.mastership_held("rapid"));
+
+    // While a program runs, nothing is sent to the controller's files.
+    rws.reset_pp().unwrap();
+    rws.start(Cycle::Forever).unwrap();
+    let from = mock.log().len();
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Refused: a program is running on the controller. Stop it first, then try again."
+    );
+    assert_eq!(log_from(&mock, from), ["GET /rw/rapid/execution 200"]);
+    rws.stop(StopMode::Stop).unwrap();
+}
+
+// ---- Failures, each with the message a person gets ------------------------------------------------
+
+/// A wrong password: tried once, not in a loop, and the message says what
+/// to check. No session is left on the controller.
+#[test]
+fn bad_password_message() {
+    let mock = mock();
+    let wrong = Config::new(address(&mock), USER, Secret::new("planted-wrong-password"));
+    let error = try_connect(&mock, wrong).unwrap_err();
+    assert_eq!(
+        error,
+        RwsError::Auth {
+            addr: address(&mock)
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "The controller at 127.0.0.1:{} refused the user name or password (HTTP 401). Check \
+             the user and password in the controller's user list (UAS) and connect again.",
+            mock.port()
+        )
+    );
+    assert_eq!(
+        mock.log(),
+        ["GET /ctrl/identity 401", "GET /ctrl/identity 401"]
+    );
+    assert_eq!(mock.sessions(), 0);
+    assert!(!format!("{error:?} {error}").contains("planted-wrong-password"));
+
+    // The right password, and a controller that takes none.
+    mock.inject(Fault::BadPassword);
+    assert_eq!(
+        try_connect(&mock, config(&mock)).unwrap_err(),
+        RwsError::Auth {
+            addr: address(&mock)
+        }
+    );
+    assert_eq!(mock.log().len(), 4);
+    // An unknown user is the same refusal.
+    mock.clear_faults();
+    let stranger = Config::new(address(&mock), "Nobody", Secret::new(PASSWORD));
+    assert!(matches!(
+        try_connect(&mock, stranger),
+        Err(RwsError::Auth { .. })
+    ));
+}
+
+/// A controller that takes a request and says nothing: the wait ends
+/// after the client's own time (300 ms here), and the message names the
+/// time and what was being done. A connect that fails this way leaves no
+/// session behind.
+#[test]
+fn silent_controller_times_out_message() {
+    let quick = Duration::from_millis(300);
+    let mock = mock();
+    mock.inject(Fault::Silent {
+        path_prefix: "/rw/system".to_string(),
+    });
+    let started = Instant::now();
+    let error = try_connect(&mock, config(&mock).with_timeout(quick)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "The controller at 127.0.0.1:{} did not answer within 300 ms while reading the \
+             RobotWare version. Check the address, the cable and that the controller is on, \
+             then try again.",
+            mock.port()
+        )
+    );
+    assert!(started.elapsed() >= quick, "gave up early");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "waited {:?}",
+        started.elapsed()
+    );
+    let log = mock.log();
+    assert_eq!(
+        log[2..],
+        ["GET /rw/system no answer", "GET /logout 204"],
+        "{log:?}"
+    );
+    assert_eq!(mock.sessions(), 0);
+
+    // The same inside a running session, which goes on afterwards.
+    mock.clear_faults();
+    let (mut rws, _) = try_connect(&mock, config(&mock).with_timeout(quick)).unwrap();
+    assert_eq!(rws.timeout(), quick);
+    mock.inject(Fault::Silent {
+        path_prefix: "/rw/rapid/execution".to_string(),
+    });
+    let error = rws.execution().unwrap_err();
+    assert_eq!(
+        error,
+        RwsError::Timeout {
+            addr: address(&mock),
+            doing: "reading the execution state",
+            after: quick,
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "The controller at 127.0.0.1:{} did not answer within 300 ms while reading the \
+             execution state. Check the address, the cable and that the controller is on, then \
+             try again.",
+            mock.port()
+        )
+    );
+    mock.clear_faults();
+    assert_eq!(rws.ctrl_state().unwrap(), CtrlState::MotorOn);
+    assert_eq!(rws.execution().unwrap().state, ExecState::Stopped);
+}
+
+/// A refused upload: the message names the file and carries the
+/// controller's own text. In the whole flow nothing follows the refusal.
+#[test]
+fn refused_upload_message_has_controller_text() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let file = station_file();
+    mock.inject(Fault::RefuseUpload {
+        status: 403,
+        code: INVALIDARG,
+        msg: "fileservice: write failed (mock)".to_string(),
+    });
+    let want = "The controller refused the file Station.mod (HTTP 403, SYS_CTRL_E_INVALIDARG \
+                (-1073445879)). Controller says: fileservice: write failed (mock)";
+    assert_eq!(
+        rws.upload(&file, STATION.as_bytes())
+            .unwrap_err()
+            .to_string(),
+        want
+    );
+    assert!(mock.files().is_empty());
+
+    let from = mock.log().len();
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert_eq!(error.to_string(), want);
+    assert_eq!(
+        log_from(&mock, from),
+        [
+            "GET /rw/rapid/execution 200",
+            "PUT /fileservice/$home/Station.mod 403"
+        ]
+    );
+}
+
+/// A refused load: the message has the module, the task, the return
+/// code's name and number, its description, and the controller's own
+/// text.
+#[test]
+fn refused_load_message_has_name_code_description_msg() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let file = station_file();
+    mock.inject(Fault::RefuseLoad {
+        code: RAPID_SYNTAX_ERROR,
+        msg: "rapid load: syntax error in module (mock)".to_string(),
+    });
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The controller refused to load module Station into T_ROB1: \
+         SYS_CTRL_E_RAPID_SYNTAX_ERROR (-1073442803): Operation not allowed due to syntax \
+         error(s). Controller says: rapid load: syntax error in module (mock)"
+    );
+    let RwsError::Controller {
+        status,
+        path,
+        doing,
+        code,
+        name,
+        description,
+        msg,
+    } = error
+    else {
+        panic!("not a controller refusal");
+    };
+    assert_eq!(status, 400);
+    assert_eq!(path, LOAD);
+    assert_eq!(
+        *doing,
+        Doing::LoadModule {
+            module: "Station".to_string(),
+            task: "T_ROB1".to_string(),
+        }
+    );
+    assert_eq!(code, Some(RAPID_SYNTAX_ERROR));
+    assert_eq!(name, Some("SYS_CTRL_E_RAPID_SYNTAX_ERROR"));
+    assert_eq!(
+        description.as_deref(),
+        Some("Operation not allowed due to syntax error(s).")
+    );
+    assert_eq!(
+        msg.as_deref(),
+        Some("rapid load: syntax error in module (mock)")
+    );
+}
+
+/// Mastership held by someone else: the controller's refusal with its
+/// code, in the request itself and in the load that needs it. The file is
+/// stored, and nothing is loaded.
+#[test]
+fn mastership_held_message() {
+    let mock = mock();
+    let mut rws = rws(&mock);
+    let file = station_file();
+    mock.inject(Fault::MastershipHeld);
+    let want = "The controller refused the mastership request (HTTP 403): \
+                SYS_CTRL_E_RESOURCE_HELD (-1073445862): Requested resource is held by someone \
+                else. Controller says: mastership is held by another client (mock)";
+    assert_eq!(rws.mastership(Domain::Rapid).unwrap_err().to_string(), want);
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert_eq!(error.to_string(), want);
+    assert!(mock.files().contains_key("$home/Station.mod"));
+    assert!(mock.loaded("T_ROB1").is_empty());
+    assert!(
+        !mock.log().iter().any(|line| line.contains("loadmod")),
+        "a load was sent without mastership"
+    );
+}
+
+/// No free session when connecting: said at once, without a second try.
+#[test]
+fn sessions_full_message() {
+    let mock = mock();
+    mock.inject(Fault::SessionsFull);
+    let error = try_connect(&mock, config(&mock)).unwrap_err();
+    assert_eq!(
+        error,
+        RwsError::SessionLimit {
+            addr: address(&mock)
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "The controller has no free Robot Web Services session (HTTP 503). Close other RWS \
+         clients or wait 5 minutes for idle sessions to end."
+    );
+    assert_eq!(mock.log(), ["GET /ctrl/identity 503"]);
+    assert_eq!(mock.sessions(), 0);
 }

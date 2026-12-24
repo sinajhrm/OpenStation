@@ -23,7 +23,8 @@
 //!
 //! [`Fault`] makes it fail on purpose: a wrong password, silence, a refused
 //! upload or load, mastership held elsewhere, no free session, a dropped
-//! WebSocket.
+//! WebSocket, a load that is accepted and lost, a start that asks for
+//! mastership.
 
 mod fixtures;
 mod frames;
@@ -219,6 +220,22 @@ pub enum Fault {
     /// A subscription's WebSocket is dropped, without a goodbye, right
     /// after the first event it carries.
     DropWebSocket,
+    /// Loading a module is answered 204 as if it had worked, and the
+    /// module is not kept: the task's module list does not show it
+    /// afterwards.
+    LoadDropsModule,
+    /// Starting the program and setting the program pointer (to `main` or
+    /// to a routine) are refused with 403 and `SYS_CTRL_E_MASTER_REJECT`
+    /// (-1073445859) unless the client holds mastership of the rapid
+    /// domain. The manual names no mastership for these requests; this
+    /// lets a client's answer to such a refusal be tested.
+    ExecutionNeedsMastership,
+    /// Giving mastership back is refused with 403 and
+    /// `SYS_CTRL_E_MODE_REJECT` (-1073445860), and the mastership stays
+    /// with the client that holds it. The manual lists 403 among the
+    /// errors of a release and not when it comes; this lets a client's
+    /// answer to a refused release be tested.
+    RefuseRelease,
 }
 
 /// One message of the mock's event log
@@ -320,7 +337,9 @@ impl Shared {
 /// client gets the cookies `-http-session-` and `ABBCX` and then, with
 /// those cookies:
 ///
-/// - `GET /ctrl/identity`, `GET /rw/system`;
+/// - `GET /ctrl/identity`, `GET /rw/system`, `GET /rw/retcode` and `GET
+///   /rw/retcode?code=` (the shape of that answer is OpenStation's guess:
+///   the manual prints none);
 /// - `GET /rw/panel/ctrlstate|opmode|speedratio`, `POST
 ///   /rw/panel/ctrlstate?action=setctrlstate`, `POST
 ///   /rw/panel/speedratio?action=setspeedratio`;
@@ -514,6 +533,26 @@ impl MockController {
     /// Sets the base frame the mock reports: `x y z q1 q2 q3 q4`.
     pub fn set_base_frame(&self, frame: [f64; 7]) {
         self.shared.state().set_base_frame(frame);
+    }
+
+    /// Ends every session at once, with the mastership, the subscriptions
+    /// and the remote access each held, as a controller removes a session
+    /// that was quiet for too long ("InactivityTimeout is 5 minutes ...
+    /// client session will be removed", manual, index).
+    ///
+    /// A request that still carries the cookies of an ended session is
+    /// answered 503 from then on. That answer is the mock's own choice:
+    /// the manual gives 503 for a request without its cookie and does not
+    /// say what the cookie of a removed session gets.
+    pub fn end_sessions(&self) {
+        self.shared.state().end_sessions();
+    }
+
+    /// Makes `GET /rw/retcode?code=` know `code` with this name and
+    /// description, beside the codes of the manual's own table, which the
+    /// mock knows from the start.
+    pub fn add_retcode(&self, code: i64, name: &str, description: &str) {
+        self.shared.state().add_retcode(code, name, description);
     }
 }
 

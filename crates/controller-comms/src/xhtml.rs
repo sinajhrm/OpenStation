@@ -639,7 +639,7 @@ fn entity(name: &str) -> Option<char> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::error::{CtrlState, OpMode};
 
@@ -959,7 +959,9 @@ xmlns="http://www.w3.org/1999/xhtml">
     /// follows.
     const PATTERN: &str = r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml">    <head>        <title>abc </title>        <base href="http:// "/>    </head>    <body>        <div class="status">            <span class="code"></span>        </div>        <div class="state">            <a href="" rel="self"></a>            <ul>                <li class="xyz-li">                    <a href="abc/def" class="xyz-zdf" rel="abc"></a>                    <span class="nn">abc</span>                </li>            </ul>        </div>    </body></html>"#;
 
-    const FIXTURES: [(&str, &str); 19] = [
+    /// The manual's example documents by name, also for the tests of the
+    /// typed client, which decodes the same documents.
+    pub(crate) const FIXTURES: [(&str, &str); 19] = [
         ("identity", IDENTITY),
         ("system", SYSTEM),
         ("ctrlstate", CTRLSTATE),
