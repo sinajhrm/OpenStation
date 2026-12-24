@@ -11,6 +11,10 @@
 //! [`PerfResults`], which `perf.report` lists. The window records them
 //! (`ui/perfrun.rs`); nothing here measures time on its own, so all of it
 //! is tested without a clock.
+//!
+//! Station loads (M2-b6): [`LoadResult::station`] from the archive's
+//! timing, its own budget [`STATION_LOAD_BUDGET_S`], and the sample
+//! stations the perf check opens ([`sample_stations`]).
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -392,6 +396,206 @@ impl LoadResult {
     }
 }
 
+/// The budget of a station load (docs/quality.md: "Station load under
+/// 1 s."), s. It is a quality budget, not an acceptance box: the perf
+/// check prints its verdict per station beside the glTF verdict, and the
+/// exit code stays the glTF run's.
+pub const STATION_LOAD_BUDGET_S: f64 = 1.0;
+
+impl LoadResult {
+    /// A station load as the archive timed it (`read`, `parse`, `meshes`,
+    /// `build`, `cell`), not drawn yet; the window adds `swap` (putting the
+    /// station in its place) and `upload` (until the renderer held every
+    /// mesh) when it has drawn it. Triangles and vertices of every mesh the
+    /// station's objects use, each mesh once (the robot's links included).
+    #[must_use]
+    pub fn station(
+        path: &std::path::Path,
+        timing: &crate::archive::LoadTiming,
+        state: &crate::state::AppState,
+    ) -> Self {
+        let station = &state.station;
+        let meshes: std::collections::BTreeSet<usize> = station
+            .objects()
+            .iter()
+            .filter_map(|o| o.mesh)
+            .map(|m| m.0)
+            .collect();
+        let (mut triangles, mut vertices) = (0, 0);
+        for m in meshes {
+            if let Some(mesh) = station.mesh(station_model::scene::MeshId(m)) {
+                triangles += mesh.triangle_count();
+                vertices += mesh.positions().len();
+            }
+        }
+        Self {
+            what: path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            triangles,
+            vertices,
+            phases: timing
+                .phases()
+                .iter()
+                .map(|(n, d)| ((*n).to_owned(), d.as_secs_f64()))
+                .collect(),
+            total_s: None,
+        }
+    }
+
+    /// Why a station load misses its budget of [`STATION_LOAD_BUDGET_S`]
+    /// (none: it passes).
+    #[must_use]
+    pub fn station_failure(&self) -> Option<String> {
+        match self.total_s {
+            None => Some("load time not measured (no renderer)".to_owned()),
+            Some(s) if s >= STATION_LOAD_BUDGET_S => Some(format!(
+                "station {}: load {s:.2} s >= {STATION_LOAD_BUDGET_S} s",
+                self.what
+            )),
+            Some(_) => None,
+        }
+    }
+
+    /// The perf check's line for a station: `station <name>: load X s
+    /// (phases) - pass|miss`.
+    #[must_use]
+    pub fn station_line(&self) -> String {
+        let verdict = if self.station_failure().is_none() {
+            "pass"
+        } else {
+            "miss"
+        };
+        format!(
+            "station {} - {verdict} (budget < {STATION_LOAD_BUDGET_S} s)",
+            self.line()
+        )
+    }
+}
+
+/// A station the perf check opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleStation {
+    /// What it holds, in a word or two.
+    pub name: String,
+    /// Its `.ostation` file.
+    pub path: PathBuf,
+}
+
+/// The sample stations, written into a folder of their own that is removed
+/// with the set (when it is dropped).
+#[derive(Debug)]
+pub struct SampleSet {
+    dir: PathBuf,
+    /// The stations, in the order they are opened.
+    pub stations: Vec<SampleStation>,
+}
+
+impl SampleSet {
+    /// The folder they are in.
+    #[must_use]
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+}
+
+impl Drop for SampleSet {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The most triangles the `demo with torus` sample station is asked for,
+/// whatever `--triangles` says: the station is generated, saved and read
+/// back on the window's thread, and its text grows by about 48 MB per
+/// million triangles (the M2-b6 notes), so a 20M torus (the glTF half's
+/// limit) would make a file near the 1 GiB read limit
+/// ([`crate::archive::MAX_LOAD_BYTES`])
+/// and a JSON tree several times larger. 1M is the brief's big station.
+pub const STATION_TORUS_MAX_TRIANGLES: u64 = 1_000_000;
+// Within what `--triangles` accepts.
+const _: () = assert!(
+    STATION_TORUS_MAX_TRIANGLES >= TRIANGLES_MIN && STATION_TORUS_MAX_TRIANGLES < TRIANGLES_MAX
+);
+
+/// The triangles the `demo with torus` station is asked for when the check
+/// is asked for `asked`: the same, up to [`STATION_TORUS_MAX_TRIANGLES`]
+/// (its station line says what it got).
+#[must_use]
+pub fn station_torus_triangles(asked: u64) -> u64 {
+    asked.min(STATION_TORUS_MAX_TRIANGLES)
+}
+
+/// Write the stations the perf check opens into `dir` (made empty first;
+/// removed when the set is dropped), all generated, nothing private:
+///
+/// - `demo`: the demo station;
+/// - `demo with backup`: the demo station linked to the synthetic sample
+///   backup (`--sample-cell`'s, written beside it), so the load reopens and
+///   builds a backup;
+/// - `demo with torus`: the demo station plus the generated indexed torus
+///   of at least `triangles` triangles (`perf.model`'s), at most
+///   [`STATION_TORUS_MAX_TRIANGLES`] asked for ([`station_torus_triangles`]),
+///   imported as the window imports a part.
+///
+/// The north-star stations join this list when the app has them (they do
+/// not exist yet).
+///
+/// # Errors
+/// A sentence naming what could not be written or built.
+pub fn sample_stations(dir: &std::path::Path, triangles: u64) -> Result<SampleSet, String> {
+    let triangles = station_torus_triangles(triangles);
+    use crate::archive::save_text;
+    use crate::state::AppState;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    // From here the folder goes when the set goes, also on an error.
+    let mut set = SampleSet {
+        dir: dir.to_path_buf(),
+        stations: Vec::new(),
+    };
+    let save = |set: &mut SampleSet, name: &str, file: &str, state: &AppState| {
+        let path = dir.join(file);
+        let text = save_text(state).map_err(|e| format!("cannot save the {name} station: {e}"))?;
+        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        set.stations.push(SampleStation {
+            name: name.to_owned(),
+            path,
+        });
+        Ok::<(), String>(())
+    };
+    save(&mut set, "demo", "demo.ostation", &AppState::demo())?;
+
+    let backup = dir.join("sample-cell");
+    crate::imported::write_sample_backup(&backup)
+        .map_err(|e| format!("cannot write the sample backup: {e}"))?;
+    let mut linked = AppState::demo();
+    linked.cell = Some(
+        crate::imported::ImportedCell::open(&backup)
+            .map_err(|e| format!("cannot open the sample backup: {e}"))?,
+    );
+    save(
+        &mut set,
+        "demo with backup",
+        "demo-backup.ostation",
+        &linked,
+    )?;
+
+    let n = station_model::gltf_sample::torus_n_for(triangles);
+    let glb = dir.join("torus.glb");
+    let bytes = station_model::gltf_sample::torus_glb(n, true)
+        .map_err(|e| format!("cannot generate the torus: {e}"))?;
+    std::fs::write(&glb, bytes).map_err(|e| format!("cannot write {}: {e}", glb.display()))?;
+    let mut big = AppState::demo();
+    let read = crate::state::read_part(&glb).map_err(|e| format!("cannot read the torus: {e}"))?;
+    big.add_read_part(&glb, read, crate::state::ImportAs::Parts)
+        .map_err(|e| format!("cannot add the torus: {e}"))?;
+    let _ = std::fs::remove_file(&glb);
+    save(&mut set, "demo with torus", "demo-torus.ostation", &big)?;
+    Ok(set)
+}
+
 /// How long a pick took.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PickTime {
@@ -406,8 +610,9 @@ pub struct PickTime {
 pub struct PerfResults {
     /// The last part imported, until it was drawn.
     pub last_import: Option<LoadResult>,
-    /// The last station opened (filled by the station-load measurement,
-    /// M2-b6; nothing writes it yet).
+    /// The last station opened: by the window until it was drawn (its
+    /// phases with `swap` and `upload`), by `open` without a window until
+    /// it was built ([`LoadResult::station`]).
     pub last_station_load: Option<LoadResult>,
     /// The last pick in the 3D view.
     pub last_pick: Option<PickTime>,
@@ -600,12 +805,60 @@ fn mode_json(m: &ModeResult) -> serde_json::Value {
     })
 }
 
-/// The summary as JSON (`perf.orbit out=`, `--perf-out`).
+/// The summary as JSON (`perf.orbit out=`).
 #[must_use]
 pub fn summary_json(orbit: &OrbitResult, load: Option<&LoadResult>) -> String {
+    serde_json::to_string_pretty(&summary_value(orbit, load)).unwrap_or_default()
+}
+
+fn load_json(l: &LoadResult) -> serde_json::Value {
+    serde_json::json!({
+        "what": l.what,
+        "triangles": l.triangles,
+        "vertices": l.vertices,
+        "total_s": l.total_s,
+        "phases": l.phases.iter().map(|(n, s)| serde_json::json!({"phase": n, "s": s})).collect::<Vec<_>>(),
+    })
+}
+
+/// The `--perf-check` summary as JSON (`--perf-out`): [`summary_json`]'s
+/// figures and each sample station's load with its own verdict
+/// (`"stations"`, budget [`STATION_LOAD_BUDGET_S`]); `"pass"` stays the
+/// glTF run's.
+#[must_use]
+pub fn check_json(
+    orbit: &OrbitResult,
+    load: Option<&LoadResult>,
+    stations: &[LoadResult],
+) -> String {
+    let mut value = summary_value(orbit, load);
+    if let Some(map) = value.as_object_mut() {
+        let list: Vec<serde_json::Value> = stations
+            .iter()
+            .map(|s| {
+                let mut v = load_json(s);
+                if let Some(m) = v.as_object_mut() {
+                    m.insert(
+                        "pass".to_owned(),
+                        serde_json::Value::Bool(s.station_failure().is_none()),
+                    );
+                }
+                v
+            })
+            .collect();
+        map.insert("stations".to_owned(), serde_json::Value::Array(list));
+        map.insert(
+            "station_budget_s".to_owned(),
+            serde_json::json!(STATION_LOAD_BUDGET_S),
+        );
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+fn summary_value(orbit: &OrbitResult, load: Option<&LoadResult>) -> serde_json::Value {
     let c = &orbit.context;
     let failed = failures(orbit, load);
-    let value = serde_json::json!({
+    serde_json::json!({
         "context": {
             "present_mode": c.present_mode.as_deref().unwrap_or("not controllable"),
             "adapter": c.adapter.as_ref().map(|a| serde_json::json!({
@@ -619,13 +872,7 @@ pub fn summary_json(orbit: &OrbitResult, load: Option<&LoadResult>) -> String {
             "triangles": c.triangles,
             "vertices": c.vertices,
         },
-        "load": load.map(|l| serde_json::json!({
-            "what": l.what,
-            "triangles": l.triangles,
-            "vertices": l.vertices,
-            "total_s": l.total_s,
-            "phases": l.phases.iter().map(|(n, s)| serde_json::json!({"phase": n, "s": s})).collect::<Vec<_>>(),
-        })),
+        "load": load.map(load_json),
         "floor": orbit.floor.as_ref().map(mode_json),
         "capped": orbit.capped(),
         "modes": orbit.modes.iter().map(mode_json).collect::<Vec<_>>(),
@@ -633,12 +880,11 @@ pub fn summary_json(orbit: &OrbitResult, load: Option<&LoadResult>) -> String {
         "budgets": { "frame_p95_ms": FRAME_BUDGET_MS, "load_s": LOAD_BUDGET_S },
         "pass": failed.is_empty(),
         "failures": failed,
-    });
-    serde_json::to_string_pretty(&value).unwrap_or_default()
+    })
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -791,6 +1037,156 @@ mod tests {
         assert!(o.capped());
         assert!(o.failures()[0].starts_with("capped"), "{:?}", o.failures());
         assert!(!orbit(3.0, &[("shaded", 4.0)], true).capped());
+    }
+
+    /// The torus station follows `--triangles` up to its limit and stays
+    /// there for the glTF half's larger sizes (a 20M station would be a file
+    /// near the 1 GiB read limit, built on the window's thread).
+    #[test]
+    fn the_torus_station_is_capped_whatever_the_check_is_asked_for() {
+        assert_eq!(station_torus_triangles(20_000), 20_000);
+        assert_eq!(station_torus_triangles(1_000_000), 1_000_000);
+        assert_eq!(station_torus_triangles(1_000_001), 1_000_000);
+        assert_eq!(station_torus_triangles(TRIANGLES_MAX), 1_000_000);
+    }
+
+    /// M2-b6: the three sample stations are written, each opens, the
+    /// linked one reopens its backup (a cell phase), the big one holds the
+    /// generated torus exactly (n = 100 for 20 000 triangles), and the
+    /// folder goes with the set.
+    #[test]
+    fn sample_stations_are_generated_and_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-perf-samples-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let set = sample_stations(&dir, 20_000).unwrap();
+        assert_eq!(set.dir(), dir.as_path());
+        let names: Vec<&str> = set.stations.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["demo", "demo with backup", "demo with torus"]);
+        let demo = crate::state::AppState::demo();
+        let demo_triangles: usize = demo
+            .station
+            .objects()
+            .iter()
+            .filter_map(|o| o.mesh)
+            .collect::<std::collections::BTreeSet<_>>()
+            .iter()
+            .filter_map(|&m| demo.station.mesh(m))
+            .map(station_model::mesh::Mesh::triangle_count)
+            .sum();
+        // Nothing is left beside the stations and the linked backup (the
+        // glb the torus was read from is gone).
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "demo-backup.ostation",
+                "demo-torus.ostation",
+                "demo.ostation",
+                "sample-cell"
+            ]
+        );
+        assert_eq!(station_model::gltf_sample::torus_n_for(20_000), 100);
+        let (t, v) = station_model::gltf_sample::torus_counts(100);
+        assert_eq!((t, v), (20_000, 10_000));
+        for (i, s) in set.stations.iter().enumerate() {
+            let (state, timing) = crate::archive::load_file_timed(&s.path);
+            let state = state.unwrap_or_else(|e| panic!("{}: {e}", s.name));
+            assert!(
+                state.load_notes.is_empty(),
+                "{}: {:?}",
+                s.name,
+                state.load_notes
+            );
+            let load = LoadResult::station(&s.path, &timing, &state);
+            assert_eq!(load.what, s.path.file_name().unwrap().to_string_lossy());
+            assert_eq!(load.total_s, None);
+            match i {
+                0 => {
+                    assert!(state.cell.is_none());
+                    assert_eq!(timing.cell, Duration::ZERO);
+                    assert_eq!(load.triangles, demo_triangles);
+                }
+                1 => {
+                    assert!(state.cell.is_some());
+                    assert!(timing.cell > Duration::ZERO);
+                    assert_eq!(load.triangles, demo_triangles);
+                }
+                _ => {
+                    assert!(state.cell.is_none());
+                    let id = state.object_by_name("torus").unwrap();
+                    let mesh = state.station.object(id).and_then(|o| o.mesh).unwrap();
+                    let mesh = state.station.mesh(mesh).unwrap();
+                    assert_eq!(
+                        (mesh.triangle_count(), mesh.positions().len()),
+                        (t as usize, v as usize)
+                    );
+                    assert_eq!(load.triangles, demo_triangles + t as usize);
+                }
+            }
+        }
+        drop(set);
+        assert!(!dir.exists(), "the folder goes with the set");
+    }
+
+    /// A station's verdict: under 1 s passes, 1 s or more misses, not drawn
+    /// is not a measurement; the line names the station and its phases.
+    #[test]
+    fn a_station_load_has_its_own_budget_and_line() {
+        let load = |total: Option<f64>| LoadResult {
+            what: "big.ostation".to_owned(),
+            triangles: 12,
+            vertices: 8,
+            phases: vec![("read".to_owned(), 0.25), ("upload".to_owned(), 0.5)],
+            total_s: total,
+        };
+        assert_eq!(load(Some(0.75)).station_failure(), None);
+        assert_eq!(
+            load(Some(0.75)).station_line(),
+            "station big.ostation: 0.750 s (read 0.250, upload 0.500); 12 triangles, 8 vertices \
+             - pass (budget < 1 s)"
+        );
+        assert_eq!(
+            load(Some(1.0)).station_failure().as_deref(),
+            Some("station big.ostation: load 1.00 s >= 1 s")
+        );
+        assert!(
+            load(Some(1.0))
+                .station_line()
+                .ends_with("- miss (budget < 1 s)")
+        );
+        assert!(load(None).station_failure().is_some());
+        // The glTF budget is another: 1.0 s passes there.
+        assert_eq!(load(Some(1.0)).failure(), None);
+    }
+
+    #[test]
+    fn the_check_json_lists_each_station_with_its_verdict() {
+        let all: Vec<(&str, f32)> = ORBIT_MODES.iter().map(|m| (*m, 4.0)).collect();
+        let o = orbit(2.0, &all, true);
+        let station = |what: &str, total: f64| LoadResult {
+            what: what.to_owned(),
+            triangles: 1,
+            vertices: 3,
+            phases: vec![("read".to_owned(), total)],
+            total_s: Some(total),
+        };
+        let stations = [station("demo.ostation", 0.5), station("big.ostation", 1.5)];
+        let v: serde_json::Value = serde_json::from_str(&check_json(&o, None, &stations)).unwrap();
+        assert_eq!(v["stations"][0]["what"], "demo.ostation");
+        assert_eq!(v["stations"][0]["pass"], true);
+        assert_eq!(v["stations"][1]["total_s"], 1.5);
+        assert_eq!(v["stations"][1]["pass"], false);
+        assert_eq!(v["station_budget_s"], 1.0);
+        // The verdict of the glTF run is its own.
+        assert_eq!(v["pass"], true);
+        assert_eq!(v["modes"].as_array().unwrap().len(), ORBIT_MODES.len());
     }
 
     #[test]

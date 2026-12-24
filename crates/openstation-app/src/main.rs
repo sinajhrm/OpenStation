@@ -74,9 +74,14 @@
 //!   default 1000000; `--unindexed` for three vertices per triangle) to the
 //!   temporary folder, imports it as File ▸ Import does, turns the 3D view
 //!   in every display mode with vsync off, prints the load time and the
-//!   frame intervals per mode with the adapter, writes them as JSON to
-//!   `--perf-out <file>` when given, and exits 0 when every figure is
-//!   within its budget, else 1 (the launcher's `perf`);
+//!   frame intervals per mode with the adapter, then opens the sample
+//!   stations (the demo, the demo linked to the sample backup, the demo
+//!   with an indexed torus of the same size, at most 1000000 triangles asked
+//!   for) as File ▸ Open does and prints
+//!   each one's load time until it is drawn with its own verdict (budget
+//!   under 1 s), writes everything as JSON to `--perf-out <file>` when
+//!   given, and exits 0 when every glTF figure is within its budget and
+//!   every station could be measured, else 1 (the launcher's `perf`);
 //! - `--crash-test` (support) stops the window on purpose on its first
 //!   frame, to check that a crash report is written into the settings
 //!   folder's `crashes` folder (the next start offers it; `crash.list`

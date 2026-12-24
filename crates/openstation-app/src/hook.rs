@@ -620,11 +620,13 @@ impl AutomationHook for AppAutomation {
             self.rewind_playback_state();
             return Ok(());
         }
-        let mut state =
-            crate::archive::load_file(path).map_err(|e| AutomationError::StationLoad {
-                path: path.to_path_buf(),
-                reason: e.to_string(),
-            })?;
+        let (loaded, timing) = crate::archive::load_file_timed(path);
+        let mut state = loaded.map_err(|e| AutomationError::StationLoad {
+            path: path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        // Timed until built (`perf.report`); nothing draws it here.
+        self.perf.last_station_load = Some(crate::perf::LoadResult::station(path, &timing, &state));
         state.station_path = Some(path.to_path_buf());
         self.state = state;
         self.last_sim = None;

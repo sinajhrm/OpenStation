@@ -8,8 +8,13 @@
 //!   0.38 `epi.rs`), and the wall interval between frames is recorded;
 //! - the load time of every import: from before the file is read to the
 //!   first frame after the renderer holds the mesh;
+//! - the load time of every station opened in the window, from before the
+//!   file is read to the first frame after the renderer holds every mesh
+//!   of it (M2-b6);
 //! - `--perf-check`: writes the generated torus, imports it through the
-//!   background import, orbits it, prints the summary and closes.
+//!   background import, orbits it, then opens each sample station
+//!   ([`perf::sample_stations`]) through the window's Open, prints the
+//!   summary and closes.
 //!
 //! Timing is never asserted by a cargo test: the state machines here are
 //! (see the tests), the figures come from `openstation.cmd perf`.
@@ -242,15 +247,19 @@ impl PerfRun {
     }
 }
 
-/// An import being timed until the renderer holds its mesh.
+/// An import or a station load being timed until the renderer holds its
+/// meshes.
 pub(super) struct PendingLoad {
+    /// A station (`perf.report`'s last station load), else a part (the
+    /// last import).
+    station: bool,
     what: String,
     started: Instant,
-    /// From `started` until the file was read and converted, s.
-    read_s: f64,
-    /// The reader's phases within that time.
-    reading: station_model::import::ImportTiming,
-    add_s: f64,
+    /// The phases timed so far, s, in order.
+    phases: Vec<(String, f64)>,
+    /// How much of the time since `started` those phases cover, s (the
+    /// rest until the renderer held the meshes is the last phase).
+    covered_s: f64,
     /// The window frame it was added in.
     added_frame: u64,
     triangles: usize,
@@ -262,7 +271,18 @@ enum CheckStage {
     Start,
     Importing,
     Orbiting,
+    /// Opening the sample stations one after the other (M2-b6).
+    Stations,
     Done,
+}
+
+/// What the glTF part of a `--perf-check` found, kept while the stations
+/// are opened.
+struct GltfOutcome {
+    lines: Vec<String>,
+    passed: bool,
+    orbit: OrbitResult,
+    load: LoadResult,
 }
 
 /// A `--perf-check` run in progress.
@@ -271,6 +291,17 @@ pub(super) struct PerfCheck {
     stage: CheckStage,
     started_t: Option<f64>,
     file: PathBuf,
+    gltf: Option<GltfOutcome>,
+    /// The sample stations (their folder goes with them).
+    samples: Option<perf::SampleSet>,
+    /// The next sample station to open.
+    next_station: usize,
+    /// A station was opened and is waiting to be drawn.
+    opening: bool,
+    /// Each station's load, in order.
+    station_loads: Vec<LoadResult>,
+    /// Stations that could not be opened, one sentence each.
+    station_errors: Vec<String>,
 }
 
 impl PerfCheck {
@@ -285,8 +316,46 @@ impl PerfCheck {
             stage: CheckStage::Start,
             started_t: None,
             file,
+            gltf: None,
+            samples: None,
+            next_station: 0,
+            opening: false,
+            station_loads: Vec::new(),
+            station_errors: Vec::new(),
         }
     }
+}
+
+/// The station part of the check's summary: one line per station, the
+/// stations' verdict, and whether the check itself went wrong (a station
+/// that could not be written or opened). A station over its budget does
+/// not change the exit code: the station budget is a quality budget
+/// reported beside the glTF verdict, and it does not decide the M2 box of
+/// the 1M-triangle glTF (docs/decisions.md, package M2-b6).
+pub(super) fn station_summary(loads: &[LoadResult], errors: &[String]) -> (Vec<String>, bool) {
+    let mut lines: Vec<String> = loads.iter().map(LoadResult::station_line).collect();
+    lines.extend(errors.iter().map(|e| format!("station FAIL - {e}")));
+    let missed = loads
+        .iter()
+        .filter(|l| l.station_failure().is_some())
+        .count();
+    lines.push(if errors.is_empty() && missed == 0 {
+        format!(
+            "stations: PASS ({} of {} within budget)",
+            loads.len(),
+            loads.len()
+        )
+    } else if errors.is_empty() {
+        format!(
+            "stations: {missed} of {} miss the budget of {} s (reported; the exit code is the \
+             glTF run's)",
+            loads.len(),
+            perf::STATION_LOAD_BUDGET_S
+        )
+    } else {
+        format!("stations: FAIL - {} could not be measured", errors.len())
+    });
+    (lines, errors.is_empty())
 }
 
 /// Whether an import added in window frame `added_frame` is settled: the
@@ -359,18 +428,81 @@ impl OpenStationApp {
             .filter_map(|m| station.mesh(m))
             .map(|m| m.positions().len())
             .sum();
+        let r = &reading;
+        let mut phases: Vec<(String, f64)> = [
+            ("read", r.read),
+            ("parse", r.parse),
+            ("weld", r.weld),
+            ("convert", r.convert),
+        ]
+        .into_iter()
+        .map(|(n, d)| (n.to_owned(), d.as_secs_f64()))
+        .collect();
+        phases.push(("add".to_owned(), add_s));
         self.pending_load = Some(PendingLoad {
+            station: false,
             what: path.file_name().map_or_else(
                 || path.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             ),
             started,
-            read_s,
-            reading,
-            add_s,
+            phases,
+            // The rest: handing the read part to the window's thread, and
+            // from the add until the renderer held it.
+            covered_s: read_s + add_s,
             added_frame: self.frames,
             triangles: part.triangles,
             vertices,
+        });
+    }
+
+    /// A station replaced the old one in this frame: time it until every
+    /// mesh of it is drawn. `load` is the archive's timing of it
+    /// ([`LoadResult::station`]); the time since `started` that the archive
+    /// did not take is the window's `swap` (putting it in place).
+    ///
+    /// A station with no mesh to draw (no part, no robot, or every mesh
+    /// missing) gives the renderer nothing to upload, so its stamp would
+    /// never move: it settles here at once, with an upload of 0 s, as the
+    /// engine's `open` records it.
+    pub(super) fn note_station_load(&mut self, started: Instant, load: LoadResult) {
+        let covered_s = started.elapsed().as_secs_f64();
+        let archive_s: f64 = load.phases.iter().map(|(_, s)| s).sum();
+        let mut phases = load.phases;
+        phases.push(("swap".to_owned(), (covered_s - archive_s).max(0.0)));
+        let station = &self.automation.state.station;
+        let nothing_to_draw = !station
+            .objects()
+            .iter()
+            .filter_map(|o| o.mesh)
+            .any(|m| station.mesh(m).is_some());
+        if nothing_to_draw {
+            self.pending_load = None;
+            let total = self.resident.is_some().then_some(covered_s);
+            if total.is_some() {
+                phases.push(("upload".to_owned(), 0.0));
+            }
+            self.keep_load(
+                true,
+                LoadResult {
+                    what: load.what,
+                    triangles: load.triangles,
+                    vertices: load.vertices,
+                    phases,
+                    total_s: total,
+                },
+            );
+            return;
+        }
+        self.pending_load = Some(PendingLoad {
+            station: true,
+            what: load.what,
+            started,
+            phases,
+            covered_s,
+            added_frame: self.frames,
+            triangles: load.triangles,
+            vertices: load.vertices,
         });
     }
 
@@ -391,21 +523,10 @@ impl OpenStationApp {
             .resident
             .is_some()
             .then(|| p.started.elapsed().as_secs_f64());
-        let r = &p.reading;
-        let mut phases: Vec<(String, f64)> = [
-            ("read", r.read),
-            ("parse", r.parse),
-            ("weld", r.weld),
-            ("convert", r.convert),
-        ]
-        .into_iter()
-        .map(|(n, d)| (n.to_owned(), d.as_secs_f64()))
-        .collect();
-        phases.push(("add".to_owned(), p.add_s));
+        let mut phases = p.phases;
         if let Some(t) = total {
-            // The rest of the total: handing the read part to the window's
-            // thread, and from the add until the renderer held it.
-            phases.push(("draw".to_owned(), (t - p.read_s - p.add_s).max(0.0)));
+            let last = if p.station { "upload" } else { "draw" };
+            phases.push((last.to_owned(), (t - p.covered_s).max(0.0)));
         }
         let load = LoadResult {
             what: p.what,
@@ -414,8 +535,19 @@ impl OpenStationApp {
             phases,
             total_s: total,
         };
-        perf::note(&format!("load {}", load.line()));
-        self.automation.perf.last_import = Some(load);
+        self.keep_load(p.station, load);
+    }
+
+    /// A settled load's figures: `perf.report`'s last station load
+    /// (`station`), else its last import.
+    fn keep_load(&mut self, station: bool, load: LoadResult) {
+        if station {
+            perf::note(&load.station_line());
+            self.automation.perf.last_station_load = Some(load);
+        } else {
+            perf::note(&format!("load {}", load.line()));
+            self.automation.perf.last_import = Some(load);
+        }
     }
 
     /// The orbit run: picks up `perf.orbit`'s request, then one frame.
@@ -674,22 +806,106 @@ impl OpenStationApp {
                     "model: generated torus, {t} triangles, {v} distinct vertices ({kind})"
                 )];
                 lines.extend(perf::summary_lines(&orbit, Some(&load)));
-                let mut passed = perf::failures(&orbit, Some(&load)).is_empty();
-                if let Some(out) = &spec.out
-                    && let Err(e) = std::fs::write(out, perf::summary_json(&orbit, Some(&load)))
-                {
-                    lines.push(format!("FAIL - cannot write {}: {e}", out.display()));
-                    passed = false;
+                let passed = perf::failures(&orbit, Some(&load)).is_empty();
+                // Then the stations (M2-b6): written now, before any is
+                // timed; the big one holds an indexed torus of the size
+                // asked for, at most `STATION_TORUS_MAX_TRIANGLES` (the
+                // station is built and saved on this thread).
+                let station_torus = perf::station_torus_triangles(spec.triangles);
+                if station_torus < spec.triangles {
+                    lines.push(format!(
+                        "stations: the torus station is asked for {station_torus} triangles, \
+                         not {} (its limit)",
+                        spec.triangles
+                    ));
                 }
-                perf::set_check_outcome(CheckOutcome {
-                    lines: lines.into_iter().map(|l| format!("perf: {l}")).collect(),
+                let dir = std::env::temp_dir()
+                    .join(format!("openstation-perf-stations-{}", std::process::id()));
+                let samples = perf::sample_stations(&dir, station_torus);
+                let Some(check) = self.perf_check.as_mut() else {
+                    return;
+                };
+                check.gltf = Some(GltfOutcome {
+                    lines,
                     passed,
+                    orbit,
+                    load,
                 });
-                self.set_check_stage(CheckStage::Done);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                match samples {
+                    Ok(set) => check.samples = Some(set),
+                    Err(e) => check.station_errors.push(e),
+                }
+                self.set_check_stage(CheckStage::Stations);
             }
+            CheckStage::Stations => self.perf_check_stations(ctx),
             CheckStage::Done => {}
         }
+    }
+
+    /// The check's station pass: open each sample station through the
+    /// window's own Open (the unsaved-work question is not asked in a
+    /// verification run, which keeps nothing), wait until it is drawn,
+    /// then the next; at the end the summary, and close.
+    fn perf_check_stations(&mut self, ctx: &egui::Context) {
+        let Some(check) = self.perf_check.as_mut() else {
+            return;
+        };
+        if check.opening {
+            // Settled at the start of this frame when it was drawn.
+            let Some(load) = self.automation.perf.last_station_load.take() else {
+                return;
+            };
+            check.station_loads.push(load);
+            check.opening = false;
+            return;
+        }
+        let next = check
+            .samples
+            .as_ref()
+            .and_then(|s| s.stations.get(check.next_station))
+            .cloned();
+        if let Some(station) = next {
+            check.next_station += 1;
+            self.automation.perf.last_station_load = None;
+            if self.open_any(&station.path) {
+                if let Some(c) = self.perf_check.as_mut() {
+                    c.opening = true;
+                }
+            } else {
+                let why = format!("{}: {}", station.name, self.status);
+                if let Some(c) = self.perf_check.as_mut() {
+                    c.station_errors.push(why);
+                }
+            }
+            return;
+        }
+        // Every station measured: the summary.
+        let Some(check) = self.perf_check.as_mut() else {
+            return;
+        };
+        check.samples = None;
+        let Some(gltf) = check.gltf.take() else {
+            self.check_failed(ctx, "the glTF run left no figures");
+            return;
+        };
+        let (station_lines, stations_ok) =
+            station_summary(&check.station_loads, &check.station_errors);
+        let mut lines = gltf.lines;
+        lines.extend(station_lines);
+        let mut passed = gltf.passed && stations_ok;
+        if let Some(out) = &check.spec.out {
+            let json = perf::check_json(&gltf.orbit, Some(&gltf.load), &check.station_loads);
+            if let Err(e) = std::fs::write(out, json) {
+                lines.push(format!("FAIL - cannot write {}: {e}", out.display()));
+                passed = false;
+            }
+        }
+        perf::set_check_outcome(CheckOutcome {
+            lines: lines.into_iter().map(|l| format!("perf: {l}")).collect(),
+            passed,
+        });
+        self.set_check_stage(CheckStage::Done);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn set_check_stage(&mut self, stage: CheckStage) {
@@ -700,8 +916,10 @@ impl OpenStationApp {
 
     /// The check cannot go on: say why, and close.
     fn check_failed(&mut self, ctx: &egui::Context, why: &str) {
-        if let Some(c) = self.perf_check.as_ref() {
+        if let Some(c) = self.perf_check.as_mut() {
             let _ = std::fs::remove_file(&c.file);
+            // The sample stations' folder goes with them.
+            c.samples = None;
         }
         self.status = fill(tw(W::PerfCheckFailed), &[why]);
         perf::set_check_outcome(CheckOutcome {
@@ -806,6 +1024,67 @@ mod tests {
         assert!(load_settled(None, 5));
     }
 
+    /// With a renderer, a station waits for its meshes' upload; a station
+    /// with no mesh gives the renderer nothing to upload, so it is recorded
+    /// at once (upload 0 s) instead of never, and `perf.report` lists it
+    /// as the engine's `open` does.
+    #[test]
+    fn a_station_with_no_mesh_is_recorded_without_an_upload() {
+        use crate::ui::Startup;
+        use crate::ui::testkit::Headless;
+        use std::sync::atomic::AtomicU64;
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-perf-empty-station-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let with_meshes = dir.join("demo.ostation");
+        let empty = dir.join("empty.ostation");
+        let save = |state: &crate::state::AppState, path: &std::path::Path| {
+            std::fs::write(path, crate::archive::save_text(state).unwrap()).unwrap();
+        };
+        save(&crate::state::AppState::demo(), &with_meshes);
+        save(&crate::state::AppState::default(), &empty);
+        let mut h = Headless::new(Startup::default());
+        h.frames(2);
+        // GIVEN a renderer that has uploaded nothing (its stamp stays 0).
+        h.app.resident = Some(std::sync::Arc::new(AtomicU64::new(0)));
+        let open = |h: &mut Headless, path: &std::path::Path| {
+            h.call(&Call::new("open").with("path", path.display().to_string()))
+                .unwrap();
+            h.frames(2);
+        };
+        // A station with meshes waits for them to be drawn.
+        open(&mut h, &with_meshes);
+        assert!(h.app.pending_load.is_some());
+        assert!(h.app.automation.perf.last_station_load.is_none());
+        // WHEN a station with no mesh is opened.
+        open(&mut h, &empty);
+        // THEN it is recorded, with a total and an upload of 0 s.
+        assert!(h.app.pending_load.is_none());
+        // An empty station is recorded.
+        let load = h.app.automation.perf.last_station_load.clone().unwrap();
+        assert_eq!(load.what, "empty.ostation");
+        assert_eq!(load.triangles, 0);
+        assert!(load.total_s.is_some_and(|t| t >= 0.0), "{load:?}");
+        let phases: Vec<&str> = load.phases.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            phases,
+            ["read", "parse", "meshes", "build", "cell", "swap", "upload"]
+        );
+        assert_eq!(load.phases.last().map(|p| p.1), Some(0.0));
+        let report = h.run("perf.report").unwrap();
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|r| r.starts_with("last station load: empty.ostation: ")),
+            "{:?}",
+            report.rows
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The empty-scene floor measures presenting and pacing: no part drawn,
     /// and none of the scene's per-frame work (the Properties size row).
     /// The scripted pointer's marks, with the focused part's exact bounds,
@@ -865,6 +1144,38 @@ mod tests {
         assert!(!h.app.perf_blank);
         assert!(size_row(&h));
         assert!(!h.app.marks.contains_key(MARK_SUBJECT));
+    }
+
+    /// The check's station lines: one per station, then the verdict; a
+    /// station over its budget is reported without failing the check, one
+    /// that could not be measured fails it.
+    #[test]
+    fn the_station_summary_reports_misses_and_fails_on_errors() {
+        let load = |what: &str, total: f64| LoadResult {
+            what: what.to_owned(),
+            triangles: 12,
+            vertices: 8,
+            phases: vec![("read".to_owned(), total)],
+            total_s: Some(total),
+        };
+        let fast = [load("a.ostation", 0.5), load("b.ostation", 0.25)];
+        let (lines, ok) = station_summary(&fast, &[]);
+        assert!(ok);
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].starts_with("station a.ostation: 0.500 s"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], "stations: PASS (2 of 2 within budget)");
+        let slow = [load("a.ostation", 0.5), load("big.ostation", 1.25)];
+        let (lines, ok) = station_summary(&slow, &[]);
+        assert!(ok, "a miss is reported, not a failed check");
+        assert!(lines[1].ends_with("- miss (budget < 1 s)"), "{lines:?}");
+        assert!(lines[2].starts_with("stations: 1 of 2 miss the budget of 1 s"));
+        let (lines, ok) = station_summary(&fast[..1], &["demo with torus: cannot open".to_owned()]);
+        assert!(!ok);
+        assert_eq!(lines[1], "station FAIL - demo with torus: cannot open");
+        assert_eq!(lines[2], "stations: FAIL - 1 could not be measured");
     }
 
     #[test]

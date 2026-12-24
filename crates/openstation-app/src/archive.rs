@@ -23,6 +23,7 @@ use station_model::robots::{self, RobotDescription};
 use station_model::scene::{DisplayMode, ObjectId, ObjectKind, Pose, Rgba, TargetId};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Format marker inside the file.
 pub const FORMAT: &str = "ostation";
@@ -598,15 +599,73 @@ pub(crate) fn loads_on_this_thread() -> usize {
     LOADS.with(std::cell::Cell::get)
 }
 
+/// How long the parts of a station load took (`perf.report`, the perf
+/// check's station lines). A load that fails keeps the times of the parts
+/// it reached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoadTiming {
+    /// Reading the file's text (zero for [`load_text_timed`]).
+    pub read: Duration,
+    /// Parsing the JSON.
+    pub parse: Duration,
+    /// Rebuilding the meshes from the parsed numbers or blobs.
+    pub meshes: Duration,
+    /// Everything else: objects, targets, robot, program, settings.
+    pub build: Duration,
+    /// Reopening a linked controller backup and putting its saved edits
+    /// back (`ImportedCell::open` + `restore_module_texts`); zero without
+    /// a linked backup.
+    pub cell: Duration,
+}
+
+impl LoadTiming {
+    /// The phases in order, by name.
+    #[must_use]
+    pub fn phases(&self) -> [(&'static str, Duration); 5] {
+        [
+            ("read", self.read),
+            ("parse", self.parse),
+            ("meshes", self.meshes),
+            ("build", self.build),
+            ("cell", self.cell),
+        ]
+    }
+
+    /// The phases added up.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.read + self.parse + self.meshes + self.build + self.cell
+    }
+}
+
 /// Rebuild a full application state from `.ostation` text. The camera
 /// starts fresh (view state is not part of the station).
 ///
 /// # Errors
 /// [`ArchiveError`] naming the first schema problem.
 pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
+    load_text_timed(text).0
+}
+
+/// [`load_text`], with how long its parts took.
+pub fn load_text_timed(text: &str) -> (Result<AppState, ArchiveError>, LoadTiming) {
+    let mut timing = LoadTiming::default();
+    let started = Instant::now();
+    let result = load_text_into(text, &mut timing);
+    // Whatever was not parsing, meshes or the backup was building.
+    timing.build = started
+        .elapsed()
+        .saturating_sub(timing.parse + timing.meshes + timing.cell);
+    (result, timing)
+}
+
+fn load_text_into(text: &str, timing: &mut LoadTiming) -> Result<AppState, ArchiveError> {
     #[cfg(test)]
     LOADS.with(|n| n.set(n.get() + 1));
-    let doc = jsonio::parse(text).map_err(|e| ArchiveError::Json(e.to_string()))?;
+    let parse_started = Instant::now();
+    let parsed = jsonio::parse(text).map_err(|e| ArchiveError::Json(e.to_string()));
+    timing.parse = parse_started.elapsed();
+    let doc = parsed?;
     // Text and numbers from the file are shown by `jsonio::shown` and
     // `shown_number`: short, without control characters (the
     // malformed-input harness found them copied whole; docs/decisions.md,
@@ -631,6 +690,18 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
     let station = &mut state.station;
 
     // Meshes, in file order; their index is the reference the objects use.
+    let meshes_started = Instant::now();
+    let mesh_ids = read_meshes(&doc, station);
+    timing.meshes = meshes_started.elapsed();
+    let mesh_ids = mesh_ids?;
+    load_rest(&doc, version, state, &mesh_ids, timing)
+}
+
+/// The meshes of a parsed station file into `station`, in file order.
+fn read_meshes(
+    doc: &Json,
+    station: &mut station_model::scene::Station,
+) -> Result<Vec<station_model::scene::MeshId>, ArchiveError> {
     let mut mesh_ids = Vec::new();
     for (i, m) in doc
         .get("meshes")
@@ -654,7 +725,20 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
         let circles = read_circles(m.get("circles"), &format!("meshes[{i}].circles"))?;
         mesh_ids.push(station.add_mesh_with_circles(mesh, circles));
     }
+    Ok(mesh_ids)
+}
 
+/// Everything after the meshes: objects, targets, robot, program, the
+/// linked backup (timed as `cell`) and the settings.
+#[allow(clippy::too_many_lines)]
+fn load_rest(
+    doc: &Json,
+    version: f64,
+    mut state: AppState,
+    mesh_ids: &[station_model::scene::MeshId],
+    timing: &mut LoadTiming,
+) -> Result<AppState, ArchiveError> {
+    let station = &mut state.station;
     // Objects: add in order, then wire parents and display properties.
     let mut object_map: HashMap<u64, ObjectId> = HashMap::new();
     let objects = doc.get("objects").and_then(Json::arr).unwrap_or(&[]);
@@ -1002,23 +1086,31 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
     if let Some(b) = doc.get("backup").filter(|b| !b.is_null())
         && let Some(origin) = b.get("origin").and_then(Json::str)
     {
-        match crate::imported::ImportedCell::open(Path::new(origin)) {
-            Ok(mut cell) => {
-                let edits: Vec<(String, String)> = b
-                    .get("edits")
-                    .and_then(Json::arr)
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter_map(|e| {
-                        Some((
-                            e.get("path")?.str()?.to_owned(),
-                            e.get("text")?.str()?.to_owned(),
-                        ))
-                    })
-                    .collect();
-                if !edits.is_empty() {
-                    cell.restore_module_texts(&edits);
-                }
+        // Timed only here: a station without a linked backup has no cell
+        // phase at all (zero).
+        let cell_started = Instant::now();
+        let opened = crate::imported::ImportedCell::open(Path::new(origin));
+        let opened = opened.map(|mut cell| {
+            let edits: Vec<(String, String)> = b
+                .get("edits")
+                .and_then(Json::arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|e| {
+                    Some((
+                        e.get("path")?.str()?.to_owned(),
+                        e.get("text")?.str()?.to_owned(),
+                    ))
+                })
+                .collect();
+            if !edits.is_empty() {
+                cell.restore_module_texts(&edits);
+            }
+            cell
+        });
+        timing.cell = cell_started.elapsed();
+        match opened {
+            Ok(cell) => {
                 // The station keeps the robot it was saved with; the
                 // backup's own runs use the backup's robot, as always.
                 if let Some(robot) = state.robot.as_ref()
@@ -1070,7 +1162,7 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
     }
     // The collision settings (version 6); a pair naming an object the file
     // does not hold is dropped.
-    state.collision = read_collision(&doc, &object_map)?;
+    state.collision = read_collision(doc, &object_map)?;
     // The simulated I/O, after the linked backup (its automatic answer is
     // the backup's).
     if let Some(io) = doc.get("io").filter(|v| !v.is_null()) {
@@ -1306,14 +1398,36 @@ pub const MAX_LOAD_BYTES: u64 = 1 << 30;
 /// [`ArchiveError`] with the path on I/O failure or when the file is
 /// larger than the cap.
 pub fn load_file(path: &Path) -> Result<AppState, ArchiveError> {
-    let state = load_file_capped(path, MAX_LOAD_BYTES)?;
-    let _ = state.prewarm_all_in_background();
-    Ok(state)
+    load_file_timed(path).0
 }
 
-/// [`load_file`] with an explicit cap in bytes. Counts what is really
-/// read, so a file that grows while it is read cannot slip past the cap.
-fn load_file_capped(path: &Path, cap: u64) -> Result<AppState, ArchiveError> {
+/// [`load_file`], with how long its parts took (the background prewarm it
+/// starts is not part of the load).
+pub fn load_file_timed(path: &Path) -> (Result<AppState, ArchiveError>, LoadTiming) {
+    let (state, timing) = load_file_capped(path, MAX_LOAD_BYTES);
+    if let Ok(s) = &state {
+        let _ = s.prewarm_all_in_background();
+    }
+    (state, timing)
+}
+
+/// [`load_file_timed`] with an explicit cap in bytes, and no prewarm.
+fn load_file_capped(path: &Path, cap: u64) -> (Result<AppState, ArchiveError>, LoadTiming) {
+    let started = Instant::now();
+    let text = read_capped(path, cap);
+    let read = started.elapsed();
+    let (state, mut timing) = match text {
+        Ok(text) => load_text_timed(&text),
+        Err(e) => (Err(e), LoadTiming::default()),
+    };
+    timing.read = read;
+    (state, timing)
+}
+
+/// The text of a station file of at most `cap` bytes. Counts what is
+/// really read, so a file that grows while it is read cannot slip past the
+/// cap.
+fn read_capped(path: &Path, cap: u64) -> Result<String, ArchiveError> {
     use std::io::Read as _;
     let io = |error: String| ArchiveError::Io {
         path: path.display().to_string(),
@@ -1343,7 +1457,7 @@ fn load_file_capped(path: &Path, cap: u64) -> Result<AppState, ArchiveError> {
     if u64::try_from(text.len()).unwrap_or(u64::MAX) > cap {
         return Err(too_large());
     }
-    load_text(&text)
+    Ok(text)
 }
 
 // ---- Shared pieces ---------------------------------------------------------
@@ -1818,21 +1932,21 @@ mod tests {
         let mut text = " ".repeat(2048 - 2);
         text.push_str("{}");
         std::fs::write(&big, &text).unwrap();
-        let err = load_file_capped(&big, 1024).err().unwrap();
+        let err = load_file_capped(&big, 1024).0.err().unwrap();
         let msg = err.to_string();
         assert!(msg.contains("big.ostation"), "{msg}");
         assert!(msg.contains("larger than 1024 bytes"), "{msg}");
         // The same file under a cap it fits is read and parsed (and then
         // refused for what it says, not for its size).
-        let err = load_file_capped(&big, 2048).err().unwrap();
+        let err = load_file_capped(&big, 2048).0.err().unwrap();
         assert!(!err.to_string().contains("larger than"), "{err}");
         // A real station under the cap loads.
         let small = dir.join("small.ostation");
         let saved = save_text(&AppState::demo()).unwrap();
         std::fs::write(&small, &saved).unwrap();
         let cap = saved.len() as u64;
-        assert!(load_file_capped(&small, cap).is_ok());
-        assert!(load_file_capped(&small, cap - 1).is_err());
+        assert!(load_file_capped(&small, cap).0.is_ok());
+        assert!(load_file_capped(&small, cap - 1).0.is_err());
         assert_eq!(MAX_LOAD_BYTES, 1 << 30);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2475,6 +2589,71 @@ mod tests {
         assert!(fallback.cell.is_none());
         assert!(fallback.object_by_name(&part.name).is_ok());
         assert!(!fallback.load_notes.is_empty());
+    }
+
+    /// M2-b6: a station load is timed by its parts. Without a linked backup
+    /// there is no cell phase at all; with the sample backup linked, the
+    /// reopen is timed as `cell`; the parts add up to no more than the wall
+    /// time around the call; a file that fails keeps the parts it reached.
+    #[test]
+    fn load_file_timed_reports_every_phase() {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-archive-timed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("demo.ostation");
+        std::fs::write(&plain, save_text(&AppState::demo()).unwrap()).unwrap();
+        let backup = dir.join("sample-cell");
+        crate::imported::write_sample_backup(&backup).unwrap();
+        let mut linked = AppState::demo();
+        linked.cell = Some(crate::imported::ImportedCell::open(&backup).unwrap());
+        let linked_file = dir.join("linked.ostation");
+        std::fs::write(&linked_file, save_text(&linked).unwrap()).unwrap();
+
+        let started = std::time::Instant::now();
+        let (state, t) = load_file_timed(&plain);
+        let wall = started.elapsed();
+        assert!(state.unwrap().cell.is_none());
+        // Every part that ran took some time; the cell phase never ran.
+        for (name, d) in [
+            ("read", t.read),
+            ("parse", t.parse),
+            ("meshes", t.meshes),
+            ("build", t.build),
+        ] {
+            assert!(d > Duration::ZERO, "{name}: {t:?}");
+        }
+        assert_eq!(t.cell, Duration::ZERO, "{t:?}");
+        assert!(t.total() <= wall, "{t:?} > {wall:?}");
+        let names: Vec<&str> = t.phases().iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["read", "parse", "meshes", "build", "cell"]);
+        assert_eq!(t.phases()[4].1, t.cell);
+
+        let (state, t) = load_file_timed(&linked_file);
+        assert!(state.unwrap().cell.is_some());
+        assert!(t.cell > Duration::ZERO, "{t:?}");
+        // The reopen is the cell phase, not part of building.
+        assert!(t.total() >= t.cell + t.build);
+
+        // Text that is not JSON: read and parsed, nothing built.
+        let broken = dir.join("broken.ostation");
+        std::fs::write(&broken, "{\"format\":").unwrap();
+        let (state, t) = load_file_timed(&broken);
+        assert!(matches!(state, Err(ArchiveError::Json(_))));
+        assert!(t.read > Duration::ZERO && t.parse > Duration::ZERO, "{t:?}");
+        assert_eq!((t.meshes, t.cell), (Duration::ZERO, Duration::ZERO));
+        // A file that cannot be read has no phase but its read.
+        let (state, t) = load_file_timed(&dir.join("missing.ostation"));
+        assert!(matches!(state, Err(ArchiveError::Io { .. })));
+        assert_eq!(t.parse + t.meshes + t.build + t.cell, Duration::ZERO);
+        // load_text_timed has no read phase.
+        let (_, t) = load_text_timed(&save_text(&AppState::demo()).unwrap());
+        assert_eq!(t.read, Duration::ZERO);
+        assert!(t.meshes > Duration::ZERO);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The demo station with the Table's pair with the tool turned off.

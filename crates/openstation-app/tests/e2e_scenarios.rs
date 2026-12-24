@@ -7579,3 +7579,93 @@ fn sc_m2_20_a_frame_costs_the_same_for_a_small_and_a_large_part() {
         failures.join("\n")
     );
 }
+
+/// SC-M2-20, the station-load step (M2-b6): the demo station with the
+/// generated torus is saved and opened again, through the archive's timed
+/// load and through the engine's `open`; the mesh comes back bit for bit,
+/// every phase of the load is timed and `perf.report` lists it. The window
+/// half (the load until every mesh is drawn, under 1 s on the optimized
+/// build) is the `--perf-check` station lines; nothing is timed here.
+#[test]
+fn sc_m2_20_station_with_the_generated_mesh_reloads_exactly() {
+    use openstation_app::state::{ImportAs, read_part_timed};
+    use std::time::Duration;
+
+    let dir = scratch("sc-m2-20-station");
+    // GIVEN the demo station with the generated torus (n = 100), imported
+    // as the window imports it, saved through the engine.
+    let mut app = AppAutomation::new(AppState::demo());
+    let glb = dir.join("torus.glb");
+    engine(
+        &mut app,
+        &format!("perf.model file=\"{}\" triangles=20000", glb.display()),
+    )
+    .unwrap();
+    let (read, _) = read_part_timed(&glb);
+    let part = app
+        .state
+        .add_read_part(&glb, read.unwrap(), ImportAs::Parts)
+        .unwrap();
+    let mesh_of = |state: &AppState| {
+        let id = state.object_by_name("torus").unwrap();
+        let mesh = state.station.object(id).and_then(|o| o.mesh).unwrap();
+        state.station.mesh_arc(mesh).unwrap()
+    };
+    let before = mesh_of(&app.state);
+    assert_eq!(part.triangles, 20_000);
+    assert_eq!(before.positions().len(), 10_000);
+    let file = dir.join("with-torus.ostation");
+    engine(&mut app, &format!("save path=\"{}\"", file.display())).unwrap();
+
+    // WHEN it is opened again through the archive's timed load.
+    let (loaded, timing) = archive::load_file_timed(&file);
+    let loaded = loaded.unwrap();
+    // THEN the torus is the same mesh, bit for bit (positions are stored
+    // exactly, f32 through f64 and back).
+    let after = mesh_of(&loaded);
+    let bits = |m: &station_model::mesh::Mesh| -> Vec<[u32; 3]> {
+        m.positions()
+            .iter()
+            .map(|p| p.to_array().map(f32::to_bits))
+            .collect()
+    };
+    assert!(bits(&before) == bits(&after), "positions differ");
+    assert!(before.triangles() == after.triangles(), "triangles differ");
+    // AND every phase that ran is timed; no backup is linked, so no cell.
+    for (name, d) in timing.phases() {
+        if name == "cell" {
+            assert_eq!(d, Duration::ZERO);
+        } else {
+            assert!(d > Duration::ZERO, "{name}: {timing:?}");
+        }
+    }
+    // AND saving the reopened station writes the same file again.
+    let text = std::fs::read_to_string(&file).unwrap();
+    let again = archive::save_text(&loaded).unwrap();
+    assert_eq!(
+        archive::save_text(&archive::load_text(&again).unwrap()).unwrap(),
+        again
+    );
+    assert!(text.contains("\"positions\":["), "number arrays");
+
+    // WHEN the engine opens it (a script, the local API, MCP headless).
+    let mut fresh = AppAutomation::new(AppState::demo());
+    engine(&mut fresh, &format!("open path=\"{}\"", file.display())).unwrap();
+    // THEN perf.report lists the station load with its phases and counts.
+    let report = engine(&mut fresh, "perf.report").unwrap();
+    let row = report
+        .rows
+        .iter()
+        .find(|r| r.starts_with("last station load: with-torus.ostation: "))
+        .unwrap_or_else(|| panic!("{:?}", report.rows));
+    for phase in ["read ", "parse ", "meshes ", "build ", "cell "] {
+        assert!(row.contains(phase), "{phase}: {row}");
+    }
+    let load = fresh.perf.last_station_load.clone().unwrap();
+    assert!(load.triangles > 20_000, "the torus and the demo: {load:?}");
+    assert!(row.ends_with(&format!(
+        "; {} triangles, {} vertices",
+        load.triangles, load.vertices
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}

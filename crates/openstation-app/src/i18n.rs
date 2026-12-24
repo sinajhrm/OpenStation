@@ -3106,7 +3106,7 @@ work_texts! {
     // The perf check (perf.orbit, perf.report, --perf-check; M2-b1).
     PerfOrbitNeedsWindow => "perf.orbit needs the window: open OpenStation and type it in the Command line (it turns the 3D view for a few seconds in each display mode).",
     PerfOrbitAsked => "Perf orbit asked for: {}, {} s each, vsync off while it runs; Esc stops it.",
-    PerfNothingYet => "Nothing measured yet: import a part, or run perf.orbit in the window.",
+    PerfNothingYet => "Nothing measured yet: import a part, open a station, or run perf.orbit in the window.",
     PerfReportTitle => "What this run of OpenStation measured:",
     PerfOrbitBusy => "A perf orbit is already running (Esc stops it).",
     PerfOrbitRunning => "Perf orbit: {} ({} of {}); Esc stops it.",

@@ -1440,6 +1440,45 @@ fn perf_report_says_nothing_measured_yet() {
     );
 }
 
+/// M2-b6: `open` without a window times the station until it is built;
+/// `perf.report` lists it with the archive's phases (nothing draws it).
+#[test]
+fn open_without_a_window_times_the_station_load() {
+    let dir = scratch("perf-open");
+    let file = dir.join("timed.ostation");
+    let mut app = AppAutomation::new(AppState::demo());
+    run(&mut app, &format!("save path=\"{}\"", file.display()));
+    assert_eq!(app.perf.last_station_load, None, "a save is not a load");
+    run(&mut app, &format!("open path=\"{}\"", file.display()));
+    let load = app.perf.last_station_load.clone().expect("timed");
+    assert_eq!(load.what, "timed.ostation");
+    let phases: Vec<&str> = load.phases.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(phases, ["read", "parse", "meshes", "build", "cell"]);
+    assert_eq!(load.total_s, None);
+    let out = run(&mut app, "perf.report");
+    assert_eq!(out.rows.len(), 1, "{:?}", out.rows);
+    assert!(
+        out.rows[0]
+            .starts_with("last station load: timed.ostation: not drawn (no renderer) (read "),
+        "{:?}",
+        out.rows
+    );
+    assert!(out.rows[0].contains(", cell 0.000); "), "{:?}", out.rows);
+    // A station that fails to open leaves the last figures as they were.
+    let bad = dir.join("bad.ostation");
+    std::fs::write(&bad, "not json").unwrap();
+    let e = api::run(
+        &mut Ctx {
+            app: &mut app,
+            settings: None,
+        },
+        &Call::parse(&format!("open path=\"{}\"", bad.display())).unwrap(),
+    );
+    assert!(e.is_err());
+    assert_eq!(app.perf.last_station_load, Some(load));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn perf_commands_have_their_kinds() {
     use openstation_app::agent::{always_asks, is_reading};

@@ -2,7 +2,7 @@
 
 **Milestone:** M2 (Acceptance 1: "A ≥1M-triangle glTF loads in under 5 s and orbits smoothly at 60 fps (budgets in quality.md)"; docs/quality.md: "60 fps viewport at 1M triangles")
 **Brief:** [docs/plan/m2-perf.md](../../docs/plan/m2-perf.md), packages M2-b1 .. M2-b6
-**Status:** written by M2-b1 (the perf harness), structural half completed by M2-b5 (the E2E test below), CPU half by M2-b5a (the frame-cost test below, which runs on Windows, Linux and macOS). The window half is `openstation.cmd perf` / `openstation.sh perf`; its figures are taken on the development PC and quoted in docs/progress.md. The reading of the M2 performance box has two halves (docs/decisions.md, "User decisions on the plan", point 5): the window half on the optimized build with vsync off on a real GPU, and the CPU half as a test on all three systems; the box is ticked when both are green. The station-load step is added by M2-b6.
+**Status:** written by M2-b1 (the perf harness), structural half completed by M2-b5 (the E2E test below), CPU half by M2-b5a (the frame-cost test below, which runs on Windows, Linux and macOS). The window half is `openstation.cmd perf` / `openstation.sh perf`; its figures are taken on the development PC and quoted in docs/progress.md. The reading of the M2 performance box has two halves (docs/decisions.md, "User decisions on the plan", point 5): the window half on the optimized build with vsync off on a real GPU, and the CPU half as a test on all three systems; the box is ticked when both are green. The station-load step (docs/quality.md: "Station load under 1 s.", a quality budget, not the M2 box) was added by M2-b6.
 **Tags:** M2 perf import
 
 ## User goal
@@ -35,9 +35,21 @@ SCENARIO SC-M2-20: A generated million-triangle glTF loads and orbits within bud
          asserted; work no counter sees, such as an edge list built again on the CPU, shows
          only in this ratio)
   TAGS:  M2 perf import
+
+STEP station load (M2-b6):
+  GIVEN  the demo station with the generated torus (cargo test: n = 100; perf check: the size
+         asked for, 1,002,528 triangles by default), saved as a .ostation
+  WHEN   it is opened again through archive::load_file_timed, through the engine's `open`,
+         and (window half) by `--perf-check` through the window's own Open, beside the demo
+         station and the demo station linked to the synthetic sample backup
+  THEN   the torus comes back bit for bit, every phase of the load is timed (read, parse,
+         meshes, build; cell only with a linked backup), perf.report lists the station load;
+         window half (optimized build, development PC only, not CI): one line per station,
+         its load until every mesh is drawn (read, parse, meshes, build, cell, swap, upload),
+         pass under 1 s, reported beside the glTF verdict
 ```
 
-## What is automated, and where (as of M2-b5a)
+## What is automated, and where (as of M2-b6)
 
 Runs in `cargo test`, in CI on Windows, Linux and macOS (no absolute time is asserted anywhere in `cargo test`; the CPU half compares two times taken in the same run):
 
@@ -60,12 +72,17 @@ Runs in `cargo test`, in CI on Windows, Linux and macOS (no absolute time is ass
 | Vsync off for the run only: the saved surface config, global mode and tool come back at the end and on a stop | `ui::perfrun::tests::perf_run_restores_the_surface_config` |
 | Stage logic: floor first, then each mode; skip, count, release | `ui::perfrun::tests::a_run_counts_each_stage_after_the_skipped_frames` |
 | Nearest-rank percentiles, the capped floor, the JSON summary | `perf::tests::percentiles_of_known_series`, `capped_floor_is_detected`, `stats_json_has_every_mode_and_the_context` |
-
-Still to come (named in the brief): the station-load step (M2-b6).
+| **The station-load step** (M2-b6): the demo station with the generated torus (n = 100) saved and opened again through `archive::load_file_timed` and through the engine's `open`; the torus bit for bit, every phase timed, no cell phase without a backup, `perf.report` lists the load; saving the reopened station is a fixed point | `tests/e2e_scenarios.rs::sc_m2_20_station_with_the_generated_mesh_reloads_exactly` |
+| A station load is timed by its parts; the cell phase is zero without a linked backup and is the reopen with one; a broken or missing file keeps the parts it reached | `archive::tests::load_file_timed_reports_every_phase` |
+| The three sample stations are written, open, the linked one reopens its backup, the big one holds the torus exactly, the folder goes with the set | `perf::tests::sample_stations_are_generated_and_load` |
+| A station's budget (under 1 s), its line and the JSON's station list; a miss is reported, a station that could not be measured fails the check | `perf::tests::a_station_load_has_its_own_budget_and_line`, `the_check_json_lists_each_station_with_its_verdict`, `ui::perfrun::tests::the_station_summary_reports_misses_and_fails_on_errors` |
+| A station opened in the window is timed (the archive's phases and the window's swap; no upload without a renderer); `open` without a window is timed until built | `tests/ui_headless.rs::a_station_opened_in_the_window_is_timed_for_perf_report`, `tests/api_engine.rs::open_without_a_window_times_the_station_load` |
 
 ## The window half
 
 `openstation.cmd perf` (Windows) or `./openstation.sh perf` (Linux, macOS) builds the optimized program and runs `--perf-check` for the indexed and the unindexed model. Each run: `perf.model` into the temporary folder; the import through the background task, as File ▸ Import does; the load time from before the file is read to the first frame after the renderer holds the mesh; then `perf.orbit`: an empty-scene orbit first (no part drawn: a floor within 10 % of 16.7, 31.2 or 33.3 ms means the display caps the frames, reported as "capped", never a pass), then 3 s per display mode set through `display.global`, with vsync off (`AutoNoVsync`) for the run only. It prints the adapter, the present mode asked for, the window size, the load and its phases, and per mode the frame count, p50 / p95 / p99 / max interval, frames a second at p50 and the frames over 16.7 ms; exit code 0 only when the load is under 5 s, every mode's p95 is at most 16.7 ms and the floor is not capped.
+
+Then (M2-b6) it writes the sample stations into the temporary folder (the demo station; the demo station linked to the synthetic sample backup, so the load reopens and builds a backup; the demo station with an indexed torus of the size asked for), opens each through the window's own Open, and prints one line per station: `station <file>: <total> s (read, parse, meshes, build, cell, swap, upload); <triangles>, <vertices> - pass|miss (budget < 1 s)`, then `stations: PASS` or how many miss. A station over its budget is reported and does not change the exit code (the station budget is docs/quality.md's, not the M2 box); a station that could not be written or opened fails the check. The north-star stations join the list when the app has them.
 
 This half needs a real window on a real GPU and an unshared machine, so it is not a CI step. Its figures are quoted with the adapter line in docs/progress.md; macOS, Linux and other GPUs stay [UNVERIFIED] until someone runs `./openstation.sh perf` there.
 

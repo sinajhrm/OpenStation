@@ -389,13 +389,6 @@ impl Mesh {
         self.edges.get()
     }
 
-    /// The same as [`Mesh::display_edges`] (the name it had while
-    /// `display_edges` still returned a copy).
-    #[must_use]
-    pub fn display_edges_shared(&self) -> Arc<[[u32; 2]]> {
-        self.display_edges()
-    }
-
     /// Vertex positions.
     #[must_use]
     pub fn positions(&self) -> &[Vec3] {
@@ -984,13 +977,8 @@ mod tests {
         // A clone taken right after shares edges that prewarm built.
         let copy = fresh.clone();
         assert!(Arc::ptr_eq(&copy.display_edges(), &fresh.display_edges()));
-        // Every call hands out the one cached list, under either name:
-        // nothing is copied.
+        // Every call hands out the one cached list: nothing is copied.
         assert!(Arc::ptr_eq(&fresh.display_edges(), &fresh.display_edges()));
-        assert!(Arc::ptr_eq(
-            &fresh.display_edges(),
-            &fresh.display_edges_shared()
-        ));
     }
 
     #[test]

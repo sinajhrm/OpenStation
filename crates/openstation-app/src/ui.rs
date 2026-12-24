@@ -1084,8 +1084,12 @@ impl OpenStationApp {
     /// Replace the whole app state with a station loaded from `path`;
     /// whether it loaded (the status bar says what happened either way).
     fn load_station_file(&mut self, path: &std::path::Path) -> bool {
-        match crate::archive::load_file(path) {
+        // Timed from here until every mesh of it is drawn (`perf.report`).
+        let started = std::time::Instant::now();
+        let (loaded, timing) = crate::archive::load_file_timed(path);
+        match loaded {
             Ok(mut state) => {
+                let load = crate::perf::LoadResult::station(path, &timing, &state);
                 state.station_path = Some(path.to_path_buf());
                 let notes = std::mem::take(&mut state.load_notes);
                 let restored_cell = state
@@ -1108,6 +1112,7 @@ impl OpenStationApp {
                 }
                 self.status = msg;
                 self.remember(path);
+                self.note_station_load(started, load);
                 true
             }
             Err(e) => {

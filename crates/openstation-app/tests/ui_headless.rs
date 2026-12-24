@@ -196,6 +196,67 @@ fn an_import_in_the_window_is_timed_for_perf_report() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every station opened in the window is timed (M2-b6): the archive's
+/// read, parse, meshes, build and cell phases and the window's swap; without
+/// a renderer it settles as not drawn (no upload phase, no total).
+#[test]
+fn a_station_opened_in_the_window_is_timed_for_perf_report() {
+    let dir = scratch("perf-station");
+    let file = dir.join("timed.ostation");
+    let demo = openstation_app::state::AppState::demo();
+    std::fs::write(&file, openstation_app::archive::save_text(&demo).unwrap()).unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    assert!(h.app.automation.perf.last_station_load.is_none());
+    // WHEN it is opened in the window as File > Open does.
+    h.call(&openstation_app::api::Call::new("open").with("path", file.display().to_string()))
+        .unwrap();
+    assert_eq!(
+        h.app.automation.state.station_path.as_deref(),
+        Some(file.as_path())
+    );
+    // THEN the next frame settles it.
+    h.frames(1);
+    let load = h
+        .app
+        .automation
+        .perf
+        .last_station_load
+        .clone()
+        .expect("timed");
+    assert_eq!(load.what, "timed.ostation");
+    let phases: Vec<&str> = load.phases.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(phases, ["read", "parse", "meshes", "build", "cell", "swap"]);
+    let took = |name: &str| load.phases.iter().find(|(n, _)| n == name).map(|p| p.1);
+    // No linked backup: no cell phase.
+    assert_eq!(took("cell"), Some(0.0));
+    for name in ["read", "parse", "meshes", "build"] {
+        assert!(took(name).is_some_and(|s| s > 0.0), "{name}: {load:?}");
+    }
+    assert_eq!(load.total_s, None);
+    // The station's meshes, each once, the robot's links among them.
+    let station = &h.app.automation.state.station;
+    let meshes: std::collections::BTreeSet<_> =
+        station.objects().iter().filter_map(|o| o.mesh).collect();
+    let triangles: usize = meshes
+        .iter()
+        .map(|&m| station.mesh(m).unwrap().triangle_count())
+        .sum();
+    assert_eq!(load.triangles, triangles);
+    assert!(meshes.len() > 2, "{meshes:?}");
+    // The import slot is untouched.
+    assert!(h.app.automation.perf.last_import.is_none());
+    let report = h.run("perf.report").unwrap();
+    assert!(
+        report.rows.iter().any(|r| r
+            .starts_with("last station load: timed.ostation: not drawn (no renderer) (read ")
+            && r.contains(", swap ")),
+        "{:?}",
+        report.rows
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SC-M2-22 in the window, with the demo station and with a backup open:
 /// a STEP assembly opened as File > Import opens a part file lands as five
 /// parts, all selected and focused together, the status bar says so, and
