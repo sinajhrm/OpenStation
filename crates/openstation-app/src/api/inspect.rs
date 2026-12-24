@@ -580,7 +580,7 @@ fn module_index(cell: &crate::imported::ImportedCell, m: &str) -> Option<usize> 
 }
 
 /// The name after `MODULE` in a module's text.
-fn module_name(text: &str) -> Option<&str> {
+pub(crate) fn module_name(text: &str) -> Option<&str> {
     text.lines().find_map(|l| {
         let t = l.trim_start();
         let rest = t

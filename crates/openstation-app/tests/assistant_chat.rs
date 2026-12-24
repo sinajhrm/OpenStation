@@ -4417,3 +4417,510 @@ fn an_unreachable_provider_offers_the_local_one() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- M8-2a7: allow rules, Apply all, the sent-data log, ai.context,
+// ---- @module:Name
+
+/// Passes every request on to the scripted provider, recording what the
+/// sent-data log must not hold (the headers) and what it must (each body's
+/// size in bytes).
+struct Recorder {
+    inner: Arc<Scripted>,
+    sizes: Mutex<Vec<usize>>,
+    headers: Mutex<Vec<(String, String)>>,
+}
+
+impl Recorder {
+    fn new(inner: Arc<Scripted>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            sizes: Mutex::new(Vec::new()),
+            headers: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl Transport for Recorder {
+    fn send(
+        &self,
+        req: &HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        cancel: &AtomicBool,
+    ) -> Result<HttpHead, HttpError> {
+        self.sizes.lock().unwrap().push(req.body.len());
+        self.headers
+            .lock()
+            .unwrap()
+            .extend(req.headers.iter().cloned());
+        self.inner.send(req, sink, cancel)
+    }
+}
+
+/// The window (settings in memory) with `t` as the provider's transport, the
+/// demo station or the synthetic backup at `backup` open, Anthropic set up
+/// at a local address that signs in with nothing, the assistant on, in Ask.
+fn ask_window(
+    t: Arc<dyn Transport>,
+    backup: Option<&std::path::Path>,
+) -> openstation_app::ui::testkit::Headless {
+    let mut h =
+        openstation_app::ui::testkit::Headless::new(openstation_app::ui::Startup::default());
+    h.use_assistant_transport(t);
+    h.frames(2);
+    if let Some(b) = backup {
+        h.run(&format!("open path=\"{}\"", b.display())).unwrap();
+        assert!(h.app.automation.state.cell.is_some());
+    }
+    h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9 auth=none")
+        .unwrap();
+    h.run("ai.enable").unwrap();
+    h.run("ai.mode mode=ask").unwrap();
+    h
+}
+
+/// Frames until a card of an AI client waits (at most 2000).
+fn until_card(h: &mut openstation_app::ui::testkit::Headless) {
+    let mut frames = 0;
+    while h.ai_cards_waiting() == 0 && frames < 2000 {
+        h.frames(1);
+        frames += 1;
+    }
+    h.frames(2);
+}
+
+fn has_target(h: &openstation_app::ui::testkit::Headless, name: &str) -> bool {
+    h.app.automation.state.target_by_name(name).is_some()
+}
+
+fn align_path_10() -> Value {
+    json!({"paths": "Path_10", "to": "Table.top", "from": "wobj_plate", "offset": 50})
+}
+
+/// SC-M8-02, allow rules and the sent-data log, in the window: a rule for
+/// one change lets it run at once in Ask while another change waits for its
+/// card; `ai.allow` refuses a command no rule can cover, saying why; and
+/// `ai.sent` lists each request with its size in bytes.
+#[test]
+fn allow_rules_and_the_sent_log() {
+    // GIVEN a scripted model that adds a target and moves Path_10 in one
+    // turn, then answers; Ask mode; a rule for target.create.
+    let scripted = Scripted::ok(vec![
+        turn_in(
+            Kind::Anthropic,
+            "",
+            &[
+                ("toolu_1", "target_create", new_target("T_allowed")),
+                ("toolu_2", "align", align_path_10()),
+            ],
+        ),
+        turn("Done.", None),
+    ]);
+    let t = Recorder::new(scripted.clone());
+    let mut h = ask_window(t.clone(), None);
+    // A rule can cover a change only: never a controller command, a file
+    // command, a setting, a reading command or one hidden from AI clients.
+    for (line, says) in [
+        ("ai.allow name=simulate", "acts on the controller"),
+        ("ai.allow name=save", "works with files"),
+        ("ai.allow name=settings.trace", "changes a setting"),
+        ("ai.allow name=find", "only reads"),
+        ("ai.allow name=ai.key", "never offered to the assistant"),
+        ("ai.allow name=no.such.command", "there is no command"),
+    ] {
+        let e = h.run(line).unwrap_err();
+        assert!(e.message.contains(says), "{line}: {}", e.message);
+    }
+    assert!(
+        h.run("ai.allow")
+            .unwrap()
+            .message
+            .starts_with("no allow rules")
+    );
+    // By its tool name, as a model writes it.
+    let added = h.run("ai.allow name=target_create").unwrap();
+    assert!(
+        added.message.contains("runs target.create without asking"),
+        "{}",
+        added.message
+    );
+    let list = h.run("ai.allow").unwrap();
+    assert!(
+        list.rows.iter().any(|r| r.starts_with("target.create — ")),
+        "{:?}",
+        list.rows
+    );
+    let before = target(&h.app.automation, "Target_10");
+    // WHEN the user asks.
+    h.run("ai.ask text=\"Add a target, then put Path_10 on the table.\"")
+        .unwrap();
+    until_card(&mut h);
+    // THEN the allowed change ran at once and the other waits for its card.
+    assert!(has_target(&h, "T_allowed"), "the allowed change ran");
+    assert_eq!(h.ai_cards_waiting(), 1, "align waits for the user");
+    assert_eq!(target(&h.app.automation, "Target_10"), before);
+    // The card offers Apply all in this chat, and Always allow for align
+    // (a change a rule can cover).
+    let texts = h.texts();
+    {
+        use openstation_app::i18n::{WorkText as W, fill, tw};
+        assert!(
+            texts.iter().any(|x| x == tw(W::AssistApplyAll)),
+            "{texts:#?}"
+        );
+        let always = fill(tw(W::AssistAlwaysAllow), &["align"]);
+        assert!(texts.contains(&always), "{texts:#?}");
+        // WHEN the user skips it.
+        assert!(h.click_text(tw(W::McpSkip)));
+    }
+    settle(&mut h);
+    assert_eq!(target(&h.app.automation, "Target_10"), before, "skipped");
+    assert_eq!(scripted.seen.lock().unwrap().len(), 2);
+    // THEN `ai.sent` lists the two requests, each with its size in bytes.
+    let sizes = t.sizes.lock().unwrap().clone();
+    assert_eq!(sizes.len(), 2);
+    let sent = h.run("ai.sent").unwrap();
+    assert!(
+        sent.message.starts_with("2 request(s) sent in chat chat-"),
+        "{}",
+        sent.message
+    );
+    assert_eq!(sent.rows.len(), 2, "{:?}", sent.rows);
+    for (row, size) in sent.rows.iter().zip(&sizes) {
+        assert!(row.contains(&format!(": {size} bytes, ")), "{row}");
+        assert!(
+            row.contains("anthropic") && row.contains("127.0.0.1"),
+            "{row}"
+        );
+    }
+    // The second request adds the round's results after the model's turn.
+    assert!(sent.rows[1].contains(", 1 new, "), "{}", sent.rows[1]);
+    // An empty `path=` is not given, as without the window: the rows only.
+    for line in ["ai.sent path=", "ai.sent path=\"  \""] {
+        let same = h.run(line).unwrap();
+        assert_eq!(same.rows, sent.rows, "{line}");
+    }
+    // Written as CSV: a head and a row per request.
+    let dir = scratch("sentcsv");
+    let csv = dir.join("sent.csv");
+    let w = h
+        .run(&format!("ai.sent path=\"{}\"", csv.display()))
+        .unwrap();
+    assert!(
+        w.rows
+            .last()
+            .unwrap()
+            .starts_with("2 request(s) written to")
+    );
+    assert_eq!(std::fs::read_to_string(&csv).unwrap().lines().count(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Apply all in this chat" lasts for the chat only, and "Always allow" on a
+/// card adds a rule through the engine.
+#[test]
+fn apply_all_lasts_for_this_chat_only() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    // GIVEN a model that moves Path_10, then adds a target, then answers; a
+    // second chat in which it adds two targets.
+    let scripted = Scripted::ok(vec![
+        turn("", Some(("toolu_1", "align", align_path_10()))),
+        turn("", Some(("toolu_2", "target_create", new_target("T_all")))),
+        turn("Both done.", None),
+        turn("", Some(("toolu_3", "target_create", new_target("T_next")))),
+        turn("Added.", None),
+        turn("", Some(("toolu_4", "target_create", new_target("T_rule")))),
+        turn("Added again.", None),
+    ]);
+    let mut h = ask_window(scripted.clone(), None);
+    let before = target(&h.app.automation, "Target_10");
+    h.run("ai.ask text=\"Put Path_10 on the table, then add a target.\"")
+        .unwrap();
+    until_card(&mut h);
+    assert_eq!(h.ai_cards_waiting(), 1);
+    // WHEN the user presses Apply all in this chat.
+    assert!(h.click_text(tw(W::AssistApplyAll)));
+    settle(&mut h);
+    // THEN the change is applied (through the engine's ai.allow all=true,
+    // shown in the Command line), and the chat's next change runs without a
+    // card.
+    assert!(
+        h.console_commands()
+            .iter()
+            .any(|c| c == "ai.allow all=true"),
+        "{:?}",
+        h.console_commands()
+    );
+    assert_ne!(target(&h.app.automation, "Target_10"), before, "applied");
+    assert!(
+        has_target(&h, "T_all"),
+        "no card for the chat's next change"
+    );
+    assert_eq!(h.ai_cards_waiting(), 0);
+    assert_eq!(scripted.seen.lock().unwrap().len(), 3);
+    // WHEN a new chat begins: THEN its change waits for its card again.
+    h.run("ai.chat.new").unwrap();
+    h.run("ai.ask text=\"Add one more target.\"").unwrap();
+    until_card(&mut h);
+    assert_eq!(h.ai_cards_waiting(), 1, "a new chat asks again");
+    assert!(!has_target(&h, "T_next"));
+    // WHEN the user ticks Always allow target.create and applies.
+    let always = fill(tw(W::AssistAlwaysAllow), &["target.create"]);
+    assert!(h.click_text(&always), "{:#?}", h.texts());
+    assert!(h.click_text(tw(W::McpApply)), "{:#?}", h.texts());
+    settle(&mut h);
+    // THEN it ran, and the rule was added through the engine.
+    assert!(has_target(&h, "T_next"));
+    assert!(
+        h.console_commands()
+            .iter()
+            .any(|c| c == "ai.allow name=target.create"),
+        "{:?}",
+        h.console_commands()
+    );
+    assert!(
+        h.run("ai.allow")
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.starts_with("target.create"))
+    );
+    // AND the next such change, in this chat or any other, runs at once.
+    h.run("ai.ask text=\"And another.\"").unwrap();
+    settle(&mut h);
+    assert!(has_target(&h, "T_rule"));
+    assert_eq!(h.ai_cards_waiting(), 0);
+    // `all=` goes alone; it needs the open chat (not without the window).
+    let e = h.run("ai.allow all=true name=align").unwrap_err();
+    assert_eq!(e.message, tw(W::AssistAllAlone));
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut ctx = openstation_app::api::Ctx {
+        app: &mut app,
+        settings: Some(&mut settings),
+    };
+    let e = openstation_app::api::run(
+        &mut ctx,
+        &openstation_app::api::Call::parse("ai.allow all=true").unwrap(),
+    )
+    .unwrap_err();
+    assert!(e.message.contains("Assistant panel"), "{}", e.message);
+    // A Session: off when the chat begins, and when it is opened again.
+    let (ai, p) = setup();
+    let mut s = Session::new(&ai, p.clone(), scripted.clone(), Arc::new(|| {}));
+    assert!(!s.apply_all());
+    assert!(s.set_apply_all(true));
+    let call = mcp::ToolCall {
+        name: "align".into(),
+        arguments: align_path_10().as_object().cloned().unwrap(),
+        answers: mcp::Map::new(),
+        can_ask: false,
+        client: assistant::CLIENT.into(),
+    };
+    let allow = std::collections::BTreeSet::new();
+    assert_eq!(
+        s.call_mode(PermissionMode::Ask, &allow, &call),
+        PermissionMode::Auto
+    );
+    let again = Session::resume(&ai, s.chat.clone(), p, scripted, Arc::new(|| {}));
+    assert!(!again.apply_all(), "never saved with the chat");
+    assert_eq!(
+        again.call_mode(PermissionMode::Ask, &allow, &call),
+        PermissionMode::Ask
+    );
+}
+
+/// The sent-data log never holds a key, a header or an Authorization value:
+/// the provider's key is planted in a key store in memory and goes out in a
+/// header; the log beside the chat (and every file of the settings folder)
+/// is searched for it.
+#[test]
+fn sent_log_has_no_key_or_header() {
+    use openstation_app::api::{self, Call, Ctx};
+    const KEY: &str = "sk-test-PLANTED";
+    let dir = scratch("sentkey");
+    let mut ai = own_store(Some(dir.clone()));
+    let mut p = ai_core::providers::presets().remove(0).provider;
+    p.base_url = "http://127.0.0.1:9".into();
+    assert!(matches!(p.auth, ai_core::providers::Auth::StoredKey(_)));
+    ai.providers.push(p.clone());
+    ai.secrets()
+        .set(&ai_core::secrets::key_name(&p.id), KEY)
+        .unwrap();
+    let scripted = Scripted::ok(vec![turn("The table is 600 mm away.", None)]);
+    let t = Recorder::new(scripted);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Where is the table?").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    // The key went out, in a header.
+    assert!(
+        t.headers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, v)| v.contains(KEY)),
+        "the planted key reached the transport"
+    );
+    // THEN the chat's log, beside it, has one line and none of it.
+    let chats = dir.join("ai-chats");
+    let lines = assistant::sent_log::read(&chats, &s.chat.id);
+    assert_eq!(lines.len(), 1);
+    let text = std::fs::read_to_string(assistant::sent_log::path(&chats, &s.chat.id)).unwrap();
+    let lower = text.to_ascii_lowercase();
+    for never in [
+        KEY.to_ascii_lowercase().as_str(),
+        "x-api-key",
+        "authorization",
+        "/v1/messages",
+    ] {
+        assert!(!lower.contains(never), "{never} in {text}");
+    }
+    let v: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(v["host"], "127.0.0.1");
+    assert_eq!(v["bytes"], t.sizes.lock().unwrap()[0]);
+    assert!(
+        v["new"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("Where is the table?")
+    );
+    // Nowhere in the settings folder.
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !String::from_utf8_lossy(&bytes).contains(KEY),
+                    "{} holds the key",
+                    path.display()
+                );
+            }
+        }
+    }
+    // The engine reads the kept log and context without the window.
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = ai;
+    let id = s.chat.id.clone();
+    let mut ctx = Ctx {
+        app: &mut app,
+        settings: Some(&mut settings),
+    };
+    let sent = api::run(&mut ctx, &Call::new("ai.sent").with("id", &id)).unwrap();
+    assert!(
+        sent.message.starts_with("1 request(s) sent in chat"),
+        "{}",
+        sent.message
+    );
+    assert!(
+        sent.rows[0].contains(" bytes, 1 messages, 1 new, "),
+        "{}",
+        sent.rows[0]
+    );
+    let jsonl = dir.join("copy.jsonl");
+    api::run(
+        &mut ctx,
+        &Call::new("ai.sent")
+            .with("id", &id)
+            .with("path", jsonl.to_string_lossy().as_ref()),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&jsonl).unwrap().trim(), lines[0]);
+    let context = api::run(&mut ctx, &Call::new("ai.context").with("id", &id)).unwrap();
+    assert!(
+        context.rows.iter().any(|r| r.starts_with("station: ")),
+        "{:?}",
+        context.rows
+    );
+    assert!(
+        context
+            .rows
+            .last()
+            .unwrap()
+            .contains("counted 1000 input tokens"),
+        "{:?}",
+        context.rows
+    );
+    for (line, says) in [
+        ("ai.sent", "needs id="),
+        ("ai.context", "needs id="),
+        ("ai.sent id=chat-nope", "there is no chat"),
+        ("ai.context id=chat-nope", "there is no chat"),
+    ] {
+        let e = api::run(&mut ctx, &Call::parse(line).unwrap()).unwrap_err();
+        assert!(e.message.contains(says), "{line}: {}", e.message);
+    }
+    // Deleting the chat deletes its log.
+    api::run(&mut ctx, &Call::new("ai.chat.delete").with("id", &id)).unwrap();
+    assert!(!assistant::sent_log::path(&chats, &id).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-M8-02, `@module:Name` (U6), in the window with an opened backup and
+/// with the demo station: the module's RAPID goes with the words as an
+/// `<about>` block, `ai.context` counts it among the attachments, and a
+/// module that does not exist is said in its block (the request still goes).
+#[test]
+fn module_mention_attaches_the_module_text() {
+    let dir = scratch("module");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [true, false] {
+        let scripted = Scripted::ok(vec![turn("It looks fine.", None)]);
+        let mut h = ask_window(scripted.clone(), with_backup.then_some(backup.as_path()));
+        let names = assistant::modules::names(&h.app.automation.state);
+        let name = names.first().cloned().unwrap();
+        // WHEN the user asks about one module and one that does not exist.
+        h.run(&format!(
+            "ai.ask text=\"check @module:{name} and @module:Nope, please\""
+        ))
+        .unwrap();
+        settle(&mut h);
+        // THEN the first request's message holds the module's text and the
+        // missing one's reason.
+        let seen = scripted.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "backup open: {with_backup}");
+        let first = message_text(&seen[0]["messages"][0]);
+        let open = format!("<about name=\"module:{name}\">\n");
+        let at = first
+            .find(&open)
+            .unwrap_or_else(|| panic!("no block for {name} in {first}"));
+        let block = &first[at..];
+        assert!(
+            block.contains(&format!("MODULE {name}")),
+            "backup open: {with_backup}; {block}"
+        );
+        let missing = if with_backup {
+            "<about name=\"module:Nope\">\nnot found: the backup has no module Nope\n</about>"
+        } else {
+            "<about name=\"module:Nope\">\nnot found: the station's program is the module"
+        };
+        assert!(first.contains(missing), "{first}");
+        assert!(first.contains("<station>"), "the station still comes first");
+        // `ai.context` counts the module among the attachments.
+        let context = h.run("ai.context").unwrap();
+        let tokens = |head: &str| -> u64 {
+            context
+                .rows
+                .iter()
+                .find_map(|r| r.strip_prefix(head))
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("no {head} in {:?}", context.rows))
+        };
+        let module_chars = block
+            .find("</about>")
+            .map_or(block.len(), |e| e + "</about>".len());
+        assert!(
+            tokens("attachments: ") >= (module_chars as u64) / 4,
+            "{:?}",
+            context.rows
+        );
+        assert!(tokens("station: ") > 0, "{:?}", context.rows);
+        assert!(context.message.starts_with("the context holds about "));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

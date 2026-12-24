@@ -626,6 +626,8 @@ pub(super) fn chat_delete(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, Ap
             .ok_or_else(|| ApiError::new("chats are not kept in this run"))?;
         let f = dir.join(format!("{id}.json"));
         std::fs::remove_file(&f).map_err(|_| ApiError::new(format!("there is no chat {id}")))?;
+        // Its sent-data log goes with it (none is fine).
+        let _ = std::fs::remove_file(assistant::sent_log::path(&dir, &id));
         Ok(Outcome::say(format!("chat {id} deleted")))
     })
 }
@@ -980,6 +982,149 @@ pub(super) fn window_only(_: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiE
     Err(ApiError::new(
         "this is for the open chat in the Assistant panel (the OpenStation window)",
     ))
+}
+
+// ---- Allow rules, the sent-data log, the context (M8-2a7) -------------------
+
+/// `ai.allow`: the commands the assistant runs without a change card in Ask
+/// mode. `name=` adds one (refused, with the reason, for a command no rule
+/// can cover: `agent::allow_refusal`), with `remove=true` takes it away;
+/// without `name=` it lists them. `all=` is the open chat's "Apply all in
+/// this chat", which the window runs.
+pub(super) fn allow(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    if a.call().get("all").is_some() {
+        return Err(ApiError::new(
+            "all= applies the open chat's changes without asking, in the Assistant panel (the OpenStation window)",
+        ));
+    }
+    let remove = a.flag_or("remove", false)?;
+    let Some(name) = a.text("name").map(str::to_owned) else {
+        if remove {
+            return Err(ApiError::new(
+                "remove=true needs name= (the rule to take away)",
+            ));
+        }
+        return with_ai(ctx, false, |ai| {
+            Ok(Outcome {
+                message: if ai.allow.is_empty() {
+                    "no allow rules: every change of the assistant waits for your Apply in Ask mode (ai.allow name=<command>)".to_owned()
+                } else {
+                    format!(
+                        "{} allow rule(s): the assistant runs these changes without asking in Ask mode (files still ask)",
+                        ai.allow.len()
+                    )
+                },
+                rows: assistant::allow::rows(&ai.allow),
+                reloaded: false,
+            })
+        });
+    };
+    if remove {
+        return with_ai(ctx, true, |ai| {
+            let before = ai.allow.len();
+            ai.allow.retain(|n| !n.eq_ignore_ascii_case(&name));
+            if ai.allow.len() == before {
+                return Err(ApiError::new(format!(
+                    "there is no allow rule for {name} (ai.allow lists them)"
+                )));
+            }
+            Ok(Outcome::say(format!(
+                "the assistant's {name} waits for your Apply again in Ask mode"
+            )))
+        });
+    }
+    // A command by its name, or by its tool name (`target_spin`).
+    let spec = super::find(&name)
+        .or_else(|| crate::agent::spec_of(&name))
+        .ok_or_else(|| ApiError::new(format!("there is no command {name} (help lists them)")))?;
+    if let Some(why) = crate::agent::allow_refusal(spec) {
+        return Err(ApiError::new(why));
+    }
+    let own = spec.name;
+    with_ai(ctx, true, |ai| {
+        ai.allow.retain(|n| !n.eq_ignore_ascii_case(own));
+        ai.allow.insert(own.to_owned());
+        Ok(Outcome::say(format!(
+            "the assistant runs {own} without asking in Ask mode (ai.allow name={own} remove=true takes it back)"
+        )))
+    })
+}
+
+/// `ai.sent`: a kept chat's sent-data log, one row per request (`path=`
+/// writes it: CSV for a `.csv` file, else its JSON lines). The window gives
+/// the open chat's.
+pub(super) fn sent(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.text("id").map(str::to_owned).ok_or_else(|| {
+        ApiError::new("ai.sent needs id=… (ai.chat.list), or the open chat in the Assistant panel")
+    })?;
+    let path = a.text("path").map(str::to_owned);
+    with_ai(ctx, false, |ai| {
+        let dir = ai
+            .chats_dir()
+            .ok_or_else(|| ApiError::new("chats are not kept in this run"))?;
+        let lines = assistant::sent_log::read(&dir, &id);
+        if lines.is_empty() && !dir.join(format!("{id}.json")).exists() {
+            return Err(ApiError::new(format!(
+                "there is no chat {id} (ai.chat.list)"
+            )));
+        }
+        let (message, rows) =
+            assistant::sent_log::answer(&id, &lines, path.as_deref()).map_err(ApiError::new)?;
+        Ok(Outcome {
+            message,
+            rows,
+            reloaded: false,
+        })
+    })
+}
+
+/// `ai.context`: how full a kept chat's context is, part by part. The
+/// window gives the open chat's (with the provider's count folded in).
+pub(super) fn context(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let id = a.text("id").map(str::to_owned).ok_or_else(|| {
+        ApiError::new(
+            "ai.context needs id=… (ai.chat.list), or the open chat in the Assistant panel",
+        )
+    })?;
+    with_ai(ctx, false, |ai| {
+        let dir = ai
+            .chats_dir()
+            .ok_or_else(|| ApiError::new("chats are not kept in this run"))?;
+        let chat = assistant::load_chats(&dir)
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| ApiError::new(format!("there is no chat {id} (ai.chat.list)")))?;
+        let provider = ai
+            .provider(Some(&chat.provider))
+            .or_else(|| ai.provider(None))
+            .cloned();
+        let (window, model, tools) = match &provider {
+            Some(p) => {
+                let native =
+                    assistant::chain_defers(&assistant::chain_in(&ai.providers, p, &|_| true).0).0;
+                (
+                    assistant::window(p, &ai.prices()),
+                    p.model.clone(),
+                    assistant::request_tools(&chat.tools, &chat.history, native),
+                )
+            }
+            None => (128_000, chat.provider.clone(), chat.tools.clone()),
+        };
+        let (message, rows) =
+            assistant::context_report::report(&assistant::context_report::ContextFacts {
+                chat: &chat,
+                tools: &tools,
+                window,
+                model: &model,
+                share: ai.compact_share(),
+                used: None,
+            });
+        Ok(Outcome {
+            message,
+            rows,
+            reloaded: false,
+        })
+    })
 }
 
 /// `ai.mode`.

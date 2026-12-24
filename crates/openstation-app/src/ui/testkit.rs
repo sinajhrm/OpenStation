@@ -689,6 +689,13 @@ impl Headless {
         self.app.assistant_open_chat()
     }
 
+    /// How many change and question cards of AI clients (the Assistant's
+    /// included) wait for the user.
+    #[must_use]
+    pub fn ai_cards_waiting(&self) -> usize {
+        self.app.ai_cards_waiting()
+    }
+
     /// The status bar's sentence.
     #[must_use]
     pub fn status(&self) -> &str {

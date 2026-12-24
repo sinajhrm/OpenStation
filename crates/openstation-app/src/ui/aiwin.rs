@@ -250,12 +250,6 @@ impl OpenStationApp {
         self.ai.cards.len()
     }
 
-    /// Changes of `client` apply without asking until the window closes
-    /// (the user ticked it on a change card).
-    pub(super) fn ai_trusts(&self, client: &str) -> bool {
-        self.ai.trusted.contains(client)
-    }
-
     /// Take away the cards of `client` (the assistant stopped): nobody
     /// waits for them any more.
     pub(super) fn drop_cards_of(&mut self, client: &str) {
@@ -428,6 +422,8 @@ impl OpenStationApp {
             return;
         };
         let mut done: Option<bool> = None; // Some(true) apply/answer, Some(false) skip/cancel
+        // The built-in assistant's card: "Apply all in this chat" (M8-2a7).
+        let mut all = false;
         let title = match card {
             Card::Approve { .. } => tw(W::McpCardTitle),
             Card::Ask { .. } => tw(W::McpAskTitle),
@@ -508,12 +504,35 @@ impl OpenStationApp {
                             }
                         }
                         ui.add_space(4.0);
-                        if !approval.client.is_empty() && !approval.files {
+                        // The built-in assistant's card (M8-2a7): "Always
+                        // allow <command>" (an allow rule, where one can
+                        // cover it) in place of trusting the client, and
+                        // "Apply all in this chat".
+                        let assistant = approval.client == crate::assistant::CLIENT;
+                        if assistant && !approval.files {
+                            if api::find(&approval.call.name).is_some_and(agent::allow_rule_applies)
+                            {
+                                ui.checkbox(
+                                    trust,
+                                    fill(tw(W::AssistAlwaysAllow), &[&approval.call.name]),
+                                )
+                                .on_hover_text(tw(W::AssistAlwaysAllowTip));
+                            }
+                        } else if !approval.client.is_empty() && !approval.files {
                             ui.checkbox(trust, fill(tw(W::McpTrust), &[&approval.client]));
                         }
                         ui.horizontal(|ui| {
                             if super::kit::primary(ui, tw(W::McpApply), true).clicked() {
                                 done = Some(true);
+                            }
+                            if assistant
+                                && !approval.files
+                                && ui
+                                    .button(tw(W::AssistApplyAll))
+                                    .on_hover_text(tw(W::AssistApplyAllTip))
+                                    .clicked()
+                            {
+                                all = true;
                             }
                             if ui.button(tw(W::McpSkip)).clicked() {
                                 done = Some(false);
@@ -574,8 +593,27 @@ impl OpenStationApp {
                     }
                 }
             });
-        if let Some(yes) = done {
+        if all {
+            self.apply_all_assistant_cards();
+        } else if let Some(yes) = done {
             self.answer_first_card(yes);
+        }
+    }
+
+    /// "Apply all in this chat" on the built-in assistant's card (M8-2a7):
+    /// through the engine (`ai.allow all=true`, shown in the Command line),
+    /// then this card and every change card of the assistant waiting are
+    /// applied; a file command's card still waits (files always ask).
+    pub(super) fn apply_all_assistant_cards(&mut self) {
+        self.run_calls(vec![Call::new("ai.allow").with("all", true)]);
+        while let Some(at) = self.ai.cards.iter().position(|c| {
+            matches!(c, Card::Approve { approval, .. }
+                if approval.client == crate::assistant::CLIENT && !approval.files)
+        }) {
+            if let Some(card) = self.ai.cards.remove(at) {
+                self.ai.cards.push_front(card);
+            }
+            self.answer_first_card(true);
         }
     }
 
@@ -592,7 +630,13 @@ impl OpenStationApp {
                 trust,
             } => {
                 if yes {
-                    if trust {
+                    if trust && approval.client == crate::assistant::CLIENT {
+                        // "Always allow <command>": a rule, through the
+                        // engine (M8-2a7).
+                        self.run_calls(vec![
+                            Call::new("ai.allow").with("name", approval.call.name.as_str()),
+                        ]);
+                    } else if trust {
                         self.ai.trusted.insert(approval.client.clone());
                     }
                     // A station backup command has only started: the
@@ -624,6 +668,11 @@ impl OpenStationApp {
                 let mut mode = self.settings.ai_mode();
                 if mode == PermissionMode::Ask && self.ai.trusted.contains(&tool.client) {
                     mode = PermissionMode::Auto;
+                }
+                // The built-in assistant's call runs in its chat's mode, its
+                // allow rules and "Apply all in this chat" counted (M8-2a7).
+                if tool.client == crate::assistant::CLIENT {
+                    mode = self.assistant_call_mode(&tool);
                 }
                 let env = Env { mode, window: true };
                 // The built-in assistant's question comes back to its own

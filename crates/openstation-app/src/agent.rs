@@ -1324,6 +1324,60 @@ pub fn get_prompt(name: &str, args: &Map<String, Value>) -> Result<Value, String
     }))
 }
 
+// ---- Allow rules of the built-in assistant (M8-2a7) --------------------------
+
+/// Why no allow rule of the assistant (`ai.allow`) can cover a command, or
+/// `None` when one can. A rule lets the assistant run the command in Ask
+/// mode without a change card. It is decided by what the command declares
+/// it does ([`CmdKind`]) and nothing else: only a [`CmdKind::Edit`] command
+/// (tried on a copy, one undo step) can be allowed, and not one that can
+/// name a file ([`Kind::File`] argument), which always asks; never a
+/// `File` command (files always ask), a `Controller` command (a real
+/// controller always asks), a `Setting`, or a command hidden from AI
+/// clients; a `Read` command runs without asking already. Rules and
+/// sources: docs/decisions.md, package M8-2a7.
+#[must_use]
+pub fn allow_refusal(spec: &Spec) -> Option<String> {
+    let name = spec.name;
+    if hidden(name) {
+        return Some(format!(
+            "{name} is never offered to the assistant: only you run it"
+        ));
+    }
+    match spec.kind {
+        CmdKind::Edit => spec
+            .params
+            .iter()
+            .find(|p| p.kind == Kind::File)
+            .map(|p| {
+                format!(
+                    "{name} can name a file ({}=): the assistant always asks for that, so no rule covers it",
+                    p.key
+                )
+            }),
+        CmdKind::Read => Some(format!(
+            "{name} only reads: the assistant runs it without asking in every mode, so it needs no rule"
+        )),
+        CmdKind::File => Some(format!(
+            "{name} works with files: the assistant always asks for it, in every mode"
+        )),
+        CmdKind::Controller => Some(format!(
+            "{name} acts on the controller (it moves the robot or runs the program): no rule covers it, and on a real controller the assistant always asks"
+        )),
+        CmdKind::Setting => Some(format!(
+            "{name} changes a setting, the view or the selection: no rule covers it"
+        )),
+    }
+}
+
+/// An allow rule can cover this command ([`allow_refusal`] has nothing to
+/// say against it). Checked again on every call, so a rule written into
+/// `ai.json` by hand for a command it cannot cover does nothing.
+#[must_use]
+pub fn allow_rule_applies(spec: &Spec) -> bool {
+    allow_refusal(spec).is_none()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

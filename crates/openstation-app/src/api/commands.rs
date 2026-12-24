@@ -2277,6 +2277,55 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::assistcmds::fallback,
     },
+    // Allow rules, the sent-data log and the context (M8-2a7).
+    Spec {
+        name: "ai.allow",
+        summary: "The changes the assistant makes without asking in Ask mode: name= adds a rule for a command (only changes tried on a copy; never files, the controller or settings), remove=true takes it away, none lists them; all=true applies the open chat's changes without asking until it ends",
+        params: &[
+            opt(
+                "name",
+                Kind::Text,
+                "the command (target.spin) or its tool name (target_spin)",
+            ),
+            opt("remove", Kind::Bool, "take the rule for name= away"),
+            opt(
+                "all",
+                Kind::Bool,
+                "Apply all in this chat: the open chat's changes apply without asking (true) or wait for Apply again (false; the window)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::assistcmds::allow,
+    },
+    Spec {
+        name: "ai.sent",
+        summary: "What the assistant sent in a chat: one row per request (when, provider, model, host, bytes, messages, tools), never a key or a header; path= writes it (.csv, else JSON lines)",
+        params: &[
+            opt(
+                "id",
+                Kind::Text,
+                "the chat (ai.chat.list; the window: the open chat by default)",
+            ),
+            opt("path", Kind::File, "a .csv or .jsonl file"),
+        ],
+        edits: false,
+        // It reports, but path= writes a file: not `Read`.
+        kind: CmdKind::Setting,
+        run: super::assistcmds::sent,
+    },
+    Spec {
+        name: "ai.context",
+        summary: "How full a chat's context is: the instructions, the tools loaded and deferred, the station, the messages, the pictures, the attachments, the window, when it is compacted and the provider's last count",
+        params: &[opt(
+            "id",
+            Kind::Text,
+            "the chat (ai.chat.list; the window: the open chat by default)",
+        )],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::assistcmds::context,
+    },
     // ---- Collisions (M3): `super::collisioncmds`
     Spec {
         name: "collision.check",

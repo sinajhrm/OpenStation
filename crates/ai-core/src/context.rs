@@ -46,18 +46,80 @@ pub struct Breakdown {
     pub instructions: u64,
     /// Tool definitions.
     pub tools: u64,
-    /// Messages (text, tool calls and results).
+    /// Messages (text, tool calls and results), without the station's
+    /// blocks and the attachments counted below.
     pub messages: u64,
-    /// Pictures.
+    /// Pictures in tool results (a picture of the 3D view a tool took).
     pub pictures: u64,
+    /// The station as the user's messages carry it: the text inside
+    /// `<station>…</station>` and inside `<about name="…">…</about>` blocks
+    /// (a thing described with `@`), but for `module:` blocks.
+    pub station: u64,
+    /// What the user attached: pictures in the user's own messages and the
+    /// text of `<about name="module:…">…</about>` blocks (`@module:Name`).
+    pub attachments: u64,
+    /// How many tools are deferred (found on demand): a count of tools, not
+    /// tokens; they count nothing in [`Breakdown::total`].
+    pub deferred: u64,
 }
 
 impl Breakdown {
     /// All of it.
     #[must_use]
     pub fn total(&self) -> u64 {
-        self.instructions + self.tools + self.messages + self.pictures
+        self.instructions + self.tools + self.conversation()
     }
+
+    /// What the messages hold, whatever its part: messages, pictures, the
+    /// station and the attachments (everything but the instructions and
+    /// the tool definitions, which stay whatever a summary does).
+    #[must_use]
+    pub fn conversation(&self) -> u64 {
+        self.messages + self.pictures + self.station + self.attachments
+    }
+}
+
+/// The opening and closing tags of the blocks [`Breakdown::station`] and
+/// [`Breakdown::attachments`] count.
+const STATION_OPEN: &str = "<station>";
+const STATION_CLOSE: &str = "</station>";
+const ABOUT_OPEN: &str = "<about name=\"";
+const ABOUT_CLOSE: &str = "</about>";
+/// The name an `<about>` block of an attached module starts with.
+const MODULE_NAME: &str = "module:";
+
+/// The characters of `text` inside the station's blocks and inside the
+/// attached modules' blocks (tags included), in that order. A block without
+/// its closing tag runs to the end of the text.
+fn tagged_chars(text: &str) -> (usize, usize) {
+    let (mut station, mut attached) = (0, 0);
+    let mut rest = text;
+    loop {
+        let s = rest.find(STATION_OPEN);
+        let a = rest.find(ABOUT_OPEN);
+        let (at, close, module) = match (s, a) {
+            (None, None) => break,
+            (Some(s), Some(a)) if a < s => (a, ABOUT_CLOSE, true),
+            (Some(s), _) => (s, STATION_CLOSE, false),
+            (None, Some(a)) => (a, ABOUT_CLOSE, true),
+        };
+        let block = &rest[at..];
+        let end = block.find(close).map_or(block.len(), |i| i + close.len());
+        let n = block[..end].chars().count();
+        let is_module = module && block[ABOUT_OPEN.len()..].starts_with(MODULE_NAME);
+        if is_module {
+            attached += n;
+        } else {
+            station += n;
+        }
+        rest = &block[end..];
+    }
+    (station, attached)
+}
+
+/// Tokens of `chars` characters, as [`estimate`] counts them.
+fn chars_tokens(chars: usize) -> u64 {
+    (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
 }
 
 /// The context of a request, part by part (raw estimates). Deferred tools
@@ -68,18 +130,34 @@ impl Breakdown {
 /// tool results.
 #[must_use]
 pub fn breakdown(system: &str, tools: &[ToolSpec], messages: &[Message]) -> Breakdown {
+    let loaded = crate::chat::loaded_tools(tools).count();
     let mut b = Breakdown {
         instructions: estimate(system),
         tools: crate::chat::loaded_tools(tools)
             .map(|t| estimate(&t.name) + estimate(&t.description) + estimate(&t.schema.to_string()))
             .sum(),
+        deferred: (tools.len() - loaded) as u64,
         ..Breakdown::default()
     };
     for m in messages {
         for p in &m.parts {
             let n = part_tokens(p);
             match p {
+                // A picture in the user's own message is one the user
+                // attached; the total stays as before.
+                Part::Image { .. } if m.role == Role::User => b.attachments += n,
                 Part::Image { .. } => b.pictures += n,
+                // The station's blocks and the attached modules in the
+                // user's words, split out of the text's own estimate (so the
+                // total stays as before).
+                Part::Text(t) if m.role == Role::User => {
+                    let (station, attached) = tagged_chars(t);
+                    let station = chars_tokens(station).min(n);
+                    let attached = chars_tokens(attached).min(n - station);
+                    b.station += station;
+                    b.attachments += attached;
+                    b.messages += n - station - attached;
+                }
                 Part::ToolResult { parts, .. } => {
                     let pics = parts
                         .iter()
@@ -326,10 +404,78 @@ mod tests {
         };
         let b = breakdown("system", &with_deferred, std::slice::from_ref(&found));
         assert_eq!(b.messages, 8 + estimate("Tools found: align."));
+        assert_eq!(b.deferred, 2, "two tools found on demand");
+        assert_eq!(breakdown("system", &all_deferred, &[]).deferred, 0);
         assert!(
             compaction_request(&[found], None)[0]
                 .text()
                 .contains("tool_search answered: Tools found: align.")
         );
+    }
+
+    #[test]
+    fn the_station_and_the_attachments_are_counted_apart() {
+        let station = format!("<station>\n{}\n</station>", "table at 600 mm; ".repeat(40));
+        let about = format!(
+            "<about name=\"Path_10\">\n{}\n</about>",
+            "4 targets ".repeat(30)
+        );
+        let module = format!(
+            "<about name=\"module:MainModule\">\n{}\n</about>",
+            "MODULE MainModule\n  PROC main()\n  ENDPROC\nENDMODULE\n".repeat(20)
+        );
+        let words = "Check the program and the path, please.";
+        let text = format!("{station}\n\n{words}\n\n{about}\n\n{module}");
+        let picture = Part::Image {
+            media_type: "image/png".into(),
+            data: "AA".into(),
+        };
+        let first = Message {
+            role: Role::User,
+            parts: vec![Part::Text(text.clone()), picture.clone()],
+            native: None,
+        };
+        let b = breakdown("", &[], std::slice::from_ref(&first));
+        // Each block's share, from its own characters.
+        let chars = |s: &str| s.chars().count();
+        assert_eq!(b.station, chars_tokens(chars(&station) + chars(&about)));
+        assert_eq!(
+            b.attachments,
+            chars_tokens(chars(&module)) + IMAGE_TOKENS,
+            "the module's text and the user's picture"
+        );
+        assert_eq!(b.pictures, 0, "no tool took a picture");
+        assert!(b.messages > 0 && b.messages < estimate(&text) / 4, "{b:?}");
+        // The total is what it was before the split: the whole text's
+        // estimate and the picture.
+        assert_eq!(b.total(), estimate(&text) + IMAGE_TOKENS);
+        assert_eq!(b.total(), b.instructions + b.tools + b.conversation());
+        // The assistant's words are never the station, whatever they hold;
+        // a picture in a tool result is a tool's picture.
+        let answer = Message {
+            role: Role::Assistant,
+            parts: vec![Part::Text(station.clone())],
+            native: None,
+        };
+        let result = Message {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "1".into(),
+                name: "view".into(),
+                parts: vec![picture],
+                is_error: false,
+            }],
+            native: None,
+        };
+        let b = breakdown("", &[], &[answer, result]);
+        assert_eq!((b.station, b.attachments), (0, 0));
+        assert_eq!(b.pictures, IMAGE_TOKENS);
+        // A block left open runs to the end of the text.
+        assert_eq!(tagged_chars("a <station>b c"), (chars("<station>b c"), 0));
+        assert_eq!(
+            tagged_chars("<about name=\"module:X\">abc"),
+            (0, chars("<about name=\"module:X\">abc"))
+        );
+        assert_eq!(tagged_chars("no blocks here"), (0, 0));
     }
 }

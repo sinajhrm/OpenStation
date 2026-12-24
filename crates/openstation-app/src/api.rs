@@ -65,6 +65,8 @@ pub(crate) use recentcmds::{path_to_open as recent_path_to_open, remember as rem
 pub(crate) use refs::{glob, object_entry, object_list};
 pub(crate) use renaming::{items as rename_items, plan as rename_preview};
 pub(crate) use snapcmds::word_of as snap_word;
+// The assistant's `@module:Name` (M8-2a7) names a module as `rapid.read` does.
+pub(crate) use inspect::module_name;
 
 use crate::hook::AppAutomation;
 use glam::DVec3;

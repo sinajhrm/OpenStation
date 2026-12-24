@@ -32,6 +32,12 @@ pub mod pictures;
 pub mod reach;
 pub mod results;
 mod session;
+// Allow rules, Apply all, the sent-data log, `ai.context`, `@module:Name`
+// (M8-2a7).
+pub mod allow;
+pub mod context_report;
+pub mod modules;
+pub mod sent_log;
 pub use reach::Unreachable;
 pub use session::{CLIENT, Live, MAX_TURNS, Phase, Session, Step, Wake, run_tool_headless};
 
@@ -1480,6 +1486,11 @@ pub struct AiSettings {
     /// without an entry takes [`DEFAULT_TOOL_MODE`]). See
     /// [`AiSettings::tool_mode`].
     pub tool_modes: BTreeMap<String, ToolMode>,
+    /// The engine commands the assistant runs without a change card in Ask
+    /// mode (`ai.allow`; saved as `"allow"`). Each covers its command only
+    /// while [`crate::agent::allow_rule_applies`] says it can
+    /// ([`allow::call_mode`]).
+    pub allow: BTreeSet<String>,
     where_: Option<PathBuf>,
     /// The key store given to these settings ([`AiSettings::with_store`]),
     /// in place of the system's.
@@ -1560,7 +1571,7 @@ impl AiSettings {
     /// The settings as `ai.json` holds them (no secrets, no place).
     #[must_use]
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "providers": self.providers.iter().map(Provider::to_json).collect::<Vec<_>>(),
             "default": self.default,
             "budget": self.budgets.total.to_json(),
@@ -1572,7 +1583,12 @@ impl AiSettings {
                 .iter()
                 .map(|(id, m)| (id.clone(), json!(m.id())))
                 .collect::<serde_json::Map<String, Value>>(),
-        })
+        });
+        // Only when there are some: settings without rules save as before.
+        if !self.allow.is_empty() {
+            v["allow"] = json!(self.allow);
+        }
+        v
     }
 
     /// From `ai.json`'s text, kept in memory (missing fields take their
@@ -1604,6 +1620,19 @@ impl AiSettings {
                             let mode = ToolMode::from_id(x.as_str()?)?;
                             (mode != ToolMode::Compact).then(|| (id.clone(), mode))
                         })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            // Files written before allow rules have none.
+            allow: v
+                .get("allow")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned)
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -1970,7 +1999,9 @@ pub fn should_compact(chat: &Chat, window: u64, share: f64) -> bool {
     let threshold = window as f64 * share;
     b.total() as f64 > threshold
         && ai_core::context::can_compact(&chat.history)
-        && (b.messages + b.pictures) as f64 > (threshold / 4.0).min(4_000.0)
+        // Whatever part of the messages it is (the station's blocks and
+        // the attachments too, counted apart since M8-2a7).
+        && b.conversation() as f64 > (threshold / 4.0).min(4_000.0)
 }
 
 /// The text the summarizer gets: the transcript, without what the user
@@ -2261,8 +2292,26 @@ pub fn overview(app: &mut crate::hook::AppAutomation) -> String {
 /// A request with the `@` mentions described after it.
 #[must_use]
 pub fn with_mentions(app: &mut crate::hook::AppAutomation, text: &str) -> String {
+    with_mentions_kept(app, text, None)
+}
+
+/// [`with_mentions`], a long `@module:` text cut with a `read_more` handle
+/// kept in `stash` (the chat's kept results, when its tools have
+/// `read_more`).
+#[must_use]
+pub fn with_mentions_kept(
+    app: &mut crate::hook::AppAutomation,
+    text: &str,
+    mut stash: Option<&mut results::ResultStore>,
+) -> String {
     let mut s = text.to_owned();
     for name in mentions(text) {
+        // `@module:Name`: the module's RAPID, or why it could not be read
+        // (M8-2a7).
+        if let Some(module) = modules::named(&name) {
+            s.push_str(&modules::about(app, module, stash.as_deref_mut()));
+            continue;
+        }
         let call = if name.eq_ignore_ascii_case("sel") {
             crate::api::Call::new("overview")
         } else {
@@ -2347,7 +2396,9 @@ pub fn ask_headless_with(
         match s.poll(true, on_event) {
             Step::Tools(calls) => {
                 for (i, tc) in calls {
-                    let r = run_tool_headless(app, mode, &tc);
+                    // A change an allow rule covers runs in Ask as in Auto.
+                    let m = allow::call_mode(mode, &ai.allow, s.apply_all(), &tc);
+                    let r = run_tool_headless(app, m, &tc);
                     s.give(i, r);
                 }
             }

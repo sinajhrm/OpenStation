@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 /// Commands the window runs itself (an open chat is here). A documented
 /// name stands beside its older one ([`crate::api::DOCUMENTED_NAMES`]).
-pub(super) const WINDOW_COMMANDS: [&str; 14] = [
+pub(super) const WINDOW_COMMANDS: [&str; 17] = [
     "ai.ask",
     "ai.chat.new",
     "ai.new",
@@ -46,6 +46,10 @@ pub(super) const WINDOW_COMMANDS: [&str; 14] = [
     "ai.test",
     "ai.fallback",
     "ai.result",
+    // M8-2a7: the open chat's Apply all, its sent-data log and context.
+    "ai.allow",
+    "ai.sent",
+    "ai.context",
 ];
 
 /// The window's commands that would reach a provider: refused while "Use
@@ -136,6 +140,10 @@ pub(super) struct AssistUi {
     /// Preferences: what is known about the kept keys, read off the
     /// window's thread.
     keys: KeyRows,
+    /// Preferences, Sent data: the kept chats with a sent-data log (id,
+    /// title, provider, tokens), read from disk when the list is asked for
+    /// or read again, never on a frame by itself (M8-2a7).
+    sent_chats: Option<Vec<(String, String, String, u64)>>,
 }
 
 /// Preferences' rows of kept keys ("key kept", "no key yet"). The window
@@ -711,6 +719,12 @@ impl OpenStationApp {
                 self.assist.test = Some((id.clone(), rx));
                 Ok(Outcome::say(fill(tw(W::AiPrefTesting), &[&id])))
             }
+            // M8-2a7: the allow rules are the engine's (settings); all= is
+            // the open chat's "Apply all in this chat".
+            "ai.allow" => self.assistant_allow(call),
+            // The open chat's sent-data log and context from memory; another
+            // chat's from the kept files, by the engine.
+            "ai.sent" | "ai.context" => self.assistant_sent_or_context(call),
             _ => Err(ApiError::new(format!("there is no command {name}"))),
         }
     }
@@ -885,12 +899,13 @@ impl OpenStationApp {
         }
         match step {
             Step::Tools(calls) => {
-                let mut mode = self.settings.ai.mode;
-                if mode == PermissionMode::Ask && self.ai_trusts(assistant::CLIENT) {
-                    mode = PermissionMode::Auto;
-                }
-                let env = Env { mode, window: true };
                 for (i, tc) in calls {
+                    // Ask, unless "Apply all in this chat" or an allow rule
+                    // covers the change (M8-2a7).
+                    let env = Env {
+                        mode: self.assistant_call_mode(&tc),
+                        window: true,
+                    };
                     let (tx, rx) = mpsc::channel();
                     let next = agent::assistant_call(&mut self.automation, &env, &tc);
                     self.mcp_next(next, tx);
@@ -1285,23 +1300,7 @@ impl OpenStationApp {
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                 egui::Stroke::new(1.0, v.weak_text_color()),
             );
-            let mut tip = fill(
-                tw(W::AssistContextTip),
-                &[
-                    &b.instructions,
-                    &b.tools,
-                    &b.messages,
-                    &b.pictures,
-                    &format!("{:.0}", compact_at * 100.0),
-                ],
-            );
-            if deferred > 0 {
-                tip.push_str(&fill(
-                    tw(W::AssistContextDeferred),
-                    &[&deferred.to_string()],
-                ));
-            }
-            resp.on_hover_text(tip);
+            resp.on_hover_text(meter_tip(&b, deferred, compact_at));
             ui.label(
                 egui::RichText::new(fill(
                     tw(W::AssistContext),
@@ -1437,6 +1436,7 @@ impl OpenStationApp {
         let mut picked = None;
         let mut pin: Option<String> = None;
         let mut toggle: Option<usize> = None;
+        let mut what_sent = false;
         let mut go_on = false;
         let mut stop = false;
         if s.chat.transcript.is_empty() && !s.busy() {
@@ -1600,6 +1600,11 @@ impl OpenStationApp {
                     toggle = Some(i);
                     ui.close();
                 }
+                // What left the computer in this chat (M8-2a7).
+                if ui.button(tw(W::AssistWhatSent)).clicked() {
+                    what_sent = true;
+                    ui.close();
+                }
             });
             ui.add_space(4.0);
         }
@@ -1702,6 +1707,9 @@ impl OpenStationApp {
         }
         if stop {
             self.assist_run(Call::new("ai.stop"));
+        }
+        if what_sent && let Some(id) = self.assist.session.as_ref().map(|s| s.chat.id.clone()) {
+            self.assist_run(Call::new("ai.sent").with("id", &id));
         }
         picked
     }
@@ -2448,6 +2456,8 @@ impl OpenStationApp {
         if ui.small_button(tw(W::AiPrefUsage)).clicked() {
             calls.push(Call::new("ai.usage"));
         }
+        // The allow rules and the sent-data logs (M8-2a7).
+        self.allow_prefs(ui, &mut calls);
         network_activity(ui);
         // The budget fields change on every drag step: one command each
         // would fill the Command line, so they apply quietly.
@@ -2686,6 +2696,228 @@ impl OpenStationApp {
     }
 }
 
+// ---- Allow rules, Apply all, the sent-data log, the context (M8-2a7) -------
+
+/// `true`/`false` as the engine reads a flag (true, yes, on, 1 and their
+/// opposites).
+fn flag_word(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+impl OpenStationApp {
+    /// The mode a tool call of the open chat runs in: the settings' mode,
+    /// except a change that "Apply all in this chat" or an allow rule
+    /// covers runs in Ask as in Auto ([`assistant::allow::call_mode`]).
+    pub(super) fn assistant_call_mode(&self, tc: &mcp::ToolCall) -> PermissionMode {
+        let mode = self.settings.ai.mode;
+        match self.assist.session.as_ref() {
+            Some(s) => s.call_mode(mode, &self.settings.ai.allow, tc),
+            None => assistant::allow::call_mode(mode, &self.settings.ai.allow, false, tc),
+        }
+    }
+
+    /// `ai.allow` in the window: `all=` turns the open chat's "Apply all
+    /// in this chat" on or off; the rules themselves are the engine's.
+    fn assistant_allow(&mut self, call: &Call) -> Result<Outcome, ApiError> {
+        let Some(word) = call.get("all") else {
+            let mut ctx = crate::api::Ctx {
+                app: &mut self.automation,
+                settings: Some(&mut self.settings),
+            };
+            // `run_call` writes this call's log lines.
+            return crate::api::run_unlogged(&mut ctx, call);
+        };
+        if call.get("name").is_some() || call.get("remove").is_some() {
+            return Err(ApiError::new(tw(W::AssistAllAlone)));
+        }
+        let on = flag_word(word)
+            .ok_or_else(|| ApiError::new(format!("all={} is not true or false", word.trim())))?;
+        let s = self.open_session()?;
+        let changed = s.set_apply_all(on);
+        if changed {
+            s.save();
+        }
+        Ok(Outcome::say(if on {
+            tw(W::AssistAllOn)
+        } else {
+            tw(W::AssistAllOff)
+        }))
+    }
+
+    /// `ai.sent` and `ai.context` in the window: the open chat's (no `id=`,
+    /// or its own) from memory; another chat's by the engine, from the
+    /// kept files.
+    fn assistant_sent_or_context(&mut self, call: &Call) -> Result<Outcome, ApiError> {
+        let id = call
+            .get("id")
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let share = self.settings.ai.compact_share();
+        let open = self
+            .assist
+            .session
+            .as_ref()
+            .filter(|s| id.as_deref().is_none_or(|i| i == s.chat.id));
+        let Some(s) = open else {
+            let mut ctx = crate::api::Ctx {
+                app: &mut self.automation,
+                settings: Some(&mut self.settings),
+            };
+            // `run_call` writes this call's log lines.
+            return crate::api::run_unlogged(&mut ctx, call);
+        };
+        let (message, rows) = if call.name.eq_ignore_ascii_case("ai.sent") {
+            // As the engine's `Args::text`: trimmed, and empty is not given.
+            let path = call.get("path").map(str::trim).filter(|p| !p.is_empty());
+            assistant::sent_log::answer(&s.chat.id, &s.sent_lines(), path).map_err(ApiError::new)?
+        } else {
+            let (used, window, _) = s.context();
+            let tools = s.request_tools();
+            assistant::context_report::report(&assistant::context_report::ContextFacts {
+                chat: &s.chat,
+                tools: &tools,
+                window,
+                model: &s.provider.model,
+                share,
+                used: Some(used),
+            })
+        };
+        Ok(Outcome {
+            message,
+            rows,
+            reloaded: false,
+        })
+    }
+
+    /// Preferences, AI providers: the allow rules (each with a Remove
+    /// button, as `ai.allow name= remove=true`), the sent-data logs (the
+    /// open chat's, and the kept chats' list, each as `ai.sent id=`) and
+    /// where they are kept.
+    fn allow_prefs(&mut self, ui: &mut egui::Ui, calls: &mut Vec<Call>) {
+        ui.label(tw(W::AiPrefAllow))
+            .on_hover_text(tw(W::AiPrefAllowTip));
+        if self.settings.ai.allow.is_empty() {
+            ui.label(egui::RichText::new(tw(W::AiPrefAllowNone)).small().weak());
+        }
+        for name in &self.settings.ai.allow {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(name).monospace().small());
+                if ui
+                    .small_button(tw(W::AiPrefAllowRemove))
+                    .on_hover_text(fill(tw(W::AiPrefAllowRemoveTip), &[name]))
+                    .clicked()
+                {
+                    calls.push(
+                        Call::new("ai.allow")
+                            .with("name", name)
+                            .with("remove", true),
+                    );
+                }
+            });
+        }
+        let mut read = false;
+        ui.horizontal(|ui| {
+            ui.label(tw(W::AiPrefSent));
+            let open = self.assist.session.as_ref().map(|s| s.chat.id.clone());
+            if ui
+                .add_enabled(
+                    open.is_some(),
+                    egui::Button::new(tw(W::AiPrefSentShow)).small(),
+                )
+                .on_hover_text(tw(W::AiPrefSentTip))
+                .clicked()
+                && let Some(id) = open
+            {
+                calls.push(Call::new("ai.sent").with("id", &id));
+            }
+            let word = if self.assist.sent_chats.is_some() {
+                W::AiPrefSentRefresh
+            } else {
+                W::AiPrefSentList
+            };
+            read = ui
+                .small_button(tw(word))
+                .on_hover_text(tw(W::AiPrefSentListTip))
+                .clicked();
+        });
+        if read {
+            self.assist.sent_chats = Some(self.sent_data_list());
+        }
+        if let Some(list) = &self.assist.sent_chats {
+            if list.is_empty() {
+                ui.label(egui::RichText::new(tw(W::AiPrefSentNone)).small().weak());
+            }
+            for (label, call) in sent_data_calls(list) {
+                let id = call.get("id").unwrap_or_default().to_owned();
+                if ui
+                    .small_button(label)
+                    .on_hover_text(fill(tw(W::AiPrefSentChatTip), &[&id, &id]))
+                    .clicked()
+                {
+                    calls.push(call);
+                }
+            }
+        }
+        ui.label(egui::RichText::new(tw(W::AiPrefSentWhere)).small().weak());
+    }
+
+    /// The kept chats whose sent-data log has a file (Preferences, Sent
+    /// data), as the chat list orders them; none when chats are not kept.
+    fn sent_data_list(&self) -> Vec<(String, String, String, u64)> {
+        let Some(dir) = self.settings.ai.chats_dir() else {
+            return Vec::new();
+        };
+        self.assist_list()
+            .into_iter()
+            .filter(|(id, ..)| assistant::sent_log::path(&dir, id).is_file())
+            .collect()
+    }
+}
+
+/// The context meter's tip: every part of the estimate, side by side (they
+/// add up to the total: the station and the attachments are not inside the
+/// messages, M8-2a7), the fill a summary starts at, the tools found on
+/// demand.
+fn meter_tip(b: &ai_core::context::Breakdown, deferred: usize, compact_at: f32) -> String {
+    let mut tip = fill(
+        tw(W::AssistContextTip),
+        &[
+            &b.instructions,
+            &b.tools,
+            &b.messages,
+            &b.pictures,
+            &b.station,
+            &b.attachments,
+            &format!("{:.0}", compact_at * 100.0),
+        ],
+    );
+    if deferred > 0 {
+        tip.push_str(&fill(
+            tw(W::AssistContextDeferred),
+            &[&deferred.to_string()],
+        ));
+    }
+    tip.push_str(tw(W::AssistContextParts));
+    tip
+}
+
+/// Preferences, Sent data: a button per kept chat of `list` (id, title,
+/// provider, tokens), labelled by its title (else its id), and the command
+/// it runs, `ai.sent id=<chat>`.
+fn sent_data_calls(list: &[(String, String, String, u64)]) -> Vec<(String, Call)> {
+    list.iter()
+        .map(|(id, title, ..)| {
+            let label = if title.trim().is_empty() { id } else { title };
+            (label.clone(), Call::new("ai.sent").with("id", id))
+        })
+        .collect()
+}
+
 /// One tiny request to a provider: does it answer?
 fn test_provider(
     p: &ai_core::Provider,
@@ -2867,7 +3099,28 @@ fn mention_matches(input: &str, state: &crate::state::AppState) -> Vec<(&'static
     if "sel".starts_with(&w) {
         v.insert(0, ("the selection", "sel".to_owned()));
     }
+    // `@module:Name` (M8-2a7): the modules, once `mod` or more of it is typed.
+    let modules = module_matches(word, state);
+    v.splice(0..0, modules);
     v
+}
+
+/// `module:<name>` for the `@` word being typed: every module (of the
+/// opened backup, or the station program's) once the word is `mod` or more
+/// of `module:`, those whose name holds what follows `module:`.
+fn module_matches(word: &str, state: &crate::state::AppState) -> Vec<(&'static str, String)> {
+    use assistant::modules::{PREFIX, named, names};
+    let w = word.to_ascii_lowercase();
+    let wanted = match named(word) {
+        Some(rest) => rest.to_ascii_lowercase(),
+        None if w.len() >= 3 && PREFIX.starts_with(&w) => String::new(),
+        None => return Vec::new(),
+    };
+    names(state)
+        .into_iter()
+        .filter(|n| n.to_ascii_lowercase().contains(&wanted) && !n.eq_ignore_ascii_case(&wanted))
+        .map(|n| (tw(W::AssistMentionModule), format!("{PREFIX}{n}")))
+        .collect()
 }
 
 /// Put `name` in place of the `@` word being typed.
@@ -3097,6 +3350,88 @@ mod tests {
         assert_eq!(short_tokens(950), "950");
         assert_eq!(short_tokens(12_345), "12.3k");
         assert_eq!(short_tokens(1_050_000), "1.05M");
+    }
+
+    /// `@mod` and `@module:` offer `module:<name>` (M8-2a7): the station
+    /// program's module here; an opened backup's modules come from the same
+    /// list (`assistant::modules::names`).
+    #[test]
+    fn module_mentions_complete() {
+        let state = crate::state::AppState::demo();
+        let own = assistant::modules::names(&state);
+        assert_eq!(own.len(), 1, "{own:?}");
+        let want = format!("module:{}", own[0]);
+        for typed in ["check @mod", "check @module:", "check @Module:"] {
+            let m = mention_matches(typed, &state);
+            assert_eq!(
+                m.first().map(|(_, n)| n.as_str()),
+                Some(want.as_str()),
+                "{typed}: {m:?}"
+            );
+        }
+        let part = &own[0][..2];
+        assert!(
+            mention_matches(&format!("@module:{part}"), &state)
+                .iter()
+                .any(|(_, n)| *n == want)
+        );
+        assert!(mention_matches("@module:zzz_no_such", &state).is_empty());
+        assert!(
+            !mention_matches("@mo", &state)
+                .iter()
+                .any(|(_, n)| *n == want)
+        );
+        let mut s = "check @mod".to_owned();
+        complete_mention(&mut s, &want);
+        assert_eq!(s, format!("check @{want} "));
+        // What the mention sends is read back to the module's name.
+        assert_eq!(assistant::modules::named(&want), Some(own[0].as_str()));
+    }
+
+    /// The meter's tip lists the station and the attachments beside the
+    /// messages, not inside them (M8-2a7: `Breakdown.messages` holds
+    /// neither), so its parts add up to the total.
+    #[test]
+    fn meter_tip_lists_the_station_beside_the_messages() {
+        let b = ai_core::context::Breakdown {
+            instructions: 11,
+            tools: 22,
+            messages: 300,
+            pictures: 44,
+            station: 4000,
+            attachments: 55,
+            deferred: 0,
+        };
+        let tip = meter_tip(&b, 0, 0.85);
+        assert!(
+            tip.starts_with(
+                "Context, estimated tokens: instructions 11, tools 22, messages 300, \
+                 pictures 44, the station 4000, what you attached 55. Summarized by itself at 85%."
+            ),
+            "{tip}"
+        );
+        assert!(!tip.to_lowercase().contains("of the messages"), "{tip}");
+        assert_eq!(11 + 22 + 300 + 44 + 4000 + 55, b.total());
+        assert!(tip.ends_with("ai.context lists every part."), "{tip}");
+    }
+
+    /// The Preferences' sent-data list: every kept chat with a log, newest
+    /// first as the chat list gives them, the open chat among them.
+    #[test]
+    fn sent_data_prefs_list_every_kept_chat() {
+        let list = vec![
+            ("chat-b".to_owned(), "Second".to_owned(), "p".to_owned(), 5),
+            ("chat-a".to_owned(), String::new(), "p".to_owned(), 9),
+        ];
+        let calls = sent_data_calls(&list);
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(label, c)| (label.as_str(), c.get("id").unwrap_or_default()))
+                .collect::<Vec<_>>(),
+            [("Second", "chat-b"), ("chat-a", "chat-a")]
+        );
+        assert!(calls.iter().all(|(_, c)| c.name == "ai.sent"));
     }
 
     /// A documented name and its older one are the same command wherever a

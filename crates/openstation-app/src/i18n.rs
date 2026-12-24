@@ -3022,7 +3022,7 @@ work_texts! {
     AssistModeAskTip => "Ask: every change waits for your Apply, drawn in the 3D view first.",
     AssistModeAutoTip => "Auto: changes go straight in, one undo step each. Files still ask.",
     AssistContext => "{}% of {}",
-    AssistContextTip => "Context, estimated tokens: instructions {}, tools {}, messages {}, pictures {}. Summarized by itself at {}%.",
+    AssistContextTip => "Context, estimated tokens: instructions {}, tools {}, messages {}, pictures {}, the station {}, what you attached {}. Summarized by itself at {}%.",
     AssistCost => "{} tokens · ${}",
     AssistTokens => "{} tokens",
     AssistCompact => "Compact",
@@ -3518,6 +3518,33 @@ work_texts! {
     ViewNoAdapter => "No graphics adapter for an offscreen picture on this computer; overview and describe still work.",
     ViewDrawFailed => "The picture of the 3D view could not be drawn ({}); overview and describe still work.",
     ViewUnknownSide => "view: {} is no side of the view; give current, iso, top, bottom, front, back, left or right",
+    // Allow rules, Apply all, the sent-data log, the context's parts and
+    // `@module:` (M8-2a7): the assistant's change card, the panel, its
+    // answers in the window and Preferences > AI providers.
+    AssistAlwaysAllow => "Always allow {}",
+    AssistAlwaysAllowTip => "From now on the assistant makes this kind of change without asking in Ask mode (ai.allow; Preferences > AI providers lists the rules). Files always ask.",
+    AssistApplyAll => "Apply all in this chat",
+    AssistApplyAllTip => "Apply this change, every change waiting, and the rest of this chat's changes without asking; a new chat asks again. Files always ask (ai.allow all=true).",
+    AssistAllAlone => "all= goes alone: name= and remove= are for a second ai.allow",
+    AssistAllOn => "the assistant's changes in this chat apply without asking until the chat ends (files still ask)",
+    AssistAllOff => "the assistant's changes in this chat wait for your Apply",
+    AssistMentionModule => "a module (its RAPID goes with the question)",
+    AssistContextParts => "\nai.context lists every part.",
+    AssistWhatSent => "What was sent in this chat",
+    AiPrefAllow => "Allowed without asking",
+    AiPrefAllowTip => "The changes the assistant makes without a change card in Ask mode (Always allow on a card, or ai.allow name=). Only changes tried on a copy can be allowed; files, the controller and settings always follow the mode, and files always ask.",
+    AiPrefAllowNone => "none: every change waits for your Apply in Ask mode",
+    AiPrefAllowRemove => "Remove",
+    AiPrefAllowRemoveTip => "{} waits for your Apply again (ai.allow name=... remove=true)",
+    AiPrefSent => "Sent data",
+    AiPrefSentShow => "This chat",
+    AiPrefSentTip => "What the open chat sent: one row per request with the provider, the model, the host and the size (ai.sent)",
+    AiPrefSentWhere => "Each chat keeps a log of what was sent beside it (ai-chats, a .sent.jsonl file per chat, at most 5 MB, the oldest lines dropped first): never a key or a header, each message's text cut at 2000 characters, pictures by their size only.",
+    AiPrefSentList => "Kept chats",
+    AiPrefSentRefresh => "Read again",
+    AiPrefSentListTip => "List the kept chats that sent something; click one to see what it sent (ai.sent id=...)",
+    AiPrefSentNone => "no kept chat has sent anything yet",
+    AiPrefSentChatTip => "What chat {} sent (ai.sent id={})",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

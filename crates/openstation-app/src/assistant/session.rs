@@ -206,6 +206,11 @@ pub struct Session {
     /// ([`Session::retry_with`]), so that a decline then can still give
     /// them back.
     retry_asked: Option<Asked>,
+    /// "Apply all in this chat": the chat's changes run without a change
+    /// card in Ask mode until it ends (never saved; M8-2a7).
+    apply_all: bool,
+    /// The chat's sent-data log ([`super::sent_log`]).
+    sent: super::sent_log::SentLog,
 }
 
 /// The run's log: how a turn of the assistant ended, never what it said
@@ -254,7 +259,10 @@ impl Session {
     ) -> Self {
         let (native, _) =
             super::chain_defers(&super::chain_in(&ai.providers, &provider, &|_| true).0);
+        let sent = super::sent_log::SentLog::for_chat(ai.chats_dir().as_deref(), &chat.id);
         Self {
+            apply_all: false,
+            sent,
             native,
             chat,
             provider,
@@ -298,6 +306,53 @@ impl Session {
     #[must_use]
     pub fn unreachable(&self) -> Option<&super::Unreachable> {
         self.unreachable.as_ref()
+    }
+
+    /// "Apply all in this chat" is on: the chat's changes run without a
+    /// change card in Ask mode ([`super::allow::call_mode`]).
+    #[must_use]
+    pub fn apply_all(&self) -> bool {
+        self.apply_all
+    }
+
+    /// Turn "Apply all in this chat" on or off (`ai.allow all=`); it lasts
+    /// until the chat ends (a new chat, or this one opened again, asks
+    /// again). `true` when it changed (the transcript says so).
+    pub fn set_apply_all(&mut self, on: bool) -> bool {
+        if self.apply_all == on {
+            return false;
+        }
+        self.apply_all = on;
+        self.chat.transcript.push(Shown::Notice(
+            if on {
+                "the assistant's changes in this chat apply without asking (files still ask)"
+            } else {
+                "the assistant's changes in this chat wait for your Apply again"
+            }
+            .to_owned(),
+        ));
+        true
+    }
+
+    /// The mode one of this chat's tool calls runs in: `mode` (the
+    /// settings'), except a change that "Apply all in this chat" or one of
+    /// the user's allow rules (`allow`) covers runs in Ask as in Auto
+    /// ([`super::allow::call_mode`]).
+    #[must_use]
+    pub fn call_mode(
+        &self,
+        mode: PermissionMode,
+        allow: &std::collections::BTreeSet<String>,
+        tc: &mcp::ToolCall,
+    ) -> PermissionMode {
+        super::allow::call_mode(mode, allow, self.apply_all, tc)
+    }
+
+    /// The chat's sent-data log: one JSON line per request, the oldest
+    /// first ([`super::sent_log`]).
+    #[must_use]
+    pub fn sent_lines(&self) -> Vec<String> {
+        self.sent.lines()
     }
 
     /// Send the request that is waiting for an answer again, now, to
@@ -628,7 +683,15 @@ impl Session {
             return Err("the assistant is still working: stop it or wait".to_owned());
         }
         super::pictures::check_count(images.len())?;
-        let body = super::with_mentions(app, text);
+        // A long `@module:` text is cut as a long tool result is, when the
+        // chat can read on (its tools have `read_more`).
+        let reads_on = self
+            .chat
+            .tools
+            .iter()
+            .any(|t| t.name == super::results::READ_MORE);
+        let stash = reads_on.then_some(&mut self.chat.stash);
+        let body = super::with_mentions_kept(app, text, stash);
         // Where the history stands before the words go in: a declined
         // request is lifted out again (see `take_back`).
         let asked = Asked {
@@ -931,7 +994,23 @@ impl Session {
         let cancel = Arc::new(AtomicBool::new(false));
         let estimate = ai_core::context::breakdown(&system, &tools, &history).total();
         self.switches.clear();
-        let transport = Arc::clone(&self.transport);
+        // Every provider request of this one writes its line of the chat's
+        // sent-data log first (M8-2a7).
+        let request = super::sent_log::Request::new(
+            &self.chat.id,
+            match job {
+                Job::Turn => "turn",
+                Job::Summary(_) => "summary",
+            },
+            &chain,
+            &history,
+            tools.len(),
+        );
+        let transport: Arc<dyn Transport> = Arc::new(super::sent_log::Logged {
+            inner: Arc::clone(&self.transport),
+            log: self.sent.clone(),
+            request,
+        });
         let secrets = Arc::clone(&self.secrets);
         let helpers = Arc::clone(&self.helpers);
         let env = Arc::clone(&self.env);
