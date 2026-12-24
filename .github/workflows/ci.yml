@@ -85,9 +85,9 @@ jobs:
           # one line per compared run: how much of the tolerance it used.
           OPENSTATION_GOLDEN_DEVIATIONS: ${{ github.workspace }}/target/golden-deviations.txt
           # A picture of the 3D view without the window is required where a
-          # run here printed "picture" (M8-2a11, A18): Windows and Linux in
-          # run 51654815738. macOS still answers either way until it has.
-          OPENSTATION_TEST_GPU: ${{ runner.os != 'macOS' && '1' || '0' }}
+          # run here printed "picture" (M8-2a11, A18): all three systems did in
+          # run 51654815738 (macOS in its re-run of the job).
+          OPENSTATION_TEST_GPU: "1"
 
       # The one test that writes the system clipboard (and puts back what was
       # there) returns at once in the Test step, as on a developer's computer,
@@ -109,13 +109,13 @@ jobs:
       # or has no graphics adapter ("no adapter"). The Test step ran the test
       # already; this run only shows what it printed. OPENSTATION_TEST_GPU=1
       # (a picture required) is set for a system only after a run here
-      # printed "picture" (docs/decisions.md, package M8-2a11): Windows and
-      # Linux did in run 51654815738 (the lead, lead note L44).
+      # printed "picture" (docs/decisions.md, package M8-2a11): all three did
+      # in run 51654815738 (the lead, lead note L44).
       - name: Offscreen picture, picture or no adapter
         if: always()
         shell: bash
         env:
-          OPENSTATION_TEST_GPU: ${{ runner.os != 'macOS' && '1' || '0' }}
+          OPENSTATION_TEST_GPU: "1"
         run: cargo test --workspace --locked --test headless_view -- --nocapture
 
       # Widest first, so a system whose C library drifts towards the tolerance
