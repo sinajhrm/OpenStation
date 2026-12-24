@@ -69,6 +69,13 @@ impl Progress {
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+
+    /// The flag [`Progress::cancel`] sets, for work that reads a plain
+    /// stop flag (a collision sweep).
+    #[must_use]
+    pub fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel
+    }
 }
 
 /// `f` over every item, on all cores (results in the items' order). Few

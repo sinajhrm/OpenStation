@@ -346,6 +346,8 @@ impl OpenStationApp {
             self.sims.parked.truncate(MAX_PARKED);
         }
         self.automation.last_sim = None;
+        // The collision check belongs to the run put aside.
+        self.automation.collisions = None;
         self.automation.playback.playing = false;
     }
 
@@ -415,6 +417,7 @@ impl OpenStationApp {
     pub(super) fn drop_active_run(&mut self) {
         self.keep_travelled_trace();
         self.automation.last_sim = None;
+        self.automation.collisions = None;
         self.sims.active = None;
         self.automation.playback.playing = false;
     }

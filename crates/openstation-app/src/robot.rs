@@ -129,6 +129,81 @@ impl ToolDef {
         }
         merge(parts)
     }
+
+    /// The tool's shape as convex pieces for the collision check, in the
+    /// flange frame: the disc, body and tip of [`Self::mesh`] (the same
+    /// sizes and segment counts), each its own piece, cut so that nothing
+    /// lies further out than `tip_clearance_mm` short of the TCP. Walking
+    /// back from the TCP: the tip ends that much short of it (its end
+    /// radius in proportion); a longer clearance drops the tip and cuts the
+    /// body, then the disc. A clearance at least as long as the TCP is far
+    /// from the flange leaves no pieces: the tool is not checked. Negative
+    /// or non-finite clearances count as 0.
+    #[must_use]
+    pub fn pieces(&self, tip_clearance_mm: f64) -> Vec<Mesh> {
+        let tip = if tip_clearance_mm.is_finite() {
+            tip_clearance_mm.max(0.0)
+        } else {
+            0.0
+        };
+        let len = self.tframe.translation.length();
+        if !len.is_finite() || len - tip <= 0.0 {
+            return Vec::new();
+        }
+        // The same points as `mesh`, in f32, so an uncut piece is exactly
+        // the drawn one.
+        let tcp = self.tframe.translation.as_vec3();
+        // (from, to, radius at from, radius at to, segments), flange first:
+        // the mounting disc.
+        let mut chain: Vec<(Vec3, Vec3, f32, f32, u32)> =
+            vec![(Vec3::ZERO, Vec3::new(0.0, 0.0, 15.0), 55.0, 55.0, 28)];
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a clearance in mm, far inside f32"
+        )]
+        let mut cut = tip as f32;
+        if tcp.length() > 30.0 {
+            let start = Vec3::new(0.0, 0.0, 15.0);
+            let neck = start + (tcp - start) * 0.8;
+            chain.push((start, neck, 24.0, 20.0, 24));
+            chain.push((neck, tcp, 20.0, 3.0, 24));
+        } else {
+            // Only the disc: what lies above `len - tip` along the flange's
+            // Z goes.
+            #[allow(clippy::cast_possible_truncation, reason = "mm, far inside f32")]
+            let keep = (len - tip) as f32;
+            cut = (15.0 - keep).max(0.0);
+        }
+        // Cut from the far end back towards the flange.
+        let mut out = Vec::with_capacity(chain.len());
+        for &(p0, p1, r0, r1, segments) in chain.iter().rev() {
+            let length = (p1 - p0).length();
+            if cut <= 0.0 {
+                out.push(Mesh::capped_cylinder(p0, p1, r0, r1, segments));
+                continue;
+            }
+            if cut < length {
+                let kept = (length - cut) / length;
+                // A sliver shorter than this is dropped: `capped_cylinder`
+                // would make a zero-length axis 1 mm long.
+                if length - cut >= 1e-3 {
+                    let end = p0 + (p1 - p0) * kept;
+                    out.push(Mesh::capped_cylinder(
+                        p0,
+                        end,
+                        r0,
+                        r0 + (r1 - r0) * kept,
+                        segments,
+                    ));
+                }
+                cut = 0.0;
+            } else {
+                cut -= length;
+            }
+        }
+        out.reverse();
+        out
+    }
 }
 
 /// A robot placed in the station: the `kine` model, its scene objects and

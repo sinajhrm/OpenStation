@@ -71,6 +71,11 @@ pub struct AppAutomation {
     /// Play button and slider): the window's frame clock advances it while
     /// it plays; without a window only [`AppAutomation::seek`] moves it.
     pub playback: Playback,
+    /// The last collision check of the last run. It belongs to that run:
+    /// whatever replaces or drops `last_sim` clears it, and a check made
+    /// in the background is kept only while its run is still the last
+    /// ([`crate::collision::CollisionReport::run`]).
+    pub collisions: Option<crate::collision::CollisionReport>,
 }
 
 /// The viewport's playback of the last run: the same for a station's run
@@ -115,6 +120,7 @@ impl AppAutomation {
             perf_request: None,
             perf: crate::perf::PerfResults::default(),
             playback: Playback::default(),
+            collisions: None,
         }
     }
 
@@ -138,6 +144,7 @@ impl AppAutomation {
     ///   window, and has measured nothing.
     /// - `playback`: stopped at the start: with no run there is nothing to
     ///   play back.
+    /// - `collisions`: none: a collision check belongs to a run.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -150,6 +157,7 @@ impl AppAutomation {
             perf_request: None,
             perf: crate::perf::PerfResults::default(),
             playback: Playback::default(),
+            collisions: None,
         }
     }
 
@@ -403,6 +411,7 @@ impl AppAutomation {
             Vec::new(),
             report,
         ));
+        self.collisions = None;
         self.playback_at_end();
         if let Some(err) = outcome {
             return Err(AutomationError::InvalidState {
@@ -555,6 +564,7 @@ impl AutomationHook for AppAutomation {
                     reason: e.to_string(),
                 })?;
             self.last_sim = None;
+            self.collisions = None;
             self.rewind_playback_state();
             return Ok(());
         }
@@ -566,6 +576,7 @@ impl AutomationHook for AppAutomation {
         state.station_path = Some(path.to_path_buf());
         self.state = state;
         self.last_sim = None;
+        self.collisions = None;
         self.rewind_playback_state();
         Ok(())
     }
@@ -785,6 +796,7 @@ impl AutomationHook for AppAutomation {
             robot.set_joints(&mut self.state.station, report.final_joints);
         }
         self.last_sim = Some(sim);
+        self.collisions = None;
         self.playback_at_end();
         if let Some(err) = outcome {
             return Err(AutomationError::InvalidState {

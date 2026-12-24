@@ -1274,3 +1274,112 @@ fn playback_keeps_rapid_typed_but_not_applied() {
     assert_eq!(*h.backup_text_buf(), typed);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The collision check in the window: the same card and button in a
+/// station's Simulation tab and in an opened backup's Run tab. A click
+/// starts it in the background (a task in the status bar, the frames go
+/// on), and its report lands in `AppAutomation::collisions` for the run
+/// shown, with a row naming both bodies.
+#[test]
+fn collision_check_runs_in_the_background_for_every_source() {
+    use glam::DVec3;
+    use openstation_app::i18n::{WorkText as W, tw};
+
+    let dir = scratch("collisions-window");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        // GIVEN a run, made as the window makes it.
+        h.run("simulate").unwrap();
+        for _ in 0..600 {
+            if h.app.automation.last_sim.is_some() {
+                break;
+            }
+            h.frames(1);
+        }
+        let sim = h.app.automation.last_sim.clone().unwrap();
+        // AND a 10 mm block on the flange's stub (no tool is mounted in
+        // either) where the run ends.
+        let state = &mut h.app.automation.state;
+        let robot = state.robot.as_ref().unwrap();
+        let last = sim.report.trajectory.last().unwrap().joints;
+        let flange = state
+            .station
+            .world_pose(robot.base)
+            .unwrap()
+            .compose(kine::fk::flange_pose(&robot.model, &last));
+        let at = flange.transform_point(DVec3::new(0.0, 0.0, 25.0));
+        let mesh = state.station.add_mesh(station_model::mesh::Mesh::cuboid(
+            glam::Vec3::splat(-5.0),
+            glam::Vec3::splat(5.0),
+        ));
+        state
+            .station
+            .add_object(
+                "Clamp",
+                ObjectKind::Obstacle,
+                station_model::scene::Pose::from_translation(at),
+                Some(mesh),
+            )
+            .unwrap();
+
+        // WHEN the card's Collisions button is clicked with the pointer.
+        h.show_run_tab();
+        h.frames(2);
+        let buttons = h.text_centres(tw(W::BtnCollisions));
+        assert!(!buttons.is_empty(), "backup {with_backup}: no button");
+        h.click_at(buttons[0]);
+
+        // THEN it works in the background: a task in the status bar and no
+        // report yet on the frame that started it (finished tasks are
+        // collected at the start of a later frame).
+        assert!(
+            h.task_running(tw(W::CollisionTask)),
+            "backup {with_backup}: no task, status {}",
+            h.status()
+        );
+        assert!(h.app.automation.collisions.is_none());
+        // AND the frames collect it.
+        let mut frames = 0;
+        while h.app.automation.collisions.is_none() && frames < 1200 {
+            h.frames(1);
+            frames += 1;
+        }
+        let report = h.app.automation.collisions.clone().unwrap();
+        assert_eq!(report.run, Some(sim.run_id()), "backup {with_backup}");
+        assert_eq!(report.samples, sim.report.trajectory.len());
+        assert!(report.tool_stub);
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|e| e.a == "tool0" && e.b == "Clamp" && e.contact),
+            "backup {with_backup}: {:?}",
+            report.events
+        );
+        assert!(
+            h.status().contains("collision(s) in"),
+            "backup {with_backup}: {}",
+            h.status()
+        );
+        // AND the card lists the pair by name.
+        h.frames(2);
+        let texts = h.texts();
+        assert!(
+            texts.iter().any(|t| t.contains("tool0 - Clamp")),
+            "backup {with_backup}: {texts:#?}"
+        );
+        if with_backup {
+            assert!(texts.iter().any(|t| t == tw(W::CollisionBackupNote)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

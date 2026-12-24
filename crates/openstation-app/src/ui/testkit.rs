@@ -435,6 +435,12 @@ impl Headless {
         &self.app.status
     }
 
+    /// A background task with this label is listed in the status bar.
+    #[must_use]
+    pub fn task_running(&self, label: &str) -> bool {
+        self.app.tasks.running(label)
+    }
+
     /// The name of what the pointer is over in the 3D view (the hover
     /// highlight), if anything.
     #[must_use]

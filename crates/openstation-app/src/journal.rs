@@ -98,6 +98,9 @@ pub enum Step {
     Batch(Vec<Step>),
     /// Mount this tool on the robot (`None`: tool0).
     RobotTool(Option<Box<crate::robot::ToolDef>>),
+    /// Put these collision settings back (the pairs turned on or off over
+    /// the default matrix, and the clearance): the whole value is swapped.
+    CollisionMatrix(Box<crate::collision::CollisionSettings>),
 }
 
 /// A step with what the Edit menu calls it.
@@ -391,6 +394,10 @@ impl AppState {
                 let before = std::mem::replace(&mut self.program, *program);
                 Ok(Step::Program(Box::new(before)))
             }
+            Step::CollisionMatrix(settings) => {
+                let before = std::mem::replace(&mut self.collision, *settings);
+                Ok(Step::CollisionMatrix(Box::new(before)))
+            }
             Step::Batch(steps) => {
                 let mut inverses: Vec<Step> = Vec::with_capacity(steps.len());
                 for step in steps {
@@ -556,5 +563,40 @@ mod tests {
         let t = state.target_by_name("Target_20").unwrap();
         let err = state.delete_target(t).unwrap_err();
         assert!(err.contains("program row"), "{err}");
+    }
+
+    #[test]
+    fn collision_matrix_step_undoes_and_redoes() {
+        use crate::collision::CollisionSettings;
+        use kine::collide::BodyKey;
+        let mut state = AppState::demo();
+        let start = state.collision.clone();
+        assert_eq!(start, CollisionSettings::default());
+        let first = CollisionSettings {
+            overrides: vec![(BodyKey::Tool, BodyKey::Object(7), false)],
+            clearance_mm: 0.0,
+        };
+        let second = CollisionSettings {
+            overrides: vec![
+                (BodyKey::Tool, BodyKey::Object(7), false),
+                (BodyKey::Link(2), BodyKey::Link(0), true),
+            ],
+            clearance_mm: 8.5,
+        };
+        assert!(state.set_collision_settings(first.clone(), "Collisions: off"));
+        assert!(state.set_collision_settings(second.clone(), "Collisions: on"));
+        // The same value again is no change and no step.
+        assert!(!state.set_collision_settings(second.clone(), "again"));
+        assert_eq!(state.journal.undo_len(), 2);
+        assert_eq!(state.journal.undo_label(), Some("Collisions: on"));
+        state.undo().unwrap();
+        assert_eq!(state.collision, first);
+        state.undo().unwrap();
+        assert_eq!(state.collision, start);
+        state.redo().unwrap();
+        assert_eq!(state.collision, first);
+        state.redo().unwrap();
+        assert_eq!(state.collision, second);
+        assert!(state.redo().is_err());
     }
 }

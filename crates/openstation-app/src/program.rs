@@ -656,7 +656,14 @@ pub struct Simulation {
     /// asked for. It belongs to the run, so a new run never shows an older
     /// run's numbers, however alike their timings.
     path_stats: std::sync::OnceLock<crate::imported::PathStats>,
+    /// Which run this is: a number no other run of this process has (a
+    /// copy of the run keeps it). A check made of a run in the background
+    /// is kept only while the same run is shown.
+    run_id: u64,
 }
+
+/// The next [`Simulation::run_id`].
+static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Simulation {
     /// A finished run.
@@ -667,7 +674,15 @@ impl Simulation {
             diagnostics,
             report,
             path_stats: std::sync::OnceLock::new(),
+            run_id: NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// Which run this is (see the field): equal only for the same run and
+    /// its copies.
+    #[must_use]
+    pub fn run_id(&self) -> u64 {
+        self.run_id
     }
 
     /// The run's [`crate::imported::PathStats`] as a station's run gives

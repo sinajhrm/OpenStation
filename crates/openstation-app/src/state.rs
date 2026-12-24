@@ -155,6 +155,9 @@ pub struct AppState {
     pub work_frame: crate::align::FrameChoice,
     /// The measurements kept in the 3D view and the frame they are read in.
     pub measures: crate::measure::Book,
+    /// The user's collision settings: pairs turned on or off over the
+    /// default matrix, and the near-miss clearance (`collision`).
+    pub collision: crate::collision::CollisionSettings,
 }
 
 impl Default for AppState {
@@ -183,6 +186,7 @@ impl Default for AppState {
             curve_cache: HashMap::new(),
             work_frame: crate::align::FrameChoice::World,
             measures: crate::measure::Book::default(),
+            collision: crate::collision::CollisionSettings::default(),
         }
     }
 }
@@ -217,6 +221,7 @@ impl AppState {
             curve_cache: HashMap::new(),
             work_frame: self.work_frame,
             measures: self.measures.clone(),
+            collision: self.collision.clone(),
         }
     }
 }

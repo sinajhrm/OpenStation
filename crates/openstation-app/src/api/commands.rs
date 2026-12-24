@@ -2276,6 +2276,7 @@ fn station_new(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let fresh = AppState::new_station(&spec)?;
     ctx.app.state = fresh;
     ctx.app.last_sim = None;
+    ctx.app.collisions = None;
     ctx.app.rewind_playback_state();
     Ok(Outcome {
         message: format!(

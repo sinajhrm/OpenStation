@@ -323,8 +323,6 @@ pub struct OpenStationApp {
     process_lib: crate::process::ProcessLibrary,
     /// Where a click at the pointer would snap, while a point is picked.
     snap_preview: Option<snapview::SnapPreview>,
-    /// The last tool collision check.
-    collisions: Option<crate::collision::CollisionReport>,
     /// Where the next view image goes, while it is being taken.
     view_image: Option<PathBuf>,
     /// The reach and configuration check made with the last simulation
@@ -629,7 +627,6 @@ impl OpenStationApp {
             plate: None,
             menu_pick: None,
             process_lib,
-            collisions: None,
             view_image: None,
             reach: None,
             pending: None,
@@ -974,6 +971,7 @@ impl OpenStationApp {
     /// Reset the view-side state after the whole station was replaced.
     fn reset_after_load(&mut self) {
         self.automation.last_sim = None;
+        self.automation.collisions = None;
         self.forget_runs();
         self.build_failure = None;
         self.jog_target = None;

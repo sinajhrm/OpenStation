@@ -864,7 +864,7 @@ impl OpenStationApp {
                                     Icon::Collision,
                                     tw(W::BtnCollisions),
                                     tw(W::BtnCollisionsTip),
-                                    has_run && !cell,
+                                    has_run,
                                     false,
                                 ) {
                                     go(Act::Collisions);

@@ -2227,6 +2227,8 @@ impl OpenStationApp {
                 // Every run, computing or computed; the tool trace.
                 ui.add_space(6.0);
                 self.sim_manager_card(ui);
+                // The collision check, as in a station's Simulation tab.
+                self.collision_card(ui);
             }
         }
     }

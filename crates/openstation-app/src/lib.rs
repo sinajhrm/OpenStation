@@ -36,7 +36,8 @@
 //!   chosen for reach, limits and the wrist singularity).
 //! - [`codeassist`]: the RAPID editor's declarations index, completions,
 //!   go-to-definition and colours.
-//! - [`collision`]: the tool's body checked against parts along a run.
+//! - [`collision`]: the robot's links and tool checked against each other
+//!   and against parts along a run or at a pose (over `kine::collide`).
 //! - [`settings`]: the user's theme and keyboard shortcuts, kept between
 //!   runs.
 //! - [`clipboard`]: copy, cut, paste and duplicate of station objects,

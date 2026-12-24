@@ -52,6 +52,12 @@ impl Tasks {
     pub(super) fn any(&self) -> bool {
         !self.list.is_empty()
     }
+
+    /// A task with this label is running (the collision check runs one at
+    /// a time).
+    pub(super) fn running(&self, label: &str) -> bool {
+        self.list.iter().any(|t| t.label == label)
+    }
 }
 
 /// Engine commands that change things but stay on the window's thread with
