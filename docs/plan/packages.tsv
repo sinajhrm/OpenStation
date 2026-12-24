@@ -69,17 +69,17 @@ M4-b1a	m4-signals-interrupts	lib	M	10	done	M4-a2b	CONNECT, ISignalDI/DO, ITimer,
 M4-b1b	m4-signals-interrupts	lib	S	11	done	M4-b1a	ISleep, IWatch, IDisable, IEnable, queue limits and the not-yet list
 M4-a3a	m4-signals-interrupts	app	M	13	done	M4-a2b,M4-b1a	App I/O model, .ostation io section, io.* commands, facade, goldens, SC-M4-02
 M4-a3b	m4-signals-interrupts	app	M	14	done	M4-a3a,M2-a5	I/O tab for station and backup, through the io.* commands
-M4-b2	m4-signals-interrupts	app	S	15	open	M4-b1b,M4-a3b,ENG-2e	Interrupts end to end: trap lines in the I/O tab, trap goldens, SC-M4-03
+M4-b2	m4-signals-interrupts	app	S	15	done	M4-b1b,M4-a3b,ENG-2e	Interrupts end to end: trap lines in the I/O tab, trap goldens, SC-M4-03
 M4-c1	m4-services	lib	S	0	done		controller-api crate, trait vocabulary and ADR (or fallback services module)
 M4-c2	m4-services	lib	L	6	done	M3-c6,M4-a1	Golden capture, then resumable explicit-stack machine, behaviour-preserving
 M4-c3	m4-services	lib	M	7	done	M4-c2	Canonical execution log with integer-microsecond times and source map
 M4-c4	m4-services	lib	L	12	done	M4-c3,M4-a2a,M4-a2b,M4-b1a,M4-b1b	Machine services: start/stop, steps, PP moves with rollback, override, watch
 M4-c5	m4-services	app	L	15	done	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trait impl, controller host, controller.* engine commands, simulate speed
-M4-c6	m4-services	app	M	16	open	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
+M4-c6	m4-services	app	M	16	done	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
 M4-c7	m4-services	lib	S	8	done	M4-c3,M4-a2b,M4-b1b	A deep recursion of functions in expressions ends with its error in every build and on a small stack
 M4-c8	m4-signals-interrupts	app	S	19	open	M4-b2,M4-d3	The execution log's place after a trap routine returns; the three app traces written again
-M4-d1a	northstar	app	M	16	open	M4-c5,M3-b4a,M3-b4b,M4-a3a,M4-a3b	Code-run stations and the one station-run entry point (run_station, station_source)
-M4-d1b	northstar	app	M	17	open	M4-d1a,M4-a3a,M4-a3b,M2-a4,ENG-2e	North-star files, builders, expectations checker, sim.expect, CLI script
+M4-d1a	northstar	app	M	16	done	M4-c5,M3-b4a,M3-b4b,M4-a3a,M4-a3b	Code-run stations and the one station-run entry point (run_station, station_source)
+M4-d1b	northstar	app	M	17	done	M4-d1a,M4-a3a,M4-a3b,M2-a4,ENG-2e	North-star files, builders, expectations checker, sim.expect, CLI script
 M4-d2	northstar	app	S	18	open	M4-d1b,M4-a1,M4-a2a,M4-a2b,M4-a3a,M4-a3b,M4-c3,M3-c6	PlasmaCut-01 headless complete: goldens, variants, SC-M4-01 in CI
 M4-d3	northstar	app	M	19	open	M4-d2,M2-d3,M4-b1a,M4-b1b,M4-b2,M4-c3,M3-c6	PickAndPlace-01 headless on the IRB 1200: TRAP, retry, SC-M4-04
 M4-e1	northstar	app	M	20	open	M4-c5,M4-a3a,M4-a3b,M4-d2,M4-d3,M2-a5	Demos through the window: live host run, speed override, signal panel, SC-M4-05
@@ -127,10 +127,10 @@ M8-2a5c	m8-s2	app	S	30	optional	M8-2a5b,M8-live-1,M8-live-2a,M8-live-2b,M8-live-
 M8-2a8	m8-s2	app	S	7	done	M8-2a5b	Per-chat instructions and documented names ai.chat.new, ai.provider.test
 M8-2a9	m8-s2	app	M	8	done	M8-2a8	Pictures in the input, Markdown messages, collapsible tool rows
 M8-2a6a	m8-s2	lib	S	7	done	M8-3b-4,M8-3c1,M8-3a6	Per-provider timeouts and reach errors in ai-core: timeout_ms, Unreachable and Reach, the WinHTTP codes, TurnError::Offline
-M8-2a6	m8-s2	app	M	9	open	M8-2a9,M8-3a6,M8-2a6a	Capped tool results with read_more, ai.result, timeout= and the offline words in the assistant
-M8-2a7	m8-s2	app	M	10	open	M8-2a6,M8-2a9	Allow rules from Spec kind, Apply all, sent-data log, ai.context, @module attachments
+M8-2a6	m8-s2	app	M	9	done	M8-2a9,M8-3a6,M8-2a6a	Capped tool results with read_more, ai.result, timeout= and the offline words in the assistant
+M8-2a7	m8-s2	app	M	10	done	M8-2a6,M8-2a9	Allow rules from Spec kind, Apply all, sent-data log, ai.context, @module attachments
 M8-2a10	m8-s2	app	M	11	open	M8-2a7	Models endpoint, model and effort controls, cheaper summaries
-M8-2a11	m8-s2	app	M	12	open	M2-a5	Headless view through an offscreen wgpu render matching the window picture
+M8-2a11	m8-s2	app	M	12	done	M2-a5	Headless view through an offscreen wgpu render matching the window picture
 M8-3a1	m8-s3-oauth	lib	S	1	done	M8-3b-1	OAuth core: random, PKCE, base64url, form/query, token parsing, claim checks
 M8-3a2	m8-s3-oauth	lib	M	2	done	M8-3a1	Loopback listener, browser opener, discovery, auth-code flow, mock authorization server
 M8-3a3	m8-s3-oauth	lib	S	3	done	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
@@ -160,7 +160,7 @@ M8-4b3	m8-s4-ext	app	M	18	open	M8-4b2	Extension panels with fields and picking i
 M8-4a4	m8-s4-ext	app	S	6	open	M8-4a1	Offline Python from the transfer archive; CI network job
 M8-4c2	m8-s4-ext	app	M	18	open	M8-4b2	.osext export/import, logs, Open in editor, debugger attach via debugpy
 M8-4c1	m8-s4-ext	app	M	19	open	M8-4a3,M8-4b1-2,M8-4c2	Assistant drafts, checks, tests and installs an extension after approval
-M8-5a1	m8-s5-extras	app	M	10	open	M8-2a5a,M8-2a5b,M8-2a6,M8-3c3	Skills: parser, catalog, skill tool, built-ins, extras router, commands
+M8-5a1	m8-s5-extras	app	M	10	done	M8-2a5a,M8-2a5b,M8-2a6,M8-3c3	Skills: parser, catalog, skill tool, built-ins, extras router, commands
 M8-5a2	m8-s5-extras	app	M	11	open	M8-5a1,M8-2a7,M8-2a8	Memory: user and station files, tools, Remember card, commands
 M8-5a4	m8-s5-extras	app	M	11	open	M8-2a8,M8-5a1,M8-3c3	Chat history: index, search, rename, fork, edit-and-resend as fork
 M8-5a3	m8-s5-extras	app	S	12	open	M8-5a1,M8-5a2,M8-5a4,M8-2a7,M8-2a8	Slash commands mapped to owned engine commands, skill invocation
@@ -210,7 +210,7 @@ REL-c1	xplat	app	S	0	done		Cross-target clippy for Linux and macOS from the deve
 REL-c2	xplat	lib	M	8	done	M8-3c1,M8-2a6a,M8-3b-4	HTTPS off Windows through the system curl, tested on both transports
 REL-c3a	xplat	lib	M	9	done	REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	Key stores for macOS and Linux in ai-core through security and secret-tool: secrets.rs split, Cached with peek, the child runner
 REL-c3	xplat	app	S	10	done	REL-c3a,REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	App side of the system key store: prime_secrets, peek in Preferences, the shared fake provider, SC-M8-30 through curl
-REL-c3b	xplat	app	M	11	open	REL-c3	Key-store follow-ups: ai.key and ai.provider.remove off the window's thread, sign-ins read past Cached
+REL-c3b	xplat	app	M	11	done	REL-c3	Key-store follow-ups: ai.key and ai.provider.remove off the window's thread, sign-ins read past Cached
 REL-c4	xplat	app	S	24	open	M2-b4,M8-6a3,M8-2a9,M8-3c1,M8-3c3,M6-c1a,M6-c1b,M8-4a2-1,M8-4a2-2,REL-c2	Recovery file locks, private api.txt, Windows-only clients hidden, system.info
 REL-c5	xplat	app	M	25	open	REL-c4,M2-b1,M4-e2,M8-3c3,M8-4a4,M8-6a2,REL-b1a,REL-b1b,REL-b4	Launcher parity: sh source guard, xcheck, doctor rows, parity test
 REL-c6	xplat	lib	S	27	open	REL-b3,REL-b5,REL-c2,REL-c3,REL-c4,REL-c5	CI jobs: curl on all systems, sh doctor/smoke, Keychain and Secret Service

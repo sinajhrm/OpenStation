@@ -684,7 +684,8 @@ the whole check on the optimized program (see "Setting up and running").
 **The controller.** OpenStation's virtual controller holds a program the
 way a real one does: you load it, start it, stop it, step through it.
 The commands are the same whether a station or a controller backup is
-open (the Controller tab of the window follows later):
+open, and the window's Controller tab runs them (see "The Controller
+tab"):
 
 | Command | What it does |
 |---|---|
@@ -750,6 +751,57 @@ controller: the override is that run's alone. When a run through the
 controller ends, it is the last run: playback, `io.trace`, the Run tabs
 and a backup's insights read it.
 
+**Writing down what a run did, and checking it.** `simulate log=<file>`
+writes the run's execution log (the canonical text that
+`controller.execlog` shows), and `report=<file>` a JSON report: `entry`,
+`speed_pct`, `cycle_time_s`, `final_joints_rad` (exact),
+`final_joints_deg`, `io` (each change's `t`, `signal`, `value`,
+`source`), `log_sha256` and `error` (null for a clean run). Both files are
+written also when the program stops with an error, and a missing folder
+is made; a run that could not start (the program does not build, no
+robot, no code) writes neither. `allow_failure=true` lets a run whose
+program stops with an error succeed as a command, so a script that checks
+a failure goes on. In the window a `simulate` with any of these arguments
+runs as the engine's run (its files are there when the command returns),
+and the collision check follows in the background as after every run. An
+AI application is asked before it runs a `simulate` that writes files.
+
+**`sim.expect path=<file>`** checks the last run against an expectations
+file and fails with every finding, one per line (so a script stops
+there). Run `simulate` first. The file is JSON with `"format":
+"openstation-expect"` and `"version": 1`; every other key is a check and
+is optional, and a key the format does not know is refused (a misspelt
+key never switches a check off):
+- `"robotware": "6.10.01"`: the program builds for this RobotWare with no
+  diagnostic at all.
+- `"error": null`: the run ends without an error; `"error":
+  "ERR_WAIT_MAXTIME"`: it ends with an error whose message holds the text.
+- `"final": {"at_target": "pH4App", "tol_mm": 0.001, "tol_deg": 0.001}`:
+  the tool's centre point ends on that station target, in the
+  configuration the target is written with.
+- `"io": [["doTorchOn", 1, "program"], ["diArcOk", 1, "rule"], ...]`: the
+  complete list of signal changes in order (source `program`, `rule`,
+  `answer`, `delayed`, `pulse` or `by hand`); `"rule_delays": true`: every
+  change a scripted input made came its delay after a change that set it
+  off (any earlier change of the watched signal to the awaited value, not
+  only the latest); `false` checks nothing.
+- `"cycle": {"lower_bound_s": 14.0, "nominal_s": 15.8, "tol_rel": 0.02}`:
+  the cycle time is at least the bound and within 2 % (or `tol_rel`) of
+  the nominal time; either may be left out.
+- `"log": {"must_contain_in_order": [...], "must_not_contain": [...],
+  "exactly": [["text", n]]}`: texts of the execution log in this order,
+  texts it never holds, texts on exactly n lines.
+- `"rims": [{"part", "near_target", "moves", "start_target", "radius_mm",
+  "tol_mm", "min_sweep_deg"}]`: a cut around a hole lies on the part's
+  hole edge (station runs).
+- `"pierce": [{"target", "part"}]`: the target stands exactly on the
+  centre of the part's hole edge, tool axis down.
+
+A check whose data the run does not have (a cut on an opened backup's
+run, a part that is not there) is a finding, never a pass.
+`e2e/northstar/plasmacut-01/expected.json` is a complete example. An AI
+application is asked before `sim.expect` reads its file.
+
 **Developer** (Python extensions; none of these is offered to AI
 applications):
 
@@ -786,6 +838,14 @@ did; the exit code is 0 when all ran, 1 at the first that failed (the
 line is named). Secret arguments (`key=`, `token=`, `password=` and the
 like) print as `••••`. Rust programs use `openstation_app::api::run` the
 same way.
+
+**The north-star demo.** `e2e/northstar/plasmacut-01/` holds the
+PlasmaCut-01 demo: open `station.ostation` to see it (a plate with four
+holes on a table, a torch, a program that runs as written with its I/O and
+error handler), or run `openstation-app --script
+e2e/northstar/plasmacut-01/run.oscmd` from the repository folder to run it
+without a window and check it with `sim.expect`. Everything in it is
+synthetic (`e2e/northstar/README.md`). File ▸ Open sample comes later.
 
 ### Getting help: diagnostics
 
@@ -942,6 +1002,14 @@ same list with the switches in effect.
      on Windows, the login Keychain on macOS, the Secret Service (GNOME
      Keyring, KWallet) on Linux.
    - It is never written into the settings, stations, chats or logs.
+   - Keeping or forgetting a key (**Keep the key**, **Remove**, `ai.key`,
+     `ai.provider.remove`) runs in the background: the window stays usable
+     while the key store works (on macOS and Linux it may wait for you to
+     unlock the key ring), the provider's row says "keeping the key in the
+     key store…" until it is done, and Cancel in the status bar stops it as
+     long as the key store has not been asked yet. Commands typed after it
+     wait for it. Without the window (`--exec`, scripts, `--serve`) these
+     commands work as before.
    - Under the provider, the line says whether a key is kept. On macOS
      and Linux reading the key store starts a small program, which may
      ask you to unlock your key ring: until it answers, the line says
@@ -1086,14 +1154,70 @@ the module of the same name (else the module shown) until you press
 Apply. Nothing in the station changes until you apply. Each tool call is
 one line with its name and the first line of its answer; click it to see
 its arguments and its whole answer, and click again to fold it. In a
-narrow panel, long lines of a code block wrap.
+narrow panel a code block keeps its lines, one statement a row, and
+scrolls sideways.
+
+**Long answers of a tool.** When a tool's answer is longer than 16 000
+characters (a long module read with `rapid.read`, a long list), the model
+gets its first 16 000 characters, cut at the end of a line when one is
+near, and a note: "... cut: 24000 more characters. Call read_more with
+handle=r1 and from=16000 to read on." The model reads on with its tool
+`read_more`, which gives at most 16 000 characters at a time and says
+"(the end of r1: … characters in all)" at the end; each read shows as a
+tool row. The whole answer is kept with the chat (at most 2 MB of such
+answers a chat; the oldest is dropped first, and `read_more` then says
+so). Every key OpenStation knows in this run is masked (`••••`) before the
+answer is cut or kept. To keep an answer yourself: `ai.result id=<chat>
+handle=r1 path=answer.txt` (`ai.chat.list` shows the chat's id). Chats
+begun before this version send their answers whole.
+
+**Skills.** A skill is a set of instructions for a kind of task: how to
+put a program on a fixture, how your shop programs plates. The assistant
+sees the name and the description of every skill that is switched on, and
+loads a skill's instructions itself when your request fits it (a tool row
+`skill` in the panel); it then follows them. A skill loaded once stays in
+the chat, also when the chat is summarized. OpenStation comes with five
+skills: `openstation-align-program`, `openstation-plate`,
+`openstation-reach`, `openstation-write-program` and
+`openstation-backup`. To use a skill yourself, type `/` in the
+Assistant's input: the skills you may use are offered;
+`/openstation-reach Path_10` sends that skill's instructions with your
+words (`ai.skill.use name=openstation-reach args=Path_10`). A new chat
+takes the skills as they are when it begins; a chat already open keeps
+its own.
+
+**Your own skills.** Preferences ▸ AI ▸ Skills: type a name (lowercase
+letters, numbers and hyphens, for example `how-we-program-plates`) and
+when the assistant should use it, then press **New skill**
+(`ai.skill.new`). **Open folder** shows your skills folder
+(`ai.skill.folder`; it is the `skills` folder beside your settings);
+write the steps into the skill's `SKILL.md`. A skill is a folder holding a
+`SKILL.md` that starts with a front matter block (`---`, then `name:` and
+`description:` lines, then `---`) followed by the instructions in
+Markdown; other files in the folder (references, examples) are listed to
+the assistant, which can read them with its tool `skill_read`, but never
+outside the skill's folder. A skill of yours with the name of a built-in
+one takes its place (the list says so). Each skill's check box switches it
+on or off (`ai.skill.enable`, `ai.skill.disable`); **Reload** reads them
+again after an edit (`ai.skill.reload`). A skill that cannot be read (no
+description, a front matter that cannot be read) is listed in red with
+the reason; one that breaks the naming rules is loaded with a note.
+
+**Skills of other assistants.** "Also use skills from other assistants on
+this computer" (`ai.skill.reload others=true`) reads the skills in
+`.agents/skills` and `.claude/skills` in your home folder too. It is off
+by default: those are mostly coding skills, and they may name tools
+OpenStation does not have. Skills in a station's folder are never read, so
+a station you receive cannot bring instructions with it. OpenStation never
+runs a skill's scripts, and ignores a skill's `allowed-tools`: what the
+assistant may change still follows your mode.
 
 **What it may change** (Plan / Ask / Auto, above the chat):
 
 | Mode | What happens |
 |---|---|
 | **Plan** | It reads and proposes. Nothing changes. |
-| **Ask** (the default) | Every change waits for you on an **AI request** card in the 3D view, with Apply and Skip. Where things end up is drawn first. |
+| **Ask** (the default) | Every change waits for you on an **AI request** card in the 3D view, with Apply, Apply all in this chat and Skip (see "Changes without asking" below). Where things end up is drawn first. |
 | **Auto** | Changes go straight in, one undo step each. |
 
 In every mode, opening, saving, importing, a new station and the exports
@@ -1228,8 +1352,25 @@ four times; then, if the provider has fallback models at another provider
 up to 5 minutes for an answer (10 minutes for a provider on this
 computer), so with the four retries a provider that never answers is given
 up only after about five times that wait (about 25 minutes, or 50 on this
-computer); a provider's `timeout_s` in `ai.json` sets another wait per
-attempt, in seconds. The same messages come on every system.
+computer); a provider that is slow to answer (a large model on this
+computer, a busy gateway) gets another wait per attempt with
+`ai.provider.add preset=… timeout=900` (seconds, 1 to 3600; 0 or none is
+the default), kept as the provider's `timeout_s` in `ai.json`. The same
+messages come on every system.
+
+**Asking a provider on this computer instead.** When a request could not
+reach its provider (the network is off, the name of the provider's server
+does not resolve, the server does not answer in time or refuses the
+connection), the status bar and the panel say so with the server's name
+and what to do, for example "Cannot reach api.anthropic.com: the name does
+not resolve. Check the network connection or the proxy; providers on this
+computer still work." If the provider has fallback models on another
+provider, they are tried first, by themselves. When a provider on this
+computer is set up and the request did not try it, the panel offers it:
+**Ask ollama instead** sends the same request to it, to the model the
+button names, in the same chat, and the rest of the request stays there;
+your next message goes to the chat's own provider again.
+`ai.provider.test` says the same words.
 
 **A provider address that redirects.** OpenStation never follows a
 redirect on a provider's address: following it would send your key to
@@ -1244,6 +1385,55 @@ provider wants `https://`, or an old path) and correct it. Downloads that
 carry no secret (the uv download of the managed Python) do follow
 redirects, up to 5, and every host they reach is listed in the network
 activity.
+
+**Changes without asking.** In Ask mode every change of the assistant
+waits on a card. The card has three buttons: **Apply**, **Apply all in
+this chat** (this change, every change of the assistant still waiting, and
+the rest of this chat's changes apply without a card; a new chat, or this
+chat opened again, asks again) and **Skip**. Above them, **Always allow
+align** (the command's name) keeps a rule: from then on that kind of
+change runs without a card in Ask mode, in every chat. Only changes that
+OpenStation tries on a copy first (moves, new targets, paths, …) can be
+allowed; opening, saving, importing and exporting always ask, and
+commands that run the robot or the program, or change a setting, the view
+or the selection, follow the mode as before. Preferences ▸ AI providers
+lists the rules under **Allowed without asking**; **Remove** takes one
+away. From the Command line: `ai.allow name=align` (the tool name
+`target_spin` works too), `ai.allow name=align remove=true`, `ai.allow`
+(the list), `ai.allow all=true` / `all=false` (Apply all in the open
+chat).
+
+**What was sent.** Every request to a provider writes one line in the
+chat's sent-data log before it goes: when, the provider, the model, the
+server's name (never the rest of the address), the size in bytes, how
+many messages and tools it carries, and what it adds since the model's
+last answer (your words, the tools' answers; each text cut at 2 000
+characters, pictures by their size only). Keys and headers never go into
+it. Right-click a message, **What was sent in this chat**, or type
+`ai.sent` (the open chat) or `ai.sent id=<chat>`; `ai.sent path=sent.csv`
+writes it as CSV, a `.jsonl` path as the lines kept. The log is kept
+beside the chat (`ai-chats`, one `.sent.jsonl` file per chat, at most
+5 MB, the oldest lines dropped first) and is deleted with the chat.
+Preferences ▸ AI providers, **Sent data**: **This chat** shows the open
+chat's log, **Kept chats** lists the kept chats that sent something, and
+a click on one shows what it sent.
+
+**How full the context is.** `ai.context` (the open chat; `id=` another
+kept chat) lists each part with its tokens: the instructions, the tools
+loaded, the tools found on demand (counted when found), the station (its
+overview and the things described with `@`), the messages, the pictures
+tools took, and what you attached (pictures and `@module:` texts); then
+the model's window, when the chat is compacted, and how many input tokens
+the provider counted at its last answer. Hovering the meter in the
+panel's header shows the same parts.
+
+**A module with the question.** Type `@module:MainModule` (or type `@mod`
+and pick one: the modules of the open backup, or the station's program)
+and its RAPID goes with your question. A module longer than 16 000
+characters goes cut, and the model reads on with `read_more`, as for a
+long answer of a tool. A module that does not exist is said in the
+message ("not found: the backup has no module …") and the question still
+goes.
 
 **Instructions for this chat.** Click **Instructions** in the panel's
 header, type what the assistant should keep to in this chat (for example
@@ -1263,7 +1453,19 @@ Each chat has its own: a new chat starts without any.
 
 | Command | What it does |
 |---|---|
-| `ai.provider.add preset=ollama` | Sets up a provider. `ai.provider.list` lists them and the presets. `fallbacks=<list>` takes the same list as `ai.fallback models=`. |
+| `ai.provider.add preset=ollama` | Sets up a provider. `ai.provider.list` lists them and the presets. `fallbacks=<list>` takes the same list as `ai.fallback models=`. `timeout=<seconds>` how long its answer may keep a turn waiting (1 to 3600; 0: the default). |
+| `ai.fallback use=<provider> [model=<model>]` | In the window: send the open chat's waiting request again, now, to this provider and model (default: the provider's own model; the panel's **Ask … instead** names the model it offers). |
+| `ai.result id=<chat> handle=r1 path=<file>` | Write a long tool answer the assistant cut (and kept whole) to a file. |
+| `ai.allow [name=<command>] [remove=true] [all=true\|false]` | The changes the assistant makes without asking in Ask mode: add or remove a rule, list them; `all=` is Apply all in the open chat. |
+| `ai.sent [id=<chat>] [path=<file.csv\|.jsonl>]` | What a chat sent to providers, one row per request; `path=` writes it. |
+| `ai.context [id=<chat>]` | How full a chat's context is, part by part. |
+| `ai.skill.list` | The assistant's skills: built in, yours and other assistants', each on or off, with what could not be read. |
+| `ai.skill.show name=<skill>` | One skill whole: its front matter, where it comes from, its instructions. |
+| `ai.skill.new name=<name> description=<when to use it>` | Write a new skill of yours to fill in. |
+| `ai.skill.enable name=<skill>` / `ai.skill.disable name=<skill>` | Switch a skill on or off for new chats. |
+| `ai.skill.reload [others=true\|false]` | Read the skills again; `others=` also reads (or stops reading) other assistants' skills. |
+| `ai.skill.use name=<skill> [args=<text>]` | In the window: use a skill in the open chat now, as `/name` does. |
+| `ai.skill.folder` | Show your skills folder (in the window); otherwise say where it is. |
 | `ai.fallback [provider=<id>] [models=<list>] [reset=true]` | A provider's fallback models (default: the default provider). `models=` sets up to three, in order, comma separated, each `model` (the same provider) or `provider:model` (another provider set up; a model name containing `:`, such as `qwen3:8b`, stays whole unless the part before the `:` is a provider's id); `models=` with nothing clears; without `models=` the list is shown. `reset=true` takes the open chat in the Assistant panel back to its own provider after a decline moved it (the window only; it goes alone). |
 | `ai.key provider=anthropic key=…` | Keeps a key. It shows as `key=••••`. |
 | `ai.mode mode=plan` | Chooses what the assistant may change. |
@@ -1374,7 +1576,22 @@ is still as it was.
 `openstation-app --mcp` works in a headless OpenStation, on an empty
 station or the file `--open` names. There, a change in Ask mode is asked
 through the application, or comes back as a preview to `apply`.
-`--headless` never uses the window. `view` needs the window.
+`--headless` never uses the window.
+
+`view` works without the window too. When OpenStation runs headless
+(`openstation-app --mcp --headless`, `openstation-app --serve`, or a
+script that asks the assistant), the picture is drawn offscreen by the
+same renderer the window uses, at the same size: the 3D scene as the
+window shows it, without the window's labels, handles or axis triad. It
+takes the saved theme and line settings. The station's own camera stays
+where it is: `view=top` or `fit=Table` turn and frame a copy of it. A
+headless station's camera is the one the station has (a new station's
+looks at the robot's base from 3 m); use `fit=` to frame what you want
+to see. A side that is not one (`view=diagonal`) is refused with the
+sides there are (`current`, `iso`, `top`, `bottom`, `front`, `back`,
+`left`, `right`). A computer with no graphics adapter answers "No
+graphics adapter for an offscreen picture on this computer; overview and
+describe still work."
 
 ### Python extensions: the Developer section
 
@@ -2392,6 +2609,21 @@ robot, as for every configuration OpenStation writes.
   the station's RobotWare, diagnostics appear under the editor) or
   **Simulate text** to run it as written. **Generate from rows**
   refreshes the text from the paths.
+- **Run the code as written.** The row **Runs the RAPID code as written**
+  at the top of the RAPID tab chooses what the station runs. Off (the
+  default), Simulate, the `simulate` command and the Controller tab run
+  the code the paths generate. On, they run the code on this tab exactly
+  as it is written, with what the paths cannot hold: signals set and
+  waited for, error handlers, interrupts and routines that are not paths.
+  Program check builds the same text. A station set to run its code but
+  without code yet says so when it runs; write the code (Synchronize to
+  RAPID, or `rapid.write`) or switch the row off. While the station runs
+  its code, Synchronize to RAPID asks before it writes the code again from
+  the paths. With a backup open the row is shown on and greyed out: a
+  backup always runs its own code. The command is `program.runs
+  from=code` or `from=paths` (one undo step). A station that runs its code
+  is saved as station file version 7; an older OpenStation refuses such a
+  file instead of running its paths.
 - **Saving your station** (File menu): **Save station** (Ctrl+S) writes
   a `.ostation` file (plain JSON; saved where it was loaded from, or
   `station.ostation` in the working directory the first time); **Save
@@ -3005,7 +3237,10 @@ With a backup open, the 3D targets and paths come from its modules, so
 
 Ribbon ▸ **Controller** shows OpenStation's own virtual controller — the
 states are OpenStation's, not a real controller's (connecting to one is
-not built yet).
+not built yet). The tab is the same for a station, an opened backup and a
+station file that links one. Every button runs a `controller.*` command;
+the Command line shows it, so what a click did can be typed again or put
+in a script.
 
 - **RobotWare** — the RobotWare release the station's program is written
   and checked for. Type another version (for example `6.16.03` or `8.3`)
@@ -3019,18 +3254,83 @@ not built yet).
   changed there. The command line and scripts do the same with
   `station.robotware version=6.16.03`; `station.new robotware=…` sets it
   for a new station.
-- **Motors on/off** — Start needs them on. **Auto/Manual** — Manual caps
-  the speed override at 25 % (OpenStation's stand-in for reduced speed).
-  **Restart** stops playback, drops the last run, sets the program
-  pointer to main and the motors on.
-- **Speed override** and **Program pointer** (main or any routine; **PP
-  to Main** resets it), then **Start** / **Stop**. With a backup open the
-  routine runs as in the Run tab; in a station, main runs the program and
-  a path's name runs that path. **Stop** halts playback.
+- **Load** builds the open program (the station's paths, or its code when
+  it runs its code as written; the backup's task) and loads it; the
+  program pointer is on `main`. **Start** loads it first when nothing is
+  loaded or the program changed since, then runs it from the program
+  pointer. The robot in the 3D view moves with the run. **Stop** stops it
+  where it is; **Start** goes on from there. **Restart** loads the program
+  again from the start: its data and signals at their start values,
+  motors on.
+- **Step into** runs one statement and goes into a called routine; **Step
+  over** runs a call in one step; **Step out** runs the rest of the
+  routine and stops after its call (not in `main`); **Next move** runs to
+  the next move instruction. While stepping, every move ends at its point
+  (zones are not flown through).
+- **Program pointer**: choose a routine from the list, or **PP to Main**.
+- **Mode**: Auto runs at the speed override; Manual runs at 25 % at the
+  most (OpenStation's stand-in for reduced speed); Manual 100 % runs at
+  the speed override. **Turn motors off** stops a running program; Start
+  needs the motors on.
+- **Speed override** (the slider, or 25, 50, 75, 100 %): the share of
+  their programmed speed the moves run at. It is part of the run: its
+  change is a line of the execution log, and it applies to the moves
+  planned after it (a chain of fly-by points already planned keeps its
+  speed).
+- **Pace** (0.1x to 4x, Max): how fast the controller's time runs while
+  you watch. It changes nothing in the run: a run at 0.1x and one at Max
+  have the same execution log.
+- The **State** card shows whether the program runs or why it stopped,
+  the **program pointer** (where the program goes on), the **motion
+  pointer** (the move the robot makes now; the program runs ahead of the
+  robot) and the virtual time.
+- **Watch**: type the name of program data and press Enter or Watch, or
+  right-click a name in the Code tab and choose Watch. The values are
+  RAPID text and follow the run; module data has a value once the program
+  has started. A routine's own data can be read while the program is
+  stopped in that routine. **Remove** takes a name off.
+- **Execution log**: every executed statement and every event of the run
+  with its virtual time, the same for a run in the window and in a script.
+  **Copy** puts it on the clipboard (the Command line shows the command,
+  not the log), **Export…** writes it to a text file, **Hash** shows its
+  SHA-256 (two runs with the same log have the same hash). The digest
+  stays shown only while the log is the one hashed: after another start,
+  a restart or a load, press Hash again.
+- When a run ends it becomes the last run: playback, the Run tabs and the
+  Simulations manager (as "Controller: main") show it. When another
+  station or backup is opened while a program runs, the program is
+  stopped and its run is not kept for the new one.
+- The ribbon's Controller group shows the controller's state: **Motors**
+  and **Mode** (it goes round Auto, Manual, Manual 100 %), **Start** (off
+  while a program runs), **Step** (Step into) and **Stop**, which stops a
+  running program or pauses a run played back when none runs.
 - **Event log**: every status message with the time since the app opened;
   warnings stand out. **Clear log** empties it; **I/O** opens the I/O tab
   (Simulation ▸ I/O) for a station and for an opened backup. After a
   station run, each collision its check found is a line of its own here.
+
+**In the Code tab** a yellow arrow marks the program pointer's line and a
+small robot the motion pointer's line, in the module shown. Right-click a
+line and choose **Move the program pointer here** to go on from that
+statement, or right-click a name and choose **Watch**. No marks are drawn
+while the Code tab shows text that is not the loaded program. **Move the
+program pointer here** is refused, with a sentence, while the text shown
+differs from the open program (text typed and not applied in a backup, or
+code edited by hand in a station): apply or synchronize first. When the
+text is the open program but the controller holds an older one, the
+program is loaded again before the pointer moves (as Start and the steps
+do). From the Command line, `controller.pp line=<n>` without `to=` moves
+the program pointer into the routine that holds that line (`module=`
+names the module when more than one could).
+
+**The Simulation tab's Run card** has a **Speed** slider for a station, as
+an opened backup's Run tab has: **Simulate main** (Program ▸ Simulate)
+runs at that speed override. A run of one path runs at 100 %.
+
+**Three speeds, three things.** The speed override is part of the run
+(the Controller tab's for the controller, the Run tab's for Simulate). The
+pace is how fast you watch a run on the controller. The playback rate
+(Simulation tab) is how fast a finished run is played back.
 
 ## Checking and recording a run (Simulation tab)
 
@@ -3270,7 +3570,16 @@ appears in the Command line.
   the only place it is changed; the Run tab shows it, with **Change in
   I/O** to come here.
 - **Last run.** Every signal change of the last run in time order, with
-  where it came from, and the trap routines that ran (`io.trace`).
+  where it came from (the program, a scripted input, the automatic answer,
+  a pulse, a delayed SetDO). Among them: each trap routine that ran, when
+  it started and when it returned; each interrupt that had to wait in the
+  queue, because interrupts were disabled (IDisable) or a trap routine was
+  running, at the time it came (its trap routine runs later, where the
+  queue is emptied); and each interrupt that was ignored because its
+  interrupt slept (ISleep). A line above the list counts the signal
+  changes and trap routines, and, when there were any, the interrupts that
+  waited and those ignored. `io.trace` in the Command line or a script
+  gives the same lines.
 
 #### The same from the Command line
 
@@ -3324,8 +3633,10 @@ run. A station has it off by default; a backup has it at 0.5 s.
 
 **The last run.** `io.trace` lists every signal change of the last run in
 time order with where it came from (`program`, `delayed`, `pulse`, `rule
-<n>`, `answer`) and the trap routines that ran; `io.value signal=diArcOk
-t=1.8` gives a signal's value at a time of the run.
+<n>`, `answer`), the trap routines that ran, and the interrupts that
+waited in the queue or were ignored while asleep, with their count in the
+message; `io.value signal=diArcOk t=1.8` gives a signal's value at a time
+of the run.
 
 Every change above is one undo step and applies from the next run.
 
