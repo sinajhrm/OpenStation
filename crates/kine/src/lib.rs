@@ -42,9 +42,15 @@
 //! [`path`]: multi-segment TCP paths — lines, MoveC arcs, fly-by corner
 //! zones with their reorientation zones — time-parameterized with
 //! trapezoidal profiles (assumptions A24–A26, A-M3-1 to A-M3-3 and
-//! A-M3-13 in `docs/decisions.md`). Collision checks are still open
-//! (`docs/milestones/m3-kinematics.md`).
+//! A-M3-13 in `docs/decisions.md`).
+//! [`collide`]: the collision geometry — convex polytopes for links and
+//! tools, a GJK distance query with the signed-volumes sub-algorithm
+//! (upper bound, lower bound and nearest points), and triangle-mesh parts
+//! over the mesh's shared BVH (nearest triangle, box query, closedness,
+//! inside test). The collision scene, the matrix and contact times along a
+//! run are still open (`docs/milestones/m3-kinematics.md`).
 
+pub mod collide;
 pub mod fk;
 pub mod ik;
 pub mod model;
