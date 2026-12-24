@@ -31,9 +31,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// Points the scripted orbit moves the pointer each frame.
-const ORBIT_PX: f32 = 8.0;
+pub(super) const ORBIT_PX: f32 = 8.0;
 /// Moves an orbit step makes at most (the run releases it sooner).
-const ORBIT_FRAMES_CAP: u32 = 50_000_000;
+pub(super) const ORBIT_FRAMES_CAP: u32 = 50_000_000;
 /// Slack when comparing egui times, s.
 const TIME_SLACK: f64 = 1e-6;
 /// The longest a `--perf-check` may take before it gives up, s.

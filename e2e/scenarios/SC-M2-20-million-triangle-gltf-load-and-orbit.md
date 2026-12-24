@@ -2,7 +2,7 @@
 
 **Milestone:** M2 (Acceptance 1: "A ≥1M-triangle glTF loads in under 5 s and orbits smoothly at 60 fps (budgets in quality.md)"; docs/quality.md: "60 fps viewport at 1M triangles")
 **Brief:** [docs/plan/m2-perf.md](../../docs/plan/m2-perf.md), packages M2-b1 .. M2-b6
-**Status:** written by M2-b1 (the perf harness), structural half completed by M2-b5 (the E2E test below). The window half is `openstation.cmd perf` / `openstation.sh perf`; its figures are taken at integration on the development PC and quoted in docs/progress.md. The M2 performance box stays open until both models pass that run and the question of what "60 fps" is judged on (docs/plan/m2-perf.md, question 1) is answered. The station-load step is added by M2-b6.
+**Status:** written by M2-b1 (the perf harness), structural half completed by M2-b5 (the E2E test below), CPU half by M2-b5a (the frame-cost test below, which runs on Windows, Linux and macOS). The window half is `openstation.cmd perf` / `openstation.sh perf`; its figures are taken on the development PC and quoted in docs/progress.md. The reading of the M2 performance box has two halves (docs/decisions.md, "User decisions on the plan", point 5): the window half on the optimized build with vsync off on a real GPU, and the CPU half as a test on all three systems; the box is ticked when both are green. The station-load step is added by M2-b6.
 **Tags:** M2 perf import
 
 ## User goal
@@ -25,16 +25,25 @@ SCENARIO SC-M2-20: A generated million-triangle glTF loads and orbits within bud
          perf.orbit without a window refuses;
          window half (optimized build, `openstation.cmd perf`, development PC only, not CI):
          load_s < 5 and p95 frame interval ≤ 16.7 ms in every mode with vsync off, not capped,
-         adapter and empty-scene floor recorded
+         adapter and empty-scene floor recorded;
+         CPU half (cargo test, CI on all three systems): with a torus of 156,800 and one of
+         627,200 triangles each in a window of its own, in every display mode, selected and not,
+         orbiting and still, a frame hands no mesh over again, drops none of the renderer's
+         meshes, builds the part's edge list and pick tree never again and walks its vertices
+         for exact bounds never (counted), and the large window's median frame is at most 1.6
+         times the small one's, the two measured in turn in the same run (no absolute time is
+         asserted; work no counter sees, such as an edge list built again on the CPU, shows
+         only in this ratio)
   TAGS:  M2 perf import
 ```
 
-## What is automated, and where (as of M2-b5)
+## What is automated, and where (as of M2-b5a)
 
-Runs in `cargo test`, in CI on Windows, Linux and macOS (no timing is asserted anywhere in `cargo test`):
+Runs in `cargo test`, in CI on Windows, Linux and macOS (no absolute time is asserted anywhere in `cargo test`; the CPU half compares two times taken in the same run):
 
 | Step | Test |
 |---|---|
+| **The CPU half** (M2-b5a): two headless windows (`ui::testkit::Headless`: the real `ui()` and the draw list the renderer is handed, no GPU), each with the demo station and a generated torus opened as File ▸ Import opens it, the background prewarm finished: 156,800 triangles (n = 280) and 627,200 (n = 560). For each of the 20 combinations of the five display modes (through `display.global`), the torus selected or not (`select`, `select.clear`), and the view turning (the perf orbit's scripted drag, `DemoPointer::orbit`) or still: counted in every frame, no mesh handed over again, the renderer's meshes never dropped (`SceneFrame::reset_meshes`, which would have the renderer upload them and build their edge segments again), the torus's edge list and pick tree never built again, no walk of a part's vertices for its exact bounds (the window's own counter); checked, that the combination is what it says (the mode drawn, the torus's edges drawn in shaded-edges and wireframe only, the focus, the camera turning in every frame or in none); and the median CPU time of a frame (`ui()` plus building the draw list), measured over 15 frames of each window taken in turn, is at most 1.6 times larger with the large torus (a combination over it is measured again, twice at most, and fails only when every measurement is over). A frame that builds a mode's edge list again on the CPU is caught by this ratio only. The hovered state is not a combination of its own: a hover picks only when the pointer moves, through the pick tree. Without a renderer a frame stops before `refresh_measures` and the overlays painted over the scene (gizmo, pivot, measures, labels, bars), so the test does not time them; with the Select tool, no measures, no backup, no window open and no hover, as here, they draw nothing of the part | `tests/e2e_scenarios.rs::sc_m2_20_a_frame_costs_the_same_for_a_small_and_a_large_part` |
 | **The scenario end to end** (n = 100, indexed and unindexed): `perf.model` writes the file; it is read with `read_part_timed` and added with `add_read_part`, as the window's background import does; the background prewarm the import starts builds the pick tree and the edge list (the test waits for them without asking for either); `2n²` triangles and `n²` vertices for both files; display edges = 1.5 × triangles, served from the prewarmed cache; world bounds ±500 / ±500 / ±100 mm to 1e-3 mm; a pick through the camera (top view, the window's `hit_at`) lands on the torus's upper side and equals the brute-force loop over every triangle, written out in the test, in triangle, t, u and v (compared exactly: both computed in the same run); the same for a grid of 187 pixels over the view and 96 pixels aimed at corners, edge middles and insides of triangles, each through `ray_mesh` and through the prewarmed tree's own query (`Bvh::ray_nearest`), so the comparison goes through the tree whatever `ray_mesh` does (that `ray_mesh` uses the tree above `BVH_PICK_MIN_TRIANGLES` is pinned by `viewport::pick::tests::large_mesh_pick_matches_linear`, which finds a tree on a fresh mesh after its picks); `perf.orbit` without a window refuses and asks for nothing; the welded file has exactly the indexed file's vertices and the same pick gives the same hit in both | `tests/e2e_scenarios.rs::sc_m2_20_generated_gltf_imports_with_caches_and_fast_picks` |
 | The exact weld of unindexed glTF primitives (first-occurrence order, bit-identical coordinates) | `station_model::import::tests::gltf_unindexed_is_welded_exactly` and its neighbours |
 | Cached bounds and display edges; sort-based unique edges equal the old hash-set version | `station_model::mesh::tests::bounds_are_cached_and_equal_a_full_scan`, `unique_edges_match_the_hashset_reference` |
@@ -62,4 +71,5 @@ This half needs a real window on a real GPU and an unshared machine, so it is no
 
 ## What this scenario proves, and what it does not
 - It proves the model is exact and repeatable, that the perf commands keep the engine's rules (window-only orbit refused headless, kinds), and that the scripted orbit drives the real input path and restores the view's settings.
-- It does not, by itself, prove the budget: that is the window half's printed verdict on the optimized build.
+- The CPU half proves, on every system CI runs, that a frame's CPU work does not grow with the part: what a frame hands over, builds and walks is counted, and what no counter sees would show as a large part's frame costing more than the small one's.
+- It does not, by itself, prove the frame-time budget: that is the window half's printed verdict on the optimized build on a real GPU.

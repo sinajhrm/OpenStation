@@ -644,6 +644,69 @@ impl Headless {
             .build_frame(DVec2::new(f64::from(size.x), f64::from(size.y)))
     }
 
+    /// Start turning the 3D view the way the perf orbit does: the scripted
+    /// drag ([`DemoPointer::orbit`]) with the turn of the navigation mode in
+    /// use, through the real input path, from the next frames on and until
+    /// [`Headless::end_orbit`].
+    pub fn start_orbit(&mut self) {
+        let (button, modifiers) = super::navigation::orbit_input(self.app.settings.nav())
+            .unwrap_or((egui::PointerButton::Primary, egui::Modifiers::NONE));
+        self.app.demo_pointer = Some(DemoPointer::orbit(
+            button,
+            modifiers,
+            super::perfrun::ORBIT_PX,
+            super::perfrun::ORBIT_FRAMES_CAP,
+        ));
+    }
+
+    /// End the turn [`Headless::start_orbit`] began: the button is let go
+    /// (a frame or two) and the pointer leaves the window, so nothing is
+    /// under it afterwards.
+    pub fn end_orbit(&mut self) {
+        if let Some(d) = self.app.demo_pointer.as_mut() {
+            d.stop_orbit();
+        }
+        for _ in 0..4 {
+            if self
+                .app
+                .demo_pointer
+                .as_ref()
+                .is_none_or(DemoPointer::finished)
+            {
+                break;
+            }
+            self.frames(1);
+        }
+        self.app.demo_pointer = None;
+        self.events.push(egui::Event::PointerGone);
+        self.frames(1);
+    }
+
+    /// How many times the window has walked a part's vertices to work out
+    /// its exact bounds (each time [`crate::modeling::ExactBoundsCache`]
+    /// could not answer): a count the frame-cost test reads, not a timer.
+    #[must_use]
+    pub fn exact_bounds_walks(&self) -> u64 {
+        self.app
+            .automation
+            .state
+            .exact_bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .misses()
+    }
+
+    /// The name of the one part that has the focus (what the status bar
+    /// names and the 3D view's marks aim at), if a part has it.
+    #[must_use]
+    pub fn focused_part(&self) -> Option<String> {
+        let super::Focus::Object(id) = self.app.focus else {
+            return None;
+        };
+        let obj = self.app.automation.state.station.object(id)?;
+        Some(obj.name.clone())
+    }
+
     /// The centres of the texts equal to `text` the last frame drew where
     /// they can be seen (inside their clip rectangle), in drawing order:
     /// later layers (an open combo box's list, a menu) come last.

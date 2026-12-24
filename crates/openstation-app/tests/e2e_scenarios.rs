@@ -7207,3 +7207,375 @@ fn sc_m2_20_generated_gltf_imports_with_caches_and_fast_picks() {
     assert_eq!(indexed_hit, soup_hit);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Triangles of the small torus of the frame-cost test (n = 280: 2n²
+/// triangles, n² vertices); the large one has four times as many (n = 560).
+/// Big enough that a walk over the part's vertices or edges in every frame
+/// stands out of the window's own work (its panels and menus), which does
+/// not depend on the part.
+const FRAME_COST_TRIANGLES: u64 = 156_800;
+/// Frames of each window before a combination is measured (the mode or the
+/// selection has just changed).
+const FRAME_COST_WARM_UP: usize = 3;
+/// Frames of each window measured per combination.
+const FRAME_COST_FRAMES: usize = 15;
+/// The budget: in every combination, the median frame of the large part
+/// may cost at most this many times the small part's median frame. A frame
+/// whose work grew with the part would cost about four times as much in
+/// the parts of it that walk the part; the factor, and the measurements it
+/// was chosen from, are in docs/decisions.md, package M2-b5a.
+const FRAME_COST_FACTOR: f64 = 1.6;
+/// Measurements of a combination at most: one, and two more while it is
+/// over the budget. It fails only when every one of them is over.
+const FRAME_COST_ATTEMPTS: usize = 3;
+
+/// One window of the frame-cost test: the demo station with a generated
+/// torus, opened as File > Import opens it, its background prewarm done.
+struct FrameScene {
+    h: openstation_app::ui::testkit::Headless,
+    label: &'static str,
+    mesh: usize,
+    own: std::sync::Arc<station_model::mesh::Mesh>,
+    edges: std::sync::Arc<[[u32; 2]]>,
+    bvh: std::sync::Arc<station_model::bvh::Bvh>,
+    /// The exact-bounds walks when this combination's frames began.
+    walks: u64,
+    /// The camera's turn after the last frame.
+    yaw: f64,
+    /// This combination's frame times, ms.
+    ms: Vec<f64>,
+}
+
+impl FrameScene {
+    fn open(label: &'static str, triangles: u64) -> Self {
+        use openstation_app::api::Call;
+        use openstation_app::ui::{Startup, testkit::Headless};
+        let dir = scratch(&format!("frame-cost-{label}"));
+        let file = dir.join("torus.glb");
+        let mut h = Headless::new(Startup::default());
+        h.frames(3);
+        h.call(
+            &Call::new("perf.model")
+                .with("file", file.display().to_string())
+                .with("triangles", triangles.to_string()),
+        )
+        .unwrap();
+        h.call(&Call::new("open").with("path", file.display().to_string()))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = &h.app.automation.state;
+        let id = state.object_by_name("torus").unwrap();
+        let mesh = state.station.object(id).unwrap().mesh.unwrap().0;
+        let own = h
+            .app
+            .automation
+            .state
+            .station
+            .mesh_arc(station_model::scene::MeshId(mesh))
+            .unwrap();
+        // The background prewarm the import started, waited for without
+        // asking for either cache (asking would build it here). The bound
+        // only stops a hang; nothing is timed.
+        let start = std::time::Instant::now();
+        while own.bvh_if_built().is_none() || own.display_edges_if_built().is_none() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(300),
+                "{label}: no pick tree and edge list 300 s after the import"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let edges = own.display_edges_if_built().unwrap().clone();
+        let bvh = own.bvh_if_built().unwrap().clone();
+        let mut scene = Self {
+            h,
+            label,
+            mesh,
+            own,
+            edges,
+            bvh,
+            walks: 0,
+            yaw: 0.0,
+            ms: Vec::new(),
+        };
+        // The first frames hand the renderer every mesh, once.
+        scene.h.frames(2);
+        let first = scene.h.scene_frame();
+        assert!(
+            first.new_meshes.iter().any(|(i, _)| *i == mesh),
+            "{label}: the torus was never handed over"
+        );
+        scene.walks = scene.h.exact_bounds_walks();
+        scene.yaw = scene.h.app.automation.state.camera.yaw();
+        scene
+    }
+
+    /// Both windows run the same engine command (the mode, the selection).
+    fn run(&mut self, line: &str) {
+        self.h.run(line).unwrap();
+    }
+
+    /// One frame of the window: `ui()` and the draw list the renderer is
+    /// handed (`build_frame`), timed together when `keep`. What the frame
+    /// hands over and asks for is counted into `failures`, every frame.
+    fn frame(&mut self, keep: bool, moving: bool, failures: &mut Vec<String>, combo: &str) {
+        let start = std::time::Instant::now();
+        self.h.frames(1);
+        let frame = self.h.scene_frame();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if keep {
+            self.ms.push(ms);
+        }
+        let label = self.label;
+        // No mesh is handed over again, as a copy or otherwise.
+        if !frame.new_meshes.is_empty() {
+            failures.push(format!(
+                "{label} {combo}: a frame handed {} meshes over again",
+                frame.new_meshes.len()
+            ));
+        }
+        // No frame drops the renderer's meshes: a reset has the renderer
+        // upload every mesh again and build its edge segments again. (The
+        // renderer itself keeps which meshes hold their segments; a frame
+        // that builds a mode's edge list again on the CPU shows only in the
+        // ratio.)
+        if frame.reset_meshes {
+            failures.push(format!(
+                "{label} {combo}: a frame dropped the renderer's meshes"
+            ));
+        }
+        // The camera turns in every frame of an orbit, and in none while
+        // the view stands still (after the button is pressed: the warm-up).
+        let yaw = self.h.app.automation.state.camera.yaw();
+        if keep && moving == (yaw == self.yaw) {
+            failures.push(format!(
+                "{label} {combo}: the camera {} in a frame",
+                if moving { "stood still" } else { "turned" }
+            ));
+        }
+        self.yaw = yaw;
+        drop(frame);
+    }
+
+    /// What this combination's frames walked or built of the part: by the
+    /// caches' own probes and the window's exact-bounds counter.
+    fn counts(&self, failures: &mut Vec<String>, combo: &str) {
+        let label = self.label;
+        let walks = self.h.exact_bounds_walks() - self.walks;
+        if walks > 0 {
+            failures.push(format!(
+                "{label} {combo}: frames walked a part's vertices {walks} times for its exact bounds"
+            ));
+        }
+        let edges_now = self.own.display_edges_if_built();
+        if !edges_now.is_some_and(|e| std::sync::Arc::ptr_eq(e, &self.edges)) {
+            failures.push(format!(
+                "{label} {combo}: the torus's edge list was built again"
+            ));
+        }
+        let bvh_now = self.own.bvh_if_built();
+        if !bvh_now.is_some_and(|b| std::sync::Arc::ptr_eq(b, &self.bvh)) {
+            failures.push(format!(
+                "{label} {combo}: the torus's pick tree was built again"
+            ));
+        }
+    }
+
+    fn median(&self) -> f64 {
+        let mut v = self.ms.clone();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    }
+}
+
+/// Run `warm_up` and then `FRAME_COST_FRAMES` frames of both windows, in
+/// turn (which goes first changes every frame, so a busy machine slows
+/// both alike), and give the large window's median frame over the small
+/// one's, with a line for the table.
+fn frame_cost_ratio(
+    small: &mut FrameScene,
+    large: &mut FrameScene,
+    warm_up: usize,
+    moving: bool,
+    failures: &mut Vec<String>,
+    combo: &str,
+) -> (f64, String) {
+    small.ms.clear();
+    large.ms.clear();
+    for k in 0..warm_up + FRAME_COST_FRAMES {
+        let keep = k >= warm_up;
+        let pair: [&mut FrameScene; 2] = if k % 2 == 0 {
+            [&mut *small, &mut *large]
+        } else {
+            [&mut *large, &mut *small]
+        };
+        for s in pair {
+            s.frame(keep, moving, failures, combo);
+        }
+    }
+    let (s, l) = (small.median(), large.median());
+    let ratio = l / s;
+    (
+        ratio,
+        format!("small {s:.2} ms, large {l:.2} ms, ratio {ratio:.2}"),
+    )
+}
+
+/// SC-M2-20, the CPU half (M2-b5a): a frame of the real window (`ui()`
+/// and the draw list it hands the renderer, no GPU) does no work that
+/// grows with the part in the station, in every display mode, with the
+/// part selected and not, while the view turns (the perf orbit's scripted
+/// drag) and while it stands still.
+///
+/// Two kinds of evidence, both from this run. Counts, every frame: no mesh
+/// handed over again, the renderer's meshes never dropped, the part's edge
+/// list and pick tree never built again, no walk of its vertices for exact
+/// bounds; and each combination really is what it says (the mode drawn,
+/// its edges drawn or not, the part focused or not, the camera turning or
+/// not). And, for what no counter sees (a frame that builds a mode's edge
+/// list again on the CPU among it), a same-run ratio: two windows, one with
+/// a torus of 156 800 triangles and one with 627 200, measured frame by
+/// frame in turn (so a busy machine slows both), whose median frames may
+/// differ by at most `FRAME_COST_FACTOR` in each combination. No time is
+/// compared with a number (docs/decisions.md, package M2-b5a).
+///
+/// Without a renderer a window's frame stops before `refresh_measures` and
+/// the overlays painted over the scene (gizmo, pivot, measures, labels and
+/// bars); the test does not time them. In the state measured here (the
+/// Select tool, no measures, no backup, no window open, no hover) they draw
+/// nothing of the part.
+///
+/// Every combination of the five display modes, the part selected or not
+/// and the view turning or still is measured. The view is never hovered
+/// here: a hover picks only when the pointer moves, through the pick tree
+/// (`viewport::pick::tests::large_mesh_pick_matches_linear`), and an orbit
+/// drag picks once, at its start (its pivot), through the same tree.
+#[test]
+#[allow(clippy::too_many_lines, clippy::print_stdout)] // the medians, for the run's log
+fn sc_m2_20_a_frame_costs_the_same_for_a_small_and_a_large_part() {
+    use station_model::scene::DisplayMode;
+    const MODES: [(&str, Option<DisplayMode>); 5] = [
+        ("shaded", Some(DisplayMode::Shaded)),
+        ("shaded_edges", Some(DisplayMode::ShadedEdges)),
+        ("wireframe", Some(DisplayMode::Wireframe)),
+        ("points", Some(DisplayMode::Points)),
+        // Drawn as lines of its box: no draw item of the mesh.
+        ("bounding_box", None),
+    ];
+    // GIVEN two windows, each with the demo station and a generated torus
+    // opened as File > Import opens it, the second with four times the
+    // triangles.
+    let mut small = FrameScene::open("small", FRAME_COST_TRIANGLES);
+    let mut large = FrameScene::open("large", 4 * FRAME_COST_TRIANGLES);
+    assert_eq!(
+        large.own.triangle_count(),
+        4 * small.own.triangle_count(),
+        "four times the triangles"
+    );
+    assert_eq!(large.own.positions().len(), 4 * small.own.positions().len());
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut table: Vec<String> = Vec::new();
+    for selected in [false, true] {
+        for moving in [false, true] {
+            for s in [&mut small, &mut large] {
+                s.run(if selected {
+                    "select objects=torus"
+                } else {
+                    "select.clear"
+                });
+                if moving {
+                    s.h.start_orbit();
+                }
+            }
+            for (mode, drawn) in MODES {
+                let combo = format!(
+                    "[{mode}, {}, {}]",
+                    if selected { "selected" } else { "not selected" },
+                    if moving { "orbiting" } else { "still" }
+                );
+                for s in [&mut small, &mut large] {
+                    s.run(&format!("display.global mode={mode}"));
+                    s.walks = s.h.exact_bounds_walks();
+                }
+                // WHEN frames run, the two windows in turn; a combination
+                // over the budget is measured again, at most twice more (a
+                // burst of load on a shared machine passes, work that grows
+                // with the part is over the budget every time).
+                let mut ratios = Vec::new();
+                for attempt in 0..FRAME_COST_ATTEMPTS {
+                    let warm_up = if attempt == 0 { FRAME_COST_WARM_UP } else { 0 };
+                    let (ratio, line) = frame_cost_ratio(
+                        &mut small,
+                        &mut large,
+                        warm_up,
+                        moving,
+                        &mut failures,
+                        &combo,
+                    );
+                    table.push(format!("{combo}: {line}"));
+                    ratios.push(ratio);
+                    if ratio <= FRAME_COST_FACTOR {
+                        break;
+                    }
+                }
+                // THEN each window is in the combination it claims …
+                for s in [&mut small, &mut large] {
+                    let label = s.label;
+                    let focused = s.h.focused_part();
+                    if focused.as_deref() != selected.then_some("torus") {
+                        failures.push(format!("{label} {combo}: the focus is on {focused:?}"));
+                    }
+                    let frame = s.h.scene_frame();
+                    let modes: Vec<DisplayMode> = frame
+                        .items
+                        .iter()
+                        .filter(|i| i.mesh == s.mesh)
+                        .map(|i| i.mode)
+                        .collect();
+                    if modes != drawn.into_iter().collect::<Vec<_>>() {
+                        failures.push(format!("{label} {combo}: the torus is drawn as {modes:?}"));
+                    }
+                    // Its edges are drawn exactly in the modes that draw
+                    // them: never in shaded or points, selected or not (a
+                    // mesh this large without a CAD outline is never
+                    // outlined, so the selection only tints it).
+                    let edged: Vec<bool> = frame
+                        .items
+                        .iter()
+                        .filter(|i| i.mesh == s.mesh)
+                        .map(|i| i.edges.is_some())
+                        .collect();
+                    let want = matches!(mode, "shaded_edges" | "wireframe");
+                    if edged.iter().any(|e| *e != want) {
+                        failures.push(format!(
+                            "{label} {combo}: the torus's edges drawn: {edged:?}"
+                        ));
+                    }
+                    // … and its frames walked and built nothing of the part.
+                    s.counts(&mut failures, &combo);
+                }
+                // AND the large part's frame costs about what the small
+                // one's does.
+                let best = ratios.iter().copied().fold(f64::INFINITY, f64::min);
+                if best > FRAME_COST_FACTOR {
+                    failures.push(format!(
+                        "{combo}: the large part's median frame costs {best:.2} times the small one's at best, in {} measurements (budget {FRAME_COST_FACTOR})",
+                        ratios.len()
+                    ));
+                }
+            }
+            if moving {
+                for s in [&mut small, &mut large] {
+                    s.h.end_orbit();
+                }
+            }
+        }
+    }
+    let table = table.join("\n");
+    println!("frame cost, large part against small part:\n{table}");
+    assert!(
+        failures.is_empty(),
+        "{}\n\nmedians:\n{table}",
+        failures.join("\n")
+    );
+}
