@@ -995,7 +995,7 @@ fn sc_m7_01_package_survives_restore_and_tampering_is_named() {
             "RAPID/TASK1/PROGMOD/MainModule.mod",
             "RAPID/TASK1/PROGMOD/MainModule.pgf",
             "TRANSFER.txt",
-            "station.ostation",
+            "station.osbackup",
         ]
     );
     assert_eq!(
@@ -1013,16 +1013,29 @@ fn sc_m7_01_package_survives_restore_and_tampering_is_named() {
         "the station's module",
     );
 
-    // WHEN the package is verified, restored elsewhere, and the restored
-    // station is loaded through the facade and simulated.
+    // WHEN the package is verified and restored elsewhere, its station
+    // backup is verified and restored by the engine commands (and opened),
+    // and the restored station is simulated.
     assert_eq!(backup::package::verify(&pkg).unwrap(), files);
     let restored = dir.join("restored");
     backup::package::restore(&pkg, &restored).unwrap();
-    let mut after = app();
-    after
-        .load_station(&restored.join("station.ostation"))
-        .unwrap();
-    let log = simulate_main(after.as_mut()).log;
+    let mut after = AppAutomation::default();
+    let station_backup = restored.join("station.osbackup");
+    engine(
+        &mut after,
+        &format!("backup.verify path=\"{}\"", station_backup.display()),
+    )
+    .unwrap();
+    engine(
+        &mut after,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\"",
+            station_backup.display(),
+            dir.join("ws").display()
+        ),
+    )
+    .unwrap();
+    let log = simulate_main(&mut after).log;
 
     // THEN the restored station runs the identical program.
     assert_eq!(log, reference_log);
@@ -1081,7 +1094,7 @@ fn sc_m7_01_package_survives_restore_and_tampering_is_named() {
             "RAPID/TASK1/PROGMOD/MainModule.pgf",
             "RAPID/TASK1/PROGMOD/Seams.mod",
             "TRANSFER.txt",
-            "station.ostation",
+            "station.osbackup",
         ]
     );
     assert_eq!(
@@ -1115,12 +1128,20 @@ fn sc_m7_01_package_survives_restore_and_tampering_is_named() {
             module,
         );
     }
-    // THEN the station file in it reloads (with its backup) and runs the
-    // identical program: both runs are made here, in this test run.
+    // THEN the station backup in it restores (with the controller backup
+    // inside it) and runs the identical program, even with the opened
+    // backup's folder gone: both runs are made here, in this test run.
+    std::fs::remove_dir_all(&original).unwrap();
     let mut reloaded = AppAutomation::default();
-    reloaded
-        .load_station(&cell_pkg.join("station.ostation"))
-        .unwrap();
+    engine(
+        &mut reloaded,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\"",
+            cell_pkg.join("station.osbackup").display(),
+            dir.join("cell_ws").display()
+        ),
+    )
+    .unwrap();
     assert!(
         reloaded.state.cell.is_some(),
         "the backup did not come back"
@@ -1148,6 +1169,504 @@ fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
     walk(root, root, &mut out);
     out
+}
+
+// ---- Station backups (M7-a5): SC-M7-19 (first form), SC-M7-20, SC-M7-21
+
+/// The canonical execution log of the app's last run: the virtual
+/// controller's `ExecLog::canonical_text` over the module that ran.
+fn canonical_log(app: &AppAutomation) -> String {
+    let sim = app.last_sim.as_ref().unwrap();
+    let module = match &app.state.cell {
+        Some(cell) => cell.build.module.clone().unwrap(),
+        None => {
+            openstation_app::program::build_source(sim.source.clone(), &app.state.program.robotware)
+                .unwrap()
+                .module
+                .unwrap()
+        }
+    };
+    sim.report.exec_log.canonical_text(&module, None)
+}
+
+/// One run of `main` through the engine's `simulate`: the hash of its
+/// canonical log, the log itself, its report log, final joints and I/O
+/// trace.
+type RunSeen = (
+    String,
+    String,
+    Vec<String>,
+    [f64; 6],
+    Vec<(f64, String, String)>,
+);
+
+fn run_seen(app: &mut AppAutomation) -> RunSeen {
+    engine(app, "simulate").unwrap();
+    let text = canonical_log(app);
+    let report = &app.last_sim.as_ref().unwrap().report;
+    (
+        backup::sha256::hex_digest(text.as_bytes()),
+        text,
+        report.log.clone(),
+        report.final_joints,
+        report
+            .io_trace
+            .iter()
+            .map(|e| (e.t, e.name.clone(), format!("{:?}", e.value)))
+            .collect(),
+    )
+}
+
+#[test]
+fn sc_m7_19_northstar_backup_wipe_restore_runs_hash_identical() {
+    use openstation_app::station_backup;
+    let dir = scratch("sc-m7-19");
+    // Two workspaces: the demo station, and a station linked to the
+    // synthetic sample controller backup kept inside its workspace.
+    for case in ["demo", "linked"] {
+        let ws = dir.join(format!("ws-{case}"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let station_file = ws.join("station.ostation");
+        if case == "demo" {
+            archive::save_file(&AppState::demo(), &station_file).unwrap();
+        } else {
+            let cell = ws.join("Cell_1");
+            openstation_app::imported::write_sample_backup(&cell).unwrap();
+            let mut maker = AppAutomation::default();
+            engine(&mut maker, &format!("open path=\"{}\"", cell.display())).unwrap();
+            engine(
+                &mut maker,
+                &format!("save path=\"{}\"", station_file.display()),
+            )
+            .unwrap();
+        }
+
+        // WHEN the station is opened and run: hash A.
+        let mut app = AppAutomation::default();
+        engine(
+            &mut app,
+            &format!("open path=\"{}\"", station_file.display()),
+        )
+        .unwrap();
+        assert_eq!(app.state.cell.is_some(), case == "linked");
+        let a = run_seen(&mut app);
+        // A station backup is written outside the workspace.
+        let file = dir.join(format!("{case}.osbackup"));
+        engine(
+            &mut app,
+            &format!("backup.create path=\"{}\"", file.display()),
+        )
+        .unwrap();
+        // The workspace is wiped and the app dropped.
+        drop(app);
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert!(!ws.exists());
+
+        // A fresh app verifies and restores it into the same path: hash B.
+        let mut fresh = AppAutomation::new(AppState::default());
+        engine(
+            &mut fresh,
+            &format!("backup.verify path=\"{}\"", file.display()),
+        )
+        .unwrap();
+        engine(
+            &mut fresh,
+            &format!(
+                "backup.restore path=\"{}\" to=\"{}\" open=true",
+                file.display(),
+                ws.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(fresh.state.cell.is_some(), case == "linked", "{case}");
+        let b = run_seen(&mut fresh);
+        // And into a different folder: hash C.
+        let elsewhere = dir.join(format!("elsewhere-{case}"));
+        let mut third = AppAutomation::new(AppState::default());
+        engine(
+            &mut third,
+            &format!(
+                "backup.restore path=\"{}\" to=\"{}\"",
+                file.display(),
+                elsewhere.display()
+            ),
+        )
+        .unwrap();
+        let c = run_seen(&mut third);
+
+        // THEN A == B == C (hashes taken in this test run), and the logs,
+        // final joints and I/O traces are equal.
+        assert!(!a.1.is_empty(), "{case}: the run logged nothing");
+        assert_eq!(a.0, b.0, "{case}: A and B");
+        assert_eq!(b.0, c.0, "{case}: B and C");
+        assert_eq!(a.1, b.1, "{case}");
+        assert_eq!(a.1, c.1, "{case}");
+        assert_eq!(a.2, b.2, "{case}");
+        assert_eq!(a.2, c.2, "{case}");
+        assert_eq!(a.3, b.3, "{case}");
+        assert_eq!(a.3, c.3, "{case}");
+        assert_eq!(a.4, b.4, "{case}");
+        assert_eq!(a.4, c.4, "{case}");
+        // No log line holds a workspace path.
+        for (path, (_, text, log, _, _)) in [(&ws, &b), (&elsewhere, &c)] {
+            let shown = path.display().to_string();
+            let slashed = shown.replace('\\', "/");
+            for line in text.lines().chain(log.iter().map(String::as_str)) {
+                assert!(
+                    !line.contains(&shown) && !line.contains(&slashed),
+                    "{case}: {line}"
+                );
+            }
+        }
+        // The restored station's RAPID is the archive's rapid/.
+        let verified =
+            backup::osbackup::open_file(&file, &backup::safe_path::Limits::DEFAULT).unwrap();
+        let saved: Vec<(String, Vec<u8>)> = verified
+            .files()
+            .iter()
+            .filter(|(k, _)| k.starts_with("rapid/"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert!(!saved.is_empty(), "{case}");
+        for restored in [&fresh, &third] {
+            let mut given = station_backup::rapid_files(&restored.state);
+            given.sort();
+            assert_eq!(given, saved, "{case}");
+        }
+        // The linked case: the controller backup came from the archive, not
+        // from the wiped workspace.
+        if case == "linked" {
+            assert_eq!(
+                third.state.cell.as_ref().unwrap().origin,
+                elsewhere.join("controller").join("Cell_1")
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sc_m7_20_flipped_byte_rejected_precisely() {
+    let dir = scratch("sc-m7-20");
+    // GIVEN a station backup made by backup.create from the demo station.
+    let file = dir.join("demo.osbackup");
+    let mut app = AppAutomation::new(AppState::demo());
+    engine(
+        &mut app,
+        &format!("backup.create path=\"{}\"", file.display()),
+    )
+    .unwrap();
+    let good = std::fs::read(&file).unwrap();
+    let tar = backup::tar::TarArchive::parse(good.clone()).unwrap();
+    let entry = |pred: &dyn Fn(&str) -> bool| {
+        tar.entries()
+            .iter()
+            .find(|e| pred(&e.path))
+            .unwrap()
+            .clone()
+    };
+    let geometry = entry(&|p| p.starts_with("geometry/"));
+    let station = entry(&|p| p == "station/station.json");
+    let manifest = entry(&|p| p == "MANIFEST.sha256");
+    let padded = tar
+        .entries()
+        .iter()
+        .find(|e| e.kind == backup::tar::EntryKind::File && !tar.data(e).len().is_multiple_of(512))
+        .unwrap()
+        .clone();
+    let pad_at = padded.data_offset() + tar.data(&padded).len();
+    let end_at = good.len() - 100;
+    let h = station.header_offset();
+    // Each region: where the byte is flipped, and what the message holds.
+    let cases: Vec<(&str, usize, Vec<String>)> = vec![
+        (
+            "geometry data",
+            geometry.data_offset() + 3,
+            vec![
+                format!("{:?}", geometry.path),
+                "was modified or corrupted".to_owned(),
+            ],
+        ),
+        (
+            "station data",
+            station.data_offset() + 5,
+            vec![
+                "\"station/station.json\"".to_owned(),
+                "was modified or corrupted".to_owned(),
+            ],
+        ),
+        (
+            "header name byte",
+            h,
+            vec![
+                format!("damaged at byte {h}"),
+                "header does not match".to_owned(),
+            ],
+        ),
+        (
+            "checksum trailing byte",
+            h + 155,
+            vec![
+                format!("damaged at byte {}", h + 155),
+                "not in the one form OpenStation writes".to_owned(),
+            ],
+        ),
+        (
+            "manifest",
+            manifest.data_offset() + 10,
+            vec!["manifest itself is damaged".to_owned()],
+        ),
+        (
+            "padding",
+            pad_at,
+            vec![
+                format!("{:?}", padded.path),
+                format!("at byte {pad_at} are not zero"),
+            ],
+        ),
+        (
+            "end marker",
+            end_at,
+            vec![
+                format!("damaged at byte {end_at}"),
+                "two empty 512-byte blocks".to_owned(),
+            ],
+        ),
+    ];
+    // A marked workspace from an earlier restore, to show a failed replace
+    // leaves it as it was.
+    let marked = dir.join("marked");
+    engine(
+        &mut app,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\" open=false",
+            file.display(),
+            marked.display()
+        ),
+    )
+    .unwrap();
+    let marked_before = tree(&marked);
+    for (what, at, words) in &cases {
+        // WHEN one byte is flipped in that region.
+        let mut bytes = good.clone();
+        bytes[*at] ^= 0x01;
+        let bad = dir.join("bad.osbackup");
+        std::fs::write(&bad, &bytes).unwrap();
+        // THEN verify fails, naming the file or the byte offset.
+        let verify = engine(
+            &mut app,
+            &format!("backup.verify path=\"{}\"", bad.display()),
+        )
+        .unwrap_err();
+        let reason = verify
+            .strip_prefix("The station backup cannot be used: ")
+            .unwrap_or_else(|| panic!("{what}: {verify}"));
+        for w in words {
+            assert!(reason.contains(w.as_str()), "{what}: {reason} (wanted {w})");
+        }
+        // restore fails with the same message, and the target folder does
+        // not exist afterwards.
+        let to = dir.join("never");
+        let restore = engine(
+            &mut app,
+            &format!(
+                "backup.restore path=\"{}\" to=\"{}\"",
+                bad.display(),
+                to.display()
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            restore.strip_prefix("Cannot restore the station backup: "),
+            Some(reason),
+            "{what}"
+        );
+        assert!(!to.exists(), "{what}: a refused restore left a folder");
+        // A marked folder is byte-identical after a refused replace.
+        engine(
+            &mut app,
+            &format!(
+                "backup.restore path=\"{}\" to=\"{}\" replace=true",
+                bad.display(),
+                marked.display()
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(tree(&marked), marked_before, "{what}");
+    }
+    // The unmodified file still verifies.
+    std::fs::write(&file, &good).unwrap();
+    engine(
+        &mut app,
+        &format!("backup.verify path=\"{}\"", file.display()),
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every file and folder name under `root` with each file's bytes (folders
+/// as names ending in `/`), for a byte-for-byte comparison of a folder and
+/// what is beside it.
+fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                out.insert(format!("{rel}/"), Vec::new());
+                stack.push(path);
+            } else {
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn sc_m7_21_restore_all_or_nothing() {
+    use backup::restore::{Fault, MARKER, recover};
+    use openstation_app::station_backup::restore_with;
+    let dir = scratch("sc-m7-21");
+    // GIVEN a workspace made by an earlier restore of the demo station, and
+    // a station backup of a different station (the demo with a STEP plate).
+    let old_file = dir.join("old.osbackup");
+    let mut app = AppAutomation::new(AppState::demo());
+    engine(
+        &mut app,
+        &format!("backup.create path=\"{}\"", old_file.display()),
+    )
+    .unwrap();
+    let new_file = dir.join("new.osbackup");
+    let mut other = AppState::demo();
+    other.add_demo_step_plate().unwrap();
+    let mut other = AppAutomation::new(other);
+    engine(
+        &mut other,
+        &format!("backup.create path=\"{}\"", new_file.display()),
+    )
+    .unwrap();
+    let new_tree = {
+        let probe = dir.join("probe");
+        restore_with(&new_file, &probe, false, Fault::None).unwrap();
+        let t = tree(&probe);
+        std::fs::remove_dir_all(&probe).unwrap();
+        t
+    };
+    let pid = std::process::id();
+    // WHEN the restore engine is driven with each fault.
+    for fault in Fault::every(1) {
+        let root = dir.join("root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ws = root.join("ws");
+        restore_with(&old_file, &ws, false, Fault::None).unwrap();
+        let before = snapshot(&root);
+        let result = restore_with(&new_file, &ws, true, fault);
+        // A crash is finished or undone by the next restore's first step.
+        if fault.is_crash() {
+            let _ = recover(&ws).unwrap();
+        }
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        // A crash before the journal leaves its stage (it is named, never
+        // deleted); a holder that could not be removed is reported.
+        if fault == Fault::CrashAfterStaging {
+            let stage = root.join(format!(".ws.osrestore-{pid}-0"));
+            assert!(stage.is_dir(), "{fault:?}: {names:?}");
+            std::fs::remove_dir_all(stage).unwrap();
+        }
+        if fault == Fault::RemoveOld {
+            let notes = &result.as_ref().unwrap().notes;
+            assert!(notes.iter().any(|n| n.contains(".ws.osold-")), "{notes:?}");
+            for n in names.iter().filter(|n| n.starts_with(".ws.osold-")) {
+                std::fs::remove_dir_all(root.join(n)).unwrap();
+            }
+        }
+        // THEN the workspace holds the old content or the new, nothing in
+        // between, and nothing else is left beside it.
+        let after = snapshot(&root);
+        let is_old = after == before;
+        let left: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let is_new = left == ["ws"] && tree(&ws) == new_tree;
+        let want_new = matches!(fault, Fault::AfterSwap | Fault::RemoveOld);
+        assert!(is_old || is_new, "{fault:?}: {result:?}\n{left:?}");
+        assert_eq!(is_new, want_new, "{fault:?}: {result:?}");
+        assert!(
+            !left.iter().any(|n| n.contains(".osrestore-")),
+            "{fault:?}: {left:?}"
+        );
+        assert_eq!(
+            result.is_ok(),
+            want_new && !fault.is_crash(),
+            "{fault:?}: {result:?}"
+        );
+        // After the crash between the two renames, recover brought the old
+        // workspace back.
+        if fault == Fault::BetweenRenames {
+            assert!(is_old && ws.join(MARKER).is_file());
+        }
+    }
+    // A successful replace leaves only the restored files and the mark.
+    let root = dir.join("root");
+    let ws = root.join("ws");
+    let _ = std::fs::remove_dir_all(&root);
+    restore_with(&old_file, &ws, false, Fault::None).unwrap();
+    let report = restore_with(&new_file, &ws, true, Fault::None).unwrap();
+    assert!(report.replaced);
+    assert_eq!(tree(&ws), new_tree);
+    let mut names: Vec<String> = new_tree.keys().cloned().collect();
+    names.sort();
+    assert_eq!(names, [MARKER, "station.ostation"]);
+    // A folder with content OpenStation did not restore is refused and
+    // left as it was.
+    let theirs = root.join("theirs");
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::write(theirs.join("report.docx"), b"theirs").unwrap();
+    let before = snapshot(&root);
+    let err = restore_with(&new_file, &theirs, true, Fault::None).unwrap_err();
+    assert!(err.contains("did not restore"), "{err}");
+    assert_eq!(snapshot(&root), before);
+    // A file in the workspace held open with no sharing (Windows): the
+    // replace completes, or the workspace is as it was; no stage remains.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let ws = root.join("locked");
+        restore_with(&old_file, &ws, false, Fault::None).unwrap();
+        let before = snapshot(&ws);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(ws.join("station.ostation"))
+            .unwrap();
+        let result = restore_with(&new_file, &ws, true, Fault::None);
+        drop(held);
+        match &result {
+            Ok(_) => assert_eq!(tree(&ws), new_tree),
+            Err(e) => {
+                assert_eq!(snapshot(&ws), before, "{e}");
+            }
+        }
+        let left: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".osrestore-") || n.contains(".osold-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}: {result:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

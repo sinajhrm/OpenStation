@@ -6,12 +6,12 @@ SCENARIO SC-M7-01: A transfer package holds the controller layout and restores t
          command export.package (what File > Export transfer package runs)
   WHEN   the package is read: its files, TRANSFER.txt through
          backup::package::transfer_list, the module's bytes; then it is
-         verified, restored to a new folder, and the restored
-         station.ostation is loaded through the automation hook and
-         simulated
+         verified and restored to a new folder; the station backup in it,
+         station.osbackup, is checked with backup.verify and restored and
+         opened with backup.restore, and the restored station is simulated
   THEN   the package holds exactly MANIFEST.sha256, PACKAGE.txt,
          TRANSFER.txt, RAPID/TASK1/PROGMOD/MainModule.mod,
-         RAPID/TASK1/PROGMOD/MainModule.pgf and station.ostation;
+         RAPID/TASK1/PROGMOD/MainModule.pgf and station.osbackup;
          transfer_list returns task T_ROB1 and the module (the .pgf is not
          listed); the module is the generated code with CR LF line ends,
          one byte per character (ISO 8859-1), and decodes back to it;
@@ -24,11 +24,12 @@ SCENARIO SC-M7-01: A transfer package holds the controller layout and restores t
   THEN   the package holds the motion task's program modules
          (MainModule.mod, Seams.mod, in the backup's order) with
          MainModule.pgf listing both, TRANSFER.txt naming T_ROB1 and the
-         two modules in that order, and station.ostation; the system
+         two modules in that order, and station.osbackup; the system
          module (Service.sys) is not in it; each module is the backup's
-         current text with CR LF line ends in ISO 8859-1; the station file
-         in the package reloads with its backup and its execution log
-         equals the original's (both runs made in the same test run)
+         current text with CR LF line ends in ISO 8859-1; with the opened
+         backup's folder deleted, the station backup in the package
+         restores with the controller backup it carries and its execution
+         log equals the original's (both runs made in the same test run)
   TAGS:  M7 backup transfer-package
 ```
 
@@ -47,8 +48,9 @@ What goes into the package:
   belong to the controller's system and are already on the controller the
   backup came from.
 - Both: `<Module>.pgf` (the program file, not listed in TRANSFER.txt) and
-  the `.ostation` station file (with a backup, it links the backup's folder
-  as Save station does).
+  the station backup `station.osbackup` (SC-M7-19: the station, its RAPID
+  and run settings, and with a backup open the controller backup itself,
+  in one checked file; since M7-a5, in place of the `.ostation` file).
 
 Honesty boundary: the package is **not** a RobotWare `.backup`, and its
 label says so. Uploading it to a controller is the controller connection's

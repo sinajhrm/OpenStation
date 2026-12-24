@@ -105,7 +105,10 @@ pub fn tried_on_copy(spec: &Spec) -> bool {
 fn destructive(command: &str) -> bool {
     command.contains("delete")
         || command.contains("uncall")
-        || matches!(command, "open" | "recent.open" | "station.new")
+        || matches!(
+            command,
+            "open" | "recent.open" | "station.new" | "backup.restore"
+        )
 }
 
 /// The engine command a tool runs.
@@ -1129,7 +1132,7 @@ mod tests {
     /// The commands that asked in every mode when that was a list of names
     /// in this file, before commands declared a kind. A package that adds
     /// a File command adds its name here.
-    const FILE_COMMANDS: [&str; 14] = [
+    const FILE_COMMANDS: [&str; 17] = [
         "open",
         "save",
         "import",
@@ -1144,6 +1147,9 @@ mod tests {
         "recent.clear",
         "perf.model",
         "export.package",
+        "backup.create",
+        "backup.verify",
+        "backup.restore",
     ];
 
     fn spec(name: &str) -> &'static Spec {

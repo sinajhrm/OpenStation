@@ -273,6 +273,26 @@ pub struct ExportSummary {
     pub changed: Vec<String>,
 }
 
+/// What a backup was read from, held in memory ([`Irc5Backup::source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source<'a> {
+    /// The `.tar` file's bytes, exactly as read.
+    Tar(&'a [u8]),
+    /// A folder (or a copy that has no `.tar` bytes): each path relative to
+    /// the folder that was opened is `prefix` followed by a key of `files`
+    /// or an entry of `dirs` (folders, so that empty ones are kept). Files
+    /// outside `prefix` were not read.
+    Folder {
+        /// The folder the backup sits in inside the opened folder (`""`,
+        /// or `Name/`).
+        prefix: &'a str,
+        /// Every file under the prefix, by its path below the prefix.
+        files: &'a BTreeMap<String, Vec<u8>>,
+        /// Every folder under the prefix, by its path below the prefix.
+        dirs: &'a [String],
+    },
+}
+
 /// A controller backup held in memory.
 #[derive(Debug, Clone)]
 pub struct Irc5Backup {
@@ -479,6 +499,23 @@ impl Irc5Backup {
     pub fn file(&self, path: &str) -> Option<&[u8]> {
         let key = find_ci(&self.files, path)?;
         self.files.get(&key).map(Vec::as_slice)
+    }
+
+    /// What the backup was read from, as it is held in memory: the bytes of
+    /// the `.tar` exactly as read, or the folder's files and folders. Edits
+    /// made in OpenStation are not in it (they are replacements given to an
+    /// export). A copy without some files ([`Irc5Backup::without_files`])
+    /// has no `.tar` bytes and is given as a folder.
+    #[must_use]
+    pub fn source(&self) -> Source<'_> {
+        match &self.archive {
+            Some(archive) => Source::Tar(archive.bytes()),
+            None => Source::Folder {
+                prefix: &self.prefix,
+                files: &self.files,
+                dirs: &self.dirs,
+            },
+        }
     }
 
     /// Check the replacement keys and list the ones that really change
@@ -961,6 +998,42 @@ mod tests {
         let backup = Irc5Backup::open(&root).unwrap();
         assert_eq!(backup.kind(), SourceKind::Directory);
         check_structure(&backup);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn source_gives_the_tar_bytes_or_the_folder_tree() {
+        // A `.tar`: its bytes exactly as read.
+        let bytes = tar_bytes("./MyCell_Backup/");
+        let backup = Irc5Backup::from_tar_bytes(bytes.clone(), Path::new("mem.tar")).unwrap();
+        assert_eq!(backup.source(), Source::Tar(&bytes));
+        // A folder: the files and folders below the opened folder.
+        let root = scratch("source-dir");
+        write_folder(&root);
+        let backup = Irc5Backup::open(&root).unwrap();
+        let Source::Folder {
+            prefix,
+            files,
+            dirs,
+        } = backup.source()
+        else {
+            panic!("a folder backup gave its source as a .tar");
+        };
+        assert_eq!(prefix, "");
+        assert_eq!(files.len(), 7);
+        assert_eq!(files["RAPID/TASK1/PROGMOD/MainModule.mod"], MAIN);
+        assert!(dirs.iter().any(|d| d == "HOME/New folder"), "{dirs:?}");
+        // A copy without some files has no `.tar` bytes: given as a folder
+        // tree under the archive's wrapping folder.
+        let copy = Irc5Backup::from_tar_bytes(bytes, Path::new("mem.tar"))
+            .unwrap()
+            .without_files(&["RAPID/TASK1/PROGMOD/Cuts.mod".to_owned()])
+            .unwrap();
+        let Source::Folder { prefix, files, .. } = copy.source() else {
+            panic!("a copy gave .tar bytes");
+        };
+        assert_eq!(prefix, "MyCell_Backup/");
+        assert!(!files.contains_key("RAPID/TASK1/PROGMOD/Cuts.mod"));
         fs::remove_dir_all(&root).unwrap();
     }
 

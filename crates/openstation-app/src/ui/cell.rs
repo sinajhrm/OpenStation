@@ -4407,9 +4407,10 @@ impl OpenStationApp {
             .find(|r| st.cycle_s / r <= 60.0)
             .unwrap_or(RATES[RATES.len() - 1]);
         let label = fill(tc(C::RunLabel), &[&insights.entry]);
+        let run = insights.settings.clone();
         self.install_run(
             label,
-            Simulation::new(String::new(), Vec::new(), report),
+            Simulation::new(String::new(), Vec::new(), report).with_run(run),
             Some(insights),
             rate,
             take_over,

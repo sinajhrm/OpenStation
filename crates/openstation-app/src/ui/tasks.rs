@@ -65,7 +65,7 @@ impl Tasks {
 /// the history or settings, or play back. Every other command that changes
 /// something runs in the background there (every backup edit rebuilds the
 /// whole program).
-const ON_THE_WINDOW: [&str; 17] = [
+const ON_THE_WINDOW: [&str; 20] = [
     "open",
     "station.new",
     // Never edits a backup (with one open it is refused at once).
@@ -84,6 +84,11 @@ const ON_THE_WINDOW: [&str; 17] = [
     "simulate",
     "paste",
     "plate.program",
+    // Station backups: they read or write files, and a restore with
+    // open=true replaces the station, as `open` does.
+    "backup.create",
+    "backup.verify",
+    "backup.restore",
 ];
 
 /// A command that runs in the background with a backup open.

@@ -400,17 +400,16 @@ impl AppAutomation {
             })?;
         let started = std::time::Instant::now();
         let (report, insights) = job.run();
+        let run = insights.settings.clone();
         cell.record_run(insights);
         let out = report_out(robot_name, &report);
         let outcome = report.error.clone();
         if let Some(robot) = &mut self.state.robot {
             robot.set_joints(&mut self.state.station, report.final_joints);
         }
-        self.last_sim = Some(Simulation::new(
-            cell.build.image.source.clone(),
-            Vec::new(),
-            report,
-        ));
+        self.last_sim = Some(
+            Simulation::new(cell.build.image.source.clone(), Vec::new(), report).with_run(run),
+        );
         self.collisions = None;
         self.playback_at_end();
         if let Some(err) = outcome {

@@ -1090,6 +1090,9 @@ pub struct RunInsights {
     pub slow: Vec<SlowMove>,
     /// Where the run started.
     pub start: RunStart,
+    /// The settings the run was started with (before a warm start's
+    /// first run).
+    pub settings: RunSettings,
 }
 
 impl RunInsights {
@@ -1113,6 +1116,8 @@ pub struct SimJob {
     revision: u64,
     base: Pose,
     warm_start: bool,
+    /// The settings it was made with (a warm start changes `opts`).
+    settings: RunSettings,
 }
 
 impl SimJob {
@@ -1470,6 +1475,14 @@ impl ImportedCell {
     #[must_use]
     pub fn source_kind(&self) -> SourceKind {
         self.backup.kind()
+    }
+
+    /// The backup as it was read, held in memory (the `.tar` bytes or the
+    /// folder's files), without the edits made since: a station backup
+    /// copies it from here, not from `origin` on disk.
+    #[must_use]
+    pub fn backup_source(&self) -> irc5::Source<'_> {
+        self.backup.source()
     }
 
     /// The edits made since import, oldest first, in words.
@@ -3297,6 +3310,11 @@ impl ImportedCell {
             revision: self.revision,
             base: self.base,
             warm_start: settings.warm_start,
+            settings: RunSettings {
+                entry: routine.name.clone(),
+                speed_override: settings.speed_override.clamp(0.01, 1.0),
+                ..settings.clone()
+            },
         })
     }
 
@@ -3513,6 +3531,7 @@ fn insights(job: &SimJob, report: &RunReport, wall_s: f64) -> RunInsights {
         closest: report.closest.clone(),
         slow,
         start: RunStart::Given,
+        settings: job.settings.clone(),
     }
 }
 

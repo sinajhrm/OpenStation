@@ -660,6 +660,9 @@ pub struct Simulation {
     /// copy of the run keeps it). A check made of a run in the background
     /// is kept only while the same run is shown.
     run_id: u64,
+    /// How the run was started (entry, start joints, speed override, warm
+    /// start), when whoever ran it knows; a station backup records it.
+    run: Option<crate::imported::RunSettings>,
 }
 
 /// The next [`Simulation::run_id`].
@@ -675,7 +678,22 @@ impl Simulation {
             report,
             path_stats: std::sync::OnceLock::new(),
             run_id: NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            run: None,
         }
+    }
+
+    /// This run, recorded as started with `settings`.
+    #[must_use]
+    pub fn with_run(mut self, settings: crate::imported::RunSettings) -> Self {
+        self.run = Some(settings);
+        self
+    }
+
+    /// How the run was started, when that was recorded
+    /// ([`Simulation::with_run`]).
+    #[must_use]
+    pub fn run(&self) -> Option<&crate::imported::RunSettings> {
+        self.run.as_ref()
     }
 
     /// Which run this is (see the field): equal only for the same run and
@@ -1237,7 +1255,14 @@ pub fn run_source(
         ..ExecOptions::default()
     };
     let report = exec::execute(&module, model, &opts);
-    Ok(Simulation::new(built.source, built.diagnostics, report))
+    // A station run: full speed, no warm start.
+    let run = crate::imported::RunSettings {
+        entry: entry.to_owned(),
+        start_joints,
+        speed_override: opts.speed_override,
+        warm_start: false,
+    };
+    Ok(Simulation::new(built.source, built.diagnostics, report).with_run(run))
 }
 
 /// Build and run the program on the virtual controller, starting from the

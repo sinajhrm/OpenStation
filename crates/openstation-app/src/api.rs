@@ -916,7 +916,13 @@ mod tests {
         }
         assert_eq!(
             files_that_edit,
-            ["station.new", "open", "import", "recent.open"],
+            [
+                "station.new",
+                "open",
+                "import",
+                "recent.open",
+                "backup.restore"
+            ],
             "the File commands that also change the station (edits: true)"
         );
         // The kinds the plan names for commands that exist today.
@@ -929,6 +935,7 @@ mod tests {
                 "open" | "save" | "import" | "import.check" | "station.new"
             ) || n.starts_with("export.")
                 || n.starts_with("recent.")
+                || n.starts_with("backup.")
             {
                 CmdKind::File
             } else if matches!(n, "help" | "get" | "find" | "describe" | "overview")

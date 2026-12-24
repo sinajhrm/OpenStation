@@ -71,6 +71,9 @@
 //!   came near a singularity (`motion.singularities`, both Run tabs).
 //! - [`fsutil`]: whole-file writes that appear complete or not at all
 //!   (`write_atomic`).
+//! - [`station_backup`]: station backups (`.osbackup`): the station, its
+//!   geometry, RAPID, linked controller backup and run settings in one
+//!   checked file, restored into a folder in one step.
 
 pub mod agent;
 pub mod align;
@@ -118,6 +121,7 @@ pub mod settings;
 pub mod shot;
 pub mod singularities;
 pub mod state;
+pub mod station_backup;
 pub mod transform;
 pub mod ui;
 pub mod workflow;

@@ -1048,8 +1048,10 @@ pub struct TransferPackage {
     pub files: usize,
 }
 
-/// The station file inside a transfer package.
-pub const PACKAGE_STATION: &str = "station.ostation";
+/// The station inside a transfer package: a station backup
+/// ([`crate::station_backup`]), so the package carries the whole station,
+/// and with a backup open the controller backup too.
+pub const PACKAGE_STATION: &str = "station.osbackup";
 
 /// The modules a transfer package carries: the task they load into, the
 /// name of the program file, and each module's file name with its bytes as
@@ -1152,7 +1154,9 @@ pub fn package_folder_name(state: &AppState) -> String {
 /// (`RAPID/TASK1/PROGMOD/<file>`, built clean first, CR LF line ends,
 /// ISO 8859-1), a program file (`<Module>.pgf`) listing them, the transfer
 /// list (`TRANSFER.txt`: the task, then each module in load order) and the
-/// `.ostation` station file, under the `backup` crate's SHA-256 manifest
+/// station backup `station.osbackup` ([`crate::station_backup`]: the
+/// station, and with a backup open the controller backup, in one checked
+/// file), under the `backup` crate's SHA-256 manifest
 /// and label. The folder is written in one step: it appears complete or
 /// not at all. With a backup open the modules are its motion task's
 /// program modules ([`package_modules`]).
@@ -1179,7 +1183,9 @@ pub fn export_package(state: &AppState, dest: &Path) -> Result<TransferPackage, 
     let list = backup::package::transfer_text(&task, &rels).map_err(|e| schema(e.to_string()))?;
     let names: Vec<String> = modules.iter().map(|(file, _)| file.clone()).collect();
     let pgf = crate::workflow::program_file(&names);
-    let station_text = save_text(state)?;
+    let settings = crate::station_backup::SimulationSettings::of_state(state);
+    let (station_backup, _) =
+        crate::station_backup::build(state, &settings, true).map_err(schema)?;
     let mut files: Vec<(String, Vec<u8>)> = rels
         .iter()
         .cloned()
@@ -1187,12 +1193,12 @@ pub fn export_package(state: &AppState, dest: &Path) -> Result<TransferPackage, 
         .collect();
     files.push((format!("{MODULE_FOLDER}/{program}.pgf"), pgf.into_bytes()));
     files.push((TRANSFER.to_owned(), list.into_bytes()));
-    files.push((PACKAGE_STATION.to_owned(), station_text.into_bytes()));
+    files.push((PACKAGE_STATION.to_owned(), station_backup));
     let label = format!(
-        "OpenStation transfer package (format 2): RAPID modules for RobotWare {}, the \
+        "OpenStation transfer package (format 3): RAPID modules for RobotWare {}, the \
          program file, TRANSFER.txt (the task and the modules to load, in order) and the \
-         .ostation station file. This is NOT a RobotWare .backup; verify with the \
-         MANIFEST.sha256 file.",
+         station backup station.osbackup (backup.verify checks it, backup.restore restores \
+         it). This is NOT a RobotWare .backup; verify with the MANIFEST.sha256 file.",
         state
             .cell
             .as_ref()
@@ -1762,9 +1768,12 @@ mod tests {
                 "RAPID/TASK1/PROGMOD/MainModule.mod",
                 "RAPID/TASK1/PROGMOD/MainModule.pgf",
                 "TRANSFER.txt",
-                "station.ostation",
+                "station.osbackup",
             ]
         );
+        // The station in it is a sound station backup.
+        let checked = crate::station_backup::verify(&pkg.join(PACKAGE_STATION)).unwrap();
+        assert!(!checked.has_controller);
         // The list names the module only; the program file lists it too.
         assert_eq!(
             std::fs::read_to_string(pkg.join("TRANSFER.txt")).unwrap(),

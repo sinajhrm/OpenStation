@@ -2020,7 +2020,7 @@ fn export_package_command() {
             "RAPID/TASK1/PROGMOD/MainModule.mod",
             "RAPID/TASK1/PROGMOD/MainModule.pgf",
             "TRANSFER.txt",
-            "station.ostation",
+            "station.osbackup",
         ]
     );
     assert_eq!(
@@ -2101,7 +2101,7 @@ fn export_package_command() {
             "RAPID/TASK1/PROGMOD/MainModule.pgf",
             "RAPID/TASK1/PROGMOD/Seams.mod",
             "TRANSFER.txt",
-            "station.ostation",
+            "station.osbackup",
         ]
     );
     let cell = app.state.cell.as_ref().unwrap();
@@ -2225,6 +2225,386 @@ fn export_package_always_asks() {
             "{mode:?}: {next:?}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Station backups (M7-a5)
+
+#[test]
+fn backup_commands_create_verify_restore() {
+    let dir = scratch("backup-commands");
+    let file = dir.join("demo.osbackup");
+    let mut app = AppAutomation::new(AppState::demo());
+    let undo = app.state.journal.undo_len();
+    // create: not an undo step; the rows are the run settings it holds.
+    let out = run(
+        &mut app,
+        &format!("backup.create path=\"{}\"", file.display()),
+    );
+    assert!(
+        out.message
+            .starts_with(&format!("Station backup written to {} (", file.display())),
+        "{}",
+        out.message
+    );
+    assert!(out.message.contains("0 files of the controller backup"));
+    assert!(!out.reloaded);
+    assert_eq!(out.rows[0], "entry: main");
+    assert!(
+        out.rows[1].starts_with("start-joints-rad: "),
+        "{:?}",
+        out.rows
+    );
+    assert_eq!(app.state.journal.undo_len(), undo);
+    let bytes = std::fs::read(&file).unwrap();
+
+    // verify: what the backup says of itself and holds; nothing written.
+    let out = run(
+        &mut app,
+        &format!("backup.verify path=\"{}\"", file.display()),
+    );
+    assert!(
+        out.message.contains("is a sound station backup: format 1"),
+        "{}",
+        out.message
+    );
+    assert_eq!(out.rows[0], "format version: 1");
+    assert!(
+        out.rows.contains(&"station: station.ostation".to_owned()),
+        "{:?}",
+        out.rows
+    );
+    assert!(out.rows.contains(&"controller backup: no".to_owned()));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+    // restore (open=true by default): the station is opened from the
+    // restored folder.
+    let ws = dir.join("ws");
+    let mut other = AppAutomation::default();
+    let out = run(
+        &mut other,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\"",
+            file.display(),
+            ws.display()
+        ),
+    );
+    assert!(out.reloaded);
+    assert!(
+        out.message
+            .starts_with(&format!("Station backup restored into {}", ws.display())),
+        "{}",
+        out.message
+    );
+    let station = ws.join("station.ostation");
+    assert_eq!(other.state.station_path.as_deref(), Some(station.as_path()));
+    assert_eq!(
+        other.state.program.paths.len(),
+        app.state.program.paths.len()
+    );
+    assert!(ws.join(backup::restore::MARKER).is_file());
+
+    // A folder with content: refused without replace=true (the earlier
+    // restore's folder, with the hint), replaced with it.
+    let e = fails(
+        &mut other,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\"",
+            file.display(),
+            ws.display()
+        ),
+    );
+    assert!(e.starts_with("Cannot restore the station backup: "), "{e}");
+    assert!(e.contains("give replace=true"), "{e}");
+    let out = run(
+        &mut other,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\" replace=true",
+            file.display(),
+            ws.display()
+        ),
+    );
+    assert!(
+        out.message.contains("earlier restore was replaced"),
+        "{}",
+        out.message
+    );
+    // A folder OpenStation did not restore: refused even with replace=true,
+    // and left as it was.
+    let theirs = dir.join("theirs");
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::write(theirs.join("keep.txt"), b"mine").unwrap();
+    for extra in ["", " replace=true"] {
+        let e = fails(
+            &mut other,
+            &format!(
+                "backup.restore path=\"{}\" to=\"{}\"{extra}",
+                file.display(),
+                theirs.display()
+            ),
+        );
+        assert!(e.contains("not empty"), "{e}");
+        assert_eq!(files_under(&theirs).len(), 1);
+        assert_eq!(std::fs::read(theirs.join("keep.txt")).unwrap(), b"mine");
+    }
+    // open=false restores and leaves the app's station as it is.
+    let before = other.state.station_path.clone();
+    let out = run(
+        &mut other,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\" open=false",
+            file.display(),
+            dir.join("closed").display()
+        ),
+    );
+    assert!(!out.reloaded);
+    assert_eq!(other.state.station_path, before);
+    assert!(dir.join("closed").join("station.ostation").is_file());
+
+    // One file or folder per argument: a list is refused before anything
+    // is read or written.
+    let (a, b) = (dir.join("a.osbackup"), dir.join("b.osbackup"));
+    for line in [
+        format!("backup.create path=\"{},{}\"", a.display(), b.display()),
+        format!(
+            "backup.create path=\"{}\" path=\"{}\"",
+            a.display(),
+            b.display()
+        ),
+        format!(
+            "backup.verify path=\"{}, {}\"",
+            file.display(),
+            file.display()
+        ),
+        format!(
+            "backup.restore path=\"{}\" to=\"{},{}\"",
+            file.display(),
+            dir.join("x").display(),
+            dir.join("y").display()
+        ),
+    ] {
+        let e = fails(&mut app, &line);
+        assert!(e.contains("takes one file or folder"), "{line}: {e}");
+    }
+    assert!(!a.exists() && !b.exists() && !dir.join("x").exists() && !dir.join("y").exists());
+
+    // A changed byte: verify and restore name the file, nothing is written.
+    let mut tampered = bytes.clone();
+    let at = tampered.len() / 2;
+    tampered[at] ^= 0x01;
+    let bad = dir.join("bad.osbackup");
+    std::fs::write(&bad, &tampered).unwrap();
+    let e = fails(
+        &mut app,
+        &format!("backup.verify path=\"{}\"", bad.display()),
+    );
+    assert!(e.starts_with("The station backup cannot be used: "), "{e}");
+    assert!(e.contains("byte"), "{e}");
+
+    // With a controller backup open: it goes in, and the restored station
+    // opens with it from the restored folder.
+    let cell = dir.join("cell");
+    write_sample_backup(&cell).unwrap();
+    let mut with_cell = AppAutomation::default();
+    run(&mut with_cell, &format!("open path=\"{}\"", cell.display()));
+    let cell_file = dir.join("cell.osbackup");
+    let out = run(
+        &mut with_cell,
+        &format!("backup.create path=\"{}\"", cell_file.display()),
+    );
+    assert!(
+        !out.message.contains(" 0 files of the controller backup"),
+        "{}",
+        out.message
+    );
+    let out = run(
+        &mut app,
+        &format!("backup.verify path=\"{}\"", cell_file.display()),
+    );
+    assert!(
+        out.rows.contains(&"controller backup: yes".to_owned()),
+        "{:?}",
+        out.rows
+    );
+    let cell_ws = dir.join("cell_ws");
+    let mut restored = AppAutomation::default();
+    run(
+        &mut restored,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\"",
+            cell_file.display(),
+            cell_ws.display()
+        ),
+    );
+    let origin = &restored.state.cell.as_ref().unwrap().origin;
+    assert_eq!(*origin, cell_ws.join("controller").join("cell"));
+    // controller=false leaves its files out and says the link stays.
+    let out = run(
+        &mut with_cell,
+        &format!(
+            "backup.create path=\"{}\" controller=false",
+            dir.join("thin.osbackup").display()
+        ),
+    );
+    assert!(
+        out.message.contains(" 0 files of the controller backup"),
+        "{}",
+        out.message
+    );
+    assert!(
+        out.rows.last().unwrap().contains("left out"),
+        "{:?}",
+        out.rows
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A restore that wrote the folder but whose station cannot be opened says
+/// both: where it restored and why it did not open.
+#[test]
+fn backup_restore_that_cannot_open_names_the_restored_folder() {
+    use backup::safe_path::Limits;
+    let dir = scratch("backup-restore-no-open");
+    let file = dir.join("demo.osbackup");
+    let mut app = AppAutomation::new(AppState::demo());
+    run(
+        &mut app,
+        &format!("backup.create path=\"{}\"", file.display()),
+    );
+    // A sound backup whose station is of a format this build does not
+    // open (the backup's own checks pass; only opening fails).
+    let verified = backup::osbackup::open_file(&file, &Limits::DEFAULT).unwrap();
+    let (header, mut files, dirs) = verified.into_parts();
+    let station = String::from_utf8(files["station/station.json"].clone()).unwrap();
+    let future = station.replacen("\"ostation\"", "\"ostation-from-the-future\"", 1);
+    assert_ne!(future, station);
+    files.insert("station/station.json".to_owned(), future.into_bytes());
+    let files: Vec<(String, Vec<u8>)> = files.into_iter().collect();
+    let odd = dir.join("future.osbackup");
+    std::fs::write(
+        &odd,
+        backup::osbackup::create(&header, &files, &dirs, &Limits::DEFAULT).unwrap(),
+    )
+    .unwrap();
+    let ws = dir.join("ws");
+    let mut other = AppAutomation::default();
+    let e = fails(
+        &mut other,
+        &format!(
+            "backup.restore path=\"{}\" to=\"{}\"",
+            odd.display(),
+            ws.display()
+        ),
+    );
+    assert!(
+        e.starts_with(&format!("Station backup restored into {} (", ws.display())),
+        "{e}"
+    );
+    assert!(
+        e.contains("could not be opened (") && e.contains("ostation"),
+        "{e}"
+    );
+    assert!(e.contains("replace=true"), "{e}");
+    assert!(ws.join("station.ostation").is_file());
+    assert!(ws.join(backup::restore::MARKER).is_file());
+    assert_eq!(other.state.station_path, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backup_commands_always_ask() {
+    use mcp::{Map, ToolCall, ToolReply, json};
+    use openstation_app::agent::{
+        Approval, Env, Next, always_asks, call, is_reading, tool_name, tools, tried_on_copy,
+    };
+    use openstation_app::api::CmdKind;
+    use openstation_app::settings::PermissionMode;
+    let dir = scratch("backup-asks");
+    let file = dir.join("demo.osbackup");
+    let mut app = AppAutomation::new(AppState::demo());
+    run(
+        &mut app,
+        &format!("backup.create path=\"{}\"", file.display()),
+    );
+    let listed = tools();
+    for (name, destructive) in [
+        ("backup.create", false),
+        ("backup.verify", false),
+        ("backup.restore", true),
+    ] {
+        let spec = api::find(name).unwrap();
+        assert_eq!(spec.kind, CmdKind::File, "{name}");
+        assert_eq!(spec.edits, name == "backup.restore", "{name}");
+        assert!(
+            always_asks(spec) && !is_reading(spec) && !tried_on_copy(spec),
+            "{name}"
+        );
+        let tool = listed
+            .iter()
+            .find(|t| t["name"] == tool_name(name))
+            .unwrap_or_else(|| panic!("{name} is not offered"));
+        assert_eq!(
+            tool["annotations"]["destructiveHint"],
+            json!(destructive),
+            "{name}"
+        );
+        // An AI client's call waits for the user in Ask and in Auto; in
+        // Plan it is only reported. Nothing is written or replaced.
+        let mut args =
+            json!({ "path": dir.join(format!("{name}.osbackup")).display().to_string() });
+        if name == "backup.verify" || name == "backup.restore" {
+            args["path"] = json!(file.display().to_string());
+        }
+        if name == "backup.restore" {
+            args["to"] = json!(dir.join("ws").display().to_string());
+        }
+        let tc = ToolCall {
+            name: tool_name(name),
+            arguments: args.as_object().cloned().unwrap(),
+            answers: Map::new(),
+            can_ask: false,
+            client: "test".to_owned(),
+        };
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            let next = call(&mut app, &Env { mode, window: true }, &tc);
+            assert!(
+                matches!(next, Next::Approve(Approval { files: true, .. })),
+                "{name} {mode:?}: {next:?}"
+            );
+        }
+        let next = call(
+            &mut app,
+            &Env {
+                mode: PermissionMode::Plan,
+                window: true,
+            },
+            &tc,
+        );
+        assert!(
+            matches!(&next, Next::Reply(ToolReply::Done(r)) if !r.is_error),
+            "{name} Plan: {next:?}"
+        );
+        // A JSON list of files is refused before the user is asked.
+        let mut listed_args = tc.arguments.clone();
+        listed_args.insert("path".to_owned(), json!(["a.osbackup", "b.osbackup"]));
+        let next = call(
+            &mut app,
+            &Env {
+                mode: PermissionMode::Auto,
+                window: true,
+            },
+            &ToolCall {
+                arguments: listed_args,
+                ..tc.clone()
+            },
+        );
+        assert!(
+            matches!(&next, Next::Reply(ToolReply::Done(r)) if r.is_error),
+            "{name} list: {next:?}"
+        );
+    }
+    assert!(!dir.join("backup.create.osbackup").exists());
+    assert!(!dir.join("ws").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
