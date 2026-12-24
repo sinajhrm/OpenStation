@@ -56,16 +56,13 @@ fn every_site_is_refused_while_the_assistant_is_off() {
     assert_eq!(e.to_string(), ASSISTANT_OFF);
     untouched(&listener);
 
-    // The system's transport: WinHTTP on Windows (elsewhere there is none
-    // yet, and it sends nothing).
-    #[cfg(windows)]
-    {
-        let e = ai_core::http::system()
-            .send(&req, &mut |_| true, &idle)
-            .unwrap_err();
-        assert_eq!(e, HttpError::Denied(ASSISTANT_OFF.to_owned()));
-        untouched(&listener);
-    }
+    // The system's transport: WinHTTP on Windows, curl elsewhere (refused
+    // before curl starts).
+    let e = ai_core::http::system()
+        .send(&req, &mut |_| true, &idle)
+        .unwrap_err();
+    assert_eq!(e, HttpError::Denied(ASSISTANT_OFF.to_owned()));
+    untouched(&listener);
 
     // The mock sign-in server does not open its port.
     assert_eq!(
@@ -95,10 +92,11 @@ fn every_site_is_refused_while_the_assistant_is_off() {
         .iter()
         .map(|a| (a.purpose, a.allowed))
         .collect();
-    let mut want = vec![(Purpose::AiProvider, false), (Purpose::SignIn, false)];
-    if cfg!(windows) {
-        want.push((Purpose::AiProvider, false));
-    }
+    let mut want = vec![
+        (Purpose::AiProvider, false),
+        (Purpose::SignIn, false),
+        (Purpose::AiProvider, false),
+    ];
     want.extend([
         (Purpose::SignIn, false),
         (Purpose::SignIn, false),

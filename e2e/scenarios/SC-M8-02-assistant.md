@@ -14,7 +14,7 @@
   - Budgets per provider (`usage.rs`): `provider_budget_stops_only_that_provider` (a provider's own day limit counts only its turns: Anthropic over its $1.00 at $1.20, OpenAI's $3.00 under its own $10.00; a provider without limits of its own is measured by the total only; setting no limit removes the entry); `total_and_provider_worst_wins` (the worse of the total and the provider's own decides, between two of a kind the one nearer its end, and the words name the scope: "anthropic today: $0.90 of $0.50" or "today: $3.90 of $3.00"); `budgets_json_keeps_each_provider_and_reads_old_files`.
   - Keys: where each provider wants them.
   - Compaction requests and the context estimate.
-  - `tests/winhttp_local.rs`: WinHTTP against a local server — streaming, a 429 with its body, Stop, a refused port.
+  - `tests/http_local.rs`: WinHTTP and the system's curl (System32's curl.exe on Windows) against a local server — streaming, a 429 with its body, Stop (a silent stream too, through curl), a refused port, time-outs, 2 MiB and non-ASCII bodies.
   - Only when asked: `OPENSTATION_TEST_CREDENTIALS=1` writes, reads and deletes a Windows Credential Manager entry; `OPENSTATION_TEST_NETWORK=1` sends a request without a key to api.anthropic.com and expects 401.
 - `crates/openstation-app/tests/assistant_chat.rs`: 19 tests with a scripted provider (no network).
   - The worked example in Auto: `find` then `align` on the demo station; the station really changes; the provider gets the station first, the `@` description, the same system prompt and tools every turn, and the turns replayed exactly.

@@ -40,6 +40,11 @@ const SITES: &[(&str, &str, &str)] = &[
     // ai-core: the system transport (WinHTTP).
     ("ai-core/src/winhttp.rs", "WinHttpOpen", "request"),
     ("ai-core/src/winhttp.rs", "WinHttpConnect", "request"),
+    // ai-core: the system transport off Windows (the `curl` program): a
+    // request with the purpose it carries, `curl --version` as a program
+    // that opens no connection. One start for both.
+    ("ai-core/src/curl.rs", "Command::new", "request"),
+    ("ai-core/src/curl.rs", "Command::new", "Spawn"),
     // ai-core: the one start of a credential program (credential_process,
     // the AWS and Azure command-line tools) and the `auth=helper:` token
     // command.

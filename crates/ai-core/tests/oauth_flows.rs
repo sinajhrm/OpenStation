@@ -805,25 +805,39 @@ fn opener_refuses_non_http_urls() {
 }
 
 /// The same sign-in through the system's own transport (WinHTTP on
-/// Windows; other systems get theirs with the curl transport).
-#[cfg(windows)]
+/// Windows, curl elsewhere) and, on Windows, through curl as well
+/// (System32's curl.exe). Elsewhere a missing curl leaves nothing to test.
 #[test]
 fn auth_code_through_system_transport() {
-    let mock = start_mock(MockConfig::default()).unwrap();
-    let browser = MockBrowser::new();
-    let system = http::system();
-    let run = sign_in_with(
-        system.as_ref(),
-        &oidc(&mock),
-        &browser,
-        Duration::from_secs(10),
-        &AtomicBool::new(false),
-    );
-    browser.wait_idle();
-    let rec = record(&run);
-    assert!(rec.tokens.unwrap().access_token.starts_with("mock-at-"));
-    assert_eq!(rec.account.as_deref(), Some("test@example.invalid"));
-    assert_eq!(requests_to(&mock, "/token").len(), 1);
+    let mut transports: Vec<(&str, Box<dyn Transport>)> = vec![("system", http::system())];
+    if cfg!(windows) {
+        transports.push(("curl", Box::new(ai_core::curl::Curl::system())));
+    } else if !ai_core::curl::Curl::system().available() {
+        return;
+    }
+    for (name, transport) in transports {
+        let mock = start_mock(MockConfig::default()).unwrap();
+        let browser = MockBrowser::new();
+        let run = sign_in_with(
+            transport.as_ref(),
+            &oidc(&mock),
+            &browser,
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+        );
+        browser.wait_idle();
+        let rec = record(&run);
+        assert!(
+            rec.tokens.unwrap().access_token.starts_with("mock-at-"),
+            "{name}"
+        );
+        assert_eq!(
+            rec.account.as_deref(),
+            Some("test@example.invalid"),
+            "{name}"
+        );
+        assert_eq!(requests_to(&mock, "/token").len(), 1, "{name}");
+    }
 }
 
 // The sign-in with a code (RFC 8628).

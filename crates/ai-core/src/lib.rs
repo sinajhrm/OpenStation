@@ -8,7 +8,8 @@
 //!   Responses, OpenAI Chat Completions and the servers that speak it,
 //!   Google Gemini), sign-in kinds and ready-made providers;
 //! - [`client`]: one turn — sign in, send, stream, retry when it helps;
-//! - [`http`] / `winhttp`: HTTPS through Windows' own WinHTTP;
+//! - [`http`] / `winhttp` / [`curl`]: HTTPS through the system's own
+//!   client: WinHTTP on Windows, the `curl` program on macOS and Linux;
 //! - [`sse`]: Server-Sent Events;
 //! - [`eventstream`]: AWS binary event streams (Amazon Bedrock's answers);
 //! - [`secrets`]: keys in the OS credential store, token commands;
@@ -40,6 +41,7 @@ pub mod context;
     )
 )]
 mod crypto;
+pub mod curl;
 pub mod eventstream;
 pub mod http;
 pub mod oauth;

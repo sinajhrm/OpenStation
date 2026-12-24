@@ -2,11 +2,12 @@
 //! [`Transport`] that streams the body in chunks (Server-Sent Events arrive
 //! as they are written).
 //!
-//! On Windows the transport is WinHTTP ([`crate::winhttp`]): the system's
+//! On Windows the transport is WinHTTP (`crate::winhttp`): the system's
 //! proxy settings (automatic configuration, PAC, proxies that ask Windows to
 //! sign in) and the company's root certificates work as in the browser.
-//! Other systems have no transport yet (ADR-013: `ureq` + `rustls` there,
-//! [UNVERIFIED] until built on them).
+//! On macOS and Linux it is the system's `curl` program ([`crate::curl`],
+//! decision D8): the proxies of the environment and the system's
+//! certificates. Both are behind [`system`].
 
 use std::sync::atomic::AtomicBool;
 
@@ -614,7 +615,9 @@ pub fn fetch(
     result.map(|head| (head, body))
 }
 
-/// The transport of this system.
+/// The transport of this system: WinHTTP on Windows, the system's `curl`
+/// program elsewhere ([`crate::curl::Curl::system`], which starts nothing
+/// until a request is sent).
 #[must_use]
 pub fn system() -> Box<dyn Transport> {
     #[cfg(windows)]
@@ -623,11 +626,12 @@ pub fn system() -> Box<dyn Transport> {
     }
     #[cfg(not(windows))]
     {
-        Box::new(Unavailable)
+        Box::new(crate::curl::Curl::system())
     }
 }
 
-/// No transport (systems without one yet).
+/// A transport that sends nothing: every request fails at once. For tests
+/// that must not reach any server.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unavailable;
 
@@ -639,8 +643,7 @@ impl Transport for Unavailable {
         _: &AtomicBool,
     ) -> Result<HttpHead, HttpError> {
         Err(HttpError::Unsupported(
-            "AI providers over HTTPS are not built for this system yet (Windows only for now)"
-                .to_owned(),
+            "no HTTPS transport here: this request was not sent".to_owned(),
         ))
     }
 }
