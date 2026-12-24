@@ -684,7 +684,8 @@ pub fn function_with_motion() -> ModuleIr {
 /// moves, `AccSet`, a zone between a joint move and a linear move, a wait
 /// on an input the simulated cell answers, and `EXIT` in a called routine.
 ///
-/// Run it with [`ExecOptions::simulated_input_s`] set.
+/// Run it with the automatic answer on
+/// ([`virtual_controller::io::IoSetup::auto_answer_s`]).
 pub fn waits_loop_and_joints() -> ModuleIr {
     const FINISH: usize = 1;
     let robot = robot();
@@ -1432,7 +1433,10 @@ pub fn main_programs() -> Vec<Program> {
             name: "waits-loop-and-joints",
             module: waits_loop_and_joints(),
             opts: ExecOptions {
-                simulated_input_s: Some(0.3),
+                io: virtual_controller::io::IoSetup {
+                    auto_answer_s: Some(0.3),
+                    ..virtual_controller::io::IoSetup::default()
+                },
                 ..fine_sampling.clone()
             },
         },

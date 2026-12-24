@@ -875,6 +875,19 @@ pub fn compare_or_bless(path: &Path, text: &str) {
         write_golden(path, text);
         return;
     }
+    compare(path, text);
+}
+
+/// Compare `text` with the golden file at `path` as this machine holds it
+/// (exactly where the files were written, closely elsewhere), for a test
+/// that makes a run another test's golden file already pins: the same
+/// program with something added that must not change its report. The file
+/// is never written from here, and a blessing run compares nothing: the
+/// test that owns the file may be about to rewrite it.
+pub fn compare(path: &Path, text: &str) {
+    if blessing() {
+        return;
+    }
     let want = read_golden(path);
     let name = format!(
         "{}/{}",

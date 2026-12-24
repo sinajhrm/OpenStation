@@ -21,10 +21,12 @@
 use program_ir::ir::{ArgIr, ExprIr, Span};
 
 use crate::exec::{
-    Engine, Flow, Frame, OptValue, fatal, fmt_num, fmt_value, split_call_args, unknown_option,
+    Engine, ExecMark, Flow, Frame, OptArg, OptValue, fatal, fmt_num, fmt_value, raise,
+    split_call_args, switch_only, unknown_option,
 };
 use crate::execlog::LogKind;
 use crate::faults::Fault;
+use crate::io::{ArgAt, SignalKind, group_holds};
 use crate::value::Value;
 
 /// Every `ERR_*` error constant and the number OpenStation gives it.
@@ -377,6 +379,19 @@ pub(crate) enum SysProc {
     ResetRetryCount,
     /// `BookErrNo ErrorName` (Instr p. 51): books a new error number.
     BookErrNo,
+    /// `SetDO [\SDelay]|[\Sync] Signal Value` (Instr pp. 708-709).
+    SetDo,
+    /// `PulseDO [\High] [\PLength] Signal` (Instr pp. 577-579).
+    PulseDo,
+    /// `SetAO Signal Value` (Instr pp. 698-699).
+    SetAo,
+    /// `SetGO [\SDelay] Signal Value | Dvalue` (Instr pp. 711-713).
+    SetGo,
+    /// `ErrWrite [\W]|[\I] Header Reason [\RL2] [\RL3] [\RL4]` (Instr
+    /// pp. 208-209).
+    ErrWrite,
+    /// `Break` (Kernel p. 135: "a temporary stop of program execution").
+    Break,
 }
 
 /// The system procedure a lower-case procedure name stands for.
@@ -386,9 +401,131 @@ pub(crate) fn sys_proc(identity: &str) -> Option<SysProc> {
         "stop" => Some(SysProc::Stop),
         "resetretrycount" => Some(SysProc::ResetRetryCount),
         "bookerrno" => Some(SysProc::BookErrNo),
+        "setdo" => Some(SysProc::SetDo),
+        "pulsedo" => Some(SysProc::PulseDo),
+        "setao" => Some(SysProc::SetAo),
+        "setgo" => Some(SysProc::SetGo),
+        "errwrite" => Some(SysProc::ErrWrite),
+        "break" => Some(SysProc::Break),
         _ => None,
     }
 }
+
+// ---- Signals ----------------------------------------------------------------
+
+/// `Set` and `Reset` in messages (both lower to one IR instruction).
+pub(crate) const SET_RESET: &str = "Set/Reset";
+/// `InvertDO` in messages.
+pub(crate) const INVERT_DO: &str = "InvertDO";
+/// `WaitDI` and `WaitDO` in messages (both lower to one IR instruction).
+pub(crate) const WAIT_DI_DO: &str = "WaitDI/WaitDO";
+
+/// The RAPID data type of a signal of `kind`: `signaldi`, `signaldo`, ...
+/// (Instr p. 1759, "signalxx"; Set p. 694 and InvertDO p. 286 take a
+/// `signaldo`, WaitDI p. 1037 a `signaldi`).
+pub(crate) fn signal_type(kind: SignalKind) -> &'static str {
+    match kind {
+        SignalKind::Di => "signaldi",
+        SignalKind::Do => "signaldo",
+        SignalKind::Ai => "signalai",
+        SignalKind::Ao => "signalao",
+        SignalKind::Gi => "signalgi",
+        SignalKind::Go => "signalgo",
+    }
+}
+
+/// An instruction got a signal of another kind than it takes (a program
+/// that writes an input, a `WaitDI` on an analog signal, ...).
+pub(crate) fn wrong_signal_kind(
+    op: &str,
+    name: &str,
+    kind: SignalKind,
+    want: &[SignalKind],
+) -> String {
+    let with_article = |k: SignalKind| {
+        let what = k.describe();
+        let article = if what.starts_with('a') { "an" } else { "a" };
+        format!("{article} {what} ({})", signal_type(k))
+    };
+    let wanted: Vec<String> = want.iter().map(|k| with_article(*k)).collect();
+    let writes_an_input = kind.is_input() && want.iter().all(|k| !k.is_input());
+    format!(
+        "{op} cannot use {name}: it is {}{}; {op} takes {}",
+        with_article(kind),
+        if writes_an_input {
+            ", and a program cannot write an input"
+        } else {
+            ""
+        },
+        wanted.join(" or ")
+    )
+}
+
+/// A signal held in the program's own data (`VAR signaldo x;` connected
+/// with `AliasIO`), which is not modelled.
+pub(crate) fn alias_signal_not_yet(op: &str) -> String {
+    format!("{op}: signals declared in RAPID (AliasIO) are not supported yet")
+}
+
+/// The functions that return a signal's current value, by lower-case name:
+/// their name for messages and the kinds they read. `DInput` (Instr
+/// p. 1258) and `DOutput` (p. 1269) "the current value of the signal (0 or
+/// 1)", `AInput` (p. 1153) and `AOutput` (p. 1157) "the current value of
+/// the signal", `GInput` (p. 1323) and `GOutput` (p. 1328) "the current
+/// value of the signal (a positive integer)".
+pub(crate) fn signal_function(identity: &str) -> Option<(&'static str, &'static [SignalKind])> {
+    match identity {
+        "dinput" => Some(("DInput", &[SignalKind::Di])),
+        "doutput" => Some(("DOutput", &[SignalKind::Do])),
+        "ainput" => Some(("AInput", &[SignalKind::Ai])),
+        "aoutput" => Some(("AOutput", &[SignalKind::Ao])),
+        "ginput" => Some(("GInput", &[SignalKind::Gi])),
+        "goutput" => Some(("GOutput", &[SignalKind::Go])),
+        _ => None,
+    }
+}
+
+/// Whether an argument of a call to `callee` (a lower-case identity) is a
+/// signal, for the walk that finds a program's signal names before it
+/// runs: the first positional argument of the procedures and functions
+/// that take a signal first, and the options that name a signal
+/// (`\TimeOutSignal`, `\TimeOutGOSignal`, `\UIActiveSignal`, Instr
+/// p. 1039).
+pub(crate) fn is_signal_arg(callee: &str, at: ArgAt<'_>) -> bool {
+    match at {
+        ArgAt::Positional(0) => matches!(
+            callee,
+            "setdo"
+                | "pulsedo"
+                | "setao"
+                | "setgo"
+                | "isignaldi"
+                | "isignaldo"
+                | "dinput"
+                | "doutput"
+                | "ainput"
+                | "aoutput"
+                | "ginput"
+                | "goutput"
+        ),
+        ArgAt::Positional(_) => false,
+        ArgAt::Named(option) => matches!(
+            option,
+            "timeoutsignal" | "timeoutgosignal" | "uiactivesignal"
+        ),
+    }
+}
+
+/// The longest delay `\SDelay` takes, in seconds (SetDO, Instr p. 708:
+/// "max. 2000s"; ERR_ARGVALERR beyond it, p. 709).
+const MAX_SDELAY_S: f64 = 2000.0;
+
+/// The pulse `PulseDO` gives without `\PLength` (Instr p. 577: "If the
+/// argument is omitted a 0.2 second pulse is generated").
+const DEFAULT_PULSE_S: f64 = 0.2;
+
+/// The range of `\PLength` (Instr p. 577: "0.001 - 2000 s").
+const PULSE_RANGE_S: (f64, f64) = (0.001, 2000.0);
 
 /// The log line `TPWrite` writes for its assembled text.
 pub(crate) fn tpwrite_log_line(text: &str) -> String {
@@ -469,7 +606,341 @@ impl Engine {
                 Ok(())
             }
             SysProc::BookErrNo => self.exec_bookerrno(args, frame, depth, span),
+            SysProc::SetDo => self.exec_setdo(args, frame, depth, span),
+            SysProc::PulseDo => self.exec_pulsedo(args, frame, depth, span),
+            SysProc::SetAo => self.exec_setao(args, frame, depth, span),
+            SysProc::SetGo => self.exec_setgo(args, frame, depth, span),
+            SysProc::ErrWrite => self.exec_errwrite(args, frame, depth, span),
+            SysProc::Break => {
+                if !args.is_empty() {
+                    return Err(fatal("Break takes no arguments", span));
+                }
+                // ASSUMPTION: A-M4-U14 - a run without a window does not
+                // stop at Break: the log says where it was, and the run
+                // goes on (docs/decisions.md, package M4-a2a).
+                self.record(LogKind::Note, format!("Break (t={:.3} s)", self.clock));
+                Ok(())
+            }
         }
+    }
+
+    /// The instant mark of an instruction that changed a signal now.
+    fn mark_now(&mut self, span: Span) {
+        self.marks.push(ExecMark {
+            t_start: self.clock,
+            t_end: self.clock,
+            span,
+        });
+    }
+
+    /// The value of `\SDelay`: a time of 0 to 2000 s. Beyond 2000 s it is
+    /// the error ERR_ARGVALERR "The value for the SDelay argument exceeds
+    /// the maximum value allowed (2000 s)" (Instr p. 709).
+    fn sdelay(
+        &mut self,
+        opt: &OptArg<'_>,
+        op: &str,
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<f64, Flow> {
+        let d = self.opt_num(opt, &format!("{op} \\SDelay"), frame, depth)?;
+        if !(d.is_finite() && d >= 0.0) {
+            return Err(fatal(
+                format!("{op} \\SDelay must be a time of 0 s or more"),
+                opt.span,
+            ));
+        }
+        if d > MAX_SDELAY_S {
+            return Err(raise(Fault::ArgumentValue, span));
+        }
+        Ok(d)
+    }
+
+    /// `SetDO [\SDelay]|[\Sync] Signal Value` (Instr pp. 708-709): the
+    /// output is 0 for the value 0 and 1 for any other; `\SDelay` sets it
+    /// later while "program execution continues directly with the next
+    /// instruction"; a SetDO cancels a delayed change of the same signal
+    /// that has not happened yet (the Limitation on p. 709).
+    fn exec_setdo(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        let [signal, value] = positional.as_slice() else {
+            return Err(fatal(
+                "SetDO takes a signal and a value, and the optional \\SDelay or \\Sync",
+                span,
+            ));
+        };
+        let mut delay = None;
+        let mut sync = false;
+        for opt in &optional {
+            match opt.name.identity.as_str() {
+                "sdelay" => delay = Some(self.sdelay(opt, "SetDO", frame, depth, span)?),
+                "sync" => {
+                    switch_only("SetDO", opt)?;
+                    sync = true;
+                }
+                _ => return Err(unknown_option("SetDO", "\\SDelay or \\Sync", opt)),
+            }
+        }
+        if delay.is_some() && sync {
+            return Err(fatal(
+                "SetDO takes \\SDelay or \\Sync, not both (SetDO [\\SDelay]|[\\Sync] Signal Value)",
+                span,
+            ));
+        }
+        let (id, name) = self.signal_ref(signal, "SetDO", &[SignalKind::Do])?;
+        let v = self.signal_value(value, "SetDO Value", frame, depth)?;
+        // "0 -> 0, Any value except 0 -> 1" (p. 708).
+        let v = if v == 0.0 { 0.0 } else { 1.0 };
+        self.cancel_delayed(id);
+        match delay {
+            Some(d) => {
+                self.delayed_write(id, &name, v, d);
+                self.record(
+                    LogKind::Io,
+                    format!(
+                        "SetDO {name} := {} in {d:.3} s (t={:.3} s)",
+                        fmt_num(v),
+                        self.clock
+                    ),
+                );
+            }
+            None => {
+                if sync {
+                    // ASSUMPTION: A-M4-U7 - the "short delay" before a
+                    // signal physically changes is not modelled, so \Sync
+                    // waits 0 s (docs/decisions.md, package M4-a2a).
+                    self.warn_once(
+                        "SetDO \\Sync waits 0 s: the time a signal takes to change physically is \
+                         not modelled",
+                    );
+                }
+                self.program_write(id, &name, v);
+            }
+        }
+        self.mark_now(span);
+        Ok(())
+    }
+
+    /// `PulseDO [\High] [\PLength] Signal` (Instr pp. 577-579): the output
+    /// is 1 for `\PLength` seconds (0.2 s without it), and "The next
+    /// instruction after PulseDO is executed directly after the pulse
+    /// starts". With `\High` the signal is set to 1 "independently of its
+    /// current state".
+    fn exec_pulsedo(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        let [signal] = positional.as_slice() else {
+            return Err(fatal(
+                "PulseDO takes one signal, and the optional \\High and \\PLength",
+                span,
+            ));
+        };
+        let mut high = false;
+        let mut length = DEFAULT_PULSE_S;
+        for opt in &optional {
+            match opt.name.identity.as_str() {
+                "high" => {
+                    switch_only("PulseDO", opt)?;
+                    high = true;
+                }
+                "plength" => {
+                    length = self.opt_num(opt, "PulseDO \\PLength", frame, depth)?;
+                    if !(PULSE_RANGE_S.0..=PULSE_RANGE_S.1).contains(&length) {
+                        return Err(fatal(
+                            format!(
+                                "PulseDO \\PLength must be from 0.001 s to 2000 s, got {}",
+                                fmt_num(length)
+                            ),
+                            opt.span,
+                        ));
+                    }
+                }
+                _ => return Err(unknown_option("PulseDO", "\\High and \\PLength", opt)),
+            }
+        }
+        let (id, name) = self.signal_ref(signal, "PulseDO", &[SignalKind::Do])?;
+        if self.io.value(id) != 0.0 && !high {
+            // ASSUMPTION: A-M4-U5 - what PulseDO without \High does to a
+            // signal that is already 1 is shown only in a figure without
+            // text (Instr p. 578), so it is not modelled
+            // (docs/decisions.md, package M4-a2a).
+            return Err(fatal(
+                format!(
+                    "PulseDO on a signal that is already 1 ({name}) needs \\High here (the \
+                     manual's figure is not modelled)"
+                ),
+                span,
+            ));
+        }
+        if !self.pulse(id, &name, length) {
+            self.record(
+                LogKind::Io,
+                format!(
+                    "PulseDO {name}: already 1, back to 0 in {} s (t={:.3} s)",
+                    fmt_num(length),
+                    self.clock
+                ),
+            );
+        }
+        self.mark_now(span);
+        Ok(())
+    }
+
+    /// `SetAO Signal Value` (Instr pp. 698-699): an analog output takes the
+    /// value; one outside the signal's limits is ERR_AO_LIM "The programmed
+    /// Value argument for the specified analog output signal Signal is
+    /// outside limits".
+    fn exec_setao(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        if let Some(opt) = optional.first() {
+            return Err(unknown_option("SetAO", "no optional arguments", opt));
+        }
+        let [signal, value] = positional.as_slice() else {
+            return Err(fatal("SetAO takes a signal and a value", span));
+        };
+        let (id, name) = self.signal_ref(signal, "SetAO", &[SignalKind::Ao])?;
+        let v = self.num_arg(value, "SetAO Value", frame, depth)?;
+        let (min, max) = self.io.sig(id).map_or((None, None), |s| (s.min, s.max));
+        if !v.is_finite() || min.is_some_and(|m| v < m) || max.is_some_and(|m| v > m) {
+            return Err(raise(Fault::AnalogLimit, span));
+        }
+        self.program_write(id, &name, v);
+        self.mark_now(span);
+        Ok(())
+    }
+
+    /// `SetGO [\SDelay] Signal Value | Dvalue` (Instr pp. 711-713): a group
+    /// output of n bits takes a whole number from 0 to 2^n - 1; any other
+    /// value is ERR_GO_LIM "The programmed Value or Dvalue argument ... is
+    /// outside limits".
+    fn exec_setgo(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        let [signal, value] = positional.as_slice() else {
+            return Err(fatal(
+                "SetGO takes a signal and a value, and the optional \\SDelay",
+                span,
+            ));
+        };
+        let mut delay = None;
+        for opt in &optional {
+            if opt.name.identity != "sdelay" {
+                return Err(unknown_option("SetGO", "only \\SDelay", opt));
+            }
+            delay = Some(self.sdelay(opt, "SetGO", frame, depth, span)?);
+        }
+        let (id, name) = self.signal_ref(signal, "SetGO", &[SignalKind::Go])?;
+        let v = self.num_arg(value, "SetGO Value", frame, depth)?;
+        let bits = self.io.sig(id).and_then(|s| s.bits);
+        if !group_holds(bits, v) {
+            return Err(raise(Fault::GroupLimit, span));
+        }
+        // ASSUMPTION: A-M4-a2a-1 - SetGO follows SetDO's rule for a delayed
+        // change that has not happened yet: a later SetGO of the same
+        // signal cancels it (the manual states the rule for SetDO only;
+        // docs/decisions.md, package M4-a2a).
+        self.cancel_delayed(id);
+        match delay {
+            Some(d) => {
+                self.delayed_write(id, &name, v, d);
+                self.record(
+                    LogKind::Io,
+                    format!(
+                        "SetGO {name} := {} in {d:.3} s (t={:.3} s)",
+                        fmt_num(v),
+                        self.clock
+                    ),
+                );
+            }
+            None => self.program_write(id, &name, v),
+        }
+        self.mark_now(span);
+        Ok(())
+    }
+
+    /// `ErrWrite [\W]|[\I] Header Reason [\RL2] [\RL3] [\RL4]` (Instr
+    /// pp. 208-209): "ErrWrite generates the program error no. 80001 for an
+    /// error, no. 80002 for a warning (\W), and no. 80003 for an
+    /// information message (\I)". The run logs the message and goes on.
+    fn exec_errwrite(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        let [header, reason] = positional.as_slice() else {
+            return Err(fatal(
+                "ErrWrite takes a header and a reason, and the optional \\W or \\I and \\RL2 to \
+                 \\RL4",
+                span,
+            ));
+        };
+        let mut number = 80001;
+        let mut extra = Vec::new();
+        for opt in &optional {
+            match opt.name.identity.as_str() {
+                "w" | "i" => {
+                    switch_only("ErrWrite", opt)?;
+                    if number != 80001 {
+                        return Err(fatal("ErrWrite takes \\W or \\I, not both", opt.span));
+                    }
+                    number = if opt.name.identity == "w" {
+                        80002
+                    } else {
+                        80003
+                    };
+                }
+                "rl2" | "rl3" | "rl4" => {
+                    let v = match &opt.value {
+                        OptValue::Expr(e) => self.eval(e, frame, depth)?,
+                        OptValue::Passed(v) => v.clone(),
+                        OptValue::Switch => continue,
+                    };
+                    extra.push(fmt_value(&v));
+                }
+                _ => {
+                    return Err(unknown_option(
+                        "ErrWrite",
+                        "\\W, \\I, \\RL2, \\RL3 and \\RL4",
+                        opt,
+                    ));
+                }
+            }
+        }
+        let header = fmt_value(&self.eval(header, frame, depth)?);
+        let reason = fmt_value(&self.eval(reason, frame, depth)?);
+        let mut line = format!("ErrWrite {number}: {header}: {reason}");
+        for text in extra {
+            line.push(' ');
+            line.push_str(&text);
+        }
+        self.record(LogKind::Print, line);
+        Ok(())
     }
 
     /// `BookErrNo ErrorName` (3HAC050917-001 rev AC p. 51): give the
@@ -787,7 +1258,33 @@ mod tests {
         assert_eq!(sys_proc("stop"), Some(SysProc::Stop));
         assert_eq!(sys_proc("resetretrycount"), Some(SysProc::ResetRetryCount));
         assert_eq!(sys_proc("bookerrno"), Some(SysProc::BookErrNo));
-        assert_eq!(sys_proc("setdo"), None);
+        assert_eq!(sys_proc("setdo"), Some(SysProc::SetDo));
+        assert_eq!(sys_proc("pulsedo"), Some(SysProc::PulseDo));
+        assert_eq!(sys_proc("setao"), Some(SysProc::SetAo));
+        assert_eq!(sys_proc("setgo"), Some(SysProc::SetGo));
+        assert_eq!(sys_proc("errwrite"), Some(SysProc::ErrWrite));
+        assert_eq!(sys_proc("break"), Some(SysProc::Break));
+        assert_eq!(sys_proc("waituntil"), None);
+    }
+
+    #[test]
+    fn signal_arguments_and_functions() {
+        assert!(is_signal_arg("setdo", ArgAt::Positional(0)));
+        assert!(is_signal_arg("dinput", ArgAt::Positional(0)));
+        assert!(!is_signal_arg("setdo", ArgAt::Positional(1)));
+        assert!(!is_signal_arg("tpwrite", ArgAt::Positional(0)));
+        assert!(is_signal_arg("", ArgAt::Named("timeoutsignal")));
+        assert!(!is_signal_arg("", ArgAt::Named("maxtime")));
+        assert_eq!(
+            signal_function("doutput"),
+            Some(("DOutput", &[SignalKind::Do][..]))
+        );
+        assert_eq!(signal_function("offs"), None);
+        assert_eq!(
+            wrong_signal_kind("Set/Reset", "diPart", SignalKind::Di, &[SignalKind::Do]),
+            "Set/Reset cannot use diPart: it is a digital input (signaldi), and a program \
+             cannot write an input; Set/Reset takes a digital output (signaldo)"
+        );
     }
 
     #[test]

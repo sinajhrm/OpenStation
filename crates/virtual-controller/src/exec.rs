@@ -95,10 +95,23 @@
 //! parameters are copy-in / copy-out; runtime
 //! faults without an `ERR_*` constant (unreachable targets, unsupported
 //! instructions, type errors) end the run; long-jump error recovery
-//! (`LONG_JMP_ALL_ERR`) is not supported; an unmet `WaitDI`/`WaitDO` is
-//! an error (scripted inputs come later); interrupts never fire.
-
-use std::collections::HashMap;
+//! (`LONG_JMP_ALL_ERR`) is not supported; interrupts never fire; the
+//! options of `WaitDI` / `WaitDO` (`\MaxTime` and the others) are noted
+//! and not applied yet.
+//!
+//! Simulated I/O ([`crate::io`], M4-a2a): a run starts from the signal
+//! list and the scripted inputs of [`ExecOptions::io`]. Signals are read
+//! in expressions (`IF di1 = 1`) and through `DInput` / `DOutput` /
+//! `AInput` / `AOutput` / `GInput` / `GOutput`; `Set`, `Reset`,
+//! `InvertDO`, `SetDO` (`\SDelay`, `\Sync`), `PulseDO` (`\High`,
+//! `\PLength`), `SetAO` and `SetGO` write outputs and refuse inputs. A
+//! wait, and the robot finishing a path, are blocked states of the
+//! routine activation (`machine.rs`): the clock moves from one event to
+//! the next, so scripted inputs, delayed outputs and pulse ends happen at
+//! their own times, also while the robot moves. A `WaitDI` / `WaitDO` ends
+//! at the time of the change it waits for; one that nothing can end is an
+//! honest "would wait forever" error, unless the automatic answer (A30) is
+//! on.
 
 use glam::DVec3;
 use kine::model::RobotModel;
@@ -114,7 +127,10 @@ use station_model::scene::Pose;
 
 use crate::execlog::{DEFAULT_MAX_EXEC_RECORDS, ExecLog, LogKind, LogRecord, micros_of};
 use crate::faults::Fault;
-use crate::machine::{Activation, Machine};
+use crate::io::{
+    Event, EventKind, IoSetup, IoSource, IoState, MAX_EVENTS_AT_ONE_INSTANT, SigId, SignalKind,
+};
+use crate::machine::{Activation, Blocked, Machine, WaitKind};
 use crate::motion_settings::{
     AccelError, MotionSettings, PathAccelRecord, SingMode, VelocityRecord,
 };
@@ -141,14 +157,11 @@ pub struct ExecOptions {
     pub base_pose: Pose,
     /// Joints at program start (rad).
     pub start_joints: [f64; 6],
-    /// Simulated cell inputs: when `Some(seconds)`, a `WaitDI`/`WaitDO`
-    /// whose signal does not have the awaited value completes after this
-    /// response time, and the simulator supplies the value (recorded in the
-    /// I/O trace as a simulated input). `None` keeps the strict behavior:
-    /// an unmet wait is an error.
-    // ASSUMPTION: A30 — a simulation convention, not controller behavior:
-    // the real cell's devices answer in their own time (docs/decisions.md).
-    pub simulated_input_s: Option<f64>,
+    /// The simulated I/O of the run: the signal list, the scripted inputs
+    /// and the automatic answer to waits ([`IoSetup::auto_answer_s`]).
+    /// The default has no list, no rules and no answer: every signal name
+    /// starts at 0, and a wait nothing can end is an error.
+    pub io: IoSetup,
     /// Set from another thread to stop the run: it ends at its next
     /// instruction with the error `stopped` (what ran so far is in the
     /// report). `None`: the run cannot be stopped from outside.
@@ -182,7 +195,7 @@ impl Default for ExecOptions {
             speed_override: 1.0,
             base_pose: Pose::IDENTITY,
             start_joints: [0.0; 6],
-            simulated_input_s: None,
+            io: IoSetup::default(),
             stop: None,
             progress_ms: None,
             max_retries: 4,
@@ -216,13 +229,17 @@ pub struct TcpSample {
 pub struct IoEvent {
     /// Virtual time (s).
     pub t: f64,
-    /// Signal name as written in the program.
+    /// Signal name as the instruction that set it wrote it (as the rule
+    /// or the signal list writes it, for a scripted input).
     pub name: String,
     /// Driven value (digital signals use 0/1).
     pub value: f64,
-    /// True when the simulator supplied this value to satisfy a wait
-    /// ([`ExecOptions::simulated_input_s`]); false for program outputs.
+    /// True when the simulated cell supplied this value: a scripted input
+    /// or the automatic answer to a wait ([`IoSource::is_simulated`]);
+    /// false for what the program set.
     pub simulated: bool,
+    /// Where the change came from.
+    pub source: IoSource,
 }
 
 /// When one instruction with a duration or an effect ran: motions, waits
@@ -511,6 +528,18 @@ pub(crate) fn fmt_num(n: f64) -> String {
     }
 }
 
+/// The error of a wait on signal `name` (now `cur`) for the value `want`
+/// that nothing in the run can end.
+pub(crate) fn wait_forever(name: &str, cur: f64, want: f64) -> String {
+    format!(
+        "signal {name} is {} and nothing in this run can make it {} — the program would wait \
+         forever (give it a scripted input in the I/O tab or with io.at or io.react, or turn on \
+         the automatic answer)",
+        fmt_num(cur),
+        fmt_num(want)
+    )
+}
+
 pub(crate) fn fmt_value(v: &Value) -> String {
     match v {
         Value::Num(n) => fmt_num(*n),
@@ -563,6 +592,10 @@ pub(crate) enum Step {
     Return(Option<Value>),
     Retry,
     TryNext,
+    /// The instruction waits: the activation is blocked on it, with its
+    /// program counter left on the instruction, until the wait is over
+    /// (boxed, so that every other step stays small).
+    Block(Box<Blocked>),
 }
 
 /// What the records of the execution log written now belong to: the
@@ -699,7 +732,7 @@ pub(crate) fn unknown_option(proc_name: &str, takes: &str, opt: &OptArg<'_>) -> 
 }
 
 /// A switch argument (`\On`, `\Wrist`) must come without a value.
-fn switch_only(proc_name: &str, opt: &OptArg<'_>) -> Result<(), Flow> {
+pub(crate) fn switch_only(proc_name: &str, opt: &OptArg<'_>) -> Result<(), Flow> {
     if matches!(opt.value, OptValue::Expr(_)) {
         return Err(fatal(
             format!("{proc_name} \\{} takes no value", opt.name.display),
@@ -764,10 +797,17 @@ pub(crate) struct Engine {
     pub(crate) robot: Arc<RobotModel>,
     pub(crate) opts: ExecOptions,
     pub(crate) module_data: Vec<Option<Value>>,
-    signals: HashMap<String, f64>,
+    /// The simulated I/O: signals, rules and the queue of events.
+    pub(crate) io: IoState,
+    /// Where the robot is at the end of the moves planned so far.
     pub(crate) joints: [f64; 6],
-    /// The interpreter's time (s): the end of everything planned so far.
+    /// The interpreter's time (s): the time the program is at. It moves
+    /// with the instructions that take time (waits, the robot finishing a
+    /// path) one event at a time (`machine.rs`).
     pub(crate) clock: f64,
+    /// The end of the moves planned so far (s): when the robot is still on
+    /// them, later than the clock.
+    pub(crate) motion_until: f64,
     /// Most recent handled error number (RAPID `ERRNO`, kernel §7.1).
     pub(crate) errno: Option<f64>,
     /// The report log. Written only through [`Engine::record`], which
@@ -834,9 +874,10 @@ impl Engine {
             robot,
             opts,
             module_data: Vec::new(),
-            signals: HashMap::new(),
+            io: IoState::default(),
             joints: start_joints,
             clock: 0.0,
+            motion_until: 0.0,
             errno: None,
             log: Vec::new(),
             exec_log,
@@ -869,7 +910,7 @@ impl Engine {
         self.pending.len() + self.pending_joints.len()
     }
 
-    fn warn_once(&mut self, note: &str) {
+    pub(crate) fn warn_once(&mut self, note: &str) {
         if !self.warned.iter().any(|w| w == note) {
             self.warned.push(note.to_owned());
             self.record(LogKind::Note, format!("note: {note}"));
@@ -880,10 +921,15 @@ impl Engine {
     /// execution log: at the interpreter's clock (or the time the record
     /// context names), for the routine and source range of the context.
     /// Every line of the report log goes through here.
+    ///
+    /// Without a time in the context a record is at the end of what is
+    /// planned: the clock, or, for the records an instruction writes after
+    /// it has played a path (a note about its own target), the end of that
+    /// path, which is where the instruction is done.
     pub(crate) fn record(&mut self, kind: LogKind, text: String) {
         let RecordAt { routine, span, t } = self.at;
         self.exec_log.push(LogRecord {
-            t_us: micros_of(t.unwrap_or(self.clock)),
+            t_us: micros_of(t.unwrap_or_else(|| self.planned_end())),
             kind,
             routine,
             span,
@@ -1036,12 +1082,13 @@ impl Engine {
                 Ok(Step::Next)
             }
             InstrKind::SetSignal { signal, value } => {
-                let name = signal_name(signal)?;
+                let (id, name) =
+                    self.signal_ref(signal, rapid_sys::SET_RESET, &[SignalKind::Do])?;
                 let v = match self.eval(value, frame, depth)? {
                     Value::Bool(b) => f64::from(u8::from(b)),
                     other => other.as_num().map_err(|e| fatal(e, value.span()))?,
                 };
-                self.drive_signal(&name, v);
+                self.program_write(id, &name, v);
                 self.marks.push(ExecMark {
                     t_start: self.clock,
                     t_end: self.clock,
@@ -1050,14 +1097,17 @@ impl Engine {
                 Ok(Step::Next)
             }
             InstrKind::InvertSignal { signal } => {
-                let name = signal_name(signal)?;
-                let cur = self
-                    .signals
-                    .get(&name.to_lowercase())
-                    .copied()
-                    .unwrap_or(0.0);
-                let v = if cur == 0.0 { 1.0 } else { 0.0 };
-                self.drive_signal(&name, v);
+                let (id, name) =
+                    self.signal_ref(signal, rapid_sys::INVERT_DO, &[SignalKind::Do])?;
+                let v = if self.io.value(id) == 0.0 { 1.0 } else { 0.0 };
+                self.program_write(id, &name, v);
+                // Like every other instruction that changes a signal, it
+                // marks when it did (it did not before M4-a2a).
+                self.marks.push(ExecMark {
+                    t_start: self.clock,
+                    t_end: self.clock,
+                    span,
+                });
                 Ok(Step::Next)
             }
             InstrKind::WaitSignal {
@@ -1065,7 +1115,14 @@ impl Engine {
                 expected,
                 extras,
             } => {
-                let name = signal_name(signal)?;
+                // The IR has one wait for both RAPID instructions (WaitDI
+                // on a signaldi, WaitDO on a signaldo), so either digital
+                // kind is accepted here.
+                let (id, name) = self.signal_ref(
+                    signal,
+                    rapid_sys::WAIT_DI_DO,
+                    &[SignalKind::Di, SignalKind::Do],
+                )?;
                 let want = match self.eval(expected, frame, depth)? {
                     Value::Bool(b) => f64::from(u8::from(b)),
                     other => other.as_num().map_err(|e| fatal(e, expected.span()))?,
@@ -1075,64 +1132,61 @@ impl Engine {
                         self.warn_once(&format!("wait option \\{} is ignored (v1)", name.display));
                     }
                 }
-                let cur = self
-                    .signals
-                    .get(&name.to_lowercase())
-                    .copied()
-                    .unwrap_or(0.0);
-                if (cur - want).abs() < 1e-9 {
-                    Ok(Step::Next)
-                } else if let Some(delay) = self.opts.simulated_input_s {
-                    // The simulated cell answers after its response time.
-                    let delay = if delay.is_finite() {
-                        delay.max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let t_start = self.clock;
-                    self.clock += delay;
-                    self.trajectory.push(TrajSample {
-                        t: self.clock,
-                        joints: self.joints,
-                    });
-                    self.signals.insert(name.to_lowercase(), want);
-                    self.io_trace.push(IoEvent {
-                        t: self.clock,
-                        name: name.clone(),
-                        value: want,
-                        simulated: true,
-                    });
-                    self.marks.push(ExecMark {
-                        t_start,
-                        t_end: self.clock,
-                        span,
-                    });
-                    self.warn_once(
-                        "waits on inputs are answered by the simulated cell after its \
-                         response time (A30)",
-                    );
-                    self.record(
-                        LogKind::Wait,
-                        format!(
-                            "WaitSignal {name} = {}: simulated input after {} s (t={:.3} s)",
-                            fmt_num(want),
-                            fmt_num(delay),
-                            self.clock
-                        ),
-                    );
-                    Ok(Step::Next)
-                } else {
-                    Err(fatal(
-                        format!(
-                            "signal {name} is {} and nothing in this run can make it {} — \
-                             the program would wait forever (scripted inputs land in a \
-                             later M4 step)",
-                            fmt_num(cur),
-                            fmt_num(want)
-                        ),
-                        span,
-                    ))
+                if (self.io.value(id) - want).abs() < 1e-9 {
+                    return Ok(Step::Next);
                 }
+                // The automatic answer (A30), for a signal no scripted
+                // input sets: the simulated cell gives the awaited value
+                // after its response time. A value a digital signal does
+                // not take (0 or 1, io::check_value) gets no answer: the
+                // simulated cell never writes a value its signal cannot
+                // hold.
+                let digital = want == 0.0 || want == 1.0;
+                let answer_after = match self.io.answer_s {
+                    Some(delay) if !self.io.sig(id).is_some_and(|s| s.rule_target) => {
+                        if digital {
+                            let delay = if delay.is_finite() {
+                                delay.max(0.0)
+                            } else {
+                                0.0
+                            };
+                            let token = self.io.token();
+                            if let Some(sig) = self.io.sig_mut(id) {
+                                sig.pending_answer = token;
+                            }
+                            self.io.schedule(
+                                self.clock + delay,
+                                EventKind::Answer {
+                                    sig: id,
+                                    value: want,
+                                    token,
+                                    name: name.clone(),
+                                },
+                            );
+                            Some(delay)
+                        } else {
+                            self.warn_once(&format!(
+                                "the wait on {name} for {} gets no simulated answer: a digital \
+                                 signal is 0 or 1",
+                                fmt_num(want)
+                            ));
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                Ok(Step::Block(Box::new(Blocked {
+                    kind: WaitKind::Signal {
+                        sig: id,
+                        want,
+                        name,
+                        answer_after,
+                    },
+                    since: self.clock,
+                    deadline: f64::INFINITY,
+                    span,
+                    due: false,
+                })))
             }
             InstrKind::WaitTime { seconds, extras } => {
                 for extra in extras {
@@ -1152,17 +1206,13 @@ impl Engine {
                     t_end: self.clock + s,
                     span,
                 });
-                self.clock += s;
-                let sample = TrajSample {
-                    t: self.clock,
-                    joints: self.joints,
-                };
-                self.trajectory.push(sample);
-                self.record(
-                    LogKind::Wait,
-                    format!("WaitTime {} s (t={:.3} s)", fmt_num(s), self.clock),
-                );
-                Ok(Step::Next)
+                Ok(Step::Block(Box::new(Blocked {
+                    kind: WaitKind::Time { seconds: s },
+                    since: self.clock,
+                    deadline: self.clock + s,
+                    span,
+                    due: false,
+                })))
             }
             InstrKind::RaiseError { code } => {
                 let errno = match code {
@@ -1386,7 +1436,7 @@ impl Engine {
 
     /// A required numeric argument of a system procedure; `what` names it
     /// in the error.
-    fn num_arg(
+    pub(crate) fn num_arg(
         &mut self,
         e: &ExprIr,
         what: &str,
@@ -1413,7 +1463,7 @@ impl Engine {
 
     /// The number an optional argument carries; `what` names it in the
     /// error (for example `AccSet \FinePointRamp`).
-    fn opt_num(
+    pub(crate) fn opt_num(
         &mut self,
         arg: &OptArg<'_>,
         what: &str,
@@ -2200,7 +2250,9 @@ impl Engine {
                 at_fault.span,
             )
         })?;
-        let start = self.clock;
+        // The chain starts where the robot is free: at the clock, or at
+        // the end of a path played before it in the same instruction.
+        let start = self.planned_end();
         for s in chain.samples.iter().skip(1) {
             self.trajectory.push(TrajSample {
                 t: start + s.t,
@@ -2216,7 +2268,9 @@ impl Engine {
         if let Some(last) = moves.last() {
             self.joints = last.leg.to;
         }
-        self.clock += chain.duration;
+        // The robot is on this chain until its end; the clock gets there
+        // through the activation's wait for the robot (`machine.rs`).
+        self.motion_until = start + chain.duration;
         let context = self.at;
         let mut prev_t = 0.0;
         for (i, q) in moves.iter().enumerate() {
@@ -2283,7 +2337,7 @@ impl Engine {
             let q = &moves[seg_idx.min(moves.len() - 1)];
             fatal(format!("{} {}: {e}", q.label, q.name), q.span)
         })?;
-        let start = self.clock;
+        let start = self.planned_end();
         for s in plan.samples.iter().skip(1) {
             self.trajectory.push(TrajSample {
                 t: start + s.t,
@@ -2299,7 +2353,7 @@ impl Engine {
         if let Some(last) = plan.samples.last() {
             self.joints = last.joints;
         }
-        self.clock += plan.duration;
+        self.motion_until = start + plan.duration;
         let context = self.at;
         let mut prev_t = 0.0;
         for (i, q) in moves.iter().enumerate() {
@@ -2475,18 +2529,433 @@ impl Engine {
         }
     }
 
-    fn drive_signal(&mut self, name: &str, v: f64) {
-        self.signals.insert(name.to_lowercase(), v);
+    // ---- Signals ---------------------------------------------------------
+
+    /// The end of the moves planned so far: where a new path starts.
+    pub(crate) fn planned_end(&self) -> f64 {
+        self.clock.max(self.motion_until)
+    }
+
+    /// The signal an I/O instruction names: a plain signal name of one of
+    /// the kinds `want` lists (a name outside the signal list has no kind
+    /// and is taken for any). `op` names the instruction in messages.
+    /// Returns the signal and its name as the instruction wrote it.
+    pub(crate) fn signal_ref(
+        &mut self,
+        expr: &ExprIr,
+        op: &str,
+        want: &[SignalKind],
+    ) -> Result<(SigId, String), Flow> {
+        let ExprIr::Load { place } = expr else {
+            return Err(fatal(
+                format!("{op}: the signal must be a signal name"),
+                expr.span(),
+            ));
+        };
+        let SlotRef::External(name) = &place.base else {
+            // The program's own data: a signal variable connected to a
+            // signal at run time (AliasIO).
+            return Err(fatal(rapid_sys::alias_signal_not_yet(op), expr.span()));
+        };
+        if !place.projections.is_empty() {
+            return Err(fatal(
+                format!(
+                    "{op}: signal {} has no components and is not an array",
+                    name.display
+                ),
+                place.span,
+            ));
+        }
+        let id = self.signal_named(name, place.span)?;
+        if let Some(kind) = self.io.sig(id).and_then(|s| s.kind)
+            && !want.contains(&kind)
+        {
+            return Err(fatal(
+                rapid_sys::wrong_signal_kind(op, &name.display, kind, want),
+                place.span,
+            ));
+        }
+        Ok((id, name.display.clone()))
+    }
+
+    /// The signal `name` stands for, by the run's rule for names outside
+    /// the signal list: refused, taken in with one note per name (the run
+    /// has a list), or taken in silently (it has none).
+    fn signal_named(&mut self, name: &Name, span: Span) -> Result<SigId, Flow> {
+        let id = match self.io.lookup(&name.identity) {
+            Some(id) => id,
+            None => self.io.resolve(&name.display),
+        };
+        let Some(sig) = self.io.sig(id) else {
+            return Err(fatal(
+                format!("internal: signal {} has no state", name.display),
+                span,
+            ));
+        };
+        if !sig.listed {
+            if self.io.refuse {
+                return Err(fatal(
+                    format!(
+                        "signal {} is not in the signal list (add it to the signals, or check \
+                         the spelling)",
+                        name.display
+                    ),
+                    span,
+                ));
+            }
+            if self.io.listed {
+                // ASSUMPTION: A-M4-U20 - a name the list does not have is
+                // taken as a digital signal starting at 0, so that a backup
+                // whose EIO.cfg was read only in part keeps running
+                // (docs/decisions.md, package M4-a2a).
+                let note = format!(
+                    "signal {} is not in the signal list: taken as a digital signal starting \
+                     at 0",
+                    sig.name
+                );
+                self.warn_once(&note);
+            }
+        }
+        Ok(id)
+    }
+
+    /// A number or a boolean (TRUE is 1) for a signal value; `what` names
+    /// it in the error.
+    pub(crate) fn signal_value(
+        &mut self,
+        e: &ExprIr,
+        what: &str,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Result<f64, Flow> {
+        match self.eval(e, frame, depth)? {
+            Value::Bool(b) => Ok(f64::from(u8::from(b))),
+            other => {
+                let v = other
+                    .as_num()
+                    .map_err(|err| fatal(format!("{what}: {err}"), e.span()))?;
+                if v.is_finite() {
+                    Ok(v)
+                } else {
+                    Err(fatal(format!("{what} is not a number"), e.span()))
+                }
+            }
+        }
+    }
+
+    /// An instruction of the program sets signal `id` (`name` as it writes
+    /// it) to `v`, now. Every such write is in the trace and the log, also
+    /// one that leaves the value as it was (as before signals had a
+    /// list); the scripted inputs that watch the signal answer a change
+    /// only.
+    pub(crate) fn program_write(&mut self, id: SigId, name: &str, v: f64) {
+        // ASSUMPTION: A-M4-U5 - a write cancels the end of a pulse still
+        // running on the signal. A-M4-U6 - it does not cancel a delayed
+        // SetDO change: the manual names only "a new SetDO" for that
+        // (docs/decisions.md, package M4-a2a).
+        if let Some(sig) = self.io.sig_mut(id) {
+            sig.pending_pulse = 0;
+        }
+        let changed = self.io.set(id, v, IoSource::Program);
         self.io_trace.push(IoEvent {
             t: self.clock,
             name: name.to_owned(),
             value: v,
             simulated: false,
+            source: IoSource::Program,
         });
         self.record(
             LogKind::Io,
             format!("Set {name} := {} (t={:.3} s)", fmt_num(v), self.clock),
         );
+        if changed {
+            self.react(id, v);
+        }
+    }
+
+    /// An instruction sets `id` to `v` `delay` seconds from now, and the
+    /// program goes on. A later delayed change of the same signal replaces
+    /// this one.
+    pub(crate) fn delayed_write(&mut self, id: SigId, name: &str, v: f64, delay: f64) {
+        let token = self.io.token();
+        if let Some(sig) = self.io.sig_mut(id) {
+            sig.pending_delay = token;
+        }
+        self.io.schedule(
+            self.clock + delay,
+            EventKind::DelayedSet {
+                sig: id,
+                value: v,
+                token,
+                name: name.to_owned(),
+            },
+        );
+    }
+
+    /// Drop the delayed change still to come on `id`, if there is one.
+    pub(crate) fn cancel_delayed(&mut self, id: SigId) {
+        if let Some(sig) = self.io.sig_mut(id) {
+            sig.pending_delay = 0;
+        }
+    }
+
+    /// A pulse of `length` seconds on `id`: the signal is 1 from now and
+    /// back to 0 at the end (a pulse already running ends at the new end
+    /// instead). Returns whether the signal rose now.
+    pub(crate) fn pulse(&mut self, id: SigId, name: &str, length: f64) -> bool {
+        let token = self.io.token();
+        if let Some(sig) = self.io.sig_mut(id) {
+            sig.pending_pulse = token;
+        }
+        let rose = self.io.value(id) != 1.0;
+        if rose {
+            self.io.set(id, 1.0, IoSource::Pulse);
+            self.io_trace.push(IoEvent {
+                t: self.clock,
+                name: name.to_owned(),
+                value: 1.0,
+                simulated: false,
+                source: IoSource::Pulse,
+            });
+            self.record(
+                LogKind::Io,
+                format!(
+                    "Set {name} := 1 (pulse of {} s, t={:.3} s)",
+                    fmt_num(length),
+                    self.clock
+                ),
+            );
+            self.react(id, 1.0);
+        }
+        self.io.schedule(
+            self.clock + length,
+            EventKind::PulseEnd {
+                sig: id,
+                value: 0.0,
+                token,
+                name: name.to_owned(),
+            },
+        );
+        rose
+    }
+
+    /// Signal `id` has changed to `v` now: queue the scripted inputs that
+    /// answer the change.
+    fn react(&mut self, id: SigId, v: f64) {
+        for (after, target, value, rule) in self.io.rules_for(id, v) {
+            self.io.schedule(
+                self.clock + after,
+                EventKind::Input {
+                    sig: target,
+                    value,
+                    rule,
+                },
+            );
+        }
+    }
+
+    /// A change that no instruction makes now (an event): traced and
+    /// logged only when the value really changes. `text` is the log line
+    /// (none for the automatic answer, whose wait writes the line).
+    fn event_change(
+        &mut self,
+        id: SigId,
+        name: &str,
+        v: f64,
+        source: IoSource,
+        text: Option<String>,
+    ) {
+        if !self.io.set(id, v, source) {
+            return;
+        }
+        self.io_trace.push(IoEvent {
+            t: self.clock,
+            name: name.to_owned(),
+            value: v,
+            simulated: source.is_simulated(),
+            source,
+        });
+        if let Some(text) = text {
+            self.record(LogKind::Io, text);
+        }
+        self.react(id, v);
+    }
+
+    /// Apply one event of the queue, at the clock (its records are at the
+    /// clock too, also while the robot is still on a path).
+    pub(crate) fn apply_event(&mut self, event: Event) -> Result<(), Flow> {
+        let context = self.at;
+        self.at.t = Some(self.clock);
+        let applied = self.apply_event_now(event);
+        self.at = context;
+        applied
+    }
+
+    fn apply_event_now(&mut self, event: Event) -> Result<(), Flow> {
+        if self.io.count_at(event.t) > MAX_EVENTS_AT_ONE_INSTANT {
+            return Err(fatal(
+                format!(
+                    "scripted inputs loop at t={:.3} s: more than {MAX_EVENTS_AT_ONE_INSTANT} \
+                     signal changes at one instant (do two scripted inputs answer each other \
+                     without a delay?)",
+                    event.t
+                ),
+                self.at.span,
+            ));
+        }
+        let t = self.clock;
+        match event.kind {
+            EventKind::Input { sig, value, rule } => {
+                let name = self
+                    .io
+                    .sig(sig)
+                    .map_or_else(String::new, |s| s.name.clone());
+                let text = format!(
+                    "Input {name} := {} (rule {rule}, t={t:.3} s)",
+                    fmt_num(value)
+                );
+                self.event_change(sig, &name, value, IoSource::Rule(rule), Some(text));
+            }
+            EventKind::Answer {
+                sig,
+                value,
+                token,
+                name,
+            } => {
+                // Only the answer of the wait still waiting: a wait that a
+                // delayed change, a pulse end or a scripted input ended
+                // has cleared its token, and its answer does nothing.
+                if let Some(s) = self.io.sig_mut(sig)
+                    && s.pending_answer == token
+                {
+                    s.pending_answer = 0;
+                    self.event_change(sig, &name, value, IoSource::Answer, None);
+                }
+            }
+            EventKind::DelayedSet {
+                sig,
+                value,
+                token,
+                name,
+            } => {
+                if self.io.sig(sig).is_some_and(|s| s.pending_delay == token) {
+                    self.cancel_delayed(sig);
+                    let text = format!("Set {name} := {} (delayed, t={t:.3} s)", fmt_num(value));
+                    self.event_change(sig, &name, value, IoSource::Delayed, Some(text));
+                }
+            }
+            EventKind::PulseEnd {
+                sig,
+                value,
+                token,
+                name,
+            } => {
+                if let Some(s) = self.io.sig_mut(sig)
+                    && s.pending_pulse == token
+                {
+                    s.pending_pulse = 0;
+                    let text = format!("Set {name} := {} (pulse end, t={t:.3} s)", fmt_num(value));
+                    self.event_change(sig, &name, value, IoSource::Pulse, Some(text));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A timed wait is over: the hold sample and the log line.
+    pub(crate) fn end_wait_time(&mut self, seconds: f64) {
+        self.trajectory.push(TrajSample {
+            t: self.clock,
+            joints: self.joints,
+        });
+        self.record(
+            LogKind::Wait,
+            format!("WaitTime {} s (t={:.3} s)", fmt_num(seconds), self.clock),
+        );
+    }
+
+    /// A wait on a signal that began at `since` is over (the signal has the
+    /// awaited value): the hold sample, the mark and the log line, which
+    /// says whether the automatic answer gave the value (A30).
+    pub(crate) fn end_wait_signal(
+        &mut self,
+        sig: SigId,
+        want: f64,
+        name: &str,
+        answer_after: Option<f64>,
+        since: f64,
+        span: Span,
+    ) {
+        self.trajectory.push(TrajSample {
+            t: self.clock,
+            joints: self.joints,
+        });
+        self.marks.push(ExecMark {
+            t_start: since,
+            t_end: self.clock,
+            span,
+        });
+        // The wait is over, whatever ended it: its automatic answer, if it
+        // has not come yet, never comes. An answer happens only while its
+        // wait waits, so a last change by an answer is this wait's.
+        let answered = match self.io.sig_mut(sig) {
+            Some(s) => {
+                s.pending_answer = 0;
+                s.last_source == Some(IoSource::Answer)
+            }
+            None => false,
+        };
+        match answer_after {
+            Some(delay) if answered => {
+                self.warn_once(
+                    "waits on inputs are answered by the simulated cell after its response \
+                     time (A30)",
+                );
+                self.record(
+                    LogKind::Wait,
+                    format!(
+                        "WaitSignal {name} = {}: simulated input after {} s (t={:.3} s)",
+                        fmt_num(want),
+                        fmt_num(delay),
+                        self.clock
+                    ),
+                );
+            }
+            _ => self.record(
+                LogKind::Wait,
+                format!(
+                    "WaitSignal {name} = {}: {:.3} s (t={:.3} s)",
+                    fmt_num(want),
+                    self.clock - since,
+                    self.clock
+                ),
+            ),
+        }
+    }
+
+    /// A note for every listed signal whose name is also predefined data:
+    /// in an expression that name reads the data, "if other data with the
+    /// same name is defined then these signals cannot be used"
+    /// (3HAC050917-001 rev AC p. 1759).
+    pub(crate) fn note_signal_names(&mut self) {
+        let clashes: Vec<String> = self
+            .io
+            .sigs
+            .iter()
+            .filter(|s| {
+                let identity = s.name.to_lowercase();
+                s.listed
+                    && (sysdata::lookup(&identity).is_some()
+                        || rapid_sys::predefined(&identity).is_some())
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        for name in clashes {
+            self.warn_once(&format!(
+                "signal {name} has the name of predefined data: in an expression the name reads \
+                 the predefined data, not the signal"
+            ));
+        }
     }
 
     // ---- Places ----------------------------------------------------------
@@ -2631,7 +3100,11 @@ impl Engine {
     ) -> Result<Value, Flow> {
         // Externals resolve against predefined system data, in this order:
         // ERRNO, LONG_JMP_ALL_ERR (not supported), the motion data of
-        // `sysdata`, then the error and dionum constants of `rapid_sys`.
+        // `sysdata`, the error and dionum constants of `rapid_sys`, then
+        // the run's signals (predefined data wins: "if other data with the
+        // same name is defined then these signals cannot be used",
+        // 3HAC050917-001 rev AC p. 1759). Any other name is unknown, so a
+        // misspelt variable never reads as a signal at 0.
         if let SlotRef::External(name) = &place.base {
             // ERRNO: the most recent error number (kernel §7.1).
             if name.identity == "errno" {
@@ -2663,6 +3136,21 @@ impl Engine {
                     ));
                 }
                 (v, type_name)
+            } else if self.io.lookup(&name.identity).is_some() {
+                // A signal in value context: its current value (p. 1759,
+                // "the possibility to retrieve the value directly in the
+                // program, if used in value context").
+                let id = self.signal_named(name, place.span)?;
+                if !place.projections.is_empty() {
+                    return Err(fatal(
+                        format!(
+                            "signal {} has no components and is not an array",
+                            name.display
+                        ),
+                        place.span,
+                    ));
+                }
+                return Ok(Value::Num(self.io.value(id)));
             } else {
                 return Err(fatal(
                     format!(
@@ -3272,10 +3760,20 @@ impl Engine {
                     frame.params.get(*i).is_some_and(Option::is_some),
                 ))
             }
-            other => Err(fatal(
-                format!("function '{other}' is not available in the virtual controller yet"),
-                span,
-            )),
+            other => {
+                // The functions that read a signal's current value.
+                if let Some((label, kinds)) = rapid_sys::signal_function(other) {
+                    let [e] = positional.as_slice() else {
+                        return Err(fatal(format!("{label} takes one signal"), span));
+                    };
+                    let (id, _) = self.signal_ref(e, label, kinds)?;
+                    return Ok(Value::Num(self.io.value(id)));
+                }
+                Err(fatal(
+                    format!("function '{other}' is not available in the virtual controller yet"),
+                    span,
+                ))
+            }
         }
     }
 }
@@ -3291,20 +3789,6 @@ fn orient_value(q: glam::DQuat) -> Value {
         Value::Num(q.y),
         Value::Num(q.z),
     ])
-}
-
-/// The signal name an I/O instruction refers to (a plain external load).
-fn signal_name(expr: &ExprIr) -> Result<String, Flow> {
-    if let ExprIr::Load { place } = expr
-        && place.projections.is_empty()
-        && let SlotRef::External(name) = &place.base
-    {
-        return Ok(name.display.clone());
-    }
-    Err(fatal(
-        "the signal must be a configured signal name",
-        expr.span(),
-    ))
 }
 
 /// A display name for a motion target expression.
@@ -3962,7 +4446,10 @@ mod tests {
             )],
         );
         let opts = ExecOptions {
-            simulated_input_s: Some(0.4),
+            io: IoSetup {
+                auto_answer_s: Some(0.4),
+                ..IoSetup::default()
+            },
             ..ExecOptions::default()
         };
         let report = execute(&m, &irb4600_40_255(), &opts);

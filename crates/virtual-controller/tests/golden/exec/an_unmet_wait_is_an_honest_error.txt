@@ -1,5 +1,5 @@
 == run 1 ==
-error: signal di_part_ready is 0 and nothing in this run can make it 1 — the program would wait forever (scripted inputs land in a later M4 step) (at 0..0)
+error: signal di_part_ready is 0 and nothing in this run can make it 1 — the program would wait forever (give it a scripted input in the I/O tab or with io.at or io.react, or turn on the automatic answer) (at 0..0)
 cycle_time_s: 0.0
 final_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 instructions: 1
@@ -16,4 +16,4 @@ closest: 0
 io_trace: 0
 log: 2
   program started: main
-  error: signal di_part_ready is 0 and nothing in this run can make it 1 — the program would wait forever (scripted inputs land in a later M4 step)
+  error: signal di_part_ready is 0 and nothing in this run can make it 1 — the program would wait forever (give it a scripted input in the I/O tab or with io.at or io.react, or turn on the automatic answer)

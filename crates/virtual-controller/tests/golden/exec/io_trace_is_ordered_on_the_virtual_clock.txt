@@ -11,9 +11,10 @@ tcp_trace: 1 samples, fingerprint 72eb3902a67c9532
   lowest: [1580.0, 0.0, 1765.0]
   highest: [1580.0, 0.0, 1765.0]
   travel: [0.0, 0.0, 0.0]
-marks: 2
+marks: 3
   0.0 to 0.0 (at 0..0)
   0.0 to 0.5 (at 0..0)
+  0.5 to 0.5 (at 0..0)
 closest: 0
 io_trace: 2
   0.0 do_weld = 1.0 (program)

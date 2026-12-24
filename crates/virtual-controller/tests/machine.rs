@@ -837,9 +837,12 @@ fn a_wait_longer_than_the_observer_can_count_does_not_hold_the_run() {
         assert_eq!(*machine.state(), MachineState::Running, "at {t_us} µs");
         assert_eq!(machine.now_us(), t_us);
         assert_eq!(machine.instructions(), 1);
+        // The wait writes its line when it is over (M4-a2a: a wait is a
+        // state of the run, and nothing the observer sees lies in its
+        // future); before that the log ends with the start.
         assert_eq!(
             machine.log().last().map(String::as_str),
-            Some(wait_line),
+            Some("program started: main"),
             "at {t_us} µs"
         );
     }
@@ -872,8 +875,9 @@ fn motion_marks_hold_the_moves_alone() {
     let mut machine = machine_for(&waits.module, &robot, &waits.opts);
     assert!(machine.motion_marks().is_empty());
     machine.advance_to_end();
-    // Thirteen marks (moves, waits, signals); six of them are moves.
-    assert_eq!(machine.marks().len(), 13);
+    // Sixteen marks (moves, waits, signals: the three InvertDO of the loop
+    // mark too since M4-a2a); six of them are moves.
+    assert_eq!(machine.marks().len(), 16);
     let moves = machine.motion_marks();
     assert_eq!(moves.len(), 6);
     let move_spans: Vec<Span> = moves.iter().map(|m| m.span).collect();

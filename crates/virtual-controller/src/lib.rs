@@ -28,8 +28,8 @@
 //! [`sysdata`]. Honest v1 boundaries (logged or hard errors, never silent)
 //! are listed in the module comment of [`exec`]: among them, a zone between
 //! a joint move and a linear or circular move runs as a stop point (what is
-//! left of A18), and stationary tools, scripted inputs and interrupts are
-//! "not yet" errors.
+//! left of A18), and stationary tools and interrupts are "not yet"
+//! errors.
 //!
 //! Resumable machine (M4-c2): a run is a [`machine::Machine`], which keeps
 //! the routine activations on an explicit stack and runs one instruction
@@ -58,11 +58,28 @@
 //! `TPWrite` and `Stop` are spelled in one file, `rapid_sys.rs` (decision
 //! of record D3). The run allows [`exec::ExecOptions::max_retries`] RETRYs
 //! (4 by default) before `ERR_EXCRTYMAX`.
+//!
+//! Simulated I/O (M4-a2a): [`exec::ExecOptions::io`] is the cell around
+//! the robot, an [`io::IoSetup`]: a typed signal list (digital, analog and
+//! group inputs and outputs with start values, analog limits and group
+//! widths), scripted inputs (at a time, or a delay after a signal changes,
+//! with an occurrence filter), what a name outside the list means, and the
+//! automatic answer to waits (A30). Programs read signals in expressions
+//! and through `DInput` / `DOutput` / `AInput` / `AOutput` / `GInput` /
+//! `GOutput`, and write outputs with `Set`, `Reset`, `InvertDO`, `SetDO`,
+//! `PulseDO`, `SetAO` and `SetGO`; `ErrWrite` and `Break` are logged. A
+//! wait and the robot finishing a path are blocked states of the routine
+//! activation, and the clock moves from one event to the next
+//! ([`machine`]), so inputs, delayed outputs and pulse ends happen at
+//! their own times, also while the robot moves. Every change is in the
+//! I/O trace with its source ([`io::IoSource`]). The options of the waits
+//! (`\MaxTime` and the others) and `WaitUntil` come next (M4-a2b).
 
 pub mod exec;
 pub mod execlog;
 pub mod faults;
 pub mod inspect;
+pub mod io;
 pub mod machine;
 pub mod motion_settings;
 mod rapid_sys;

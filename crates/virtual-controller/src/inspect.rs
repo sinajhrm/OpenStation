@@ -14,11 +14,13 @@
 
 use kine::model::RobotModel;
 use program_ir::ir::{
-    Callee, ExprIr, InstrKind, ModuleIr, MotionKind, Name, RoutineKindIr, SlotRef, Span, Storage,
-    TypeRef,
+    ArgIr, Callee, ExprIr, InstrKind, ModuleIr, MotionKind, Name, RoutineKindIr, SlotRef, Span,
+    Storage, TypeRef,
 };
 
 use crate::exec;
+use crate::io::{ArgAt, plain_external};
+use crate::rapid_sys;
 use crate::value::Value;
 
 /// One module-level data declaration with its start value.
@@ -91,6 +93,10 @@ pub enum Step {
         name: String,
         /// The routine it resolves to inside the module, when it does.
         routine: Option<usize>,
+        /// The signal it takes, for a system procedure whose first
+        /// argument is a signal (`SetDO`, `PulseDO`, `SetAO`, `SetGO`,
+        /// `ISignalDI`, `ISignalDO`), when that argument is a plain name.
+        signal: Option<String>,
         /// Source range of the instruction.
         span: Span,
     },
@@ -256,6 +262,19 @@ fn literal_num(expr: &ExprIr) -> Option<f64> {
     }
 }
 
+/// The signal a call to the system procedure `identity` takes as its first
+/// positional argument, when it takes one there and it is a plain name.
+fn call_signal(identity: &str, args: &[ArgIr]) -> Option<String> {
+    if !rapid_sys::is_signal_arg(identity, ArgAt::Positional(0)) {
+        return None;
+    }
+    let first = args.iter().find_map(|a| match a {
+        ArgIr::Positional(e) => Some(e),
+        _ => None,
+    })?;
+    plain_external(first).map(|n| n.display.clone())
+}
+
 /// Outline `module`. `robot` is only needed to evaluate initializers that
 /// call kinematic functions; plain literal data never touches it.
 #[must_use]
@@ -307,20 +326,26 @@ pub fn outline(module: &ModuleIr, robot: &RobotModel) -> ProgramOutline {
                             span,
                         })));
                     }
-                    InstrKind::CallProcedure { callee, .. } => {
-                        let (name, routine) = match callee {
+                    InstrKind::CallProcedure { callee, args } => {
+                        let (name, routine, signal) = match callee {
                             Callee::Routine(i) => (
                                 module
                                     .routines
                                     .get(*i)
                                     .map_or_else(String::new, |r| r.name.display.clone()),
                                 Some(*i),
+                                None,
                             ),
-                            Callee::External(name) => (name.display.clone(), None),
+                            Callee::External(name) => (
+                                name.display.clone(),
+                                None,
+                                call_signal(&name.identity, args),
+                            ),
                         };
                         steps.push(Step::Call {
                             name,
                             routine,
+                            signal,
                             span,
                         });
                     }
@@ -664,6 +689,7 @@ mod tests {
             Step::Call {
                 name: "Helper".to_owned(),
                 routine: Some(1),
+                signal: None,
                 span: Span::new(300, 307),
             }
         );
@@ -672,6 +698,7 @@ mod tests {
             Step::Call {
                 name: "TPErase".to_owned(),
                 routine: None,
+                signal: None,
                 span: Span::new(310, 318),
             }
         );
@@ -709,5 +736,68 @@ mod tests {
         assert!(!by_name("Shift").runnable, "a required parameter");
         assert!(by_name("Park").runnable, "only an optional parameter");
         assert!(!by_name("Twice").runnable, "a function");
+    }
+
+    #[test]
+    fn calls_of_signal_procedures_name_their_signal() {
+        let call = |name: &str, args: Vec<ArgIr>, at: usize| {
+            instr(
+                InstrKind::CallProcedure {
+                    callee: Callee::External(nm(name)),
+                    args,
+                },
+                Span::new(at, at + 5),
+            )
+        };
+        let main = routine(
+            "main",
+            RoutineKindIr::Procedure,
+            Vec::new(),
+            vec![
+                // SetDO \SDelay:=0.5, doLamp, 1;
+                call(
+                    "SetDO",
+                    vec![
+                        ArgIr::Named {
+                            name: nm("SDelay"),
+                            value: Some(lit(0.5)),
+                            span: Span::new(0, 0),
+                        },
+                        ArgIr::Positional(ext("doLamp")),
+                        ArgIr::Positional(lit(1.0)),
+                    ],
+                    10,
+                ),
+                // PulseDO \High, doHorn;
+                call(
+                    "PulseDO",
+                    vec![
+                        ArgIr::Named {
+                            name: nm("High"),
+                            value: None,
+                            span: Span::new(0, 0),
+                        },
+                        ArgIr::Positional(ext("doHorn")),
+                    ],
+                    20,
+                ),
+                // TPWrite takes text, not a signal.
+                call("TPWrite", vec![ArgIr::Positional(ext("msg"))], 30),
+            ],
+        );
+        let module = ModuleIr {
+            routines: vec![main],
+            ..sample()
+        };
+        let out = outline(&module, &RobotModel::irb4600_40_255());
+        let signals: Vec<Option<&str>> = out.routines[0]
+            .steps
+            .iter()
+            .map(|s| match s {
+                Step::Call { signal, .. } => signal.as_deref(),
+                _ => panic!("only calls here: {s:?}"),
+            })
+            .collect();
+        assert_eq!(signals, [Some("doLamp"), Some("doHorn"), None]);
     }
 }

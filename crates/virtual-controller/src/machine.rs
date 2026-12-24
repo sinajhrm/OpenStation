@@ -7,22 +7,32 @@
 //!
 //! # Two clocks
 //!
-//! The interpreter's clock ([`Machine::clock_s`]) is the end of everything
-//! planned so far: a move that is played advances it by the move's
-//! duration at once. The observer's clock ([`Machine::now_us`], integer
-//! microseconds) is the time a viewer has reached. An instruction runs
-//! only when the interpreter's clock is not ahead of the observer's, so
-//! logic waits until the robot has finished the moves planned before it,
-//! and runs ahead of the robot only where moves wait in the look-ahead
-//! queue. What a run does depends only on what was executed and planned,
-//! never on how the observer's time was cut into steps: any sequence of
-//! [`Machine::advance_to_us`] calls gives the report of
-//! [`Machine::advance_to_end`].
+//! The interpreter's clock is the time the program is at;
+//! [`Machine::clock_s`] is the end of everything planned so far (the moves
+//! played, a timed wait that has begun). The observer's clock
+//! ([`Machine::now_us`], integer microseconds) is the time a viewer has
+//! reached. Time passes for the program only while it waits: a wait
+//! (`WaitTime`, a wait on a signal) and the robot finishing a path it was
+//! sent on are blocked states of the activation that waits
+//! ([`WaitKind`]), and the time step moves the interpreter's clock from
+//! one instant to the next (the next event of the simulated I/O, or the
+//! end of the wait, whichever is first), applying the events of each
+//! instant (scripted inputs, delayed outputs, pulse ends, automatic
+//! answers; [`crate::io`]). It takes an instant only when the observer
+//! has got there, so logic waits until the robot has finished the moves
+//! planned before it, runs ahead of the robot only where moves wait in the
+//! look-ahead queue, and inputs that come while the robot moves are
+//! applied at their own times. With no event the clock gets to the very
+//! value it had when a played path or a wait moved it at once (the golden
+//! files of `tests/golden` pin that). What a run does depends only on what
+//! was executed and planned, never on how the observer's time was cut into
+//! steps: any sequence of [`Machine::advance_to_us`] calls gives the
+//! report of [`Machine::advance_to_end`].
 //!
 //! An instruction that plays the motion queue before it runs (a signal
 //! after a chain of zoned moves) does so as a step of its own: the queue
-//! is planned, the interpreter's clock moves to the end of the chain, and
-//! the instruction itself runs when the observer gets there.
+//! is planned, the activation waits for the robot, and the instruction
+//! itself runs when the robot (and the observer) gets there.
 //!
 //! # The stack
 //!
@@ -35,7 +45,9 @@
 //!
 //! A function called inside an expression is the exception: it runs to
 //! its return inside the instruction that holds the expression, on a
-//! stack of its own, and nothing can look at the run in between. Each
+//! stack of its own, and nothing can look at the run in between (its waits
+//! and paths take their time step by step without an observer, the events
+//! on the way applied in order). Each
 //! such call nests the interpreter once more on the thread's own stack: a
 //! function that calls itself down to the call depth limit of 128 needs
 //! about 340 KiB of it in an optimized build and about 2.2 MiB in a debug
@@ -63,16 +75,67 @@ use program_ir::ir::{
 };
 
 use crate::exec::{
-    Engine, ExecMark, ExecOptions, Flow, Frame, IoEvent, RecordAt, RunError, RunReport, Step,
-    TrajSample, WriteBack, fatal, flushes_first, is_compound_head, raise,
+    Engine, ExecMark, ExecOptions, Flow, Frame, IoEvent, RecordAt, RunError, RunReport, STOPPED,
+    Step, TrajSample, WriteBack, fatal, flushes_first, is_compound_head, raise, wait_forever,
 };
 use crate::execlog::{ExecLog, LogKind};
 use crate::faults::Fault;
+use crate::io::{IoState, SigId, signal_names};
 use crate::rapid_sys;
 use crate::value::Value;
+use std::sync::atomic::Ordering;
 
 /// How deep calls may nest before the run stops.
 const MAX_CALL_DEPTH: usize = 128;
+
+/// What a blocked activation waits for.
+#[derive(Clone, Debug)]
+pub(crate) enum WaitKind {
+    /// The robot finishing the path played for this activation (its
+    /// instruction asked for the motion queue to be played, or was a move
+    /// to a stop point).
+    Motion,
+    /// A timed wait of `seconds`.
+    Time { seconds: f64 },
+    /// A wait until signal `sig` has the value `want`; `name` as the
+    /// instruction wrote it; `answer_after`: the time of the automatic
+    /// answer, when one was queued for it (A30).
+    Signal {
+        sig: SigId,
+        want: f64,
+        name: String,
+        answer_after: Option<f64>,
+    },
+}
+
+/// An activation that waits. While it does, its program counter stays on
+/// the instruction that waits (or, for the robot, on the instruction
+/// after the move or the one that asked for the queue to be played), and
+/// only the time step (`Engine::take_instant`) moves the clock.
+#[derive(Clone, Debug)]
+pub(crate) struct Blocked {
+    pub(crate) kind: WaitKind,
+    /// The clock when the wait began (s).
+    pub(crate) since: f64,
+    /// When the wait is over at the latest (s); infinite when only an
+    /// event can end it.
+    pub(crate) deadline: f64,
+    /// The instruction that waits.
+    pub(crate) span: Span,
+    /// The wait is over: the next step of the activation finishes it.
+    pub(crate) due: bool,
+}
+
+/// What a stack (or a run that has ended while the robot still moves)
+/// needs next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Poll {
+    /// A step: an instruction, or the end of a wait that is over.
+    Run,
+    /// Time: nothing happens before this instant (s), the next event or
+    /// the end of a wait.
+    Instant(f64),
+}
 
 /// One routine invocation on a stack.
 pub(crate) struct Activation {
@@ -107,6 +170,9 @@ pub(crate) struct Activation {
     depth: usize,
     /// What its return completes.
     on_return: OnReturn,
+    /// What the activation waits for, while it waits (boxed: waits are
+    /// rare next to instructions, and an activation stays small).
+    pub(crate) blocked: Option<Box<Blocked>>,
 }
 
 /// What the return of an activation completes.
@@ -172,6 +238,22 @@ impl Engine {
         module: &ModuleIr,
         stack: &mut Vec<Activation>,
     ) -> Result<(), Flow> {
+        // The simulated I/O: the setup is checked, and every name the
+        // program uses as a signal is known before the first instruction
+        // (a signal may be read before anything writes it).
+        // ASSUMPTION: A-M4-U13 - every run starts from the start values of
+        // the setup; a controller keeps outputs from one cycle to the next
+        // (docs/decisions.md, package M4-a2a).
+        if let Err(why) = self.opts.io.validate() {
+            return Err(fatal(
+                format!("the I/O setup cannot be used: {why}"),
+                module.span,
+            ));
+        }
+        self.io = IoState::new(
+            &self.opts.io,
+            &signal_names(module, rapid_sys::is_signal_arg),
+        );
         // Initialize module data in declaration order.
         self.module_data = vec![None; module.data.len()];
         for i in 0..module.data.len() {
@@ -223,6 +305,7 @@ impl Engine {
             LogKind::Start,
             format!("program started: {}", routine.name.display),
         );
+        self.note_signal_names();
         // The motion settings are at their defaults when "starting program
         // execution from the beginning" (3HAC050917-001 rev AC, AccSet
         // p. 28; the same list for SingArea, p. 734).
@@ -296,6 +379,7 @@ impl Engine {
             flushed: false,
             depth,
             on_return,
+            blocked: None,
         })
     }
 
@@ -334,8 +418,185 @@ impl Engine {
         stack.clear();
         self.spare_stacks.push(stack);
         let (value, final_params) = ran?;
+        // Nothing can pause inside the function (S10): a path it played
+        // last is finished before its value is used.
+        self.settle_motion()?;
         self.write_back(&writebacks, &final_params, caller, span)?;
         Ok(value)
+    }
+
+    /// Apply every queued event that is due at the clock, in order of time
+    /// and then of scheduling. An event can queue more at the same instant
+    /// (a scripted input that answers a change without delay); they are
+    /// applied too.
+    ///
+    /// No event past the run's time limit is applied: once a wait or a
+    /// move has taken the clock past the limit, the run ends at the next
+    /// instruction (as it did before events existed), and scripted inputs
+    /// that keep answering each other cannot fill the trace on the way.
+    pub(crate) fn pump(&mut self) -> Result<(), Flow> {
+        while let Some(event) = self.io.pop_due(self.event_horizon()) {
+            self.apply_event(event)?;
+        }
+        Ok(())
+    }
+
+    /// The latest time at which a queued event can happen now: the clock,
+    /// but never past the run's time limit.
+    fn event_horizon(&self) -> f64 {
+        if self.clock > self.opts.max_virtual_s {
+            self.opts.max_virtual_s
+        } else {
+            self.clock
+        }
+    }
+
+    /// Whether an event is due now (see [`pump`](Self::pump)).
+    pub(crate) fn event_due(&self) -> bool {
+        self.io.has_due(self.event_horizon())
+    }
+
+    /// The time of the next queued event the run can still take (none
+    /// past the time limit).
+    fn next_event(&self) -> Option<f64> {
+        self.io
+            .next_time()
+            .filter(|t| self.opts.max_virtual_s.is_nan() || *t <= self.opts.max_virtual_s)
+    }
+
+    /// Whether the wait `b` is over at the clock (with the signal values
+    /// now): a time that has come (a clock that is not a number ends
+    /// every wait, so it cannot hold a run), or the awaited value.
+    fn wait_over(&self, b: &Blocked) -> bool {
+        let time_up = self.clock >= b.deadline || self.clock.is_nan() || b.deadline.is_nan();
+        match &b.kind {
+            WaitKind::Motion | WaitKind::Time { .. } => time_up,
+            // ASSUMPTION: A-M4-U2 - a wait on a signal ends at the very
+            // instant of the change it waits for: the manual's "fast
+            // response (not polled)" (3HAC050917-001 rev AC p. 1036) is
+            // taken as no delay at all (docs/decisions.md, package M4-a2a).
+            WaitKind::Signal { sig, want, .. } => {
+                time_up || (self.io.value(*sig) - want).abs() < 1e-9
+            }
+        }
+    }
+
+    /// The events due now are applied; then what `stack` needs next: a
+    /// step, or time up to the next instant of its top activation's wait
+    /// (the next event, or the end of the wait, whichever is first).
+    ///
+    /// A wait on a signal that no event can end is the honest "would wait
+    /// forever" error; one whose next event lies past the run's time limit
+    /// ends there.
+    pub(crate) fn poll(&mut self, stack: &mut [Activation]) -> Result<Poll, Flow> {
+        self.pump()?;
+        let Some(b) = stack.last_mut().and_then(|a| a.blocked.as_mut()) else {
+            return Ok(Poll::Run);
+        };
+        if b.due {
+            return Ok(Poll::Run);
+        }
+        if self.wait_over(b) {
+            b.due = true;
+            return Ok(Poll::Run);
+        }
+        // A timed wait or a move with an end of its own ends there; the
+        // events past the time limit are not taken on the way (see pump).
+        let next = match self.next_event() {
+            Some(t) => t.min(b.deadline),
+            None => b.deadline,
+        };
+        if let WaitKind::Signal {
+            sig, want, name, ..
+        } = &b.kind
+        {
+            // A wait on a signal has no end of its own: every queued event
+            // counts, also one past the limit (that is the limit's error).
+            let next = self
+                .io
+                .next_time()
+                .map_or(b.deadline, |t| t.min(b.deadline));
+            if !next.is_finite() {
+                return Err(fatal(
+                    wait_forever(name, self.io.value(*sig), *want),
+                    b.span,
+                ));
+            }
+            // A wait only an event can end, and the next one is past the
+            // time limit (the limit stops a run the instructions would
+            // not; waits with an end of their own reach it at the next
+            // instruction, as before).
+            if next > self.opts.max_virtual_s {
+                return Err(fatal(
+                    format!(
+                        "virtual time limit exceeded ({} s)",
+                        self.opts.max_virtual_s
+                    ),
+                    b.span,
+                ));
+            }
+        }
+        Ok(Poll::Instant(next))
+    }
+
+    /// [`poll`](Self::poll) for a run whose program has ended: the robot
+    /// finishes the path planned before the end, and the events on the
+    /// way still happen.
+    pub(crate) fn poll_robot(&mut self) -> Result<Poll, Flow> {
+        self.pump()?;
+        if self.clock < self.motion_until {
+            let next = self
+                .next_event()
+                .map_or(self.motion_until, |t| t.min(self.motion_until));
+            Ok(Poll::Instant(next))
+        } else {
+            Ok(Poll::Run)
+        }
+    }
+
+    /// The time step: the clock moves to `instant` (never back), and the
+    /// events due then are applied. At an instant inside a wait that is
+    /// not over yet the stop flag is looked at and the progress written,
+    /// so a long wait woken by many events stays stoppable. (At the end of
+    /// a wait the next instruction does that, as it did before.)
+    pub(crate) fn take_instant(
+        &mut self,
+        instant: f64,
+        stack: &mut [Activation],
+    ) -> Result<(), Flow> {
+        if instant > self.clock {
+            self.clock = instant;
+        }
+        self.pump()?;
+        if let Some(b) = stack.last().and_then(|a| a.blocked.as_ref())
+            && !self.wait_over(b)
+        {
+            if let Some(stop) = &self.opts.stop
+                && stop.load(Ordering::Relaxed)
+            {
+                return Err(fatal(STOPPED.to_owned(), b.span));
+            }
+            if let Some(p) = &self.opts.progress_ms {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a progress display; the clock is finite and non-negative"
+                )]
+                p.store((self.clock.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    /// The robot finishes the path planned so far, with the events on the
+    /// way, before anything else happens (no observer waits for it).
+    fn settle_motion(&mut self) -> Result<(), Flow> {
+        while self.clock < self.motion_until {
+            if let Poll::Instant(t) = self.poll_robot()? {
+                self.take_instant(t, &mut [])?;
+            }
+        }
+        self.pump()
     }
 
     /// The top activation of `stack` returns `value`.
@@ -396,11 +657,105 @@ impl Engine {
     /// the engine, so its instructions can be read while the engine
     /// changes).
     ///
+    /// The events due at the clock are applied first. When the top
+    /// activation waits, the step finishes a wait that is over; for one
+    /// that is not over it moves the clock to the wait's next instant
+    /// itself, as nobody observes this stack (a function called in an
+    /// expression; a [`Machine`] takes those instants itself, as far as
+    /// its observer allows). When the step leaves the robot on a path, the
+    /// top activation waits for the robot ([`WaitKind::Motion`]).
+    ///
     /// An error comes back as `Err` when no activation of this stack
     /// handles it: a failure that ends the run, a program stop, or an
     /// error that passed the stack's first activation.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn step_once(
+        &mut self,
+        module: &ModuleIr,
+        stack: &mut Vec<Activation>,
+    ) -> Result<Progress, Flow> {
+        // The common case first: no event due and no wait. Two compares,
+        // so that an instruction of pure logic costs what it did before
+        // waits were states.
+        if self.event_due() || stack.last().is_some_and(|a| a.blocked.is_some()) {
+            if let Poll::Instant(t) = self.poll(stack)? {
+                self.take_instant(t, stack)?;
+                return Ok(Progress::Ran);
+            }
+            if stack.last().is_some_and(|a| a.blocked.is_some()) {
+                return self.finish_wait(stack);
+            }
+        }
+        self.step_ready(module, stack)
+    }
+
+    /// [`step_once`](Self::step_once) when no event is due and the top
+    /// activation does not wait: one instruction, and the wait for the
+    /// robot when it leaves the robot on a path.
+    #[inline]
+    pub(crate) fn step_ready(
+        &mut self,
+        module: &ModuleIr,
+        stack: &mut Vec<Activation>,
+    ) -> Result<Progress, Flow> {
+        let result = self.step_instruction(module, stack);
+        if self.motion_until > self.clock
+            && result.is_ok()
+            && let Some(top) = stack.last_mut()
+            && top.blocked.is_none()
+        {
+            top.blocked = Some(Box::new(Blocked {
+                kind: WaitKind::Motion,
+                since: self.clock,
+                deadline: self.motion_until,
+                span: self.at.span,
+                due: false,
+            }));
+        }
+        result
+    }
+
+    /// The top activation's wait is over: finish it. A wait for the robot
+    /// leaves nothing to do (its moves were logged when they were
+    /// planned); a timed wait or a wait on a signal writes its line, and
+    /// the program goes on after the instruction.
+    fn finish_wait(&mut self, stack: &mut [Activation]) -> Result<Progress, Flow> {
+        let Some(act) = stack.last_mut() else {
+            return Ok(Progress::Ran);
+        };
+        let Some(blocked) = act.blocked.take() else {
+            return Ok(Progress::Ran);
+        };
+        let blocked = *blocked;
+        // The wait's records belong to the instruction that waits.
+        self.at = RecordAt {
+            routine: u32::try_from(act.frame.routine).ok(),
+            span: blocked.span,
+            t: None,
+        };
+        match blocked.kind {
+            WaitKind::Motion => return Ok(Progress::Ran),
+            WaitKind::Time { seconds } => self.end_wait_time(seconds),
+            WaitKind::Signal {
+                sig,
+                want,
+                name,
+                answer_after,
+            } => self.end_wait_signal(sig, want, &name, answer_after, blocked.since, blocked.span),
+        }
+        // The wait instruction is complete: when it is the instruction a
+        // RETRY ran again, the retry counter starts again (p. 620).
+        if !act.in_handler && act.retried_pc == Some(act.pc) {
+            self.retries = 0;
+            act.retried_pc = None;
+        }
+        act.pc += 1;
+        Ok(Progress::Ran)
+    }
+
+    /// Run at most one instruction of the top activation (none waits).
+    #[allow(clippy::too_many_lines)]
+    #[inline]
+    fn step_instruction(
         &mut self,
         module: &ModuleIr,
         stack: &mut Vec<Activation>,
@@ -468,10 +823,10 @@ impl Engine {
             // it, and the counter starts again (3HAC050917-001 rev AC
             // p. 620: reset "before trying the next instruction"). A call
             // into the module completes when the routine returns
-            // (`return_from`).
+            // (`return_from`), a wait when it is over (`finish_wait`).
             if act.retried_pc == Some(act.pc)
                 && !act.in_handler
-                && matches!(&result, Ok(step) if !matches!(step, Step::Call { .. }))
+                && matches!(&result, Ok(step) if !matches!(step, Step::Call { .. } | Step::Block(_)))
             {
                 self.retries = 0;
                 act.retried_pc = None;
@@ -489,6 +844,11 @@ impl Engine {
             }
             Ok(Step::Jump(to)) => {
                 act.pc = to;
+                Ok(Progress::Ran)
+            }
+            Ok(Step::Block(blocked)) => {
+                // The program counter stays on the wait.
+                act.blocked = Some(blocked);
                 Ok(Progress::Ran)
             }
             Ok(Step::Call {
@@ -668,7 +1028,9 @@ impl Engine {
                         "error {} handled in {} (t={:.3} s)",
                         raised.map_or_else(|| "(no number)".to_owned(), rapid_sys::error_label),
                         routine.name.display,
-                        self.clock
+                        // An instruction that played a path before it
+                        // failed is done at the path's end.
+                        self.planned_end()
                     ),
                 );
                 act.failed_pc = act.pc;
@@ -758,11 +1120,21 @@ impl Machine {
     }
 
     /// The interpreter's time in seconds: the end of everything planned
-    /// so far. It is ahead of the observer's time while the robot is
-    /// still on moves that are already planned.
+    /// so far (the moves planned, and a timed wait that has begun). It is
+    /// ahead of the observer's time while the robot is still on moves that
+    /// are already planned.
     #[must_use]
     pub fn clock_s(&self) -> f64 {
-        self.core.clock
+        if matches!(self.state, MachineState::Ended { .. }) {
+            return self.core.clock;
+        }
+        let mut end = self.core.planned_end();
+        if let Some(b) = self.stack.last().and_then(|a| a.blocked.as_ref())
+            && matches!(b.kind, WaitKind::Time { .. } | WaitKind::Motion)
+        {
+            end = end.max(b.deadline);
+        }
+        end
     }
 
     /// How many routine activations are on the stack (the entry routine
@@ -802,7 +1174,44 @@ impl Machine {
             }
         }
         while matches!(self.state, MachineState::Running) && may_run(self.core.clock, t) {
-            self.step();
+            // Time moves only here: to the next instant of a wait (or of
+            // the robot finishing after the program's end), when the
+            // observer has got there. The instant never depends on `t`,
+            // so every cut of the time gives the same run.
+            if self.ending.is_none()
+                && !self.core.event_due()
+                && !self.stack.last().is_some_and(|a| a.blocked.is_some())
+            {
+                // Nothing due and nothing waits: the next instruction.
+                match self.core.step_ready(&self.module, &mut self.stack) {
+                    Ok(Progress::Finished { .. }) => self.ending = Some(None),
+                    Ok(Progress::Ran | Progress::Flushed) => {}
+                    Err(flow) => self.end_with(flow),
+                }
+                continue;
+            }
+            let next = if self.ending.is_some() {
+                self.core.poll_robot()
+            } else {
+                self.core.poll(&mut self.stack)
+            };
+            match next {
+                Ok(Poll::Run) => self.step(),
+                Ok(Poll::Instant(instant)) => {
+                    if instant > t {
+                        break;
+                    }
+                    let stack: &mut [Activation] = if self.ending.is_none() {
+                        &mut self.stack
+                    } else {
+                        &mut []
+                    };
+                    if let Err(flow) = self.core.take_instant(instant, stack) {
+                        self.end_with(flow);
+                    }
+                }
+                Err(flow) => self.end_with(flow),
+            }
         }
         self.now_us = match self.state {
             // The end of the run, as the first microsecond at which all of
@@ -875,6 +1284,16 @@ impl Machine {
                 ),
             );
         }
+        let outputs = self.core.io.pending_outputs();
+        if outputs > 0 {
+            self.core.record(
+                LogKind::Note,
+                format!(
+                    "note: {outputs} output change(s) the program ordered for later (a delay or \
+                     the end of a pulse) come after the end of the run and are not in the trace"
+                ),
+            );
+        }
         if let Some(e) = &error {
             self.core
                 .record_at_span(LogKind::Error, e.span, format!("error: {}", e.message));
@@ -888,18 +1307,26 @@ impl Machine {
     /// What ran so far, as a report. Before the run has ended, the report
     /// holds everything planned up to now (its cycle time and final
     /// joints are those of the last planned move) and no error.
+    ///
+    /// The marks are in the order of their start times and the I/O trace
+    /// in the order of its times (each is built in that order already
+    /// unless something happens while the robot moves; then the sort puts
+    /// it in place, keeping the order of equal times).
     #[must_use]
     pub fn report(&self) -> RunReport {
+        let mut marks = self.core.marks.clone();
+        let mut io_trace = self.core.io_trace.clone();
+        sort_by_time(&mut marks, &mut io_trace);
         RunReport {
             log: self.core.log.clone(),
             exec_log: self.core.exec_log.clone(),
-            io_trace: self.core.io_trace.clone(),
-            cycle_time_s: self.core.clock,
+            io_trace,
+            cycle_time_s: self.clock_s(),
             final_joints: self.core.joints,
             trajectory: self.core.trajectory.clone(),
             tcp_trace: self.core.tcp_trace.clone(),
             instructions: self.core.instructions,
-            marks: self.core.marks.clone(),
+            marks,
             closest: self.core.closest.clone(),
             error: self.error().cloned(),
         }
@@ -910,16 +1337,20 @@ impl Machine {
     #[must_use]
     pub fn into_report(self) -> RunReport {
         let error = self.error().cloned();
+        let cycle_time_s = self.clock_s();
+        let mut marks = self.core.marks;
+        let mut io_trace = self.core.io_trace;
+        sort_by_time(&mut marks, &mut io_trace);
         RunReport {
             log: self.core.log,
             exec_log: self.core.exec_log,
-            io_trace: self.core.io_trace,
-            cycle_time_s: self.core.clock,
+            io_trace,
+            cycle_time_s,
             final_joints: self.core.joints,
             trajectory: self.core.trajectory,
             tcp_trace: self.core.tcp_trace,
             instructions: self.core.instructions,
-            marks: self.core.marks,
+            marks,
             closest: self.core.closest,
             error,
         }
@@ -974,6 +1405,19 @@ impl Machine {
     #[must_use]
     pub fn motion_marks(&self) -> &[ExecMark] {
         &self.core.motion_marks
+    }
+}
+
+/// Put the marks in the order of their start times and the I/O trace in
+/// the order of its times, keeping the order of equal times. A list that
+/// is already in order (with `<=`, so 0.0 and -0.0 count as equal) is not
+/// touched.
+fn sort_by_time(marks: &mut [ExecMark], io_trace: &mut [IoEvent]) {
+    if !marks.is_sorted_by(|a, b| a.t_start <= b.t_start) {
+        marks.sort_by(|a, b| a.t_start.total_cmp(&b.t_start));
+    }
+    if !io_trace.is_sorted_by(|a, b| a.t <= b.t) {
+        io_trace.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
 }
 
@@ -1033,8 +1477,126 @@ fn first_micro_at_or_after(seconds: f64) -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{first_micro_at_or_after, horizon_s, may_run, seconds_at};
+    use super::{
+        Machine, MachineState, WaitKind, first_micro_at_or_after, horizon_s, may_run, seconds_at,
+    };
+    use crate::exec::ExecOptions;
+    use crate::io::{IoRule, IoSetup, Trigger};
+    use kine::model::RobotModel;
+    use program_ir::ir::{
+        Body, ExprIr, Instr, InstrKind, LitIr, ModuleIr, Name, Place, RoutineIr, RoutineKindIr,
+        SlotRef, Span,
+    };
+    use std::sync::Arc;
+
+    fn lit(v: f64) -> ExprIr {
+        ExprIr::Lit {
+            value: LitIr::Num(v),
+            span: Span::default(),
+        }
+    }
+
+    #[test]
+    fn blocked_wait_keeps_the_pc_on_the_wait_instruction() {
+        // main: WaitTime 1 (at 10..20); WaitDI diReady, 1 (at 30..40). An
+        // input sets diReady at 2.5 s.
+        let wait_time = Instr {
+            kind: InstrKind::WaitTime {
+                seconds: lit(1.0),
+                extras: Vec::new(),
+            },
+            span: Span::new(10, 20),
+        };
+        let wait_di = Instr {
+            kind: InstrKind::WaitSignal {
+                signal: ExprIr::Load {
+                    place: Place {
+                        base: SlotRef::External(Name::new("diready", "diReady")),
+                        projections: Vec::new(),
+                        span: Span::new(37, 44),
+                    },
+                },
+                expected: lit(1.0),
+                extras: Vec::new(),
+            },
+            span: Span::new(30, 40),
+        };
+        let module = ModuleIr {
+            name: Name::new("m", "M"),
+            attributes: Vec::new(),
+            aliases: Vec::new(),
+            records: Vec::new(),
+            data: Vec::new(),
+            routines: vec![RoutineIr {
+                name: Name::new("main", "main"),
+                local: false,
+                kind: RoutineKindIr::Procedure,
+                params: Vec::new(),
+                slots: Vec::new(),
+                body: Body {
+                    instrs: vec![wait_time, wait_di],
+                },
+                backward: None,
+                error_handler: None,
+                undo: None,
+                span: Span::new(0, 50),
+            }],
+            span: Span::new(0, 50),
+        };
+        let opts = ExecOptions {
+            io: IoSetup {
+                rules: vec![IoRule {
+                    id: 1,
+                    trigger: Trigger::At { t: 2.5 },
+                    signal: "diReady".to_owned(),
+                    value: 1.0,
+                }],
+                ..IoSetup::default()
+            },
+            ..ExecOptions::default()
+        };
+        let mut machine = Machine::new(
+            Arc::new(module),
+            Arc::new(RobotModel::irb4600_40_255()),
+            opts,
+        );
+        let top = |m: &Machine| {
+            let act = m.stack.last().expect("main is running");
+            let blocked = act.blocked.as_ref().expect("main waits");
+            (act.pc, blocked.span, blocked.kind.clone(), blocked.deadline)
+        };
+        // Inside the timed wait: on the first instruction, until 1 s.
+        machine.advance_to_us(500_000);
+        let (pc, span, kind, deadline) = top(&machine);
+        assert_eq!((pc, span, deadline), (0, Span::new(10, 20), 1.0));
+        assert!(matches!(kind, WaitKind::Time { seconds } if seconds == 1.0));
+        assert_eq!(machine.instructions(), 1);
+        assert_eq!(machine.call_depth(), 1);
+        // The planned end of a timed wait is known; the clock is still at
+        // its start.
+        assert_eq!(machine.clock_s(), 1.0);
+        assert_eq!(machine.core.clock, 0.0);
+        // Inside the wait on the input: on the second instruction, with no
+        // end of its own.
+        machine.advance_to_us(2_000_000);
+        let (pc, span, kind, deadline) = top(&machine);
+        assert_eq!((pc, span), (1, Span::new(30, 40)));
+        assert!(deadline.is_infinite());
+        assert!(matches!(kind, WaitKind::Signal { want, .. } if want == 1.0));
+        assert_eq!(machine.instructions(), 2);
+        assert_eq!(machine.clock_s(), 1.0);
+        // The input ends it at its own time.
+        machine.advance_to_end();
+        assert_eq!(*machine.state(), MachineState::Ended { error: None });
+        let report = machine.into_report();
+        assert_eq!(report.cycle_time_s, 2.5);
+        assert_eq!(
+            report.log.last().map(String::as_str),
+            Some("program ended: cycle time 2.500 s")
+        );
+    }
 
     #[test]
     fn no_clock_is_ahead_of_an_advance_to_the_end() {

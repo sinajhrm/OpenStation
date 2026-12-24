@@ -3274,7 +3274,10 @@ impl ImportedCell {
             speed_override: settings.speed_override.clamp(0.01, 1.0),
             base_pose: self.base,
             start_joints: settings.start_joints,
-            simulated_input_s: self.response_s,
+            io: virtual_controller::io::IoSetup {
+                auto_answer_s: self.response_s,
+                ..virtual_controller::io::IoSetup::default()
+            },
             stop: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             ))),
