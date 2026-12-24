@@ -96,7 +96,7 @@ M6-b1	m6-rws	lib	M	2	done	M6-a1b	Mock RWS server: digest, state machine, fixture
 M6-a2	m6-rws	lib	L	3	done	M6-a1b,M6-b1	Typed RWS 6 client with one test per endpoint and failure messages
 M6-a3	m6-rws	lib	M	4	done	M6-a2,M4-c1	WebSocket streaming, polling fallback, Link worker, stop_now, RwsController trait
 M6-b2	m6-rws	lib	S	5	done	M6-a3,M6-b1,M4-c1	Mock backed by any RobotController, os-vtime span read by client
-M6-a4	m6-rws	lib	M	9	open	M6-a2,M6-a3,M8-3c1,REL-c2	RWS 2.0 dialect, mock routes, ai-core WinHttpSession with pinning (OmniCore, later)
+M6-a4	m6-rws	lib	M	9	with-user	M6-a2,M6-a3,M8-3c1,REL-c2	RWS 2.0 dialect, mock routes, ai-core WinHttpSession with pinning (OmniCore, later)
 M6-c1a	m6-rws	app	L	22	open	M6-a3,M4-c5,M4-d1a,M4-d1b,M8-3c1,M8-3c3,M5-c2	App engine: ControllerStore, host Real, controller commands with kinds, agent rules
 M6-c1b	m6-rws	app	M	23	open	M6-c1a,M4-c6,M2-a5	Window: Virtual/Real switch, connect card, confirm modal, indicator, load dialog
 M6-c2	m6-rws	app	M	23	open	M6-c1a,M6-b2,M4-c5,M4-d1a,M4-d1b,M4-d3,M7-a7	E2E SC-M6-01..03 on the mock, VC-backed north-star, package upload
