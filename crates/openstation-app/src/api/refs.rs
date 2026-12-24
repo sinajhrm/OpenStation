@@ -489,13 +489,15 @@ const BODY_GROUPS: [&str; 4] = ["robot", "links", "tool", "parts"];
 /// The bodies of the collision check a list names (`collision.check
 /// bodies=`, `collision.matrix a= b=`): the robot's base (its name, such
 /// as `IRB4600`), its links (`IRB4600_link1` …), its tool (the tool's name,
-/// or `tool0` without one) and the visible parts, fixtures and obstacles,
-/// by name (`*` wildcards) or `id:<n>`; the groups `robot` (base and
-/// links), `links`, `tool` and `parts`; `@sel` and `@all` (or `all`). A
-/// body whose name is exactly a group word is that body, not the group.
-/// A part the check leaves out (hidden, hanging under the arm or the tool,
-/// or without a shape) is refused with the reason when named, and left out
-/// of groups and patterns.
+/// or in an opened backup `tool0`, the stub, without one) and the visible
+/// parts, fixtures and obstacles, by name (`*` wildcards) or `id:<n>`; the
+/// groups `robot` (base and links), `links`, `tool` and `parts`; `@sel`
+/// and `@all` (or `all`). A body whose name is exactly a group word is that
+/// body, not the group. A part the check leaves out (hidden, hanging under
+/// the arm or the tool, or without a shape) is refused with the reason
+/// when named, and left out of groups and patterns. On a station whose
+/// robot has no tool, `tool` and `tool0` name no body and are refused with
+/// the reason ([`crate::collision::NO_TOOL_BODY`]).
 pub(crate) fn bodies(state: &AppState, list: &str) -> Result<Vec<BodyKey>, ApiError> {
     if state.robot.is_none() {
         return Err(ApiError::new(
@@ -503,8 +505,9 @@ pub(crate) fn bodies(state: &AppState, list: &str) -> Result<Vec<BodyKey>, ApiEr
              and the parts around it (add a robot first)",
         ));
     }
-    use crate::collision::Unchecked;
+    use crate::collision::{ToolBody, Unchecked};
     let known = crate::collision::bodies(state);
+    let no_tool = crate::collision::tool_body(state) == Some(ToolBody::Absent);
     let visible = || known.iter().filter(|b| b.unchecked.is_none());
     // A body the check leaves out is refused, with the reason, rather than
     // resolved: the check would turn every pair off and read as "clear".
@@ -532,6 +535,18 @@ pub(crate) fn bodies(state: &AppState, list: &str) -> Result<Vec<BodyKey>, ApiEr
         ));
     }
     for e in entries(list) {
+        // A station's robot without a tool has no tool body: the group and
+        // the flange's name are refused by name, never read as "clear"
+        // (a part named so is still that part).
+        if no_tool
+            && (e.eq_ignore_ascii_case("tool") || e.eq_ignore_ascii_case("tool0"))
+            && !known.iter().any(|b| b.name.eq_ignore_ascii_case(e))
+        {
+            return Err(ApiError::new(format!(
+                "{e} names no collision body here: {}",
+                crate::collision::NO_TOOL_BODY
+            )));
+        }
         let exact: Vec<&crate::collision::BodyEntry> = if e.contains('*') {
             Vec::new()
         } else {
@@ -815,16 +830,43 @@ mod tests {
     #[test]
     fn bodies_resolves_groups_globs_and_exact_names_first() {
         use station_model::scene::Pose;
+        let links = |from: u8| (from..=6).map(BodyKey::Link).collect::<Vec<_>>();
+        // The demo station's robot has no tool: no tool body, so the
+        // group and the flange's name are refused by name with the reason,
+        // alone or in a list; everything else resolves without a tool.
+        let bare = AppState::demo();
+        for list in ["tool0", "TOOL", "tool, links", "IRB4600_link3, tool0"] {
+            let err = bodies(&bare, list).unwrap_err();
+            assert!(
+                err.message.contains("names no collision body here"),
+                "{err}"
+            );
+            assert!(
+                err.message.contains(crate::collision::NO_TOOL_BODY),
+                "{err}"
+            );
+            assert_eq!(err.unknown, None, "{list}: a refusal, not a question");
+        }
+        assert_eq!(bodies(&bare, "robot").unwrap(), links(0));
+        assert_eq!(bodies(&bare, "@all").unwrap().len(), 9);
+        assert!(!bodies(&bare, "all").unwrap().contains(&BodyKey::Tool));
+        // With the default tool mounted (no engine command mounts one).
         let mut state = AppState::demo();
+        {
+            let AppState { robot, station, .. } = &mut state;
+            robot
+                .as_mut()
+                .unwrap()
+                .set_tool(station, Some(crate::robot::ToolDef::default()))
+                .unwrap();
+        }
         let link3 = state.robot.as_ref().unwrap().links[2];
         let table = BodyKey::Object(state.object_by_name("Table").unwrap().0);
         let plate_id = state.object_by_name("Plate").unwrap();
         let plate = BodyKey::Object(plate_id.0);
-        let links = |from: u8| (from..=6).map(BodyKey::Link).collect::<Vec<_>>();
-        // Names, case ignored, in the order given; the demo has no tool, so
-        // the stub that stands for one is named tool0.
+        // Names, case ignored, in the order given; the tool by its name.
         assert_eq!(
-            bodies(&state, "table, IRB4600_LINK3, tool0").unwrap(),
+            bodies(&state, "table, IRB4600_LINK3, ttool").unwrap(),
             [table, BodyKey::Link(3), BodyKey::Tool]
         );
         // The groups.

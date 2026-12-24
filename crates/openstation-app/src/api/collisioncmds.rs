@@ -261,17 +261,48 @@ fn event_row(e: &CollisionEvent) -> String {
     row
 }
 
+/// What stood for the robot's tool in a check, for its notes.
+#[derive(Debug, Clone, Copy)]
+struct ToolNote {
+    /// An opened backup's robot without a tool: the stub stood for one.
+    stub: bool,
+    /// A station's robot without a tool: no tool body.
+    none: bool,
+    /// With `none`: how much of link 6 before the flange's face was left
+    /// out (`None`: link 6 whole).
+    flange_cut: Option<collision::FlangeCut>,
+}
+
 /// The notes every report may carry, after its rows.
-fn report_notes(rows: &mut Vec<String>, tool_stub: bool, backup: bool, clearance_mm: f64) {
+fn report_notes(rows: &mut Vec<String>, tool: ToolNote, backup: bool, clearance_mm: f64) {
     if clearance_mm > 0.0 {
         rows.push(format!(
             "note: pairs closer than {clearance_mm} mm are listed as near misses"
         ));
     }
-    if tool_stub {
+    if tool.stub {
         rows.push(
-            "note: no tool is mounted: a thin 50 mm stub on the flange stood for one".to_owned(),
+            "note: no tool is mounted: a thin 50 mm stub on the flange stood for the tool the \
+             backup's moves name"
+                .to_owned(),
         );
+    }
+    if tool.none {
+        let head = "note: no tool is mounted: the robot's base and links were checked, nothing \
+                    beyond the flange";
+        rows.push(match tool.flange_cut {
+            Some(cut) if cut.pieces_left_out > 0 => format!(
+                "{head}, and link 6's last {} mm before the flange's face (the TCP) were left \
+                 out as a tool's tip is ({} of its {} pieces whole)",
+                cut.tip_mm, cut.pieces_left_out, cut.pieces
+            ),
+            Some(cut) => format!(
+                "{head}, and link 6's last {} mm before the flange's face (the TCP) were left \
+                 out as a tool's tip is",
+                cut.tip_mm
+            ),
+            None => format!("{head}; link 6 was checked whole, up to the flange's face"),
+        });
     }
     if backup {
         rows.push(
@@ -328,7 +359,12 @@ fn describe_run(r: &CollisionReport, backup: bool) -> Outcome {
             r.invalid_intervals
         ));
     }
-    report_notes(&mut rows, r.tool_stub, backup, r.clearance_mm);
+    let tool = ToolNote {
+        stub: r.tool_stub,
+        none: r.no_tool_body,
+        flange_cut: r.flange_cut,
+    };
+    report_notes(&mut rows, tool, backup, r.clearance_mm);
     Outcome {
         message,
         rows,
@@ -376,7 +412,12 @@ fn describe_pose(checked: &PoseCheck, backup: bool, clearance_mm: f64) -> Outcom
     };
     let mut rows: Vec<String> = checked.hits.iter().map(hit_row).collect();
     rows.push(format!("axes: {} deg", deg.join(", ")));
-    report_notes(&mut rows, checked.tool_stub, backup, clearance_mm);
+    let tool = ToolNote {
+        stub: checked.tool_stub,
+        none: checked.no_tool_body,
+        flange_cut: checked.flange_cut,
+    };
+    report_notes(&mut rows, tool, backup, clearance_mm);
     Outcome {
         message,
         rows,
@@ -400,8 +441,14 @@ fn listing(app: &AppAutomation, default: &Matrix) -> Outcome {
     let settings = &state.collision;
     let name = |k: BodyKey| collision::body_name(state, k).0;
     let mut current = default.clone();
+    // A pair of the tool kept from when one was mounted names no body on a
+    // station whose robot has none now: it is not listed (it comes back
+    // with a tool).
+    let no_tool = collision::tool_body(state) == Some(collision::ToolBody::Absent);
     for &(x, y, on) in &settings.overrides {
-        current.set(x, y, on);
+        if !(no_tool && (x == BodyKey::Tool || y == BodyKey::Tool)) {
+            current.set(x, y, on);
+        }
     }
     let mut rows = Vec::new();
     let (mut by_default, mut by_user) = (0, 0);

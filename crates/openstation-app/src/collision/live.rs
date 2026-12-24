@@ -38,6 +38,9 @@ struct Key {
     robot: Option<u64>,
     tool: Option<u64>,
     has_tool: bool,
+    /// A backup is open: without a mounted tool it decides whether the
+    /// stub is a body ([`super::tool_body`]).
+    backup: bool,
 }
 
 impl Key {
@@ -53,6 +56,7 @@ impl Key {
             robot: robot.map(|r| r.base.0),
             tool: robot.and_then(|r| r.tool_object).map(|t| t.0),
             has_tool: robot.is_some_and(|r| r.tool.is_some()),
+            backup: state.cell.is_some(),
         }
     }
 }

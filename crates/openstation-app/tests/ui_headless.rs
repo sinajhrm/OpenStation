@@ -1620,6 +1620,90 @@ fn playback_keeps_rapid_typed_but_not_applied() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Mount the default tool (TCP 300 mm out) on the window's robot, as the
+/// verification scene `--demo-menu collisions` does: no engine command
+/// mounts a tool.
+fn mount_default_tool(h: &mut Headless) {
+    let openstation_app::state::AppState { robot, station, .. } = &mut h.app.automation.state;
+    robot
+        .as_mut()
+        .unwrap()
+        .set_tool(station, Some(openstation_app::robot::ToolDef::default()))
+        .unwrap();
+}
+
+/// The demo station as it opens (no tool mounted) run in the window: the
+/// collision check that follows by itself finds nothing (no stub stands
+/// for a tool on a station), so the status bar keeps the run's sentence
+/// and the panel shown stays the one that was shown, the Simulation
+/// section's Run tab as much as its I/O tab; the card says no collision
+/// and shows no stub note.
+#[test]
+fn the_demo_run_in_the_window_keeps_the_run_sentence_and_the_panel() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    for io in [false, true] {
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+        h.frames(2);
+        assert!(
+            h.app
+                .automation
+                .state
+                .robot
+                .as_ref()
+                .unwrap()
+                .tool
+                .is_none()
+        );
+        if io {
+            h.show_io_tab();
+        } else {
+            h.show_run_tab();
+        }
+        h.frames(1);
+        let panel = h.panel_shown();
+        // WHEN the program runs, as the window runs it.
+        h.run("simulate").unwrap();
+        let said = h.status().to_owned();
+        assert!(!said.contains("collision"), "io {io}: {said}");
+        // THEN its check follows in the background and finds nothing.
+        h.frames(1);
+        assert!(
+            h.task_running(tw(W::CollisionTask)),
+            "io {io}: {}",
+            h.status()
+        );
+        assert!(h.settle());
+        let run = h.app.automation.last_sim.as_ref().unwrap().run_id();
+        let report = h.app.automation.collisions.clone().unwrap();
+        assert_eq!(report.run, Some(run));
+        assert!(report.events.is_empty(), "io {io}: {:?}", report.events);
+        let commands = h.console_commands();
+        assert_eq!(
+            &commands[commands.len() - 2..],
+            ["simulate", "collision.check"],
+            "io {io}"
+        );
+        // AND the status bar keeps the run's sentence, and the panel stays.
+        h.frames(2);
+        assert_eq!(h.status(), said, "io {io}");
+        assert_eq!(h.panel_shown(), panel, "io {io}");
+        let texts = h.texts();
+        if io {
+            assert!(texts.contains(&tw(W::IoTabSignals).to_uppercase()));
+        } else {
+            // AND the card says no collision, with no stub note.
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.starts_with("No collision in ") && t.ends_with(" s).")),
+                "{texts:#?}"
+            );
+        }
+        assert!(!texts.iter().any(|t| t == tw(W::CollisionStubNote)));
+    }
+}
+
 /// The collision check in the window: the same card and button in a
 /// station's Simulation tab and in an opened backup's Run tab. A click
 /// starts it in the background (a task in the status bar, the frames go
@@ -1641,7 +1725,14 @@ fn collision_check_runs_in_the_background_for_every_source() {
             h.run(&format!("open path=\"{}\"", backup.display()))
                 .unwrap();
             assert!(h.app.automation.state.cell.is_some());
+        } else {
+            // The station with the default tool (no engine command mounts
+            // one): a station's robot without a tool has no tool body.
+            mount_default_tool(&mut h);
         }
+        // The tool's body: the station's tool, the backup's stub (the
+        // backup opens with no tool mounted).
+        let tool = if with_backup { "tool0" } else { "tTool" };
         // GIVEN a run, made as the window makes it (without the check
         // that follows a station run by itself: this test is the button's).
         h.run("simulate collisions=false").unwrap();
@@ -1652,8 +1743,8 @@ fn collision_check_runs_in_the_background_for_every_source() {
             h.frames(1);
         }
         let sim = h.app.automation.last_sim.clone().unwrap();
-        // AND a 10 mm block on the flange's stub (no tool is mounted in
-        // either) where the run ends.
+        // AND a 10 mm block 25 mm out of the flange where the run ends:
+        // inside the station's tool and on the backup's stub.
         let state = &mut h.app.automation.state;
         let robot = state.robot.as_ref().unwrap();
         let last = sim.report.trajectory.last().unwrap().joints;
@@ -1702,12 +1793,12 @@ fn collision_check_runs_in_the_background_for_every_source() {
         let report = h.app.automation.collisions.clone().unwrap();
         assert_eq!(report.run, Some(sim.run_id()), "backup {with_backup}");
         assert_eq!(report.samples, sim.report.trajectory.len());
-        assert!(report.tool_stub);
+        assert_eq!(report.tool_stub, with_backup);
         assert!(
             report
                 .events
                 .iter()
-                .any(|e| e.a == "tool0" && e.b == "Clamp" && e.contact),
+                .any(|e| e.a == tool && e.b == "Clamp" && e.contact),
             "backup {with_backup}: {:?}",
             report.events
         );
@@ -1720,12 +1811,18 @@ fn collision_check_runs_in_the_background_for_every_source() {
         h.frames(2);
         let texts = h.texts();
         assert!(
-            texts.iter().any(|t| t.contains("tool0 - Clamp")),
+            texts.iter().any(|t| t.contains(&format!("{tool} - Clamp"))),
             "backup {with_backup}: {texts:#?}"
         );
         if with_backup {
             assert!(texts.iter().any(|t| t == tw(W::CollisionBackupNote)));
         }
+        // The stub's note only where the stub stood for a tool.
+        assert_eq!(
+            texts.iter().any(|t| t == tw(W::CollisionStubNote)),
+            with_backup,
+            "backup {with_backup}"
+        );
         // AND the button ran the engine's command: the Command line shows
         // it, as every command a window runs.
         assert!(
@@ -1738,7 +1835,7 @@ fn collision_check_runs_in_the_background_for_every_source() {
         // backup open too: it is not a change of the backup's RAPID), and
         // the typed check runs in the background as the button's does.
         let undo_before = h.app.automation.state.journal.undo_len();
-        h.type_line("collision.matrix a=tool0 b=Clamp on=false");
+        h.type_line(&format!("collision.matrix a={tool} b=Clamp on=false"));
         assert_eq!(
             h.app.automation.state.collision.overrides.len(),
             1,
@@ -1755,10 +1852,7 @@ fn collision_check_runs_in_the_background_for_every_source() {
         assert!(h.settle(), "backup {with_backup}: the check did not end");
         let report = h.app.automation.collisions.clone().unwrap();
         assert!(
-            !report
-                .events
-                .iter()
-                .any(|e| e.a == "tool0" && e.b == "Clamp"),
+            !report.events.iter().any(|e| e.a == tool && e.b == "Clamp"),
             "backup {with_backup}: {:?}",
             report.events
         );
@@ -1785,9 +1879,10 @@ fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
 
     let mut h = Headless::new(Startup::default());
     h.frames(2);
-    // GIVEN a run of the demo station (without the check that follows a
-    // station run by itself) and a 10 mm block on the flange's stub (no
-    // tool is mounted) where the run ends.
+    // GIVEN a run of the demo station with the default tool (without the
+    // check that follows a station run by itself) and a 10 mm block inside
+    // the tool's body, 25 mm out of the flange where the run ends.
+    mount_default_tool(&mut h);
     h.run("simulate collisions=false").unwrap();
     for _ in 0..600 {
         if h.app.automation.last_sim.is_some() {
@@ -1824,7 +1919,7 @@ fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
             .automation
             .collisions
             .as_ref()
-            .is_some_and(|r| r.events.iter().any(|e| e.a == "tool0" && e.b == "Clamp"))
+            .is_some_and(|r| r.events.iter().any(|e| e.a == "tTool" && e.b == "Clamp"))
     };
 
     // WHEN the pose check is typed: a task on the frame it starts.
@@ -1842,7 +1937,7 @@ fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
     let json = rx.try_recv().unwrap();
     // AND the answer is the check's, and the window keeps its report.
     assert!(json.contains("\"ok\":true"), "{json}");
-    assert!(json.contains("tool0 - Clamp"), "{json}");
+    assert!(json.contains("tTool - Clamp"), "{json}");
     assert!(found_clamp(&h), "{:?}", h.app.automation.collisions);
     // AND a check that cannot start answers at once, with the reason.
     let rx = h.api_request("collision.check bodies=Nope; collision.matrix");
@@ -1863,7 +1958,7 @@ fn collision_checks_from_the_api_and_ai_clients_run_in_the_background() {
     };
     assert!(!result.is_error, "{result:?}");
     let text = format!("{:?}", result.content);
-    assert!(text.contains("tool0 - Clamp"), "{text}");
+    assert!(text.contains("tTool - Clamp"), "{text}");
     assert!(found_clamp(&h));
 
     // WHEN an API line holds a command after the check.
@@ -2225,6 +2320,27 @@ fn matrix_editor_click_runs_collision_matrix() {
         }
         h.open_collision_matrix();
         h.frames(3);
+        // The tool's row: the backup's stub (it opens with no tool
+        // mounted); a station's robot without a tool has none, until one is
+        // mounted.
+        let tool_row = |h: &Headless| h.texts().iter().any(|t| t.contains(". Tool ("));
+        if with_backup {
+            assert!(h.texts().contains(&"8. Tool (tool0)".to_owned()));
+        } else {
+            assert!(!tool_row(&h), "{:#?}", h.texts());
+            assert!(
+                h.collision_matrix_cell(BodyKey::Tool, BodyKey::Link(3))
+                    .is_none()
+            );
+            assert!(
+                h.collision_matrix_cell(BodyKey::Link(1), BodyKey::Link(3))
+                    .is_some()
+            );
+            mount_default_tool(&mut h);
+            h.frames(2);
+            assert!(h.texts().contains(&"8. Tool (tTool)".to_owned()));
+        }
+        let tool = if with_backup { "tool" } else { "tTool" };
         let undo = h.app.automation.state.journal.undo_len();
         let overrides = |h: &Headless| h.app.automation.state.collision.overrides.clone();
         // WHEN the box of the tool and link 3 is clicked.
@@ -2235,7 +2351,7 @@ fn matrix_editor_click_runs_collision_matrix() {
         // THEN the pair is off, in one undo step, by the engine's command.
         assert_eq!(
             h.console_commands().last().map(String::as_str),
-            Some("collision.matrix a=tool b=IRB4600_link3 on=false"),
+            Some(format!("collision.matrix a={tool} b=IRB4600_link3 on=false").as_str()),
             "backup {with_backup}: {}",
             h.status()
         );
@@ -2249,7 +2365,7 @@ fn matrix_editor_click_runs_collision_matrix() {
         h.click_at(at);
         assert_eq!(
             h.console_commands().last().map(String::as_str),
-            Some("collision.matrix a=tool b=IRB4600_link3 on=true")
+            Some(format!("collision.matrix a={tool} b=IRB4600_link3 on=true").as_str())
         );
         assert_eq!(h.app.automation.state.journal.undo_len(), undo + 2);
         assert!(overrides(&h).is_empty());
@@ -2991,7 +3107,21 @@ fn io_demo_scene_sets_up_the_tab_through_the_commands() {
         h.set_size(eframe::egui::vec2(1280.0, 4000.0));
         assert_eq!(h.app.automation.state.cell.is_some(), with_backup);
         wait_for_run(&mut h);
+        // The station's run is checked for collisions by itself, and finds
+        // nothing (no stub stands for a tool on a station), so the I/O tab
+        // stays; a backup's run is not checked by itself.
+        assert!(h.settle());
         h.frames(3);
+        let report = h.app.automation.collisions.clone();
+        if with_backup {
+            assert!(report.is_none());
+        } else {
+            let ran = h.console_commands();
+            assert!(ran.iter().any(|l| l == "simulate"), "{ran:?}");
+            assert!(ran.iter().any(|l| l == "collision.check"), "{ran:?}");
+            let report = report.unwrap();
+            assert!(report.events.is_empty(), "{:?}", report.events);
+        }
         let (commands, row, line): (&[&str], &str, &str) = if with_backup {
             (
                 &[

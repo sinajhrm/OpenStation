@@ -490,18 +490,18 @@ fn sc_m3_02_on_an_opened_backup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The demo station in the engine: the IRB 4600 without a tool (the stub,
-/// `tool0`), the Table and the Plate.
-fn demo() -> AppAutomation {
+/// The demo station in the engine, as it opens: the IRB 4600 without a
+/// tool (a station's robot without one has no tool body), the Table and
+/// the Plate.
+fn demo_without_tool() -> AppAutomation {
     AppAutomation::new(AppState::demo())
 }
 
-#[test]
-fn the_demo_run_is_checked_through_the_engine() {
-    // The demo station with the default tool, its program run, then
-    // checked by the command (the time is printed for the package's notes,
-    // in a debug and an optimized build; timings are not asserted).
-    let mut app = demo();
+/// The demo station with the default tool mounted (TCP 300 mm out; no
+/// engine command mounts a tool): the IRB 4600 with `tTool`, the Table and
+/// the Plate.
+fn demo() -> AppAutomation {
+    let mut app = demo_without_tool();
     {
         let AppState { robot, station, .. } = &mut app.state;
         robot
@@ -510,6 +510,15 @@ fn the_demo_run_is_checked_through_the_engine() {
             .set_tool(station, Some(openstation_app::robot::ToolDef::default()))
             .unwrap();
     }
+    app
+}
+
+#[test]
+fn the_demo_run_is_checked_through_the_engine() {
+    // The demo station with the default tool, its program run, then
+    // checked by the command (the time is printed for the package's notes,
+    // in a debug and an optimized build; timings are not asserted).
+    let mut app = demo();
     run(&mut app, "simulate");
     let out = run(&mut app, "collision.check");
     let report = app.collisions.as_ref().unwrap();
@@ -527,6 +536,163 @@ fn the_demo_run_is_checked_through_the_engine() {
         out.message
     );
     assert!(!report.tool_stub);
+}
+
+/// The demo station as it opens (no tool mounted): `simulate` says its
+/// check found nothing and the report has no event. The flange works on
+/// the plate there; no stub stands for a tool on a station.
+#[test]
+fn the_demo_run_reports_no_collision() {
+    let mut app = demo_without_tool();
+    let out = run(&mut app, "simulate");
+    assert!(out.message.starts_with("ran main: "), "{}", out.message);
+    assert!(
+        out.message.contains("; no collision in "),
+        "{}",
+        out.message
+    );
+    let run_id = app.last_sim.as_ref().unwrap().run_id();
+    let report = app.collisions.as_ref().unwrap();
+    assert_eq!(report.run, Some(run_id));
+    assert!(report.samples > 10);
+    assert!(report.events.is_empty(), "{:?}", report.events);
+    assert!(!report.tool_stub && report.no_tool_body);
+    // The command's rows say what was checked, and no stub.
+    let checked = run(&mut app, "collision.check");
+    assert!(
+        checked.message.starts_with("no collision in "),
+        "{}",
+        checked.message
+    );
+    assert!(
+        checked.rows.contains(
+            &"note: no tool is mounted: the robot's base and links were checked, nothing \
+              beyond the flange, and link 6's last 5 mm before the flange's face (the TCP) were \
+              left out as a tool's tip is"
+                .to_owned()
+        ),
+        "{:?}",
+        checked.rows
+    );
+    assert!(
+        !checked.rows.iter().any(|r| r.contains("stub")),
+        "{:?}",
+        checked.rows
+    );
+}
+
+/// On a station whose robot has no tool, `tip=` cuts link 6 before the
+/// flange's face (the TCP): a tip that leaves none of it is refused by name,
+/// limited to link 6 or not, at a pose or along the run; the note says how
+/// much was left out, and that nothing was with `tip=0`.
+#[test]
+fn a_tip_that_leaves_none_of_link6_is_refused_by_the_engine() {
+    let mut app = demo_without_tool();
+    run(&mut app, "simulate collisions=false");
+    for line in [
+        "collision.check what=pose tip=30 bodies=IRB4600_link6",
+        "collision.check what=pose tip=30",
+        "collision.check tip=30 bodies=IRB4600_link6",
+        "collision.check tip=30",
+    ] {
+        let err = try_run(&mut app, line).unwrap_err();
+        assert!(
+            err.message.starts_with(
+                "IRB4600_link6 is not checked: a tip clearance of 30 mm leaves none of it"
+            ),
+            "{line}: {err}"
+        );
+        assert!(
+            err.message.ends_with("give a smaller tip="),
+            "{line}: {err}"
+        );
+    }
+    assert!(app.collisions.is_none());
+    // 20 mm takes the flange's disc whole and leaves the hub: checked, and
+    // the note says so.
+    let note = |out: &Outcome| {
+        out.rows
+            .iter()
+            .find(|r| r.starts_with("note: no tool is mounted"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let deep = run(&mut app, "collision.check what=pose tip=20");
+    let row = note(&deep);
+    assert!(
+        row.contains("link 6's last 20 mm before the flange's face (the TCP) were left out")
+            && row.contains(" pieces whole)"),
+        "{:?}",
+        deep.rows
+    );
+    let whole = run(&mut app, "collision.check what=pose tip=0");
+    assert_eq!(
+        note(&whole),
+        "note: no tool is mounted: the robot's base and links were checked, nothing beyond the \
+         flange; link 6 was checked whole, up to the flange's face",
+        "{:?}",
+        whole.rows
+    );
+}
+
+/// On a station whose robot has no tool, the tool names no body: every
+/// collision command that names it (`tool`, `tool0`) is refused by name
+/// with the reason, never answered "clear"; the matrix lists no pair of it
+/// (a pair kept from when a tool was mounted comes back with the tool).
+#[test]
+fn a_station_without_a_tool_refuses_the_tool_by_name() {
+    let mut app = demo_without_tool();
+    run(&mut app, "simulate collisions=false");
+    let undo_before = app.state.journal.undo_len();
+    for (line, word) in [
+        ("collision.check bodies=tool", "tool"),
+        ("collision.check what=pose bodies=tool0", "tool0"),
+        ("collision.check bodies=links,tool", "tool"),
+        ("collision.matrix a=tool0 b=Table on=false", "tool0"),
+        ("collision.matrix a=Table b=tool on=false", "tool"),
+    ] {
+        let err = try_run(&mut app, line).unwrap_err();
+        assert!(
+            err.message.starts_with(&format!(
+                "{word} names no collision body here: no tool is mounted on the station's robot"
+            )),
+            "{line}: {err}"
+        );
+        assert!(err.message.contains("Robot tab's Tool section"), "{err}");
+        assert!(err.unknown.is_none(), "{line}: a refusal, not a question");
+    }
+    assert_eq!(app.state.journal.undo_len(), undo_before);
+    assert!(app.collisions.is_none());
+    // A pair of the tool set while one was mounted: listed then, not once
+    // the tool is off, back when it is mounted again.
+    let tool = openstation_app::robot::ToolDef::default();
+    let mount = |app: &mut AppAutomation, t: Option<openstation_app::robot::ToolDef>| {
+        let AppState { robot, station, .. } = &mut app.state;
+        robot.as_mut().unwrap().set_tool(station, t).unwrap();
+    };
+    mount(&mut app, Some(tool.clone()));
+    run(&mut app, "collision.matrix a=tTool b=Table on=false");
+    let pair = "tTool - Table: off (you turned it off)".to_owned();
+    assert!(run(&mut app, "collision.matrix").rows.contains(&pair));
+    mount(&mut app, None);
+    let listed = run(&mut app, "collision.matrix");
+    assert!(
+        listed
+            .message
+            .starts_with("6 pairs off (6 by default, 0 by you)"),
+        "{}",
+        listed.message
+    );
+    assert!(
+        !listed
+            .rows
+            .iter()
+            .any(|r| r.to_ascii_lowercase().contains("tool")),
+        "{:?}",
+        listed.rows
+    );
+    mount(&mut app, Some(tool));
+    assert!(run(&mut app, "collision.matrix").rows.contains(&pair));
 }
 
 #[test]
@@ -621,15 +787,16 @@ fn collision_check_pose_without_run() {
     assert!(err.message.contains("simulate first"), "{err}");
     let clear = run(&mut app, "collision.check what=pose");
     assert_eq!(clear.message, "no pair in contact at the robot's pose");
+    // A tool is mounted: no note says one is missing.
     assert!(
-        clear
+        !clear
             .rows
             .iter()
             .any(|r| r.starts_with("note: no tool is mounted")),
         "{:?}",
         clear.rows
     );
-    // A box 25 mm out of the flange, on the stub that stands for a tool.
+    // A box 25 mm out of the flange, inside the tool's body there.
     let flange = {
         let robot = app.state.robot.as_ref().unwrap();
         app.state
@@ -651,11 +818,11 @@ fn collision_check_pose_without_run() {
     let hit = run(&mut app, "collision.check what=pose");
     assert_eq!(hit.message, "1 pair in contact at the robot's pose");
     assert!(
-        hit.rows[0].starts_with(&format!("tool0 - {name}  contact at")),
+        hit.rows[0].starts_with(&format!("tTool - {name}  contact at")),
         "{:?}",
         hit.rows
     );
-    // Limited to the links, the stub's contact is not looked at.
+    // Limited to the links, the tool's contact is not looked at.
     let links = run(&mut app, "collision.check what=pose bodies=links");
     assert_eq!(links.message, "no pair in contact at the robot's pose");
     // With a clearance, near misses come too (the clamp's neighbours on

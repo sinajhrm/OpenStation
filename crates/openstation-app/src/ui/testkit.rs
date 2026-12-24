@@ -559,6 +559,17 @@ impl Headless {
         &self.app.status
     }
 
+    /// Which panel the window shows, in words: the ribbon's tab, the
+    /// station panel's tab, the Simulation section's tab (Run, I/O …) and
+    /// whether the panel is open. Two equal answers are the same panel.
+    #[must_use]
+    pub fn panel_shown(&self) -> String {
+        format!(
+            "ribbon {:?}, station tab {:?}, section tab {:?}, panel open {}",
+            self.app.ribbon, self.app.station_tab, self.app.cell_ui.tab, self.app.show_properties
+        )
+    }
+
     /// Open the collision matrix editor, as Simulation ▸ Collision matrix
     /// does (it shows from the next frame).
     pub fn open_collision_matrix(&mut self) {

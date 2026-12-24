@@ -17,7 +17,15 @@
 //!   shapes are OpenStation's approximations, not ABB CAD.
 //! - The tool's last `tip_clearance_mm` (5 mm by default) before the TCP
 //!   is left out, as the TCP itself works on (or just above) the part.
-//!   Without a tool, a thin stub of 50 mm out of the flange stands for one.
+//! - Without a mounted tool ([`tool_body`], the one place that decides
+//!   it): a station's robot has no tool body, since its TCP is then the
+//!   flange and its targets put the flange on the parts; its base and
+//!   links are checked, nothing beyond the flange, and link 6's last
+//!   `tip_clearance_mm` before the flange's face (where the TCP is) is left
+//!   out as a tool's tip is (a tip clearance that leaves none of link 6 is
+//!   refused, never answered "clear"). An opened backup's
+//!   robot gets a thin stub of 50 mm out of the flange, since its moves
+//!   name `tooldata` the check does not read.
 //! - Between two samples of the run the joints move in a straight line in
 //!   joint space, which is what playback shows; contact times are exact
 //!   for that motion and never late (`kine::collide::sweep`).
@@ -25,8 +33,8 @@
 //!   (under one of its links or its tool in the station tree). Objects
 //!   under the robot's base stand still during a run and are checked.
 //! - A backup is checked the same way: the robot where the station places
-//!   it and the station's mounted tool (none when a backup opens), not the
-//!   `tooldata` each RAPID move names.
+//!   it and the station's mounted tool (none when a backup opens: the
+//!   stub), not the `tooldata` each RAPID move names.
 //!
 //! The engine's `collision.check` and `collision.matrix` (`api`) run
 //! through this module, and the window's check runs the same command.
@@ -35,8 +43,8 @@
 //! ([`active_at`]) and, with the live highlight on, where the robot stands
 //! ([`LiveCheck`], on a worker thread and a kept scene).
 //!
-//! For the full story: docs/decisions.md, packages M3-b3, M3-b4a and
-//! M3-b4b.
+//! For the full story: docs/decisions.md, packages M3-b3, M3-b4a, M3-b4b
+//! and M3-b4c.
 
 use crate::hook::AppAutomation;
 use crate::i18n::{WorkText as W, tw};
@@ -187,8 +195,15 @@ pub struct CollisionReport {
     pub invalid_intervals: usize,
     /// The clearance the check used (mm).
     pub clearance_mm: f64,
-    /// No tool is mounted: the 50 mm stub stood for one.
+    /// An opened backup's robot has no tool mounted: the 50 mm stub stood
+    /// for one ([`ToolBody::Stub`]).
     pub tool_stub: bool,
+    /// A station's robot has no tool mounted: nothing beyond the flange
+    /// was checked ([`ToolBody::Absent`]).
+    pub no_tool_body: bool,
+    /// With [`Self::no_tool_body`]: how much of link 6 before the flange's
+    /// face was left out; `None` when link 6 was checked whole.
+    pub flange_cut: Option<FlangeCut>,
     /// The run checked ([`crate::program::Simulation::run_id`]); `None`
     /// for a trajectory that is not a run of the window.
     pub run: Option<u64>,
@@ -225,9 +240,68 @@ pub struct PairHitNamed {
     pub point: DVec3,
 }
 
-/// The stub that stands for a missing tool, in the flange frame: a thin
-/// prism along the flange's Z out to [`TOOL0_STUB_MM`] less the tip
-/// clearance; nothing when the clearance takes it all.
+/// How much of link 6 a check of a station's robot without a tool left
+/// out before the flange's face, which holds the TCP there
+/// ([`ToolBody::Absent`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlangeCut {
+    /// The tip clearance left out before the flange's face (mm).
+    pub tip_mm: f64,
+    /// Link 6's convex pieces.
+    pub pieces: usize,
+    /// Of them, those that lay wholly within the tip clearance and so were
+    /// left out whole (never all: such a check is refused).
+    pub pieces_left_out: usize,
+}
+
+/// What the check takes for the robot's tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolBody {
+    /// A tool is mounted: its drawn pieces
+    /// ([`crate::robot::ToolDef::pieces`]).
+    Mounted,
+    /// No tool is mounted on an opened backup's robot: its moves name
+    /// `tooldata` the check does not read, so a thin 50 mm stub on the
+    /// flange stands for the tool ([`tool0_stub_pieces`]).
+    Stub,
+    /// No tool is mounted on a station's robot: the TCP is the flange
+    /// (`tool0`), so there is no tool body and no name for one; the base
+    /// and the links are checked, nothing beyond the flange, and link 6's
+    /// last tip clearance before the flange's face is left out (the face
+    /// works on the part there, as a tool's tip would).
+    Absent,
+}
+
+/// Why a station's robot without a tool has no tool body, for refusals
+/// that name the tool (`bodies=tool`, `tool0`): never "clear" for a body
+/// that is not there.
+pub const NO_TOOL_BODY: &str = "no tool is mounted on the station's robot, so the collision check \
+                                has no tool body (the TCP is the flange): its base and links are \
+                                checked, nothing beyond the flange; mount a tool in the Robot \
+                                tab's Tool section to check one";
+
+/// The one place that decides what stands for the robot's tool in every
+/// check (of a run, of a pose, the live highlight, the check after a run,
+/// the bodies a command can name and the matrix editor's rows): a mounted
+/// tool is itself; without one, an opened backup (`state.cell`) gets the
+/// stub and a station gets nothing. `None` without a robot. For the full
+/// story: docs/decisions.md, package M3-b4c.
+#[must_use]
+pub fn tool_body(state: &AppState) -> Option<ToolBody> {
+    let robot = state.robot.as_ref()?;
+    Some(if robot.tool.is_some() {
+        ToolBody::Mounted
+    } else if state.cell.is_some() {
+        ToolBody::Stub
+    } else {
+        ToolBody::Absent
+    })
+}
+
+/// The stub that stands for a missing tool in an opened backup, in the
+/// flange frame: a thin prism along the flange's Z out to
+/// [`TOOL0_STUB_MM`] less the tip clearance; nothing when the clearance
+/// takes it all.
 #[must_use]
 pub fn tool0_stub_pieces(tip_clearance_mm: f64) -> Vec<Mesh> {
     let tip = if tip_clearance_mm.is_finite() {
@@ -267,13 +341,53 @@ struct Prepared {
     model: RobotModel,
     description: &'static RobotDescription,
     base_world: Pose,
-    /// The tool's pieces in the flange frame.
+    /// The tool's pieces in the flange frame (none for
+    /// [`ToolBody::Absent`]).
     tool: Vec<Mesh>,
-    tool_stub: bool,
+    tool_body: ToolBody,
+    /// With [`ToolBody::Absent`] the flange carries the TCP: how much of
+    /// link 6 before the flange's face is left out (the tip clearance), as
+    /// a tool's tip is, and link 6's pieces so cut (never none: such a
+    /// check is refused); `None` leaves link 6 whole.
+    flange_cut: Option<(FlangeCut, Vec<ConvexPolytope>)>,
     statics: Vec<(BodyKey, Arc<Mesh>, Pose)>,
     names: BTreeMap<BodyKey, BodyName>,
     overrides: Vec<(BodyKey, BodyKey, bool)>,
     bodies: Option<Vec<BodyKey>>,
+}
+
+/// What of a convex piece of link 6 (at the zero pose, in the base frame)
+/// lies at least `tip_mm` before the flange's face, the plane through the
+/// flange frame's origin across its Z: with `tool0` that origin is the TCP,
+/// and what lies within the tip clearance of it is left out as a tool's
+/// tip is. The piece cut by that plane (its kept vertices and the points
+/// where the segments between a kept and a cut vertex cross the plane:
+/// their hull is the cut hull); `None` when nothing is left.
+fn cut_before_flange(
+    piece: &ConvexPolytope,
+    model: &RobotModel,
+    tip_mm: f64,
+) -> Option<ConvexPolytope> {
+    let origin = model.flange_zero.transform_point(DVec3::ZERO);
+    let axis = (model.flange_zero.transform_point(DVec3::Z) - origin).normalize_or_zero();
+    // Above 0: within the tip clearance of the face, or beyond it.
+    let height = |v: DVec3| (v - origin).dot(axis) + tip_mm;
+    let vertices = piece.vertices();
+    let (kept, cut): (Vec<DVec3>, Vec<DVec3>) =
+        vertices.iter().copied().partition(|v| height(*v) <= 0.0);
+    if cut.is_empty() || kept.is_empty() {
+        // Whole, or nothing left.
+        return ConvexPolytope::new(kept);
+    }
+    let mut points = kept.clone();
+    for &a in &kept {
+        for &b in &cut {
+            // ha <= 0 < hb: the crossing lies on the segment.
+            let (ha, hb) = (height(a), height(b));
+            points.push(a + (b - a) * (ha / (ha - hb)));
+        }
+    }
+    ConvexPolytope::new(points)
 }
 
 /// Why a part, fixture or obstacle of the station is not in the scene a
@@ -357,14 +471,17 @@ fn body_names(state: &AppState) -> BTreeMap<BodyKey, BodyName> {
         for (k, id) in (1_u8..).zip(robot.links) {
             names.insert(BodyKey::Link(k), named(id));
         }
-        let tool = match robot.tool_object {
-            Some(id) => named(id),
-            None => BodyName {
-                name: robot.tool_name().to_owned(),
-                object: None,
-            },
-        };
-        names.insert(BodyKey::Tool, tool);
+        // A station's robot without a tool has no tool body to name.
+        if tool_body(state) != Some(ToolBody::Absent) {
+            let tool = match robot.tool_object {
+                Some(id) => named(id),
+                None => BodyName {
+                    name: robot.tool_name().to_owned(),
+                    object: None,
+                },
+            };
+            names.insert(BodyKey::Tool, tool);
+        }
     }
     for o in station.objects() {
         if matches!(
@@ -394,9 +511,11 @@ impl Prepared {
                     .to_owned(),
             );
         }
-        let (tool, tool_stub) = match &robot.tool {
-            Some(t) => (t.pieces(opts.tip_clearance_mm), false),
-            None => (tool0_stub_pieces(opts.tip_clearance_mm), true),
+        let tool_body = tool_body(state).unwrap_or(ToolBody::Absent);
+        let tool = match (&robot.tool, tool_body) {
+            (Some(t), _) => t.pieces(opts.tip_clearance_mm),
+            (None, ToolBody::Stub) => tool0_stub_pieces(opts.tip_clearance_mm),
+            (None, _) => Vec::new(),
         };
         let movers = movers(robot);
         let statics: Vec<(BodyKey, Arc<Mesh>, Pose)> = station
@@ -429,6 +548,9 @@ impl Prepared {
                 if !held {
                     let (name, _) = name_of(&body_names(state), *key);
                     return Err(match key {
+                        BodyKey::Tool if tool_body == ToolBody::Absent => {
+                            format!("{} names no body: {NO_TOOL_BODY}", robot.tool_name())
+                        }
                         BodyKey::Tool => format!(
                             "{name} is not checked: the tip clearance leaves none of it (give a \
                              smaller tip=)"
@@ -441,12 +563,24 @@ impl Prepared {
                 }
             }
         }
+        // ASSUMPTION (OpenStation's choice, docs/decisions.md, package
+        // M3-b4c): with `tool0` the flange's face holds the TCP and so lies
+        // on the part at every target on its surface; its last tip clearance
+        // is left out as a tool's tip is, else every such program would
+        // report link 6 touching the part.
+        let tip = opts.tip_clearance_mm;
+        let flange_cut = if tool_body == ToolBody::Absent && tip.is_finite() && tip > 0.0 {
+            Some(cut_link6(state, robot, tip)?)
+        } else {
+            None
+        };
         Ok(Self {
             model: robot.model.clone(),
             description: robot.description,
             base_world,
             tool,
-            tool_stub,
+            tool_body,
+            flange_cut,
             statics,
             names: body_names(state),
             overrides: state.collision.overrides.clone(),
@@ -461,13 +595,16 @@ impl Prepared {
         let mut moving: Vec<MovingBody> = (0_u8..)
             .zip(shells.iter())
             .map(|(k, pieces)| {
-                MovingBody::link(
-                    k,
-                    pieces
+                let hulls = match &self.flange_cut {
+                    // The flange carries the TCP: its face's tip is left
+                    // out, as a tool's is (cut once, when gathered).
+                    Some((_, cut)) if k == 6 => cut.clone(),
+                    _ => pieces
                         .iter()
                         .filter_map(ConvexPolytope::from_mesh)
                         .collect(),
-                )
+                };
+                MovingBody::link(k, hulls)
             })
             .collect();
         let tool: Vec<ConvexPolytope> = self
@@ -514,6 +651,56 @@ impl Prepared {
     fn name(&self, key: BodyKey) -> (String, Option<ObjectId>) {
         name_of(&self.names, key)
     }
+
+    /// How much of link 6 the check leaves out, for its report.
+    fn flange_cut(&self) -> Option<FlangeCut> {
+        self.flange_cut.as_ref().map(|(cut, _)| *cut)
+    }
+}
+
+/// Link 6's pieces cut by the tip clearance `tip_mm` before the flange's
+/// face ([`cut_before_flange`]), and how much was left out.
+///
+/// # Errors
+/// When the tip clearance leaves none of link 6: a check without it would
+/// read as "clear" for a body it never looked at, so it is refused, as a
+/// tool the tip clearance takes whole is.
+fn cut_link6(
+    state: &AppState,
+    robot: &crate::robot::RobotInstance,
+    tip_mm: f64,
+) -> Result<(FlangeCut, Vec<ConvexPolytope>), String> {
+    let shells = robots::shell_pieces(robot.description);
+    let whole: Vec<ConvexPolytope> = shells[6]
+        .iter()
+        .filter_map(ConvexPolytope::from_mesh)
+        .collect();
+    let kept: Vec<ConvexPolytope> = whole
+        .iter()
+        .filter_map(|h| cut_before_flange(h, &robot.model, tip_mm))
+        .collect();
+    if kept.is_empty() {
+        let (name, _) = name_of(&body_names(state), BodyKey::Link(6));
+        // How far link 6 reaches behind the flange's face, for the sentence.
+        let origin = robot.model.flange_zero.transform_point(DVec3::ZERO);
+        let axis = (robot.model.flange_zero.transform_point(DVec3::Z) - origin).normalize_or_zero();
+        let depth = whole
+            .iter()
+            .flat_map(|h| h.vertices().iter())
+            .map(|v| (origin - *v).dot(axis))
+            .fold(0.0_f64, f64::max);
+        return Err(format!(
+            "{name} is not checked: a tip clearance of {tip_mm} mm leaves none of it (it reaches \
+             {depth:.1} mm behind the flange's face, which holds the TCP while no tool is \
+             mounted): give a smaller tip="
+        ));
+    }
+    let cut = FlangeCut {
+        tip_mm,
+        pieces: whole.len(),
+        pieces_left_out: whole.len() - kept.len(),
+    };
+    Ok((cut, kept))
 }
 
 fn name_of(names: &BTreeMap<BodyKey, BodyName>, key: BodyKey) -> (String, Option<ObjectId>) {
@@ -547,7 +734,7 @@ pub struct BodyEntry {
     /// Its name, as reports give it.
     pub name: String,
     /// Its station object; `None` for the stub that stands for a missing
-    /// tool.
+    /// tool in an opened backup.
     pub object: Option<ObjectId>,
     /// A part, fixture or obstacle the scene does not hold, and why (the
     /// same rule as the check's); `None` for every body that is checked.
@@ -555,8 +742,9 @@ pub struct BodyEntry {
 }
 
 /// Every body of the station's collision check, in the matrix's order:
-/// the robot's base, links and tool (the stub without one), then every
-/// part, fixture and obstacle (those the check leaves out marked with the
+/// the robot's base, links and tool (in an opened backup the stub without
+/// one; a station's robot without one has no tool body), then every part,
+/// fixture and obstacle (those the check leaves out marked with the
 /// reason). Empty without a robot.
 #[must_use]
 pub fn bodies(state: &AppState) -> Vec<BodyEntry> {
@@ -602,8 +790,15 @@ pub struct PoseCheck {
     pub joints: [f64; 6],
     /// The pairs in contact (or, with a clearance, closer than it).
     pub hits: Vec<PairHitNamed>,
-    /// No tool is mounted: the 50 mm stub stood for one.
+    /// An opened backup's robot has no tool mounted: the 50 mm stub stood
+    /// for one ([`ToolBody::Stub`]).
     pub tool_stub: bool,
+    /// A station's robot has no tool mounted: nothing beyond the flange
+    /// was checked ([`ToolBody::Absent`]).
+    pub no_tool_body: bool,
+    /// With [`Self::no_tool_body`]: how much of link 6 before the flange's
+    /// face was left out; `None` when link 6 was checked whole.
+    pub flange_cut: Option<FlangeCut>,
 }
 
 /// Check the robot where it stands now against itself and the station,
@@ -680,7 +875,9 @@ impl PoseJob {
         PoseCheck {
             joints: self.joints,
             hits,
-            tool_stub: self.prepared.tool_stub,
+            tool_stub: self.prepared.tool_body == ToolBody::Stub,
+            no_tool_body: self.prepared.tool_body == ToolBody::Absent,
+            flange_cut: self.prepared.flange_cut(),
         }
     }
 }
@@ -840,7 +1037,9 @@ impl CollisionJob {
             ca_fallbacks: merged.ca_fallbacks,
             invalid_intervals: merged.invalid_intervals,
             clearance_mm: self.clearance_mm,
-            tool_stub: self.prepared.tool_stub,
+            tool_stub: self.prepared.tool_body == ToolBody::Stub,
+            no_tool_body: self.prepared.tool_body == ToolBody::Absent,
+            flange_cut: self.prepared.flange_cut(),
             run: self.run,
             elapsed_s: started.elapsed().as_secs_f64(),
         }
@@ -1175,37 +1374,286 @@ mod tests {
         );
     }
 
+    /// The synthetic backup opened into a fresh state (written into a
+    /// temporary folder of the test's own, `tag`), with no tool mounted.
+    fn opened_backup(tag: &str) -> (AppState, std::path::PathBuf) {
+        let dir = scratch(tag);
+        let backup = dir.join("SampleCell");
+        crate::imported::write_sample_backup(&backup).unwrap();
+        let mut state = AppState::default();
+        state.import_backup(&backup).unwrap();
+        assert!(state.cell.is_some());
+        assert!(state.robot.as_ref().unwrap().tool.is_none());
+        (state, dir)
+    }
+
     #[test]
-    fn tool0_stub_still_detected() {
-        let mut state = bare_robot(false);
-        // Axis 1 turns by 0.3 rad into the block.
+    fn tool0_stub_only_in_a_backup() {
+        // Axis 1 turns by 0.3 rad into a block 30 mm out of the flange.
         let traj = axis1_sweep(-0.3, 0.0, 15);
-        let at = flange_at(&state, &[0.0; 6]);
-        add_block(
-            &mut state,
-            "Clamp",
-            ObjectKind::Obstacle,
-            at.transform_point(DVec3::new(0.0, 0.0, 30.0)),
-            5.0,
-        );
+        let with_block = |state: &mut AppState, out_mm: f64| {
+            let at = flange_at(state, &[0.0; 6]);
+            add_block(
+                state,
+                "Clamp",
+                ObjectKind::Obstacle,
+                at.transform_point(DVec3::new(0.0, 0.0, out_mm)),
+                5.0,
+            );
+        };
+        // A station's robot without a tool: no stub, so nothing reaches
+        // the block (the flange is the TCP there).
+        let mut station = bare_robot(false);
+        assert_eq!(tool_body(&station), Some(ToolBody::Absent));
+        with_block(&mut station, 30.0);
+        let report = check_run(&station, &traj, &CollisionOptions::default(), None).unwrap();
+        assert!(!report.tool_stub && report.no_tool_body);
+        assert!(report.events.is_empty(), "{:?}", report.events);
+        // An opened backup's robot without a tool: the stub stands for the
+        // tool its moves name, and finds the block.
+        let (mut state, dir) = opened_backup("stub");
+        assert_eq!(tool_body(&state), Some(ToolBody::Stub));
+        with_block(&mut state, 30.0);
         let report = check_run(&state, &traj, &CollisionOptions::default(), None).unwrap();
-        assert!(report.tool_stub);
+        assert!(report.tool_stub && !report.no_tool_body);
         assert_eq!(report.events.len(), 1, "{:?}", report.events);
         let e = &report.events[0];
         assert_eq!((e.a.as_str(), e.b.as_str()), ("tool0", "Clamp"));
         assert_eq!((e.a_key, e.a_id), (BodyKey::Tool, None));
         assert!(e.t > 0.0 && e.t <= 1.0, "{}", e.t);
         // A block beyond the stub's 45 mm (50 less the 5 mm tip) is clear.
-        let mut far = bare_robot(false);
-        add_block(
-            &mut far,
-            "Clamp",
-            ObjectKind::Obstacle,
-            at.transform_point(DVec3::new(0.0, 0.0, 52.0)),
-            5.0,
-        );
+        let (mut far, far_dir) = opened_backup("stub_far");
+        with_block(&mut far, 52.0);
         let clear = check_run(&far, &traj, &CollisionOptions::default(), None).unwrap();
         assert!(clear.events.is_empty(), "{:?}", clear.events);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&far_dir);
+    }
+
+    /// Every source in one rule: a station (no tool body), an opened
+    /// backup (the stub) and a station file that links a backup, which
+    /// opens with that backup (the stub, as the backup's moves name
+    /// `tooldata`); a mounted tool is itself in each.
+    #[test]
+    fn a_station_file_that_links_a_backup_keeps_the_stub() {
+        let (opened, dir) = opened_backup("linked");
+        let backup = dir.join("SampleCell");
+        let mut station = AppState::demo();
+        assert_eq!(tool_body(&station), Some(ToolBody::Absent));
+        station.cell = Some(crate::imported::ImportedCell::open(&backup).unwrap());
+        let mut linked =
+            crate::archive::load_text(&crate::archive::save_text(&station).unwrap()).unwrap();
+        assert!(linked.cell.is_some(), "{:?}", linked.load_notes);
+        for (label, state) in [("backup", &opened), ("linked station file", &linked)] {
+            assert_eq!(tool_body(state), Some(ToolBody::Stub), "{label}");
+            let tool = bodies(state)
+                .into_iter()
+                .find(|b| b.key == BodyKey::Tool)
+                .unwrap_or_else(|| panic!("{label}: no tool body"));
+            assert_eq!(
+                (tool.name.as_str(), tool.object),
+                ("tool0", None),
+                "{label}"
+            );
+            let scene = scene_for(state, &CollisionOptions::default()).unwrap();
+            assert_eq!(scene.moving().len(), 8, "{label}");
+        }
+        // A tool mounted on the linked station is itself.
+        let AppState { robot, station, .. } = &mut linked;
+        robot
+            .as_mut()
+            .unwrap()
+            .set_tool(station, Some(ToolDef::default()))
+            .unwrap();
+        assert_eq!(tool_body(&linked), Some(ToolBody::Mounted));
+        assert_eq!(body_name(&linked, BodyKey::Tool).0, "tTool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_flange_face_is_left_out_by_the_tip_on_a_station_without_a_tool() {
+        // A 5 mm cube on the flange's axis where the robot stands, reaching
+        // 0.5 mm into the flange's face (its centre 2 mm out).
+        let link6_hit = |state: &AppState, tip: f64| {
+            let opts = CollisionOptions {
+                tip_clearance_mm: tip,
+                ..CollisionOptions::default()
+            };
+            check_current_pose(state, &opts)
+                .unwrap()
+                .hits
+                .iter()
+                .any(|h| h.a_key == BodyKey::Link(6) && h.b == "Clamp")
+        };
+        let on_face = |state: &mut AppState, out_mm: f64, half: f32| {
+            let q = state.robot.as_ref().unwrap().joints;
+            let at = flange_at(state, &q).transform_point(DVec3::new(0.0, 0.0, out_mm));
+            add_block(state, "Clamp", ObjectKind::Obstacle, at, half)
+        };
+        // A station without a tool: the flange carries the TCP, so its
+        // face within the tip clearance is left out, as a tool's tip is.
+        let mut station = bare_robot(false);
+        let clamp = on_face(&mut station, 2.0, 2.5);
+        assert!(!link6_hit(&station, DEFAULT_TIP_CLEARANCE_MM));
+        // Without a tip clearance the face is checked, and touches it.
+        assert!(link6_hit(&station, 0.0));
+        // Deeper than the tip clearance: found.
+        station.station.remove_object(clamp).unwrap();
+        on_face(&mut station, -10.0, 3.0);
+        assert!(link6_hit(&station, DEFAULT_TIP_CLEARANCE_MM));
+        // With a tool mounted the tool carries the TCP: link 6 is whole.
+        let mut tooled = bare_robot(true);
+        on_face(&mut tooled, 2.0, 2.5);
+        assert!(link6_hit(&tooled, DEFAULT_TIP_CLEARANCE_MM));
+        // So it is in an opened backup, where the stub stands for the tool.
+        let (mut backup, dir) = opened_backup("flange_face");
+        on_face(&mut backup, 2.0, 2.5);
+        assert!(link6_hit(&backup, DEFAULT_TIP_CLEARANCE_MM));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_station_without_a_tool_has_no_stub() {
+        let mut state = AppState::demo();
+        assert_eq!(tool_body(&state), Some(ToolBody::Absent));
+        // No tool body: not among the bodies a command names, not in the
+        // scene, and a check limited to it is refused with the reason.
+        assert!(bodies(&state).iter().all(|b| b.key != BodyKey::Tool));
+        let opts = CollisionOptions::default();
+        let scene = scene_for(&state, &opts).unwrap();
+        assert_eq!(scene.moving().len(), 7, "base and six links");
+        let only_tool = CollisionOptions {
+            bodies: Some(vec![BodyKey::Tool]),
+            ..CollisionOptions::default()
+        };
+        let err = check_current_pose(&state, &only_tool).unwrap_err();
+        assert!(err.contains(NO_TOOL_BODY), "{err}");
+        // The demo's run puts the flange on the plate: clear without the
+        // stub that stood for a tool there.
+        let sim = crate::program::simulate(
+            &state.station,
+            state.robot.as_ref().unwrap(),
+            &state.program,
+        )
+        .unwrap();
+        assert!(sim.report.error.is_none());
+        let traj = &sim.report.trajectory;
+        let clear = check_run(&state, traj, &opts, None).unwrap();
+        assert!(clear.samples > 10);
+        assert!(clear.events.is_empty(), "{:?}", clear.events);
+        assert!(!clear.tool_stub && clear.no_tool_body);
+        // A block on the flange's axis 25 mm out where the run ends (on
+        // the stub, were there one) is not reported.
+        let last = traj.last().unwrap().joints;
+        let out = flange_at(&state, &last).transform_point(DVec3::new(0.0, 0.0, 25.0));
+        add_block(&mut state, "Clamp", ObjectKind::Obstacle, out, 5.0);
+        let report = check_run(&state, traj, &opts, None).unwrap();
+        assert!(report.events.is_empty(), "{:?}", report.events);
+        // A block that link 6 passes through is: on the flange's axis 20 mm
+        // behind its face where the run ends (inside the flange, beyond
+        // the 5 mm tip clearance).
+        let robot = state.robot.as_ref().unwrap();
+        let link6_name = format!("{}_link6", robot.description.object_name);
+        let centre = flange_at(&state, &last).transform_point(DVec3::new(0.0, 0.0, -20.0));
+        add_block(&mut state, "Block", ObjectKind::Part, centre, 5.0);
+        let report = check_run(&state, traj, &opts, None).unwrap();
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|e| e.a_key == BodyKey::Link(6) && e.a == link6_name && e.b == "Block"),
+            "{:?}",
+            report.events
+        );
+        assert!(report.events.iter().all(|e| e.b != "Clamp"));
+        assert!(report.events.iter().all(|e| e.a_key != BodyKey::Tool));
+    }
+
+    /// A tip clearance that leaves none of link 6 on a station without a
+    /// tool is refused, never a "clear" answer for a body the check did not
+    /// hold; one that leaves part of it says how much was left out.
+    #[test]
+    fn a_tip_that_leaves_none_of_link6_is_refused() {
+        let mut state = AppState::demo();
+        assert_eq!(tool_body(&state), Some(ToolBody::Absent));
+        let robot = state.robot.as_ref().unwrap();
+        let link6_name = format!("{}_link6", robot.description.object_name);
+        // Link 6 runs from 0.8 d6 to d6 past the wrist (the shells'
+        // proportions): 27 mm on the demo's IRB 4600-40/2.55.
+        let link6_mm = 0.2 * robot.description.links.d6;
+        // A block in link 6's hub 20 mm behind the flange's face where the
+        // robot stands (beyond the disc, inside the hub).
+        let q = robot.joints;
+        let centre = flange_at(&state, &q).transform_point(DVec3::new(0.0, 0.0, -20.0));
+        add_block(&mut state, "Block", ObjectKind::Part, centre, 3.0);
+        let with = |tip: f64, bodies: Option<Vec<BodyKey>>| CollisionOptions {
+            tip_clearance_mm: tip,
+            bodies,
+            ..CollisionOptions::default()
+        };
+        let only6 = Some(vec![BodyKey::Link(6)]);
+        // The default tip: found, a part of link 6 left out.
+        let found =
+            check_current_pose(&state, &with(DEFAULT_TIP_CLEARANCE_MM, only6.clone())).unwrap();
+        assert!(
+            found
+                .hits
+                .iter()
+                .any(|h| h.a_key == BodyKey::Link(6) && h.b == "Block"),
+            "{:?}",
+            found.hits
+        );
+        let cut = found.flange_cut.unwrap();
+        assert_eq!(cut.tip_mm, DEFAULT_TIP_CLEARANCE_MM);
+        assert!(
+            cut.pieces >= 1 && cut.pieces_left_out < cut.pieces,
+            "{cut:?}"
+        );
+        // A tip longer than link 6: limited to link 6, or every pair, at a
+        // pose or along a run, the check is refused by name with the reason.
+        let tip = link6_mm + 3.0;
+        let sim = crate::program::simulate(
+            &state.station,
+            state.robot.as_ref().unwrap(),
+            &state.program,
+        )
+        .unwrap();
+        let traj = &sim.report.trajectory;
+        for bodies in [only6.clone(), None] {
+            let err = check_current_pose(&state, &with(tip, bodies.clone())).unwrap_err();
+            assert!(
+                err.starts_with(&format!(
+                    "{link6_name} is not checked: a tip clearance of {tip} mm leaves none of it"
+                )),
+                "{err}"
+            );
+            assert!(err.ends_with("give a smaller tip="), "{err}");
+            let err = check_run(&state, traj, &with(tip, bodies), None).unwrap_err();
+            assert!(err.starts_with(&link6_name), "{err}");
+        }
+        // A tip that takes the flange's disc whole but leaves the hub:
+        // checked, the block found, and the pieces left out whole counted.
+        let deep = check_current_pose(&state, &with(link6_mm - 10.0, only6.clone())).unwrap();
+        assert!(deep.hits.iter().any(|h| h.b == "Block"), "{:?}", deep.hits);
+        let cut = deep.flange_cut.unwrap();
+        assert!(cut.pieces_left_out >= 1, "{cut:?}");
+        // No tip clearance: link 6 whole, nothing left out.
+        let whole = check_current_pose(&state, &with(0.0, only6)).unwrap();
+        assert!(whole.no_tool_body && whole.flange_cut.is_none());
+        // A mounted tool carries the TCP: link 6 is whole at any tip.
+        let AppState { robot, station, .. } = &mut state;
+        robot
+            .as_mut()
+            .unwrap()
+            .set_tool(station, Some(ToolDef::default()))
+            .unwrap();
+        let tooled = check_current_pose(&state, &with(tip, Some(vec![BodyKey::Link(6)]))).unwrap();
+        assert!(tooled.flange_cut.is_none() && !tooled.no_tool_body);
+        assert!(
+            tooled.hits.iter().any(|h| h.b == "Block"),
+            "{:?}",
+            tooled.hits
+        );
     }
 
     /// The largest coordinate along the TCP direction over every vertex.
@@ -1536,8 +1984,10 @@ mod tests {
                 }
                 let scene = scene_for(&state, &CollisionOptions::default())
                     .unwrap_or_else(|| panic!("{}: no scene", desc.id));
-                // Base, six links and the tool (the stub without one).
-                assert_eq!(scene.moving().len(), 8, "{}", desc.id);
+                // Base, six links and the tool (a station's robot without
+                // one has no tool body).
+                let bodies = if tool { 8 } else { 7 };
+                assert_eq!(scene.moving().len(), bodies, "{}", desc.id);
                 assert_eq!(
                     scene.matrix.reason(BodyKey::Link(1), BodyKey::Link(2)),
                     Some(OffReason::Adjacent)
@@ -1549,17 +1999,19 @@ mod tests {
                 assert!(robot_pairs.is_empty(), "{}: {robot_pairs:?}", desc.id);
                 // That holds by construction (pairs touching at home are
                 // turned off), so the pairs turned off for it are checked
-                // too: no catalog robot's shells (nor the tool or the stub)
-                // touch a body other than their neighbours at home. A shell
-                // piece put in the wrong place shows up here.
+                // too: no catalog robot's shells (nor the tool) touch a
+                // body other than their neighbours at home. A shell piece
+                // put in the wrong place shows up here.
                 let at_home: Vec<_> = scene
                     .matrix
                     .off_pairs()
                     .filter(|p| p.2 == OffReason::TouchAtHome)
                     .collect();
                 assert!(at_home.is_empty(), "{} tool {tool}: {at_home:?}", desc.id);
-                // Only the neighbours are off: base-1 ... 5-6 and 6-tool.
-                assert_eq!(scene.matrix.off_pairs().count(), 7, "{}", desc.id);
+                // Only the neighbours are off: base-1 ... 5-6, and 6-tool
+                // with a tool.
+                let neighbours = if tool { 7 } else { 6 };
+                assert_eq!(scene.matrix.off_pairs().count(), neighbours, "{}", desc.id);
             }
         }
     }

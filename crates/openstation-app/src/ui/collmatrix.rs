@@ -29,8 +29,9 @@ use std::time::Duration;
 /// Two bodies in contact that the 3D view shows now.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Contact {
-    /// Their station objects (the stub that stands for a missing tool has
-    /// none: nothing of it is tinted, the cross and label still show).
+    /// Their station objects (the stub that stands for a missing tool in
+    /// an opened backup has none: nothing of it is tinted, the cross and
+    /// label still show).
     pub ids: [Option<ObjectId>; 2],
     /// Where (world, mm).
     pub point: DVec3,
@@ -48,7 +49,8 @@ struct Body {
     /// part's name.
     label: String,
     /// How `collision.matrix` names it: the object's name when that names
-    /// it alone, else `id:<n>`; the stub `tool`.
+    /// it alone, else `id:<n>`; the stub (an opened backup's robot without
+    /// a tool) `tool`. A station's robot without a tool has no tool row.
     entry: String,
 }
 
@@ -63,8 +65,17 @@ struct MatrixView {
 
 /// What the editor's view was made from: the undo history's generation,
 /// the station's first mesh (kept alive in the cache, so its address names
-/// this station), the object count, the robot and its tool.
-type Stamp = (u64, usize, usize, Option<u64>, Option<u64>);
+/// this station), the object count, the robot, its tool and what stands
+/// for the tool (a station's robot without one has no tool row, an opened
+/// backup's has the stub's).
+type Stamp = (
+    u64,
+    usize,
+    usize,
+    Option<u64>,
+    Option<u64>,
+    Option<collision::ToolBody>,
+);
 
 fn stamp(state: &crate::state::AppState) -> Stamp {
     let robot = state.robot.as_ref();
@@ -77,6 +88,7 @@ fn stamp(state: &crate::state::AppState) -> Stamp {
         state.station.objects().len(),
         robot.map(|r| r.base.0),
         robot.and_then(|r| r.tool_object).map(|t| t.0),
+        collision::tool_body(state),
     )
 }
 
