@@ -693,6 +693,90 @@ fn the_program_serves_mcp_on_its_standard_input_and_output() {
     let _ = std::fs::remove_dir_all(&profile);
 }
 
+/// SC-M8-01: a headless `--mcp --headless` session's `view` returns a
+/// picture of the 3D view, drawn offscreen (M8-2a11). Where
+/// `OPENSTATION_TEST_GPU=1` is set a picture is required; a computer
+/// without a graphics adapter answers the no-adapter sentence instead, and
+/// the test says which it saw.
+#[test]
+#[allow(clippy::print_stdout)] // "picture" or "no adapter", for the CI log
+fn headless_mcp_view_returns_a_picture() {
+    let profile = std::env::temp_dir().join(format!(
+        "openstation-mcp-view-{}-{}",
+        std::process::id(),
+        mcp::random_hex()
+    ));
+    let home = profile.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_openstation-app"))
+        .args(["--mcp", "--headless"])
+        .env("APPDATA", &profile)
+        .env("LOCALAPPDATA", profile.join("local"))
+        .env("XDG_CONFIG_HOME", &profile)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let msgs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "Process test"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "view", "arguments": {"view": "iso"}}}),
+    ];
+    for m in &msgs {
+        stdin
+            .write_all(format!("{}\n", serde_json::to_string(m).unwrap()).as_bytes())
+            .unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "one answer per request");
+    let r = &lines[1]["result"];
+    let said = text(r);
+    if r["isError"] == true {
+        assert_eq!(
+            said,
+            openstation_app::i18n::tw(openstation_app::i18n::WorkText::ViewNoAdapter)
+        );
+        assert!(
+            !std::env::var("OPENSTATION_TEST_GPU").is_ok_and(|v| v == "1"),
+            "OPENSTATION_TEST_GPU=1 needs a picture: {said}"
+        );
+        println!("no adapter: {said}");
+    } else {
+        // The picture: a PNG of the size the window's pictures have.
+        let image = r["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "image")
+            .unwrap_or_else(|| panic!("no picture in {r}"));
+        assert_eq!(image["mimeType"], "image/png");
+        let png = codec::base64::decode(image["data"].as_str().unwrap()).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert_eq!((w, h), (1024, 640));
+        assert_eq!(said, "The 3D view (1024 × 640 px)");
+        println!("picture");
+    }
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
 #[test]
 fn every_tool_schema_is_an_object_with_known_types() {
     let tools = openstation_app::agent::tools();

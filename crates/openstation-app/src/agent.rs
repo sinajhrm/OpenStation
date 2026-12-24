@@ -244,11 +244,11 @@ fn view_tool() -> Value {
         "name": VIEW_TOOL,
         "title": "View the station",
         "description": "A picture (PNG) of OpenStation's 3D view — as it is, from a named side, \
-                        or fitted to things — to check your work. Needs the OpenStation window.",
+                        or fitted to things — to check your work.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "view": {"type": "string", "enum": ["current", "iso", "top", "front", "back", "left", "right"], "description": "from where (default: as it is)"},
+                "view": {"type": "string", "enum": ["current", "iso", "top", "bottom", "front", "back", "left", "right"], "description": "from where (default: as it is)"},
                 "fit": {"type": "string", "description": "names of things to fit in the picture, comma separated (default: as it is)"}
             },
             "additionalProperties": false
@@ -399,13 +399,9 @@ pub enum Next {
 
 /// The answer to a tool call: what to do next.
 pub fn call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next {
+    // With or without the window: without it the picture is drawn offscreen
+    // (`render::offscreen`).
     if tc.name == VIEW_TOOL {
-        if !env.window {
-            return reply_error(
-                "The 3D view needs the OpenStation window: open OpenStation and turn on MCP in \
-                 Preferences (AI applications). Use overview and describe meanwhile.",
-            );
-        }
         return Next::Capture {
             view: tc
                 .arguments
@@ -1981,7 +1977,8 @@ mod tests {
             panic!()
         };
         assert!(r.is_error);
-        // Files always ask; view needs the window; unknown tools are unknown.
+        // Files always ask; view is a picture with or without the window;
+        // unknown tools are unknown.
         assert!(matches!(
             call(&mut app, &win, &tc("save", json!({"path": "x.ostation"}))),
             Next::Approve(Approval { files: true, .. })
@@ -2000,7 +1997,7 @@ mod tests {
         ));
         assert!(matches!(
             call(&mut app, &auto, &tc("view", json!({}))),
-            Next::Reply(_)
+            Next::Capture { view, fit: None } if view == "current"
         ));
         assert!(matches!(
             call(&mut app, &auto_win, &tc("view", json!({"view": "top"}))),

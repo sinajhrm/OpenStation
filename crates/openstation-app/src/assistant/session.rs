@@ -1426,6 +1426,8 @@ pub fn run_tool_headless(
             a.call
         )),
         Next::AskHere { questions, .. } => ask(&questions),
-        Next::Capture { .. } => mcp::ToolResult::error("the 3D view needs the OpenStation window"),
+        Next::Capture { view, fit } => {
+            crate::render::offscreen::view_result(app, &view, fit.as_deref())
+        }
     }
 }

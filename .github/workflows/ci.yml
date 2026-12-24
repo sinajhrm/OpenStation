@@ -57,6 +57,16 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
 
+      # M8-2a11: `view` without the window draws offscreen through wgpu,
+      # which needs a graphics adapter; on Linux the software Vulkan driver
+      # is one (the smoke run below installs it too). A system without an
+      # adapter answers the no-adapter sentence, which the tests accept.
+      - name: Install software Vulkan for offscreen pictures (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+
       - name: Test
         # --no-fail-fast: one run shows every failing test, not only the
         # first failing crate's.
@@ -83,6 +93,16 @@ jobs:
           out=$(cargo test --workspace --locked --lib text_round_trips_through_the_system_clipboard_when_asked 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           echo "$out" | grep -q "test result: ok. 1 passed"
+
+      # M8-2a11: whether this system drew the offscreen picture ("picture")
+      # or has no graphics adapter ("no adapter"). The Test step ran the test
+      # already; this run only shows what it printed. OPENSTATION_TEST_GPU=1
+      # (a picture required) is set for a system only after a run here
+      # printed "picture" (docs/decisions.md, package M8-2a11).
+      - name: Offscreen picture, picture or no adapter
+        if: always()
+        shell: bash
+        run: cargo test --workspace --locked --test headless_view -- --nocapture
 
       # Widest first, so a system whose C library drifts towards the tolerance
       # is seen here before a test fails. 1 means the limit; a line that

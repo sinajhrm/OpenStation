@@ -9,8 +9,11 @@
 //!   `CallbackResources` and is reached from the UI thread via the frame's
 //!   `RenderState` (mesh uploads) and from the paint callback (drawing).
 //! - [`SceneFrame`] (per frame, CPU): everything one frame draws — camera
-//!   globals, per-object draw items, world-space lines — assembled by the UI
-//!   layer from the station, with no GPU types involved.
+//!   globals, per-object draw items, world-space lines — assembled from the
+//!   station by [`frame::station_frame`] (the window adds its own extras),
+//!   with no GPU types involved.
+//! - [`offscreen`] (GPU, no window): the same renderer drawing into a
+//!   texture, for a picture of the 3D view where there is no window.
 //!
 //! Display modes map to draws as follows: `Shaded` draws triangles;
 //! `ShadedEdges` adds unique-edge lines; `Wireframe` draws only those lines;
@@ -25,7 +28,9 @@
 //! Order: opaque fills, edges, points, transparent fills, lines, hidden
 //! lines — lines are not hidden by see-through parts.
 
+pub mod frame;
 pub mod geometry;
+pub mod offscreen;
 pub mod plan;
 
 use eframe::egui_wgpu::{self, wgpu};

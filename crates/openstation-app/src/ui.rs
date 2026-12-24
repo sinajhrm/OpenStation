@@ -5,17 +5,16 @@
 
 use crate::hook::AppAutomation;
 use crate::i18n::{Text, tr};
-use crate::look::{Pen, Role};
-use crate::program::{self, MoveKind};
+use crate::look::Pen;
+use crate::program;
 use crate::render::geometry::{self, LineVertex};
-use crate::render::plan::{self, EdgeLook, ObjectDraw};
-use crate::render::{DrawItem, EdgeStyle, Globals, SceneCallback, SceneFrame, SceneRenderer};
+use crate::render::{SceneCallback, SceneFrame, SceneRenderer};
 use crate::state::{AppState, ClickTool};
 use crate::transform::{Space, Subject};
 use eframe::egui;
 use glam::{DVec2, DVec3};
 use rapid_core::diag::Severity;
-use station_model::scene::{DisplayMode, ObjectId, ObjectKind, Pose, Rgba, TargetId};
+use station_model::scene::{DisplayMode, ObjectId, ObjectKind, Pose, TargetId};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -290,6 +289,8 @@ pub struct OpenStationApp {
     demo_drag: Option<handles::DemoDrag>,
     /// A scripted menu opening (`--demo-menu`).
     demo_pointer: Option<context::DemoPointer>,
+    /// `--demo-menu viewref`: the window draws the 3D scene alone.
+    view_ref: bool,
     /// Where named widgets were laid out this frame (for the scripted
     /// pointer).
     marks: std::collections::HashMap<&'static str, egui::Rect>,
@@ -602,6 +603,13 @@ impl OpenStationApp {
                 info.name, info.backend, info.driver, info.driver_info
             );
             log::info!(target: "openstation", "graphics: {gpu}");
+            // A headless `view` draws into Rgba8Unorm: an sRGB window format
+            // here would make the two pictures differ (render::offscreen).
+            log::info!(
+                target: "openstation",
+                "graphics: window colour format {:?}",
+                rs.target_format
+            );
             crate::diag::set_gpu(gpu);
         }
         let mut state = AppState::demo();
@@ -660,6 +668,7 @@ impl OpenStationApp {
             demo_pointer: demo_menu
                 .as_deref()
                 .and_then(context::DemoPointer::for_menu),
+            view_ref: false,
             marks: std::collections::HashMap::new(),
             settings,
             hover: None,
@@ -920,6 +929,7 @@ impl OpenStationApp {
             Some("alignpath") => app.demo_align(true),
             Some("tostation") => app.demo_code_to_station(),
             Some("ortho") => app.automation.state.camera.orthographic = true,
+            Some("viewref") => app.view_ref_scene(),
             Some(m @ ("movewin" | "confghost" | "treeshift")) => app.demo_move_scene(m),
             Some("simman") => app.demo_sim_manager(),
             // The I/O tab set up through the io.* commands, after a run.
@@ -2092,221 +2102,51 @@ impl OpenStationApp {
             viewport_px,
             &mut measure_lines,
         );
-        let state = &mut self.automation.state;
-        let camera = &state.camera;
-        let aspect = viewport_px.x / viewport_px.y;
-        let eye = camera.eye();
-        let globals = Globals {
-            view_proj: camera.view_projection(aspect).as_mat4().to_cols_array_2d(),
-            eye: [eye.x as f32, eye.y as f32, eye.z as f32, 0.0],
-            light: {
-                let l = DVec3::new(0.35, 0.25, 1.0).normalize();
-                [l.x as f32, l.y as f32, l.z as f32, 0.0]
-            },
-            misc: [3.0, viewport_px.x as f32, viewport_px.y as f32, 1.0],
-            halo: crate::look::halo_color(),
-            pens: crate::look::gpu_pens(),
-        };
-
-        let mut lines: Vec<LineVertex> = if self.show_grid {
-            geometry::grid_lines(10, 500.0, 2)
-        } else {
-            Vec::new()
-        };
-        // How parts' edges are drawn: the pens' widths and colours.
-        let edge_w = crate::look::width(Pen::Edge);
-        let sel_w = crate::look::width(Pen::Selected);
-        let hover_w = crate::look::width(Pen::Hover);
-        let edge_role = crate::look::color(Role::Edge);
-        let sel_lin = linear(crate::look::color(Role::Selected));
-        let hover_lin = linear(crate::look::color(Role::Hover));
-        let mut items = Vec::new();
-        let mut new_meshes = Vec::new();
-        let preview = state.transform_preview();
-        let focus = self.focus;
+        // The station's part (parts, robot, targets, paths, work objects,
+        // the camera): what a picture without the window draws too
+        // (`render::frame`). The window's extras follow.
         let hovered = self.hover.as_ref().map(|h| h.what);
-        // Bodies in contact (the collision check during playback, the live
-        // highlight): a handful at most.
-        let contacts = &self.coll.contacts;
-
-        for obj in state.station.objects() {
-            let selected =
-                state.selected == Some(obj.id) || state.selection.objects.contains(&obj.id);
-            let in_contact = contacts.iter().any(|c| c.ids.contains(&Some(obj.id)));
-            // Under the pointer (the selection is not also "hovered").
-            let hover = !selected && hovered == Some(Focus::Object(obj.id));
-            // Edges: the selection outlined bold (a CAD part's real edges,
-            // or a small mesh's), the part under the pointer outlined, the
-            // edge display modes as the Edge pen says.
-            let outlined = obj
-                .mesh
-                .and_then(|m| state.station.mesh(m))
-                .is_some_and(plan::outlined);
-            // What this object draws, from the station as it is this frame
-            // (hidden, its own or the global display mode, its opacity).
-            let draw = plan::object_draw(&state.station, obj.id, selected, hover, outlined);
-            if draw == ObjectDraw::Hidden {
-                continue;
-            }
-            let Some(world) = state.station.world_pose(obj.id) else {
-                continue;
-            };
-            if obj.kind == ObjectKind::WorkObject && self.show_frames {
-                let pen = if selected { Pen::Selected } else { Pen::Frame };
-                geometry::push_triad(&mut lines, world, 150.0, pen);
-            }
-            let Some(mesh_id) = obj.mesh else { continue };
-            let (mode, opacity) = match draw {
-                ObjectDraw::Hidden | ObjectDraw::NoGeometry => continue,
-                ObjectDraw::BoundingBox { .. } => {
-                    if let Some(mesh) = state.station.mesh(mesh_id)
-                        && let Some(bounds) = mesh.bounds()
-                    {
-                        let Rgba([r, g, b, _]) = obj.display.color;
-                        let color = if selected {
-                            crate::look::color(Role::Selected)
-                        } else {
-                            [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255]
-                        };
-                        let pen = if selected {
-                            Pen::Selected
-                        } else {
-                            Pen::Envelope
-                        };
-                        geometry::push_aabb(&mut lines, bounds, world, color, pen);
-                    }
-                    continue;
-                }
-                ObjectDraw::Mesh { mode, opacity, .. } => (mode, opacity),
-            };
-            let Rgba([r, g, b, _]) = obj.display.color;
-            // In contact: toward the collision colour first, then the
-            // selected and hover tints over it.
-            let [r, g, b] = if in_contact {
-                crate::look::collision_tint([r, g, b])
-            } else {
-                [r, g, b]
-            };
-            // Selected: toward orange; under the pointer: toward light blue.
-            let tint = |c: f32, toward: f32, hot: f32| {
-                if selected {
-                    c * 0.55 + toward * 0.45
-                } else if hover {
-                    c * 0.7 + hot * 0.3
-                } else {
-                    c
-                }
-            };
-            let color = [
-                tint(r, 1.0, 0.55),
-                tint(g, 0.55, 0.8),
-                tint(b, 0.1, 1.0),
-                opacity,
-            ];
-            // A scale drag in progress shows the part stretched about its
-            // own origin; the mesh is only rebuilt on release.
-            let mut affine = world.to_affine();
-            if let Some(p) = &preview
-                && p.subject == Subject::Object(obj.id)
-                && p.scale != DVec3::ONE
-            {
-                affine *= glam::DAffine3::from_scale(p.scale);
-            }
-            let own = if edge_role[3] > 0 {
-                linear(edge_role)
-            } else if mode == DisplayMode::Wireframe {
-                [color[0], color[1], color[2], 1.0]
-            } else {
-                [color[0] * 0.25, color[1] * 0.25, color[2] * 0.25, 1.0]
-            };
-            let edges = plan::edge_look(mode, selected, hover, outlined).map(|look| match look {
-                EdgeLook::Selected => EdgeStyle {
-                    color: sel_lin,
-                    width: sel_w * 0.75,
-                    halo: true,
-                },
-                EdgeLook::Hovered => EdgeStyle {
-                    color: hover_lin,
-                    width: hover_w * 0.6,
-                    halo: false,
-                },
-                EdgeLook::Own => EdgeStyle {
-                    color: own,
-                    width: edge_w,
-                    halo: false,
-                },
-            });
-            items.push(DrawItem {
-                mesh: mesh_id.0,
-                model: glam::DMat4::from(affine).as_mat4().to_cols_array_2d(),
-                color,
-                mode,
-                depth: (world.translation - eye).length(),
-                edges,
-            });
-        }
-
-        // A cross where each pair in contact touches.
-        for c in contacts {
-            cell::push_cross(
-                &mut lines,
-                c.point,
-                30.0,
-                crate::look::color(Role::Collision),
-                Pen::Selected,
-            );
-        }
-
-        // Station targets; focused or multi-selected ones stand out.
-        if self.show_targets {
-            for target in state.station.targets() {
-                if let Some(pose) = state.station.target_world_pose(target.id) {
-                    if focus == Focus::Target(target.id)
-                        || state.selection.targets.contains(&target.id)
-                    {
-                        geometry::push_triad(&mut lines, pose, 110.0, Pen::Selected);
-                        cell::push_cross(
-                            &mut lines,
-                            pose.translation,
-                            25.0,
-                            cell::color_selected(),
-                            Pen::Selected,
-                        );
-                    } else if hovered == Some(Focus::Target(target.id)) {
-                        geometry::push_triad(&mut lines, pose, 85.0, Pen::Hover);
-                        cell::push_cross(
-                            &mut lines,
-                            pose.translation,
-                            20.0,
-                            crate::look::color(Role::Hover),
-                            Pen::Hover,
-                        );
-                    } else {
-                        geometry::push_triad(&mut lines, pose, 60.0, Pen::Target);
-                    }
-                }
-            }
-        }
-        // The station program's path as programmed (an imported cell
-        // draws its own below).
-        if state.cell.is_none() && self.show_paths {
-            push_program_path(state, &mut lines);
-        }
-
-        // Optional verified wrist-reach envelope of the robot (computed
-        // directly from the robot model's verified OffsetWristParams).
-        if self.show_reach_envelope
-            && let Some(robot) = &state.robot
-        {
-            push_reach_envelope(state, robot, &mut lines);
-        }
-
-        // Flange triad: where the robot's mounting flange is right now.
-        if let Some(robot) = &state.robot
-            && let Some(flange) = robot.flange_world(&state.station)
-        {
-            geometry::push_triad(&mut lines, flange, 120.0, Pen::Frame);
-        }
+        let view = crate::render::frame::StationView {
+            grid: self.show_grid,
+            frames: self.show_frames,
+            targets: self.show_targets,
+            paths: self.show_paths,
+            reach_envelope: self.show_reach_envelope,
+            focus_target: match self.focus {
+                Focus::Target(t) => Some(t),
+                _ => None,
+            },
+            hover_object: match hovered {
+                Some(Focus::Object(id)) => Some(id),
+                _ => None,
+            },
+            hover_target: match hovered {
+                Some(Focus::Target(t)) => Some(t),
+                _ => None,
+            },
+            contacts: self
+                .coll
+                .contacts
+                .iter()
+                .map(|c| (c.ids, c.point))
+                .collect(),
+            sent_meshes: self.sent_meshes,
+        };
+        let SceneFrame {
+            globals,
+            mut items,
+            mut lines,
+            new_meshes,
+            ..
+        } = crate::render::frame::station_frame(
+            &self.automation.state,
+            &self.automation.state.camera,
+            &view,
+            viewport_px,
+        );
+        let state = &mut self.automation.state;
+        let eye = state.camera.eye();
+        let preview = state.transform_preview();
 
         // An imported cell: work objects, paths and targets (cached), then
         // the move under the program pointer and the tool on the flange.
@@ -2399,27 +2239,12 @@ impl OpenStationApp {
             }
         }
 
-        // Hand the renderer the meshes it does not hold yet, as shared
-        // handles (no vertex is copied here, and no edge list is built:
-        // the renderer builds a mesh's edges when it first draws them).
-        // `sent_meshes` keeps the per-frame cost at zero once everything is
-        // resident; the renderer additionally ignores repeats.
-        let mesh_count = state
-            .station
-            .objects()
-            .iter()
-            .filter_map(|o| o.mesh)
-            .map(|m| m.0 + 1)
-            .max()
-            .unwrap_or(0);
-        for id in 0..mesh_count {
-            if self.sent_meshes <= id
-                && let Some(mesh) = state.station.mesh_arc(station_model::scene::MeshId(id))
-            {
-                new_meshes.push((id, mesh));
-            }
-        }
-        self.sent_meshes = self.sent_meshes.max(mesh_count);
+        // `sent_meshes` keeps the per-frame cost of handing meshes over at
+        // zero once everything is resident (the station's part hands over
+        // only the others); the renderer additionally ignores repeats.
+        self.sent_meshes = self
+            .sent_meshes
+            .max(crate::render::frame::mesh_count(state));
         // The perf orbit's empty-scene floor: no part drawn (meshes are
         // still handed over, lines still drawn).
         if self.perf_blank {
@@ -2723,72 +2548,6 @@ fn pose_key(p: Pose) -> u64 {
     h
 }
 
-/// The station program's path as programmed, from the robot's flange to
-/// each row's target: MoveJ grey, MoveL cyan, MoveC violet along the arc
-/// the executor runs (yellow when selected). Uses the exact polylines that
-/// 3D click- and box-picking test against.
-fn push_program_path(state: &AppState, out: &mut Vec<LineVertex>) {
-    for mv in crate::selection::station_move_polylines(state) {
-        let selected = state.selection.path_moves.contains(&(mv.path, mv.row))
-            || state.selection.paths.contains(&mv.path);
-        let (color, pen) = if selected {
-            (cell::color_selected(), Pen::Selected)
-        } else {
-            let role = match mv.kind {
-                MoveKind::Joint => Role::Joint,
-                MoveKind::Linear => Role::Linear,
-                MoveKind::Circular { .. } => Role::Circular,
-            };
-            (crate::look::color(role), Pen::Path)
-        };
-        for w in mv.points.windows(2) {
-            if let [a, b] = w {
-                geometry::push_segment(out, a.as_vec3(), b.as_vec3(), color, pen);
-            }
-        }
-    }
-}
-
-/// An sRGB colour as the renderer's linear colour.
-fn linear(c: [u8; 4]) -> [f32; 4] {
-    let [r, g, b] = plan::linear_from_srgb([c[0], c[1], c[2]]);
-    [r, g, b, f32::from(c[3]) / 255.0]
-}
-
-/// Draw the robot's verified maximum wrist reach envelope as three subtle
-/// wireframe circles (horizontal at shoulder height, vertical XZ, vertical YZ),
-/// computed directly from `OffsetWristParams` (no invented dimensions).
-fn push_reach_envelope(
-    state: &AppState,
-    robot: &crate::robot::RobotInstance,
-    out: &mut Vec<LineVertex>,
-) {
-    let kine::model::Family::OffsetSphericalWrist(p) = robot.model.family else {
-        return;
-    };
-    let base = state
-        .station
-        .world_pose(robot.base)
-        .unwrap_or(Pose::IDENTITY);
-    let reach = p.a1 + p.a2 + p.l2();
-    let centre = DVec3::new(0.0, 0.0, p.d1);
-    const SEGMENTS: u32 = 72;
-    let [r, g, b, _] = crate::look::color(Role::Envelope);
-    let color = [r, g, b, 160];
-    let ring = |out: &mut Vec<LineVertex>, u: DVec3, v: DVec3| {
-        for k in 0..SEGMENTS {
-            let a0 = std::f64::consts::TAU * f64::from(k) / f64::from(SEGMENTS);
-            let a1 = std::f64::consts::TAU * f64::from(k + 1) / f64::from(SEGMENTS);
-            let p0 = base.transform_point(centre + (u * a0.cos() + v * a0.sin()) * reach);
-            let p1 = base.transform_point(centre + (u * a1.cos() + v * a1.sin()) * reach);
-            geometry::push_segment(out, p0.as_vec3(), p1.as_vec3(), color, Pen::Envelope);
-        }
-    };
-    ring(out, DVec3::X, DVec3::Y);
-    ring(out, DVec3::X, DVec3::Z);
-    ring(out, DVec3::Y, DVec3::Z);
-}
-
 /// The generated RAPID module text, read-only.
 fn show_source(ui: &mut egui::Ui, source: &str, salt: &str) {
     egui::CollapsingHeader::new(tr(Text::ProgramSource))
@@ -2804,6 +2563,31 @@ fn show_source(ui: &mut egui::Ui, source: &str, salt: &str) {
                     }
                 });
         });
+}
+
+// ---- The 3D view's look for a picture taken without the window --------
+// (`render::offscreen`; docs/decisions.md, package M8-2a11)
+
+/// The 3D view's background for `theme` as the window paints it behind the
+/// scene: sRGB bytes at its top and bottom edges (the clear colour twice
+/// when the gradient is off).
+#[must_use]
+pub(crate) fn view_background(theme: crate::settings::Theme, gradient: bool) -> ([u8; 4], [u8; 4]) {
+    if gradient {
+        let (top, bottom) = keys::viewport_gradient(theme);
+        (top.to_array(), bottom.to_array())
+    } else {
+        // In 0..=255: the clear colour is a byte colour made 0 to 1.
+        let flat = keys::viewport_background(theme).map(|v| (v * 255.0).round() as u8);
+        (flat, flat)
+    }
+}
+
+/// An opened backup's work objects, paths and targets as the window draws
+/// them right after opening it (every routine, nothing picked in the window,
+/// no program pointer); nothing without a backup.
+pub(crate) fn plain_cell_lines(state: &AppState, out: &mut Vec<LineVertex>) {
+    cell::plain_cell_lines(state, out);
 }
 
 impl eframe::App for OpenStationApp {
@@ -2844,6 +2628,13 @@ impl eframe::App for OpenStationApp {
             self.strokes_now(),
             self.settings.theme() == crate::settings::Theme::Light,
         );
+        // `--demo-menu viewref`: the 3D scene alone, the reference picture
+        // of `view` without the window (docs/decisions.md, package M8-2a11).
+        if self.view_ref {
+            egui::CentralPanel::no_frame().show(ui, |ui| self.view_ref_frame(ui));
+            self.drive_smoke(&ctx);
+            return;
+        }
         let frame_start = std::time::Instant::now();
         {
             let _t = crate::perf::span("input+jobs");

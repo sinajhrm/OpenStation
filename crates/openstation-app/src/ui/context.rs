@@ -457,8 +457,10 @@ impl OpenStationApp {
 /// I/O tab with signals, scripted inputs and a run (station or backup).
 /// `assistantmd`: an answer of the assistant as Markdown (a heading, a
 /// list, a RAPID block with Copy and Open in Code tab) under its tool
-/// rows, folded to one line each.
-pub const DEMO_MENUS: [&str; 50] = [
+/// rows, folded to one line each. `viewref`: the 3D scene alone, the
+/// station `station.new table=true` builds from the iso side at 1280 x 800
+/// pixels (the reference picture of `view` without the window).
+pub const DEMO_MENUS: [&str; 51] = [
     "context",
     "recent",
     "hover",
@@ -509,6 +511,7 @@ pub const DEMO_MENUS: [&str; 50] = [
     "aiproviders",
     "opacity",
     "io",
+    "viewref",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays
@@ -945,6 +948,62 @@ impl OpenStationApp {
     }
 }
 
+/// The reference scene's 3D view, pixels: the size `view` without the
+/// window draws at ([`crate::render::offscreen::DRAW_W`]).
+pub(super) const VIEW_REF_SIZE: egui::Vec2 = egui::vec2(
+    crate::render::offscreen::DRAW_W as f32,
+    crate::render::offscreen::DRAW_H as f32,
+);
+
+impl OpenStationApp {
+    /// `--demo-menu viewref`: the station `station.new table=true` builds,
+    /// seen from the iso side with the camera a new station has (as `view
+    /// view=iso` without the window sees it); the window then draws the 3D
+    /// scene alone ([`OpenStationApp::view_ref_frame`]).
+    pub(super) fn view_ref_scene(&mut self) {
+        let _ = self.run_call(&crate::api::Call::new("station.new").with("table", "true"));
+        self.automation.state.camera.set_preset(ViewPreset::Iso);
+        self.view_ref = true;
+    }
+
+    /// The reference scene's frame: one pixel a point, the 3D view at
+    /// [`VIEW_REF_SIZE`] in the window's top-left corner, painted as the 3D
+    /// view paints it (the background, then the scene) and nothing over it:
+    /// no gizmo, no labels, no triad, no hover. Its picture is the
+    /// reference of the headless view's test (`tests/headless_view.rs`).
+    pub(super) fn view_ref_frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if (ctx.pixels_per_point() - 1.0).abs() > f32::EPSILON {
+            ctx.set_pixels_per_point(1.0);
+            ctx.request_repaint();
+        }
+        let rect = egui::Rect::from_min_size(ui.max_rect().min, VIEW_REF_SIZE);
+        ui.allocate_rect(rect, egui::Sense::hover());
+        if !self.renderer_ok || ctx.will_discard() {
+            return;
+        }
+        let vp = DVec2::new(f64::from(rect.width()), f64::from(rect.height()));
+        let frame = self.build_frame(vp);
+        // As the 3D view paints its gradient behind the scene.
+        if self.settings.gradient() {
+            let (top, bottom) = super::keys::viewport_gradient(self.settings.theme());
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(rect.left_top(), top);
+            mesh.colored_vertex(rect.right_top(), top);
+            mesh.colored_vertex(rect.right_bottom(), bottom);
+            mesh.colored_vertex(rect.left_bottom(), bottom);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(egui::Shape::mesh(mesh));
+        }
+        ui.painter()
+            .add(eframe::egui_wgpu::Callback::new_paint_callback(
+                rect,
+                crate::render::SceneCallback { frame },
+            ));
+    }
+}
+
 /// Cut, Copy, Paste and Duplicate in a right-click menu.
 fn clip_items(ui: &mut egui::Ui, cmd: &mut Option<Command>, on: bool) {
     item(ui, cmd, Command::Cut, tw(W::MenuCut), on);
@@ -979,6 +1038,53 @@ mod tests {
         let orbit =
             DemoPointer::orbit(egui::PointerButton::Primary, egui::Modifiers::NONE, 8.0, 30);
         assert!(!orbit.reads_marks());
+    }
+
+    #[test]
+    fn the_reference_scene_paints_the_scene_last_and_nothing_over_it() {
+        // The reference picture of `view` without the window is the 3D
+        // scene alone: the background, then the scene's paint callback, and
+        // nothing painted after it (what is painted later lies over the 3D
+        // picture in the real window, which this harness cannot see).
+        let src = include_str!("context.rs");
+        let start = src.find("fn view_ref_frame(").expect("the reference frame");
+        let body = &src[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let background = body.find("egui::Shape::mesh(mesh)").expect("the gradient");
+        let scene = body.find("new_paint_callback(").expect("the scene");
+        assert!(background < scene, "{background} before {scene}");
+        assert_eq!(body.matches("painter()").count(), 2, "{body}");
+        assert!(!body[scene..].contains(".add("), "nothing over the scene");
+    }
+
+    #[test]
+    fn the_reference_scene_is_the_table_station_from_the_iso_side() {
+        // GIVEN `--demo-menu viewref`.
+        let mut h = Headless::new(Startup {
+            demo_menu: Some("viewref".to_owned()),
+            ..Startup::default()
+        });
+        // WHEN frames are drawn (no renderer here: nothing is painted).
+        h.frames(3);
+        // THEN the window shows the 3D scene alone, of the station
+        // `station.new table=true` builds, with a new station's camera
+        // turned to the iso side, as `view view=iso` sees it headless.
+        assert!(h.app.view_ref);
+        let state = &h.app.automation.state;
+        assert!(state.object_by_name("Table").is_ok());
+        assert!(state.robot.is_some());
+        let mut iso = viewport::camera::Camera::default();
+        iso.set_preset(ViewPreset::Iso);
+        assert_eq!(
+            (
+                state.camera.target,
+                state.camera.yaw(),
+                state.camera.pitch()
+            ),
+            (iso.target, iso.yaw(), iso.pitch())
+        );
+        assert_eq!(state.camera.distance(), iso.distance());
+        assert!(h.app.marks.is_empty(), "no panel was laid out");
     }
 
     #[test]

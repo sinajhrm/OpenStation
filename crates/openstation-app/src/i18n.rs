@@ -3453,6 +3453,11 @@ work_texts! {
     AssistAskLocal => "Ask {} instead",
     AssistAskLocalTip => "Send this request again to {} on {}, on this computer, in this chat; the rest of the request stays there (ai.fallback use=)",
     AssistAskingLocal => "this request goes again to {} ({})",
+    // A picture of the 3D view without the window (`view` under --mcp
+    // --headless, --serve, the assistant without the window; M8-2a11).
+    ViewNoAdapter => "No graphics adapter for an offscreen picture on this computer; overview and describe still work.",
+    ViewDrawFailed => "The picture of the 3D view could not be drawn ({}); overview and describe still work.",
+    ViewUnknownSide => "view: {} is no side of the view; give current, iso, top, bottom, front, back, left or right",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

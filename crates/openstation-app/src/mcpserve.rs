@@ -65,8 +65,11 @@ impl Handler for Headless {
                     .collect::<Vec<_>>()
                     .join("\n"),
             )),
-            Next::Capture { .. } => ToolReply::Done(ToolResult::error(
-                "The 3D view needs the OpenStation window.",
+            // A picture drawn offscreen; the station's camera stays.
+            Next::Capture { view, fit } => ToolReply::Done(crate::render::offscreen::view_result(
+                &self.app,
+                &view,
+                fit.as_deref(),
             )),
         }
     }
@@ -160,9 +163,12 @@ pub fn run_stdio(
         )
         .map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    let mode = crate::settings::default_store()
-        .map(crate::settings::Settings::load)
-        .map_or(PermissionMode::Ask, |s| s.ai_mode());
+    let saved = crate::settings::default_store().map(crate::settings::Settings::load);
+    // Pictures of the 3D view take the saved look (theme, lines).
+    if let Some(s) = &saved {
+        crate::render::offscreen::use_settings(s);
+    }
+    let mode = saved.map_or(PermissionMode::Ask, |s| s.ai_mode());
     log(&format!(
         "OpenStation MCP {} headless ({} mode): no window with MCP on",
         env!("CARGO_PKG_VERSION"),

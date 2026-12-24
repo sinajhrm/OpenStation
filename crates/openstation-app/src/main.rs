@@ -692,11 +692,15 @@ fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
     // MCP too (`POST /mcp`, or `mcp` after the key), headless rules: in
     // Ask mode a change comes back as a preview the client applies.
     srv.set_mcp(true);
-    let mode = openstation_app::settings::default_store()
-        .map(openstation_app::settings::Settings::load)
-        .map_or(openstation_app::settings::PermissionMode::Ask, |s| {
-            s.ai_mode()
-        });
+    let saved =
+        openstation_app::settings::default_store().map(openstation_app::settings::Settings::load);
+    // Pictures of the 3D view (`view`) take the saved look.
+    if let Some(s) = &saved {
+        openstation_app::render::offscreen::use_settings(s);
+    }
+    let mode = saved.map_or(openstation_app::settings::PermissionMode::Ask, |s| {
+        s.ai_mode()
+    });
     log::info!(
         target: "openstation",
         "serving the local API and MCP on 127.0.0.1:{}",
@@ -750,6 +754,13 @@ fn run_headless(text: &str) -> i32 {
     // The network guard follows the settings on disk from the first
     // command (`ai.enable` changes both).
     policy_from_settings();
+    // Pictures of the 3D view (`view`, the assistant's `ai.ask`) take the
+    // saved look, as under `--mcp` and `--serve`.
+    if let Some(s) =
+        openstation_app::settings::default_store().map(openstation_app::settings::Settings::load)
+    {
+        openstation_app::render::offscreen::use_settings(&s);
+    }
     let mut app = openstation_app::hook::AppAutomation {
         // `crash.list` / `crash.show` read the settings folder's crash
         // reports (read only: this run installed no hook and writes none).

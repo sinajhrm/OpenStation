@@ -4547,6 +4547,24 @@ fn build_cell_lines(
     }
 }
 
+/// The cell's lines as a window that has just opened it draws them (every
+/// routine, every target, nothing picked in the window but the engine's
+/// selection, no reach check) and its live
+/// lines with no program pointer: a picture of the 3D view taken without
+/// the window draws these (docs/decisions.md, package M8-2a11).
+pub(super) fn plain_cell_lines(state: &AppState, out: &mut Vec<LineVertex>) {
+    let Some(cell) = state.cell.as_ref() else {
+        return;
+    };
+    let cu = CellUi {
+        show_all: true,
+        show_targets: true,
+        ..CellUi::default()
+    };
+    build_cell_lines(cell, &cu, &state.selection, out);
+    push_cell_live(state, None, out);
+}
+
 /// Per-frame cell geometry: the move under the program pointer and the
 /// active tool on the robot's flange.
 pub(super) fn push_cell_live(state: &AppState, play_t: Option<f64>, out: &mut Vec<LineVertex>) {
