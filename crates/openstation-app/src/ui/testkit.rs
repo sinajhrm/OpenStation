@@ -592,4 +592,44 @@ impl Headless {
         }
         out
     }
+
+    /// Give the window's settings folders and an environment of their own
+    /// for extensions (M8-4a1), so nothing of the user's is read or
+    /// written.
+    pub fn use_ext_sandbox(&mut self, sandbox: crate::ext::Sandbox) {
+        self.app.settings.set_ext_sandbox(Some(sandbox));
+    }
+
+    /// The Python install card is open.
+    #[must_use]
+    pub fn ext_card_open(&self) -> bool {
+        self.app.ext_card_open()
+    }
+
+    /// Open the Preferences window, as Edit, Preferences does.
+    pub fn show_preferences(&mut self) {
+        self.app.show_preferences = true;
+    }
+
+    /// End a background Python install as its task does, with this result
+    /// (the real install downloads, so tests give its end instead).
+    ///
+    /// # Errors
+    /// A line that does not parse.
+    pub fn finish_ext_install(
+        &mut self,
+        line: &str,
+        result: &Result<Outcome, ApiError>,
+    ) -> Result<(), ApiError> {
+        let call = Call::parse(line)?;
+        self.app.ext_install_done(&call, result);
+        Ok(())
+    }
+
+    /// The window holds a status of the managed runtime read earlier (it
+    /// reads it again when it holds none).
+    #[must_use]
+    pub fn ext_status_known(&self) -> bool {
+        self.app.ext_status_known()
+    }
 }

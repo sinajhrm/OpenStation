@@ -37,6 +37,7 @@ mod delete;
 mod displayview;
 mod dock;
 mod edges;
+mod ext;
 mod guard;
 mod handles;
 mod icons;
@@ -409,6 +410,9 @@ pub struct OpenStationApp {
     perf_pointer: bool,
     /// The last frame's `ui()` time, ms.
     last_ui_ms: f32,
+    /// The Developer section: its Preferences and the install card
+    /// (M8-4a1).
+    ext: ext::ExtUi,
 }
 
 /// How the app starts: the command-line flags (`main.rs` documents them).
@@ -680,6 +684,7 @@ impl OpenStationApp {
             perf_blank: false,
             perf_pointer: false,
             last_ui_ms: 0.0,
+            ext: ext::ExtUi::default(),
         };
         if app.smoke == SmokeMode::PerfCheck {
             app.perf_check = Some(perfrun::PerfCheck::new(perf_check.unwrap_or_default()));

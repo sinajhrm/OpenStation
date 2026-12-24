@@ -129,6 +129,14 @@ impl OpenStationApp {
                     .and_then(|path| self.open_in_window(&path))
             }
             n if super::assistant::WINDOW_COMMANDS.contains(&n) => self.assistant_call(call),
+            // Install and Update of Python for extensions ask with a card,
+            // then run in the background (M8-4a1).
+            _ if api::is_python_setup(call) => match self.ext_python_in_window(call) {
+                // Gone to the background: shown when it ends.
+                Ok(None) => return Ok(Outcome::say(self.status.clone())),
+                Ok(Some(o)) => Ok(o),
+                Err(e) => Err(e),
+            },
             "simulate"
                 if call
                     .get("entry")
@@ -221,6 +229,13 @@ impl OpenStationApp {
                     && let Some(clip) = self.automation.clip.as_ref()
                 {
                     self.egui.copy_text(clip.text.clone());
+                }
+                // The Developer section: its status is read again; switched
+                // on without a Python, the install card is offered (M8-4a1).
+                if call.name.eq_ignore_ascii_case("dev.enable")
+                    || call.name.eq_ignore_ascii_case("ext.python")
+                {
+                    self.ext_after_call(call);
                 }
             }
             Err(e) => self.status.clone_from(&e.message),

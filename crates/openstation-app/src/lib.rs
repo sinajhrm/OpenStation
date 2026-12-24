@@ -89,6 +89,7 @@ pub mod codesync;
 pub mod collision;
 pub mod display;
 pub mod edgepath;
+pub mod ext;
 pub mod faces;
 pub mod fsutil;
 pub mod holes;

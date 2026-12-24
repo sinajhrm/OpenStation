@@ -1851,3 +1851,120 @@ fn a_frame_hands_over_the_stations_meshes_without_copies_or_edges() {
     );
     assert!(!none.contains(&mesh_id.0), "{none:?}");
 }
+
+/// SC-M8-20 (e2e/scenarios/SC-M8-20-developer-section-managed-python.md),
+/// the window's part (M8-4a1): with the demo station and with a backup
+/// open, Preferences shows the Developer section; switching it on with no
+/// Python found offers the install card once; Not now closes it;
+/// `ext.python action=install` typed without `yes=true` opens the card
+/// again; nothing is downloaded and no task starts; switched off, the card
+/// goes and Install is refused.
+#[test]
+fn sc_m8_20_developer_section_offers_the_install_card_for_every_source() {
+    use openstation_app::ext::{ExtPaths, Sandbox};
+    use openstation_app::i18n::{WorkText as W, tw};
+    let dir = scratch("developer");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        // GIVEN the window with folders and an environment of its own (no
+        // Python anywhere), the demo station or the synthetic backup.
+        let root = dir.join(format!("ext-{with_backup}"));
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 6000.0));
+        h.use_ext_sandbox(Sandbox {
+            paths: ExtPaths::temp(&root),
+            env: std::collections::BTreeMap::new(),
+        });
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.show_preferences();
+        h.frames(3);
+        let texts = h.texts();
+        assert!(
+            texts.iter().any(|t| t == tw(W::DevPrefLabel))
+                && texts.iter().any(|t| t == tw(W::DevPrefOn)),
+            "backup {with_backup}: {texts:#?}"
+        );
+        assert!(!h.ext_card_open());
+        // WHEN the Developer section is switched on (the checkbox's
+        // command).
+        let o = h.run("dev.enable on=true").unwrap();
+        assert!(
+            o.message.contains("no Python for extensions"),
+            "{}",
+            o.message
+        );
+        h.frames(3);
+        // THEN the card is offered, saying what is downloaded and where.
+        assert!(h.ext_card_open());
+        let texts = h.texts();
+        assert!(
+            texts.iter().any(|t| t == tw(W::ExtCardTitle))
+                && texts.iter().any(|t| t.contains("uv 0.14.0"))
+                && texts.iter().any(|t| t == tw(W::ExtCardInstall)),
+            "backup {with_backup}: {texts:#?}"
+        );
+        // And Preferences show the runtime's status with Install.
+        assert!(
+            texts.iter().any(|t| t == "Python: none found")
+                && texts.iter().any(|t| t == tw(W::DevInstall)),
+            "backup {with_backup}: {texts:#?}"
+        );
+        // WHEN Not now is pressed, THEN the card goes, nothing started.
+        assert!(h.click_text(tw(W::ExtCardNotNow)), "{:#?}", h.texts());
+        assert!(!h.ext_card_open());
+        assert!(!h.task_running(tw(W::ExtInstallTask)));
+        // WHEN Install is typed with a misspelt argument, or a yes that is
+        // neither true nor false, THEN it is refused as headless refuses
+        // it, and no card opens.
+        let e = h.run("ext.python action=install yse=true").unwrap_err();
+        assert!(e.message.contains("has no argument yse="), "{}", e.message);
+        let e = h.run("ext.python action=install yes=maybe").unwrap_err();
+        assert!(
+            e.message.contains("yes=maybe is not true or false"),
+            "{}",
+            e.message
+        );
+        assert!(!h.ext_card_open());
+        // WHEN Install is typed without yes=true, THEN the card asks again.
+        let o = h.run("ext.python action=install").unwrap();
+        assert_eq!(o.message, tw(W::ExtCardAsked));
+        h.frames(2);
+        assert!(h.ext_card_open());
+        assert!(!h.task_running(tw(W::ExtInstallTask)));
+        assert!(!root.join("python").join("uv.exe").exists());
+        assert!(!root.join("python").join("uv").exists());
+        // WHEN a background install ends in an error (the real one
+        // downloads, so its end is given), THEN the runtime's status is
+        // read again, the error is in the status bar and the call is shown
+        // once in the Command line.
+        assert!(h.ext_status_known());
+        let before = h.console_commands().len();
+        let failed = "Python for extensions was not set up: uv python install failed (exit code 2)";
+        h.finish_ext_install(
+            "ext.python action=install yes=true",
+            &Err(openstation_app::api::ApiError::new(failed)),
+        )
+        .unwrap();
+        assert!(!h.ext_status_known());
+        assert_eq!(h.status(), failed);
+        let commands = h.console_commands();
+        assert_eq!(commands.len(), before + 1, "{commands:?}");
+        h.frames(2);
+        assert!(h.ext_status_known(), "read again by Preferences");
+        // WHEN the section is switched off, THEN the card goes and Install
+        // is refused with the engine's sentence.
+        h.run("dev.enable on=false").unwrap();
+        h.frames(2);
+        assert!(!h.ext_card_open());
+        let e = h.run("ext.python action=install yes=true").unwrap_err();
+        assert_eq!(e.message, openstation_app::api::DEV_OFF);
+        assert!(!h.task_running(tw(W::ExtInstallTask)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

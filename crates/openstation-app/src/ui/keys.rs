@@ -891,6 +891,8 @@ impl OpenStationApp {
                             ui.separator();
                             self.mcp_prefs(ui);
                             ui.separator();
+                            self.ext_prefs(ui);
+                            ui.separator();
                             ui.strong(tw(W::KeysLabel));
                             if ui.button(te(E::MenuShortcuts)).clicked() {
                                 keys = true;
@@ -911,6 +913,8 @@ impl OpenStationApp {
         if self.show_shortcuts {
             self.shortcuts_window(ctx);
         }
+        // The Developer section's install card (M8-4a1).
+        self.ext_install_card(ctx);
     }
 
     /// The keyboard shortcuts, each with Change and Reset.

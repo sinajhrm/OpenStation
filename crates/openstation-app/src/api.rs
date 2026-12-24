@@ -37,12 +37,15 @@ mod recentcmds;
 mod refs;
 mod renaming;
 mod snapcmds;
+// The Developer section and the managed Python (M8-4a1).
+mod extcmds;
 
 pub(crate) use collisioncmds::{
     CheckDone as CollisionCheckDone, CheckJob as CollisionCheckJob,
     finish_check as collision_finish, plan_check as collision_plan,
     runs_in_background as collision_check_in_background,
 };
+pub use extcmds::{DEV_OFF, is_python_setup, python_setup_refusal, python_setup_yes};
 pub(crate) use recentcmds::{path_to_open as recent_path_to_open, remember as remember_recent};
 pub(crate) use refs::{glob, object_list};
 pub(crate) use renaming::{items as rename_items, plan as rename_preview};
@@ -655,6 +658,17 @@ pub fn find(name: &str) -> Option<&'static Spec> {
 /// [`ApiError`] for an unknown command or argument, a missing or bad
 /// value, or when what it asks cannot be done (nothing changed then).
 pub fn run(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
+    let spec = check_call(call)?;
+    (spec.run)(ctx, &Args { call })
+}
+
+/// The command of a call, its arguments checked against its [`Param`]s:
+/// the refusals [`run`] gives before the command runs (unknown command,
+/// unknown argument, missing value).
+///
+/// # Errors
+/// That refusal.
+pub fn check_call(call: &Call) -> Result<&'static Spec, ApiError> {
     let spec = find(&call.name).ok_or_else(|| {
         let near: Vec<&str> = specs()
             .iter()
@@ -676,7 +690,7 @@ pub fn run(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
         })
     })?;
     check_args(spec, call)?;
-    (spec.run)(ctx, &Args { call })
+    Ok(spec)
 }
 
 /// The call's arguments are the command's and the required ones are

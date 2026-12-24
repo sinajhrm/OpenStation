@@ -2131,6 +2131,57 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Edit,
         run: super::collisioncmds::matrix,
     },
+    // ---- The Developer section and the managed Python (M8-4a1; never
+    // offered to AI clients: they change preferences or download programs).
+    Spec {
+        name: "dev.enable",
+        summary: "The Developer section (or not): Python extensions run, and their Python may be set up, only while on",
+        params: &[opt(
+            "on",
+            Kind::Bool,
+            "true switches it on (default), false off",
+        )],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::extcmds::dev_enable,
+    },
+    Spec {
+        name: "ext.python",
+        summary: "Python for extensions: status, install or update (downloads; needs yes=true without the window), or use another Python",
+        params: &[
+            opt(
+                "action",
+                Kind::Choice(&["status", "install", "update", "use"]),
+                "what to do (default status)",
+            ),
+            opt(
+                "path",
+                Kind::File,
+                "with action=use: the Python program (none: OpenStation's own again)",
+            ),
+            opt(
+                "yes",
+                Kind::Bool,
+                "with install or update: go ahead with the download (the window asks with a card)",
+            ),
+        ],
+        edits: false,
+        // Install and Update download programs; `use` changes a preference.
+        kind: CmdKind::Setting,
+        run: super::extcmds::python,
+    },
+    Spec {
+        name: "ext.mode",
+        summary: "What runs of extensions you start may change without asking: plan, ask (Keep or Undo), auto",
+        params: &[req(
+            "mode",
+            Kind::Choice(&["plan", "ask", "auto"]),
+            "plan, ask or auto",
+        )],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::extcmds::mode,
+    },
 ];
 
 // ---------------------------------------------------------------------------

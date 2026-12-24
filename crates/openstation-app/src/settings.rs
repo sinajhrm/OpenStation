@@ -297,6 +297,22 @@ pub struct Settings {
     /// Measuring: units and decimals.
     measure_units: crate::measure::Units,
     store: Option<PathBuf>,
+    // ---- The Developer section and extensions (M8-4a1).
+    /// The Developer switch: extensions may run, and their Python may be
+    /// set up (by Install or Update only, decision D7). Off by default.
+    dev_enabled: bool,
+    /// What a run of an extension the user starts may change without
+    /// asking.
+    ext_mode: PermissionMode,
+    /// "Use another Python": the interpreter extensions start with.
+    python_path: Option<PathBuf>,
+    /// The command that opens an extension's file (empty: the default).
+    editor: String,
+    /// The extensions switched off, by name.
+    ext_disabled: Vec<String>,
+    /// Folders and environment in place of the user's for this run
+    /// (tests); never saved.
+    ext_sandbox: Option<crate::ext::Sandbox>,
 }
 
 impl Default for Settings {
@@ -322,6 +338,12 @@ impl Default for Settings {
             strokes: crate::look::Strokes::default(),
             measure_units: crate::measure::Units::default(),
             store: None,
+            dev_enabled: false,
+            ext_mode: PermissionMode::Ask,
+            python_path: None,
+            editor: String::new(),
+            ext_disabled: Vec::new(),
+            ext_sandbox: None,
         }
     }
 }
@@ -459,6 +481,25 @@ impl Settings {
                         out.trace_fade_s = clamp_fade(s);
                     }
                 }
+                // The Developer section and extensions (M8-4a1).
+                "dev_enabled" => out.dev_enabled = value == "on",
+                "ext_mode" => {
+                    if let Some(m) = PermissionMode::from_id(value) {
+                        out.ext_mode = m;
+                    }
+                }
+                "python_path" => {
+                    out.python_path = (!value.is_empty()).then(|| PathBuf::from(value));
+                }
+                "editor" => value.clone_into(&mut out.editor),
+                "ext_disabled" => {
+                    out.ext_disabled = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|n| crate::ext::source::extension_name(n).is_ok())
+                        .map(str::to_owned)
+                        .collect();
+                }
                 _ if out.strokes.read_line(name, value) => {}
                 _ if out.measure_units.read_line(name, value) => {}
                 _ => {
@@ -503,6 +544,19 @@ impl Settings {
         text.push_str(&format!("ai_mode = {}\n", self.ai_mode.id()));
         text.push_str(&self.strokes.to_lines());
         text.push_str(&self.measure_units.to_lines());
+        // The Developer section and extensions (M8-4a1).
+        let dev = if self.dev_enabled { "on" } else { "off" };
+        text.push_str(&format!("dev_enabled = {dev}\n"));
+        text.push_str(&format!("ext_mode = {}\n", self.ext_mode.id()));
+        if let Some(p) = &self.python_path {
+            text.push_str(&format!("python_path = {}\n", p.display()));
+        }
+        if !self.editor.is_empty() {
+            text.push_str(&format!("editor = {}\n", self.editor));
+        }
+        if !self.ext_disabled.is_empty() {
+            text.push_str(&format!("ext_disabled = {}\n", self.ext_disabled.join(",")));
+        }
         for (id, keys) in &self.keys {
             text.push_str(&format!("key.{id} = {keys}\n"));
         }
@@ -656,6 +710,7 @@ impl Settings {
             assistant: self.ai_enabled,
             mcp: self.mcp_server,
             local_api: self.api_server,
+            extensions: self.dev_enabled,
             ..netguard::Policy::default()
         }
     }
@@ -809,6 +864,111 @@ impl Settings {
         let tmp = store.with_extension("txt.tmp");
         std::fs::write(&tmp, self.to_text()).map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, store).map_err(|e| format!("{}: {e}", store.display()))
+    }
+}
+
+/// The Developer section and extensions (M8-4a1).
+impl Settings {
+    /// The Developer switch: whether extensions may run and their Python
+    /// may be set up.
+    #[must_use]
+    pub fn dev_enabled(&self) -> bool {
+        self.dev_enabled
+    }
+
+    /// Switch the Developer section on or off. The caller passes
+    /// [`Settings::net_policy`] to the network guard afterwards.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_dev_enabled(&mut self, on: bool) -> Result<(), String> {
+        self.dev_enabled = on;
+        self.save()
+    }
+
+    /// What a run of an extension the user starts may change without
+    /// asking.
+    #[must_use]
+    pub fn ext_mode(&self) -> PermissionMode {
+        self.ext_mode
+    }
+
+    /// Choose what extension runs may change without asking.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_ext_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
+        self.ext_mode = mode;
+        self.save()
+    }
+
+    /// The Python chosen in Preferences ("Use another Python").
+    #[must_use]
+    pub fn python_path(&self) -> Option<&std::path::Path> {
+        self.python_path.as_deref()
+    }
+
+    /// Choose the Python extensions start with (`None`: OpenStation's own).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_python_path(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        self.python_path = path;
+        self.save()
+    }
+
+    /// The command that opens an extension's file (empty: the default).
+    #[must_use]
+    pub fn editor(&self) -> &str {
+        &self.editor
+    }
+
+    /// Choose the command that opens an extension's file.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_editor(&mut self, command: &str) -> Result<(), String> {
+        command.trim().clone_into(&mut self.editor);
+        self.save()
+    }
+
+    /// The extensions switched off, by name.
+    #[must_use]
+    pub fn ext_disabled(&self) -> &[String] {
+        &self.ext_disabled
+    }
+
+    /// Switch an extension on or off by name.
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_ext_enabled(&mut self, name: &str, on: bool) -> Result<(), String> {
+        self.ext_disabled.retain(|n| n != name);
+        if !on {
+            self.ext_disabled.push(name.to_owned());
+            self.ext_disabled.sort();
+        }
+        self.save()
+    }
+
+    /// The folders and environment in place of the user's, when this run
+    /// has them.
+    #[must_use]
+    pub fn ext_sandbox(&self) -> Option<&crate::ext::Sandbox> {
+        self.ext_sandbox.as_ref()
+    }
+
+    /// Give this run folders and an environment of its own for extensions
+    /// (tests); never saved.
+    pub fn set_ext_sandbox(&mut self, sandbox: Option<crate::ext::Sandbox>) {
+        self.ext_sandbox = sandbox;
+    }
+
+    /// These settings are kept in a file (not a verification run's, kept
+    /// in memory).
+    #[must_use]
+    pub fn kept_on_disk(&self) -> bool {
+        self.store.is_some()
     }
 }
 
@@ -1013,8 +1173,8 @@ mod tests {
         );
         s.set_api_server(true).unwrap();
         s.set_mcp_server(true).unwrap();
-        // The settings never stand for `--mcp` (a process, not a switch)
-        // or the Developer switch (not built yet).
+        // The settings never stand for `--mcp` (a process, not a switch);
+        // the Developer switch is off here.
         assert_eq!(
             s.net_policy(),
             netguard::Policy {
@@ -1034,6 +1194,77 @@ mod tests {
                 ..netguard::Policy::default()
             }
         );
+    }
+
+    #[test]
+    fn developer_switch_sets_the_extensions_flag() {
+        let mut s = Settings::in_memory();
+        assert!(!s.dev_enabled(), "off by default");
+        assert!(!s.net_policy().extensions);
+        s.set_dev_enabled(true).unwrap();
+        assert_eq!(
+            s.net_policy(),
+            netguard::Policy {
+                extensions: true,
+                ..netguard::Policy::default()
+            }
+        );
+        // It moves no other switch, and no other switch moves it.
+        s.set_ai_enabled(true).unwrap();
+        let p = s.net_policy();
+        assert!(p.extensions && p.assistant && !p.mcp && !p.local_api);
+        s.set_dev_enabled(false).unwrap();
+        assert_eq!(
+            s.net_policy(),
+            netguard::Policy {
+                assistant: true,
+                ..netguard::Policy::default()
+            }
+        );
+    }
+
+    #[test]
+    fn developer_settings_round_trip() {
+        let dir = scratch("developer");
+        let store = dir.join("settings.txt");
+        let mut s = Settings::load(store.clone());
+        assert!(s.to_text().lines().any(|l| l == "dev_enabled = off"));
+        assert!(s.kept_on_disk());
+        s.set_dev_enabled(true).unwrap();
+        s.set_ext_mode(PermissionMode::Auto).unwrap();
+        s.set_python_path(Some(dir.join("py").join("python.exe")))
+            .unwrap();
+        s.set_editor(" code ").unwrap();
+        s.set_ext_enabled("grid-tools", false).unwrap();
+        s.set_ext_enabled("holes", false).unwrap();
+        s.set_ext_enabled("holes", true).unwrap();
+        // A sandbox is for this run only.
+        s.set_ext_sandbox(Some(crate::ext::Sandbox {
+            paths: crate::ext::ExtPaths::temp(&dir),
+            env: BTreeMap::new(),
+        }));
+        let again = Settings::load(store.clone());
+        assert!(again.dev_enabled());
+        assert_eq!(again.ext_mode(), PermissionMode::Auto);
+        assert_eq!(
+            again.python_path(),
+            Some(dir.join("py").join("python.exe").as_path())
+        );
+        assert_eq!(again.editor(), "code");
+        assert_eq!(again.ext_disabled(), ["grid-tools"]);
+        assert!(again.ext_sandbox().is_none());
+        // Bad values fall back; a name that cannot be an extension's is
+        // dropped.
+        let p =
+            Settings::parse("dev_enabled = yes\next_mode = later\next_disabled = ok, Bad2,,x-y\n");
+        assert!(!p.dev_enabled());
+        assert_eq!(p.ext_mode(), PermissionMode::Ask);
+        assert_eq!(p.ext_disabled(), ["ok", "x-y"]);
+        assert_eq!(Settings::parse(&p.to_text()), p);
+        s.set_python_path(None).unwrap();
+        assert!(Settings::load(store).python_path().is_none());
+        assert!(!Settings::in_memory().kept_on_disk());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

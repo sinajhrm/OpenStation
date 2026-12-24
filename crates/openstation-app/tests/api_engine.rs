@@ -3039,3 +3039,232 @@ fn importing_an_assembly_twice_keeps_every_part_name_unique() {
     assert!(app.state.object_by_name("Pillow 2").is_ok());
     assert!(app.state.object_by_name("Pillow 3").is_ok());
 }
+
+/// SC-M8-20 (e2e/scenarios/SC-M8-20-developer-section-managed-python.md),
+/// the engine's part (M8-4a1): `dev.enable`, `ext.python` and `ext.mode`
+/// with settings in memory and folders of the test's own (no Python, no
+/// uv anywhere). Install is refused while the switch is off and asks for
+/// `yes=true` while it is on; no test here downloads anything.
+#[test]
+fn sc_m8_20_developer_switch_and_python_commands() {
+    use openstation_app::ext::{ExtPaths, Sandbox};
+    use openstation_app::settings::{PermissionMode, Settings};
+    let dir = scratch("developer");
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = Settings::in_memory();
+    let go = |app: &mut AppAutomation, s: &mut Settings, line: &str| {
+        let mut ctx = Ctx {
+            app,
+            settings: Some(s),
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap())
+    };
+    // Settings in memory without folders of their own: refused, nothing
+    // of the user's read.
+    let e = go(&mut app, &mut s, "ext.python").unwrap_err();
+    assert!(e.message.contains("in memory"), "{}", e.message);
+    s.set_ext_sandbox(Some(Sandbox {
+        paths: ExtPaths::temp(&dir),
+        env: std::collections::BTreeMap::new(),
+    }));
+    // GIVEN the switch off: the status names what is missing and the pins.
+    let o = go(&mut app, &mut s, "ext.python action=status").unwrap();
+    assert!(
+        o.rows.iter().any(|r| r == "Python: none found"),
+        "{:?}",
+        o.rows
+    );
+    assert!(
+        o.rows.iter().any(|r| r == "uv: not installed"),
+        "{:?}",
+        o.rows
+    );
+    assert!(
+        o.rows
+            .iter()
+            .any(|r| r.starts_with("pinned: uv 0.14.0, Python 3.14, ruff 0.17.8")),
+        "{:?}",
+        o.rows
+    );
+    // Install is refused before anything else while the switch is off.
+    let e = go(&mut app, &mut s, "ext.python action=install yes=true").unwrap_err();
+    assert_eq!(e.message, api::DEV_OFF);
+    // WHEN switched on, THEN the setting and the network guard's flag
+    // follow, and the answer says nothing is downloaded yet.
+    let o = go(&mut app, &mut s, "dev.enable").unwrap();
+    assert!(o.message.contains("nothing is downloaded"), "{}", o.message);
+    assert!(s.dev_enabled() && s.net_policy().extensions);
+    // Install without yes=true says what it would download, and where.
+    let e = go(&mut app, &mut s, "ext.python action=install").unwrap_err();
+    assert!(e.message.contains("uv 0.14.0 from GitHub"), "{}", e.message);
+    assert!(e.message.contains("add yes=true"), "{}", e.message);
+    assert!(
+        e.message
+            .contains(&dir.join("python").display().to_string()),
+        "{}",
+        e.message
+    );
+    // Update with nothing installed, a wrong action: refused.
+    let e = go(&mut app, &mut s, "ext.python action=update yes=true").unwrap_err();
+    assert!(e.message.starts_with("nothing to update"), "{}", e.message);
+    let e = go(&mut app, &mut s, "ext.python action=fetch").unwrap_err();
+    assert!(
+        e.message.contains("status, install, update, use"),
+        "{}",
+        e.message
+    );
+    // Nothing was downloaded or started for Python setup.
+    assert!(!dir.join("python").join("uv.exe").exists());
+    assert!(!dir.join("python").join("uv").exists());
+    assert!(
+        !netguard::attempts()
+            .iter()
+            .any(|a| a.purpose == netguard::Purpose::PythonSetup),
+        "{}",
+        netguard::report_json()
+    );
+    // Another Python: a missing file is refused; a file is used.
+    let missing = dir.join("no-python.exe");
+    let e = go(
+        &mut app,
+        &mut s,
+        &format!("ext.python action=use path=\"{}\"", missing.display()),
+    )
+    .unwrap_err();
+    assert!(e.message.contains("is not a file"), "{}", e.message);
+    let python = dir.join("python.exe");
+    std::fs::write(&python, b"").unwrap();
+    go(
+        &mut app,
+        &mut s,
+        &format!("ext.python action=use path=\"{}\"", python.display()),
+    )
+    .unwrap();
+    assert_eq!(s.python_path(), Some(python.as_path()));
+    let o = go(&mut app, &mut s, "ext.python").unwrap();
+    assert!(
+        o.message.starts_with("Python for extensions is ready"),
+        "{}",
+        o.message
+    );
+    assert!(o.rows[0].contains("chosen in Preferences"), "{:?}", o.rows);
+    let o = go(&mut app, &mut s, "dev.enable on=true").unwrap();
+    assert!(o.message.contains("extensions may run"), "{}", o.message);
+    let o = go(&mut app, &mut s, "ext.python action=use").unwrap();
+    assert!(o.message.contains("OpenStation's own"), "{}", o.message);
+    assert!(s.python_path().is_none());
+    // The mode of extension runs.
+    go(&mut app, &mut s, "ext.mode mode=auto").unwrap();
+    assert_eq!(s.ext_mode(), PermissionMode::Auto);
+    assert!(go(&mut app, &mut s, "ext.mode mode=later").is_err());
+    assert_eq!(s.ext_mode(), PermissionMode::Auto);
+    // WHEN switched off, THEN the flag goes and Install is refused again.
+    let o = go(&mut app, &mut s, "dev.enable on=false").unwrap();
+    assert!(o.message.contains("is off"), "{}", o.message);
+    assert!(!s.dev_enabled() && !s.net_policy().extensions);
+    let e = go(&mut app, &mut s, "ext.python action=install yes=true").unwrap_err();
+    assert_eq!(e.message, api::DEV_OFF);
+    // The commands are no AI client's to call.
+    for name in ["dev_enable", "ext_python", "ext_mode"] {
+        assert!(openstation_app::agent::spec_of(name).is_none(), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The real install into a temporary folder (M8-4a1): uv downloaded and
+/// its hash checked, Python and ruff installed by it, Python run once,
+/// then `uv sync --script` twice on a script with one library (online,
+/// then offline), both timed, and the environment's layout listed. It
+/// downloads uv, CPython, ruff and a library, so it runs only with
+/// OPENSTATION_TEST_NETWORK=1 (ordinary runs stay offline).
+#[test]
+#[allow(clippy::print_stderr)]
+fn managed_runtime_installs_into_a_temp_folder() {
+    use openstation_app::ext::runtime::{Interpreter, Runner, Runtime, SystemRunner, uv_command};
+    use openstation_app::ext::{Env, ExtPaths, source};
+    use openstation_app::jobs::Progress;
+    use std::sync::Arc;
+    if std::env::var("OPENSTATION_TEST_NETWORK").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = scratch("managed-runtime");
+    let paths = ExtPaths::temp(&dir);
+    // Only what the lookups need from this process's environment: never
+    // its OPENSTATION_PYTHON.
+    let mut vars = std::collections::BTreeMap::new();
+    if let Ok(root) = std::env::var("SystemRoot") {
+        vars.insert("SystemRoot".to_owned(), root);
+    }
+    let env = Env::Map(vars);
+    let rt = Runtime::new(paths.clone(), env.clone(), Arc::new(SystemRunner));
+    netguard::allow(|p| p.extensions = true);
+    let permit = netguard::permit(netguard::Purpose::PythonSetup).unwrap();
+    let p = Progress::new();
+    let http = ai_core::http::system();
+    let done = rt.install(http.as_ref(), &p).unwrap();
+    eprintln!("install: {done:?}");
+    let python = rt.base_python(None).unwrap();
+    assert!(matches!(python, Interpreter::Managed(_)), "{python:?}");
+    assert!(python.path().starts_with(&paths.runtime), "{python:?}");
+    let mut run = std::process::Command::new(python.path());
+    run.args(["-c", "print(1)"]);
+    let out = SystemRunner.run(run, netguard::Purpose::Spawn, &p).unwrap();
+    assert_eq!(out.stdout.trim(), "1", "{out:?}");
+    // A script with one library: built online, then again offline.
+    let script = dir.join("one_lib.py");
+    std::fs::write(
+        &script,
+        "# /// script\n# dependencies = [\"packaging\"]\n# ///\nimport packaging\n",
+    )
+    .unwrap();
+    for (online, purpose) in [
+        (true, netguard::Purpose::PythonSetup),
+        (false, netguard::Purpose::Spawn),
+    ] {
+        let mut sync = uv_command(&paths, &rt.uv(), online, true, &env);
+        sync.arg("sync")
+            .arg("--script")
+            .arg(&script)
+            .arg("--python")
+            .arg(python.path());
+        let t = std::time::Instant::now();
+        let out = SystemRunner.run(sync, purpose, &p).unwrap();
+        eprintln!(
+            "uv sync --script (online {online}): {:.2} s, exit {:?}",
+            t.elapsed().as_secs_f64(),
+            out.code
+        );
+        assert_eq!(out.code, Some(0), "{out:?}");
+    }
+    drop(permit);
+    let ext = source::read_file(&script).unwrap();
+    let site = rt.env_for(&ext, &python, false, &p).unwrap();
+    let env_dir = site.env_dir.unwrap();
+    for e in std::fs::read_dir(&env_dir).unwrap().flatten() {
+        eprintln!("env: {}", e.path().display());
+        if e.path().is_dir() {
+            for f in std::fs::read_dir(e.path()).unwrap().flatten() {
+                eprintln!("env:   {}", f.path().display());
+            }
+        }
+    }
+    // The layout env_for assumes: the standard venv one, and the folder
+    // `uv python find --script` points into.
+    let env_python = if cfg!(windows) {
+        env_dir.join("Scripts").join("python.exe")
+    } else {
+        env_dir.join("bin").join("python")
+    };
+    assert!(env_python.is_file(), "{}", env_python.display());
+    let mut find = uv_command(&paths, &rt.uv(), false, true, &env);
+    find.arg("python").arg("find").arg("--script").arg(&script);
+    let out = SystemRunner
+        .run(find, netguard::Purpose::Spawn, &p)
+        .unwrap();
+    assert_eq!(out.code, Some(0), "{out:?}");
+    let found = std::path::PathBuf::from(out.stdout.trim().lines().last().unwrap().trim());
+    eprintln!("uv python find --script: {}", found.display());
+    assert!(found.starts_with(&env_dir), "{found:?} not in {env_dir:?}");
+    assert_eq!(found, env_python, "the interpreter env_for assumes");
+    let _ = std::fs::remove_dir_all(&dir);
+}

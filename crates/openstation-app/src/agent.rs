@@ -68,7 +68,13 @@ pub fn tool_name(command: &str) -> String {
 /// open a listener for other programs (`api.*`).
 // Still a rule on the name; a candidate for a flag the command declares.
 fn hidden(command: &str) -> bool {
-    command.starts_with("mcp.") || command.starts_with("ai.") || command.starts_with("api.")
+    command.starts_with("mcp.")
+        || command.starts_with("ai.")
+        || command.starts_with("api.")
+        // The Developer switch and the managed Python (M8-4a1): an AI client
+        // never switches extensions on or downloads programs.
+        || command.starts_with("dev.")
+        || matches!(command, "ext.python" | "ext.mode")
 }
 
 /// A command that reads or writes files or replaces the station

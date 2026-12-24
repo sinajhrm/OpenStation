@@ -88,6 +88,26 @@ const SITES: &[(&str, &str, &str)] = &[
         "Spawn",
     ),
     ("openstation-app/src/mcpserve.rs", "Command::new", "Spawn"),
+    // The application: the managed Python for extensions (M8-4a1). `uv`
+    // online (Install, Update, an approved library install) is Python
+    // setup; `uv` offline and `tar` are local starts. The download of uv
+    // itself goes through the system transport with the purpose on the
+    // request (`PythonSetup`).
+    (
+        "openstation-app/src/ext/runtime.rs",
+        "Command::new",
+        "Spawn",
+    ),
+    (
+        "openstation-app/src/ext/runtime.rs",
+        "Command::new",
+        "PythonSetup",
+    ),
+    (
+        "openstation-app/src/ext/runtime.rs",
+        "process::Command",
+        "Spawn",
+    ),
 ];
 
 /// Crates that must not be in the build at all (no exception: decision D8
