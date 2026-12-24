@@ -297,6 +297,11 @@ fn sc_m0_02_welcome_card_opens_the_sample_in_the_window() {
         h.texts().iter().any(|t| t == tw(W::HintPressRun)),
         "the hint to press Run is not drawn"
     );
+    // The menu bar's name of what is open says "(sample)" as the title does.
+    assert!(
+        h.texts().iter().any(|t| t == "PlasmaCut-01 (sample)"),
+        "the menu bar does not say the station is the sample"
+    );
 
     h.press_key(egui::Key::F5, egui::Modifiers::NONE);
     assert!(h.settle());

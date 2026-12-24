@@ -1449,6 +1449,9 @@ impl OpenStationApp {
                         || p.display().to_string(),
                         |n| n.to_string_lossy().into_owned(),
                     ));
+                } else if let Some(title) = self.sample_title() {
+                    // A bundled sample not saved yet, named as in the title.
+                    ui.weak(title);
                 } else if let Some(name) = &self.automation.state.station_name {
                     ui.weak(name);
                 } else {
