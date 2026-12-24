@@ -362,7 +362,9 @@ fn a_silent_server_times_out_through(name: &str, t: &dyn Transport) {
     // default would end it).
     assert!(waited >= Duration::from_millis(900), "{waited:?}");
     assert!(waited < Duration::from_secs(15), "{waited:?}");
-    let _ = h.join();
+    // Not waited for: a client that timed out before it connected (a slow
+    // start on a busy computer) leaves the server waiting in accept.
+    drop(h);
 }
 
 #[test]

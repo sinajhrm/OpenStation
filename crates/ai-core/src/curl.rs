@@ -908,12 +908,30 @@ mod tests {
     }
 
     /// Serve one request on a port of this computer; the thread returns the
-    /// request's body.
+    /// request's body (empty when no client came within 20 s).
     fn serve(reply: Reply) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let h = std::thread::spawn(move || {
-            let (s, _) = l.accept().unwrap();
+            // The client may never come: a curl stopped before it connected
+            // (a slow start on a busy computer) left a test waiting here for
+            // ever, and its join with it. Wait at most as long as a read.
+            l.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let s = loop {
+                match l.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return Vec::new(),
+                }
+            };
+            // An accepted socket may inherit the listener's non-blocking mode.
+            s.set_nonblocking(false).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut len = 0usize;
