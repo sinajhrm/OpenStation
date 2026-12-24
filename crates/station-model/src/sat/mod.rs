@@ -566,7 +566,9 @@ impl<'a> Reader<'a> {
         } else {
             let c = self.curve(curve)?;
             let closed = vs == ve || s.distance(e) <= 1e-9 * (1.0 + s.length());
-            sample_edge(&c, s, e, sense, closed, &mut self.circles)
+            // The tolerance is for B-spline curves and polylines, which
+            // this reader never builds.
+            sample_edge(&c, s, e, sense, closed, 0.0, &mut self.circles)
                 .map_err(|why| format!("edge {i} {why}"))?
         };
         let rc = Rc::new(points);
@@ -726,7 +728,7 @@ impl<'a> Reader<'a> {
                 off(&surface)
             ));
         };
-        tessellate(&surface, sense * sign, &loops)
+        tessellate(&surface, sense * sign, &loops, tol)
     }
 
     /// Faces of a body, through its lumps and shells, in order.

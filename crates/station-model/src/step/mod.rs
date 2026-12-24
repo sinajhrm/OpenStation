@@ -7,14 +7,15 @@
 //! - the exact [`CircleFeature`]s of its circular edges in `f64`, so a
 //!   target snapped to a hole centre equals the CAD centre exactly.
 //!
-//! The analytic subset is read: faces on planes, cylinders, cones,
-//! spheres and tori, bounded by lines, circles, ellipses, B-spline curves
-//! (rational or not) and polylines. A face on any other surface (B-spline,
-//! swept, offset …) or bounded by any other curve is **skipped and
-//! reported** in [`CadPart::skipped`] — never silently approximated. Only
-//! a `CIRCLE` gives an exact [`CircleFeature`]: a round edge written as a
-//! B-spline curve is drawn, and a note says its centre is not a snap
-//! point.
+//! What is read: faces on planes, cylinders, cones, spheres, tori and
+//! B-spline surfaces (rational or not), bounded by lines, circles,
+//! ellipses, B-spline curves (rational or not) and polylines. A face on
+//! any other surface (swept, offset …) or bounded by any other curve, and
+//! a face whose boundary does not lie on its B-spline surface within the
+//! file's tolerance, is **skipped and reported** in [`CadPart::skipped`] —
+//! never silently approximated. Only a `CIRCLE` gives an exact
+//! [`CircleFeature`]: a round edge written as a B-spline curve is drawn,
+//! and a note says its centre is not a snap point.
 //!
 //! Entity attribute orders and the placement, circle and ellipse
 //! definitions were checked against the published ISO 10303-42 schema
@@ -24,11 +25,14 @@
 //! Each face is tessellated in its surface's (u, v) parameter plane: the
 //! boundary loops are sampled (circles: chord error ≤ 0.05 mm, 2°–10°
 //! steps; B-spline curves: split at their knots, then halved to the same
-//! chord error), unwrapped across the periodic seam, triangulated by ear
-//! clipping, refined until no interior edge spans more than one boundary
-//! step, and lifted back onto the exact surface. Boundary points are the
-//! exact edge samples, shared by both faces of an edge, so the mesh has no
-//! cracks along edges.
+//! chord error), placed on the surface (a closed form for the analytic
+//! surfaces, a nearest-point search for a B-spline surface), unwrapped
+//! across the seam of a closed direction, triangulated by ear clipping,
+//! refined (analytic surfaces: until no interior edge spans more than one
+//! boundary step; B-spline surfaces: until every interior edge stays
+//! within the same chord error of the surface), and lifted back onto the
+//! exact surface. Boundary points are the exact edge samples, shared by
+//! both faces of an edge, so the mesh has no cracks along edges.
 
 mod nurbs;
 pub mod part21;
@@ -37,7 +41,7 @@ mod triangulate;
 
 use crate::mesh::{CircleFeature, Mesh, MeshError};
 use glam::{DVec2, DVec3, Vec3};
-use nurbs::{Knots, MAX_DEGREE, NurbsCurve, NurbsSurface};
+use nurbs::{D2, Knots, MAX_DEGREE, NurbsCurve, NurbsSurface};
 use part21::{Exchange, Instance, Param, Part21Error, Record};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -61,6 +65,24 @@ const MAX_EDGE_POINTS: usize = 4096;
 /// Samples of one B-spline or polyline edge closer together than this are
 /// one sample: a micrometre, a fiftieth of the chord tolerance.
 const MIN_GAP_MM: f64 = 1e-3;
+// ASSUMPTION (STEP splines, U4 in docs/plan/m2-step.md): the three numbers
+// below make up OpenStation's tolerance for "this point lies on that
+// spline" (see `boundary_tolerance`); none is a value from a standard.
+/// A boundary point this close to its B-spline surface (or a vertex to its
+/// B-spline curve or polyline) lies on it, whatever the file says about its
+/// own accuracy: millimetres.
+const ON_SPLINE_TOL_MM: f64 = 0.01;
+/// The most the file's own uncertainty may widen that tolerance to,
+/// millimetres.
+const MAX_FILE_TOL_MM: f64 = 1.0;
+/// The tolerance is never tighter than this part of the part's size.
+const TOL_PER_SIZE: f64 = 1e-6;
+// ASSUMPTION (STEP splines): OpenStation's number, not a value from a
+// standard (see `told_from_pole`).
+/// A boundary point within the tolerance of a pole is a place of its own,
+/// not the pole, only when the surface comes nearer to it than this part
+/// of its distance to the pole.
+const POLE_NEARER: f64 = 0.5;
 
 /// A STEP file read into display geometry and exact features.
 #[derive(Debug, Clone, PartialEq)]
@@ -174,7 +196,7 @@ pub(crate) enum Curve {
 }
 
 /// A face's surface (the exact-CAD readers' common subset).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Surface {
     Plane(Frame),
     Cylinder(Frame, f64),
@@ -183,6 +205,29 @@ pub(crate) enum Surface {
     Sphere(Frame, f64),
     /// Placement, major radius, minor radius.
     Torus(Frame, f64, f64),
+    /// A surface known through its parametrisation only (STEP only).
+    Param(Rc<ParamSurface>),
+}
+
+/// A surface given by its parametrisation σ(u, v) instead of a closed
+/// form: its points come from evaluating it, and the parameters of a point
+/// from a nearest-point search. Today that is a B-spline surface; a swept
+/// surface would be a further kind.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ParamSurface {
+    /// A B-spline surface, rational or not.
+    Nurbs(NurbsSurface),
+}
+
+/// Where one point of a face boundary sits on a parametric surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Placed {
+    /// On the surface, at these parameters (inside its range).
+    At(DVec2),
+    /// At the point a whole side of the surface collapses to — side 0:
+    /// u = start, 1: u = end, 2: v = start, 3: v = end — where the
+    /// parameter along that side can be anything.
+    Pole(usize),
 }
 
 /// Angular step for a curve of radius `r`: chord error ≤ the tolerance,
@@ -196,29 +241,29 @@ pub(crate) fn arc_step(r: f64) -> f64 {
 }
 
 impl Surface {
-    fn frame(&self) -> &Frame {
+    /// The period of u and of v: the length of one turn round a direction
+    /// that closes on itself, `None` for one that does not.
+    fn period(&self) -> (Option<f64>, Option<f64>) {
         match self {
-            Self::Plane(f)
-            | Self::Cylinder(f, _)
-            | Self::Cone(f, _, _)
-            | Self::Sphere(f, _)
-            | Self::Torus(f, _, _) => f,
+            Self::Plane(_) => (None, None),
+            Self::Cylinder(..) | Self::Cone(..) | Self::Sphere(..) => (Some(TAU), None),
+            Self::Torus(..) => (Some(TAU), Some(TAU)),
+            Self::Param(s) => s.period(),
         }
     }
 
-    /// Periodic in u, in v.
-    fn periodic(&self) -> (bool, bool) {
-        match self {
-            Self::Plane(_) => (false, false),
-            Self::Cylinder(..) | Self::Cone(..) | Self::Sphere(..) => (true, false),
-            Self::Torus(..) => (true, true),
-        }
+    /// Flat: every triangulation of the face lies on it, so nothing is
+    /// refined.
+    fn is_flat(&self) -> bool {
+        matches!(self, Self::Plane(_))
     }
 
-    /// Longest interior edge allowed in u and in v (∞: straight there).
+    /// Longest interior edge allowed in u and in v on an analytic surface
+    /// (∞: straight there). A parametric surface has no such step: it is
+    /// refined by how far an edge leaves it ([`ParamSurface::split_edge`]).
     fn max_step(&self) -> (f64, f64) {
         match *self {
-            Self::Plane(_) => (f64::INFINITY, f64::INFINITY),
+            Self::Plane(_) | Self::Param(_) => (f64::INFINITY, f64::INFINITY),
             Self::Cylinder(_, r) => (arc_step(r), f64::INFINITY),
             Self::Cone(_, r, _) => (arc_step(r.abs()), f64::INFINITY),
             Self::Sphere(_, r) => (arc_step(r), arc_step(r)),
@@ -226,13 +271,33 @@ impl Surface {
         }
     }
 
-    /// Parameters of a point on (or near) the surface; u in (−π, π].
+    /// Whether the interior edge between the parameters `a` and `b` is
+    /// split in two. On an analytic surface: when it is longer in u or in
+    /// v than `steps` (this surface's [`Surface::max_step`]). On a
+    /// parametric surface: when the surface leaves the straight edge by
+    /// more than the chord tolerance.
+    fn split_edge(&self, a: DVec2, b: DVec2, (du, dv): (f64, f64)) -> bool {
+        if let Self::Param(s) = self {
+            return s.split_edge(a, b);
+        }
+        let delta = (a - b).abs();
+        !(delta.x <= du * 1.0001 && delta.y <= dv * 1.0001)
+    }
+
+    /// Parameters of a point on (or near) the surface; on an analytic
+    /// surface u is in (−π, π], on a parametric one inside its range.
     pub(crate) fn uv(&self, p: DVec3) -> DVec2 {
-        let l = self.frame().local(p);
         match *self {
-            Self::Plane(_) => DVec2::new(l.x, l.y),
-            Self::Cylinder(..) => DVec2::new(l.y.atan2(l.x), l.z),
-            Self::Cone(_, r, a) => {
+            Self::Plane(f) => {
+                let l = f.local(p);
+                DVec2::new(l.x, l.y)
+            }
+            Self::Cylinder(f, _) => {
+                let l = f.local(p);
+                DVec2::new(l.y.atan2(l.x), l.z)
+            }
+            Self::Cone(f, r, a) => {
+                let l = f.local(p);
                 // Beyond the apex the radius term is negative and the
                 // point sits at the opposite angle.
                 let u = if r + l.z * a.tan() < 0.0 {
@@ -242,11 +307,16 @@ impl Surface {
                 };
                 DVec2::new(u, l.z)
             }
-            Self::Sphere(_, r) => DVec2::new(l.y.atan2(l.x), (l.z / r).clamp(-1.0, 1.0).asin()),
-            Self::Torus(_, big, _) => {
+            Self::Sphere(f, r) => {
+                let l = f.local(p);
+                DVec2::new(l.y.atan2(l.x), (l.z / r).clamp(-1.0, 1.0).asin())
+            }
+            Self::Torus(f, big, _) => {
+                let l = f.local(p);
                 let rho = l.x.hypot(l.y);
                 DVec2::new(l.y.atan2(l.x), l.z.atan2(rho - big))
             }
+            Self::Param(ref s) => s.invert(p, None).0,
         }
     }
 
@@ -260,6 +330,7 @@ impl Surface {
             Self::Torus(f, big, small) => {
                 f.o + f.radial(u) * (big + small * v.cos()) + f.z * (small * v.sin())
             }
+            Self::Param(ref s) => s.eval(uv),
         }
     }
 
@@ -275,14 +346,20 @@ impl Surface {
             Self::Cone(_, r, a) => DVec2::new((r + v * a.tan()).abs(), 1.0 / a.cos().abs()),
             Self::Sphere(_, r) => DVec2::new(r * v.cos().abs(), r),
             Self::Torus(_, big, small) => DVec2::new((big + small * v.cos()).abs(), small),
+            Self::Param(ref s) => {
+                let d = s.d2(at);
+                DVec2::new(d.su.length(), d.sv.length())
+            }
         };
         let finite = |x: f64| if x.is_finite() { x } else { 1.0 };
         let (mu, mv) = (finite(m.x), finite(m.y).max(1e-9));
         DVec2::new(mu.max(1e-3 * mv), mv)
     }
 
-    /// Unit normal along ∂σ/∂u × ∂σ/∂v.
-    fn normal(&self, uv: DVec2) -> DVec3 {
+    /// Unit normal along ∂σ/∂u × ∂σ/∂v. `toward` is a place inside the
+    /// face: where a parametric surface has no normal of its own (a pole),
+    /// the one next to it on that side is given.
+    fn normal(&self, uv: DVec2, toward: DVec2) -> DVec3 {
         let (u, v) = (uv.x, uv.y);
         match *self {
             Self::Plane(f) => f.z,
@@ -292,16 +369,616 @@ impl Surface {
                 ((f.radial(u) - f.z * a.tan()) * sign).normalize_or_zero()
             }
             Self::Sphere(f, _) | Self::Torus(f, _, _) => f.radial(u) * v.cos() + f.z * v.sin(),
+            Self::Param(ref s) => s.normal(uv, toward),
         }
     }
 
     /// Where a loop-less boundary collapses (sphere pole, cone apex): its
-    /// v value, for a face bounded by one loop around the axis.
+    /// v value, for a face bounded by one loop around the axis. (A
+    /// parametric surface is asked for its poles instead.)
     fn collapse_v(&self, toward: Option<f64>) -> Option<f64> {
         match *self {
             Self::Cone(_, r, a) if a.tan().abs() > 1e-12 => Some(-r / a.tan()),
             Self::Sphere(..) => toward.map(|v| if v >= 0.0 { FRAC_PI_2 } else { -FRAC_PI_2 }),
             _ => None,
+        }
+    }
+}
+
+impl ParamSurface {
+    /// The parameter range: its (u, v) start and end.
+    fn domain(&self) -> (DVec2, DVec2) {
+        let Self::Nurbs(s) = self;
+        s.domain()
+    }
+
+    /// The period of u and of v: the length of the range of a direction
+    /// in which the surface closes on itself, `None` for one in which it
+    /// does not. Closure is found from the surface's own data, never from
+    /// a file's flag.
+    fn period(&self) -> (Option<f64>, Option<f64>) {
+        let Self::Nurbs(s) = self;
+        let (closed, (lo, hi)) = (s.closed(), s.domain());
+        (
+            closed.0.then_some(hi.x - lo.x),
+            closed.1.then_some(hi.y - lo.y),
+        )
+    }
+
+    /// The point the whole of one side collapses to, when it does — side
+    /// 0: u = start, 1: u = end, 2: v = start, 3: v = end.
+    fn pole(&self, side: usize) -> Option<DVec3> {
+        let Self::Nurbs(s) = self;
+        s.poles().get(side).copied().flatten()
+    }
+
+    /// The point at `uv`, which may lie whole turns outside the range of a
+    /// closed direction (a face is unrolled across the seam).
+    fn eval(&self, uv: DVec2) -> DVec3 {
+        let Self::Nurbs(s) = self;
+        s.eval(s.place(uv))
+    }
+
+    /// The point at `uv` with its first and second partial derivatives.
+    fn d2(&self, uv: DVec2) -> D2 {
+        let Self::Nurbs(s) = self;
+        s.d2(s.place(uv))
+    }
+
+    /// The parameters (inside the range) of the point of the surface
+    /// nearest to `q`, and that distance; the search starts at `hint`.
+    fn invert(&self, q: DVec3, hint: Option<DVec2>) -> (DVec2, f64) {
+        let Self::Nurbs(s) = self;
+        s.invert(q, hint)
+    }
+
+    /// Unit normal along ∂σ/∂u × ∂σ/∂v (ISO 10303-42 4.5.57 `surface`).
+    /// Where one of the two derivatives vanishes — a pole — the normal a
+    /// millionth of the range away towards `toward` is given, as 4.5.86
+    /// `offset_surface` says of its own normal: "N shall be extended by
+    /// continuity at singular points". Zero when there is none there
+    /// either.
+    fn normal(&self, uv: DVec2, toward: DVec2) -> DVec3 {
+        let across = |at: &D2| {
+            let n = at.su.cross(at.sv);
+            (n.length() > 1e-12 * at.su.length() * at.sv.length()).then(|| n.normalize())
+        };
+        if let Some(n) = across(&self.d2(uv)) {
+            return n;
+        }
+        let (lo, hi) = self.domain();
+        let range = hi - lo;
+        // The way to `toward` in parts of the range, so u and v count alike.
+        let Some(way) = ((toward - uv) / range).try_normalize() else {
+            return DVec3::ZERO;
+        };
+        across(&self.d2(uv + way * range * 1e-6)).unwrap_or(DVec3::ZERO)
+    }
+
+    /// Whether the interior edge between the parameters `a` and `b` is
+    /// split in two: the surface at a quarter, half or three quarters of
+    /// the way stands off the straight edge by more than the chord
+    /// tolerance, or the edge reaches across more than two knot spans in
+    /// u or in v (three places cannot speak for that many pieces).
+    ///
+    /// "Stands off" is measured along the surface's normal there. The
+    /// surface point at the middle of the edge's parameters also lies a
+    /// little to the side of the straight edge, within the surface —
+    /// wherever u or v does not run at an even speed — and that is no
+    /// error of the mesh: counting it splits edges that already lie
+    /// within the tolerance (a hole wall written as a rational spline
+    /// came out with 764 triangles instead of 78).
+    fn split_edge(&self, a: DVec2, b: DVec2) -> bool {
+        let Self::Nurbs(s) = self;
+        let (ku, kv) = s.knots();
+        let period = self.period();
+        if knots_between(ku, a.x, b.x, period.0) > 1 || knots_between(kv, a.y, b.y, period.1) > 1 {
+            return true;
+        }
+        let (pa, pb) = (self.eval(a), self.eval(b));
+        let chord = pb - pa;
+        let len2 = chord.length_squared();
+        [0.25, 0.5, 0.75].iter().any(|&t| {
+            let at = self.d2(a + (b - a) * t);
+            // From the nearest point of the straight edge to the surface.
+            let along = if len2 > 0.0 {
+                ((at.p - pa).dot(chord) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let off = at.p - (pa + chord * along);
+            // Where the surface has no normal (a pole), the whole of it.
+            let stands_off = at
+                .su
+                .cross(at.sv)
+                .try_normalize()
+                .map_or(off.length(), |n| off.dot(n).abs());
+            stands_off > CHORD_TOL_MM
+        })
+    }
+
+    /// Where each point of a face boundary sits on the surface: at a pole,
+    /// or at the parameters a nearest-point search finds (started where
+    /// the point before it was found, and once more from scratch when that
+    /// ends farther away than `tol`).
+    ///
+    /// A point within `tol` of a pole stands for the pole — a file writes
+    /// the vertex at a tip only as exactly as it says it does, and a
+    /// boundary that passes a pole needs the collapsed side
+    /// ([`ParamSurface::unwrap_loop`]) — unless the surface itself tells
+    /// the two apart ([`told_from_pole`]): a small rim round a tip lies on
+    /// the surface, not at the tip, however coarse the file's tolerance.
+    ///
+    /// # Errors
+    /// When a point lies farther than `tol` from the surface: the reason,
+    /// for the point farthest off.
+    fn place_loop(&self, pts: &[LoopPoint], tol: f64) -> Result<Vec<Placed>, String> {
+        let poles: Vec<(usize, DVec3)> = (0..4)
+            .filter_map(|side| self.pole(side).map(|at| (side, at)))
+            .collect();
+        let mut out = Vec::with_capacity(pts.len());
+        let mut hint = None;
+        // The point farthest off: where the search ended, and how far.
+        let mut worst: Option<(DVec3, DVec2, f64)> = None;
+        // A distance that is not a number is off as well.
+        let off = |dist: f64| dist.is_nan() || dist > tol;
+        for p in pts {
+            // The nearest pole within the tolerance, and how far it is.
+            let pole = poles
+                .iter()
+                .map(|&(side, at)| (side, at.distance(p.p)))
+                .filter(|&(_, dist)| dist <= tol)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            // So near that no place of the surface could be told from it:
+            // no search is needed.
+            if let Some((side, _)) = pole.filter(|&(_, dist)| !told_from_pole(0.0, dist, tol)) {
+                out.push(Placed::Pole(side));
+                hint = None;
+                continue;
+            }
+            let mut found = self.invert(p.p, hint);
+            if hint.is_some() {
+                if off(found.1) {
+                    found = self.invert(p.p, None);
+                } else if pole.is_some() {
+                    // Next to a pole the distance decides what the point
+                    // stands for: the nearer end of both searches counts.
+                    let again = self.invert(p.p, None);
+                    if again.1 < found.1 {
+                        found = again;
+                    }
+                }
+            }
+            if let Some((side, to_pole)) = pole
+                && !told_from_pole(found.1, to_pole, tol)
+            {
+                out.push(Placed::Pole(side));
+                hint = None;
+                continue;
+            }
+            if off(found.1) {
+                if worst.is_none_or(|w| found.1.is_nan() || found.1 > w.2) {
+                    worst = Some((p.p, found.0, found.1));
+                }
+                hint = None;
+                continue;
+            }
+            hint = Some(found.0);
+            out.push(Placed::At(found.0));
+        }
+        match worst {
+            Some((q, uv, dist)) => Err(self.off_surface(q, uv, dist)),
+            None => Ok(out),
+        }
+    }
+
+    /// Why a boundary point `q` is refused, when the search for it ended
+    /// at `uv`, `dist` away: the point lies off the surface (the search
+    /// found its nearest point), or the search did not get there.
+    fn off_surface(&self, q: DVec3, uv: DVec2, dist: f64) -> String {
+        if self.is_nearest(q, uv) {
+            format!("its boundary lies {dist:.3} mm off its surface")
+        } else {
+            format!(
+                "a boundary point could not be placed on the spline surface ({dist:.3} mm away)"
+            )
+        }
+    }
+
+    /// Whether the surface point at `uv` is (locally) the one nearest to
+    /// `q`: seen from it, `q` stands straight off the surface — within a
+    /// millionth of a millimetre and of the distance, sideways — or the
+    /// surface ends there and `q` lies beyond its edge.
+    fn is_nearest(&self, q: DVec3, uv: DVec2) -> bool {
+        let at = self.d2(uv);
+        let r = q - at.p;
+        let (lo, hi) = self.domain();
+        let period = self.period();
+        let slack = 1e-6 * (1.0 + r.length());
+        // `along`: the derivative in one parameter; `x`: that parameter.
+        let square = |along: DVec3, x: f64, lo: f64, hi: f64, closed: bool| {
+            // How fast a step forward in the parameter comes closer to q.
+            let gain = along.dot(r);
+            gain.abs() <= slack * along.length()
+                || (!closed && ((x <= lo && gain < 0.0) || (x >= hi && gain > 0.0)))
+        };
+        square(at.su, uv.x, lo.x, hi.x, period.0.is_some())
+            && square(at.sv, uv.y, lo.y, hi.y, period.1.is_some())
+    }
+
+    /// A face boundary in the parameter plane: every point placed on the
+    /// surface ([`ParamSurface::place_loop`]) and unrolled across the seam
+    /// of a closed direction.
+    ///
+    /// At a pole a whole side of the parameter range is one point, so a
+    /// boundary point there stands for a stretch of that side — from
+    /// where the boundary arrives to where it leaves — and the collapsed
+    /// side becomes a real side of the polygon: the point gets an entry at
+    /// each end of the stretch and more between them
+    /// ([`ParamSurface::pole_entries`]). (Several points in a row at one
+    /// pole share the stretch.)
+    ///
+    /// # Errors
+    /// The reason when a point lies off the surface, the whole loop lies
+    /// in a pole, or two different poles follow each other.
+    fn unwrap_loop(&self, pts: &[LoopPoint], sense: f64, tol: f64) -> Result<UvLoop, String> {
+        /// A stretch of a collapsed side: from and to which unrolled
+        /// point, on which side, standing for which loop points.
+        struct Stretch {
+            /// Where in the entries it belongs.
+            at: usize,
+            from: DVec2,
+            to: DVec2,
+            side: usize,
+            run: Vec<usize>,
+        }
+        let placed = self.place_loop(pts, tol)?;
+        let n = placed.len();
+        let period = self.period();
+        // A pole needs the points either side of it: start at one that is
+        // on the surface proper.
+        let Some(start) = placed.iter().position(|p| matches!(p, Placed::At(_))) else {
+            return Err("a boundary loop lies in one point of its surface".to_owned());
+        };
+        // The points on the surface proper, unrolled, each with its loop
+        // point; the stretches at poles are filled in afterwards.
+        let mut proper: Vec<(DVec2, usize)> = Vec::with_capacity(n);
+        let mut stretches: Vec<Stretch> = Vec::new();
+        // The last point on the surface proper: as found, and unrolled.
+        let mut last: Option<(DVec2, DVec2)> = None;
+        // The points at a pole since then, and the pole's side.
+        let mut run: Vec<usize> = Vec::new();
+        let mut run_side = 0;
+        // How far the loop's end lies from its start once it is closed.
+        let mut close = DVec2::ZERO;
+        // Once round, and on to the first point again, which closes it.
+        for i in 0..=n {
+            let k = (start + i) % n;
+            let found = match placed[k] {
+                Placed::Pole(side) => {
+                    if !run.is_empty() && side != run_side {
+                        return Err(
+                            "two poles of its surface follow each other on its boundary".to_owned()
+                        );
+                    }
+                    run_side = side;
+                    run.push(k);
+                    continue;
+                }
+                Placed::At(found) => found,
+            };
+            let at = match last {
+                None => found,
+                Some((prev_found, prev)) => {
+                    let mut at = prev + unrolled_step(prev_found, found, period);
+                    if !run.is_empty() {
+                        at = self.after_pole(prev, at, run_side, sense);
+                        stretches.push(Stretch {
+                            at: proper.len(),
+                            from: prev,
+                            to: at,
+                            side: run_side,
+                            run: std::mem::take(&mut run),
+                        });
+                    }
+                    at
+                }
+            };
+            if i == n {
+                close = at - proper.first().map_or(at, |first| first.0);
+            } else {
+                proper.push((at, k));
+            }
+            last = Some((found, at));
+        }
+        let mut uv = Vec::with_capacity(proper.len() + 2 * stretches.len());
+        let mut point_of = Vec::with_capacity(uv.capacity());
+        let mut stretches = stretches.iter().peekable();
+        for i in 0..=proper.len() {
+            while let Some(s) = stretches.next_if(|s| s.at == i) {
+                for (entry, point) in self.pole_entries(s.from, s.to, s.side, &s.run, &proper) {
+                    uv.push(entry);
+                    point_of.push(point);
+                }
+            }
+            if let Some(&(at, point)) = proper.get(i) {
+                uv.push(at);
+                point_of.push(point);
+            }
+        }
+        Ok(UvLoop {
+            uv,
+            point_of,
+            turns: (turns_of(close.x, period.0), turns_of(close.y, period.1)),
+        })
+    }
+
+    /// Where a boundary goes on after a pole on `side`: `prev` is the
+    /// unrolled point before the pole and `next` the point after it,
+    /// unrolled as if no pole lay between. Along the collapsed side the
+    /// parameter is free, and round a closed direction it is known only up
+    /// to whole turns; which way the boundary passes the pole is decided
+    /// by the face lying to the left of its boundary seen from its front
+    /// (ISO 10303-42 5.5.19 `face`: "the cross product n × t points toward
+    /// the interior of the face, where t is the tangent to a bounding
+    /// loop"). In the parameter plane a face whose normal is the surface's
+    /// (`sense` > 0) therefore passes its range's sides counter-clockwise
+    /// — along v = start with u growing, along u = end with v growing,
+    /// along v = end with u falling, along u = start with v falling — and
+    /// a face of the opposite sense the other way.
+    ///
+    /// A boundary that leaves the pole where it arrived has gone once
+    /// round it (the pole lies inside the face, on its seam), so the same
+    /// place counts as a whole turn.
+    ///
+    /// ASSUMPTION (STEP splines, derived from Fact 10 of
+    /// docs/plan/m2-step.md): the standard's sentence above is quoted; the
+    /// rule for passing a pole is OpenStation's own derivation from it,
+    /// not a sentence of ISO 10303-42, and so is "the same place is a
+    /// whole turn" with its limit of a millionth of the period.
+    fn after_pole(&self, prev: DVec2, next: DVec2, side: usize, sense: f64) -> DVec2 {
+        let period = self.period();
+        // The period along the side, and the way a face of the surface's
+        // own sense passes it.
+        let (period, ccw) = match side {
+            0 => (period.1, -1.0),
+            1 => (period.1, 1.0),
+            2 => (period.0, 1.0),
+            _ => (period.0, -1.0),
+        };
+        let Some(period) = period else {
+            return next;
+        };
+        let way = if sense < 0.0 { -ccw } else { ccw };
+        let (from, to) = if side < 2 {
+            (prev.y, next.y)
+        } else {
+            (prev.x, next.x)
+        };
+        let mut ahead = ((to - from) * way).rem_euclid(period);
+        if ahead <= 1e-6 * period {
+            ahead = period;
+        }
+        let to = from + way * ahead;
+        if side < 2 {
+            DVec2::new(next.x, to)
+        } else {
+            DVec2::new(to, next.y)
+        }
+    }
+
+    /// The entries of the points `run` that lie at the pole on `side`,
+    /// between the unrolled points `prev` and `next` either side of them:
+    /// each a place on the collapsed side and the loop point it stands
+    /// for. The stretch runs from `prev`'s parameter along the side to
+    /// `next`'s, with an entry at each end and one above (or beside)
+    /// every other point of the loop (`proper`) that lies between them:
+    /// the triangles that meet at the pole then each run straight to it,
+    /// as a fan, instead of slanting across the surface.
+    fn pole_entries(
+        &self,
+        prev: DVec2,
+        next: DVec2,
+        side: usize,
+        run: &[usize],
+        proper: &[(DVec2, usize)],
+    ) -> Vec<(DVec2, usize)> {
+        let (lo, hi) = self.domain();
+        // The parameter along the side, and a place on it.
+        let along = |uv: DVec2| if side < 2 { uv.y } else { uv.x };
+        let place = |x: f64| match side {
+            0 => DVec2::new(lo.x, x),
+            1 => DVec2::new(hi.x, x),
+            2 => DVec2::new(x, lo.y),
+            _ => DVec2::new(x, hi.y),
+        };
+        let (from, to) = (along(prev), along(next));
+        let (least, most) = (from.min(to), from.max(to));
+        // Entries closer together than this are one.
+        // ASSUMPTION (STEP splines): OpenStation's number, not a value
+        // from a standard — a stretch has at most as many entries as an
+        // edge has points.
+        #[allow(clippy::cast_precision_loss)]
+        let gap = (most - least) / MAX_EDGE_POINTS as f64;
+        let mut between: Vec<f64> = proper
+            .iter()
+            .map(|&(uv, _)| along(uv))
+            .filter(|x| *x > least + gap && *x < most - gap)
+            .collect();
+        between.sort_by(f64::total_cmp);
+        between.dedup_by(|x, kept| *x - *kept < gap);
+        if to < from {
+            between.reverse();
+        }
+        let mut places: Vec<f64> = std::iter::once(from)
+            .chain(between)
+            .chain(std::iter::once(to))
+            .collect();
+        // Every point of the run needs an entry of its own.
+        let points = run.len();
+        if places.len() < points {
+            #[allow(clippy::cast_precision_loss)]
+            let even = |j: usize| from + (to - from) * (j as f64 / (points - 1) as f64);
+            places = (0..points).map(even).collect();
+        }
+        // The run's points share the entries in order.
+        let entries = places.len();
+        places
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &x)| Some((place(x), *run.get(j * points / entries)?)))
+            .collect()
+    }
+
+    /// A place inside the triangle with these corners (parameters), to
+    /// take the surface's normal at: the mean of the corners — where a
+    /// corner at a pole, which has no parameter of its own along the
+    /// collapsed side, takes that of the other corners.
+    fn middle(&self, corners: [DVec2; 3]) -> DVec2 {
+        let (lo, hi) = self.domain();
+        // Whether a corner sits on a collapsed side that runs in v, in u.
+        let at_pole = |uv: DVec2| {
+            (
+                (uv.x == lo.x && self.pole(0).is_some())
+                    || (uv.x == hi.x && self.pole(1).is_some()),
+                (uv.y == lo.y && self.pole(2).is_some())
+                    || (uv.y == hi.y && self.pole(3).is_some()),
+            )
+        };
+        let proper: Vec<DVec2> = corners
+            .iter()
+            .copied()
+            .filter(|&uv| at_pole(uv) == (false, false))
+            .collect();
+        let mean = |points: &[DVec2]| {
+            #[allow(clippy::cast_precision_loss)]
+            let count = points.len().max(1) as f64;
+            points.iter().copied().sum::<DVec2>() / count
+        };
+        if proper.is_empty() {
+            return mean(&corners);
+        }
+        let others = mean(&proper);
+        mean(&corners.map(|uv| {
+            let (free_v, free_u) = at_pole(uv);
+            DVec2::new(
+                if free_u { others.x } else { uv.x },
+                if free_v { others.y } else { uv.y },
+            )
+        }))
+    }
+
+    /// The other side of a face bounded by one loop round u: the row of
+    /// places along the pole the face closes at, running back under the
+    /// opened loop `first` point for point, all of them the pole itself.
+    ///
+    /// Which pole: the one a vertex loop marks (`vertex`), else the one to
+    /// the left of the loop seen from the face's front — round u forwards
+    /// (`turns` > 0) on a face of the surface's own sense that is the side
+    /// v = end (ISO 10303-42 5.5.19 `face`, as in
+    /// [`ParamSurface::after_pole`]).
+    ///
+    /// ASSUMPTION (STEP splines, derived from Fact 10 of
+    /// docs/plan/m2-step.md): which side that is in the parameter plane is
+    /// OpenStation's own derivation from the standard's sentence, not a
+    /// sentence of it.
+    ///
+    /// # Errors
+    /// When that side is no pole.
+    fn pole_row(
+        &self,
+        first: &[(DVec2, Option<DVec3>)],
+        turns: i64,
+        sense: f64,
+        vertex: Option<DVec3>,
+        tol: f64,
+    ) -> Result<Vec<(DVec2, Option<DVec3>)>, String> {
+        const NO_POLE: &str = "a face bounded by one loop around a closed spline surface that \
+                               does not close at a pole";
+        let (lo, hi) = self.domain();
+        let side = match vertex {
+            Some(p) => (2..4)
+                .find(|&side| self.pole(side).is_some_and(|at| at.distance(p) <= tol))
+                .ok_or(NO_POLE)?,
+            None => {
+                #[allow(clippy::cast_precision_loss)]
+                let left = turns as f64 * sense;
+                if left > 0.0 { 3 } else { 2 }
+            }
+        };
+        let pole = self.pole(side).ok_or(NO_POLE)?;
+        let v = if side == 3 { hi.y } else { lo.y };
+        // The vertex itself where the file gives one: the faces that meet
+        // at it share that point.
+        let apex = vertex.unwrap_or(pole);
+        Ok(first
+            .iter()
+            .rev()
+            .map(|&(uv, _)| (DVec2::new(uv.x, v), Some(apex)))
+            .collect())
+    }
+}
+
+/// Whether a boundary point that lies `to_pole` from a pole of its surface
+/// (within the tolerance `tol`) and `to_surface` from the surface's
+/// nearest place is that place and not the pole: the surface is clearly
+/// nearer to it than the pole — less than [`POLE_NEARER`] times as far,
+/// and nearer by more than [`ON_SPLINE_TOL_MM`] (by more than `tol` when
+/// that is less). Millimetres.
+///
+/// ASSUMPTION (STEP splines, OpenStation's rule and numbers, not from a
+/// standard): "a point equal (U4) to a pole" in docs/plan/m2-step.md
+/// leaves open how near "equal" is. Both mistakes exist. Taken for a
+/// place beside the pole, a tip vertex written a few micrometres off
+/// loses the collapsed side from its boundary, and the face comes out
+/// torn, with nothing said. Taken for the pole, a boundary point next to
+/// it moves by less than the tolerance — or its whole loop is one point,
+/// and the face is left out and named. So in doubt a point is the pole:
+/// only what the surface clearly has a nearer place for is not. A
+/// distance that is not a number tells nothing apart.
+fn told_from_pole(to_surface: f64, to_pole: f64, tol: f64) -> bool {
+    to_surface < POLE_NEARER * to_pole && to_surface + ON_SPLINE_TOL_MM.min(tol) < to_pole
+}
+
+/// The step from one found parameter pair to the next, taken the short
+/// way round each closed direction.
+fn unrolled_step(from: DVec2, to: DVec2, period: (Option<f64>, Option<f64>)) -> DVec2 {
+    let d = to - from;
+    DVec2::new(
+        period.0.map_or(d.x, |p| wrap(d.x, p)),
+        period.1.map_or(d.y, |p| wrap(d.y, p)),
+    )
+}
+
+/// Whole turns round a direction of `period`, when a loop's end lies
+/// `close` from its start once the loop is closed.
+fn turns_of(close: f64, period: Option<f64>) -> i64 {
+    #[allow(clippy::cast_possible_truncation)]
+    period.map_or(0, |p| (close / p).round() as i64)
+}
+
+/// How many knots lie strictly between the parameters `a` and `b`. Round a
+/// direction that closes (`period`) the knots come again every turn, and
+/// the place where the range starts and ends is one of them.
+fn knots_between(k: &Knots, a: f64, b: f64, period: Option<f64>) -> usize {
+    let (from, to) = (a.min(b), a.max(b));
+    match period {
+        None => k.interior_knots().filter(|x| *x > from && *x < to).count(),
+        Some(p) => {
+            let (lo, _) = k.domain();
+            // How many of the copies x + n·p of the knot x lie between.
+            let copies = |x: f64| {
+                let first = ((from - x) / p).floor() + 1.0;
+                let last = ((to - x) / p).ceil() - 1.0;
+                // A NaN becomes no copy at all.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let n = (last - first + 1.0).clamp(0.0, 1e6) as usize;
+                n
+            };
+            std::iter::once(lo)
+                .chain(k.interior_knots())
+                .map(copies)
+                .sum()
         }
     }
 }
@@ -349,6 +1026,10 @@ struct Reader<'a> {
     ex: &'a Exchange,
     mm: f64,
     rad: f64,
+    /// How far a boundary point may lie from its B-spline surface, or a
+    /// vertex from its B-spline curve or polyline: millimetres
+    /// ([`boundary_tolerance`]).
+    tol: f64,
     /// Sampled edges by EDGE_CURVE id, from its start to its end vertex.
     edges: HashMap<u64, Rc<Vec<DVec3>>>,
     /// Circles by CIRCLE id: the feature and the angle covered so far.
@@ -561,12 +1242,17 @@ impl Reader<'_> {
     }
 
     /// The surface `#id`, told by its simple name or, for a complex
-    /// instance, by the records it holds (a B-spline surface is named
-    /// until the spline faces are read).
-    fn surface(&self, id: u64) -> Result<Surface, String> {
+    /// instance, by the records it holds, and the sign it gives its
+    /// faces' sense: 1, or −1 for a B-spline surface that is kept with u
+    /// and v exchanged (see [`Reader::spline_surface`]).
+    fn surface(&self, id: u64) -> Result<(Surface, f64), String> {
         let r = match self.inst(id)? {
             Instance::Simple(r) => r,
             complex @ Instance::Complex(_) => {
+                // Every rational B-spline surface is a complex instance.
+                if self.is_a(id, "B_SPLINE_SURFACE") {
+                    return self.spline_surface(id);
+                }
                 return Err(format!(
                     "surface {} is not supported",
                     complex_kind(complex)
@@ -582,17 +1268,17 @@ impl Reader<'_> {
                 Err(format!("{} has a non-finite {what}", r.name))
             }
         };
-        match r.name.as_str() {
-            "PLANE" => Ok(Surface::Plane(frame()?)),
-            "CYLINDRICAL_SURFACE" => Ok(Surface::Cylinder(frame()?, len(2, "radius")?)),
+        let surface = match r.name.as_str() {
+            "PLANE" => Surface::Plane(frame()?),
+            "CYLINDRICAL_SURFACE" => Surface::Cylinder(frame()?, len(2, "radius")?),
             "CONICAL_SURFACE" => {
                 let semi = num(r, 3).ok_or("cone without a semi_angle")? * self.rad;
                 if !(semi.abs() > 1e-9 && semi.abs() < FRAC_PI_2) {
                     return Err(format!("cone #{id} has semi-angle {semi} rad"));
                 }
-                Ok(Surface::Cone(frame()?, len(2, "radius")?, semi))
+                Surface::Cone(frame()?, len(2, "radius")?, semi)
             }
-            "SPHERICAL_SURFACE" => Ok(Surface::Sphere(frame()?, len(2, "radius")?)),
+            "SPHERICAL_SURFACE" => Surface::Sphere(frame()?, len(2, "radius")?),
             "TOROIDAL_SURFACE" => {
                 let (big, small) = (len(2, "major_radius")?, len(3, "minor_radius")?);
                 if !(small > 0.0 && big > small) {
@@ -600,10 +1286,35 @@ impl Reader<'_> {
                         "torus #{id} is not a ring torus (major {big}, minor {small})"
                     ));
                 }
-                Ok(Surface::Torus(frame()?, big, small))
+                Surface::Torus(frame()?, big, small)
             }
-            other => Err(format!("surface {other} is not supported")),
-        }
+            // The two names without knots of their own are sent here too,
+            // so the reason says what the instance lacks.
+            "B_SPLINE_SURFACE_WITH_KNOTS"
+            | "UNIFORM_SURFACE"
+            | "QUASI_UNIFORM_SURFACE"
+            | "BEZIER_SURFACE"
+            | "B_SPLINE_SURFACE"
+            | "RATIONAL_B_SPLINE_SURFACE" => return self.spline_surface(id),
+            other => return Err(format!("surface {other} is not supported")),
+        };
+        Ok((surface, 1.0))
+    }
+
+    /// The B-spline surface `#id`, ready to tessellate, and the sign it
+    /// gives its faces' sense. The tessellator unrolls a face round u, so
+    /// a surface that closes on itself in v only is kept with u and v
+    /// exchanged; that turns its normal ∂u × ∂v over, and the sign is −1.
+    /// Whether a direction closes is found from the surface's data, never
+    /// from the file's `u_closed` / `v_closed` flags ("for information
+    /// only", ISO 10303-42 4.5.72).
+    fn spline_surface(&self, id: u64) -> Result<(Surface, f64), String> {
+        let surface = self.bspline_surface_data(id)?.nurbs(id)?;
+        let (surface, sign) = match surface.closed() {
+            (false, true) => (surface.transposed(), -1.0),
+            _ => (surface, 1.0),
+        };
+        Ok((Surface::Param(Rc::new(ParamSurface::Nurbs(surface))), sign))
     }
 
     fn vertex(&self, id: u64) -> Result<DVec3, String> {
@@ -637,7 +1348,7 @@ impl Reader<'_> {
         let curve = self.curve(reference(r, 3).ok_or("edge without a curve")?, 0)?;
         let sense = boolean(r, 4).unwrap_or(true);
         let closed = vs == ve || s.distance(e) <= 1e-9 * (1.0 + s.length());
-        let points = sample_edge(&curve, s, e, sense, closed, &mut self.circles)
+        let points = sample_edge(&curve, s, e, sense, closed, self.tol, &mut self.circles)
             .map_err(|why| format!("edge #{id} {why}"))?;
         if matches!(curve, Curve::BSpline { round: true, .. }) {
             self.round_spline_edges += 1;
@@ -723,17 +1434,56 @@ impl Reader<'_> {
         if r.name != "ADVANCED_FACE" && r.name != "FACE_SURFACE" {
             return Err(format!("face {} is not supported", r.name));
         }
-        let surface = self.surface(reference(&r, 2).ok_or("face without a surface")?)?;
-        // ASSUMPTION (A35): same_sense false flips the face normal against
-        // the surface normal.
+        let (surface, kept) = self.surface(reference(&r, 2).ok_or("face without a surface")?)?;
+        // same_sense false: the face's normal opposes the surface normal
+        // (ISO 10303-42 5.5.20 face_surface: the "flag indicates whether
+        // the sense of the surface normal agrees with (TRUE), or opposes
+        // (FALSE), the sense of the topological normal to the face").
+        // `kept` is −1 for a surface kept with u and v exchanged.
         let sense = if boolean(&r, 3).unwrap_or(true) {
-            1.0
+            kept
         } else {
-            -1.0
+            -kept
         };
         let loops = self.loops(list(&r, 1))?;
-        tessellate(&surface, sense, &loops)
+        tessellate(&surface, sense, &loops, self.tol)
     }
+}
+
+/// Why an edge cannot be drawn on its B-spline curve or polyline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum EdgeFault {
+    /// Its end lies before its start along a curve that does not close.
+    Against,
+    /// Both its ends lie at one place of a curve that does not close.
+    OnePlace,
+    /// It is closed (one vertex at both ends), but the ends of its curve
+    /// are this far apart, millimetres: farther than the tolerance.
+    Open(f64),
+    /// One of its vertices lies this far from the curve, millimetres:
+    /// farther than the tolerance.
+    Off(f64),
+}
+
+impl EdgeFault {
+    /// The reason in words that follow the edge's name; `curve` names the
+    /// curve ("its curve #7").
+    fn describe(self, curve: &str) -> String {
+        match self {
+            Self::Against => format!("runs against {curve}"),
+            Self::OnePlace => format!("has both its ends at one place on {curve}"),
+            Self::Open(gap) => {
+                format!("is closed, but the ends of {curve} are {gap:.3} mm apart")
+            }
+            Self::Off(dist) => format!("has a vertex {dist:.3} mm off {curve}"),
+        }
+    }
+}
+
+/// The greater of two distances, a NaN before any number: a distance that
+/// could not be computed is not within any tolerance.
+fn farther(a: f64, b: f64) -> f64 {
+    if a.is_nan() || a >= b { a } else { b }
 }
 
 /// An edge from its start `s` to its end `e` along `curve` (`sense`: the
@@ -742,17 +1492,21 @@ impl Reader<'_> {
 /// feature in `circles`; a B-spline curve or a polyline never gives a
 /// circle.
 ///
+/// `tol` (millimetres) is used for a B-spline curve or a polyline only:
+/// how far a vertex may lie from it, and how far apart its two ends may
+/// be for it to count as a curve that closes.
+///
 /// # Errors
 /// What is wrong with the edge, worded to follow its name ("runs against
-/// its curve #7"): only a B-spline curve or a polyline that does not close
-/// can refuse an edge — one whose end lies before its start along the
-/// curve, or at the same place.
+/// its curve #7"): only a B-spline curve or a polyline can refuse an edge
+/// ([`EdgeFault`]).
 pub(crate) fn sample_edge(
     curve: &Curve,
     s: DVec3,
     e: DVec3,
     sense: bool,
     closed: bool,
+    tol: f64,
     circles: &mut BTreeMap<u64, CircleFeature>,
 ) -> Result<Vec<DVec3>, String> {
     match curve {
@@ -788,12 +1542,10 @@ pub(crate) fn sample_edge(
                 f.o + f.x * (a * t.cos()) + f.y * (b * t.sin())
             }))
         }
-        Curve::BSpline { c, id, .. } => {
-            sample_spline(c, s, e, sense, closed).map_err(|why| format!("{why} #{id}"))
-        }
-        Curve::Polyline(points) => {
-            sample_polyline(points, s, e, sense, closed).map_err(str::to_owned)
-        }
+        Curve::BSpline { c, id, .. } => sample_spline(c, s, e, sense, closed, tol)
+            .map_err(|why| why.describe(&format!("its curve #{id}"))),
+        Curve::Polyline(points) => sample_polyline(points, s, e, sense, closed, tol)
+            .map_err(|why| why.describe("its curve")),
     }
 }
 
@@ -804,9 +1556,8 @@ pub(crate) fn sample_edge(
 /// hi)`: the edge then crosses the place where the curve starts and ends.
 ///
 /// `ts` and `te` are the parameters of the start and end vertices. A
-/// closed edge (one vertex at both ends) covers the whole curve: from its
-/// vertex round to it again when the curve closes, else from one end of
-/// the range to the other.
+/// closed edge (one vertex at both ends) runs once round its curve, from
+/// its vertex to it again; the caller has made sure that curve closes.
 ///
 /// # Errors
 /// On a curve that does not close: the end vertex lies before the start
@@ -817,16 +1568,10 @@ fn edge_range(
     edge_closed: bool,
     curve_closed: bool,
     (lo, hi): (f64, f64),
-) -> Result<(f64, f64), &'static str> {
+) -> Result<(f64, f64), EdgeFault> {
     let turn = if sense { hi - lo } else { lo - hi };
     if edge_closed {
-        return Ok(if curve_closed {
-            (ts, ts + turn)
-        } else if sense {
-            (lo, hi)
-        } else {
-            (hi, lo)
-        });
+        return Ok((ts, ts + turn));
     }
     // How far the end lies ahead of the start, along the edge.
     let ahead = if sense { te - ts } else { ts - te };
@@ -836,9 +1581,9 @@ fn edge_range(
         // Behind the start (or at it): reached by going round.
         Ok((ts, te + turn))
     } else if ahead < 0.0 {
-        Err("runs against its curve")
+        Err(EdgeFault::Against)
     } else {
-        Err("has both its ends at one place on its curve")
+        Err(EdgeFault::OnePlace)
     }
 }
 
@@ -908,32 +1653,41 @@ fn between_vertices(s: DVec3, e: DVec3, mut inner: Vec<DVec3>, reversed: bool) -
 }
 
 /// An edge on a B-spline curve, from `s` to `e`. The vertices are placed
-/// on the curve by point inversion; the stretch between them is cut at
-/// every knot (and where a closed curve starts and ends), each piece into
-/// as many parts as the degree, and each part halved until the curve stays
-/// within the chord tolerance of its chord.
+/// on the curve by point inversion and must lie within `tol` of it; the
+/// stretch between them is cut at every knot (and where a closed curve
+/// starts and ends), each piece into as many parts as the degree, and each
+/// part halved until the curve stays within the chord tolerance of its
+/// chord.
+///
+/// The curve closes when its two ends meet within `tol` — a real
+/// exporter's closed curve misses itself by a little. An edge on it may
+/// then cross the place where it starts and ends, and a closed edge runs
+/// from its vertex round to it again, wherever on the curve the vertex is.
 fn sample_spline(
     c: &NurbsCurve,
     s: DVec3,
     e: DVec3,
     sense: bool,
     closed: bool,
-) -> Result<Vec<DVec3>, &'static str> {
+    tol: f64,
+) -> Result<Vec<DVec3>, EdgeFault> {
     let (lo, hi) = c.domain();
     let period = hi - lo;
-    let wraps = c.closed();
-    // A closed edge has one vertex; on a curve that does not close it is
-    // not asked for at all (the edge is the whole curve). Nothing checks
-    // yet that the vertex is where such a curve starts: when it is not,
-    // the samples leave the vertex for the curve's start and come back to
-    // it from the curve's end (the check waits for the file's tolerance,
-    // which the B-spline faces bring).
-    let ts = if closed && !wraps {
-        lo
+    let gap = c.eval(lo).distance(c.eval(hi));
+    let wraps = c.closed() || gap <= tol;
+    if closed && !wraps {
+        return Err(EdgeFault::Open(gap));
+    }
+    let (ts, off_s) = c.invert(s, None);
+    let (te, off_e) = if closed {
+        (ts, off_s)
     } else {
-        c.invert(s, None).0
+        c.invert(e, None)
     };
-    let te = if closed { ts } else { c.invert(e, None).0 };
+    let off = farther(off_s, off_e);
+    if off.is_nan() || off > tol {
+        return Err(EdgeFault::Off(off));
+    }
     let (a, b) = edge_range((ts, te), sense, closed, wraps, (lo, hi))?;
     let (from, to) = (a.min(b), a.max(b));
 
@@ -1006,9 +1760,10 @@ fn sample_spline(
     Ok(between_vertices(s, e, inner, b < a))
 }
 
-/// The parameter of the point of a polyline nearest to `q`: the number of
-/// the piece (from 0) plus how far along it (ISO 10303-42 4.5.33).
-fn polyline_parameter(points: &[DVec3], q: DVec3) -> f64 {
+/// The parameter of the point of a polyline nearest to `q` — the number
+/// of the piece (from 0) plus how far along it (ISO 10303-42 4.5.33) — and
+/// that distance.
+fn polyline_parameter(points: &[DVec3], q: DVec3) -> (f64, f64) {
     let mut best = (0.0, f64::INFINITY);
     #[allow(clippy::cast_precision_loss)]
     for (i, pair) in points.windows(2).enumerate() {
@@ -1024,20 +1779,22 @@ fn polyline_parameter(points: &[DVec3], q: DVec3) -> f64 {
             best = (i as f64 + f, dist);
         }
     }
-    best.0
+    (best.0, best.1.sqrt())
 }
 
-/// An edge on a polyline, from `s` to `e`: the vertices, and between them
-/// the polyline's own points in the order the edge passes them. The
-/// polyline closes when its last point is its first (within the same
-/// tolerance that makes an edge's two vertices one).
+/// An edge on a polyline, from `s` to `e`: the vertices, which must lie
+/// within `tol` of it, and between them the polyline's own points in the
+/// order the edge passes them. The polyline closes when its last point is
+/// its first: within the tolerance that makes an edge's two vertices one,
+/// or within `tol`.
 fn sample_polyline(
     points: &[DVec3],
     s: DVec3,
     e: DVec3,
     sense: bool,
     closed: bool,
-) -> Result<Vec<DVec3>, &'static str> {
+    tol: f64,
+) -> Result<Vec<DVec3>, EdgeFault> {
     let (Some(first), Some(last)) = (points.first(), points.last()) else {
         return Ok(vec![s, e]);
     };
@@ -1047,13 +1804,21 @@ fn sample_polyline(
     }
     #[allow(clippy::cast_precision_loss)]
     let range = (0.0, pieces as f64);
-    let wraps = first.distance(*last) <= 1e-9 * (1.0 + first.length());
-    let ts = polyline_parameter(points, s);
-    let te = if closed {
-        ts
+    let gap = first.distance(*last);
+    let wraps = gap <= (1e-9 * (1.0 + first.length())).max(tol);
+    if closed && !wraps {
+        return Err(EdgeFault::Open(gap));
+    }
+    let (ts, off_s) = polyline_parameter(points, s);
+    let (te, off_e) = if closed {
+        (ts, off_s)
     } else {
         polyline_parameter(points, e)
     };
+    let off = farther(off_s, off_e);
+    if off.is_nan() || off > tol {
+        return Err(EdgeFault::Off(off));
+    }
     let (a, b) = edge_range((ts, te), sense, closed, wraps, range)?;
     let (from, to) = (a.min(b), a.max(b));
     // The points at whole parameters strictly between the two ends; a
@@ -1234,10 +1999,6 @@ impl SurfaceData {
     /// # Errors
     /// `B-spline #id: <what is wrong>` when the data breaks a rule (knot
     /// sums, weights, degree).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
-    )]
     pub(crate) fn nurbs(&self, id: u64) -> Result<NurbsSurface, String> {
         let build = || {
             let ku = self
@@ -1458,10 +2219,6 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// `#id is missing`, `#id is not a B-spline surface`, or
     /// `B-spline #id: <what is wrong>`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
-    )]
     fn bspline_surface_data(&self, id: u64) -> Result<SurfaceData, String> {
         let rec = self.spline_records(id, "SURFACE", 7)?;
         let read = move || -> Result<SurfaceData, String> {
@@ -1554,61 +2311,74 @@ fn reverse_loop(points: &mut [LoopPoint]) {
     }
 }
 
-fn wrap(d: f64) -> f64 {
-    d - TAU * (d / TAU).round()
+/// `d` brought to within half a `period` either side of zero.
+fn wrap(d: f64, period: f64) -> f64 {
+    d - period * (d / period).round()
 }
 
 /// A loop in parameter space: unwrapped (u, v) per point and the number
 /// of turns it makes around each periodic direction.
 struct UvLoop {
     uv: Vec<DVec2>,
+    /// For each entry of `uv`, the point of the loop it stands for: every
+    /// point once, in order — except on a parametric surface, where a
+    /// point at a pole has two entries and the first entry need not be
+    /// the loop's first point.
+    point_of: Vec<usize>,
     turns: (i64, i64),
 }
 
-fn unwrap_loop(surface: &Surface, pts: &[LoopPoint]) -> UvLoop {
-    let (pu, pv) = surface.periodic();
+/// A face boundary in its surface's parameter plane. `sense` and `tol`
+/// (millimetres) matter on a parametric surface only: the face's sense
+/// decides how its boundary passes a pole, and a boundary point may lie
+/// no farther than `tol` from the surface.
+///
+/// # Errors
+/// On a parametric surface: why the boundary cannot be placed on it. An
+/// analytic surface never refuses.
+fn unwrap_loop(
+    surface: &Surface,
+    pts: &[LoopPoint],
+    sense: f64,
+    tol: f64,
+) -> Result<UvLoop, String> {
+    if let Surface::Param(s) = surface {
+        return s.unwrap_loop(pts, sense, tol);
+    }
+    let (pu, pv) = surface.period();
     let raw: Vec<DVec2> = pts.iter().map(|p| surface.uv(p.p)).collect();
-    let mut uv = Vec::with_capacity(raw.len());
+    let mut uv: Vec<DVec2> = Vec::with_capacity(raw.len());
     for (k, &r) in raw.iter().enumerate() {
         match uv.last().copied() {
             None => uv.push(r),
-            Some(prev) => {
-                let prev_raw: DVec2 = raw[k - 1];
-                let du = if pu {
-                    wrap(r.x - prev_raw.x)
-                } else {
-                    r.x - prev_raw.x
-                };
-                let dv = if pv {
-                    wrap(r.y - prev_raw.y)
-                } else {
-                    r.y - prev_raw.y
-                };
-                uv.push(prev + DVec2::new(du, dv));
-            }
+            Some(prev) => uv.push(prev + unrolled_step(raw[k - 1], r, (pu, pv))),
         }
     }
     let turns = match (raw.first(), raw.last(), uv.first(), uv.last()) {
         (Some(r0), Some(rn), Some(u0), Some(un)) if raw.len() > 1 => {
-            let close_u = un.x + if pu { wrap(r0.x - rn.x) } else { 0.0 } - u0.x;
-            let close_v = un.y + if pv { wrap(r0.y - rn.y) } else { 0.0 } - u0.y;
-            #[allow(clippy::cast_possible_truncation)]
-            (
-                if pu {
-                    (close_u / TAU).round() as i64
-                } else {
-                    0
-                },
-                if pv {
-                    (close_v / TAU).round() as i64
-                } else {
-                    0
-                },
-            )
+            let close_u = un.x + pu.map_or(0.0, |p| wrap(r0.x - rn.x, p)) - u0.x;
+            let close_v = un.y + pv.map_or(0.0, |p| wrap(r0.y - rn.y, p)) - u0.y;
+            (turns_of(close_u, pu), turns_of(close_v, pv))
         }
         _ => (0, 0),
     };
-    UvLoop { uv, turns }
+    Ok(UvLoop {
+        uv,
+        point_of: (0..pts.len()).collect(),
+        turns,
+    })
+}
+
+/// Where each of a loop's `points` points sits in the face's vertex list:
+/// the first of its entries in `ring`, the ring made from `l`.
+fn first_entries(l: &UvLoop, ring: &[usize], points: usize) -> Vec<usize> {
+    let mut first = vec![usize::MAX; points];
+    for (&point, &at) in l.point_of.iter().zip(ring).rev() {
+        if let Some(slot) = first.get_mut(point) {
+            *slot = at;
+        }
+    }
+    first
 }
 
 fn signed_area(uv: &[DVec2]) -> f64 {
@@ -1652,19 +2422,20 @@ impl Build {
     }
 }
 
-/// Open a loop that turns around u at its point `k`: every point once,
-/// from point `k` round to point `k` again one period on (same 3D point,
-/// u shifted by 2π·turns). Cutting at existing points adds no boundary
-/// vertex, so the neighbouring faces still match exactly.
+/// Open a loop that turns around u at its entry `k`: every entry once,
+/// from entry `k` round to entry `k` again one period on (same 3D point,
+/// u shifted by `period`·turns). Cutting at existing points adds no
+/// boundary vertex, so the neighbouring faces still match exactly.
 fn open_from(
     uv: &[DVec2],
     xyz: &[DVec3],
     turns: i64,
     k: usize,
+    period: f64,
 ) -> Option<Vec<(DVec2, Option<DVec3>)>> {
     let n = uv.len();
     #[allow(clippy::cast_precision_loss)]
-    let shift = DVec2::new(TAU * turns as f64, 0.0);
+    let shift = DVec2::new(period * turns as f64, 0.0);
     (0..=n)
         .map(|j| {
             let idx = (k + j) % n;
@@ -1674,31 +2445,49 @@ fn open_from(
         .collect()
 }
 
-/// Whether angle `u` (any period) lies inside an angular range.
-fn blocked(u: f64, ranges: &[(f64, f64)]) -> bool {
+/// Whether the parameter `u` (any turn of `period`) lies inside one of
+/// the ranges.
+fn blocked(u: f64, ranges: &[(f64, f64)], period: f64) -> bool {
     ranges.iter().any(|&(h0, h1)| {
-        let m = h0 + (u - h0).rem_euclid(TAU);
+        let m = h0 + (u - h0).rem_euclid(period);
         m <= h1
     })
 }
 
-/// Tessellate one face given its surface, orientation and loops.
+/// Tessellate one face given its surface, orientation and loops. `tol`
+/// (millimetres) is how far a boundary point may lie from a parametric
+/// surface; an analytic surface does not use it.
+///
+/// # Errors
+/// Why the face cannot be tessellated, in words that follow its name.
 pub(crate) fn tessellate(
     surface: &Surface,
     sense: f64,
     loops: &[FaceLoop],
+    tol: f64,
 ) -> Result<FaceMesh, String> {
-    let (pu, _) = surface.periodic();
+    let (pu, pv) = surface.period();
     let mut b = Build::default();
     // Each real (edge) loop, its uv form, and the ring it became.
-    let edge_loops: Vec<(usize, UvLoop)> = loops
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.points.len() >= 2)
-        .map(|(i, l)| (i, unwrap_loop(surface, &l.points)))
-        .collect();
+    let mut edge_loops: Vec<(usize, UvLoop)> = Vec::new();
+    for (i, l) in loops.iter().enumerate() {
+        if l.points.len() >= 2 {
+            edge_loops.push((i, unwrap_loop(surface, &l.points, sense, tol)?));
+        }
+    }
     if edge_loops.iter().any(|(_, l)| l.turns.1 != 0) {
-        return Err("a torus face wrapping around its tube is not supported".to_owned());
+        let around_u = edge_loops.iter().any(|(_, l)| l.turns.0 != 0);
+        return Err(match surface {
+            Surface::Param(_) if around_u => {
+                "a face wrapping around both directions of its surface is not supported"
+            }
+            Surface::Param(_) => {
+                "a face wrapping around the second direction of a surface that closes in both \
+                 is not supported"
+            }
+            _ => "a torus face wrapping around its tube is not supported",
+        }
+        .to_owned());
     }
     let vertex_loops: Vec<DVec3> = loops
         .iter()
@@ -1708,12 +2497,18 @@ pub(crate) fn tessellate(
     let winding: Vec<&(usize, UvLoop)> =
         edge_loops.iter().filter(|(_, l)| l.turns.0 != 0).collect();
     let plain: Vec<&(usize, UvLoop)> = edge_loops.iter().filter(|(_, l)| l.turns.0 == 0).collect();
-    let xyz_of = |i: usize| -> Vec<DVec3> { loops[i].points.iter().map(|p| p.p).collect() };
+    // The 3D point of each uv entry of a loop.
+    let xyz_of = |(i, l): &(usize, UvLoop)| -> Vec<DVec3> {
+        l.point_of
+            .iter()
+            .filter_map(|&k| loops[*i].points.get(k).map(|p| p.p))
+            .collect()
+    };
     // Where each loop point landed in `b` (for the outline).
     let mut loop_index: HashMap<usize, Vec<usize>> = HashMap::new();
 
-    let (outer, holes): (Vec<usize>, Vec<&(usize, UvLoop)>) = match winding.len() {
-        0 => {
+    let (outer, holes): (Vec<usize>, Vec<&(usize, UvLoop)>) = match (winding.len(), pu) {
+        (0, _) => {
             let Some(&outer) = plain.iter().find(|(i, _)| loops[*i].outer).or_else(|| {
                 plain.iter().max_by(|a, c| {
                     signed_area(&a.1.uv)
@@ -1727,22 +2522,25 @@ pub(crate) fn tessellate(
                 .1
                 .uv
                 .iter()
-                .zip(xyz_of(outer.0))
+                .zip(xyz_of(outer))
                 .map(|(&uv, p)| (uv, Some(p)))
                 .collect();
             let ring = b.ring(&pts);
-            loop_index.insert(outer.0, ring.clone());
+            loop_index.insert(
+                outer.0,
+                first_entries(&outer.1, &ring, loops[outer.0].points.len()),
+            );
             let holes = plain.iter().filter(|l| l.0 != outer.0).copied().collect();
             (ring, holes)
         }
-        1 | 2 if pu => {
+        (1 | 2, Some(period)) => {
             let a = winding[0];
             let hole_ranges: Vec<(f64, f64)> = plain
                 .iter()
                 .map(|(_, l)| {
                     let lo = l.uv.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
                     let hi = l.uv.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
-                    (lo.rem_euclid(TAU), lo.rem_euclid(TAU) + (hi - lo))
+                    (lo.rem_euclid(period), lo.rem_euclid(period) + (hi - lo))
                 })
                 .collect();
             // Unroll the band along a line through a point of the first
@@ -1753,28 +2551,62 @@ pub(crate) fn tessellate(
             let ka =
                 a.1.uv
                     .iter()
-                    .position(|p| !blocked(p.x, &hole_ranges))
+                    .position(|p| !blocked(p.x, &hole_ranges, period))
                     .ok_or(no_cut)?;
             let ua = a.1.uv[ka].x;
-            let first = open_from(&a.1.uv, &xyz_of(a.0), a.1.turns.0, ka)
+            let first = open_from(&a.1.uv, &xyz_of(a), a.1.turns.0, ka, period)
                 .ok_or("a face loop without points")?;
             let second: Vec<(DVec2, Option<DVec3>)> = if let Some(&c) = winding.get(1) {
                 let kc = (0..c.1.uv.len())
                     .min_by(|&i, &j| {
-                        wrap(c.1.uv[i].x - ua)
+                        wrap(c.1.uv[i].x - ua, period)
                             .abs()
-                            .total_cmp(&wrap(c.1.uv[j].x - ua).abs())
+                            .total_cmp(&wrap(c.1.uv[j].x - ua, period).abs())
                     })
                     .ok_or("a face loop without points")?;
-                if blocked(c.1.uv[kc].x, &hole_ranges) {
+                if blocked(c.1.uv[kc].x, &hole_ranges, period) {
                     return Err(no_cut.to_owned());
                 }
-                let mut pts = open_from(&c.1.uv, &xyz_of(c.0), c.1.turns.0, kc)
+                let mut pts = open_from(&c.1.uv, &xyz_of(c), c.1.turns.0, kc, period)
                     .ok_or("a face loop without points")?;
                 if c.1.turns.0 == a.1.turns.0 {
                     pts.reverse();
                 }
+                // On a parametric surface that closes in v as well, the
+                // second loop's v is known only up to whole turns: it lies
+                // on the face's side of the first loop — to its left seen
+                // from the face's front (ISO 10303-42 5.5.19 face), which
+                // round u forwards on a face of the surface's own sense
+                // is towards greater v.
+                // ASSUMPTION (STEP splines, derived from Fact 10 of
+                // docs/plan/m2-step.md): "towards greater v" is
+                // OpenStation's own derivation from that sentence of the
+                // standard, not a sentence of it.
+                if let (Surface::Param(_), Some(turn)) = (surface, pv) {
+                    #[allow(clippy::cast_precision_loss)]
+                    let way = (a.1.turns.0 as f64 * sense).signum();
+                    let mean_v = |pts: &[(DVec2, Option<DVec3>)]| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let count = pts.len().max(1) as f64;
+                        pts.iter().map(|p| p.0.y).sum::<f64>() / count
+                    };
+                    let (va, vc) = (mean_v(&first), mean_v(&pts));
+                    let dv = va + way * ((vc - va) * way).rem_euclid(turn) - vc;
+                    for p in &mut pts {
+                        p.0.y += dv;
+                    }
+                }
                 pts
+            } else if let Surface::Param(s) = surface {
+                // One loop around a closed parametric surface: the face
+                // closes at one of the surface's poles.
+                s.pole_row(
+                    &first,
+                    a.1.turns.0,
+                    sense,
+                    vertex_loops.first().copied(),
+                    tol,
+                )?
             } else {
                 // One loop around the axis: the face closes at a pole or
                 // an apex. A vertex loop, when present, says which pole.
@@ -1783,8 +2615,10 @@ pub(crate) fn tessellate(
                         .first()
                         .map(|p| surface.uv(*p).y)
                         .or_else(|| match surface {
-                            // ASSUMPTION (A35): the face lies to the left of
-                            // its loop seen from the face's front.
+                            // The face lies to the left of its loop seen
+                            // from the face's front (ISO 10303-42 5.5.19
+                            // face: "the cross product n × t points toward
+                            // the interior of the face").
                             Surface::Sphere(..) => {
                                 #[allow(clippy::cast_precision_loss)]
                                 let left = (a.1.turns.0 as f64) * sense;
@@ -1816,14 +2650,14 @@ pub(crate) fn tessellate(
             let (Some(end_a), Some(start_b)) = (first.last(), second.first()) else {
                 return Err("an empty face loop".to_owned());
             };
-            let k = ((end_a.0.x - start_b.0.x) / TAU).round();
+            let k = ((end_a.0.x - start_b.0.x) / period).round();
             let ring_pts: Vec<(DVec2, Option<DVec3>)> = first
                 .iter()
                 .copied()
                 .chain(
                     second
                         .iter()
-                        .map(|&(uv, p)| (uv + DVec2::new(k * TAU, 0.0), p)),
+                        .map(|&(uv, p)| (uv + DVec2::new(k * period, 0.0), p)),
                 )
                 .collect();
             let ring = b.ring(&ring_pts);
@@ -1840,20 +2674,24 @@ pub(crate) fn tessellate(
     // Holes: shifted by whole periods next to the outer ring.
     let outer_c = centroid(&outer.iter().map(|&i| b.uv[i]).collect::<Vec<_>>());
     let mut hole_rings = Vec::new();
-    for (i, l) in &holes {
+    for &hole in &holes {
+        let (i, l) = hole;
         let c = centroid(&l.uv);
-        let du = if pu {
-            TAU * ((outer_c.x - c.x) / TAU).round()
-        } else {
-            0.0
+        let du = pu.map_or(0.0, |p| p * ((outer_c.x - c.x) / p).round());
+        // A parametric surface may close in v as well, anywhere in its
+        // range (an analytic torus has its v from one formula for all
+        // loops).
+        let dv = match (surface, pv) {
+            (Surface::Param(_), Some(p)) => p * ((outer_c.y - c.y) / p).round(),
+            _ => 0.0,
         };
         let pts: Vec<(DVec2, Option<DVec3>)> =
             l.uv.iter()
-                .zip(xyz_of(*i))
-                .map(|(&uv, p)| (uv + DVec2::new(du, 0.0), Some(p)))
+                .zip(xyz_of(hole))
+                .map(|(&uv, p)| (uv + DVec2::new(du, dv), Some(p)))
                 .collect();
         let ring = b.ring(&pts);
-        loop_index.insert(*i, ring.clone());
+        loop_index.insert(*i, first_entries(l, &ring, loops[*i].points.len()));
         hole_rings.push(ring);
     }
 
@@ -1870,12 +2708,27 @@ pub(crate) fn tessellate(
             .zip(&b.xyz)
             .map(|(&uv, p)| p.unwrap_or_else(|| surface.eval(uv)))
             .collect();
+    // A place inside the face, for the normal next to a pole.
+    let inside = centroid(&b.uv);
+    // At a pole of a parametric surface a whole side of the parameter
+    // range is one point: a triangle with two corners on that side has no
+    // area and is left out. (Its two other sides are one and the same
+    // segment, so the mesh stays closed without it.)
+    let at_a_pole = |p: DVec3, q: DVec3, r: DVec3| {
+        matches!(surface, Surface::Param(_)) && (p == q || q == r || r == p)
+    };
     let mut out_tris = Vec::with_capacity(triangles.len());
     for [i, j, k] in triangles {
         let (pi, pj, pk) = (positions[i], positions[j], positions[k]);
+        if at_a_pole(pi, pj, pk) {
+            continue;
+        }
         let n = (pj - pi).cross(pk - pi);
-        let mid = (b.uv[i] + b.uv[j] + b.uv[k]) / 3.0;
-        let facing = surface.normal(mid) * sense;
+        let mid = match surface {
+            Surface::Param(s) => s.middle([b.uv[i], b.uv[j], b.uv[k]]),
+            _ => (b.uv[i] + b.uv[j] + b.uv[k]) / 3.0,
+        };
+        let facing = surface.normal(mid, inside) * sense;
         let tri = if n.dot(facing) < 0.0 {
             [i, k, j]
         } else {
@@ -1941,18 +2794,25 @@ pub(crate) fn tessellate(
     })
 }
 
-/// Split interior edges longer than the surface's step until none is;
-/// splits are decided per edge, so neighbouring triangles agree. Before
+/// Split interior edges until none needs it ([`Surface::split_edge`]: on
+/// an analytic surface an edge longer than the surface's step, on a
+/// parametric one an edge the surface leaves by more than the chord
+/// tolerance); splits are decided per edge, so neighbouring triangles
+/// agree. A plane needs none. Before
 /// and between passes the interior edges are flipped toward a Delaunay
 /// triangulation in the surface's metric: ear clipping leaves fans whose
 /// long diagonals would otherwise be split again and again (a 10 mm deep
 /// Ø30 hole wall went from 78 triangles to 25 180), while the flipped mesh
 /// of the same wall is a 78-triangle strip that needs no split at all.
 fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[usize; 3]> {
-    let (du, dv) = surface.max_step();
-    if du.is_infinite() && dv.is_infinite() {
+    if surface.is_flat() {
         return tris;
     }
+    let steps = surface.max_step();
+    // On a parametric surface the test of an edge evaluates the surface:
+    // an edge found short enough is remembered, so each is tested once.
+    let costly = matches!(surface, Surface::Param(_));
+    let mut kept: HashSet<[usize; 2]> = HashSet::new();
     let scale = surface.metric(centroid(&b.uv));
     flip_to_delaunay(b, scale, &mut tris);
     let mut mids: HashMap<[usize; 2], usize> = HashMap::new();
@@ -1965,13 +2825,18 @@ fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[u
             for e in 0..3 {
                 let (p, q) = (corners[e], corners[(e + 1) % 3]);
                 let key = [p.min(q), p.max(q)];
-                let delta = (b.uv[p] - b.uv[q]).abs();
-                if b.boundary.contains(&key) || (delta.x <= du * 1.0001 && delta.y <= dv * 1.0001) {
+                if b.boundary.contains(&key) || kept.contains(&key) {
                     continue;
                 }
                 let mid = match mids.get(&key) {
                     Some(&i) => i,
                     None => {
+                        if !surface.split_edge(b.uv[p], b.uv[q], steps) {
+                            if costly {
+                                kept.insert(key);
+                            }
+                            continue;
+                        }
                         let i = b.push((b.uv[p] + b.uv[q]) * 0.5, None);
                         mids.insert(key, i);
                         i
@@ -2025,6 +2890,11 @@ fn flip_to_delaunay(b: &Build, scale: DVec2, tris: &mut [[usize; 3]]) {
         .filter(|(_, ts)| ts.len() == 2)
         .map(|(k, _)| *k)
         .collect();
+    // In one order every time: a map hands its keys out in a different
+    // order on every run, and where four points lie on one circle the
+    // order of the flips decides which diagonal stays — the same file
+    // must give the same mesh.
+    stack.sort_unstable();
     // Lawson flipping needs O(n²) flips at worst (a fan into a strip); the
     // cap only stops floating-point cycling on degenerate input.
     let n = tris.len();
@@ -2247,6 +3117,98 @@ fn has_entity(ex: &Exchange, name: &str) -> bool {
         .any(|i: &Instance| i.names().any(|n| n == name))
 }
 
+/// The distance uncertainty the file states, millimetres. Each
+/// `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT` states the smallest length value
+/// of its `uncertainty` set, converted through that value's own unit
+/// (`uncertainty_measure_with_unit`: value_component, unit_component,
+/// name, description — STEP Tools merged AP schema page, opened
+/// 2026-12-23). `None` when the file states none.
+///
+/// One number for the whole file — of several contexts the most lenient
+/// one: the reader does not yet know which context a face belongs to (nor
+/// whether a context holds geometry at all), and a face must not be
+/// refused for a neighbour's tighter number. Reading each shape with its
+/// own context's number comes with per-context units (the assembly
+/// reader).
+fn stated_uncertainty(ex: &Exchange) -> Option<f64> {
+    let mut greatest: Option<f64> = None;
+    for inst in ex.instances.values() {
+        let Some(ctx) = inst.part("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT") else {
+            continue;
+        };
+        // What this context states: the smallest of its length values.
+        let mut stated: Option<f64> = None;
+        for item in ctx.params.first().and_then(Param::as_list).unwrap_or(&[]) {
+            let Some(measure) = item
+                .as_ref_id()
+                .and_then(|id| ex.get(id))
+                .and_then(|m| m.part("UNCERTAINTY_MEASURE_WITH_UNIT"))
+            else {
+                continue;
+            };
+            let (Some(value), Some(unit)) = (
+                measure.param(0).and_then(Param::as_num),
+                measure.param(1).and_then(Param::as_ref_id),
+            ) else {
+                continue;
+            };
+            let is_length = ex
+                .get(unit)
+                .is_some_and(|u| u.names().any(|n| n == "LENGTH_UNIT"));
+            let Some(size) = unit_size(ex, unit, 0).filter(|_| is_length) else {
+                continue;
+            };
+            let mm = value * size;
+            if mm.is_finite() && mm > 0.0 && stated.is_none_or(|s| mm < s) {
+                stated = Some(mm);
+            }
+        }
+        if let Some(mm) = stated
+            && greatest.is_none_or(|g| mm > g)
+        {
+            greatest = Some(mm);
+        }
+    }
+    greatest
+}
+
+/// The size of the part, millimetres: the diagonal of the bounds of every
+/// point the file holds (0 when it holds none).
+fn part_size(ex: &Exchange, mm: f64) -> f64 {
+    let mut bounds: Option<(DVec3, DVec3)> = None;
+    for inst in ex.instances.values() {
+        let Some(r) = inst.simple().filter(|r| r.name == "CARTESIAN_POINT") else {
+            continue;
+        };
+        let c: Vec<f64> = list(r, 1).iter().filter_map(Param::as_num).collect();
+        if let [x, y, z] = c[..] {
+            let p = DVec3::new(x, y, z);
+            if p.is_finite() {
+                bounds = Some(bounds.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
+            }
+        }
+    }
+    let size = bounds.map_or(0.0, |(lo, hi)| lo.distance(hi) * mm);
+    if size.is_finite() { size } else { 0.0 }
+}
+
+/// How far a boundary point may lie from its B-spline surface, or a
+/// vertex from its B-spline curve or polyline, and still count as on it:
+/// millimetres.
+///
+/// ASSUMPTION (STEP splines, U4 in docs/plan/m2-step.md): OpenStation's
+/// rule, not a standard's — the greatest of [`ON_SPLINE_TOL_MM`], twice
+/// the uncertainty the file states (at most [`MAX_FILE_TOL_MM`]: real
+/// exporter files place boundary points up to their own uncertainty off
+/// the surface) and [`TOL_PER_SIZE`] of the part's size. What lies
+/// farther off is skipped and named, never bent onto the surface.
+fn boundary_tolerance(ex: &Exchange, mm: f64) -> f64 {
+    let stated = stated_uncertainty(ex).map_or(0.0, |u| (2.0 * u).min(MAX_FILE_TOL_MM));
+    ON_SPLINE_TOL_MM
+        .max(stated)
+        .max(TOL_PER_SIZE * part_size(ex, mm))
+}
+
 /// Read a STEP file's text.
 ///
 /// # Errors
@@ -2271,6 +3233,7 @@ pub fn read(text: &str) -> Result<CadPart, StepError> {
         ex: &ex,
         mm,
         rad,
+        tol: boundary_tolerance(&ex, mm),
         edges: HashMap::new(),
         circles: BTreeMap::new(),
         round_spline_edges: 0,
@@ -2390,7 +3353,10 @@ pub(crate) fn assemble(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::sample::{HoleStyle, Writer, plasma_plate, plate_step};
+    use super::sample::{
+        HoleStyle, PILLOW_HEIGHTS, PILLOW_KNOTS_U, PILLOW_KNOTS_V, PILLOW_SIDE, Writer,
+        pillow_step, plasma_plate, plate_step, real,
+    };
     use super::*;
     use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -2682,28 +3648,37 @@ mod tests {
         let mut w = Writer::new();
         w.mm_context();
         let good = square(&mut w, 10.0);
+        // A swept surface is outside the subset; a B-spline surface whose
+        // data is broken is named with what is wrong with it.
+        let swept = w.add("SURFACE_OF_LINEAR_EXTRUSION('',$,$)");
+        let bad = w.face(&[], swept, true);
         let spline = w.add(
             "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,(),.UNSPECIFIED.,.F.,.F.,.F.,(),(),(),(),\
              .UNSPECIFIED.)",
         );
-        let bad = w.face(&[], spline, true);
-        w.add(&format!("OPEN_SHELL('',(#{good},#{bad}))"));
+        let broken = w.face(&[], spline, true);
+        w.add(&format!("OPEN_SHELL('',(#{good},#{bad},#{broken}))"));
         let part = read(&w.finish()).unwrap();
         assert_eq!(part.faces, 1);
-        assert_eq!(part.skipped.len(), 1);
-        assert!(part.skipped[0].contains("B_SPLINE_SURFACE_WITH_KNOTS"));
+        assert_eq!(
+            part.skipped,
+            vec![
+                format!("face #{bad}: surface SURFACE_OF_LINEAR_EXTRUSION is not supported"),
+                format!(
+                    "face #{broken}: B-spline #{spline}: in u, its 0 control points are too \
+                     few for degree 1 (at least 2 are needed)"
+                ),
+            ]
+        );
 
         let mut w = Writer::new();
         w.mm_context();
-        let spline = w.add("B_SPLINE_SURFACE_WITH_KNOTS('',1,1)");
-        let bad = w.face(&[], spline, true);
+        let offset = w.add("OFFSET_SURFACE('',$,1.,.F.)");
+        let bad = w.face(&[], offset, true);
         w.add(&format!("CLOSED_SHELL('',(#{bad}))"));
         match read(&w.finish()) {
             Err(StepError::NoSupportedFaces(why)) => {
-                assert_eq!(
-                    why,
-                    vec!["surface B_SPLINE_SURFACE_WITH_KNOTS is not supported"]
-                );
+                assert_eq!(why, vec!["surface OFFSET_SURFACE is not supported"]);
             }
             other => panic!("expected NoSupportedFaces, got {other:?}"),
         }
@@ -2748,6 +3723,7 @@ mod tests {
             ex,
             mm,
             rad: 1.0,
+            tol: boundary_tolerance(ex, mm),
             edges: HashMap::new(),
             circles: BTreeMap::new(),
             round_spline_edges: 0,
@@ -3141,15 +4117,22 @@ mod tests {
         };
         assert_eq!(knotted, simple, "one curve written in two forms");
         assert_ne!(knotted, c, "the weights are part of the curve");
-        // What is not read yet is named by what it is.
-        assert_eq!(
-            r.surface(rational_surface).unwrap_err(),
-            "surface RATIONAL_B_SPLINE_SURFACE is not supported"
-        );
-        assert_eq!(
-            r.surface(quasi_surface).unwrap_err(),
-            "surface B_SPLINE_SURFACE is not supported"
-        );
+        // A spline surface reads in either form too — the rational one as
+        // the quarter wall it is, the one with default knots as the same
+        // control points without the weights — and keeps its own u and v.
+        let (Ok((Surface::Param(wall), 1.0)), Ok((Surface::Param(bulge), 1.0))) =
+            (r.surface(rational_surface), r.surface(quasi_surface))
+        else {
+            panic!("the spline surfaces did not read");
+        };
+        assert_eq!(wall.period(), (None, None));
+        for i in 0..=8 {
+            let p = wall.eval(DVec2::new(f64::from(i) / 8.0, 0.5));
+            assert!((p.truncate().length() - 1.0).abs() <= 1e-12 && (p.z - 1.0).abs() <= 1e-12);
+        }
+        assert_ne!(wall, bulge, "the weights are part of the surface");
+        assert!((bulge.eval(DVec2::new(0.5, 0.0)) - DVec3::new(0.75, 0.75, 0.0)).length() <= 1e-12);
+        // What is not a curve or a surface is named by what it is.
         assert_eq!(
             r.surface(unit).unwrap_err(),
             "surface LENGTH_UNIT+NAMED_UNIT+SI_UNIT is not supported"
@@ -3158,7 +4141,7 @@ mod tests {
             r.curve(unit, 0).unwrap_err(),
             "edge curve LENGTH_UNIT+NAMED_UNIT+SI_UNIT is not supported"
         );
-        assert!(matches!(r.surface(plane), Ok(Surface::Plane(_))));
+        assert!(matches!(r.surface(plane), Ok((Surface::Plane(_), 1.0))));
         assert_eq!(r.curve(99_999, 0).unwrap_err(), "#99999 is missing");
         assert_eq!(r.surface(99_999).unwrap_err(), "#99999 is missing");
 
@@ -3195,7 +4178,8 @@ mod tests {
         assert!((wrapped.circles[0].sweep - TAU).abs() <= 1e-12);
         // The same part as without the wrapper.
         assert_eq!(wrapped, plain);
-        // A face on a complex spline surface is skipped with its kind.
+        // A face on a complex spline surface is read as that surface: this
+        // disc does not lie on the quarter wall, and that is what is said.
         let on_spline = disc(&|_, ring| ring, &|w, _| {
             let grid = point_grid(w, &QUARTER_WALL);
             w.add(&format!(
@@ -3205,11 +4189,13 @@ mod tests {
                 wall_weights()
             ))
         });
-        assert_eq!(
-            on_spline,
-            Err(StepError::NoSupportedFaces(vec![
-                "surface RATIONAL_B_SPLINE_SURFACE is not supported".to_owned()
-            ]))
+        let Err(StepError::NoSupportedFaces(why)) = on_spline else {
+            panic!("a disc off its spline surface was read: {on_spline:?}");
+        };
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(
+            why[0].starts_with("its boundary lies ") && why[0].ends_with(" mm off its surface"),
+            "{why:?}"
         );
     }
 
@@ -3467,12 +4453,24 @@ mod tests {
         }
     }
 
-    /// Samples of an edge that must give no circle.
-    fn samples(curve: &Curve, s: DVec3, e: DVec3, sense: bool, closed: bool) -> Vec<DVec3> {
+    /// Samples of an edge that must give no circle, or why it is refused;
+    /// the tolerance is the one of a file that states none.
+    fn try_samples(
+        curve: &Curve,
+        s: DVec3,
+        e: DVec3,
+        sense: bool,
+        closed: bool,
+    ) -> Result<Vec<DVec3>, String> {
         let mut circles = BTreeMap::new();
-        let points = sample_edge(curve, s, e, sense, closed, &mut circles).unwrap();
+        let points = sample_edge(curve, s, e, sense, closed, ON_SPLINE_TOL_MM, &mut circles);
         assert!(circles.is_empty(), "a spline or polyline gave a circle");
         points
+    }
+
+    /// Samples of an edge that must read and give no circle.
+    fn samples(curve: &Curve, s: DVec3, e: DVec3, sense: bool, closed: bool) -> Vec<DVec3> {
+        try_samples(curve, s, e, sense, closed).unwrap()
     }
 
     /// Distance from `p` to the nearest point of the polyline `line`.
@@ -3621,18 +4619,22 @@ mod tests {
             }
         }
 
-        // A ring whose two ends miss each other by more than rounding does
-        // not close. A closed edge on it is still the whole curve, from
-        // one end to the other — or back, against the curve.
-        let mut gap = RING_XY.map(|[x, y]| [15.0 * x, 15.0 * y, 0.0]);
-        gap[8][2] = 1e-4;
-        let gap = nurbs_curve(
-            2,
-            &gap,
-            Some(&RING_WEIGHTS),
-            &[3, 2, 2, 2, 3],
-            &[0.0, 0.25, 0.5, 0.75, 1.0],
-        );
+        // A ring whose two ends miss each other by more than rounding, as
+        // a real exporter's does, but by less than the tolerance: it still
+        // closes. A closed edge on it is the whole curve, from its vertex
+        // round to it again — or back, against the curve.
+        let ring_with_gap = |gap: f64| {
+            let mut points = RING_XY.map(|[x, y]| [15.0 * x, 15.0 * y, 0.0]);
+            points[8][2] = gap;
+            nurbs_curve(
+                2,
+                &points,
+                Some(&RING_WEIGHTS),
+                &[3, 2, 2, 2, 3],
+                &[0.0, 0.25, 0.5, 0.75, 1.0],
+            )
+        };
+        let gap = ring_with_gap(1e-4);
         assert!(!gap.closed());
         let v = DVec3::X * 15.0;
         let round = samples(&spline_edge(&gap), v, v, true, true);
@@ -3641,6 +4643,40 @@ mod tests {
         let mut back = samples(&spline_edge(&gap), v, v, false, true);
         back.reverse();
         assert_eq!(back, round);
+        // The vertex need not be where the curve starts: from a vertex a
+        // quarter of the way round, the edge crosses the curve's two ends
+        // and comes back to it, with no chord across the ring.
+        let quarter = DVec3::Y * 15.0;
+        for sense in [true, false] {
+            let pts = samples(&spline_edge(&gap), quarter, quarter, sense, true);
+            assert_eq!((pts[0], pts[pts.len() - 1]), (quarter, quarter));
+            assert!((needed..2 * needed).contains(&(pts.len() - 1)));
+            let turn = if sense { 1.0 } else { -1.0 };
+            for pair in pts.windows(2) {
+                let (p, q) = (pair[0], pair[1]);
+                assert!((p.truncate().length() - 15.0).abs() <= 1e-9 && p.z.abs() <= 1e-4);
+                assert!(p.cross(q).z * turn > 0.0, "sense {sense}: {p} to {q}");
+                assert!(p.distance(q) < 3.0, "a chord across the ring: {p} to {q}");
+            }
+        }
+        // Ends a millimetre apart: the curve does not close, and a closed
+        // edge on it is refused with the distance.
+        let open = spline_edge(&ring_with_gap(1.0));
+        assert_eq!(
+            try_samples(&open, v, v, true, true).unwrap_err(),
+            "is closed, but the ends of its curve #7 are 1.000 mm apart"
+        );
+        // A vertex half a millimetre off the ring is not on it.
+        let off = v + DVec3::X * 0.5;
+        assert_eq!(
+            try_samples(&spline_edge(&ring), centre + off, centre + off, true, true).unwrap_err(),
+            "has a vertex 0.500 mm off its curve #7"
+        );
+        let on = centre + DVec3::Y * 15.0;
+        assert_eq!(
+            try_samples(&spline_edge(&ring), on, centre + off, true, false).unwrap_err(),
+            "has a vertex 0.500 mm off its curve #7"
+        );
 
         // A wavy cubic with single and double knots; the edge covers a
         // stretch inside it, between vertices a little off the curve.
@@ -3861,12 +4897,23 @@ mod tests {
                 "flip {flip}, same_sense {same_sense}"
             );
         }
-        // Two vertices that both sit before the start of the arc.
-        let (text, edge, curve) = quarter_disc([10.0, -1.0, 0.0], [10.0, -2.0, 0.0], false, true);
+        // Two vertices that both sit just before the start of the arc,
+        // within the tolerance of it: both are at the arc's start.
+        let (text, edge, curve) =
+            quarter_disc([10.0, -0.001, 0.0], [10.0, -0.002, 0.0], false, true);
         assert_eq!(
             read(&text),
             Err(StepError::NoSupportedFaces(vec![format!(
                 "edge #{edge} has both its ends at one place on its curve #{curve}"
+            )]))
+        );
+        // Farther from the arc than the tolerance, a vertex is not on it
+        // at all: the farther of the two is named.
+        let (text, edge, curve) = quarter_disc([10.0, -1.0, 0.0], [10.0, -2.0, 0.0], false, true);
+        assert_eq!(
+            read(&text),
+            Err(StepError::NoSupportedFaces(vec![format!(
+                "edge #{edge} has a vertex 2.000 mm off its curve #{curve}"
             )]))
         );
         // The message of the rule itself, for every kind of curve.
@@ -3881,11 +4928,15 @@ mod tests {
         );
         assert_eq!(
             edge_range((3.0, 1.0), true, false, false, range),
-            Err("runs against its curve")
+            Err(EdgeFault::Against)
         );
         assert_eq!(
             edge_range((1.0, 3.0), false, false, false, range),
-            Err("runs against its curve")
+            Err(EdgeFault::Against)
+        );
+        assert_eq!(
+            edge_range((2.0, 2.0), true, false, false, range),
+            Err(EdgeFault::OnePlace)
         );
         // A curve that closes is never run against: the edge goes round.
         assert_eq!(
@@ -3896,8 +4947,7 @@ mod tests {
             edge_range((1.0, 3.0), false, false, true, range),
             Ok((1.0, -1.0))
         );
-        // A closed edge covers the whole curve, from its vertex when the
-        // curve closes.
+        // A closed edge runs once round its curve, from its vertex.
         assert_eq!(
             edge_range((1.5, 1.5), true, true, true, range),
             Ok((1.5, 5.5))
@@ -3905,14 +4955,6 @@ mod tests {
         assert_eq!(
             edge_range((1.5, 1.5), false, true, true, range),
             Ok((1.5, -2.5))
-        );
-        assert_eq!(
-            edge_range((1.5, 1.5), true, true, false, range),
-            Ok((0.0, 4.0))
-        );
-        assert_eq!(
-            edge_range((1.5, 1.5), false, true, false, range),
-            Ok((4.0, 0.0))
         );
     }
 
@@ -4176,5 +5218,1210 @@ mod tests {
             r.curve(numbers, 0).unwrap_err(),
             format!("polyline #{numbers}: one of its points is not a point")
         );
+    }
+
+    // ---- B-spline faces ----
+
+    const RING_KNOTS: (&[usize], &[f64]) = (&[3, 2, 2, 2, 3], &[0.0, 0.25, 0.5, 0.75, 1.0]);
+    const LINEAR: (&[usize], &[f64]) = (&[2, 2], &[0.0, 1.0]);
+
+    /// A loop as the writer takes it: each edge and whether it is used
+    /// forwards.
+    type EdgeLoop = Vec<(u64, bool)>;
+    /// A grid of control points, row by row along u.
+    type Grid = [Vec<[f64; 3]>];
+
+    /// The plane z = `z` with its normal along +z.
+    fn level(w: &mut Writer, z: f64) -> u64 {
+        let pl = w.placement([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        w.add(&format!("PLANE('',#{pl})"))
+    }
+
+    fn closed_shell(w: &mut Writer, faces: &[u64]) {
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        w.add(&format!("CLOSED_SHELL('',({}))", list.join(",")));
+    }
+
+    /// A millimetre context that states the distance uncertainty `stated`
+    /// (mm).
+    fn stated_context(w: &mut Writer, stated: f64) {
+        let mm = w.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        let uncertainty = w.add(&format!(
+            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{mm},\
+             'distance_accuracy_value','confusion accuracy')",
+            real(stated)
+        ));
+        w.add(&format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)\
+             GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty}))\
+             GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm}))REPRESENTATION_CONTEXT('',''))"
+        ));
+    }
+
+    /// The same loop run the other way.
+    fn backwards(edges: &[(u64, bool)]) -> Vec<(u64, bool)> {
+        edges
+            .iter()
+            .rev()
+            .map(|&(e, forward)| (e, !forward))
+            .collect()
+    }
+
+    /// No triangle of the mesh is a sliver without area.
+    fn assert_no_flat_triangles(m: &Mesh, what: &str) {
+        for i in 0..m.triangle_count() {
+            let [a, b, c] = m.triangle(i).unwrap();
+            assert!(
+                a != b && b != c && c != a,
+                "{what}: triangle {i} has no area"
+            );
+        }
+    }
+
+    #[test]
+    fn bilinear_patch_is_two_triangles_with_the_exact_area() {
+        // A parallelogram as a B-spline surface of degree 1 by 1: u runs
+        // from the first corner to the second, v from the first to the
+        // fourth.
+        const CORNERS: [[f64; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 10.0],
+            [50.0, 30.0, 10.0],
+            [10.0, 30.0, 0.0],
+        ];
+        let (du, dv) = (DVec3::new(40.0, 0.0, 10.0), DVec3::new(10.0, 30.0, 0.0));
+        let patch = |same_sense: bool| {
+            let mut w = Writer::new();
+            w.mm_context();
+            let surface = w.bspline_surface(
+                (1, 1),
+                &[vec![CORNERS[0], CORNERS[3]], vec![CORNERS[1], CORNERS[2]]],
+                None,
+                LINEAR,
+                LINEAR,
+            );
+            let v: Vec<(u64, [f64; 3])> = CORNERS.iter().map(|&p| (w.vertex(p), p)).collect();
+            let e: Vec<(u64, bool)> = (0..4)
+                .map(|k| (w.line_edge(v[k], v[(k + 1) % 4]), true))
+                .collect();
+            let lp = w.edge_loop(&e);
+            let bound = w.bound(lp, true);
+            let face = w.face(&[bound], surface, same_sense);
+            w.add(&format!("OPEN_SHELL('',(#{face}))"));
+            one_face(w)
+        };
+        let part = patch(true);
+        assert_eq!(part.faces, 1);
+        // Flat: nothing is refined, and the corners are the file's own.
+        assert_eq!(part.mesh.triangle_count(), 2);
+        let mut corners: Vec<[f32; 3]> =
+            part.mesh.positions().iter().map(|p| p.to_array()).collect();
+        corners.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        assert_eq!(
+            corners,
+            vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 30.0, 0.0],
+                [40.0, 0.0, 10.0],
+                [50.0, 30.0, 10.0]
+            ]
+        );
+        let exact = du.cross(dv).length();
+        assert!(
+            (area(&part.mesh) - exact).abs() < 1e-9,
+            "{}",
+            area(&part.mesh)
+        );
+        assert_eq!(part.mesh.outline().unwrap().len(), 4);
+        // The face looks along ∂u × ∂v, and the other way when the file
+        // says its sense opposes the surface's.
+        for (part, way) in [(&part, 1.0), (&patch(false), -1.0)] {
+            assert_eq!(part.mesh.triangle_count(), 2);
+            for n in part.mesh.face_normals() {
+                assert!(n.as_dvec3().dot(du.cross(dv)) * way > 0.0, "way {way}");
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::print_stderr)] // the time it took, for the progress log
+    fn plasma_plate_with_spline_hole_walls_reads_exactly() {
+        for style in [HoleStyle::SplineSeam, HoleStyle::SplineBand] {
+            let mut plate = plasma_plate();
+            plate.style = style;
+            let text = plate_step(&plate);
+            let started = std::time::Instant::now();
+            let part = read(&text).unwrap();
+            let took = started.elapsed();
+            assert!(part.skipped.is_empty(), "{style:?}: {:?}", part.skipped);
+            assert!(part.notes.is_empty(), "{style:?}: {:?}", part.notes);
+            assert_eq!(part.mm_per_unit, 1.0);
+            assert_eq!(part.faces, 10, "{style:?}");
+            // Each hole's two rims, exactly as written in the file: the
+            // rims are CIRCLEs whatever the wall is.
+            assert_eq!(part.circles.len(), 8, "{style:?}");
+            for &(cx, cy, dia) in &plate.holes {
+                for z in [0.0, plate.thickness] {
+                    let c = part
+                        .circles
+                        .iter()
+                        .find(|c| c.centre == DVec3::new(cx, cy, z))
+                        .unwrap_or_else(|| panic!("{style:?}: no rim at ({cx}, {cy}, {z})"));
+                    assert_eq!(c.radius, dia / 2.0);
+                    assert_eq!(c.axis, DVec3::Z);
+                    assert_eq!(c.sweep, TAU);
+                }
+            }
+            assert_watertight(&part.mesh, &format!("{style:?}"));
+            assert_no_flat_triangles(&part.mesh, &format!("{style:?}"));
+            // The volume bounds of the plate with cylinder walls.
+            let exact = 300.0 * 200.0 * 10.0 - 4.0 * PI * 15.0 * 15.0 * 10.0;
+            let v = signed_volume(&part.mesh);
+            assert!(
+                v > exact && v < exact + 150.0,
+                "{style:?}: volume {v}, exact {exact}"
+            );
+            let b = part.mesh.bounds().unwrap();
+            assert_eq!((b.min, b.max), (Vec3::ZERO, Vec3::new(300.0, 200.0, 10.0)));
+            // Every vertex of a hole lies on its cylinder, the ones the
+            // wall was refined with included.
+            let pos = part.mesh.positions();
+            for &(cx, cy, dia) in &plate.holes {
+                for p in pos {
+                    let d = (f64::from(p.x) - cx).hypot(f64::from(p.y) - cy);
+                    assert!(
+                        d > dia || (d - dia / 2.0).abs() < 1e-4,
+                        "{style:?}: hole vertex at radius {d}"
+                    );
+                }
+            }
+            // The outline is the real edges: the box's 4 vertical edges,
+            // and no seam line down a spline wall.
+            let vertical = part
+                .mesh
+                .outline()
+                .unwrap()
+                .iter()
+                .filter(|[a, c]| {
+                    let (p, q) = (pos[*a as usize], pos[*c as usize]);
+                    p.x == q.x && p.y == q.y && p.z != q.z
+                })
+                .count();
+            assert_eq!(vertical, 4, "{style:?}");
+            // As lean as the plate with cylinder walls: each wall a strip
+            // between its rims, with nothing added inside.
+            let n = part.mesh.triangle_count();
+            assert!(n <= 700, "{style:?}: {n} triangles");
+            eprintln!("timing: plate with {style:?} walls read in {took:?} ({n} triangles)");
+        }
+    }
+
+    /// The pillow's top built from the sample's numbers, not through the
+    /// reader; its control points sit at the Greville abscissae.
+    fn pillow_top() -> NurbsSurface {
+        let knots = |(mults, knots): (&[usize], &[f64])| {
+            let mults: Vec<i64> = mults.iter().map(|&m| i64::try_from(m).unwrap()).collect();
+            let count = mults.iter().sum::<i64>() - 4;
+            Knots::from_multiplicities(3, usize::try_from(count).unwrap(), &mults, knots).unwrap()
+        };
+        let ku = knots((&PILLOW_KNOTS_U.0, &PILLOW_KNOTS_U.1));
+        let kv = knots((&PILLOW_KNOTS_V.0, &PILLOW_KNOTS_V.1));
+        let greville = |k: &Knots| -> Vec<f64> {
+            let t = k.expanded();
+            (0..k.count())
+                .map(|i| (t[i + 1] + t[i + 2] + t[i + 3]) / 3.0)
+                .collect()
+        };
+        let (gu, gv) = (greville(&ku), greville(&kv));
+        let mut points = Vec::new();
+        for (i, row) in PILLOW_HEIGHTS.iter().enumerate() {
+            for (j, &z) in row.iter().enumerate() {
+                points.push(DVec3::new(PILLOW_SIDE * gu[i], PILLOW_SIDE * gv[j], z));
+            }
+        }
+        NurbsSurface::new(ku, kv, points, None).unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::print_stderr)] // the time it took, for the progress log
+    fn pillow_volume_matches_the_exact_integral() {
+        let side = PILLOW_SIDE;
+        let top = pillow_top();
+        // The volume under the top: side² · Σ z(i, j) · I(i) · J(j), where
+        // I(i) is the integral of basis function i over the range,
+        // (t[i + d + 1] − t[i]) / (d + 1).
+        let integrals = |k: &Knots| -> Vec<f64> {
+            let t = k.expanded();
+            (0..k.count()).map(|i| (t[i + 4] - t[i]) / 4.0).collect()
+        };
+        let (iu, iv) = (integrals(top.knots().0), integrals(top.knots().1));
+        let mut exact = 0.0;
+        for (i, row) in PILLOW_HEIGHTS.iter().enumerate() {
+            for (j, &z) in row.iter().enumerate() {
+                exact += side * side * z * iu[i] * iv[j];
+            }
+        }
+        // That formula is a textbook one, not from an opened source: the
+        // same volume by summing the surface's height over a fine grid.
+        let cells = 400;
+        let mut summed = 0.0;
+        for i in 0..cells {
+            for j in 0..cells {
+                let uv = DVec2::new(f64::from(i) + 0.5, f64::from(j) + 0.5) / f64::from(cells);
+                summed += top.eval(uv).z;
+            }
+        }
+        summed *= side * side / f64::from(cells * cells);
+        assert!(
+            (summed - exact).abs() < 1e-4 * exact,
+            "{summed} against {exact}"
+        );
+
+        let text = pillow_step();
+        let started = std::time::Instant::now();
+        let part = read(&text).unwrap();
+        let took = started.elapsed();
+        assert!(part.skipped.is_empty(), "{:?}", part.skipped);
+        assert!(part.notes.is_empty(), "{:?}", part.notes);
+        assert_eq!(part.faces, 6);
+        assert!(part.circles.is_empty());
+        assert_watertight(&part.mesh, "pillow");
+        assert_no_flat_triangles(&part.mesh, "pillow");
+        // Outward, and the top within the chord tolerance of the surface
+        // on average over the footprint.
+        let v = signed_volume(&part.mesh);
+        assert!(
+            (v - exact).abs() <= side * side * CHORD_TOL_MM,
+            "volume {v}, exact {exact}"
+        );
+        let b = part.mesh.bounds().unwrap();
+        assert_eq!(b.min, Vec3::ZERO);
+        assert_eq!((b.max.x, b.max.y), (100.0, 100.0));
+        eprintln!(
+            "timing: pillow read in {took:?} ({} triangles)",
+            part.mesh.triangle_count()
+        );
+
+        // The top face as the tessellator leaves it, in f64: every vertex
+        // is the surface's own point above its (x, y) — on the top x is
+        // side · u and y is side · v.
+        let ex = part21::parse(&text).unwrap();
+        let mut r = spline_reader(&ex, 1.0);
+        let face = ex
+            .ids_of("ADVANCED_FACE")
+            .find(|&f| {
+                let surface = reference(ex.record(f).unwrap(), 2).unwrap();
+                r.is_a(surface, "B_SPLINE_SURFACE_WITH_KNOTS")
+            })
+            .unwrap();
+        let fm = r.face(face).unwrap();
+        assert_eq!(fm.forced, 0);
+        let mut inside = 0;
+        for p in &fm.positions {
+            let on = top.eval(DVec2::new(p.x / side, p.y / side));
+            assert!(p.distance(on) <= 1e-9, "{p} is {} mm off", p.distance(on));
+            if p.x > 0.0 && p.x < side && p.y > 0.0 && p.y < side {
+                inside += 1;
+            }
+        }
+        assert!(inside > 50, "only {inside} vertices inside the top");
+        // Refined where it bends: the middle of every triangle is close
+        // to the surface, and every triangle looks up.
+        for t in &fm.triangles {
+            let [a, c, d] = t.map(|i| fm.positions[i as usize]);
+            let mid = (a + c + d) / 3.0;
+            let on = top.eval(DVec2::new(mid.x / side, mid.y / side));
+            assert!(
+                (mid.z - on.z).abs() <= 4.0 * CHORD_TOL_MM,
+                "{mid} against {on}"
+            );
+            assert!(
+                (c - a).cross(d - a).z > 0.0,
+                "a triangle of the top looks down"
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_file_reads_to_the_same_mesh_every_time() {
+        // Curved faces are refined with the help of hash maps, whose order
+        // differs from one map to the next: the result must not.
+        let mut plate = plasma_plate();
+        plate.style = HoleStyle::SplineBand;
+        for text in [
+            pillow_step(),
+            plate_step(&plate),
+            plate_step(&plasma_plate()),
+        ] {
+            let first = read(&text).unwrap();
+            for again in 0..6 {
+                assert_eq!(read(&text).unwrap(), first, "read {again} differs");
+            }
+        }
+    }
+
+    /// A cone of base radius 10 (in z = 0) and height 12 about +z, as a
+    /// B-spline surface: the nine-point circle round the axis in u, and
+    /// straight in v from the base to the tip, where the whole row is one
+    /// point. Its normal ∂u × ∂v points away from the axis.
+    fn spline_cone(w: &mut Writer) -> u64 {
+        let points: Vec<Vec<[f64; 3]>> = RING_XY
+            .iter()
+            .map(|[x, y]| vec![[10.0 * x, 10.0 * y, 0.0], [0.0, 0.0, 12.0]])
+            .collect();
+        let weights: Vec<Vec<f64>> = RING_WEIGHTS.iter().map(|&x| vec![x, x]).collect();
+        w.bspline_surface((2, 1), &points, Some(&weights), RING_KNOTS, LINEAR)
+    }
+
+    /// How the tip of the cone is written.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Tip {
+        /// One face bounded by the base circle alone.
+        Bare,
+        /// The same with a vertex loop at the tip.
+        VertexLoop,
+        /// One face with a seam line from the base to the tip.
+        Seam,
+        /// Two half faces, each bounded by half the base circle and two
+        /// lines to the tip.
+        Halves,
+    }
+
+    /// The cone of [`spline_cone`]. `solid`: closed by its base disc and
+    /// facing out; else only the cone's faces, facing the axis (the wall
+    /// of a conical pit), their loops run the other way. Returns the file
+    /// and the cone's faces.
+    fn cone(tip: Tip, solid: bool) -> (String, Vec<u64>) {
+        cone_with_tip_at(tip, solid, [0.0, 0.0, 12.0], None)
+    }
+
+    /// [`cone`] with the vertex of its tip written at `tip_at` (the
+    /// surface's own tip stays at z = 12), in a file that states the
+    /// distance uncertainty `stated` (mm; `None`: the writer's own
+    /// context, which states a ten-thousandth of a micrometre).
+    fn cone_with_tip_at(
+        tip: Tip,
+        solid: bool,
+        tip_at: [f64; 3],
+        stated: Option<f64>,
+    ) -> (String, Vec<u64>) {
+        let mut w = Writer::new();
+        match stated {
+            Some(stated) => stated_context(&mut w, stated),
+            None => {
+                w.mm_context();
+            }
+        }
+        let surface = spline_cone(&mut w);
+        let rim = circle(&mut w, 0.0, 10.0);
+        let start = (w.vertex([10.0, 0.0, 0.0]), [10.0, 0.0, 0.0]);
+        let apex = (w.vertex(tip_at), tip_at);
+        // The loops of each cone face as a solid has them, and the base's.
+        let (cone_loops, base_loop): (Vec<EdgeLoop>, EdgeLoop) = match tip {
+            Tip::Halves => {
+                let far = (w.vertex([-10.0, 0.0, 0.0]), [-10.0, 0.0, 0.0]);
+                let front = w.arc_edge(start.0, far.0, rim);
+                let back = w.arc_edge(far.0, start.0, rim);
+                let (up, far_up) = (w.line_edge(start, apex), w.line_edge(far, apex));
+                (
+                    vec![
+                        vec![(front, true), (far_up, true), (up, false)],
+                        vec![(back, true), (up, true), (far_up, false)],
+                    ],
+                    vec![(back, false), (front, false)],
+                )
+            }
+            Tip::Seam => {
+                let round = w.arc_edge(start.0, start.0, rim);
+                let seam = w.line_edge(start, apex);
+                (
+                    vec![vec![(round, true), (seam, true), (seam, false)]],
+                    vec![(round, false)],
+                )
+            }
+            Tip::Bare | Tip::VertexLoop => {
+                let round = w.arc_edge(start.0, start.0, rim);
+                (vec![vec![(round, true)]], vec![(round, false)])
+            }
+        };
+        let mut faces = Vec::new();
+        for edges in &cone_loops {
+            let edges = if solid {
+                edges.clone()
+            } else {
+                backwards(edges)
+            };
+            let lp = w.edge_loop(&edges);
+            let mut bounds = vec![w.bound(lp, true)];
+            if tip == Tip::VertexLoop {
+                let at_tip = w.add(&format!("VERTEX_LOOP('',#{})", apex.0));
+                bounds.push(w.bound(at_tip, false));
+            }
+            faces.push(w.face(&bounds, surface, solid));
+        }
+        let cone_faces = faces.clone();
+        if solid {
+            let plane = level(&mut w, 0.0);
+            let lp = w.edge_loop(&base_loop);
+            let bound = w.bound(lp, true);
+            faces.push(w.face(&[bound], plane, false));
+            closed_shell(&mut w, &faces);
+        } else {
+            let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+            w.add(&format!("OPEN_SHELL('',({}))", list.join(",")));
+        }
+        (w.finish(), cone_faces)
+    }
+
+    /// Every vertex lies on the cone of [`spline_cone`].
+    fn assert_on_cone(m: &Mesh, what: &str) {
+        for p in m.positions() {
+            let rho = f64::from(p.x).hypot(f64::from(p.y));
+            let want = 10.0 * (1.0 - f64::from(p.z) / 12.0);
+            assert!((rho - want).abs() < 1e-4, "{what}: {p} is off the cone");
+            assert!(
+                (0.0..=12.0).contains(&p.z),
+                "{what}: {p} is outside the cone"
+            );
+        }
+    }
+
+    #[test]
+    fn spline_cone_cap_closes_at_its_pole() {
+        let apex = Vec3::new(0.0, 0.0, 12.0);
+        let exact = PI * 100.0 * 12.0 / 3.0;
+        let mut solids = Vec::new();
+        for tip in [Tip::Bare, Tip::VertexLoop, Tip::Seam, Tip::Halves] {
+            let (text, _) = cone(tip, true);
+            let part = read(&text).unwrap();
+            let what = format!("{tip:?}");
+            assert!(part.skipped.is_empty(), "{what}: {:?}", part.skipped);
+            assert!(part.notes.is_empty(), "{what}: {:?}", part.notes);
+            assert_eq!(part.faces, if tip == Tip::Halves { 3 } else { 2 }, "{what}");
+            assert_eq!(part.circles.len(), 1, "{what}");
+            assert!(part.mesh.positions().contains(&apex), "{what}: no tip");
+            assert_on_cone(&part.mesh, &what);
+            // Closed at the tip with no sliver left there, facing out; its
+            // vertices lie on the cone, so it is a little smaller.
+            assert_watertight(&part.mesh, &what);
+            assert_no_flat_triangles(&part.mesh, &what);
+            let v = signed_volume(&part.mesh);
+            assert!(
+                v < exact && v > exact - 15.0,
+                "{what}: volume {v} of {exact}"
+            );
+            // A fan from the base to the tip (a cone is straight that
+            // way), not a cascade of small triangles round the tip.
+            let n = part.mesh.triangle_count();
+            assert!(n <= 100, "{what}: {n} triangles");
+            solids.push(part);
+        }
+        // The vertex loop only says which end the face closes at; here the
+        // face's own sense says the same.
+        assert_eq!(solids[0].mesh, solids[1].mesh);
+
+        // The same cone seen from inside (a conical pit): each face runs
+        // its boundary the other way and looks at the axis.
+        let area_exact = PI * 10.0 * 10.0_f64.hypot(12.0);
+        for tip in [Tip::Bare, Tip::VertexLoop, Tip::Seam, Tip::Halves] {
+            let (text, _) = cone(tip, false);
+            let part = read(&text).unwrap();
+            let what = format!("{tip:?} from inside");
+            assert!(part.skipped.is_empty(), "{what}: {:?}", part.skipped);
+            assert!(part.mesh.positions().contains(&apex), "{what}: no tip");
+            assert_on_cone(&part.mesh, &what);
+            assert_no_flat_triangles(&part.mesh, &what);
+            let got = area(&part.mesh);
+            assert!(
+                got < area_exact && got > area_exact - 6.0,
+                "{what}: area {got} of {area_exact}"
+            );
+            let m = &part.mesh;
+            for (i, n) in m.face_normals().iter().enumerate() {
+                let c = m.triangle(i).unwrap().iter().copied().sum::<Vec3>() / 3.0;
+                let out = Vec3::new(c.x, c.y, 0.0).normalize_or_zero() * 12.0 + Vec3::Z * 10.0;
+                assert!(
+                    n.dot(out) < 0.0,
+                    "{what}: triangle {i} looks away from the axis"
+                );
+            }
+        }
+
+        // Each half face covers its own half, whichever way it looks: the
+        // way round the tip is taken from the face's sense, not guessed.
+        for solid in [true, false] {
+            let (text, faces) = cone(Tip::Halves, solid);
+            let ex = part21::parse(&text).unwrap();
+            let mut r = spline_reader(&ex, 1.0);
+            for (face, side) in faces.iter().zip([1.0, -1.0]) {
+                let fm = r.face(*face).unwrap();
+                assert!(fm.positions.len() > 20);
+                for p in &fm.positions {
+                    assert!(
+                        p.y * side >= -1e-9,
+                        "solid {solid}: {p} is in the other half"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pole_outline_has_no_zero_length_segment() {
+        let apex = Vec3::new(0.0, 0.0, 12.0);
+        for (tip, lines) in [(Tip::Halves, 2), (Tip::Seam, 0), (Tip::Bare, 0)] {
+            for solid in [true, false] {
+                let part = read(&cone(tip, solid).0).unwrap();
+                let pos = part.mesh.positions();
+                let outline = part.mesh.outline().unwrap();
+                let mut at_tip = 0;
+                for [a, b] in outline {
+                    let (p, q) = (pos[*a as usize], pos[*b as usize]);
+                    assert_ne!(p, q, "{tip:?}: an outline segment from {p} to itself");
+                    if p == apex || q == apex {
+                        at_tip += 1;
+                    }
+                }
+                // Drawn to the tip: the two straight edges of the half
+                // faces, one segment each. A seam is no edge, and the
+                // collapsed side of the surface is none either.
+                assert_eq!(at_tip, lines, "{tip:?}, solid {solid}");
+                // The base circle is drawn once, whole.
+                let on_base = outline
+                    .iter()
+                    .filter(|[a, b]| pos[*a as usize].z == 0.0 && pos[*b as usize].z == 0.0)
+                    .count();
+                assert!(on_base >= 32, "{tip:?}: {on_base} segments round the base");
+                assert_eq!(outline.len(), on_base + lines, "{tip:?}, solid {solid}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_boundary_through_a_pole_gets_the_collapsed_side() {
+        // The cone with a seam: its one loop runs round the base, up the
+        // seam to the tip and down it again.
+        let tip_at = DVec3::new(0.0, 0.0, 12.0);
+        for solid in [true, false] {
+            let (text, faces) = cone(Tip::Seam, solid);
+            let ex = part21::parse(&text).unwrap();
+            let mut r = spline_reader(&ex, 1.0);
+            let rec = ex.record(faces[0]).unwrap().clone();
+            let (surface, _) = r.surface(reference(&rec, 2).unwrap()).unwrap();
+            let loops = r.loops(list(&rec, 1)).unwrap();
+            let points = &loops[0].points;
+            let sense = if solid { 1.0 } else { -1.0 };
+            let l = unwrap_loop(&surface, points, sense, r.tol).unwrap();
+            // In the parameter plane it is the whole range, once round its
+            // four sides — not a loop that winds round u.
+            assert_eq!(l.turns, (0, 0), "solid {solid}");
+            assert!(
+                (signed_area(&l.uv) - sense).abs() < 1e-9,
+                "solid {solid}: area {}",
+                signed_area(&l.uv)
+            );
+            // The tip is one point of the loop and a whole side of the
+            // polygon: entries all along v = 1, one above each sample of
+            // the base. Every other point has its one entry.
+            let tip_point = points.iter().position(|p| p.p == tip_at).unwrap();
+            let tip: Vec<DVec2> =
+                l.uv.iter()
+                    .zip(&l.point_of)
+                    .filter(|(_, k)| **k == tip_point)
+                    .map(|(uv, _)| *uv)
+                    .collect();
+            assert!(tip.len() > 30, "{} entries at the tip", tip.len());
+            assert!(tip.iter().all(|uv| uv.y == 1.0));
+            for k in (0..points.len()).filter(|k| *k != tip_point) {
+                assert_eq!(
+                    l.point_of.iter().filter(|p| **p == k).count(),
+                    1,
+                    "point {k}"
+                );
+            }
+            // The face lies to the left of its boundary seen from its
+            // front: a face looking out passes the tip with u falling
+            // from 1 to 0, one looking in with u growing.
+            let (first, last) = (tip[0].x, tip[tip.len() - 1].x);
+            assert!(
+                (last - first + sense).abs() < 1e-9,
+                "solid {solid}: {first} to {last}"
+            );
+            assert!(tip.windows(2).all(|w| (w[1].x - w[0].x) * sense < 0.0));
+        }
+    }
+
+    #[test]
+    fn a_small_rim_next_to_a_pole_is_not_taken_for_the_pole() {
+        // The cone from its base up to a rim of radius 0.3 mm, 0.36 mm
+        // under the tip: every point of that rim is 0.47 mm from the tip.
+        // In a file that states an uncertainty of 0.3 mm a point up to
+        // 0.6 mm off the surface still lies on it — but the rim lies
+        // exactly on the surface, and it is not the tip.
+        let (r, z) = (0.3, 12.0 * (1.0 - 0.03));
+        let frustum = |stated: f64| {
+            let mut w = Writer::new();
+            stated_context(&mut w, stated);
+            let surface = spline_cone(&mut w);
+            let (low, high) = (circle(&mut w, 0.0, 10.0), circle(&mut w, z, r));
+            let (v0, v1) = (w.vertex([10.0, 0.0, 0.0]), w.vertex([r, 0.0, z]));
+            let (e0, e1) = (w.arc_edge(v0, v0, low), w.arc_edge(v1, v1, high));
+            let (l0, l1) = (w.edge_loop(&[(e0, true)]), w.edge_loop(&[(e1, false)]));
+            let bounds = [w.bound(l0, true), w.bound(l1, false)];
+            let face = w.face(&bounds, surface, true);
+            w.add(&format!("OPEN_SHELL('',(#{face}))"));
+            read(&w.finish())
+        };
+        let exact = PI * (10.0 + r) * (10.0 - r).hypot(z);
+        let mut read_as = Vec::new();
+        for stated in [1e-7, 0.3] {
+            let part = match frustum(stated) {
+                Ok(part) => part,
+                Err(e) => panic!("stating {stated} mm: {e:?}"),
+            };
+            let what = format!("stating {stated} mm");
+            assert!(part.skipped.is_empty(), "{what}: {:?}", part.skipped);
+            assert_eq!(part.faces, 1, "{what}");
+            assert_eq!(part.circles.len(), 2, "{what}");
+            // On the cone, and none of it above the rim.
+            assert_on_cone(&part.mesh, &what);
+            let top = part
+                .mesh
+                .positions()
+                .iter()
+                .map(|p| f64::from(p.z))
+                .fold(0.0, f64::max);
+            assert!((top - z).abs() < 1e-5, "{what}: reaches up to z = {top}");
+            let got = area(&part.mesh);
+            assert!(
+                got < exact && got > exact - 6.0,
+                "{what}: area {got} of {exact}"
+            );
+            read_as.push(part);
+        }
+        // What the file states about its accuracy decides whether a point
+        // lies on the surface, not where on it.
+        assert_eq!(read_as[0].mesh, read_as[1].mesh);
+
+        // The same in the parameter plane: with a tolerance of 0.6 mm the
+        // rim is a loop once round u, a little under the tip's side, with
+        // no entry on that side.
+        let mut w = Writer::new();
+        stated_context(&mut w, 0.3);
+        let surface = spline_cone(&mut w);
+        let high = circle(&mut w, z, r);
+        let v1 = w.vertex([r, 0.0, z]);
+        let e1 = w.arc_edge(v1, v1, high);
+        let lp = w.edge_loop(&[(e1, true)]);
+        let bound = w.bound(lp, true);
+        let face = w.face(&[bound], surface, true);
+        w.add(&format!("OPEN_SHELL('',(#{face}))"));
+        let ex = part21::parse(&w.finish()).unwrap();
+        let mut reader = spline_reader(&ex, 1.0);
+        assert!((reader.tol - 0.6).abs() < 1e-12, "tolerance {}", reader.tol);
+        let rec = ex.record(face).unwrap().clone();
+        let (surface, _) = reader.surface(reference(&rec, 2).unwrap()).unwrap();
+        let loops = reader.loops(list(&rec, 1)).unwrap();
+        let l = unwrap_loop(&surface, &loops[0].points, 1.0, reader.tol).unwrap();
+        assert_eq!(l.turns, (1, 0));
+        assert_eq!(l.uv.len(), loops[0].points.len());
+        for uv in &l.uv {
+            assert!((uv.y - 0.97).abs() < 1e-9, "v = {}", uv.y);
+        }
+    }
+
+    #[test]
+    fn a_tip_vertex_a_little_off_the_pole_still_is_the_pole() {
+        // A file writes a vertex only as exactly as it says it does. The
+        // vertex at the tip of the cone 5 µm beside the surface's own tip
+        // (in a file that claims better), and in a file that states
+        // 0.05 mm: 0.03 mm beyond the tip, and 0.05 mm under it, inside
+        // the cone, where the wall is 0.032 mm away. It is the tip all the
+        // same — the boundary passes the pole there, and the face is the
+        // whole cone.
+        let exact = PI * 100.0 * 12.0 / 3.0;
+        for (tip_at, stated) in [
+            ([0.004, 0.003, 12.0], None),
+            ([0.0, 0.0, 12.03], Some(0.05)),
+            ([0.0, 0.0, 11.95], Some(0.05)),
+        ] {
+            #[allow(clippy::cast_possible_truncation)]
+            let written = Vec3::from_array(tip_at.map(|x| x as f32));
+            for tip in [Tip::Seam, Tip::Halves] {
+                let what = format!("{tip:?} with its tip at {tip_at:?}");
+                let (text, _) = cone_with_tip_at(tip, true, tip_at, stated);
+                let part = read(&text).unwrap();
+                assert!(part.skipped.is_empty(), "{what}: {:?}", part.skipped);
+                assert_eq!(part.faces, if tip == Tip::Halves { 3 } else { 2 }, "{what}");
+                // The vertex as the file has it; the rest on the cone.
+                let pos = part.mesh.positions();
+                assert!(pos.contains(&written), "{what}: no tip");
+                for p in pos.iter().filter(|p| **p != written) {
+                    let rho = f64::from(p.x).hypot(f64::from(p.y));
+                    let want = 10.0 * (1.0 - f64::from(p.z) / 12.0);
+                    assert!((rho - want).abs() < 1e-4, "{what}: {p} is off the cone");
+                }
+                assert_watertight(&part.mesh, &what);
+                assert_no_flat_triangles(&part.mesh, &what);
+                let v = signed_volume(&part.mesh);
+                assert!(
+                    v < exact + 1.0 && v > exact - 15.0,
+                    "{what}: volume {v} of {exact}"
+                );
+                let n = part.mesh.triangle_count();
+                assert!(n <= 100, "{what}: {n} triangles");
+            }
+        }
+    }
+
+    #[test]
+    fn surface_closed_in_v_only_is_transposed_and_faces_out() {
+        // A round bar of radius 10 and height 20. `around_v`: its wall is
+        // written with the circle in v and the axis in u, so the surface
+        // closes in v only and its normal ∂u × ∂v points at the axis; the
+        // wall face then opposes it (same_sense false).
+        let bar = |around_v: bool| {
+            let mut w = Writer::new();
+            w.mm_context();
+            let wall = if around_v {
+                let points: Vec<Vec<[f64; 3]>> = [0.0, 20.0]
+                    .iter()
+                    .map(|&z| {
+                        RING_XY
+                            .iter()
+                            .map(|[x, y]| [10.0 * x, 10.0 * y, z])
+                            .collect()
+                    })
+                    .collect();
+                let weights = vec![RING_WEIGHTS.to_vec(); 2];
+                w.bspline_surface((1, 2), &points, Some(&weights), LINEAR, RING_KNOTS)
+            } else {
+                w.spline_wall([0.0, 0.0], 10.0, (0.0, 20.0))
+            };
+            let (low, high) = (circle(&mut w, 0.0, 10.0), circle(&mut w, 20.0, 10.0));
+            let (v0, v1) = (w.vertex([10.0, 0.0, 0.0]), w.vertex([10.0, 0.0, 20.0]));
+            let (e0, e1) = (w.arc_edge(v0, v0, low), w.arc_edge(v1, v1, high));
+            let (l0, l1) = (w.edge_loop(&[(e0, true)]), w.edge_loop(&[(e1, false)]));
+            let bounds = [w.bound(l0, true), w.bound(l1, false)];
+            let side = w.face(&bounds, wall, !around_v);
+            let top_plane = level(&mut w, 20.0);
+            let lp = w.edge_loop(&[(e1, true)]);
+            let bound = w.bound(lp, true);
+            let top = w.face(&[bound], top_plane, true);
+            let bottom_plane = level(&mut w, 0.0);
+            let lp = w.edge_loop(&[(e0, false)]);
+            let bound = w.bound(lp, true);
+            let bottom = w.face(&[bound], bottom_plane, false);
+            closed_shell(&mut w, &[side, top, bottom]);
+            (w.finish(), wall)
+        };
+        let (text, wall) = bar(true);
+        // The reader keeps it with u and v exchanged — the tessellator
+        // unrolls a face round u — and turns the face's sense with it.
+        let ex = part21::parse(&text).unwrap();
+        let r = spline_reader(&ex, 1.0);
+        let Ok((Surface::Param(kept), sign)) = r.surface(wall) else {
+            panic!("the wall did not read as a spline surface");
+        };
+        assert_eq!(sign, -1.0);
+        assert_eq!(kept.period(), (Some(1.0), None));
+        let quarter = kept.eval(DVec2::new(0.25, 0.5));
+        assert!((quarter - DVec3::new(0.0, 10.0, 10.0)).length() <= 1e-12);
+
+        let part = read(&text).unwrap();
+        assert!(part.skipped.is_empty(), "{:?}", part.skipped);
+        assert!(part.notes.is_empty(), "{:?}", part.notes);
+        assert_eq!(part.faces, 3);
+        assert_watertight(&part.mesh, "bar");
+        // Facing out: a positive volume, a little under the cylinder's
+        // (the rims are inscribed polygons).
+        let exact = PI * 100.0 * 20.0;
+        let v = signed_volume(&part.mesh);
+        assert!(v < exact && v > exact - 45.0, "volume {v} of {exact}");
+        let m = &part.mesh;
+        for (i, n) in m.face_normals().iter().enumerate() {
+            let c = m.triangle(i).unwrap().iter().copied().sum::<Vec3>() / 3.0;
+            if c.z > 0.01 && c.z < 19.99 {
+                assert!(n.dot(Vec3::new(c.x, c.y, 0.0)) > 0.0, "wall triangle {i}");
+            }
+        }
+        // The same bar with its wall written the usual way round is the
+        // same mesh: the kept surface is that wall.
+        let (twin, _) = bar(false);
+        assert_eq!(read(&twin).unwrap().mesh, part.mesh);
+    }
+
+    #[test]
+    fn a_spline_surface_closed_both_ways_is_unrolled_round_u_only() {
+        // A ring torus (major radius 20, minor 5) about +z as a B-spline
+        // surface: the nine-point circle of the tube, turned round the
+        // axis by the nine-point circle again. It closes in u (round the
+        // axis) and in v (round the tube).
+        let torus = |w: &mut Writer| {
+            let points: Vec<Vec<[f64; 3]>> = RING_XY
+                .iter()
+                .map(|[x, y]| {
+                    RING_XY
+                        .iter()
+                        .map(|[c, s]| {
+                            let rho = 20.0 + 5.0 * c;
+                            [rho * x, rho * y, 5.0 * s]
+                        })
+                        .collect()
+                })
+                .collect();
+            let weights: Vec<Vec<f64>> = RING_WEIGHTS
+                .iter()
+                .map(|a| RING_WEIGHTS.iter().map(|b| a * b).collect())
+                .collect();
+            w.bspline_surface((2, 2), &points, Some(&weights), RING_KNOTS, RING_KNOTS)
+        };
+        // One face between two circles: round the axis (`round_axis`) —
+        // the outer equator and the top — or round the tube, a quarter of
+        // the way round the axis apart.
+        let face = |round_axis: bool| {
+            let mut w = Writer::new();
+            w.mm_context();
+            let surface = torus(&mut w);
+            let ring = |w: &mut Writer, o: [f64; 3], z: [f64; 3], x: [f64; 3], start: [f64; 3]| {
+                let p = w.placement(o, z, x);
+                let c = w.add(&format!(
+                    "CIRCLE('',#{p},{:?})",
+                    (start[0] - o[0]).hypot(start[1] - o[1])
+                ));
+                let v = w.vertex(start);
+                w.arc_edge(v, v, c)
+            };
+            let (up, x, y) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+            let (e0, e1) = if round_axis {
+                (
+                    ring(&mut w, [0.0; 3], up, x, [25.0, 0.0, 0.0]),
+                    ring(&mut w, [0.0, 0.0, 5.0], up, x, [20.0, 0.0, 5.0]),
+                )
+            } else {
+                (
+                    ring(
+                        &mut w,
+                        [20.0, 0.0, 0.0],
+                        [0.0, -1.0, 0.0],
+                        x,
+                        [25.0, 0.0, 0.0],
+                    ),
+                    ring(&mut w, [0.0, 20.0, 0.0], x, y, [0.0, 25.0, 0.0]),
+                )
+            };
+            let (l0, l1) = (w.edge_loop(&[(e0, true)]), w.edge_loop(&[(e1, false)]));
+            let bounds = [w.bound(l0, true), w.bound(l1, false)];
+            let f = w.face(&bounds, surface, true);
+            w.add(&format!("OPEN_SHELL('',(#{f}))"));
+            (w.finish(), surface)
+        };
+        let (text, surface) = face(true);
+        let ex = part21::parse(&text).unwrap();
+        let Ok((Surface::Param(s), 1.0)) = spline_reader(&ex, 1.0).surface(surface) else {
+            panic!("the torus did not read as a spline surface kept as written");
+        };
+        assert_eq!(s.period(), (Some(1.0), Some(1.0)));
+        // Round the axis: the quarter of the tube from the outer equator
+        // up to the top, as on a TOROIDAL_SURFACE.
+        let part = read(&text).unwrap();
+        assert!(part.skipped.is_empty(), "{:?}", part.skipped);
+        assert!(part.notes.is_empty(), "{:?}", part.notes);
+        let mut inside = 0;
+        for p in part.mesh.positions() {
+            let rho = f64::from(p.x).hypot(f64::from(p.y));
+            let tube = (rho - 20.0).hypot(f64::from(p.z));
+            assert!((tube - 5.0).abs() < 1e-4, "{p} is off the torus");
+            assert!(
+                rho >= 20.0 - 1e-4 && p.z >= -1e-4,
+                "{p} is outside the quarter"
+            );
+            if p.z > 0.1 && p.z < 4.9 {
+                inside += 1;
+            }
+        }
+        assert!(inside > 0, "the tube was not refined");
+        // A quarter of the tube's 2π · 5 round a mean radius of about 23.2.
+        let got = area(&part.mesh);
+        assert!(got > 1100.0 && got < 1160.0, "area {got}");
+        // Round the tube: only u is unrolled, so this face is named.
+        assert_eq!(
+            read(&face(false).0),
+            Err(StepError::NoSupportedFaces(vec![
+                "a face wrapping around the second direction of a surface that closes in both \
+                 is not supported"
+                    .to_owned()
+            ]))
+        );
+    }
+
+    /// One face on a B-spline wall of radius 15 from z = 0 to 10, between
+    /// two `CIRCLE` rims of radius `rim`, the upper one moved `shift` mm
+    /// along x; the file states the distance uncertainty `stated` (mm).
+    fn wall_between_rims(rim: f64, shift: f64, stated: f64) -> Result<CadPart, StepError> {
+        let mut w = Writer::new();
+        stated_context(&mut w, stated);
+        let wall = w.spline_wall([0.0, 0.0], 15.0, (0.0, 10.0));
+        let low = circle(&mut w, 0.0, rim);
+        let high = {
+            let p = w.placement([shift, 0.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            w.add(&format!("CIRCLE('',#{p},{rim:?})"))
+        };
+        let v0 = w.vertex([rim, 0.0, 0.0]);
+        let v1 = w.vertex([rim + shift, 0.0, 10.0]);
+        let (e0, e1) = (w.arc_edge(v0, v0, low), w.arc_edge(v1, v1, high));
+        let (l0, l1) = (w.edge_loop(&[(e0, true)]), w.edge_loop(&[(e1, false)]));
+        let bounds = [w.bound(l0, true), w.bound(l1, false)];
+        let face = w.face(&bounds, wall, true);
+        w.add(&format!("OPEN_SHELL('',(#{face}))"));
+        read(&w.finish())
+    }
+
+    #[test]
+    fn boundary_off_the_spline_surface_is_reported() {
+        let refused =
+            |rim: f64, shift: f64, stated: f64| match wall_between_rims(rim, shift, stated) {
+                Err(StepError::NoSupportedFaces(why)) => why,
+                other => panic!("rim {rim}, shift {shift}, stated {stated}: read as {other:?}"),
+            };
+        // One rim moved a millimetre: the face is left out, with how far
+        // its boundary is off, and nothing is bent to fit.
+        assert_eq!(
+            refused(15.0, 1.0, 1e-7),
+            vec!["its boundary lies 1.000 mm off its surface"]
+        );
+        // On the surface, and within a hundredth of a millimetre of it —
+        // what counts as on it when the file claims better — it reads.
+        for rim in [15.0, 15.005] {
+            let part = wall_between_rims(rim, 0.0, 1e-7).unwrap();
+            assert_eq!(part.faces, 1);
+            assert!(part.skipped.is_empty() && part.notes.is_empty());
+            let got = area(&part.mesh);
+            let exact = TAU * 15.0 * 10.0;
+            assert!(
+                got < exact + 1.0 && got > exact - 3.0,
+                "rim {rim}: area {got}"
+            );
+        }
+        // Farther off, the file's own uncertainty decides: twice it is
+        // still on the surface, more is not.
+        assert_eq!(
+            refused(15.15, 0.0, 1e-7),
+            vec!["its boundary lies 0.150 mm off its surface"]
+        );
+        let part = wall_between_rims(15.15, 0.0, 0.1).unwrap();
+        assert_eq!(part.faces, 1);
+        assert_eq!(
+            refused(15.25, 0.0, 0.1),
+            vec!["its boundary lies 0.250 mm off its surface"]
+        );
+        // Never more than a millimetre, whatever the file states.
+        assert_eq!(
+            refused(16.5, 0.0, 5.0),
+            vec!["its boundary lies 1.500 mm off its surface"]
+        );
+        assert_eq!(wall_between_rims(15.9, 0.0, 5.0).unwrap().faces, 1);
+    }
+
+    #[test]
+    fn one_loop_round_a_spline_surface_needs_a_pole_to_close_at() {
+        // A wall bounded by one rim only: nothing closes it. With a vertex
+        // loop that is at no pole of the surface, the same.
+        for with_vertex in [false, true] {
+            let mut w = Writer::new();
+            w.mm_context();
+            let wall = w.spline_wall([0.0, 0.0], 15.0, (0.0, 10.0));
+            let rim = circle(&mut w, 0.0, 15.0);
+            let v = w.vertex([15.0, 0.0, 0.0]);
+            let e = w.arc_edge(v, v, rim);
+            let lp = w.edge_loop(&[(e, true)]);
+            let mut bounds = vec![w.bound(lp, true)];
+            if with_vertex {
+                let top = w.vertex([0.0, 0.0, 10.0]);
+                let at_top = w.add(&format!("VERTEX_LOOP('',#{top})"));
+                bounds.push(w.bound(at_top, false));
+            }
+            let face = w.face(&bounds, wall, true);
+            w.add(&format!("OPEN_SHELL('',(#{face}))"));
+            assert_eq!(
+                read(&w.finish()),
+                Err(StepError::NoSupportedFaces(vec![
+                    "a face bounded by one loop around a closed spline surface that does not \
+                     close at a pole"
+                        .to_owned()
+                ])),
+                "with a vertex loop: {with_vertex}"
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_tolerance_follows_the_files_uncertainty_and_size() {
+        let tolerance = |build: &dyn Fn(&mut Writer)| {
+            let mut w = Writer::new();
+            build(&mut w);
+            let ex = part21::parse(&w.finish()).unwrap();
+            boundary_tolerance(&ex, 1.0)
+        };
+        // One context whose uncertainty set holds these (unit, value)s.
+        let context_of = |w: &mut Writer, stated: &[(u64, f64)]| {
+            let measures: Vec<String> = stated
+                .iter()
+                .map(|&(unit, value)| {
+                    let measure = w.add(&format!(
+                        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{unit},'','')",
+                        real(value)
+                    ));
+                    format!("#{measure}")
+                })
+                .collect();
+            let unit = stated[0].0;
+            w.add(&format!(
+                "(GEOMETRIC_REPRESENTATION_CONTEXT(3)\
+                 GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(({}))\
+                 GLOBAL_UNIT_ASSIGNED_CONTEXT((#{unit}))REPRESENTATION_CONTEXT('',''))",
+                measures.join(",")
+            ));
+        };
+        let context = |w: &mut Writer, unit: u64, value: f64| context_of(w, &[(unit, value)]);
+        let millimetre =
+            |w: &mut Writer| w.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        // Nothing stated, or a claim finer than a hundredth: a hundredth.
+        assert_eq!(tolerance(&|_| {}), 0.01);
+        assert_eq!(
+            tolerance(&|w| {
+                w.mm_context();
+            }),
+            0.01
+        );
+        // Twice what the file states, at most a millimetre.
+        let stated = |value: f64| {
+            tolerance(&|w| {
+                let mm = millimetre(w);
+                context(w, mm, value);
+            })
+        };
+        assert_eq!(stated(0.1), 0.2);
+        assert_eq!(stated(0.4), 0.8);
+        assert_eq!(stated(5.0), 1.0);
+        // In the uncertainty's own unit: 0.005 inch is 0.127 mm.
+        let inch = tolerance(&|w| {
+            let mm = millimetre(w);
+            let factor = w.add(&format!(
+                "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#{mm})"
+            ));
+            let dims = w.add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)");
+            let inch = w.add(&format!(
+                "(CONVERSION_BASED_UNIT('INCH',#{factor})LENGTH_UNIT()NAMED_UNIT(#{dims}))"
+            ));
+            context(w, inch, 0.005);
+        });
+        assert!((inch - 0.254).abs() < 1e-12, "{inch}");
+        // Several contexts: the most lenient. An angle's uncertainty is
+        // not a distance.
+        assert_eq!(
+            tolerance(&|w| {
+                let mm = millimetre(w);
+                context(w, mm, 0.000_001);
+                context(w, mm, 0.01);
+                let rad = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+                context(w, rad, 0.3);
+            }),
+            0.02
+        );
+        // One context that states several distances means the smallest of
+        // them, in whatever order and unit they come; only between
+        // contexts the most lenient one counts.
+        assert_eq!(
+            tolerance(&|w| {
+                let mm = millimetre(w);
+                let rad = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+                context_of(w, &[(mm, 0.5), (rad, 0.001), (mm, 0.04), (mm, 0.2)]);
+            }),
+            0.08
+        );
+        assert_eq!(
+            tolerance(&|w| {
+                let mm = millimetre(w);
+                context_of(w, &[(mm, 0.5), (mm, 0.001)]);
+                context_of(w, &[(mm, 0.03), (mm, 0.4)]);
+            }),
+            0.06
+        );
+        // A very large part: a millionth of its size.
+        let big = tolerance(&|w| {
+            w.point([0.0; 3]);
+            w.point([30_000.0, 40_000.0, 0.0]);
+        });
+        assert!((big - 0.05).abs() < 1e-12, "{big}");
+    }
+
+    #[test]
+    fn bezier_and_quasi_uniform_patches_read_like_their_knotted_twin() {
+        // One bicubic Bézier patch over a 30 mm square: flat rims, a bump
+        // inside. Its knots are 0 and 1, four times each — which is what
+        // the Bézier and the quasi-uniform kinds stand for when there are
+        // four control points a side.
+        const BUMP: [[f64; 4]; 4] = [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 9.0, 6.0, 0.0],
+            [0.0, 6.0, 12.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        const AT: [f64; 4] = [0.0, 10.0, 20.0, 30.0];
+        let patch = |surface_of: &dyn Fn(&mut Writer, &Grid) -> u64| {
+            let mut w = Writer::new();
+            w.mm_context();
+            let grid: Vec<Vec<[f64; 3]>> = AT
+                .iter()
+                .zip(BUMP)
+                .map(|(&x, row)| AT.iter().zip(row).map(|(&y, z)| [x, y, z]).collect())
+                .collect();
+            let surface = surface_of(&mut w, &grid);
+            let corners = [
+                [0.0, 0.0, 0.0],
+                [30.0, 0.0, 0.0],
+                [30.0, 30.0, 0.0],
+                [0.0, 30.0, 0.0],
+            ];
+            let v: Vec<(u64, [f64; 3])> = corners.iter().map(|&p| (w.vertex(p), p)).collect();
+            let e: Vec<(u64, bool)> = (0..4)
+                .map(|k| (w.line_edge(v[k], v[(k + 1) % 4]), true))
+                .collect();
+            let lp = w.edge_loop(&e);
+            let bound = w.bound(lp, true);
+            let face = w.face(&[bound], surface, true);
+            w.add(&format!("OPEN_SHELL('',(#{face}))"));
+            one_face(w)
+        };
+        let ends: (&[usize], &[f64]) = (&[4, 4], &[0.0, 1.0]);
+        let knotted = patch(&|w, grid| w.bspline_surface((3, 3), grid, None, ends, ends));
+        // Refined over the bump, which rises to 4.64 mm in the middle, and
+        // facing up.
+        let pos = knotted.mesh.positions();
+        assert!(pos.len() > 30, "{} vertices", pos.len());
+        let top = pos.iter().map(|p| p.z).fold(0.0_f32, f32::max);
+        assert!(top > 4.0 && top < 6.0, "top at {top}");
+        assert!(knotted.mesh.face_normals().iter().all(|n| n.z > 0.0));
+        let simple = |kind: &'static str| {
+            patch(&move |w, grid| {
+                let points = w.point_grid(grid);
+                w.add(&format!(
+                    "{kind}('',3,3,{points},.UNSPECIFIED.,.F.,.F.,.F.)"
+                ))
+            })
+        };
+        assert_eq!(simple("BEZIER_SURFACE").mesh, knotted.mesh);
+        assert_eq!(simple("QUASI_UNIFORM_SURFACE").mesh, knotted.mesh);
+        // And as a complex instance, where the kind is an empty record.
+        let complex = patch(&|w, grid| {
+            let points = w.point_grid(grid);
+            w.add(&format!(
+                "(BEZIER_SURFACE()BOUNDED_SURFACE()\
+                 B_SPLINE_SURFACE(3,3,{points},.UNSPECIFIED.,.F.,.F.,.F.)\
+                 GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM('')SURFACE())"
+            ))
+        });
+        assert_eq!(complex.mesh, knotted.mesh);
     }
 }

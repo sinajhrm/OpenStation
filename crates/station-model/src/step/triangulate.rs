@@ -26,6 +26,12 @@ pub struct Triangulation {
     pub dropped_holes: usize,
 }
 
+// ASSUMPTION (STEP splines): OpenStation's number, not a value from a
+// standard.
+/// The sine of the turn below which a ring vertex counts as straight
+/// through: rounding, not a corner.
+const STRAIGHT: f64 = 1e-9;
+
 fn cross(a: DVec2, b: DVec2, c: DVec2) -> f64 {
     (b - a).perp_dot(c - a)
 }
@@ -171,7 +177,11 @@ fn clip(points: &[DVec2], ring: &[usize], out: &mut Triangulation) {
         // no area: drop it. A straight-through collinear vertex is kept —
         // it is a real boundary sample a neighbouring face shares.
         let spike = pa == pb || pb == pc || (turn == 0.0 && (pb - pa).dot(pc - pb) < 0.0);
-        let mut ear = turn > 0.0;
+        // A corner is one that turns by more than rounding. A sample that
+        // is straight through but for rounding — on a line of constant
+        // parameter of a spline surface, where a search placed it — is no
+        // ear: cut off, it would leave a sliver and a chord past it.
+        let mut ear = turn > STRAIGHT * (pb - pa).length() * (pc - pb).length();
         if ear {
             let mut k = next[c];
             while k != a {
@@ -371,6 +381,32 @@ mod tests {
         assert_eq!(t.forced, 0);
         let hole_area = 20.0 * 12.0 * 100.0 * (std::f64::consts::TAU / 24.0).sin();
         assert!((area(&pts, &t) - (100000.0 - hole_area)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn samples_straight_but_for_rounding_are_not_cut_off_as_slivers() {
+        // A 1 × 1 square with 40 samples along its lower and upper sides.
+        // On the lower side every other sample sits a rounding error
+        // above the line, as a search for its parameters leaves it — so
+        // each is a "corner" that turns the right way by nothing at all.
+        let n = 40_u32;
+        let x = |k: u32| f64::from(k) / f64::from(n);
+        let wobble = |k: u32| if k % 2 == 1 { 4.0e-17 } else { 0.0 };
+        let mut pts: Vec<DVec2> = (0..=n).map(|k| DVec2::new(x(k), wobble(k))).collect();
+        pts.extend((0..=n).rev().map(|k| DVec2::new(x(k), 1.0)));
+        let ring: Vec<usize> = (0..pts.len()).collect();
+        for ring in [ring.clone(), ring.iter().rev().copied().collect()] {
+            let t = triangulate(&pts, &ring, &[]);
+            assert_eq!(t.forced, 0);
+            assert_eq!(t.triangles.len(), pts.len() - 2);
+            assert!((area(&pts, &t) - 1.0).abs() < 1e-12);
+            // No triangle has all three corners on one side: each spans
+            // the square, so none is a sliver along a side.
+            for tri in &t.triangles {
+                let low = tri.iter().filter(|&&i| pts[i].y < 0.5).count();
+                assert!(low == 1 || low == 2, "a sliver along a side: {tri:?}");
+            }
+        }
     }
 
     #[test]

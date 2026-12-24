@@ -706,7 +706,7 @@ pub(crate) struct D2 {
 
 /// A B-spline surface, rational when it has weights. Control point
 /// `(i, j)` — `i` along u — is entry `i * nv + j`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NurbsSurface {
     ku: Knots,
     kv: Knots,
@@ -818,10 +818,6 @@ impl NurbsSurface {
     }
 
     /// The knot vectors in u and v.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
-    )]
     pub(crate) fn knots(&self) -> (&Knots, &Knots) {
         (&self.ku, &self.kv)
     }
@@ -835,20 +831,12 @@ impl NurbsSurface {
     /// Whether the surface closes on itself in u, in v — found by
     /// evaluating its boundary curves, never from a file's flags. The
     /// period of a closed direction is the length of its range.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
-    )]
     pub(crate) fn closed(&self) -> (bool, bool) {
         self.closed
     }
 
     /// For each boundary (u = start, u = end, v = start, v = end): the
     /// point the whole boundary curve collapses to, when it does.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
-    )]
     pub(crate) fn poles(&self) -> [Option<DVec3>; 4] {
         self.poles
     }
@@ -932,8 +920,10 @@ impl NurbsSurface {
     }
 
     /// `uv` with each closed direction wrapped into its range and each
-    /// open one clamped.
-    fn place(&self, uv: DVec2) -> DVec2 {
+    /// open one clamped: the parameters [`NurbsSurface::eval`] and
+    /// [`NurbsSurface::d2`] take for a point given outside the range, one
+    /// or more turns round a closed direction.
+    pub(crate) fn place(&self, uv: DVec2) -> DVec2 {
         DVec2::new(
             place(&self.ku, self.closed.0, uv.x),
             place(&self.kv, self.closed.1, uv.y),
@@ -967,10 +957,6 @@ impl NurbsSurface {
     /// gives up. With a poor hint the answer can be a local minimum: a
     /// caller that expects `q` on the surface checks the distance and
     /// asks again without the hint.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
-    )]
     pub(crate) fn invert(&self, q: DVec3, hint: Option<DVec2>) -> (DVec2, f64) {
         let mut uv = match hint {
             Some(h) => self.place(h),
@@ -1132,10 +1118,6 @@ impl NurbsSurface {
     /// The same surface with u and v exchanged: `T(a, b) = S(b, a)`. Its
     /// normal ∂u × ∂v points the other way, so a face that stores the
     /// transposed surface flips its sense.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first called by the spline faces (M2-c3)")
-    )]
     pub(crate) fn transposed(&self) -> Self {
         let (nu, nv) = (self.ku.n, self.kv.n);
         Self {
