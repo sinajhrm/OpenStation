@@ -63,9 +63,10 @@ use program_ir::ir::{
 };
 
 use crate::exec::{
-    Engine, ExecMark, ExecOptions, Flow, Frame, IoEvent, RunError, RunReport, Step, TrajSample,
-    WriteBack, fatal, flushes_first, is_compound_head, raise,
+    Engine, ExecMark, ExecOptions, Flow, Frame, IoEvent, RecordAt, RunError, RunReport, Step,
+    TrajSample, WriteBack, fatal, flushes_first, is_compound_head, raise,
 };
+use crate::execlog::{ExecLog, LogKind};
 use crate::faults::Fault;
 use crate::rapid_sys;
 use crate::value::Value;
@@ -213,8 +214,15 @@ impl Engine {
                 routine.span,
             ));
         }
-        self.log
-            .push(format!("program started: {}", routine.name.display));
+        self.at = RecordAt {
+            routine: u32::try_from(entry).ok(),
+            span: routine.span,
+            t: None,
+        };
+        self.record(
+            LogKind::Start,
+            format!("program started: {}", routine.name.display),
+        );
         // The motion settings are at their defaults when "starting program
         // execution from the beginning" (3HAC050917-001 rev AC, AccSet
         // p. 28; the same list for SingArea, p. 734).
@@ -312,6 +320,9 @@ impl Engine {
         // so a function call does not allocate one each time.
         let mut stack = self.spare_stacks.pop().unwrap_or_default();
         stack.push(first);
+        // The function's instructions name themselves in the log; what
+        // the calling instruction writes after it returns is its own.
+        let context = self.at;
         let ran = loop {
             match self.step_once(&module, &mut stack) {
                 Ok(Progress::Finished { value, params }) => break Ok((value, params)),
@@ -319,6 +330,7 @@ impl Engine {
                 Err(flow) => break Err(flow),
             }
         };
+        self.at = context;
         stack.clear();
         self.spare_stacks.push(stack);
         let (value, final_params) = ran?;
@@ -403,6 +415,13 @@ impl Engine {
             return Err(fatal("call to a routine that does not exist", module.span));
         };
         let body = body_of(routine, act.in_handler);
+        // What this step writes into the log belongs to this instruction
+        // (to the routine, past the end of its body).
+        self.at = RecordAt {
+            routine: u32::try_from(act.frame.routine).ok(),
+            span: body.instrs.get(act.pc).map_or(routine.span, |i| i.span),
+            t: None,
+        };
 
         let result: Result<Step, Flow> = 'run: {
             if let Some(flow) = act.carried.take() {
@@ -437,6 +456,12 @@ impl Engine {
                     act.flushed = true;
                     return Ok(Progress::Flushed);
                 }
+            }
+            // Every instruction that runs is a statement of the execution
+            // log, at the clock it starts at, except the jumps the
+            // compiler made of the control statements.
+            if !matches!(instr.kind, InstrKind::Jump { .. }) {
+                self.record_exec();
             }
             let result = self.exec_instr(module, instr, &mut act.frame, act.depth);
             // The retried instruction completed: execution moves past
@@ -637,12 +662,15 @@ impl Engine {
                 act.errno = raised;
                 // ERRNO holds the most recent error number (kernel §7.1).
                 self.errno = raised;
-                self.log.push(format!(
-                    "error {} handled in {} (t={:.3} s)",
-                    raised.map_or_else(|| "(no number)".to_owned(), rapid_sys::error_label),
-                    routine.name.display,
-                    self.clock
-                ));
+                self.record(
+                    LogKind::Error,
+                    format!(
+                        "error {} handled in {} (t={:.3} s)",
+                        raised.map_or_else(|| "(no number)".to_owned(), rapid_sys::error_label),
+                        routine.name.display,
+                        self.clock
+                    ),
+                );
                 act.failed_pc = act.pc;
                 act.in_handler = true;
                 act.pc = 0;
@@ -836,19 +864,23 @@ impl Machine {
 
     /// The run is over: the last lines of the log.
     fn finish(&mut self, error: Option<RunError>) {
+        // These records belong to the instruction that ran last (where the
+        // program ended), the error's to where it points.
         let queued = self.core.queued_moves();
         if queued > 0 {
-            self.core.log.push(format!(
-                "note: {queued} queued move(s) were not executed because the run ended first"
-            ));
+            self.core.record(
+                LogKind::Note,
+                format!(
+                    "note: {queued} queued move(s) were not executed because the run ended first"
+                ),
+            );
         }
         if let Some(e) = &error {
-            self.core.log.push(format!("error: {}", e.message));
+            self.core
+                .record_at_span(LogKind::Error, e.span, format!("error: {}", e.message));
         } else {
-            self.core.log.push(format!(
-                "program ended: cycle time {:.3} s",
-                self.core.clock
-            ));
+            let text = format!("program ended: cycle time {:.3} s", self.core.clock);
+            self.core.record(LogKind::End, text);
         }
         self.state = MachineState::Ended { error };
     }
@@ -860,6 +892,7 @@ impl Machine {
     pub fn report(&self) -> RunReport {
         RunReport {
             log: self.core.log.clone(),
+            exec_log: self.core.exec_log.clone(),
             io_trace: self.core.io_trace.clone(),
             cycle_time_s: self.core.clock,
             final_joints: self.core.joints,
@@ -879,6 +912,7 @@ impl Machine {
         let error = self.error().cloned();
         RunReport {
             log: self.core.log,
+            exec_log: self.core.exec_log,
             io_trace: self.core.io_trace,
             cycle_time_s: self.core.clock,
             final_joints: self.core.joints,
@@ -903,6 +937,13 @@ impl Machine {
     #[must_use]
     pub fn log(&self) -> &[String] {
         &self.core.log
+    }
+
+    /// The execution log so far: every executed statement and every event
+    /// with its virtual time ([`crate::execlog`]).
+    #[must_use]
+    pub fn exec_log(&self) -> &ExecLog {
+        &self.core.exec_log
     }
 
     /// The I/O events so far, in order.

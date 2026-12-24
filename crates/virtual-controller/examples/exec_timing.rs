@@ -17,7 +17,9 @@
 //! ```
 //!
 //! (A real line; its times are from a computer that was busy with other
-//! builds.) `virtual_per_wall` is the virtual time of the run over the median
+//! builds. Lines now end with `log_records=` and `log_record_bytes=`: the
+//! execution log's records and their own bytes, without the texts of the
+//! event records.) `virtual_per_wall` is the virtual time of the run over the median
 //! wall time; a program without motion or waits has none. The `logic-loop`
 //! program runs `--passes` passes (default 100000, eight instructions
 //! each), so its line shows the cost of one interpreted instruction
@@ -39,6 +41,7 @@ use std::time::Instant;
 use kine::model::RobotModel;
 use program_ir::ir::ModuleIr;
 use virtual_controller::exec::{ExecOptions, execute};
+use virtual_controller::execlog::LogRecord;
 
 /// Runs thrown away before timing.
 const WARM_UP: usize = 3;
@@ -111,9 +114,13 @@ fn time_program(
     } else {
         format!("ns_per_instruction={:.1}", s.median * 1e6 / instructions)
     };
+    // The execution log's size: records and the bytes of the records
+    // themselves (texts of event records come on top).
+    let records = report.exec_log.len();
+    let record_bytes = records * std::mem::size_of::<LogRecord>();
     println!(
         "exec_timing: program={name} runs={runs} median={:.3}ms min={:.3}ms max={:.3}ms \
-         instructions={} {extra}{failed}",
+         instructions={} {extra}{failed} log_records={records} log_record_bytes={record_bytes}",
         s.median, s.min, s.max, report.instructions
     );
 }

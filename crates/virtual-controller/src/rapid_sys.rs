@@ -23,6 +23,7 @@ use program_ir::ir::{ArgIr, ExprIr, Span};
 use crate::exec::{
     Engine, Flow, Frame, OptValue, fatal, fmt_num, fmt_value, split_call_args, unknown_option,
 };
+use crate::execlog::LogKind;
 use crate::faults::Fault;
 use crate::value::Value;
 
@@ -453,11 +454,11 @@ impl Engine {
                     };
                     line.push_str(&tpwrite_option_text(&opt.name.identity, &v));
                 }
-                self.log.push(tpwrite_log_line(&line));
+                self.record(LogKind::Print, tpwrite_log_line(&line));
                 Ok(())
             }
             SysProc::Stop => {
-                self.log.push(STOP_LOG_LINE.to_owned());
+                self.record(LogKind::End, STOP_LOG_LINE.to_owned());
                 Err(Flow::Stop)
             }
             SysProc::ResetRetryCount => {

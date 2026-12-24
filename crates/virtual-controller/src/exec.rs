@@ -112,6 +112,7 @@ use program_ir::ir::{
 };
 use station_model::scene::Pose;
 
+use crate::execlog::{DEFAULT_MAX_EXEC_RECORDS, ExecLog, LogKind, LogRecord, micros_of};
 use crate::faults::Fault;
 use crate::machine::{Activation, Machine};
 use crate::motion_settings::{
@@ -161,6 +162,11 @@ pub struct ExecOptions {
     /// p. 624); a controller reads it from the system parameter
     /// `NoOfRetry` (0 to 1000, 3HAC050948-001 rev AD p. 156).
     pub max_retries: u32,
+    /// How many executed statements the execution log keeps
+    /// ([`RunReport::exec_log`]); past that it records only the other
+    /// events, and says so once. Counted, so the cut is the same every
+    /// run.
+    pub max_exec_records: u64,
 }
 
 /// The message of a run stopped through [`ExecOptions::stop`].
@@ -180,6 +186,7 @@ impl Default for ExecOptions {
             stop: None,
             progress_ms: None,
             max_retries: 4,
+            max_exec_records: DEFAULT_MAX_EXEC_RECORDS,
         }
     }
 }
@@ -324,8 +331,15 @@ pub struct RunError {
 /// fields are valid (partial) either way.
 #[derive(Clone, Debug, Default)]
 pub struct RunReport {
-    /// Deterministic execution log, one entry per line.
+    /// Deterministic report log, one entry per line: the events of the
+    /// run (start, moves, signals, waits, `TPWrite`, notes, errors, end).
+    /// It is the text of every record of [`exec_log`](Self::exec_log)
+    /// that is not an executed statement, in order.
     pub log: Vec<String>,
+    /// The execution log: every executed statement and every event, with
+    /// its virtual time in integer microseconds and its source range
+    /// ([`crate::execlog`]).
+    pub exec_log: ExecLog,
     /// Ordered I/O trace.
     pub io_trace: Vec<IoEvent>,
     /// Total virtual time (s).
@@ -551,6 +565,21 @@ pub(crate) enum Step {
     TryNext,
 }
 
+/// What the records of the execution log written now belong to: the
+/// instruction that runs (set by the routine loop), or the move whose
+/// records a planned chain writes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecordAt {
+    /// The routine, as an index into [`ModuleIr::routines`].
+    pub(crate) routine: Option<u32>,
+    /// The source range.
+    pub(crate) span: Span,
+    /// The virtual time (s) of the records, when it is not the
+    /// interpreter's clock: the end of the move a chain's records are
+    /// about.
+    pub(crate) t: Option<f64>,
+}
+
 /// A cartesian move waiting in the look-ahead queue (fly-by blending).
 struct QueuedMove {
     seg: Segment,
@@ -568,6 +597,8 @@ struct QueuedMove {
     /// The singularity mode this move is interpolated with
     /// ([`MotionSettings::sing_interpolation`]); a chain must share one.
     sing: SingMode,
+    /// The routine of the move instruction, for its log records.
+    routine: Option<u32>,
 }
 
 /// A joint move waiting in the joint queue (fly-by between joint moves).
@@ -583,6 +614,8 @@ struct QueuedJoint {
     /// The tool of this move (the TCP frame in the flange frame). A
     /// chain must share one: a zone is measured at its TCP.
     tframe: Pose,
+    /// The routine of the move instruction, for its log records.
+    routine: Option<u32>,
 }
 
 /// The log note for a zone between a joint move and a linear or circular
@@ -737,7 +770,13 @@ pub(crate) struct Engine {
     pub(crate) clock: f64,
     /// Most recent handled error number (RAPID `ERRNO`, kernel §7.1).
     pub(crate) errno: Option<f64>,
+    /// The report log. Written only through [`Engine::record`], which
+    /// keeps it and the execution log in step.
     pub(crate) log: Vec<String>,
+    /// The execution log ([`crate::execlog`]).
+    pub(crate) exec_log: ExecLog,
+    /// What the records written now belong to.
+    pub(crate) at: RecordAt,
     pub(crate) io_trace: Vec<IoEvent>,
     pub(crate) trajectory: Vec<TrajSample>,
     pub(crate) tcp_trace: Vec<TcpSample>,
@@ -784,6 +823,12 @@ impl Engine {
     pub(crate) fn shared(module: Arc<ModuleIr>, robot: Arc<RobotModel>, opts: ExecOptions) -> Self {
         let start_joints = opts.start_joints;
         let start_pos = fk::flange_pose(&robot, &start_joints).translation;
+        let exec_log = ExecLog::new(opts.max_exec_records);
+        let at = RecordAt {
+            routine: None,
+            span: module.span,
+            t: None,
+        };
         Self {
             module,
             robot,
@@ -794,6 +839,8 @@ impl Engine {
             clock: 0.0,
             errno: None,
             log: Vec::new(),
+            exec_log,
+            at,
             io_trace: Vec::new(),
             trajectory: vec![TrajSample {
                 t: 0.0,
@@ -825,8 +872,58 @@ impl Engine {
     fn warn_once(&mut self, note: &str) {
         if !self.warned.iter().any(|w| w == note) {
             self.warned.push(note.to_owned());
-            self.log.push(format!("note: {note}"));
+            self.record(LogKind::Note, format!("note: {note}"));
         }
+    }
+
+    /// Write one line of the report log, and the same event into the
+    /// execution log: at the interpreter's clock (or the time the record
+    /// context names), for the routine and source range of the context.
+    /// Every line of the report log goes through here.
+    pub(crate) fn record(&mut self, kind: LogKind, text: String) {
+        let RecordAt { routine, span, t } = self.at;
+        self.exec_log.push(LogRecord {
+            t_us: micros_of(t.unwrap_or(self.clock)),
+            kind,
+            routine,
+            span,
+            text: text.as_str().into(),
+        });
+        self.log.push(text);
+    }
+
+    /// [`record`](Self::record) for an event at `span`: a run's error,
+    /// which may point into another routine than the instruction that
+    /// ran last (an error that came up from a function).
+    pub(crate) fn record_at_span(&mut self, kind: LogKind, span: Span, text: String) {
+        let context = self.at;
+        let inside = |idx: Option<u32>| {
+            let routine = self.module.routines.get(usize::try_from(idx?).ok()?)?;
+            (routine.span.start <= span.start && span.end <= routine.span.end).then_some(idx)
+        };
+        let routine = inside(context.routine).unwrap_or_else(|| {
+            self.module
+                .routines
+                .iter()
+                .position(|r| r.span.start <= span.start && span.end <= r.span.end)
+                .and_then(|i| u32::try_from(i).ok())
+                .or(context.routine)
+        });
+        self.at = RecordAt {
+            routine,
+            span,
+            t: context.t,
+        };
+        self.record(kind, text);
+        self.at = context;
+    }
+
+    /// The `Exec` record of the instruction the context names, which
+    /// starts to run now.
+    pub(crate) fn record_exec(&mut self) {
+        let RecordAt { routine, span, t } = self.at;
+        self.exec_log
+            .push_exec(micros_of(t.unwrap_or(self.clock)), routine, span);
     }
 
     /// Count one instruction and check what may end the run before it:
@@ -1014,12 +1111,15 @@ impl Engine {
                         "waits on inputs are answered by the simulated cell after its \
                          response time (A30)",
                     );
-                    self.log.push(format!(
-                        "WaitSignal {name} = {}: simulated input after {} s (t={:.3} s)",
-                        fmt_num(want),
-                        fmt_num(delay),
-                        self.clock
-                    ));
+                    self.record(
+                        LogKind::Wait,
+                        format!(
+                            "WaitSignal {name} = {}: simulated input after {} s (t={:.3} s)",
+                            fmt_num(want),
+                            fmt_num(delay),
+                            self.clock
+                        ),
+                    );
                     Ok(Step::Next)
                 } else {
                     Err(fatal(
@@ -1058,8 +1158,10 @@ impl Engine {
                     joints: self.joints,
                 };
                 self.trajectory.push(sample);
-                self.log
-                    .push(format!("WaitTime {} s (t={:.3} s)", fmt_num(s), self.clock));
+                self.record(
+                    LogKind::Wait,
+                    format!("WaitTime {} s (t={:.3} s)", fmt_num(s), self.clock),
+                );
                 Ok(Step::Next)
             }
             InstrKind::RaiseError { code } => {
@@ -1085,7 +1187,7 @@ impl Engine {
             InstrKind::RetryFailed => Ok(Step::Retry),
             InstrKind::SkipFailed => Ok(Step::TryNext),
             InstrKind::ExitProgram => {
-                self.log.push("EXIT".to_owned());
+                self.record(LogKind::End, "EXIT".to_owned());
                 Err(Flow::Stop)
             }
             InstrKind::BindInterrupt { .. } => {
@@ -1822,6 +1924,7 @@ impl Engine {
                     name: target_name,
                     span,
                     tframe: tool.tframe,
+                    routine: self.at.routine,
                 });
                 // A stop point plays the queue. A fly-by point waits for
                 // the next instruction: only another joint move can be
@@ -1919,6 +2022,7 @@ impl Engine {
                     end_tcp: to_tcp,
                     tcp_to_flange,
                     sing,
+                    routine: self.at.routine,
                 });
                 if zone.fine || zero_len || self.pending.len() >= Self::LOOKAHEAD {
                     self.flush_motion()?;
@@ -2113,6 +2217,7 @@ impl Engine {
             self.joints = last.leg.to;
         }
         self.clock += chain.duration;
+        let context = self.at;
         let mut prev_t = 0.0;
         for (i, q) in moves.iter().enumerate() {
             let end_t = chain
@@ -2120,6 +2225,12 @@ impl Engine {
                 .get(i)
                 .copied()
                 .unwrap_or(chain.duration);
+            // The move's records: when it ends, at its instruction.
+            self.at = RecordAt {
+                routine: q.routine,
+                span: q.span,
+                t: Some(start + end_t),
+            };
             let mark = ExecMark {
                 t_start: start + prev_t,
                 t_end: start + end_t,
@@ -2145,9 +2256,10 @@ impl Engine {
             } else if zoned {
                 line.push_str(", zone run as a stop point");
             }
-            self.log.push(line);
+            self.record(LogKind::Move, line);
             prev_t = end_t;
         }
+        self.at = context;
         Ok(())
     }
 
@@ -2188,9 +2300,17 @@ impl Engine {
             self.joints = last.joints;
         }
         self.clock += plan.duration;
+        let context = self.at;
         let mut prev_t = 0.0;
         for (i, q) in moves.iter().enumerate() {
             let end_t = plan.seg_end_times.get(i).copied().unwrap_or(plan.duration);
+            // The move's records (its line and its notes): when it ends,
+            // at its instruction.
+            self.at = RecordAt {
+                routine: q.routine,
+                span: q.instr_span,
+                t: Some(start + end_t),
+            };
             let mark = ExecMark {
                 t_start: start + prev_t,
                 t_end: start + end_t,
@@ -2224,17 +2344,20 @@ impl Engine {
             {
                 line.push_str(&format!(", held back by joint speed +{delay:.2} s"));
             }
-            self.log.push(line);
+            self.record(LogKind::Move, line);
             if let Some(c) = plan.closest.get(i) {
                 self.report_closest(q, c, &plan.samples, start);
             }
             if let Some(flags) = &q.flags {
                 if flags.collinear {
-                    self.log.push(format!(
-                        "note: MoveC {}: collinear points — executed as a linear \
-                         movement (3HAC050917-001 §1.145)",
-                        q.name
-                    ));
+                    self.record(
+                        LogKind::Note,
+                        format!(
+                            "note: MoveC {}: collinear points — executed as a linear \
+                             movement (3HAC050917-001 §1.145)",
+                            q.name
+                        ),
+                    );
                 } else {
                     if flags.sweep.to_degrees() > 240.0 {
                         self.warn_once(
@@ -2253,6 +2376,7 @@ impl Engine {
             }
             prev_t = end_t;
         }
+        self.at = context;
         Ok(())
     }
 
@@ -2285,12 +2409,15 @@ impl Engine {
             // The posture at the minimum's time words the note.
             let joints = path::joints_at(samples, local_t);
             let what = singularity_text(&self.robot, kind, distance, joints.as_ref());
-            self.log.push(format!(
-                "note: {} {}: {what} at t={:.3} s",
-                q.label,
-                q.name,
-                start + local_t
-            ));
+            self.record(
+                LogKind::Note,
+                format!(
+                    "note: {} {}: {what} at t={:.3} s",
+                    q.label,
+                    q.name,
+                    start + local_t
+                ),
+            );
         }
         self.closest.push(entry);
     }
@@ -2356,11 +2483,10 @@ impl Engine {
             value: v,
             simulated: false,
         });
-        self.log.push(format!(
-            "Set {name} := {} (t={:.3} s)",
-            fmt_num(v),
-            self.clock
-        ));
+        self.record(
+            LogKind::Io,
+            format!("Set {name} := {} (t={:.3} s)", fmt_num(v), self.clock),
+        );
     }
 
     // ---- Places ----------------------------------------------------------
@@ -3220,13 +3346,40 @@ mod tests {
     fn execute(module: &ModuleIr, robot: &RobotModel, opts: &ExecOptions) -> RunReport {
         let report = super::execute(module, robot, opts);
         golden::check_unit_run(&report);
+        assert_log_is_the_event_records(&report);
         // A stop flag is another thread's to set: when the run ends is
         // then not the program's doing, and it is not repeated.
         if opts.stop.is_none() {
             let stepped = run_in_frames(module, robot, opts);
             golden::assert_same_report(&stepped, &report, "in steps of 16 667 µs");
+            assert_eq!(
+                stepped.exec_log.canonical_text(module, None),
+                report.exec_log.canonical_text(module, None),
+                "the execution log in steps of 16 667 µs"
+            );
         }
         report
+    }
+
+    /// The report log is the text of the execution log's records that are
+    /// not executed statements, in order; and the records' times never go
+    /// back.
+    #[track_caller]
+    fn assert_log_is_the_event_records(report: &RunReport) {
+        let events: Vec<&str> = report
+            .exec_log
+            .records()
+            .iter()
+            .filter(|r| r.kind != LogKind::Exec)
+            .map(|r| &*r.text)
+            .collect();
+        assert_eq!(events, report.log, "the report log and the execution log");
+        let times: Vec<u64> = report.exec_log.records().iter().map(|r| r.t_us).collect();
+        assert!(
+            times.is_sorted(),
+            "record times go back: {:#?}",
+            report.exec_log.records()
+        );
     }
 
     /// Run a program with the observer's time advanced in steps of 16 667

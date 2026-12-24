@@ -40,8 +40,16 @@
 //! steps. [`exec::execute`] runs a machine to the end, with the reports
 //! it gave before (golden files in `tests/golden` pin them). The services
 //! on top of it (stop and resume, steps, moving the program pointer, the
-//! motion pointer, speed override, variable watch, the full execution
-//! log) are not built yet: the machine today only advances.
+//! motion pointer, speed override, variable watch) are not built yet: the
+//! machine today only advances.
+//!
+//! Execution log (M4-c3): every run also writes an [`execlog::ExecLog`]
+//! ([`exec::RunReport::exec_log`]): one record per executed statement and
+//! one per event of the report log, each with its virtual time in integer
+//! microseconds, its routine and its source range. Its canonical text
+//! (`Module:line:col` through an [`execlog::SourceMap`]) is the same bytes
+//! for the same program and options, however the run's time was cut. The
+//! report log ([`exec::RunReport::log`]) is unchanged.
 //!
 //! Error model (M4-a1): runtime faults the RAPID errnum table names raise
 //! their `ERR_*` error for the error handlers ([`faults::Fault`] is the
@@ -52,6 +60,7 @@
 //! (4 by default) before `ERR_EXCRTYMAX`.
 
 pub mod exec;
+pub mod execlog;
 pub mod faults;
 pub mod inspect;
 pub mod machine;
