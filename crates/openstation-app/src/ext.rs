@@ -6,7 +6,14 @@
 //!   into OpenStation's own folder; finding the Python an extension runs
 //!   with; building an extension's environment from its inline block;
 //! - [`source`]: reading an extension's declaration (the PEP 723 block and
-//!   its `[tool.openstation]` table) without running any of its code.
+//!   its `[tool.openstation]` table) without running any of its code;
+//! - the extension's process and its protocol (M8-4a2-1): [`conn`] (the
+//!   process, its streams, the framing of messages, its log), [`registry`]
+//!   (what extensions contribute, checked), [`drive`] (one run: the
+//!   request, the extension's calls served by their command's kind,
+//!   Cancel), [`reads`] (what an extension reads of the station) and
+//!   [`host`] (the extensions of this process: start on first use, one run
+//!   at a time, crashes, the window's bridge).
 //!
 //! The rule of the network (decision D7): only Install, Update, or the
 //! user's approval of an extension's libraries go online, each started by
@@ -22,6 +29,15 @@
 
 pub mod runtime;
 pub mod source;
+// The extension's process, protocol and run loop (M8-4a2-1).
+pub mod conn;
+pub mod drive;
+pub mod host;
+pub mod reads;
+pub mod registry;
+
+pub use drive::{Allow, ExtUi, NoWindow, Request, RunReply, Station, allow};
+pub use host::ExtHost;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -180,6 +196,15 @@ pub enum ExtError {
     Source(String),
     /// Stopped by the user.
     Cancelled,
+    /// The extension's process ended during a run or its start (the
+    /// sentence, with the end of its error stream: the traceback).
+    Crashed(String),
+    /// The extension answered with an error (its message and traceback).
+    Failed(String),
+    /// The extension is running another request, or stopped after crashes.
+    Busy(String),
+    /// The extension broke the protocol (a sentence).
+    Protocol(String),
 }
 
 impl std::fmt::Display for ExtError {
@@ -189,7 +214,11 @@ impl std::fmt::Display for ExtError {
             | Self::Unsupported(s)
             | Self::Download(s)
             | Self::Io(s)
-            | Self::Source(s) => f.write_str(s),
+            | Self::Source(s)
+            | Self::Crashed(s)
+            | Self::Failed(s)
+            | Self::Busy(s)
+            | Self::Protocol(s) => f.write_str(s),
             Self::Hash { file, want, got } => write!(
                 f,
                 "{file} is not the file OpenStation pins (SHA-256 {got}, expected {want}): \

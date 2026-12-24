@@ -3317,6 +3317,9 @@ work_texts! {
     ExtPhaseUnpack => "Unpacking uv",
     ExtPhasePython => "Installing Python",
     ExtPhaseRuff => "Installing ruff",
+    // Runs of Python extensions in the window (M8-4a2-1): the task in the
+    // status bar (the command's name only).
+    ExtRunTask => "Extension: {}",
     // Diagnostics and the log (REL-a1): the File menu's help entries, the
     // save dialog and Preferences' log row.
     MenuSaveDiagnostics => "Save diagnostics…",

@@ -127,6 +127,9 @@ const SITES: &[(&str, &str, &str)] = &[
         "process::Command",
         "Spawn",
     ),
+    // The application: an extension's Python process (M8-4a2-1), a local
+    // program that opens no connection itself, started in one function.
+    ("openstation-app/src/ext/conn.rs", "Command::new", "Spawn"),
     // The application: Help, Open the log folder (the system's file
     // manager; `log.folder` in the window).
     ("openstation-app/src/diag.rs", "process::Command", "Spawn"),

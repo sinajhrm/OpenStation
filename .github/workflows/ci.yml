@@ -70,6 +70,29 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers
 
+      # M8-4a2-1: the tests of Python extensions (tests/ext_runtime.rs,
+      # tests/ext_offline.rs, and one window test) need a Python 3.10 or newer
+      # and fail without one. The runner images come with a Python; this step
+      # names it for the tests (OPENSTATION_PYTHON) and fails when there is
+      # none. No action is added for it (lead note L21), and
+      # OPENSTATION_TEST_SKIP_PYTHON is never set here.
+      - name: Python for the extension tests
+        shell: bash
+        run: |
+          exe=""
+          for p in python3 python; do
+            if command -v "$p" >/dev/null 2>&1; then
+              exe=$("$p" -c 'import sys; assert sys.version_info >= (3, 10), sys.version; print(sys.executable)' 2>/dev/null) && [ -n "$exe" ] && break
+              exe=""
+            fi
+          done
+          if [ -z "$exe" ]; then
+            echo "no Python 3.10 or newer on this runner: the extension tests need one"
+            exit 1
+          fi
+          echo "OPENSTATION_PYTHON=$exe" >> "$GITHUB_ENV"
+          "$exe" --version
+
       - name: Test
         # --no-fail-fast: one run shows every failing test, not only the
         # first failing crate's.

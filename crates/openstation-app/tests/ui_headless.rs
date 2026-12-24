@@ -4670,3 +4670,118 @@ fn keeping_a_key_runs_off_the_window_thread_for_every_source() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An extension run in the window (M8-4a2-1), with the demo station and with
+/// a backup open: `ext.run` goes to the background (the window's frames go
+/// on while the extension works), the extension's edit reaches the live
+/// station through the window's thread as one undo step, the Command line
+/// shows the extension's answer, and Cancel in the status bar ends a hang.
+/// Needs a Python as `tests/ext_runtime.rs` does (`OPENSTATION_PYTHON`, else
+/// `python` on PATH; `OPENSTATION_TEST_SKIP_PYTHON=1` skips it and says so).
+#[test]
+fn an_extension_runs_in_the_background_on_the_live_station_for_every_source() {
+    use std::time::{Duration, Instant};
+    let resolved = |program: &str| -> Option<PathBuf> {
+        let out = std::process::Command::new(program)
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .ok()?;
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        (out.status.success() && p.is_file()).then_some(p)
+    };
+    let python = std::env::var_os("OPENSTATION_PYTHON")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| resolved("python"))
+        .or_else(|| resolved("python3"));
+    let Some(python) = python else {
+        assert!(
+            std::env::var("OPENSTATION_TEST_SKIP_PYTHON").as_deref() == Ok("1"),
+            "this test needs Python 3.10 or newer: set OPENSTATION_PYTHON, or put python on PATH \
+             (OPENSTATION_TEST_SKIP_PYTHON=1 skips it)"
+        );
+        return;
+    };
+    let dir = scratch("ext-window");
+    let paths = openstation_app::ext::ExtPaths::temp(&dir);
+    std::fs::create_dir_all(&paths.extensions).unwrap();
+    std::fs::write(
+        paths.extensions.join("demo.py"),
+        "# /// script\n# dependencies = []\n# [tool.openstation]\n# access = \"edit\"\n# ///\n\
+         import time\nfrom openstation import command, station\n\n\
+         @command\ndef flip():\n    \"\"\"Flip every target.\"\"\"\n    \
+         station.run('target.flip targets=@all')\n    return 'flipped by the extension'\n\n\
+         @command(edits=False)\ndef hang():\n    \"\"\"Never end.\"\"\"\n    while True:\n        \
+         time.sleep(0.05)\n",
+    )
+    .unwrap();
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let what = if with_backup { "backup" } else { "station" };
+        let mut h = Headless::new(Startup::default());
+        h.use_ext_sandbox(openstation_app::ext::Sandbox {
+            paths: paths.clone(),
+            env: std::collections::BTreeMap::from([(
+                "OPENSTATION_PYTHON".to_owned(),
+                python.display().to_string(),
+            )]),
+        });
+        h.frames(3);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            h.frames(2);
+            assert!(h.app.automation.state.cell.is_some(), "{what}");
+        }
+        h.run("dev.enable on=true").unwrap();
+        let undo = h.app.automation.state.journal.undo_len();
+        // WHEN the run is typed, THEN it is a background task at once ...
+        h.type_line_without_waiting("ext.run line=x.demo.flip");
+        assert!(
+            h.task_running("Extension: ext.run"),
+            "{what}: {}",
+            h.status()
+        );
+        // ... AND its edit reaches the live station, one undo step, its
+        // answer shown.
+        assert!(h.settle(), "{what}: the run never ended");
+        assert_eq!(h.status(), "flipped by the extension", "{what}");
+        assert_eq!(
+            h.app.automation.state.journal.undo_len(),
+            undo + 1,
+            "{what}"
+        );
+        assert!(
+            h.console_lines()
+                .iter()
+                .any(|l| l.contains("flipped by the extension")),
+            "{what}: {:?}",
+            h.console_lines()
+        );
+        // WHEN a hang is cancelled in the status bar, THEN the run ends
+        // within four seconds and the station is as it was.
+        let undo = h.app.automation.state.journal.undo_len();
+        h.type_line_without_waiting("ext.run line=x.demo.hang");
+        h.frames(3);
+        assert!(
+            h.click_text(openstation_app::i18n::tw(
+                openstation_app::i18n::WorkText::TaskCancel
+            )),
+            "{what}"
+        );
+        let pressed = Instant::now();
+        assert!(h.settle(), "{what}: the cancelled run never ended");
+        assert!(
+            pressed.elapsed() < Duration::from_secs(4),
+            "{what}: {:?}",
+            pressed.elapsed()
+        );
+        assert_eq!(h.status(), openstation_app::api::RUN_CANCELLED, "{what}");
+        assert_eq!(h.app.automation.state.journal.undo_len(), undo, "{what}");
+        if let Some(host) = h.app.automation.ext.take() {
+            host.stop_all();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

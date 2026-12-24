@@ -54,9 +54,13 @@ log = "0.4"
 # clipboard feature brings BSL-1.0 crates, which conventions.md does not
 # allow. Package REL-b1a adds Win32_System_Console: the optimized program
 # has no console window and attaches to the terminal that started it
-# (`osconsole`: AttachConsole, GetStdHandle).
+# (`osconsole`: AttachConsole, GetStdHandle). Package M8-4a2-1 adds
+# Win32_Security, Win32_System_JobObjects and Win32_System_Threading: one job
+# object per program OpenStation starts (`procjob`: CreateJobObjectW,
+# SetInformationJobObject, AssignProcessToJobObject, TerminateJobObject,
+# IsProcessInJob).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # OpenStation's own fuzz engine (dev-only workspace crate, std only; decision

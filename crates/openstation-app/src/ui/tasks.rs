@@ -200,6 +200,9 @@ fn in_background(name: &str) -> bool {
         // RAPID: a copy of the backup would not carry the change back.
         && !name.starts_with("collision.")
         && !name.starts_with("io.")
+        // Extension runs go to the background their own way (M8-4a2-1): the
+        // extension edits the live station through the window's thread.
+        && !name.starts_with("ext.")
 }
 impl OpenStationApp {
     /// Start work on another thread. `work` gets the progress to report
@@ -232,6 +235,8 @@ impl OpenStationApp {
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        // What a running extension asks of the station (M8-4a2-1).
+        self.serve_ext_bridge();
         let (done, running): (Vec<Task>, Vec<Task>) = std::mem::take(&mut self.tasks.list)
             .into_iter()
             .partition(|t| t.handle.is_finished());

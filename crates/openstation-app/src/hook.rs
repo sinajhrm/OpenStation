@@ -113,6 +113,11 @@ pub struct AppAutomation {
     /// for its Export tab and status bar. Nothing takes it without a
     /// window.
     pub last_backup_export: Option<(u64, crate::imported::ExportOutcome)>,
+    /// The Python extensions of this process ([`crate::ext::ExtHost`]):
+    /// made when the Developer section is on and an extension command first
+    /// needs it (or at the start of a run without a window). Shared by
+    /// every copy of the station made from this one.
+    pub ext: Option<std::sync::Arc<crate::ext::ExtHost>>,
 }
 
 /// The viewport's playback of the last run: the same for a station's run
@@ -164,6 +169,7 @@ impl AppAutomation {
             source: crate::source::Place::Off,
             hooks: crate::hooks::HookSet::in_memory(),
             last_backup_export: None,
+            ext: None,
         }
     }
 
@@ -210,6 +216,9 @@ impl AppAutomation {
     /// - `hooks`: none, in memory: nothing tried on a copy fires a hook
     ///   (subagents, try-on-copy, `hook.test` and extension runs alike).
     /// - `last_backup_export`: none: nothing tried on a copy writes a file.
+    /// - `ext`: the same extensions (the `Arc` is shared), so a run tried on
+    ///   a copy reaches the same extension processes; what an extension
+    ///   changes there is the copy's.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -229,6 +238,7 @@ impl AppAutomation {
             source: crate::source::Place::Off,
             hooks: crate::hooks::HookSet::in_memory(),
             last_backup_export: None,
+            ext: self.ext.clone(),
         }
     }
 

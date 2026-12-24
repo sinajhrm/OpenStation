@@ -232,6 +232,16 @@ impl OpenStationApp {
                 Ok(Some(o)) => Ok(o),
                 Err(e) => Err(e),
             },
+            // Runs of Python extensions work in the background (M8-4a2-1):
+            // the branch writes the call's log lines itself.
+            _ if api::ext_runs_in_background(call) => match self.ext_call_in_window(call) {
+                Ok(None) => {
+                    in_background = true;
+                    Ok(Outcome::say(self.status.clone()))
+                }
+                Ok(Some(o)) => Ok(o),
+                Err(e) => Err(e),
+            },
             // (A run at a speed override of its own, or one that writes its
             // files, goes through the engine: the window's Simulate runs at
             // 100 % and writes none.)

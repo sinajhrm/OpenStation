@@ -46,6 +46,8 @@ mod displayview;
 mod dock;
 mod edges;
 mod ext;
+// Runs of Python extensions in the background (M8-4a2-1).
+mod extrun;
 mod guard;
 mod handles;
 // The user's hooks in the window: the moments the window fires, and

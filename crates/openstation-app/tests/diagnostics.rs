@@ -332,7 +332,8 @@ fn a_word_typed_where_a_name_belongs_is_in_no_log_line_and_no_bundle() {
 /// keeps a fixed sentence in its place, and a command that would run in
 /// the background on a backup is refused at once (no task is named after
 /// what was typed). The window's own paths (a collision check planned on
-/// the window's thread, Python's install asked first) write the engine's
+/// the window's thread, Python's install asked first, an extension run in
+/// the background) write the engine's
 /// log lines, and give the engine's refusals first.
 #[test]
 fn the_window_logs_its_own_paths_and_keeps_typed_words_out_for_every_source() {
@@ -510,6 +511,47 @@ fn the_window_logs_its_own_paths_and_keeps_typed_words_out_for_every_source() {
                 since.join("\n")
             );
         }
+
+        // WHEN an extension run is typed (the window runs `ext.run` in the
+        // background, M8-4a2-1), THEN the engine's refusal of a misspelt
+        // argument first, and for a call the window refuses at its plan (the
+        // Developer section is off) the engine's lines, once each, the
+        // reason in the details; no task is started for either.
+        let start = mark("extension");
+        h.type_line_without_waiting("ext.run lin=x.demo.hello");
+        assert_eq!(
+            h.status(),
+            "ext.run has no argument lin= (it takes line)",
+            "{what}"
+        );
+        h.frames(2);
+        h.type_line_without_waiting("ext.run line=x.demo.hello");
+        assert_eq!(h.status(), api::DEV_OFF_RUN, "{what}");
+        h.frames(2);
+        let since = lines_since(&start);
+        let detail = format!(
+            "WARN  api.detail: ext.run line=x.demo.hello failed: {}",
+            api::DEV_OFF_RUN
+        );
+        for want in [
+            "DEBUG api: ext.run (?)",
+            "WARN  api: ext.run (?) failed",
+            "DEBUG api: ext.run (line)",
+            "WARN  api: ext.run (line) failed",
+            detail.as_str(),
+        ] {
+            assert_eq!(
+                count_ending(&since, want),
+                1,
+                "{what}: {want:?} once in\n{}",
+                since.join("\n")
+            );
+        }
+        assert!(
+            !since.iter().any(|l| l.contains(" task: ")),
+            "{what}: a task was started:\n{}",
+            since.join("\n")
+        );
 
         // WHEN a key is kept, forgotten with its provider, and refused by
         // the store at its end (the window asks the key store in the

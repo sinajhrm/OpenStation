@@ -2741,6 +2741,71 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::extcmds::mode,
     },
+    // ---- The extensions' processes and runs (M8-4a2-1; only with the
+    // Developer section on). `ext.run` and `ext.reload` start Python
+    // processes: the window runs them in the background.
+    Spec {
+        name: "ext.list",
+        summary: "The Python extensions in the extensions folder: state, access, commands, and the files that do not load",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::extcmds::list,
+    },
+    Spec {
+        name: "ext.enable",
+        summary: "Switch a Python extension on (it starts when one of its commands runs)",
+        params: &[req("name", Kind::Text, "the extension (ext.list)")],
+        edits: false,
+        // A preference, kept with the settings.
+        kind: CmdKind::Setting,
+        run: super::extcmds::enable,
+    },
+    Spec {
+        name: "ext.disable",
+        summary: "Switch a Python extension off: its process ends and its commands go",
+        params: &[req("name", Kind::Text, "the extension (ext.list)")],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::extcmds::disable,
+    },
+    Spec {
+        name: "ext.reload",
+        summary: "Start Python extensions again (their files read anew, their crash count cleared)",
+        params: &[opt(
+            "name",
+            Kind::Text,
+            "the extension, several with commas, or @all (default)",
+        )],
+        edits: true,
+        // It changes no station, but it ends and starts programs whose
+        // commands then change: the stricter kind.
+        kind: CmdKind::Edit,
+        run: super::extcmds::reload,
+    },
+    Spec {
+        name: "ext.run",
+        summary: "Run a Python extension's command (x.<extension>.<command> key=value ...) or press its panel's button (panel <extension> <panel> <button>)",
+        params: &[req(
+            "line",
+            Kind::Text,
+            "the command as typed, in quotes, e.g. \"x.grid-tools.make-grid part=Table count=2\"",
+        )],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::extcmds::run,
+    },
+    Spec {
+        name: "ext.log",
+        summary: "The end of a Python extension's log (what it printed, its tracebacks, OpenStation's notes)",
+        params: &[
+            req("name", Kind::Text, "the extension"),
+            opt("lines", Kind::Integer, "how many lines (default 40)"),
+        ],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::extcmds::log,
+    },
     // ---- Source mode (M8-6a1; never offered to MCP clients or extensions,
     // offered to the built-in assistant only when it is set up). Reading
     // commands are Read; every command that writes a file or starts a

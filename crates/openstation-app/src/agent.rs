@@ -81,6 +81,11 @@ fn hidden(command: &str) -> bool {
         // never switches extensions on or downloads programs.
         || command.starts_with("dev.")
         || matches!(command, "ext.python" | "ext.mode")
+        // Switching an extension on or off is the user's (M8-4a2-1). Running
+        // one waits for its process, which a change tried on a copy would do
+        // on the window's thread: AI clients reach extensions through their
+        // own tools once those exist (package M8-4a2-2), not through these.
+        || matches!(command, "ext.enable" | "ext.disable" | "ext.run" | "ext.reload")
         // The user's hooks (M8-5b2): only the user sets them.
         || command.starts_with("hook.")
 }
@@ -315,8 +320,9 @@ pub fn tools() -> Vec<Value> {
     out
 }
 
-/// An argument's value as command text (lists joined with commas).
-fn value_text(v: &Value) -> Option<String> {
+/// An argument's value as command text (lists joined with commas). Also
+/// how an extension's `station.call` arguments become a call.
+pub(crate) fn value_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -2570,11 +2576,23 @@ mod tests {
     /// with the reason. Every other Edit command has sample arguments below
     /// whose change the snapshot must see: a command or a model field added
     /// later that the snapshot misses fails here instead of running unasked.
-    const UNSEEN_EDITS: [(&str, &str); 1] = [(
-        "autoconf",
-        "without apply=true it only lists; the sample backup's routines have no \
+    const UNSEEN_EDITS: [(&str, &str); 3] = [
+        (
+            "autoconf",
+            "without apply=true it only lists; the sample backup's routines have no \
              configuration to change",
-    )];
+        ),
+        // The extensions' commands (M8-4a2-1): what they change is the
+        // extension's, run with a real Python in tests/ext_runtime.rs.
+        (
+            "ext.reload",
+            "it starts extension processes again; it changes no station itself",
+        ),
+        (
+            "ext.run",
+            "it runs a Python extension's command; here there is no extension (and no Python)",
+        ),
+    ];
 
     #[test]
     fn every_edit_command_changes_something_the_snapshot_sees() {

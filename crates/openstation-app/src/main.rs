@@ -800,6 +800,8 @@ fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
             diag: openstation_app::diag::DiagDirs::user_default(),
             // The user's hooks (`hooks.json` beside the settings).
             hooks: openstation_app::hooks::HookSet::user(),
+            // The user's Python extensions, with the Developer section on.
+            ext: openstation_app::ext::ExtHost::for_user(),
             ..openstation_app::hook::AppAutomation::default()
         },
         mode,
@@ -859,6 +861,8 @@ fn run_headless(text: &str) -> i32 {
         source: openstation_app::source::Place::User,
         // The user's hooks (`hooks.json` beside the settings).
         hooks: openstation_app::hooks::HookSet::user(),
+        // The user's Python extensions, with the Developer section on.
+        ext: openstation_app::ext::ExtHost::for_user(),
         ..openstation_app::hook::AppAutomation::default()
     };
     let mut ctx = Ctx {

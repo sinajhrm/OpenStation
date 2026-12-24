@@ -78,6 +78,10 @@ pub use devcmds::{
     SOURCE_DEV_OFF, preview as source_preview, stays_in_branch as source_stays_in_branch,
 };
 pub use extcmds::{DEV_OFF, is_python_setup, python_setup_refusal, python_setup_yes};
+// The extensions' runs (M8-4a2-1): the window's background path and the
+// typed arguments of an extension's command.
+pub(crate) use extcmds::ext_args;
+pub use extcmds::{DEV_OFF_RUN, ExtJob, RUN_CANCELLED, ext_plan, ext_runs_in_background};
 pub(crate) use iocmds::facade_value;
 pub(crate) use keystore::{
     cancelled as key_store_cancelled, finish_and_save as key_store_finish, plan as key_store_plan,

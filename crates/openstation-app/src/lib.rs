@@ -171,3 +171,7 @@ pub mod samples;
 // on the hookable ones.
 pub mod events;
 pub mod hooks;
+
+// One process tree per program OpenStation starts (decision D13, M8-4a2-1):
+// a Windows job object per child, so ending it ends what it started.
+pub mod procjob;

@@ -152,6 +152,8 @@ pub fn run_stdio(
         diag: crate::diag::DiagDirs::user_default(),
         // The user's hooks (`hooks.json` beside the settings).
         hooks: crate::hooks::HookSet::user(),
+        // The user's Python extensions, with the Developer section on.
+        ext: crate::ext::ExtHost::for_user(),
         ..AppAutomation::default()
     };
     if let Some(p) = open {
