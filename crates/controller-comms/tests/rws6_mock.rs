@@ -4387,6 +4387,13 @@ fn silent_controller_times_out_message() {
         "waited {:?}",
         started.elapsed()
     );
+    // The failed connect's logout is sent before `try_connect` returns,
+    // but on a slow machine the client's own 300 ms can pass before the
+    // mock has handled it (CI run 51676050905, macOS): the client gives up
+    // waiting for the answer, and the request still arrives.
+    eventually("the failed connect's logout reaches the mock", || {
+        mock.log().len() >= 4
+    });
     let log = mock.log();
     assert_eq!(
         log[2..],
