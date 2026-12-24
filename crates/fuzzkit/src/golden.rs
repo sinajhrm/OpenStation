@@ -43,10 +43,16 @@
 //!   fingerprints are not compared (the summaries are). In the text the
 //!   run printed (the error and the log), a number the engine rounded for
 //!   a reader may also differ by one of its last printed place; which
-//!   numbers those are is a short list ([`rounding_slack`]), and every
-//!   other printed number is held like the rest. This finds a robot that
-//!   does something else on another system; it does not find a changed
-//!   last bit.
+//!   numbers those are is a short list ([`rounding_slack`]: a few
+//!   fixed-place formats, and the `\Num` value that ends a `TPWrite: `
+//!   line, printed to six significant digits), and every other printed
+//!   number is held like the rest. Because the engine prints a whole value
+//!   without a point and a value a last bit off it with one (`3` and
+//!   `3.0000000000000004`, `2` and `2.00001`), a whole number on one side
+//!   of a printed line and a number with a point on the other are compared
+//!   as numbers; in a line of numbers printed in full they are different
+//!   text. This finds a robot that does something else on another system;
+//!   it does not find a changed last bit.
 //!
 //! Which machine wrote the files is recorded in one file for the whole
 //! workspace, `crates/virtual-controller/tests/golden/machine.txt`
@@ -612,19 +618,34 @@ enum Kind {
 /// - `12.3°`, one place: an angle of a singularity note;
 /// - `(1500.0, -200.0, 1300.0) mm`, one place each: a position;
 /// - `wrist centre 30 mm from axis 1`, no place: a distance in whole
-///   millimetres.
+///   millimetres;
+/// - the number that ends a `TPWrite: ` line ([`tpwrite_unit`]): the
+///   `\Num` value, which `fmt_rapid_num` prints to six significant digits
+///   with a precision it works out when the program runs (no fixed-place
+///   format shows it in the source), and as a whole number from 100 000
+///   on or within 0.000005 of a whole number; one unit of its sixth
+///   significant digit (of its last digit, from 100 000 on). Two whole
+///   numbers there may differ by that one unit and no more (`123456` and
+///   `123457` agree, `123456` and `123458` do not).
 ///
 /// A time with three places (`1.852 s`) needs nothing: one of its last
 /// place is less than [`CLOSE_ABS`]. Every other number of a printed line
-/// (a value a program printed, a wait's length, a signal's value) is
-/// printed in full by `fmt_num` or to six significant digits, and gets no
-/// slack: `TPWrite: 0.5` is not `TPWrite: 0.6` on any machine.
+/// (a wait's length, a signal's value, a value a program printed in any
+/// other way) is printed in full by `fmt_num`, and gets no slack:
+/// `WaitTime 0.5 s` is not `WaitTime 0.6 s` on any machine, nor is
+/// `TPWrite: 0.5` against `TPWrite: 0.6` (one unit of its sixth digit is
+/// 0.000001). The log cannot tell a `\Num` value from digits that end the
+/// program's own string, so those get the same unit.
 ///
 /// The virtual controller's `tests/golden_rules.rs` reads the engine's
 /// source and fails when it prints a number in a fixed-place format that
-/// is not one of these. A golden log of another program that rounds
-/// numbers in formats of its own needs them taught here first.
+/// is not one of these, or in one the scan cannot read. A golden log of
+/// another program that rounds numbers in formats of its own needs them
+/// taught here first.
 fn rounding_slack(line: &[Token<'_>], k: usize) -> f64 {
+    if let Some(unit) = tpwrite_unit(line, k) {
+        return unit;
+    }
     let text = |at: usize| match line.get(at) {
         Some(Token::Text(t)) => *t,
         _ => "",
@@ -659,6 +680,64 @@ fn in_position(line: &[Token<'_>], k: usize) -> bool {
             _ => return false,
         }
     }
+}
+
+/// One unit of the last digit `fmt_rapid_num` prints, when the `k`th
+/// piece is the number that ends a `TPWrite: ` line; `None` for every
+/// other piece. Six significant digits: a unit of the sixth below 100 000,
+/// a unit of the last digit (1) from there on, where the number is printed
+/// whole. This follows the engine's `fmt_rapid_num` (its reading of the
+/// manual is assumption A-M4-U21 in docs/decisions.md): the two change
+/// together.
+fn tpwrite_unit(line: &[Token<'_>], k: usize) -> Option<f64> {
+    let tpwrite =
+        matches!(line.first(), Some(Token::Text(t)) if t.trim_start().starts_with("TPWrite: "));
+    if !tpwrite || k + 1 != line.len() {
+        return None;
+    }
+    let value = match line.get(k)? {
+        Token::Whole(w) => w.parse::<f64>().ok()?,
+        Token::Number(v, ..) => *v,
+        Token::Text(_) => return None,
+    };
+    // Zero has no last digit to speak of; it gets the tolerance of every
+    // number.
+    if !value.is_normal() {
+        return None;
+    }
+    let digits_before_the_point = value.abs().log10().floor() + 1.0;
+    Some(10f64.powf(digits_before_the_point.min(6.0) - 6.0))
+}
+
+/// Two whole numbers that are the same rounded number on two machines:
+/// they may differ by one `unit` ([`tpwrite_unit`]: of their sixth
+/// significant digit, of their last digit from 100 000 on), and by no
+/// more.
+fn within_one_unit(want: &str, got: &str, unit: f64) -> Result<Deviation, String> {
+    let (Ok(w), Ok(g)) = (want.parse::<f64>(), got.parse::<f64>()) else {
+        return Err(format!("{want} and {got} are whole numbers and must agree"));
+    };
+    // A hair over one unit: a power of ten below 1 is not exact in binary.
+    let allowed = unit * (1.0 + 1e-9);
+    let off = (w - g).abs();
+    if off.is_nan() || off > allowed {
+        // Below 100 000 a whole number stands for six significant digits
+        // (`2` is 2.00000): its unit is that of the sixth, not of the last
+        // digit printed.
+        let digit = if unit < 0.5 {
+            format!("their sixth significant digit ({unit:.0e})")
+        } else {
+            "their last digit (1)".to_owned()
+        };
+        return Err(format!(
+            "{want} and {got} are TPWrite numbers {off} apart, more than one unit of {digit}"
+        ));
+    }
+    Ok(Deviation {
+        used: off / allowed,
+        want: w,
+        got: g,
+    })
 }
 
 /// Two numbers of another machine against each other: how much of the
@@ -722,12 +801,25 @@ fn close_line(want: &str, got: &str, kind: Kind) -> Result<Option<Deviation>, St
         Kind::Printed => rounding_slack(&want_tokens, k).max(rounding_slack(&got_tokens, k)),
         Kind::Full => 0.0,
     };
+    // One unit of the last digit of a TPWrite number, on either side.
+    let tpwrite = |k: usize| match kind {
+        Kind::Printed => match (tpwrite_unit(&want_tokens, k), tpwrite_unit(&got_tokens, k)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        },
+        Kind::Full => None,
+    };
     let mut widest: Option<Deviation> = None;
     for (k, pair) in want_tokens.iter().zip(&got_tokens).enumerate() {
         match pair {
             (Token::Text(w), Token::Text(g)) if w == g => {}
             (Token::Whole(w), Token::Whole(g)) if w == g => {}
             (Token::Whole(w), Token::Whole(g)) => {
+                // The TPWrite number, printed whole: one unit, no more.
+                if let Some(unit) = tpwrite(k) {
+                    widest = wider(widest, Some(within_one_unit(w, g, unit)?));
+                    continue;
+                }
                 // A distance in whole millimetres is a rounded number too.
                 let rounded = slack(k);
                 match (w.parse::<f64>(), g.parse::<f64>()) {
@@ -739,6 +831,21 @@ fn close_line(want: &str, got: &str, kind: Kind) -> Result<Option<Deviation>, St
             }
             (Token::Number(w, ..), Token::Number(g, ..)) => {
                 widest = wider(widest, Some(close_number(*w, *g, slack(k))?));
+            }
+            // `fmt_num` and `fmt_rapid_num` print a whole value without a
+            // point and a value a last bit off it with one; in a line of
+            // numbers printed in full, the two are different text.
+            (Token::Whole(w), Token::Number(g, ..)) if kind == Kind::Printed => {
+                let w = w
+                    .parse::<f64>()
+                    .map_err(|_| "the text differs".to_owned())?;
+                widest = wider(widest, Some(close_number(w, *g, slack(k))?));
+            }
+            (Token::Number(w, ..), Token::Whole(g)) if kind == Kind::Printed => {
+                let g = g
+                    .parse::<f64>()
+                    .map_err(|_| "the text differs".to_owned())?;
+                widest = wider(widest, Some(close_number(*w, g, slack(k))?));
             }
             _ => return Err("the text differs".to_owned()),
         }
