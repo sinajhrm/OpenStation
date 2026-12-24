@@ -642,7 +642,7 @@ run they say "simulate first".
 |---|---|
 | `perf.model file=… [triangles=1000000] [indexed=true]` | Writes a generated torus as a binary glTF (`.glb`): at least `triangles` triangles (8 to 20 000 000), with shared vertices (`indexed=true`) or three vertices per triangle (`indexed=false`). It lists the size (`n` quads around each way), the triangles, the vertices and the bytes. Import it like any part to test how OpenStation copes with a large mesh. |
 | `perf.orbit [seconds=3] [modes=…] [out=file.json]` | In the window only: turns the 3D view for `seconds` with no part drawn (the "empty scene" floor), then for `seconds` in each display mode (`modes=` a comma list of `shaded`, `shaded_edges`, `wireframe`, `points`, `bounding_box`; default all), with vsync off while it runs, and reports per mode the frame count, the median, 95th and 99th percentile and longest frame interval, the frames a second at the median and the frames longer than 16.7 ms. Esc stops it. Afterwards vsync, the global display mode and the tool are as before. With `out=` the figures are also written as JSON. Without a window (scripts, the local API, MCP headless) it is refused. |
-| `perf.report` | Lists what this run of OpenStation measured: the last import (from before the file was read to the first frame that drew it), the last pick in the 3D view, and the last orbit. The import is listed with its phases: `read` (the file), `parse` (the reader), `weld` (unindexed glTF only), `convert` (units and axes), `add` (into the station) and, with a renderer, `draw` (the rest until the part was drawn). |
+| `perf.report` | Lists what this run of OpenStation measured: the last import (from before the file was read to the first frame that drew it), the last station opened, the last pick in the 3D view, and the last orbit. The import is listed with its phases: `read` (the file), `parse` (the reader), `weld` (unindexed glTF only), `convert` (units and axes), `add` (into the station) and, with a renderer, `draw` (the rest until the part was drawn). A station is listed with `read` (the file), `parse` (the JSON), `meshes`, `build` (everything else in the file), `cell` (reopening a linked controller backup; 0 without one) and, in the window, `swap` (putting the station in place) and `upload` (until the renderer held every mesh). Opened without a window, a station is timed until it is built and shows "not drawn". |
 
 An AI application is asked before `perf.model` runs (it writes a file), and
 `perf.orbit` is never counted as reading. The launcher's `perf` command runs
@@ -681,6 +681,75 @@ the whole check on the optimized program (see "Setting up and running").
 | `io.answer s=` / `io.answer off=true` | The automatic answer to waits. |
 | `io.trace` / `io.value signal= t=` | The last run's signal changes / a signal's value at a time of the last run. Read only. |
 
+**The controller.** OpenStation's virtual controller holds a program the
+way a real one does: you load it, start it, stop it, step through it.
+The commands are the same whether a station or a controller backup is
+open (the Controller tab of the window follows later):
+
+| Command | What it does |
+|---|---|
+| `controller.load` (`entry=`) | Builds the open program and loads it; the program pointer is on `main`, or on the routine you name |
+| `controller.restart` | Loads it again from the start: data and signals at their start values, motors on |
+| `controller.start` (`step=into`, `over`, `out`, `motion`; `cycle=once`, `forever`) | Starts or continues the program, or runs one step: into a called routine, over it, out of the routine, to the next move |
+| `controller.stop` (`mode=stop`, `instr`, `cycle`, `qstop`) | Stops it so that it can go on: at once, when the instruction is done, or at the end of main |
+| `controller.pp` (`to=`, `module=`, `line=`, `column=`) | Moves the program pointer to main, to a routine, or to a line of a routine |
+| `controller.speed pct=` | The speed override, 1 to 100 % |
+| `controller.motors on=` | Motors on or off (off stops a running program) |
+| `controller.opmode mode=auto`, `manual`, `manual-full` | The operating mode; in `manual` the program runs at 25 % at the most |
+| `controller.pace rate=realtime`, `max` or a factor up to 1000 | In the window: how fast the controller's time runs against the clock |
+| `controller.state` | Running or stopped and why, program pointer, motion pointer, speed override, motors, mode, virtual time |
+| `controller.watch` (`add=`, `remove=`) | The values of program data as RAPID text; a routine's own data can be read while the program is stopped in that routine |
+| `controller.execlog` (`from=`, `count=`, `hash=true`) | The execution log: every executed statement and every event with its virtual time; or the log's SHA-256 |
+| `controller.execlog.export path=` | Writes the log to a file |
+| `controller.wait` (`until=stopped` or seconds, `timeout=`) | In scripts: lets the program run until it stops, or to a virtual time, where it is stopped. A program that runs in cycles never stops by itself: give it a time, or ask for a stop at the end of its cycle first (`controller.stop mode=cycle`) |
+
+**In the window** the program runs against the clock, and
+`controller.state` says where it is. **In a script** nothing runs between
+two commands: after `controller.start`, `controller.wait` lets the
+program run as fast as it can be computed. `controller.wait until=12.5`
+stops it at 12.5 s of virtual time, so the next command (a change of the
+speed override, a move of the program pointer) happens at exactly that
+moment; `controller.start` goes on. A step (`controller.start
+step=into`) runs to its end at once.
+
+**Three speeds, three different things.** The *speed override*
+(`controller.speed`, `simulate speed=`) is part of the run: moves take
+longer, and the log says when it was changed. The *pace*
+(`controller.pace`) is how fast you watch: it changes nothing in the run.
+The *playback rate* is how fast a finished run is played back.
+
+**What changes a run is in its log.** A change of the speed override, a
+move of the program pointer, a signal set by hand and the motors going off
+while the program runs are lines of the execution log. A stop and a start
+are not: the run is the same run. When a program runs in cycles
+(`cycle=forever`) each cycle ends with its own "program ended" line and
+the next begins with "cycle 2 started".
+
+**Running in cycles.** `cycle=` is taken at every start:
+`controller.start cycle=forever` runs main again each time it ends, and a
+later `controller.start` without it lets the cycle in progress be the
+last. From one cycle to the next the program's data, its signals and its
+interrupts stay as they are, and interrupts are permitted again: an
+interrupt connected once, in a part of main that runs in the first cycle
+only, answers in every cycle. A program that connects the same interrupt
+variable in every cycle must delete it first (`IDelete`), or its second
+cycle ends with the error that the variable is already connected. The
+motion settings (AccSet and the like) go back to their defaults at the
+start of every cycle: set them in the part of main that runs every cycle.
+A start after the program has ended, and every move of the program
+pointer, begin from the beginning instead: interrupts are erased and the
+motion settings are at their defaults. Each cycle's moves, log lines and
+signal changes are kept for as long as the program is loaded, so a
+program left running in cycles for hours uses more and more memory:
+`controller.restart` empties it. (How a real controller treats interrupts
+and motion settings at the next cycle has not been checked; decisions.md,
+round 12, M4-c5.)
+
+`simulate speed=50` runs the program once at half speed, without the
+controller: the override is that run's alone. When a run through the
+controller ends, it is the last run: playback, `io.trace`, the Run tabs
+and a backup's insights read it.
+
 **Developer** (Python extensions; none of these is offered to AI
 applications):
 
@@ -689,6 +758,7 @@ applications):
 | `dev.enable on=` | The Developer section: `true` (the default) switches it on, `false` off. Works without a window too; kept in the settings. |
 | `ext.python action= path= yes=` | Python for extensions. `status` (the default) lists it; `install` and `update` download (uv, then Python and ruff through uv), only with the Developer section on and `yes=true` (the window asks with a card instead); `use path=` chooses another Python, `use` alone goes back to OpenStation's own. |
 | `ext.mode mode=` | What runs of extensions you start may change without asking: `plan`, `ask` (Keep or Undo, the default) or `auto`. |
+| `dev.source.init\|status\|branch\|list\|read\|search\|write\|edit\|diff\|commit\|delete\|abort-merge\|exec` | Source mode: OpenStation's own sources on a branch of your own (see "Source mode" under the Developer section). |
 
 **Diagnostics** (see "Getting help: diagnostics"):
 
@@ -868,10 +938,18 @@ same list with the switches in effect.
 **1. Set up a provider.** Edit ▸ Preferences ▸ **AI providers**:
 1. Under *Add a provider*, pick one and click **Add**.
 2. If it needs a key, paste it and click **Keep the key**.
-   - The key goes into Windows Credential Manager.
+   - The key goes into the system's credential store: Credential Manager
+     on Windows, the login Keychain on macOS, the Secret Service (GNOME
+     Keyring, KWallet) on Linux.
    - It is never written into the settings, stations, chats or logs.
-3. Click **Test**. It sends one tiny request and tells you whether the
-   provider answered.
+   - Under the provider, the line says whether a key is kept. On macOS
+     and Linux reading the key store starts a small program, which may
+     ask you to unlock your key ring: until it answers, the line says
+     "checking the key store", and OpenStation goes on meanwhile. If the
+     store cannot be read, the line says so (point at it for the reason);
+     it is asked again when you open Preferences again or keep a key.
+3. Click **Test** (the command `ai.provider.test provider=<id>`). It
+   sends one tiny request and tells you whether the provider answered.
 
 Notes on the providers:
 - The models on this computer (Ollama, LM Studio) need no key, and
@@ -898,6 +976,14 @@ Notes on the providers:
     temporary file that is removed when the request ends.
   - **Stop** ends a request through curl within a tenth of a second, even
     while the provider sends nothing.
+- **Keys on macOS and Linux.** macOS needs nothing installed: keys go
+  into your login Keychain through the system's `security` program. On
+  Linux keys go into the Secret Service through the `secret-tool`
+  program, which Ubuntu does not install by default: install it with
+  `sudo apt install libsecret-tools`. Without it, keeping a key says
+  "secret-tool was not found: install it (on Ubuntu: sudo apt install
+  libsecret-tools), or use an environment variable or a token command",
+  and those two ways work without any key store.
 - *Azure OpenAI (Microsoft Foundry)* and *Claude in Microsoft Foundry*
   reach a model you deployed in your own Azure resource. Pick them under
   *Add a provider* in Preferences ▸ AI providers (after the other
@@ -972,6 +1058,36 @@ tab and click **Assistant**. It opens beside the other panels.
 - **Stop** ends the answer at once. Commands it had not run yet are not
   run.
 
+**Pictures with a question.** Drop a picture file (PNG, JPEG, GIF or
+WebP) anywhere on the window, or use the buttons under the input: **3D
+view** attaches a picture of the 3D view as you see it, **Paste picture**
+the picture on the clipboard (Windows; Ctrl+V in the input does the same
+when the clipboard holds a picture and no text), **Picture…** opens a
+file dialog. Each picture waits above the input as a chip with its name,
+size and file size; click a chip to take that picture out. The pictures
+go with your next message, after its words, and the message shows "[1
+picture]" (or "[3 pictures]"). The Command line shows `ai.ask text="…"
+attached=true`, never the picture. A picture is refused, with the reason
+in the status bar, when it is not one of the four formats, is more than
+8000 pixels on a side or more than 3.75 MB, or when ten are attached
+already. A picture from the clipboard is first made smaller to at most
+1 600 visual tokens (about 1120 x 1120 pixels), and smaller again when it
+is still more than 3.75 MB. If the provider declines the question, its
+words come back into the input and its pictures come back as chips. On
+macOS and Linux there is no picture from the clipboard: drop the file
+instead.
+
+**Answers.** Answers are shown as Markdown: headings, lists, bold, `code`
+and code blocks. A code block has **Copy**. A RAPID block (its fence says
+`rapid`, or it starts with `MODULE`) also has **Open in Code tab**, which
+puts it into the Code tab's editor as Code ▸ Open module does: in a
+station it becomes the program's code, in an opened backup it goes into
+the module of the same name (else the module shown) until you press
+Apply. Nothing in the station changes until you apply. Each tool call is
+one line with its name and the first line of its answer; click it to see
+its arguments and its whole answer, and click again to fold it. In a
+narrow panel, long lines of a code block wrap.
+
 **What it may change** (Plan / Ask / Auto, above the chat):
 
 | Mode | What happens |
@@ -1028,6 +1144,30 @@ numbers are shown only: OpenStation does not use them to time its retries.
 When a provider answers 429 (too many requests) and its headers show which
 limit ran out, the notice and the error name it (not for Gemini, which
 sends no such headers).
+
+**How the assistant gets OpenStation's commands.** Each provider has a
+**Tools** choice in Preferences ▸ AI providers (or `ai.model
+provider=<id> tools=full|deferred|compact`):
+- **All**: every command is sent with every request. The model sees
+  everything at once; each request carries all of their descriptions.
+  This is the default.
+- **Found on demand**: each request carries only `overview`, `find`,
+  `describe`, `view`, `preview` and `apply`, plus two helpers:
+  `tool_search`, which finds commands by a few words ("put paths onto a
+  frame" finds `align`), and `call_tool`, which runs a command found that
+  way. This sends far fewer tokens. On Anthropic's own API (Claude models
+  from 4.5 on) the model then calls the found command by its own name;
+  with other providers, and when a provider's fallback models include
+  another provider, it uses `call_tool`. A command found this way follows
+  the same rules as any other: it is tried on a copy first, your mode
+  (Plan / Ask / Auto) decides, and opening, saving and backups always
+  ask.
+- **Small set**: one `command` tool that runs any command by its text,
+  for models with little context (local models start with it).
+
+The choice applies to chats started after it; a chat keeps the tools it
+began with. Hover the context meter to see how many tools are found on
+demand.
 
 **Budgets.** In Preferences ▸ AI providers ▸ *Budget*, first pick whose
 limits you are setting: **All providers** (every provider's spending
@@ -1105,6 +1245,17 @@ carry no secret (the uv download of the managed Python) do follow
 redirects, up to 5, and every host they reach is listed in the network
 activity.
 
+**Instructions for this chat.** Click **Instructions** in the panel's
+header, type what the assistant should keep to in this chat (for example
+"answer in millimetres"), and press **Keep**. A line under the header
+shows them. They go to the model with the chat's first message. If you
+change them later, the next message carries a note with the new ones.
+The assistant's own instructions (its system prompt) never change, so the
+provider's prompt cache stays valid. Empty the field and press **Keep**
+to take them away. They are kept with the chat, kept word for word when
+the chat is summarized, and written at the top of the Markdown export.
+Each chat has its own: a new chat starts without any.
+
 **Chats** lists your earlier chats. Open one to go on with it.
 **AI ▸ Export chat…** saves the open one as Markdown or JSON.
 
@@ -1116,9 +1267,13 @@ activity.
 | `ai.fallback [provider=<id>] [models=<list>] [reset=true]` | A provider's fallback models (default: the default provider). `models=` sets up to three, in order, comma separated, each `model` (the same provider) or `provider:model` (another provider set up; a model name containing `:`, such as `qwen3:8b`, stays whole unless the part before the `:` is a provider's id); `models=` with nothing clears; without `models=` the list is shown. `reset=true` takes the open chat in the Assistant panel back to its own provider after a decline moved it (the window only; it goes alone). |
 | `ai.key provider=anthropic key=…` | Keeps a key. It shows as `key=••••`. |
 | `ai.mode mode=plan` | Chooses what the assistant may change. |
-| `ai.ask text="…"` | Asks the assistant. |
+| `ai.ask text="…" [images="a.png;b.jpg"] [attached=true] [provider=<id>]` | Ask the assistant. `images=` sends picture files with it (several separated by `;`). In the window, `attached=true` also sends the pictures attached in the Assistant panel. Without a window `attached=true` is refused: name the files with `images=`. |
+| `ai.model provider=<id> tools=full\|deferred\|compact` | How the provider's new chats get OpenStation's commands: all of them, found on demand, or the small set (see "How the assistant gets OpenStation's commands"). Kept in `ai.json`. |
 | `ai.compact focus="the offsets"` | Summarizes the chat now. |
 | `ai.pin text="…"` | Pins a note to the chat. |
+| `ai.instructions [text="…"]` | The open chat's own instructions (the window only). `text=` sets them, `text=""` takes them away, and with no `text=` they are shown. They go with the next message. |
+| `ai.chat.new [provider=<id>]` | Starts a new chat in the Assistant panel (the window only). `ai.new` is the older name and does the same. |
+| `ai.provider.test [provider=<id>]` | Sends one tiny request to check a provider (default: the default one). `ai.test` is the older name and does the same. Refused while the assistant is off. |
 | `ai.stop` | Stops the assistant. |
 | `ai.budget [provider=<id>] [clear=true] [chat_usd=…] [day_usd=…] [month_usd=…] [chat_tokens=…] [day_tokens=…] [month_tokens=…] [compact_at=…]` | Spending limits per chat, day and month, in US dollars and tokens (0 removes one). Without `provider=` they are the limits for all providers together; with it, that provider's own limits, which count only its spending. `clear=true` removes every limit of that scope first. Warns at 80 %, asks before going on at 100 %. `compact_at` (a percentage or 0 to 1) is when a chat is summarized; it is the same for every provider. |
 | `ai.usage [days=<n>] [provider=<id>] [path=<file.csv>]` | Tokens and money spent today and this month; one row per day for the last `days` days (7 when not given, at most 400; days with no spending are left out); each provider's rate limits as its last answer reported them, with the time they were reported; the budget state of the total and, below it, of each provider with limits of its own. `provider=` narrows the totals, the days and the limits to one provider. `path=` writes every turn as CSV. |
@@ -1257,6 +1412,67 @@ From the Command line, `ext.python` lists the Python for extensions and
 the pins without downloading; `ext.python action=install yes=true`
 downloads (only with the Developer section on). The commands are in the
 Command line's tables under "Developer".
+
+#### Source mode (engine commands; the Preferences panel comes later)
+
+Source mode lets you, or the built-in assistant, change OpenStation's own
+code on a branch of your own. It needs Git (from git-scm.com) and the
+Developer section switched on.
+
+- `dev.source.init root=<folder>` sets it up for the folder of
+  OpenStation's sources (the one with `Cargo.toml` and
+  `crates/openstation-app`). Without `root=` OpenStation looks around its
+  own program for that folder. A git checkout is used as it is; a folder
+  without git history (an unzipped transfer archive) is copied into a
+  private repository in OpenStation's own folder (on Windows
+  `%LOCALAPPDATA%\OpenStation\source\repo`) and committed there on the
+  branch `official`. Your folder is not changed.
+- `dev.source.status` and `dev.source.list` show the sources, the
+  official build, the branches and each branch's uncommitted changes.
+- `dev.source.branch name=plate-labels` makes the branch
+  `my/plate-labels` in its own folder (`...\OpenStation\source\work\my-plate-labels`),
+  from the official sources or from `from=<branch or commit>`. Names take
+  lower-case letters, digits and `-`.
+- `dev.source.read path= lines=10-40`, `dev.source.search text=
+  glob=*.rs`, `dev.source.write path= text=` (the whole file) and
+  `dev.source.edit path= old= new= all=` (an exact replacement: `old=`
+  must be found once unless `all=true`) work inside the branch's folder
+  only. A path is given from that folder
+  (`crates/openstation-app/src/i18n.rs`, `/` or `\`); a path that leads
+  outside it (`..`, another folder, a link that points out) or into git's
+  own `.git` is refused with the path and the reason.
+- `dev.source.diff` shows the branch's change since it started
+  (`stat=true`: only the files and line counts).
+- `dev.source.commit message=` commits every change of the branch. Git
+  must know your name and e-mail (`git config --global user.name` and
+  `user.email`); OpenStation never makes them up. During a merge, it
+  commits once no conflict marker is left (in the files git holds as
+  conflicted, and no `<<<<<<<` or `>>>>>>>` line in any other changed
+  file); `dev.source.abort-merge` backs the merge out.
+- `dev.source.delete name=` removes branches with their folders, build
+  folders and builds; a branch with uncommitted changes needs
+  `force=true` (they are lost).
+- `dev.source.exec program= args=` runs another program in the branch's
+  folder; its arguments are passed one by one, never through a shell,
+  batch files are refused, and it is stopped after 120 s. For now
+  OpenStation waits for it (the window does not answer meanwhile); a
+  program it starts in the background is not stopped, and what that one
+  writes after the first program ended is not shown.
+- Commands take `branch=` when you have more than one branch.
+- If source mode's state file is damaged, every command says so;
+  `dev.source.init root=` sets source mode up again and keeps the damaged
+  file beside it as `source.json.damaged`.
+
+The built-in assistant is offered these commands only once source mode is
+set up (a chat begun after that lists them; any chat reaches them through
+its command tool). It may read at any time; writing, editing, making a
+branch, committing and aborting a merge follow your mode (Plan proposes,
+Ask shows the change on a card, Auto applies it); setting up, deleting
+and running other programs always ask. AI applications connected over
+MCP never see these commands, and programs using the local API
+(Preferences ▸ Automation) cannot run them. Nothing in source mode uses
+the network. Building, testing and restarting into a branch's build come
+later.
 
 ## Building and programming a station from scratch
 
@@ -2903,8 +3119,19 @@ not built yet).
   bodies, the time the contact begins and, when it ends, "until ... s";
   **Show** moves the playback to that moment.
   - The shapes checked are the drawn ones (OpenStation's approximations,
-    not ABB CAD). The tool's last 5 mm before the TCP are left out, and
-    without a tool a thin 50 mm stub on the flange stands for one.
+    not ABB CAD).
+  - **Which tool is checked.** A mounted tool is checked as it is drawn,
+    up to 5 mm short of its TCP (`tip=` changes the 5 mm). A station's
+    robot without a tool has no tool body: its TCP is the flange, so its
+    base and links are checked and nothing beyond the flange, and the
+    last 5 mm before the flange's face are left out as a tool's tip would
+    be (a `tip=` so large that nothing of the last link would be left is
+    refused). There `bodies=tool` or `tool0` is refused with the reason,
+    and the Collision matrix has no Tool row; mount a tool in the Robot
+    tab's Tool section to check one. In an opened backup (and a station
+    file that links one) with no tool mounted, a thin 50 mm stub on the
+    flange stands for the tool the backup's moves name, since the check
+    does not read their `tooldata`; the Collisions card says so.
   - In a backup the station's mounted tool is checked, not the tooldata
     each move names, and the robot stands where the station places it.
   - Hidden objects are not checked. Pairs next to each other on the arm,
@@ -2935,7 +3162,9 @@ not built yet).
     supported by this build" rather than dropping the settings).
   - Bodies are named as the station names them: the robot's base
     (`IRB4600`), its links (`IRB4600_link1` to `IRB4600_link6`), the tool
-    by its name (`tool0` when no tool is mounted) and every visible part,
+    by its name (`tool0` for the stub of an opened backup with no tool
+    mounted; a station robot without a tool has no tool body) and every
+    visible part,
     fixture and obstacle (a STEP assembly's parts each by their own name).
     The groups `robot` (base and links), `links`, `tool` and `parts`, a
     pattern such as `IRB4600_link*`, `@sel` (what is selected) and `@all`
@@ -2949,15 +3178,18 @@ not built yet).
     the matrix says.
 - **After every run.** When a station's program has run, its collision
   check follows by itself in the background (the status bar shows
-  "Collision check" with **Cancel**). The Collisions card lists what it
-  found, the Controller tab's event log gets one line per collision, and
-  the status bar says so when there is one. Type `simulate
-  collisions=false` to run without the check. An opened backup's runs are
-  checked when you click **Collisions**. For now a robot without a tool is
-  checked with the thin 50 mm stub on its flange in a station too, so a
-  run of the demo station (which has no tool) reports collisions of the
-  stub with the plate that are not there (a later package, M3-b4c, is
-  planned to check a station robot without a tool without the stub).
+  "Collision check" with **Cancel**). A run that stops on a program error
+  is checked too, up to where it stopped (the robot moved until then), and
+  the error message ends with what the check found; a run started while
+  another check is running is checked when that one ends, and a run asked
+  for with `collisions=false` is not checked, nor is an earlier run whose
+  check was still waiting. The Collisions card lists what it found, the
+  Controller tab's event log gets one line per collision, and the status
+  bar says so when there is one. Type `simulate collisions=false` to run
+  without the check. An opened backup's runs are checked when you click
+  **Collisions**. The demo station's robot has no tool, so its run is
+  checked without one (see "Which tool is checked") and reports no
+  collision.
 - **Seeing a contact.** Play the run, or click **Show** beside a row of the
   card: while the moment shown is inside a contact, both bodies are tinted
   red, a cross marks where they touch and a label names them ("Collision:
@@ -3200,10 +3432,17 @@ imports it as File ▸ Import does, turns the view in every display mode with
 vsync off, prints the load time, the figures per mode and the graphics
 adapter, and ends with PASS or FAIL (the budgets: load under 5 s, the
 95th-percentile frame interval at most 16.7 ms in every mode, and an
-empty-scene floor that is not at a display refresh period). Extra arguments
-go to the program, e.g. `openstation.cmd perf -- --triangles 200000`. Close
-OpenStation first if it runs from the same build folder. The figures mean
-something only on a real GPU on an otherwise quiet computer.
+empty-scene floor that is not at a display refresh period). Each run then
+opens three generated stations as File ▸ Open does (the demo station, the
+demo station linked to the synthetic sample backup, and the demo station
+with the torus, at most a million triangles) and prints a line for each:
+its load time until every part is drawn, its phases, and pass or miss
+against the station budget of 1 s. A station over 1 s is reported and does
+not change PASS or FAIL above; the run fails only when a station could not
+be opened. Extra arguments go to the program, e.g. `openstation.cmd perf
+-- --triangles 200000`. Close OpenStation first if it runs from the same
+build folder. The figures mean something only on a real GPU on an
+otherwise quiet computer.
 
 What `setup` needs and how it gets it:
 
@@ -3366,6 +3605,25 @@ window's close button. Useful flags:
 - `--demo-drag` — with `--select`, `--tool` and `--smoke-shot`: drag the
   selection's handle with scripted mouse events before the screenshot,
   to check the mouse path without a person at the mouse.
+
+**Windows: OpenStation and the terminal.** The Windows program (the
+optimized build the launcher starts and packs) opens no console window of
+its own. When you start it from a terminal (cmd.exe or PowerShell) with a
+flag that prints something (`--version`, `--exec`, `--script`,
+`--serve`), it prints into that terminal. cmd.exe waits for it in a batch
+file and in `cmd /c`. PowerShell does not wait for a program without a
+console: the prompt comes back at once and the program's lines appear
+after it (press Enter for a fresh prompt), and PowerShell does not set
+`$LASTEXITCODE`. cmd.exe's interactive prompt is expected to behave like
+PowerShell here, but that has not been checked yet. To wait for
+the program and get its exit code in PowerShell, send its output through
+a pipe, for example `openstation-app --exec "help" | Out-Host` or `$v =
+openstation-app --version | Out-String`, or use `Start-Process -Wait
+-NoNewWindow`. Output redirected to a file or a pipe is always complete,
+and AI applications that start `openstation-app --mcp` are not affected.
+A debug build keeps its console window. The window, the taskbar and
+Alt+Tab show OpenStation's own icon (the program file itself still shows
+Windows' generic program icon in Explorer).
 
 Requirements: a GPU (or software renderer) reachable by Vulkan, DirectX 12, or
 Metal. On Linux without a display, run under `xvfb-run` with

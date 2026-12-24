@@ -6,7 +6,7 @@ ENG-2c	eng-2	app	S	5	done	ENG-2a	App and station-model use codec (PNG checksums,
 ENG-2d	eng-2	lib	S	6	done	ENG-2b,ENG-2c,M8-3c1	The MCP server's HTTP/1.1 reader moves to codec::http1 with its row in the table of what each reader accepts
 ENG-2e	eng-2	lib	S	9	done	M3-c11,M4-c7	The shared part of the golden-file helper moves to fuzzkit::golden; the virtual controller's tests keep its names
 ENG-2f	eng-2	lib	S	10	done	ENG-2e	The scan of the engine's number formats cannot be fooled, and the close hold knows the TPWrite number (review findings)
-ENG-3	eng-2	app	M	11	open	M3-b4b,M7-a8,M8-2a9,M4-c5	The window's own command paths and the log: repairs from the third reading (review findings)
+ENG-3	eng-2	app	M	11	done	M3-b4b,M7-a8,M8-2a9,M4-c5	The window's own command paths and the log: repairs from the third reading (review findings)
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	done	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
@@ -28,8 +28,8 @@ M2-b2	m2-perf	app	M	3	done	M2-b1,M3-b1a,M3-b1b	Mesh caches, sort-based edges, ra
 M2-b3	m2-perf	app	S	4	done	M2-b2	Import path: one transform, exact weld, timing, background prewarm, CSR adjacency
 M2-b4	m2-perf	app	M	6	done	M2-b3,M2-c6	App per-frame work, lazy edge upload, background autosave through fsutil::write_atomic
 M2-b5	m2-perf	app	S	7	done	M2-b4	Acceptance run, SC-M2-20 E2E, docs
-M2-b5a	m2-perf	app	S	8	open	M2-b5	The per-frame CPU work budget as a test on Windows, Linux and macOS: the second half of the 1M-triangle reading (L16)
-M2-b6	m2-perf	app	M	8	open	M2-b5,M2-d3	Station load: measure sample stations and 1M station, fix what misses
+M2-b5a	m2-perf	app	S	8	done	M2-b5	The per-frame CPU work budget as a test on Windows, Linux and macOS: the second half of the 1M-triangle reading (L16)
+M2-b6	m2-perf	app	M	8	done	M2-b5,M2-d3	Station load: measure sample stations and 1M station, fix what misses
 M2-c1	m2-step	lib	M	0	done		Complex-instance accessors and the NURBS core
 M2-c2	m2-step	lib	S	1	done	M2-c1	B-spline, polyline and surface-curve edges
 M2-c3	m2-step	lib	L	2	done	M2-c1,M2-c2	B-spline faces in the tessellator
@@ -61,7 +61,7 @@ M3-b2	m3-collision	lib	M	2	done	M3-b1b	Scene, collision matrix, conservative-adv
 M3-b3	m3-collision	app	M	4	done	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.rs rewrite, tool pieces, undo step, backup mode
 M3-b4a	m3-collision	app	M	5	done	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
 M3-b4b	m3-collision	app	M	6	done	M3-b4a,M2-a5	Window: contact highlight, live check, event log, matrix editor, post-run check
-M3-b4c	m3-collision	app	S	7	open	M3-b4b	A station robot without a tool is checked without the 50 mm stub; tests that used the stub on a station mount a tool
+M3-b4c	m3-collision	app	S	7	done	M3-b4b	A station robot without a tool is checked without the 50 mm stub; tests that used the stub on a station mount a tool
 M4-a1	m4-signals-interrupts	lib	M	5	done	M3-c6	Error model, ERR table, retry limit, TPWrite fix and the D3 ADR
 M4-a2a	m4-signals-interrupts	lib	M	8	done	M4-a1,M4-c2,M4-c3	Signal matrix, scripted inputs, outputs, blocked waits and motion on the machine
 M4-a2b	m4-signals-interrupts	lib	S	9	done	M4-a2a	Wait options (MaxTime, TimeFlag, ErrorNumber, TimeOutSignal) and WaitUntil polling
@@ -74,7 +74,7 @@ M4-c1	m4-services	lib	S	0	done		controller-api crate, trait vocabulary and ADR (
 M4-c2	m4-services	lib	L	6	done	M3-c6,M4-a1	Golden capture, then resumable explicit-stack machine, behaviour-preserving
 M4-c3	m4-services	lib	M	7	done	M4-c2	Canonical execution log with integer-microsecond times and source map
 M4-c4	m4-services	lib	L	12	done	M4-c3,M4-a2a,M4-a2b,M4-b1a,M4-b1b	Machine services: start/stop, steps, PP moves with rollback, override, watch
-M4-c5	m4-services	app	L	15	open	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trait impl, controller host, controller.* engine commands, simulate speed
+M4-c5	m4-services	app	L	15	done	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trait impl, controller host, controller.* engine commands, simulate speed
 M4-c6	m4-services	app	M	16	open	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
 M4-c7	m4-services	lib	S	8	done	M4-c3,M4-a2b,M4-b1b	A deep recursion of functions in expressions ends with its error in every build and on a small stack
 M4-d1a	northstar	app	M	16	open	M4-c5,M3-b4a,M3-b4b,M4-a3a,M4-a3b	Code-run stations and the one station-run entry point (run_station, station_source)
@@ -121,10 +121,10 @@ M8-2a3	m8-s2	app	M	3	done	M8-2a2,M8-3b-2	Budgets per provider with scope combo, 
 M8-2a4a	m8-s2	app	M	3	done	M8-2a0,M8-2a2,M8-3b-2	Fallback chain in ai-core: FallbackTarget, turn_chain, classification, Event::Fallback
 M8-2a4b	m8-s2	app	M	4	done	M8-2a3,M8-2a4a	Fallback in the assistant: chain, stickiness, ai.fallback, Preferences, SC-M8-03
 M8-2a5a	m8-s2	app	M	5	done	M8-2a4b	Deferred tool specs and tool references on the four wire formats
-M8-2a5b	m8-s2	app	M	6	open	M8-2a5a	Deferred tool mode in the assistant: tool_search, call_tool, search_tools
+M8-2a5b	m8-s2	app	M	6	done	M8-2a5a	Deferred tool mode in the assistant: tool_search, call_tool, search_tools
 M8-2a5c	m8-s2	app	S	30	optional	M8-2a5b,M8-live-1,M8-live-2a,M8-live-2b,M8-live-3	Optional OpenAI native client tool_search, off by default
-M8-2a8	m8-s2	app	S	7	open	M8-2a5b	Per-chat instructions and documented names ai.chat.new, ai.provider.test
-M8-2a9	m8-s2	app	M	8	open	M8-2a8	Pictures in the input, Markdown messages, collapsible tool rows
+M8-2a8	m8-s2	app	S	7	done	M8-2a5b	Per-chat instructions and documented names ai.chat.new, ai.provider.test
+M8-2a9	m8-s2	app	M	8	done	M8-2a8	Pictures in the input, Markdown messages, collapsible tool rows
 M8-2a6a	m8-s2	lib	S	7	done	M8-3b-4,M8-3c1,M8-3a6	Per-provider timeouts and reach errors in ai-core: timeout_ms, Unreachable and Reach, the WinHTTP codes, TurnError::Offline
 M8-2a6	m8-s2	app	M	9	open	M8-2a9,M8-3a6,M8-2a6a	Capped tool results with read_more, ai.result, timeout= and the offline words in the assistant
 M8-2a7	m8-s2	app	M	10	open	M8-2a6,M8-2a9	Allow rules from Spec kind, Apply all, sent-data log, ai.context, @module attachments
@@ -179,7 +179,7 @@ M8-ev2	m8-s6-everywhere	app	M	25	open	M8-ev1,M2-a2,M2-a3,M2-a5,M2-a7,M2-a8,M3-b4
 M8-ev3a	m8-s6-everywhere	app	M	26	open	M8-ev2	New commands for program and file actions nobody owns
 M8-ev3b	m8-s6-everywhere	app	M	27	open	M8-ev3a,M8-2a11	New commands for view, settings and Simulations manager actions
 M8-ev4	m8-s6-everywhere	app	M	28	open	M8-ev3b,M8-3c4,M8-6a4,M8-4c1,M8-5b4a,M8-5b4b,M8-2a11,REL-a4a,REL-a4b	DoD per CLAUDE.md audit for every M8 stage with quoted evidence
-M8-6a1	m8-s6-everywhere	app	M	6	open	M8-4a1,M8-3c1	Source core: discovery, worktrees, file tools, diff, allow-list
+M8-6a1	m8-s6-everywhere	app	M	6	done	M8-4a1,M8-3c1	Source core: discovery, worktrees, file tools, diff, allow-list
 M8-6a2	m8-s6-everywhere	app	M	15	open	M8-6a1,M8-4a2-1,M8-4a2-2	Allow-listed launcher runs in procjob jobs; launcher fmt and lint
 M8-6a3	m8-s6-everywhere	app	M	16	open	M8-6a2,M2-b4	Restart into a branch build and back to the official build
 M8-6a4	m8-s6-everywhere	app	M	18	open	M8-6a3,M8-4b2	Updates merge user branches; Source mode panel; the real run
@@ -187,7 +187,7 @@ REL-b5	release	lib	S	0	done		First publication: privacy scan, one clean commit, 
 REL-b4	release	app	S	5	done	M4-c1,M8-3c1,M1-a2a	Versioning: drop path-dependency versions, version_line, RELEASING.md, release-check
 REL-a1	release	app	M	7	done	M8-3c1,M8-3c3,M8-3b-1	Log file, diagnostics bundle, diagnostics/log commands, redaction on Redactor
 REL-a2	release	app	S	8	done	REL-a1	Crash reports: panic hook, next-start card, crash.list/show
-REL-b1a	release	app	S	6	open	REL-b4	Windows program: GUI subsystem, terminal attach, generated icon
+REL-b1a	release	app	S	6	done	REL-b4	Windows program: GUI subsystem, terminal attach, generated icon
 REL-b1b	release	lib	M	7	open	REL-b1a	Third-party notices, NSIS per-user installer, installer command in both launchers
 REL-a5	release	app	M	18	open	M4-d1a,M4-d1b,REL-a1,M2-a5	Bundled PlasmaCut-01 sample, welcome card, sample.open, SC-M0-02
 REL-a7	release	app	M	19	open	REL-a5,M2-a5	Accessibility: focus ring, default keys for primary actions, no colour-only status
@@ -208,7 +208,7 @@ REL-b3	release	lib	M	26	open	M1-a3,M1-a5,REL-a3c,REL-b1b,REL-b2	CI: coverage, re
 REL-c1	xplat	app	S	0	done		Cross-target clippy for Linux and macOS from the development PC
 REL-c2	xplat	lib	M	8	done	M8-3c1,M8-2a6a,M8-3b-4	HTTPS off Windows through the system curl, tested on both transports
 REL-c3a	xplat	lib	M	9	done	REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	Key stores for macOS and Linux in ai-core through security and secret-tool: secrets.rs split, Cached with peek, the child runner
-REL-c3	xplat	app	S	10	open	REL-c3a,REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	App side of the system key store: prime_secrets, peek in Preferences, the shared fake provider, SC-M8-30 through curl
+REL-c3	xplat	app	S	10	done	REL-c3a,REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	App side of the system key store: prime_secrets, peek in Preferences, the shared fake provider, SC-M8-30 through curl
 REL-c4	xplat	app	S	24	open	M2-b4,M8-6a3,M8-2a9,M8-3c1,M8-3c3,M6-c1a,M6-c1b,M8-4a2-1,M8-4a2-2,REL-c2	Recovery file locks, private api.txt, Windows-only clients hidden, system.info
 REL-c5	xplat	app	M	25	open	REL-c4,M2-b1,M4-e2,M8-3c3,M8-4a4,M8-6a2,REL-b1a,REL-b1b,REL-b4	Launcher parity: sh source guard, xcheck, doctor rows, parity test
 REL-c6	xplat	lib	S	27	open	REL-b3,REL-b5,REL-c2,REL-c3,REL-c4,REL-c5	CI jobs: curl on all systems, sh doctor/smoke, Keychain and Secret Service

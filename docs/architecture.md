@@ -20,7 +20,7 @@ All domain logic lives in UI-agnostic library crates with **zero** rendering or 
 | `station-model` | Station data model, persistence, versioning, migration; robot descriptions (the catalog of verified models) and their approximate link shells |
 | `viewport` | UI-agnostic view and interaction math: camera, picking rays, ray–mesh hits, snap modes (ADR-007) |
 | `kine` | Kinematics, motion generation, collision |
-| `virtual-controller` | RAPID interpreter, simulated I/O, execution services |
+| `virtual-controller` | RAPID interpreter, simulated I/O, execution services; implements `controller_api::RobotController` (`controller::VirtualController`, M4-c5) |
 | `controller-comms` | Real-controller protocols (RWS client) |
 | `controller-api` | The controller services trait (`RobotController`) and its vocabulary: load, PP, start / stop / step, speed override, watch, signals, state and events; zero-dependency; implemented by virtual-controller and controller-comms, driven by the app (ADR-015) |
 | `backup` | Station archive create / verify / restore |
@@ -30,7 +30,7 @@ All domain logic lives in UI-agnostic library crates with **zero** rendering or 
 | `fuzzkit` | Development-only fuzz engine (RNG, byte and line mutators, ddmin, guarded runs, worker-process pool, crash files, common CLI); also holds `golden`, the golden-file holds shared by every crate that keeps golden logs of the virtual controller (the machine record, the exact and the close hold, blessing; ENG-2e); standard library only; used only as a dev-dependency, never in the shipped program (D12, ADR-014) |
 | `codec` | Shared primitives: SHA-256, HMAC-SHA-256, SHA-1, MD5 (protocols that name them only), CRC-32, Adler-32, hex, Base64 standard and URL-safe, and an HTTP/1.1 reader (`http1`: message heads by strict or loose rules, or loose rules with bare LF line ends for the MCP server, body framing, chunked bodies, an answer writer for local servers); zero-dependency, standard library only, opens no socket; used by ai-core, controller-comms and mcp through their door modules (`mcp::b64` and `mcp::sign`; the MCP server's request reader and answer writer since ENG-2d), by backup (the station backup format, M7-a2; the manifest hashes through its door module `backup::sha256`, ENG-2c) and by openstation-app (the PNG checksums of `shot.rs`, ENG-2c); no private copy of these primitives is left in another crate (D11, ADR-016) |
 | `netguard` | The network guard: the one place that decides whether OpenStation may connect, listen or start a program (purposes, the switches of the settings, permits for user actions such as connecting to a controller) and the record of every attempt (`net.report`); zero-dependency, standard library only; asked by ai-core, controller-comms and the app immediately before each system call, every site listed in the app's `tests/network_sites.rs` (D6, package M8-3c1) |
-| `openstation-app` | The UI crate (ADR-001, approved): eframe/egui + wgpu application shell; thin layer over the crates above; implements `AutomationHook` |
+| `openstation-app` | The UI crate (ADR-001, approved): eframe/egui + wgpu application shell; thin layer over the crates above; implements `AutomationHook`; drives every controller through `controller-api` (D1): one controller host beside the station (`controller_host`, a thread in the window, in place without one) and the programs it loads (`vcbuild`) (M4-c5) |
 
 Dependency direction: **UI → domain crates, never the reverse.** If you feel the need for the reverse, stop and ask the user.
 
