@@ -640,6 +640,20 @@ Each scenario also needs its `e2e/scenarios/SC-M3-<nn>-<slug>.md` file in the pr
 - CI: runs on all three systems at 96 cases.
 - Docs: tick box 3 at integration; progress (cases, run time).
 - Depends on: M3-c1, M3-c2.
+- **As built (2026-12-23):** the test is on main and found a planner defect, so box 3 was not ticked. See M3-c10.
+
+### M3-c10 - the tool's angular acceleration near a reversal (M, small crates only; added by the lead 2026-12-23)
+- **What M3-a3 found** (its decision 4, in docs/decisions.md once its notes are moved, and in the test file's comments): at a fly-by point where the path turns nearly straight back (more than about 150°, seen from 169° to 179°), the tool's angular acceleration reaches up to 1.94 times the planning value, on about 1 random path in 2 900. The corner is short there (chord `2 r cos(θ/2)`), the reorientation zone spans only a few 0.5 mm steps of the planning grid, and the grid's estimate of how fast the turning rate changes (from differences of neighbouring steps) comes out too low, so the speed cap that should hold the angular acceleration is too high. Smallest case: `known_open_near_reversal_reproduction`; worst seen: `known_open_near_reversal_worst_seen` (both in `crates/kine/tests/motion_limits.rs`).
+- **The job:** make the planner hold the planning angular acceleration there, then set `KNOWN_OPEN_SHORT_REORIENTATION_ZONE` to `false`, turn the two reproduction tests into ordinary regression tests that assert the limit, and remove the exclusion from assertion 6.
+- **Approach, in order of preference; measure before choosing and say in the notes what was tried:**
+  1. Bound the change of the turning rate from the orientation blend itself. The tool turn inside a reorientation window is a known smooth function of the distance along the path (M3-c2), so its second derivative has an exact bound per window; use that bound for the cap in windows that span fewer than a set number of grid steps, instead of differences between steps.
+  2. Refine the planning grid inside such a window (sub-steps so that at least that number of points span it), leaving the grid elsewhere as it is.
+  3. Not acceptable: widening the reorientation zone beyond what the zone data says, or turning the fly-by point into a stop point, because both change the programmed path.
+- **Must not change:** anything outside these windows. Proof: every existing test of `kine` and `virtual-controller` passes unchanged, and the fixed-seed report lines of `motion_limits.rs` for assertions 1 to 5 and 7 are the same before and after (quote both). Cycle times of paths without a near-reversal fly-by point are identical; say by how much the affected paths get slower.
+- **Tests:** the two former reproduction tests now assert `angular acceleration <= 1.15 × planning` (the test file's existing margin); the random property and the fixed-seed test run with no excluded region; a release soak of 8 × 5 000 random paths (`PROPTEST_RNG_SEED` 1 to 8, as M3-a3 ran) with zero samples over the bound, quoted in the notes; a planning-time measurement on the 200-segment path of lead note L15 (it must stay within the per-sample target).
+- **Files:** `crates/kine/src/path.rs` (and the module that holds the orientation blend), `crates/kine/tests/motion_limits.rs`.
+- **Docs:** box 3 ("Property test: blended paths never exceed programmed speed/acceleration limits") is claimed by this package, with the soak lines as evidence; decisions (what was changed and why); progress.
+- **Depends on:** M3-a3 (the test), M3-c6 (the same file is being changed by it). M3-a2 comes after this package, so the golden trajectories are blessed once.
 
 ### M3-a2 - golden trajectories with OPENSTATION_BLESS (S, small crates only)
 - Files: add `crates/kine/tests/golden_trajectories.rs`, `crates/kine/tests/common/golden.rs` (`compare_or_bless`, `compare_or_bless_with`) and `crates/kine/tests/golden/*.traj` (8 files). No `Cargo.toml` change.

@@ -64,7 +64,7 @@ The crate `codec`, and the three crates and the app using it in place of their c
 ### ENG-2c — the app and station-model use `codec` (S; builds the app)
 
 - **Depends on:** ENG-2a.
-- **Files:** `crates/codec/src/checksum.rs` (`adler32` and its vector, if ENG-2a did not already carry it), `openstation-app/Cargo.toml`, `openstation-app/src/shot.rs` (the PNG writer's `crc32` and `adler32`), `station-model/Cargo.toml` (dev-dependency) and the Base64 test helper in `station-model/src/import.rs`; any other private copy found by a search for the function names in the table above.
+- **Files:** `openstation-app/Cargo.toml`, `openstation-app/src/shot.rs` (the PNG writer's `crc32` and `adler32`; ENG-2a already put `adler32` into `codec::checksum`), `station-model/Cargo.toml` (dev-dependency) and the Base64 test helper in `station-model/src/import.rs`; the two copies ENG-2a found outside its files: `mcp/src/b64.rs` (keep what `sign::open` accepts today: use `codec::base64::decode_lenient` or keep a named lenient path, and say which) and `backup/src/sha256.rs`; any other private copy found by a search for the function names in the table above.
 - **Tests:** the PNG writer's existing tests pass unchanged (they pin the bytes of a written file).
 - **Docs:** a search result in the notes showing that no private copy of a `codec` primitive is left in the workspace.
 

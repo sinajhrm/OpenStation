@@ -1,4 +1,3 @@
-// Shared-primitive candidate: see docs/completion-plan.md (codec)
 //! Checking an RSA signature over SHA-256 (RSASSA-PKCS1-v1_5, the `RS256`
 //! of an identity token), with whole numbers written here: no RSA crate.
 //!

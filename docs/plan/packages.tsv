@@ -41,7 +41,8 @@ M3-c4	m3-tests-motion	lib	S	3	done	M3-c3,M3-c1	Singularity distances, per-move m
 M3-c6	m3-tests-motion	lib	L	4	open	M3-c4,M3-c3	Fly-by on joint moves: plan_joint_chain and joint queue in the VC
 M3-a1	m3-tests-motion	lib	S	1	done	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
 M3-a3	m3-tests-motion	lib	S	2	open	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
-M3-a2	m3-tests-motion	lib	S	5	open	M3-c1,M3-c2,M3-c6	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
+M3-c10	m3-tests-motion	lib	M	5	open	M3-a3,M3-c6	Reorientation near a reversal keeps the tool's angular acceleration within the planning value; M3-a3's known-open flag goes
+M3-a2	m3-tests-motion	lib	S	6	open	M3-c1,M3-c2,M3-c6,M3-c10	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
 M3-c7	m3-tests-motion	app	S	3	open	M3-c1,M3-c2,M3-c3	Motion E2E scenarios SC-M3-10, SC-M3-11, SC-M3-12 through the app
 M3-c8	m3-tests-motion	app	M	4	open	M3-c4	Singularity reporting in both Run tabs, motion.singularities, SC-M3-13
 M3-c9	m3-tests-motion	app	S	5	open	M3-c6	Joint fly-by E2E scenario SC-M3-15 through the app
