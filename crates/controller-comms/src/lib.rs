@@ -28,11 +28,20 @@
 //! # Status
 //!
 //! The client is being built in steps (`docs/milestones/m6-controller-comms.md`).
-//! What exists so far signs in to a RobotWare 6 controller and asks it for
-//! each thing OpenStation needs, one request at a time. The event stream
-//! (the WebSocket of a subscription), the worker thread and RobotWare 7 are
-//! not written yet, and nothing has been run against a real controller:
+//! What exists so far signs in to a RobotWare 6 controller, asks it for
+//! each thing OpenStation needs, follows its state, and stands behind the
+//! controller services trait of `controller-api`. RobotWare 7 is not
+//! written yet, the application does not use any of it yet, and nothing has
+//! been run against a real controller:
 //!
+//! - [`controller`]: [`RwsController`], a real controller as a
+//!   `controller_api::RobotController`, with what a real controller does
+//!   not offer switched off in its capabilities;
+//! - [`link`]: [`Link`], one connection kept by a worker thread, so that no
+//!   caller waits on the network for longer than it says; a stop
+//!   ([`Link::stop_now`]) goes out at once on a connection of its own;
+//! - [`watch`]: the event stream ([`Event`]): a subscription's WebSocket,
+//!   or asking twice a second when there is none;
 //! - [`client`]: [`Rws`], the typed client: identity and version, the
 //!   panel, tasks, modules and pointers, file upload and module load under
 //!   mastership (with remote access in manual mode), program pointer,
@@ -55,9 +64,11 @@
 //!   runs, and fails on purpose when told to ([`Fault`]). It does not run
 //!   RAPID, and it proves nothing about a real controller;
 //! - the one place that opens a socket, behind a [`Gate`] (private);
+//! - the WebSocket client of RFC 6455 (private);
 //! - hashes and base64 for sign-in and the WebSocket handshake (private).
 
 pub mod client;
+pub mod controller;
 pub mod cookies;
 pub mod dialect;
 pub mod digest;
@@ -65,24 +76,30 @@ pub mod error;
 pub mod form;
 mod hash;
 pub mod http;
+pub mod link;
 pub mod mock;
 mod net;
+pub mod watch;
+mod ws;
 pub mod xhtml;
 
 pub use client::{
     BaseFrame, Clock, Config, Cycle, ElogKind, ElogMessage, EventKind, ExecState, Execution, Hello,
-    Identity, MastershipGuard, ModuleInfo, ModuleKind, ModuleLoad, PageRef, Panel, Pointer,
-    Pointers, Position, Priority, Privilege, RemoteAccess, RemotePath, ReportedCycle, RmmpPoll,
-    Rws, Signal, SignalKind, SignalPage, SignalPath, StopMode, Subscription, SystemClock,
+    Identity, LoadOutcome, MastershipGuard, ModuleInfo, ModuleKind, ModuleLoad, PageRef, Panel,
+    Pointer, Pointers, Position, Priority, Privilege, RemoteAccess, RemotePath, ReportedCycle,
+    RmmpPoll, Rws, Signal, SignalKind, SignalPage, SignalPath, StopMode, Subscription, SystemClock,
     SystemInfo, TaskExecState, TaskInfo, TaskState, decode_events, events_of,
 };
+pub use controller::{RwsController, encode_latin1};
 pub use cookies::CookieJar;
 pub use dialect::{Address, Dialect, Domain, Scheme};
 pub use digest::{Auth, Secret, Session};
 pub use error::{CtrlState, Doing, NotAllowed, OpMode, RwsError};
 pub use http::{Limits, Phase, Request, Response, TcpTransport, Transport, TransportError};
+pub use link::{Answer, Ask, Link, LinkOptions, Snapshot, Stopper, TransportFactory};
 pub use mock::{ElogRow, Exchange, Fault, MockController, MockOptions, RmmpScript, RmmpState};
 pub use net::Gate;
+pub use watch::{Event, Stream};
 
 /// This crate's version as compiled into the binary.
 #[must_use]

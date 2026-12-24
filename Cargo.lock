@@ -744,6 +744,7 @@ name = "controller-comms"
 version = "0.0.1"
 dependencies = [
  "codec",
+ "controller-api",
 ]
 
 [[package]]

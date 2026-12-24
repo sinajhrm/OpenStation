@@ -27,8 +27,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::cookies::CookieJar;
 use crate::dialect::{Address, Dialect, Domain};
 use crate::digest::{Secret, Session};
 use crate::error::{
@@ -174,15 +176,23 @@ struct Paced {
     urgent: bool,
 }
 
-impl Transport for Paced {
-    fn send(&mut self, req: &Request, timeout: Duration) -> Result<Response, TransportError> {
-        if let Some(last) = self.last
-            && !self.urgent
-        {
+impl Paced {
+    /// Waits until the pace lets the next request go out. A request sent
+    /// right after it goes out at once.
+    fn wait(&mut self) {
+        if let Some(last) = self.last {
             let since = self.clock.now().saturating_duration_since(last);
             if let Some(wait) = MIN_INTERVAL.checked_sub(since).filter(|w| !w.is_zero()) {
                 self.clock.sleep(wait);
             }
+        }
+    }
+}
+
+impl Transport for Paced {
+    fn send(&mut self, req: &Request, timeout: Duration) -> Result<Response, TransportError> {
+        if !self.urgent {
+            self.wait();
         }
         self.last = Some(self.clock.now());
         self.inner.send(req, timeout)
@@ -570,6 +580,23 @@ pub struct ModuleLoad<'a> {
     pub replace: bool,
 }
 
+/// What a load that worked left behind
+/// ([`Rws::upload_and_load_reporting`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoadOutcome {
+    /// The controller's refusal to take the mastership of the program
+    /// back after the load, when it refused. The module is loaded all the
+    /// same; the mastership then stays with this session until it ends.
+    pub release_refused: Option<RwsError>,
+}
+
+/// The two fields of a stop: `stopmode`, and `usetsp=normal`, the page's
+/// default (page `rapid_execution_stop_page`). One place for the client
+/// and for the stop that goes out on a connection of its own.
+pub(crate) fn stop_fields(mode: StopMode) -> [(&'static str, &'static str); 2] {
+    [("stopmode", mode.as_wire()), ("usetsp", "normal")]
+}
+
 // ---- What a controller answers -----------------------------------------------------
 
 /// Declares the words of a value list from the manual, with an `Unknown`
@@ -945,10 +972,9 @@ pub struct BaseFrame {
 }
 
 /// Something that changed on the controller, read from a subscription's
-/// answer or from an event document.
-///
-/// More kinds come with the event stream (a lost stream, the fall back to
-/// polling).
+/// answer or from an event document, or something that happened to the
+/// event stream itself (the last three kinds, which only [`crate::Link`]
+/// makes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EventKind {
@@ -970,6 +996,17 @@ pub enum EventKind {
         /// Its logical value, as text.
         lvalue: String,
     },
+    /// A message was added to the controller's event log. The manual
+    /// documents no event for that; the log is read every two seconds
+    /// while the controller is watched.
+    Log(ElogMessage),
+    /// The event stream ended, or the controller could not be asked for
+    /// its state. The text is the reason, as a sentence for the user.
+    Lost(String),
+    /// From here on the state is read by asking the controller twice a
+    /// second, because there is no event stream, or it could not be
+    /// opened, or it was lost.
+    Polling,
 }
 
 /// A subscription the controller accepted.
@@ -1581,6 +1618,9 @@ pub struct Rws {
     /// user. A session the controller has replaced since (other cookies)
     /// has not registered.
     registered: Option<String>,
+    /// A copy of the session cookies that is kept current for a second
+    /// connection of the same session ([`Rws::share_cookies`]).
+    shared: Option<Arc<Mutex<CookieJar>>>,
 }
 
 impl fmt::Debug for Rws {
@@ -1653,6 +1693,7 @@ impl Rws {
             timeout: config.timeout.max(Duration::from_millis(1)),
             retcodes: HashMap::new(),
             registered: None,
+            shared: None,
         };
         match rws.greet() {
             Ok(hello) => Ok((rws, hello)),
@@ -1688,7 +1729,32 @@ impl Rws {
             let request = self.request("GET", self.dialect.logout());
             let _ = self.exchange(request, "logging out");
             self.session.forget();
+            self.publish_cookies();
         }
+    }
+
+    /// Keeps `shared` a current copy of the session cookies, renewed after
+    /// every request, for the one other connection the session may have
+    /// ("A single session can accommodate ... two HTTP connections", rev
+    /// M, index, "Session"): a stop that must not wait for this
+    /// connection. The copy is empty while no session exists.
+    pub(crate) fn share_cookies(&mut self, shared: Arc<Mutex<CookieJar>>) {
+        self.shared = Some(shared);
+        self.publish_cookies();
+    }
+
+    fn publish_cookies(&self) {
+        if let Some(shared) = &self.shared {
+            let mut held = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if *held != *self.session.cookies() {
+                *held = self.session.cookies().clone();
+            }
+        }
+    }
+
+    /// The time by this client's clock.
+    pub(crate) fn now(&self) -> Instant {
+        self.transport.clock.now()
     }
 
     /// The controller's address as `host:port`.
@@ -1728,8 +1794,13 @@ impl Rws {
 
     /// Sends one request and returns the answer whatever its status.
     fn exchange(&mut self, request: Request, during: &'static str) -> Result<Response, RwsError> {
-        self.session
-            .send(&mut self.transport, request, during, self.timeout)
+        let answer = self
+            .session
+            .send(&mut self.transport, request, during, self.timeout);
+        // A sign-in on the way may have changed the cookies, also when
+        // the request failed in the end.
+        self.publish_cookies();
+        answer
     }
 
     /// Sends one request; an answer outside 2xx is the refusal as an
@@ -2196,6 +2267,23 @@ impl Rws {
         load: &ModuleLoad<'_>,
         cancel: &AtomicBool,
     ) -> Result<(), RwsError> {
+        self.upload_and_load_reporting(load, cancel).map(drop)
+    }
+
+    /// [`Rws::upload_and_load`], which also tells what a load that worked
+    /// left behind: a controller that refused to take the mastership back
+    /// afterwards ([`LoadOutcome::release_refused`]). The load is a
+    /// success all the same; the caller can pass the refusal on as a
+    /// warning.
+    ///
+    /// # Errors
+    ///
+    /// As [`Rws::upload_and_load`].
+    pub fn upload_and_load_reporting(
+        &mut self,
+        load: &ModuleLoad<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<LoadOutcome, RwsError> {
         check_name("task", load.task)?;
         check_name("module", load.module)?;
         for module in load.unload {
@@ -2244,7 +2332,7 @@ impl Rws {
         // worked must not read as failed because the release was refused
         // (a caller would send the module again). Mastership ends with
         // the session at the latest.
-        let _ = guard.release();
+        let released = guard.release();
         loaded?;
 
         let listed = self
@@ -2260,7 +2348,16 @@ impl Rws {
                 task = load.task
             )));
         }
-        Ok(())
+        Ok(LoadOutcome {
+            release_refused: released.err(),
+        })
+    }
+
+    /// Gives the mastership of the program back, for a session that still
+    /// holds it because an earlier release was refused
+    /// ([`LoadOutcome::release_refused`]).
+    pub(crate) fn release_program_mastership(&mut self) -> Result<(), RwsError> {
+        self.release_mastership(self.dialect.program_domain())
     }
 
     // ---- Remote access in manual mode ---------------------------------------------------
@@ -2548,6 +2645,17 @@ impl Rws {
     ///
     /// The controller's refusal.
     pub fn start(&mut self, cycle: Cycle) -> Result<(), RwsError> {
+        self.start_if(cycle, &|| true)
+    }
+
+    /// [`Rws::start`] that asks `go` at the last moment before the start
+    /// request goes out: after the wait for the pace, and again before the
+    /// request is repeated under mastership. When `go` says no, nothing
+    /// more is sent and the answer is [`RwsError::Cancelled`].
+    ///
+    /// This is for the connection's worker, which must not send a start
+    /// once a stop was asked for.
+    pub(crate) fn start_if(&mut self, cycle: Cycle, go: &dyn Fn() -> bool) -> Result<(), RwsError> {
         let fields = [
             ("regain", "continue"),
             ("execmode", "continue"),
@@ -2557,6 +2665,12 @@ impl Rws {
             ("alltaskbytsp", "false"),
         ];
         self.with_mastership_if_asked(|rws| {
+            // The pace first: `go` is asked when the request can go out
+            // at once, not 50 ms before it does.
+            rws.transport.wait();
+            if !go() {
+                return Err(RwsError::Cancelled);
+            }
             rws.post(
                 rws.dialect.exec_start(),
                 &fields,
@@ -2579,7 +2693,7 @@ impl Rws {
         self.transport.urgent = true;
         let stopped = self.post(
             self.dialect.exec_stop(),
-            &[("stopmode", mode.as_wire()), ("usetsp", "normal")],
+            &stop_fields(mode),
             "stopping the program",
             refused("to stop the program"),
         );
@@ -2971,6 +3085,7 @@ impl Rws {
         let request = self.request("GET", self.dialect.logout());
         self.accepted(request, "logging out", refused("to log out"))?;
         self.session.forget();
+        self.publish_cookies();
         Ok(())
     }
 }

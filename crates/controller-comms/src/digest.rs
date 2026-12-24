@@ -496,6 +496,15 @@ pub fn digest_header(
 /// controller's own network that is the level HTTP digest offers at all.
 #[must_use]
 pub fn cnonce() -> String {
+    hex(&random_bytes())
+}
+
+/// Sixteen bytes that differ from call to call, made as [`cnonce`]
+/// describes. The WebSocket handshake takes its key and its frame masks
+/// from here too: RFC 6455 asks for a key picked at random and a mask the
+/// other side cannot foresee, against caches between the two, and a
+/// controller is reached without any.
+pub(crate) fn random_bytes() -> [u8; 16] {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let now = SystemTime::now()
@@ -509,7 +518,7 @@ pub fn cnonce() -> String {
         hasher.write_u8(salt);
         *half = hasher.finish().to_be_bytes();
     }
-    hex(&bytes)
+    bytes
 }
 
 fn not_sent(why: &str) -> RwsError {
@@ -660,6 +669,17 @@ impl Session {
             *held = None;
         }
         self.answered = false;
+    }
+
+    /// Takes over the cookies of the session another connection of the
+    /// same client signed in ("A single session can accommodate ... two
+    /// HTTP connections", manual, index, "Session"): the next request of
+    /// this value then belongs to that session without a sign-in of its
+    /// own. With cookies in hand the session counts as answered, so a 503
+    /// is read as "that session is gone" and answered by one new sign-in.
+    pub(crate) fn adopt_cookies(&mut self, jar: CookieJar) {
+        self.answered = !jar.is_empty();
+        self.jar = jar;
     }
 
     /// Sends `req` and returns the controller's answer, signing in on the
