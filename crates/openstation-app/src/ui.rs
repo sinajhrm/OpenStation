@@ -1420,7 +1420,7 @@ impl OpenStationApp {
         let result = {
             let state = &self.automation.state;
             match state.robot.as_ref() {
-                Some(robot) => program::simulate_source(
+                Some(robot) => program::simulate_source_with(
                     &state.station,
                     robot,
                     state
@@ -1429,6 +1429,11 @@ impl OpenStationApp {
                         .map(|c| c.text.clone())
                         .unwrap_or_default(),
                     robotware,
+                    "main",
+                    &program::RunControls {
+                        io: state.io.setup_for_run(None),
+                        ..program::RunControls::default()
+                    },
                 ),
                 None => Err(program::SimError::Program(program::ProgramError::NoRobot)),
             }
@@ -1458,7 +1463,15 @@ impl OpenStationApp {
             let result = {
                 let state = &self.automation.state;
                 match state.robot.as_ref() {
-                    Some(robot) => program::simulate(&state.station, robot, &state.program),
+                    Some(robot) => program::simulate_with(
+                        &state.station,
+                        robot,
+                        &state.program,
+                        &program::RunControls {
+                            io: state.io.setup_for_run(None),
+                            ..program::RunControls::default()
+                        },
+                    ),
                     None => Err(program::SimError::Program(program::ProgramError::NoRobot)),
                 }
             };
@@ -1480,12 +1493,13 @@ impl OpenStationApp {
                         robot.joints,
                         source,
                         state.program.robotware.clone(),
+                        state.io.setup_for_run(None),
                     )
                 })
                 .map_err(program::SimError::Program),
             None => Err(program::SimError::Program(program::ProgramError::NoRobot)),
         };
-        let (model, base, joints, source, robotware) = match prepared {
+        let (model, base, joints, source, robotware, io) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.finish_simulation(Err(e));
@@ -1522,6 +1536,7 @@ impl OpenStationApp {
             let controls = program::RunControls {
                 stop: Some(std::sync::Arc::clone(&stop)),
                 progress_ms: Some(ms),
+                io,
             };
             let result =
                 program::run_source(&model, base, joints, source, &robotware, "main", &controls);

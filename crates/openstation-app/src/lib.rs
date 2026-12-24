@@ -76,6 +76,9 @@
 //!   checked file, restored into a folder in one step.
 //! - [`diag`]: the log of every run, the diagnostics bundle (`diagnostics`,
 //!   `diagnostics.save`) and the redaction both go through.
+//! - [`io`]: the simulated I/O of the station or the opened backup (signal
+//!   list, scripted inputs, automatic answer) that every run uses and the
+//!   `io.*` commands change.
 
 pub mod agent;
 pub mod align;
@@ -99,6 +102,7 @@ pub mod holes;
 pub mod hook;
 pub mod i18n;
 pub mod imported;
+pub mod io;
 pub mod jobs;
 pub mod journal;
 pub mod jsonio;

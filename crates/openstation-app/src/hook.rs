@@ -17,6 +17,12 @@
 //! answers with a precise `Unsupported` error naming that milestone;
 //! nothing is faked.
 //!
+//! M4's simulated I/O: every run takes the station's I/O model
+//! ([`crate::io::IoModel::setup_for_run`]); `SetSignal` sets the value a
+//! signal starts with in the next run, as `io.signal.edit initial=` does,
+//! and the `Signal` probe reads the last run's last value, or that start
+//! value for a signal the run never drove.
+//!
 //! M2's vocabulary (ADR-002 addendum): `SetDisplay` and `SetGlobalDisplay`
 //! end in the same [`AppState`] calls as the `display.set` and
 //! `display.global` commands, `SetSnapMode` sets what `snap.mode` sets, and
@@ -403,8 +409,9 @@ impl AppAutomation {
             speed_override: 1.0,
             warm_start: false,
         };
+        let io = self.state.io.setup_for_run(Some(&*cell));
         let job = cell
-            .job(&settings)
+            .job_with_io(&settings, io)
             .map_err(|e| AutomationError::InvalidState {
                 reason: format!("simulation could not start: {e}"),
             })?;
@@ -691,7 +698,32 @@ impl AutomationHook for AppAutomation {
                 robot.set_joints(&mut self.state.station, values);
                 Ok(())
             }
-            StationOp::SetSignal { .. } => Err(unsupported("signal forcing", "M4")),
+            StationOp::SetSignal { name, value } => {
+                // The value the signal starts with in the next run, as
+                // `io.signal.edit names=<name> initial=<v>` sets it (one
+                // undo step). Forcing a signal during a live run belongs
+                // to the controller services (M4-c4, M4-c5).
+                if name.contains([',', '*'])
+                    || name.trim().is_empty()
+                    || name.trim_start().starts_with('@')
+                {
+                    return Err(AutomationError::InvalidState {
+                        reason: format!("'{name}' is not one signal name"),
+                    });
+                }
+                let call = crate::api::Call::new("io.signal.edit")
+                    .with("names", &name)
+                    .with("initial", crate::api::facade_value(value));
+                let mut ctx = crate::api::Ctx {
+                    app: self,
+                    settings: None,
+                };
+                crate::api::run(&mut ctx, &call).map(|_| ()).map_err(|e| {
+                    AutomationError::InvalidState {
+                        reason: format!("cannot set signal '{name}': {}", e.message),
+                    }
+                })
+            }
             StationOp::SetDisplay { id, change } => {
                 let obj = self.display_object(&id)?;
                 let edit = self.display_edit(obj, &id, change)?;
@@ -789,12 +821,15 @@ impl AutomationHook for AppAutomation {
         };
         let started = std::time::Instant::now();
         crate::diag::log_run_start("main");
+        let controls = program::RunControls {
+            io: self.state.io.setup_for_run(None),
+            ..program::RunControls::default()
+        };
         let sim =
-            program::simulate(&self.state.station, robot, &self.state.program).map_err(|e| {
-                AutomationError::InvalidState {
+            program::simulate_with(&self.state.station, robot, &self.state.program, &controls)
+                .map_err(|e| AutomationError::InvalidState {
                     reason: format!("simulation could not start: {e}"),
-                }
-            })?;
+                })?;
         let report = &sim.report;
         crate::diag::log_run("main", report);
         let outcome = report.error.clone();
@@ -891,21 +926,38 @@ impl AutomationHook for AppAutomation {
                 )))
             }
             Probe::Signal(name) => {
-                let Some(sim) = &self.last_sim else {
-                    return Err(AutomationError::InvalidState {
-                        reason: "no simulation has run yet — call simulate first".to_owned(),
-                    });
-                };
-                let last = sim
-                    .report
-                    .io_trace
-                    .iter()
-                    .rev()
-                    .find(|e| e.name.eq_ignore_ascii_case(name));
-                match last {
-                    Some(e) => Ok(ProbeValue::Signal(signal_out(e.value))),
-                    None => Err(AutomationError::InvalidState {
-                        reason: format!("the last run never drove a signal named '{name}'"),
+                // The last run's last value; a signal it never drove reads
+                // the value it starts with in the list (what `SetSignal`
+                // sets), so set-then-probe needs no run.
+                let last = self.last_sim.as_ref().and_then(|sim| {
+                    sim.report
+                        .io_trace
+                        .iter()
+                        .rev()
+                        .find(|e| e.name.eq_ignore_ascii_case(name))
+                });
+                if let Some(e) = last {
+                    return Ok(ProbeValue::Signal(signal_out(e.value)));
+                }
+                let listed = self
+                    .state
+                    .io
+                    .rows(self.state.cell.as_ref())
+                    .into_iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name));
+                match (listed, &self.last_sim) {
+                    (Some(r), _) => Ok(ProbeValue::Signal(signal_out(r.initial))),
+                    (None, None) => Err(AutomationError::InvalidState {
+                        reason: format!(
+                            "no simulation has run yet and no signal named '{name}' is listed \
+                             — call simulate first, or io.signal.add it"
+                        ),
+                    }),
+                    (None, Some(_)) => Err(AutomationError::InvalidState {
+                        reason: format!(
+                            "the last run never drove a signal named '{name}', and it is not \
+                             in the signal list"
+                        ),
                     }),
                 }
             }

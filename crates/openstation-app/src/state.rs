@@ -185,6 +185,12 @@ pub struct AppState {
     /// The user's collision settings: pairs turned on or off over the
     /// default matrix, and the near-miss clearance (`collision`).
     pub collision: crate::collision::CollisionSettings,
+    /// The simulated I/O the user set up (`io.*`): the station's own
+    /// signals, the scripted inputs, start values for a backup's EIO.cfg
+    /// signals, and a station's automatic answer. Every run of the
+    /// station or the opened backup uses it
+    /// ([`crate::io::IoModel::setup_for_run`]).
+    pub io: crate::io::IoModel,
 }
 
 impl Default for AppState {
@@ -215,6 +221,7 @@ impl Default for AppState {
             work_frame: crate::align::FrameChoice::World,
             measures: crate::measure::Book::default(),
             collision: crate::collision::CollisionSettings::default(),
+            io: crate::io::IoModel::default(),
         }
     }
 }
@@ -251,6 +258,7 @@ impl AppState {
             work_frame: self.work_frame,
             measures: self.measures.clone(),
             collision: self.collision.clone(),
+            io: self.io.clone(),
         }
     }
 }

@@ -1796,7 +1796,16 @@ impl OpenStationApp {
         let result = {
             let state = &self.automation.state;
             match state.robot.as_ref() {
-                Some(robot) => program::simulate_path(&state.station, robot, &state.program, &name),
+                Some(robot) => program::simulate_path_with(
+                    &state.station,
+                    robot,
+                    &state.program,
+                    &name,
+                    &program::RunControls {
+                        io: state.io.setup_for_run(None),
+                        ..program::RunControls::default()
+                    },
+                ),
                 None => Err(program::SimError::Program(program::ProgramError::NoRobot)),
             }
         };

@@ -561,6 +561,12 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
     if let Some(c) = collision {
         fields.push(("collision".to_owned(), c));
     }
+    // The simulated I/O (optional, additive, no new version: an older
+    // build passes over it; written only when something is set up, so
+    // other stations keep their bytes).
+    if let Some(io) = crate::io::to_json(state) {
+        fields.push(("io".to_owned(), io));
+    }
     let doc = Json::Obj(fields);
     jsonio::write(&doc).map_err(|e| ArchiveError::Json(e.to_string()))
 }
@@ -1050,6 +1056,17 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
     // The collision settings (version 6); a pair naming an object the file
     // does not hold is dropped.
     state.collision = read_collision(&doc, &object_map)?;
+    // The simulated I/O, after the linked backup (its automatic answer is
+    // the backup's).
+    if let Some(io) = doc.get("io").filter(|v| !v.is_null()) {
+        let linked = doc
+            .get("backup")
+            .filter(|b| !b.is_null())
+            .and_then(|b| b.get("origin"))
+            .and_then(Json::str)
+            .is_some();
+        crate::io::from_json(&mut state, io, linked).map_err(schema)?;
+    }
     #[allow(clippy::cast_possible_truncation)]
     state.restore_counters(state.station.targets().len() as u32);
     Ok(state)

@@ -159,6 +159,7 @@ fn simulations_stop_when_asked() {
     let controls = RunControls {
         stop: Some(Arc::clone(&stop)),
         progress_ms: None,
+        ..RunControls::default()
     };
     let sim = program::run_source(
         &robot.model,

@@ -101,6 +101,12 @@ pub enum Step {
     /// Put these collision settings back (the pairs turned on or off over
     /// the default matrix, and the clearance): the whole value is swapped.
     CollisionMatrix(Box<crate::collision::CollisionSettings>),
+    /// Put this I/O model back (signals, scripted inputs, start values,
+    /// the station's automatic answer): the whole value is swapped.
+    Io(Box<crate::io::IoModel>),
+    /// Give the opened backup this automatic answer to waits
+    /// ([`ImportedCell::response_s`]).
+    CellResponse(Option<f64>),
 }
 
 /// A step with what the Edit menu calls it.
@@ -397,6 +403,15 @@ impl AppState {
             Step::CollisionMatrix(settings) => {
                 let before = std::mem::replace(&mut self.collision, *settings);
                 Ok(Step::CollisionMatrix(Box::new(before)))
+            }
+            Step::Io(model) => {
+                let before = std::mem::replace(&mut self.io, *model);
+                Ok(Step::Io(Box::new(before)))
+            }
+            Step::CellResponse(response) => {
+                let cell = self.cell.as_mut().ok_or_else(gone)?;
+                let before = std::mem::replace(&mut cell.response_s, response);
+                Ok(Step::CellResponse(before))
             }
             Step::Batch(steps) => {
                 let mut inverses: Vec<Step> = Vec::with_capacity(steps.len());

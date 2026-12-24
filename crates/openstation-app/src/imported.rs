@@ -443,22 +443,30 @@ impl SignalKind {
     }
 
     /// The signal type a signal instruction works on.
-    // ASSUMPTION: A34 — Set, Reset, InvertDO and WaitDO take a digital
-    // output and WaitDI a digital input. Their syntax is verified
-    // (decisions.md, M1 signal instructions); the argument data types are
-    // read from the instruction names (docs/decisions.md A34).
+    ///
+    /// The data types are the manual's (3HAC050917-001 rev AC): `Set`
+    /// p. 694, `Reset` p. 613, `InvertDO` p. 286, `WaitDO` p. 1043 take a
+    /// `signaldo`, `WaitDI` p. 1037 a `signaldi` (this verifies what A34
+    /// assumed). `SetDO`, `PulseDO`, `SetAO`, `SetGO`, `ISignalDI` and
+    /// `ISignalDO` take the types the virtual controller checks for them
+    /// (`signaldo`, `signaldo`, `signalao`, `signalgo`, `signaldi`,
+    /// `signaldo`; docs/decisions.md, packages M4-a2a and M4-b1a).
     #[must_use]
     pub fn expected_by(instruction: &str) -> Option<Self> {
         match instruction.to_ascii_lowercase().as_str() {
-            "set" | "reset" | "invertdo" | "waitdo" => Some(Self::Do),
-            "waitdi" => Some(Self::Di),
+            "set" | "reset" | "invertdo" | "waitdo" | "setdo" | "pulsedo" | "isignaldo" => {
+                Some(Self::Do)
+            }
+            "waitdi" | "isignaldi" => Some(Self::Di),
+            "setao" => Some(Self::Ao),
+            "setgo" => Some(Self::Go),
             _ => None,
         }
     }
 }
 
 /// One signal of the backup's I/O configuration (`SYSPAR/EIO.cfg`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IoSignal {
     /// The signal name (RAPID compares it without case, sysparam p. 321).
     pub name: String,
@@ -466,12 +474,18 @@ pub struct IoSignal {
     pub kind: SignalKind,
     /// The I/O device it is mapped to, when given.
     pub device: Option<String>,
+    /// The value it starts with, when its entry gives one (`-Default`);
+    /// a controller's default is 0 (3HAC050948-001 rev AD p. 330).
+    // ASSUMPTION: A-M4-U12 - the attribute is spelled `-Default` in
+    // EIO.cfg; the manual on file prints no cfg names (docs/decisions.md,
+    // package M4-a3a).
+    pub default: Option<f64>,
     /// Line of its entry in EIO.cfg.
     pub line: usize,
 }
 
 /// The backup's I/O configuration, as far as OpenStation reads it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct IoConfig {
     /// `EIO_SIGNAL` entries in file order.
     pub signals: Vec<IoSignal>,
@@ -491,6 +505,10 @@ impl IoConfig {
                     name: inst.get("Name")?.to_owned(),
                     kind: SignalKind::parse(inst.get("SignalType").unwrap_or_default()),
                     device: inst.get("Device").map(str::to_owned),
+                    default: inst
+                        .get("Default")
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite()),
                     line: inst.line,
                 })
             })
@@ -510,8 +528,10 @@ impl IoConfig {
     }
 }
 
-/// A signal instruction of the program (the ones the simulator runs:
-/// `Set`, `Reset`, `InvertDO`, `WaitDI`, `WaitDO`).
+/// A signal instruction of the program: `Set`, `Reset`, `InvertDO`,
+/// `WaitDI`, `WaitDO`, and the system procedures whose first argument is a
+/// signal written by name (`SetDO`, `PulseDO`, `SetAO`, `SetGO`,
+/// `ISignalDI`, `ISignalDO`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignalUse {
     /// The signal as written.
@@ -2044,9 +2064,15 @@ fn place(
                     order.push(CellStep::Move(out.moves.len()));
                     out.moves.push(mv);
                 }
-                Step::Call { name, .. } => {
+                Step::Call {
+                    name, signal, span, ..
+                } => {
                     calls.push(name.clone());
                     order.push(CellStep::Call(name.clone()));
+                    if let Some(signal) = signal {
+                        out.signal_uses
+                            .push(signal_use(image, lines, signal, routine, *span));
+                    }
                 }
                 Step::SetSignal { signal, span, .. } => {
                     if !signals.contains(signal) {
@@ -3254,12 +3280,32 @@ fn changed_lines(old: &str, new: &str) -> Option<Vec<usize>> {
 // Simulation
 
 impl ImportedCell {
-    /// Prepare a run of `settings.entry` on the virtual controller.
+    /// Prepare a run of `settings.entry` on the virtual controller, with
+    /// the backup's own I/O: the signals of its EIO.cfg and the automatic
+    /// answer of [`ImportedCell::response_s`], no scripted inputs
+    /// ([`crate::io::IoModel::setup_for_run`] of an empty model).
     ///
     /// # Errors
     /// [`CellError`] when the program does not build, the robot is not the
     /// modeled one, or the entry is not a runnable procedure.
     pub fn job(&self, settings: &RunSettings) -> Result<SimJob, CellError> {
+        self.job_with_io(
+            settings,
+            crate::io::IoModel::default().setup_for_run(Some(self)),
+        )
+    }
+
+    /// [`ImportedCell::job`] with the simulated I/O `io`: what the window
+    /// and the engine run, with the station's I/O model
+    /// ([`crate::state::AppState::io`]) merged into the backup's.
+    ///
+    /// # Errors
+    /// As [`ImportedCell::job`].
+    pub fn job_with_io(
+        &self,
+        settings: &RunSettings,
+        io: virtual_controller::io::IoSetup,
+    ) -> Result<SimJob, CellError> {
         self.require_built()?;
         if !self.robot_modeled {
             return Err(CellError::RobotMismatch(
@@ -3287,10 +3333,7 @@ impl ImportedCell {
             speed_override: settings.speed_override.clamp(0.01, 1.0),
             base_pose: self.base,
             start_joints: settings.start_joints,
-            io: virtual_controller::io::IoSetup {
-                auto_answer_s: self.response_s,
-                ..virtual_controller::io::IoSetup::default()
-            },
+            io,
             stop: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             ))),

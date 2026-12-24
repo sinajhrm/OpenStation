@@ -2244,6 +2244,156 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::extcmds::mode,
     },
+    // ---- Simulated I/O (station and backup alike; `crate::io`). Each
+    // change is one undo step on every listed signal, saved with the
+    // station, used by the next run.
+    Spec {
+        name: "io.signals",
+        summary: "The signals of the station or the opened backup: type, start value, where from (EIO.cfg or station), what uses them, problems",
+        params: &[opt(
+            "problems",
+            Kind::Bool,
+            "only signals with a problem (not listed, or of another type than the instruction that uses them)",
+        )],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::iocmds::signals,
+    },
+    Spec {
+        name: "io.signal.add",
+        summary: "Add signals to the list (several names at once)",
+        params: &[
+            req("names", Kind::Text, "new signal names, comma-separated"),
+            req(
+                "type",
+                Kind::Choice(&crate::io::KIND_WORDS),
+                "digital, analog or group, input or output",
+            ),
+            opt("initial", Kind::Number, "the value it starts with (0)"),
+            opt("min", Kind::Number, "an analog signal's lowest value"),
+            opt("max", Kind::Number, "an analog signal's highest value"),
+            opt(
+                "bits",
+                Kind::Integer,
+                "a group signal's width, 1 to 32 (23)",
+            ),
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::iocmds::signal_add,
+    },
+    Spec {
+        name: "io.signal.edit",
+        summary: "Change every listed signal: type, start value, limits, width (a backup's EIO.cfg signals: start value only)",
+        params: &[
+            req("names", Kind::Signals, "the signals"),
+            opt(
+                "type",
+                Kind::Choice(&crate::io::KIND_WORDS),
+                "digital, analog or group, input or output",
+            ),
+            opt("initial", Kind::Number, "the value it starts with"),
+            opt("min", Kind::Number, "an analog signal's lowest value"),
+            opt("max", Kind::Number, "an analog signal's highest value"),
+            opt("bits", Kind::Integer, "a group signal's width, 1 to 32"),
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::iocmds::signal_edit,
+    },
+    Spec {
+        name: "io.signal.delete",
+        summary: "Delete signals from the list (not a backup's EIO.cfg signals)",
+        params: &[
+            req("names", Kind::Signals, "the signals"),
+            opt(
+                "rules",
+                Kind::Bool,
+                "also delete the scripted inputs that use them",
+            ),
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::iocmds::signal_delete,
+    },
+    Spec {
+        name: "io.at",
+        summary: "A scripted input at a time of the run: at t seconds set an input to a value",
+        params: &[
+            req("t", Kind::Number, "seconds from the run's start"),
+            req("signal", Kind::Signals, "the input to set (one)"),
+            req("value", Kind::Number, "its value"),
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::iocmds::at,
+    },
+    Spec {
+        name: "io.react",
+        summary: "A scripted input that reacts: when a signal becomes a value, some seconds later set an input",
+        params: &[
+            req("when", Kind::Signals, "the signal watched (one)"),
+            req("becomes", Kind::Number, "the value it changes to"),
+            opt("after", Kind::Number, "seconds after the change (0)"),
+            req("signal", Kind::Signals, "the input to set (one)"),
+            req("value", Kind::Number, "its value"),
+            opt("nth", Kind::Integer, "only the n-th time (1 is the first)"),
+            opt("from", Kind::Integer, "from the n-th time on"),
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::iocmds::react,
+    },
+    Spec {
+        name: "io.rules",
+        summary: "The scripted inputs, with their numbers",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::iocmds::rules,
+    },
+    Spec {
+        name: "io.rule.delete",
+        summary: "Delete scripted inputs by number (several at once)",
+        params: &[req(
+            "ids",
+            Kind::Text,
+            "numbers, comma-separated (io.rules)",
+        )],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::iocmds::rule_delete,
+    },
+    Spec {
+        name: "io.answer",
+        summary: "The automatic answer: a wait on a signal no scripted input sets is answered after s seconds, or off",
+        params: &[
+            opt("s", Kind::Number, "seconds, 0 or more"),
+            opt("off", Kind::Bool, "no automatic answer"),
+        ],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: super::iocmds::answer,
+    },
+    Spec {
+        name: "io.trace",
+        summary: "The last run's signal changes and trap routines, in time order",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::iocmds::trace,
+    },
+    Spec {
+        name: "io.value",
+        summary: "A signal's value at a time of the last run",
+        params: &[
+            req("signal", Kind::Signals, "the signal (one)"),
+            opt("t", Kind::Number, "seconds from the run's start (its end)"),
+        ],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::iocmds::value,
+    },
 ];
 
 // ---------------------------------------------------------------------------

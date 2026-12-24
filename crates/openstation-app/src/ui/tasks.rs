@@ -92,6 +92,11 @@ const ON_THE_WINDOW: [&str; 20] = [
 ];
 
 /// A command that runs in the background with a backup open.
+///
+/// The simulated I/O commands (`io.*`) stay on the window's thread: they
+/// are quick and change the window's I/O model (`AppState::io`) or the
+/// backup's automatic answer with their own undo step, none of which a
+/// copy of the backup would carry back.
 fn in_background(name: &str) -> bool {
     api::find(name).is_some_and(|s| s.edits)
         && !ON_THE_WINDOW.iter().any(|n| n.eq_ignore_ascii_case(name))
@@ -100,6 +105,7 @@ fn in_background(name: &str) -> bool {
         // The collision settings belong to the station, not to the backup's
         // RAPID: a copy of the backup would not carry the change back.
         && !name.starts_with("collision.")
+        && !name.to_ascii_lowercase().starts_with("io.")
 }
 impl OpenStationApp {
     /// Start work on another thread. `work` gets the progress to report
@@ -298,5 +304,32 @@ impl OpenStationApp {
             }
             ui.separator();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_background;
+
+    #[test]
+    fn io_commands_stay_on_the_window() {
+        // Every io.* command, edits included: a copy of the backup would
+        // not carry the I/O model or the undo step back.
+        let io: Vec<&str> = crate::api::specs()
+            .iter()
+            .map(|s| s.name)
+            .filter(|n| n.starts_with("io."))
+            .collect();
+        assert!(io.len() >= 11, "{io:?}");
+        assert!(
+            io.iter()
+                .any(|n| crate::api::find(n).is_some_and(|s| s.edits)),
+            "some io.* command edits: {io:?}"
+        );
+        for n in io {
+            assert!(!in_background(n), "{n} must run on the window's thread");
+        }
+        // A backup's program edits still go to the background.
+        assert!(in_background("path.reverse"));
     }
 }

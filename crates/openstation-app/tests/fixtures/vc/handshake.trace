@@ -1,0 +1,22 @@
+0.000000 1 start main Handshake:3:5 program started: main
+0.000000 2 exec main Handshake:4:9
+0.000000 3 io main Handshake:4:9 Set doGrip := 1 (t=0.000 s)
+0.000000 4 exec main Handshake:5:9
+0.150000 5 io main Handshake:5:9 Input diGripClosed := 1 (rule 1, t=0.150 s)
+0.150000 6 wait main Handshake:5:9 WaitSignal diGripClosed = 1: 0.150 s (t=0.150 s)
+0.150000 7 exec main Handshake:6:9
+0.400000 8 wait main Handshake:6:9 WaitTime 0.25 s (t=0.400 s)
+0.400000 9 exec main Handshake:7:9
+0.400000 10 io main Handshake:7:9 Set doGrip := 0 (t=0.400 s)
+0.400000 11 exec main Handshake:8:9
+0.500000 12 io main Handshake:8:9 Input diGripClosed := 0 (rule 2, t=0.500 s)
+0.500000 13 wait main Handshake:8:9 WaitSignal diGripClosed = 0: 0.100 s (t=0.500 s)
+0.500000 14 exec main Handshake:9:9
+0.500000 15 print main Handshake:9:9 TPWrite: handshake done
+0.500000 16 end main Handshake:3:5 program ended: cycle time 0.500 s
+-- io trace --
+0.000000 doGrip 1 program
+0.150000 diGripClosed 1 rule 1
+0.400000 doGrip 0 program
+0.500000 diGripClosed 0 rule 2
+-- cycle 0.500000 clean --

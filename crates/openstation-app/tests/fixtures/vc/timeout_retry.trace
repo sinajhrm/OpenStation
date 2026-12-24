@@ -1,0 +1,42 @@
+0.000000 1 start main TimeoutRetry:5:5 program started: main
+0.000000 2 exec main TimeoutRetry:6:9
+0.000000 3 io main TimeoutRetry:6:9 Set doStart := 1 (t=0.000 s)
+0.000000 4 exec main TimeoutRetry:7:9
+0.500000 5 wait main TimeoutRetry:7:9 WaitSignal diDone = 1: timed out after 0.5 s, error ERR_WAIT_MAXTIME (t=0.500 s)
+0.500000 6 error main TimeoutRetry:7:9 error ERR_WAIT_MAXTIME handled in main (t=0.500 s)
+0.500000 7 exec main TimeoutRetry:10:9
+0.500000 8 exec main TimeoutRetry:11:13
+0.500000 9 exec main TimeoutRetry:12:13
+0.500000 10 io main TimeoutRetry:12:13 Set doStart := 0 (t=0.500 s)
+0.500000 11 exec main TimeoutRetry:13:13
+0.600000 12 wait main TimeoutRetry:13:13 WaitTime 0.1 s (t=0.600 s)
+0.600000 13 exec main TimeoutRetry:14:13
+0.600000 14 io main TimeoutRetry:14:13 Set doStart := 1 (t=0.600 s)
+0.600000 15 exec main TimeoutRetry:15:13
+0.600000 16 exec main TimeoutRetry:7:9
+1.100000 17 wait main TimeoutRetry:7:9 WaitSignal diDone = 1: timed out after 0.5 s, error ERR_WAIT_MAXTIME (t=1.100 s)
+1.100000 18 error main TimeoutRetry:7:9 error ERR_WAIT_MAXTIME handled in main (t=1.100 s)
+1.100000 19 exec main TimeoutRetry:10:9
+1.100000 20 exec main TimeoutRetry:11:13
+1.100000 21 exec main TimeoutRetry:12:13
+1.100000 22 io main TimeoutRetry:12:13 Set doStart := 0 (t=1.100 s)
+1.100000 23 exec main TimeoutRetry:13:13
+1.200000 24 wait main TimeoutRetry:13:13 WaitTime 0.1 s (t=1.200 s)
+1.200000 25 exec main TimeoutRetry:14:13
+1.200000 26 io main TimeoutRetry:14:13 Set doStart := 1 (t=1.200 s)
+1.200000 27 exec main TimeoutRetry:15:13
+1.200000 28 exec main TimeoutRetry:7:9
+1.500000 29 io main TimeoutRetry:7:9 Input diDone := 1 (rule 1, t=1.500 s)
+1.500000 30 wait main TimeoutRetry:7:9 WaitSignal diDone = 1: 0.300 s (t=1.500 s)
+1.500000 31 exec main TimeoutRetry:8:9
+1.500000 32 io main TimeoutRetry:8:9 Set doStart := 0 (t=1.500 s)
+1.500000 33 end main TimeoutRetry:5:5 program ended: cycle time 1.500 s
+-- io trace --
+0.000000 doStart 1 program
+0.500000 doStart 0 program
+0.600000 doStart 1 program
+1.100000 doStart 0 program
+1.200000 doStart 1 program
+1.500000 diDone 1 rule 1
+1.500000 doStart 0 program
+-- cycle 1.500000 clean --

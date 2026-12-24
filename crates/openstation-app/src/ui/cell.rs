@@ -4308,7 +4308,8 @@ impl OpenStationApp {
         let Some(cell) = self.automation.state.cell.as_ref() else {
             return;
         };
-        let job = match cell.job(&settings) {
+        let io = self.automation.state.io.setup_for_run(Some(cell));
+        let job = match cell.job_with_io(&settings, io) {
             Ok(job) => job,
             Err(e) => {
                 self.status = fill(tc(C::StatusSimRefused), &[&e]);
@@ -4342,7 +4343,8 @@ impl OpenStationApp {
         let Some(cell) = self.automation.state.cell.as_ref() else {
             return;
         };
-        match cell.job(&settings) {
+        let io = self.automation.state.io.setup_for_run(Some(cell));
+        match cell.job_with_io(&settings, io) {
             Ok(job) => {
                 crate::diag::log_run_start(&settings.entry);
                 let (report, insights) = job.run();

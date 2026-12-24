@@ -29,6 +29,7 @@ mod diagcmds;
 mod displaycmds;
 mod importcmds;
 mod inspect;
+mod iocmds;
 mod measuring;
 mod netcmds;
 mod pathcmds;
@@ -47,6 +48,7 @@ pub(crate) use collisioncmds::{
     runs_in_background as collision_check_in_background,
 };
 pub use extcmds::{DEV_OFF, is_python_setup, python_setup_refusal, python_setup_yes};
+pub(crate) use iocmds::facade_value;
 pub(crate) use recentcmds::{path_to_open as recent_path_to_open, remember as remember_recent};
 pub(crate) use refs::{glob, object_list};
 pub(crate) use renaming::{items as rename_items, plan as rename_preview};
@@ -450,6 +452,9 @@ pub enum Kind {
     Frame,
     /// A file or folder.
     File,
+    /// Signals: names, `*` wildcards, comma-separated; resolved against the
+    /// signal list of the station or the opened backup (`io.signals`).
+    Signals,
 }
 
 impl Kind {
@@ -467,6 +472,7 @@ impl Kind {
             Self::Objects => "parts".to_owned(),
             Self::Frame => "frame".to_owned(),
             Self::File => "file".to_owned(),
+            Self::Signals => "signals".to_owned(),
         }
     }
 }

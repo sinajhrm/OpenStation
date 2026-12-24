@@ -1,0 +1,23 @@
+0.000000 1 start main WaitUntilDemo:4:5 program started: main
+0.000000 2 exec main WaitUntilDemo:5:9
+0.600000 3 io main WaitUntilDemo:5:9 Input diReady := 1 (rule 1, t=0.600 s)
+0.750000 4 wait main WaitUntilDemo:5:9 WaitUntil: 0.750 s (t=0.750 s)
+0.750000 5 exec main WaitUntilDemo:6:9
+0.750000 6 io main WaitUntilDemo:6:9 Set doGo := 1 (t=0.750 s)
+0.750000 7 exec main WaitUntilDemo:7:9
+1.250000 8 wait main WaitUntilDemo:7:9 WaitUntil: timed out after 0.5 s, \\TimeFlag := TRUE (t=1.250 s)
+1.250000 9 exec main WaitUntilDemo:8:9
+1.250000 10 exec main WaitUntilDemo:9:13
+1.250000 11 print main WaitUntilDemo:9:13 TPWrite: no part in time
+1.250000 12 exec main WaitUntilDemo:11:9
+1.300000 13 io main WaitUntilDemo:11:9 Input diReady := 0 (rule 2, t=1.300 s)
+1.350000 14 wait main WaitUntilDemo:11:9 WaitUntil: 0.100 s (t=1.350 s)
+1.350000 15 exec main WaitUntilDemo:12:9
+1.350000 16 io main WaitUntilDemo:12:9 Set doGo := 0 (t=1.350 s)
+1.350000 17 end main WaitUntilDemo:4:5 program ended: cycle time 1.350 s
+-- io trace --
+0.600000 diReady 1 rule 1
+0.750000 doGo 1 program
+1.300000 diReady 0 rule 2
+1.350000 doGo 0 program
+-- cycle 1.350000 clean --

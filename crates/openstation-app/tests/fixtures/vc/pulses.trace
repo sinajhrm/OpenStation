@@ -1,0 +1,33 @@
+0.000000 1 start main Pulses:3:5 program started: main
+0.000000 2 exec main Pulses:4:9
+0.000000 3 io main Pulses:4:9 Set doBeep := 1 (pulse of 0.2 s, t=0.000 s)
+0.000000 4 exec main Pulses:5:9
+0.000000 5 io main Pulses:5:9 Set doFlash := 1 (pulse of 0.5 s, t=0.000 s)
+0.000000 6 exec main Pulses:6:9
+0.000000 7 io main Pulses:6:9 SetDO doLater := 1 in 0.300 s (t=0.000 s)
+0.000000 8 exec main Pulses:7:9
+0.200000 9 io main Pulses:7:9 Set doBeep := 0 (pulse end, t=0.200 s)
+0.300000 10 io main Pulses:7:9 Set doLater := 1 (delayed, t=0.300 s)
+0.500000 11 io main Pulses:7:9 Set doFlash := 0 (pulse end, t=0.500 s)
+1.000000 12 wait main Pulses:7:9 WaitTime 1 s (t=1.000 s)
+1.000000 13 exec main Pulses:8:9
+1.000000 14 io main Pulses:8:9 Set doFlash := 1 (pulse of 0.25 s, t=1.000 s)
+1.000000 15 exec main Pulses:9:9
+1.000000 16 io main Pulses:9:9 Set goJob := 5 (t=1.000 s)
+1.000000 17 exec main Pulses:10:9
+1.000000 18 io main Pulses:10:9 Set aoSpeed := 2.5 (t=1.000 s)
+1.000000 19 exec main Pulses:11:9
+1.250000 20 io main Pulses:11:9 Set doFlash := 0 (pulse end, t=1.250 s)
+1.500000 21 wait main Pulses:11:9 WaitTime 0.5 s (t=1.500 s)
+1.500000 22 end main Pulses:3:5 program ended: cycle time 1.500 s
+-- io trace --
+0.000000 doBeep 1 pulse
+0.000000 doFlash 1 pulse
+0.200000 doBeep 0 pulse
+0.300000 doLater 1 delayed
+0.500000 doFlash 0 pulse
+1.000000 doFlash 1 pulse
+1.000000 goJob 5 program
+1.000000 aoSpeed 2.5 program
+1.250000 doFlash 0 pulse
+-- cycle 1.500000 clean --

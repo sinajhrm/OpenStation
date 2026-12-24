@@ -1206,6 +1206,30 @@ pub fn simulate_source_entry(
     robotware: &str,
     entry: &str,
 ) -> Result<Simulation, SimError> {
+    simulate_source_with(
+        station,
+        robot,
+        source,
+        robotware,
+        entry,
+        &RunControls::default(),
+    )
+}
+
+/// [`simulate_source_entry`] with `controls`: the simulated I/O of the run
+/// ([`RunControls::io`]; the window's RAPID tab and the engine give the
+/// station's, [`crate::io::IoModel::setup_for_run`]).
+///
+/// # Errors
+/// As [`simulate_source`].
+pub fn simulate_source_with(
+    station: &Station,
+    robot: &RobotInstance,
+    source: String,
+    robotware: &str,
+    entry: &str,
+    controls: &RunControls,
+) -> Result<Simulation, SimError> {
     let base_pose = station.world_pose(robot.base).unwrap_or(Pose::IDENTITY);
     run_source(
         &robot.model,
@@ -1214,17 +1238,22 @@ pub fn simulate_source_entry(
         source,
         robotware,
         entry,
-        &RunControls::default(),
+        controls,
     )
 }
 
-/// What can watch and stop a run from another thread.
+/// What a run is given besides its program: the simulated I/O, and what
+/// can watch and stop it from another thread.
 #[derive(Debug, Clone, Default)]
 pub struct RunControls {
     /// Set to stop the run at its next instruction.
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The virtual time reached, in milliseconds.
     pub progress_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// The simulated I/O: the signal list, the scripted inputs and the
+    /// automatic answer. The default has none of them (every signal name
+    /// starts at 0, a wait nothing ends is an error).
+    pub io: virtual_controller::io::IoSetup,
 }
 
 /// Build RAPID text and run `entry` with a robot model at `base_pose`,
@@ -1252,6 +1281,7 @@ pub fn run_source(
         start_joints,
         stop: controls.stop.clone(),
         progress_ms: controls.progress_ms.clone(),
+        io: controls.io.clone(),
         ..ExecOptions::default()
     };
     let report = exec::execute(&module, model, &opts);
@@ -1276,8 +1306,22 @@ pub fn simulate(
     robot: &RobotInstance,
     program: &Program,
 ) -> Result<Simulation, SimError> {
+    simulate_with(station, robot, program, &RunControls::default())
+}
+
+/// [`simulate`] with `controls` (the station's simulated I/O, from
+/// [`crate::io::IoModel::setup_for_run`]).
+///
+/// # Errors
+/// As [`simulate`].
+pub fn simulate_with(
+    station: &Station,
+    robot: &RobotInstance,
+    program: &Program,
+    controls: &RunControls,
+) -> Result<Simulation, SimError> {
     let source = generate_source(station, Some(robot), program).map_err(SimError::Program)?;
-    simulate_source(station, robot, source, &program.robotware)
+    simulate_source_with(station, robot, source, &program.robotware, "main", controls)
 }
 
 /// Build the program and run one path on its own, from the robot's
@@ -1292,6 +1336,22 @@ pub fn simulate_path(
     program: &Program,
     path: &str,
 ) -> Result<Simulation, SimError> {
+    simulate_path_with(station, robot, program, path, &RunControls::default())
+}
+
+/// [`simulate_path`] with `controls` (the station's simulated I/O, from
+/// [`crate::io::IoModel::setup_for_run`], as the window's run of one path
+/// gives it).
+///
+/// # Errors
+/// As [`simulate_path`].
+pub fn simulate_path_with(
+    station: &Station,
+    robot: &RobotInstance,
+    program: &Program,
+    path: &str,
+    controls: &RunControls,
+) -> Result<Simulation, SimError> {
     let Some(i) = program.path_index(path) else {
         return Err(SimError::Program(ProgramError::UnknownPath(
             path.to_owned(),
@@ -1302,7 +1362,7 @@ pub fn simulate_path(
     }
     let source = generate_source(station, Some(robot), program).map_err(SimError::Program)?;
     let entry = program.paths[i].name.clone();
-    simulate_source_entry(station, robot, source, &program.robotware, &entry)
+    simulate_source_with(station, robot, source, &program.robotware, &entry, controls)
 }
 
 /// The joint vector at virtual time `t`, interpolated between trajectory
