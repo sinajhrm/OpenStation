@@ -577,7 +577,7 @@ Order and waves (critic section 5, adjusted for N1): **REL-b5 first, with the us
 - **Docs:** USER_GUIDE's first section "Trying OpenStation for the first time" (with the person-run checklist), README quick start, CHANGELOG, roadmap row SC-M0-02.
 
 ### REL-a6a - Coverage measurement of the four crates (S) - small crates only
-- **Depends on:** M1-a5 (`scripts/coverage.ps1`); runs after the M3-a, M3-c, M4-a, M4-b, M4-c and M7-a packages; REL-b3's `coverage` job for the CI numbers.
+- **Depends on:** M1-a5 (`scripts/coverage.ps1`); runs after the M3-a, M3-c, M4-a, M4-b, M4-c and M7-a packages; REL-b3's `coverage` job for the CI numbers. Since 2026-12-24 (lead note L36) it no longer waits for REL-b3: the lead measured the three crates at commit `a216e74` (kine 98.48 %, backup 95.70 %, virtual-controller 93.06 % of lines, each above the gate), so this package records that measurement with its command lines, explains the "functions have mismatched data" warning (Fact 29) and says whether REL-a6b, c and d have anything left to do; the CI job's numbers are added by REL-b3, and virtual-controller is measured again after M4-c5.
 - **Files:** none in the crates; progress.md.
 - **Steps:** run the script for kine, virtual-controller and backup (rapid-core is M1's), each a separate instrumented build when no other agent is building; check the "mismatched data" warning first (Fact 29). Record the four numbers with their command lines and the CI job's numbers, and size REL-a6b … d from the uncovered-function lists.
 - **CI:** the `coverage` job on ubuntu-latest.

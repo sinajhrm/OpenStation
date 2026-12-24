@@ -5,6 +5,7 @@ ENG-2b	eng-2	lib	M	6	done	ENG-2a,M6-b2,M8-3a3	codec::http1: one HTTP/1.1 head an
 ENG-2c	eng-2	app	S	5	done	ENG-2a	App and station-model use codec (PNG checksums, Base64 test helper); no private copy is left
 ENG-2d	eng-2	lib	S	6	done	ENG-2b,ENG-2c,M8-3c1	The MCP server's HTTP/1.1 reader moves to codec::http1 with its row in the table of what each reader accepts
 ENG-2e	eng-2	lib	S	9	open	M3-c11,M4-c7	The shared part of the golden-file helper moves to fuzzkit::golden; the virtual controller's tests keep its names
+ENG-2f	eng-2	lib	S	10	open	ENG-2e	The scan of the engine's number formats cannot be fooled, and the close hold knows the TPWrite number (review findings)
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	done	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
@@ -168,6 +169,7 @@ M8-5b4b	m8-s5-extras	app	M	16	open	M8-5b4a,M2-a5	MCP client window: External and
 M8-3c3	m8-s6-everywhere	app	M	6	done	M8-3b-2,M8-3a4	Test-safe key store, Redactor, masked call display, leak fixes (early, W8)
 M8-3c1	m8-s6-everywhere	app	M	4	done	M6-b1,M6-a2,M8-3a2,M8-3b-2	netguard crate, every existing site guarded, assistant switch, api.serve, net.report
 M8-3c2	m8-s6-everywhere	app	S	5	open	M8-3c1	No-network test: headless session, netstat poll, report file, CI smoke step
+M8-3c5	m8-s6-everywhere	lib	S	9	open	REL-c2,M8-4a1,M8-3c1	No transport follows a redirect; a download follows hop by hop through the guard (review finding)
 M8-3c4	m8-s6-everywhere	app	M	14	open	M8-3c3,M8-3c1,M8-3a7,M8-3b-8	Planted-secret test incl. sign-in and cloud secrets; pack deny-list
 M8-ev1	m8-s6-everywhere	app	M	24	open	M8-4a2-1,M8-4a2-2,M8-4b3,M8-5b4a,M8-5b4b,M8-6a4,M6-c1a,M6-c1b,M7-a5,REL-a5,REL-a7	Engine-coverage audit: classification, ratchets, outside-engine undo counter
 M8-ev2	m8-s6-everywhere	app	M	25	open	M8-ev1,M2-a2,M2-a3,M2-a5,M2-a7,M2-a8,M3-b4a,M3-b4b,M4-a3a,M4-a3b,M4-c5,M5-a4,M5-c2,M7-a5,REL-a5	Rewire UI to existing and owner-built engine commands, no new names
@@ -192,7 +194,7 @@ REL-a3c	release	lib	S	3	done	REL-a3a,M1-a3	cargo-fuzz workspaces for station-mod
 REL-a3d	release	lib	S	4	done	REL-a3a,REL-a3c	Import errors without raw dumps: STL (found by the nightly fuzz job), OBJ and glTF alike; the oracle refuses escaped dumps
 REL-a4a	release	app	M	19	open	REL-a3a,REL-a3b,REL-a5	Panic-site census and lock-down of parser modules
 REL-a4b	release	app	M	25	open	REL-a4a,M8-ev1	Actionable error messages: engine errors, task failures, window errors
-REL-a6a	release	lib	S	27	open	M1-a5,REL-b3	Coverage measurement of kine, virtual-controller, backup
+REL-a6a	release	lib	S	27	open	M1-a5,M4-c4	Coverage measurement of kine, virtual-controller, backup
 REL-a6b	release	lib	M	28	open	REL-a6a	Coverage to 85 % in kine
 REL-a6c	release	lib	M	28	open	REL-a6a	Coverage to 85 % in virtual-controller
 REL-a6d	release	lib	S	28	open	REL-a6a	Coverage to 85 % in backup
