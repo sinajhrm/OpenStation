@@ -838,6 +838,17 @@ impl OpenStationApp {
             0.0
         };
         let compact_at = self.settings.ai.compact_share() as f32;
+        // Tools found on demand count nothing until found (deferred mode;
+        // the tools the requests send, so a tool sent in full to a provider
+        // without deferred loading is no longer among them).
+        let deferred = {
+            let tools = s.request_tools();
+            if ai_core::chat::defers(&tools) {
+                tools.iter().filter(|t| t.deferred).count()
+            } else {
+                0
+            }
+        };
         let tokens = s.chat.usage.total();
         let cost = s.chat.cost;
         let state = s.budget_state();
@@ -861,7 +872,7 @@ impl OpenStationApp {
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                 egui::Stroke::new(1.0, v.weak_text_color()),
             );
-            resp.on_hover_text(fill(
+            let mut tip = fill(
                 tw(W::AssistContextTip),
                 &[
                     &b.instructions,
@@ -870,7 +881,14 @@ impl OpenStationApp {
                     &b.pictures,
                     &format!("{:.0}", compact_at * 100.0),
                 ],
-            ));
+            );
+            if deferred > 0 {
+                tip.push_str(&fill(
+                    tw(W::AssistContextDeferred),
+                    &[&deferred.to_string()],
+                ));
+            }
+            resp.on_hover_text(tip);
             ui.label(
                 egui::RichText::new(fill(
                     tw(W::AssistContext),
@@ -1539,6 +1557,40 @@ impl OpenStationApp {
         }
     }
 
+    /// Preferences: how new chats with a provider get their tools (all,
+    /// found on demand, the small set), as an `ai.model provider=…
+    /// tools=…` call.
+    fn tool_mode_prefs(&self, ui: &mut egui::Ui, p: &ai_core::Provider, calls: &mut Vec<Call>) {
+        use assistant::ToolMode;
+        let word = |m: ToolMode| match m {
+            ToolMode::Full => tw(W::AiPrefToolsFull),
+            ToolMode::Deferred => tw(W::AiPrefToolsDeferred),
+            ToolMode::Compact => tw(W::AiPrefToolsCompact),
+        };
+        let now = self.settings.ai.tool_mode(p);
+        let mut picked = now;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tw(W::AiPrefTools)).small());
+            egui::ComboBox::from_id_salt(("ai_tool_mode", p.id.as_str()))
+                .selected_text(word(now))
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for m in ToolMode::ALL {
+                        ui.selectable_value(&mut picked, m, word(m));
+                    }
+                })
+                .response
+                .on_hover_text(tw(W::AiPrefToolsTip));
+        });
+        if picked != now {
+            calls.push(
+                Call::new("ai.model")
+                    .with("provider", &p.id)
+                    .with("tools", picked.id()),
+            );
+        }
+    }
+
     /// Preferences: a provider's fallback models, in order (earlier,
     /// later, remove), and a row to add one (up to three): the same
     /// provider or another one set up, and the model. Every change is an
@@ -1802,6 +1854,7 @@ impl OpenStationApp {
                             .wrap(),
                     );
                 }
+                self.tool_mode_prefs(ui, &p, &mut calls);
                 self.fallback_prefs(ui, &p, &mut calls);
             });
         }

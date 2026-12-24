@@ -3376,6 +3376,14 @@ work_texts! {
     CrashReportClose => "Close",
     CrashCardSeenFailed => "The card will show again next time: {}",
     TaskPanickedReported => "{} stopped on an internal error; nothing was changed. A crash report was saved (crash.list; File, Save diagnostics includes it).",
+    // Tool modes (M8-2a5b): Preferences > AI providers, per provider, and
+    // the context meter's note on the tools found on demand.
+    AiPrefTools => "Tools",
+    AiPrefToolsTip => "How new chats with this provider get OpenStation's commands: all of them in every request; found on demand (a few station tools with tool_search and call_tool, every other command found by words when needed, which sends far fewer tokens); or the small set for models with little context. A chat keeps the tools it began with (ai.model tools=).",
+    AiPrefToolsFull => "All",
+    AiPrefToolsDeferred => "Found on demand",
+    AiPrefToolsCompact => "Small set",
+    AssistContextDeferred => " {} more tools are found on demand and count nothing until found.",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

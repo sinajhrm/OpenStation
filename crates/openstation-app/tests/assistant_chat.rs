@@ -9,7 +9,10 @@
 //! kept; a tool call from before a server-side fallback handover is not
 //! run either. Two tool calls in one turn run and go back in their order on
 //! every wire format (Anthropic, OpenAI Responses, OpenAI Chat Completions,
-//! Gemini).
+//! Gemini). Tool search: in the deferred tool mode the model finds a tool
+//! by words and calls it (by name on Anthropic's own API, through
+//! `call_tool` elsewhere), the tools the same bytes in every request, a
+//! hidden command never reached and a file command still asking.
 //!
 //! E2E SC-M8-03 (the tests at the end): a provider's fallback models. An
 //! overloaded provider hands the request to its fallback, the rest of the
@@ -2514,6 +2517,525 @@ fn the_fallback_command_sets_lists_and_clears() {
     assert_eq!(
         kept,
         json!([{"provider": "claude-fb", "model": "claude-haiku-5-5"}, {"model": "qwen3:8b"}])
+    );
+}
+
+// Tool search (SC-M8-02, the deferred tool mode): a chat whose provider has
+// `ai.model tools=deferred` sends a few station tools with `tool_search`
+// and `call_tool`; every other command is found by words and run by name
+// (Anthropic's own API, as `tool_reference` blocks) or through `call_tool`
+// (every other provider), on the same permission path as a direct call.
+
+/// The preset provider `preset` (at its own address: the scripted
+/// transport never reaches it) with a key and its new chats' tools found
+/// on demand, set up through the engine as a user would.
+fn deferred_provider(preset: &str) -> (AiSettings, ai_core::Provider) {
+    use openstation_app::api::{self, Call, Ctx};
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = own_store(None);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut run = |line: &str| {
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap()).unwrap()
+    };
+    run(&format!("ai.provider.add preset={preset}"));
+    run(&format!("ai.key provider={preset} key=sk-test"));
+    let said = run(&format!("ai.model provider={preset} tools=deferred"));
+    assert!(
+        said.message
+            .contains("tools deferred (from the next new chat on)"),
+        "{}",
+        said.message
+    );
+    drop(run);
+    let p = settings.ai.provider(Some(preset)).unwrap().clone();
+    (settings.ai, p)
+}
+
+/// The tools a request declared, by name, in their order.
+fn tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The always-loaded tools of the deferred mode.
+const LOADED: [&str; 8] = [
+    "tool_search",
+    "call_tool",
+    "overview",
+    "find",
+    "describe",
+    "view",
+    "apply",
+    "preview",
+];
+
+#[test]
+fn deferred_request_marks_every_engine_tool_but_the_core() {
+    // GIVEN Anthropic's own API with claude-opus-5-5, tools found on demand.
+    let (ai, p) = deferred_provider("anthropic");
+    assert!(p.base_url.contains("api.anthropic.com"), "{}", p.base_url);
+    assert_eq!(p.model, "claude-opus-5-5");
+    let t = Scripted::ok(vec![turn("Hello.", None)]);
+    let mut app = AppAutomation::new(AppState::demo());
+    // WHEN the user asks.
+    let chat = assistant::ask_headless(
+        &mut app,
+        &ai,
+        t.clone(),
+        &p,
+        "Hello",
+        PermissionMode::Plan,
+        2,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(chat.tool_mode, assistant::ToolMode::Deferred);
+    // THEN every tool goes in full, every engine tool but the eight loaded
+    // ones with `defer_loading: true`, the eight without it.
+    let seen = t.seen.lock().unwrap();
+    let tools = seen[0]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools.len(),
+        openstation_app::agent::tools().len() + 2,
+        "every engine tool and the two of the assistant"
+    );
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        if LOADED.contains(&name) {
+            assert!(tool.get("defer_loading").is_none(), "{name} is loaded");
+        } else {
+            assert_eq!(tool["defer_loading"], true, "{name} is deferred");
+        }
+        assert!(tool.get("cache_control").is_none(), "{name}");
+    }
+    let names = tool_names(&seen[0]);
+    for core in LOADED {
+        assert!(names.iter().any(|n| n == core), "{core}");
+    }
+}
+
+#[test]
+fn deferred_tools_are_found_then_called() {
+    // GIVEN tools found on demand on Anthropic's own API, a scripted model
+    // that searches, then calls the tool it found by its own name.
+    let (ai, p) = deferred_provider("anthropic");
+    let t = Scripted::ok(vec![
+        turn(
+            "",
+            Some((
+                "toolu_1",
+                "tool_search",
+                json!({"query": "put paths onto a frame"}),
+            )),
+        ),
+        turn(
+            "",
+            Some((
+                "toolu_2",
+                "align",
+                json!({"paths": "Path_10", "to": "Table.top", "from": "wobj_plate", "offset": 50}),
+            )),
+        ),
+        turn("Path_10 now sits 50 mm above the table's top.", None),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let before = target(&app, "Target_10");
+    // WHEN the user asks, in Auto.
+    let chat = assistant::ask_headless(
+        &mut app,
+        &ai,
+        t.clone(),
+        &p,
+        "Put Path_10 on the table, 50 mm above it.",
+        PermissionMode::Auto,
+        6,
+        &mut |_| {},
+    )
+    .unwrap();
+    // THEN the align call ran and the station changed.
+    let after = target(&app, "Target_10");
+    assert!(
+        (after - before - glam::DVec3::new(150.0, 100.0, 40.0)).length() < 1e-6,
+        "{before} -> {after}"
+    );
+    let shown: Vec<(&str, bool)> = chat
+        .transcript
+        .iter()
+        .filter_map(|s| match s {
+            assistant::Shown::Tool { name, failed, .. } => Some((name.as_str(), *failed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [("tool_search", false), ("align", false)]);
+    let seen = t.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    // The first tool result sent back holds the found tools as
+    // `tool_reference` blocks only, `align` among them.
+    let result = &seen[1]["messages"][2]["content"][0];
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(result["tool_use_id"], "toolu_1");
+    let blocks = result["content"].as_array().unwrap();
+    assert!(!blocks.is_empty());
+    assert!(
+        blocks.iter().all(|b| b["type"] == "tool_reference"),
+        "{blocks:?}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b == &json!({"type": "tool_reference", "tool_name": "align"})),
+        "{blocks:?}"
+    );
+    // The tools are the same, byte for byte, in every request: the prefix
+    // never changes.
+    let bytes = |i: usize| serde_json::to_string(&seen[i]["tools"]).unwrap();
+    assert_eq!(bytes(0), bytes(1));
+    assert_eq!(bytes(1), bytes(2));
+    assert_eq!(seen[0]["system"], seen[2]["system"]);
+}
+
+#[test]
+fn tools_array_bytes_identical_across_rounds() {
+    // GIVEN tools found on demand on OpenAI Responses (no deferred loading
+    // there: deferred tools are not sent), a model that searches, then runs
+    // the tool through call_tool.
+    let (ai, p) = deferred_provider("openai");
+    assert_eq!(p.kind, Kind::OpenAiResponses);
+    let align = json!({"paths": "Path_10", "to": "Table.top", "from": "wobj_plate", "offset": 50});
+    let t = Scripted::ok(vec![
+        turn_responses(
+            "",
+            &[(
+                "call_1",
+                "tool_search",
+                json!({"query": "put paths onto a frame"}),
+            )],
+        ),
+        turn_responses(
+            "",
+            &[(
+                "call_2",
+                "call_tool",
+                json!({"name": "align", "arguments": align}),
+            )],
+        ),
+        turn_responses("Done: 50 mm above the table.", &[]),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let before = target(&app, "Target_10");
+    // WHEN the user asks, in Auto.
+    assistant::ask_headless(
+        &mut app,
+        &ai,
+        t.clone(),
+        &p,
+        "Put Path_10 on the table, 50 mm above it.",
+        PermissionMode::Auto,
+        6,
+        &mut |_| {},
+    )
+    .unwrap();
+    // THEN the tool ran through call_tool and the station changed.
+    let after = target(&app, "Target_10");
+    assert!(
+        (after - before - glam::DVec3::new(150.0, 100.0, 40.0)).length() < 1e-6,
+        "{before} -> {after}"
+    );
+    let seen = t.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    // Only the loaded tools are sent, the same bytes every round.
+    let mut names = tool_names(&seen[0]);
+    names.sort();
+    let mut want: Vec<String> = LOADED.iter().map(|s| (*s).to_owned()).collect();
+    want.sort();
+    assert_eq!(names, want);
+    let bytes = |i: usize| serde_json::to_string(&seen[i]["tools"]).unwrap();
+    assert_eq!(bytes(0), bytes(1));
+    assert_eq!(bytes(1), bytes(2));
+    assert!(
+        seen.iter()
+            .all(|b| !b.to_string().contains("defer_loading"))
+    );
+    // The search's answer names the tools in words, each with its
+    // arguments, to be called through call_tool.
+    let results = results_sent(Kind::OpenAiResponses, &seen[1]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0, "call_1");
+    let all_text: String = seen[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| i["output"].to_string())
+        .collect();
+    assert!(
+        all_text.contains("Tools found: ") && all_text.contains("align"),
+        "{all_text}"
+    );
+    assert!(all_text.contains("call_tool"), "{all_text}");
+    assert!(
+        all_text.contains("Carry targets, parts or paths"),
+        "{all_text}"
+    );
+    // The call_tool result is the align's own.
+    let ran = results_sent(Kind::OpenAiResponses, &seen[2]);
+    assert!(
+        ran.iter()
+            .any(|(id, text)| id == "call_2" && text.contains("move by")),
+        "{ran:?}"
+    );
+}
+
+#[test]
+fn call_tool_keeps_hidden_commands_hidden_and_files_asking() {
+    // GIVEN tools found on demand on OpenAI Responses and a model that
+    // tries, through call_tool, a command hidden from AI clients (the
+    // Developer switch) and a file command (a station backup) in Auto.
+    let (ai, p) = deferred_provider("openai");
+    let file = std::env::temp_dir().join(format!(
+        "openstation-calltool-{}-{}.osbackup",
+        std::process::id(),
+        mcp::random_hex()
+    ));
+    let path = file.to_string_lossy().into_owned();
+    let t = Scripted::ok(vec![
+        turn_responses(
+            "",
+            &[
+                (
+                    "call_1",
+                    "call_tool",
+                    json!({"name": "dev_enable", "arguments": {"on": true}}),
+                ),
+                (
+                    "call_2",
+                    "call_tool",
+                    json!({"name": "backup.create", "arguments": {"path": path}}),
+                ),
+            ],
+        ),
+        turn_responses("Nothing more to do.", &[]),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    // WHEN the user asks, in Auto, with nobody to approve.
+    assistant::ask_headless(
+        &mut app,
+        &ai,
+        t.clone(),
+        &p,
+        "Turn on extensions and back the station up.",
+        PermissionMode::Auto,
+        4,
+        &mut |_| {},
+    )
+    .unwrap();
+    // THEN the hidden command is no tool at all, and the file command
+    // waits for the user exactly as a direct call does: nothing written.
+    let seen = t.seen.lock().unwrap();
+    // Each result's whole text (a failed one starts with a line of its own).
+    let results: Vec<(String, String)> = seen[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| {
+            let text: Vec<&str> = i["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|x| x["text"].as_str())
+                .collect();
+            (i["call_id"].as_str().unwrap().to_owned(), text.join("\n"))
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, "call_1");
+    assert!(
+        results[0].1.contains("there is no tool dev_enable"),
+        "{:?}",
+        results[0]
+    );
+    assert_eq!(results[1].0, "call_2");
+    let direct = assistant::run_tool_headless(
+        &mut app,
+        PermissionMode::Auto,
+        &assistant::tool_call("backup_create", &json!({"path": path})).unwrap(),
+    );
+    let direct_text = direct.content[0]["text"].as_str().unwrap().to_owned();
+    assert!(direct_text.contains("Not applied yet"), "{direct_text}");
+    // The two differ only in the preview's id (p1, p2).
+    assert_eq!(
+        results[1].1.replace("id=p1", "id=p?"),
+        direct_text.replace("id=p2", "id=p?"),
+    );
+    assert!(!file.exists(), "nothing was written");
+}
+
+#[test]
+fn a_fallback_without_deferred_loading_gets_every_tool_the_chat_called() {
+    // GIVEN tools found on demand on Anthropic's own API with the fallback
+    // openai:gpt-6.2-sol (set up through the engine), a model that
+    // searches, then calls `align` by its own name, then Anthropic
+    // overloaded for its first try and every retry, then OpenAI answering.
+    use openstation_app::api::{self, Call, Ctx};
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = own_store(None);
+    {
+        let mut app = AppAutomation::new(AppState::demo());
+        let mut run = |line: &str| {
+            let mut ctx = Ctx {
+                app: &mut app,
+                settings: Some(&mut settings),
+            };
+            api::run(&mut ctx, &Call::parse(line).unwrap()).unwrap()
+        };
+        for line in [
+            "ai.provider.add preset=anthropic",
+            "ai.key provider=anthropic key=sk-test",
+            "ai.model provider=anthropic tools=deferred",
+            "ai.provider.add preset=openai",
+            "ai.key provider=openai key=sk-test",
+            "ai.fallback provider=anthropic models=openai:gpt-6.2-sol",
+        ] {
+            run(line);
+        }
+    }
+    let ai = settings.ai;
+    let p = ai.provider(Some("anthropic")).unwrap().clone();
+    assert!(p.base_url.contains("api.anthropic.com"), "{}", p.base_url);
+    assert_eq!(p.fallbacks.len(), 1);
+    let align = json!({"paths": "Path_10", "to": "Table.top", "from": "wobj_plate", "offset": 50});
+    let mut answers = vec![
+        answer(turn(
+            "",
+            Some((
+                "toolu_1",
+                "tool_search",
+                json!({"query": "put paths onto a frame"}),
+            )),
+        )),
+        answer(turn("", Some(("toolu_2", "align", align)))),
+    ];
+    answers.extend(vec![busy(); 5]);
+    answers.push(answer(turn_responses("Path_10 is on the table.", &[])));
+    let t = Scripted::new(answers);
+    let mut app = AppAutomation::new(AppState::demo());
+    let before = target(&app, "Target_10");
+    // WHEN the user asks, in Auto.
+    assistant::ask_headless(
+        &mut app,
+        &ai,
+        t.clone(),
+        &p,
+        "Put Path_10 on the table, 50 mm above it.",
+        PermissionMode::Auto,
+        6,
+        &mut |_| {},
+    )
+    .unwrap();
+    let after = target(&app, "Target_10");
+    assert!(
+        (after - before - glam::DVec3::new(150.0, 100.0, 40.0)).length() < 1e-6,
+        "{before} -> {after}"
+    );
+    let u = urls(&t);
+    assert_eq!(u.len(), 8, "{u:?}");
+    assert!(u[..7].iter().all(|x| x.ends_with("/v1/messages")), "{u:?}");
+    assert!(u[7].ends_with("/responses"), "{u:?}");
+    let seen = t.seen.lock().unwrap();
+    // THEN the chain mixes providers: the search's answer goes to Anthropic
+    // as text (no tool_reference blocks, which a fallback could not
+    // follow), and the tools stay the same while nothing was called by
+    // name.
+    assert!(
+        !seen[1].to_string().contains("tool_reference"),
+        "{}",
+        seen[1]["messages"][2]
+    );
+    let result = &seen[1]["messages"][2]["content"][0];
+    assert_eq!(result["tool_use_id"], "toolu_1");
+    assert!(
+        result.to_string().contains("call_tool") && result.to_string().contains("align"),
+        "{result}"
+    );
+    let bytes = |i: usize| serde_json::to_string(&seen[i]["tools"]).unwrap();
+    assert_eq!(bytes(0), bytes(1));
+    // Once `align` was called by its own name, every request of the chain
+    // declares it in full: Anthropic's (without `defer_loading`, the other
+    // deferred tools still with it) and OpenAI's, whose input holds the
+    // call.
+    let declared = |body: &Value, name: &str| {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .cloned()
+    };
+    for i in 2..7 {
+        let a = declared(&seen[i], "align").unwrap();
+        assert!(a.get("defer_loading").is_none(), "{a}");
+        assert_eq!(
+            declared(&seen[i], "target_spin").unwrap()["defer_loading"],
+            true
+        );
+    }
+    assert!(
+        declared(&seen[7], "align").is_some(),
+        "{:?}",
+        tool_names(&seen[7])
+    );
+    assert!(declared(&seen[7], "target_spin").is_none());
+    assert!(
+        seen[7]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["type"] == "function_call" && i["name"] == "align"),
+        "{}",
+        seen[7]["input"]
+    );
+}
+
+#[test]
+fn the_meter_counts_a_deferred_tool_once_it_goes_in_full() {
+    // GIVEN a chat with tools found on demand on OpenAI (no deferred
+    // loading there).
+    let (ai, p) = deferred_provider("openai");
+    let t = Scripted::ok(Vec::new());
+    let mut s = session(&ai, &p, &t);
+    let deferred = |s: &Session| s.request_tools().iter().filter(|t| t.deferred).count();
+    let n = deferred(&s);
+    assert!(n > 0);
+    let (_, _, before) = s.context();
+    // WHEN the history holds a call of `align` by its own name (made on
+    // Anthropic's own API before the chat moved).
+    s.chat.history.push(ai_core::chat::Message {
+        role: ai_core::chat::Role::Assistant,
+        parts: vec![ai_core::chat::Part::ToolCall {
+            id: "toolu_1".into(),
+            name: "align".into(),
+            input: json!({}),
+        }],
+        native: None,
+    });
+    // THEN the meter counts align's definition, which the requests now
+    // send in full, and it is no longer among the tools found on demand.
+    let (_, _, after) = s.context();
+    assert!(after.tools > before.tools, "{before:?} -> {after:?}");
+    assert_eq!(deferred(&s), n - 1);
+    assert!(
+        s.request_tools()
+            .iter()
+            .any(|t| t.name == "align" && !t.deferred)
     );
 }
 

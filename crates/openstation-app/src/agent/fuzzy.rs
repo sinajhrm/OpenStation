@@ -64,7 +64,7 @@ fn words(s: &str) -> Vec<String> {
 
 /// Edits from one word to the other: insertions, deletions, changes and
 /// swaps of two neighbouring letters (optimal string alignment).
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let w = b.len() + 1;

@@ -264,6 +264,7 @@ pub(super) fn provider_remove(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome
         let _ = ai.secrets().delete(&secrets::key_name(&id));
         let had_budget = ai.budgets.of(&id).is_some();
         ai.budgets.set(&id, ai_core::usage::Budget::default());
+        ai.tool_modes.retain(|k, _| !k.eq_ignore_ascii_case(&id));
         // Nobody falls back to a provider that is gone.
         for other in &mut ai.providers {
             other.fallbacks.retain(|t| {
@@ -341,6 +342,13 @@ pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
                 .ok_or_else(|| ApiError::new("effort= is low, medium, high, xhigh or max"))
         })
         .transpose()?;
+    let tools = a
+        .text("tools")
+        .map(|t| {
+            assistant::ToolMode::from_id(t)
+                .ok_or_else(|| ApiError::new("tools= is full, deferred or compact"))
+        })
+        .transpose()?;
     with_ai(ctx, true, |ai| {
         let want = id.clone().or_else(|| ai.default.clone());
         let p = ai
@@ -354,12 +362,25 @@ pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
         if effort.is_some() {
             p.effort = effort;
         }
+        let pid = p.id.clone();
+        if let Some(mode) = tools {
+            ai.set_tool_mode(&pid, mode).map_err(ApiError::new)?;
+        }
+        let Some(p) = ai.provider(Some(&pid)) else {
+            return Err(ApiError::new(format!("there is no provider {pid}")));
+        };
         Ok(Outcome::say(format!(
-            "{} uses {}{}",
+            "{} uses {}{}, tools {}{}",
             p.id,
             p.model,
             p.effort
-                .map_or_else(String::new, |e| format!(", effort {}", e.id()))
+                .map_or_else(String::new, |e| format!(", effort {}", e.id())),
+            ai.tool_mode(p).id(),
+            if tools.is_some() {
+                " (from the next new chat on)"
+            } else {
+                ""
+            }
         )))
     })
 }

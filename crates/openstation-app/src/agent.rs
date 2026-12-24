@@ -23,8 +23,10 @@
 
 pub mod changes;
 pub mod fuzzy;
+pub mod search;
 
 pub use changes::{Changes, Preview, Snapshot};
+pub use search::{search_tools, search_tools_among};
 
 use crate::api::{self, ApiError, Call, CmdKind, Ctx, Kind, Outcome, Param, Spec};
 use crate::hook::AppAutomation;

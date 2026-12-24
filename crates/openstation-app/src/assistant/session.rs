@@ -186,6 +186,10 @@ pub struct Session {
     /// The fallback models left out of the chain that the transcript
     /// already named in this request.
     left_said: Vec<String>,
+    /// Every provider of the last request's chain took deferred tools
+    /// ([`super::chain_defers`]; before the first request, the chain as
+    /// set up): what [`Session::request_tools`] shows the meter.
+    native: bool,
 }
 
 /// The run's log: how a turn of the assistant ended, never what it said
@@ -210,7 +214,8 @@ fn log_turn_end(step: &Step) {
 }
 
 impl Session {
-    /// A new chat with `provider`.
+    /// A new chat with `provider`, its tools as the settings choose for it
+    /// ([`super::AiSettings::tool_mode`]).
     #[must_use]
     pub fn new(
         ai: &super::AiSettings,
@@ -218,7 +223,7 @@ impl Session {
         transport: Arc<dyn Transport>,
         wake: Wake,
     ) -> Self {
-        let chat = Chat::new(&provider);
+        let chat = Chat::with_mode(&provider, ai.tool_mode(&provider));
         Self::resume(ai, chat, provider, transport, wake)
     }
 
@@ -231,7 +236,10 @@ impl Session {
         transport: Arc<dyn Transport>,
         wake: Wake,
     ) -> Self {
+        let (native, _) =
+            super::chain_defers(&super::chain_in(&ai.providers, &provider, &|_| true).0);
         Self {
+            native,
             chat,
             provider,
             phase: Phase::Idle,
@@ -363,13 +371,30 @@ impl Session {
     /// counted), the window, and the breakdown.
     #[must_use]
     pub fn context(&self) -> (u64, u64, ai_core::context::Breakdown) {
-        let b =
-            ai_core::context::breakdown(&self.chat.system, &self.chat.tools, &self.chat.history);
+        let tools = self.request_tools();
+        let b = ai_core::context::breakdown(&self.chat.system, &tools, &self.chat.history);
         (
             self.meter.tokens(b.total()),
             window(&self.provider, &self.prices),
             b,
         )
+    }
+
+    /// The tools the chat's requests send ([`super::request_tools`]): the
+    /// chat's own, unless a provider of the chain takes no deferred loading
+    /// and the history called a deferred tool by its name, which then goes
+    /// in full (and counts in the meter, and is no longer found on demand).
+    #[must_use]
+    pub fn request_tools(&self) -> std::borrow::Cow<'_, [ai_core::ToolSpec]> {
+        if self.native || !self.chat.tools.iter().any(|t| t.deferred) {
+            std::borrow::Cow::Borrowed(&self.chat.tools)
+        } else {
+            std::borrow::Cow::Owned(super::request_tools(
+                &self.chat.tools,
+                &self.chat.history,
+                false,
+            ))
+        }
     }
 
     /// Where spending stands for this chat's next request: the limits for
@@ -798,12 +823,19 @@ impl Session {
             .map_or((self.provider.max_output, self.provider.effort), |p| {
                 (p.max_output, p.effort)
             });
+        // Every provider of the chain gets the same request: deferred tools
+        // go as such only when all of them take them, and found tools go
+        // as text when the chain mixes (docs/decisions.md, package
+        // M8-2a5b).
+        let (native, mixed) = super::chain_defers(&chain);
+        self.native = native;
+        let tools = super::request_tools(&self.chat.tools, &self.chat.history, native);
         self.spawn(
             Job::Turn,
             chain,
             self.chat.system.clone(),
-            self.chat.history.clone(),
-            self.chat.tools.clone(),
+            super::request_history(&self.chat.history, mixed),
+            tools,
             max_output,
             effort,
         );
@@ -940,6 +972,14 @@ impl Session {
         self.given = Vec::with_capacity(calls.len());
         let mut run = Vec::new();
         for (i, (id, name, input)) in calls.into_iter().enumerate() {
+            // A tool search is the assistant's own: answered here, at once,
+            // from the chat's deferred tools (it changes nothing).
+            if name == super::TOOL_SEARCH {
+                let r = super::tool_search_result(&self.chat.tools, &input);
+                self.results.push((id, name, r));
+                self.given.push(true);
+                continue;
+            }
             match super::tool_call(&name, &input) {
                 Ok(tc) => {
                     self.results.push((id, name, mcp::ToolResult::text("")));

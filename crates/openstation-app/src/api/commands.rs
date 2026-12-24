@@ -1951,6 +1951,11 @@ pub(super) static SPECS: &[Spec] = &[
                 Kind::Choice(&["low", "medium", "high", "xhigh", "max"]),
                 "how hard it thinks",
             ),
+            opt(
+                "tools",
+                Kind::Choice(&["full", "deferred", "compact"]),
+                "how new chats get the tools: all, found on demand (tool_search), or the small set",
+            ),
         ],
         edits: false,
         kind: CmdKind::Setting,

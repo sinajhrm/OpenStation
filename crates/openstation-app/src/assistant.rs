@@ -10,9 +10,12 @@
 //! - Its **history** (what the model gets) is append-only until a
 //!   compaction replaces it with a summary; its **transcript** (what the
 //!   user sees) keeps everything, with a marker where it was compacted.
-//! - **Tools**: every engine command as a typed tool, or — for models with
-//!   little context — a compact set: `command` (any OpenStation command by
-//!   its text) with `overview`, `find`, `describe`, `help` and `view`.
+//! - **Tools** ([`ToolMode`]): every engine command as a typed tool; or
+//!   deferred: a few station tools with `tool_search` and `call_tool`, every
+//!   other command found by words when needed ([`crate::agent::search_tools`]);
+//!   or — for models with little context — a compact set: `command` (any
+//!   OpenStation command by its text) with `overview`, `find`, `describe`,
+//!   `help` and `view`.
 //! - **Settings** (`ai.json` beside the user's settings): the providers
 //!   (no secrets: keys are in the OS credential store), the default one,
 //!   the budget. Spending is kept in `ai-usage.jsonl`, chats in
@@ -22,7 +25,7 @@ use ai_core::chat::{Message, Part, Role, ToolSpec, Turn};
 use ai_core::providers::{Kind, Provider};
 use ai_core::usage::{Budgets, Ledger, PriceTable};
 use mcp::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 mod session;
@@ -49,18 +52,136 @@ pub const COMMAND_TOOL: &str = "command";
 /// Tools of the compact set besides `command`.
 const COMPACT_TOOLS: [&str; 5] = ["overview", "find", "describe", "help", "view"];
 
-/// The tools of a chat.
-#[must_use]
-pub fn tools(compact: bool) -> Vec<ToolSpec> {
-    let all = crate::agent::tools();
-    let spec = |t: &Value| ToolSpec {
+/// The deferred mode's tool that finds tools by words.
+pub const TOOL_SEARCH: &str = "tool_search";
+
+/// The deferred mode's tool that runs a tool found by [`TOOL_SEARCH`].
+pub const CALL_TOOL: &str = "call_tool";
+
+/// The names of the assistant's own tools (handled by the assistant, never
+/// by the engine), now and planned (`read_more` reads the rest of a long
+/// result): no engine command may take one as its tool name.
+pub const ASSISTANT_TOOLS: [&str; 3] = [TOOL_SEARCH, CALL_TOOL, "read_more"];
+
+/// The engine tools the deferred mode always sends in full: the station
+/// tools a chat starts its work with.
+pub const LOADED_TOOLS: [&str; 6] = ["overview", "find", "describe", "view", "apply", "preview"];
+
+/// Most tools one `tool_search` call returns when it names no limit.
+const SEARCH_DEFAULT: usize = 5;
+
+/// How a chat offers OpenStation's commands to the model (fixed when the
+/// chat begins, so the request's prefix never changes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    /// Every command as a tool in every request.
+    Full,
+    /// The station tools of [`LOADED_TOOLS`] with [`TOOL_SEARCH`] and
+    /// [`CALL_TOOL`]; every other command deferred: sent only as Anthropic's
+    /// deferred tools on its own API, else not at all, and found by words.
+    Deferred,
+    /// One `command` tool for any command by its text, with a few station
+    /// tools (models with little context).
+    Compact,
+}
+
+impl ToolMode {
+    /// Every mode, in the order menus show them.
+    pub const ALL: [Self; 3] = [Self::Full, Self::Deferred, Self::Compact];
+
+    /// Its word in `ai.model tools=` and in saved chats and settings.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Deferred => "deferred",
+            Self::Compact => "compact",
+        }
+    }
+
+    /// The mode of a word ([`ToolMode::id`]).
+    #[must_use]
+    pub fn from_id(word: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.id().eq_ignore_ascii_case(word.trim()))
+    }
+}
+
+/// The mode of new chats with a provider that has none chosen (the compact
+/// set stays for the providers marked for it). Full until the user decides
+/// the default for cloud providers (docs/decisions.md, package M8-2a5b):
+/// deferred is chosen per provider with `ai.model tools=deferred`.
+pub const DEFAULT_TOOL_MODE: ToolMode = ToolMode::Full;
+
+/// An engine tool (as [`crate::agent::tools`] lists it) as a chat's tool.
+fn engine_spec(t: &Value) -> ToolSpec {
+    ToolSpec {
         name: t["name"].as_str().unwrap_or_default().to_owned(),
         description: t["description"].as_str().unwrap_or_default().to_owned(),
         schema: t["inputSchema"].clone(),
         deferred: false,
-    };
-    if !compact {
-        return all.iter().map(spec).collect();
+    }
+}
+
+/// The deferred mode's own two tools.
+fn search_specs() -> [ToolSpec; 2] {
+    [
+        ToolSpec {
+            name: TOOL_SEARCH.to_owned(),
+            description: "Find OpenStation's tools for a task by a few words (\"put paths onto a \
+                          frame\", \"spin targets\", \"check reach\"): the best matches, by name. \
+                          Most of OpenStation's commands are found this way; overview, find, \
+                          describe, preview, apply and view are always there. A tool found can \
+                          be called by its name, or through call_tool."
+                .to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "what you want to do, in a few words"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": crate::agent::search::MAX_RESULTS, "description": "most tools to return (default 5)"}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            deferred: false,
+        },
+        ToolSpec {
+            name: CALL_TOOL.to_owned(),
+            description: "Run a tool that tool_search found, by its name, with its arguments. It \
+                          runs exactly as calling that tool directly: changes are tried on a copy \
+                          first and follow the user's mode, files always ask."
+                .to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "the tool's name, as tool_search gave it"},
+                    "arguments": {"type": "object", "description": "the tool's arguments, by name"}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            deferred: false,
+        },
+    ]
+}
+
+/// The tools of a chat in `mode`, in a fixed order.
+#[must_use]
+pub fn tools(mode: ToolMode) -> Vec<ToolSpec> {
+    let all = crate::agent::tools();
+    match mode {
+        ToolMode::Full => return all.iter().map(engine_spec).collect(),
+        ToolMode::Deferred => {
+            let mut v: Vec<ToolSpec> = search_specs().into();
+            v.extend(all.iter().map(|t| {
+                let mut s = engine_spec(t);
+                s.deferred = !LOADED_TOOLS.contains(&s.name.as_str());
+                s
+            }));
+            return v;
+        }
+        ToolMode::Compact => {}
     }
     let mut v = vec![ToolSpec {
         name: COMMAND_TOOL.to_owned(),
@@ -81,18 +202,63 @@ pub fn tools(compact: bool) -> Vec<ToolSpec> {
     v.extend(
         all.iter()
             .filter(|t| COMPACT_TOOLS.contains(&t["name"].as_str().unwrap_or_default()))
-            .map(spec),
+            .map(engine_spec),
     );
     v
 }
 
-/// A tool call as the tool layer takes it (the compact `command` tool is
-/// read into the engine command it names).
+/// The engine tool and arguments a `call_tool` call names. The name may be
+/// written as a command (`target.spin`).
+fn called_tool(input: &Value) -> Result<(String, mcp::Map<String, Value>), String> {
+    let target = input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .ok_or("call_tool needs name: the tool to run, as tool_search gave it")?;
+    if target == COMMAND_TOOL || ASSISTANT_TOOLS.contains(&target) {
+        return Err(format!(
+            "call_tool runs OpenStation's tools, not {target}; nothing was done"
+        ));
+    }
+    let arguments = match input.get("arguments") {
+        None | Some(Value::Null) => mcp::Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        // Some models write the arguments as JSON text.
+        Some(Value::String(s)) if s.trim().is_empty() => mcp::Map::new(),
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(Value::Object(m)) => m,
+            _ => {
+                return Err(
+                    "call_tool: arguments is an object of the tool's arguments, by name; nothing \
+                     was done"
+                        .to_owned(),
+                );
+            }
+        },
+        Some(_) => {
+            return Err(
+                "call_tool: arguments is an object of the tool's arguments, by name; nothing was \
+                 done"
+                    .to_owned(),
+            );
+        }
+    };
+    Ok((crate::agent::tool_name(target), arguments))
+}
+
+/// A tool call as the tool layer takes it: the compact `command` tool is
+/// read into the engine command it names, and `call_tool` into the tool it
+/// names, so that the tool layer checks and runs it exactly as a direct
+/// call (hidden commands unknown, changes tried on a copy, the user's
+/// mode, files always asking).
 ///
 /// # Errors
-/// The command text cannot be read.
+/// The command text cannot be read, or `call_tool` names no tool.
 pub fn tool_call(name: &str, input: &Value) -> Result<mcp::ToolCall, String> {
-    let (name, arguments) = if name == COMMAND_TOOL {
+    let (name, arguments) = if name == CALL_TOOL {
+        called_tool(input)?
+    } else if name == COMMAND_TOOL {
         let text = input
             .get("text")
             .and_then(Value::as_str)
@@ -118,12 +284,157 @@ pub fn tool_call(name: &str, input: &Value) -> Result<mcp::ToolCall, String> {
     })
 }
 
+/// The content type of the tools a `tool_search` found, inside the
+/// assistant's own tool results (never sent to an MCP client): it becomes
+/// [`Part::ToolRefs`].
+const FOUND_TOOLS: &str = "openstation_found_tools";
+
+/// The answer to a `tool_search` call in a chat with these tools: the
+/// chat's deferred tools that fit the query ([`crate::agent::search_tools_among`]),
+/// as found tools (Anthropic's own API gets them as `tool_reference`
+/// blocks, so the model calls them by name) and, for every other provider,
+/// a text naming each with its description and arguments, to be called
+/// through `call_tool`.
+#[must_use]
+pub fn tool_search_result(chat_tools: &[ToolSpec], input: &Value) -> mcp::ToolResult {
+    if !chat_tools.iter().any(|t| t.deferred) {
+        return mcp::ToolResult::error(
+            "tool_search is not offered in this chat: every tool is there already",
+        );
+    }
+    let Some(query) = input
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return mcp::ToolResult::error(
+            "tool_search needs query: a few words for what you want to do",
+        );
+    };
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_f64)
+        .map_or(SEARCH_DEFAULT, |n| {
+            n.round()
+                .clamp(1.0, crate::agent::search::MAX_RESULTS as f64) as usize
+        });
+    let deferred = |name: &str| chat_tools.iter().any(|t| t.deferred && t.name == name);
+    let names = crate::agent::search_tools_among(query, limit, &deferred);
+    let text = if names.is_empty() {
+        format!(
+            "No tool fits \"{query}\": try other words (what you want to do, or the kind of thing \
+             it works on). overview, find, describe, preview, apply and view are always there."
+        )
+    } else {
+        let mut s = format!(
+            "Found {}. Call one through call_tool, for example {{\"name\": \"{}\", \"arguments\": \
+             {{...}}}}:",
+            names.join(", "),
+            names[0]
+        );
+        for n in &names {
+            if let Some(t) = chat_tools.iter().find(|t| &t.name == n) {
+                s.push_str(&format!(
+                    "\n\n{}: {}\narguments: {}",
+                    t.name,
+                    t.description,
+                    serde_json::to_string(&t.schema).unwrap_or_default()
+                ));
+            }
+        }
+        s
+    };
+    mcp::ToolResult {
+        content: vec![
+            json!({"type": FOUND_TOOLS, "names": names}),
+            json!({"type": "text", "text": text}),
+        ],
+        structured: None,
+        is_error: false,
+    }
+}
+
+/// The tools a request of a chat sends: the chat's own, except that when a
+/// provider of the request's chain takes no deferred loading (every one but
+/// Anthropic's own API) a deferred tool the history already called by its
+/// name (on Anthropic's API, before a fallback moved the chat or a fallback
+/// was added) is sent in full, to every provider of the chain, so no
+/// request holds a call of a tool it does not declare. `native`: every
+/// provider of the chain takes deferred tools ([`chain_defers`]).
+#[must_use]
+pub fn request_tools(tools: &[ToolSpec], history: &[Message], native: bool) -> Vec<ToolSpec> {
+    if native || !tools.iter().any(|t| t.deferred) {
+        return tools.to_vec();
+    }
+    let called: BTreeSet<&str> = history
+        .iter()
+        .flat_map(Message::tool_calls)
+        .map(|(_, name, _)| name)
+        .collect();
+    tools
+        .iter()
+        .map(|t| {
+            let mut t = t.clone();
+            if t.deferred && called.contains(t.name.as_str()) {
+                t.deferred = false;
+            }
+            t
+        })
+        .collect()
+}
+
+/// How a request's fallback chain takes deferred tools: `native` when every
+/// provider in it does ([`ai_core::providers::anthropic::native_tool_refs`];
+/// ai-core's `turn_chain` sends one request down the whole chain, so the
+/// request declares what the least able of them needs), `mixed` when some do
+/// and some do not.
+#[must_use]
+pub fn chain_defers(chain: &[Provider]) -> (bool, bool) {
+    let takes = |p: &Provider| ai_core::providers::anthropic::native_tool_refs(p, &p.model);
+    let native = !chain.is_empty() && chain.iter().all(takes);
+    let mixed = !native && chain.iter().any(takes);
+    (native, mixed)
+}
+
+/// The history a request of a chat sends: the chat's own, except that on a
+/// chain that mixes Anthropic's own API with providers without deferred
+/// loading ([`chain_defers`]) found tools go as text only (the result's text
+/// part names and describes them), never as `tool_reference` blocks: the
+/// model then runs them through `call_tool` rather than by name, so no
+/// request of the chat holds a call of a tool a fallback does not declare
+/// and the tools sent stay the same (the providers' caches hold).
+#[must_use]
+pub fn request_history(history: &[Message], mixed: bool) -> Vec<Message> {
+    let mut out = history.to_vec();
+    if mixed {
+        for m in &mut out {
+            for p in &mut m.parts {
+                if let Part::ToolResult { parts, .. } = p {
+                    parts.retain(|q| !matches!(q, Part::ToolRefs(_)));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A tool result as message parts.
 #[must_use]
 pub fn result_parts(r: &mcp::ToolResult) -> Vec<Part> {
     r.content
         .iter()
         .filter_map(|c| match c.get("type").and_then(Value::as_str) {
+            Some(FOUND_TOOLS) => Some(Part::ToolRefs(
+                c.get("names")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|n| n.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )),
             Some("text") => c
                 .get("text")
                 .and_then(Value::as_str)
@@ -566,8 +877,8 @@ pub struct Chat {
     pub system: String,
     /// The tools, fixed when it began.
     pub tools: Vec<ToolSpec>,
-    /// The small tool set.
-    pub compact_tools: bool,
+    /// How its tools were chosen when it began.
+    pub tool_mode: ToolMode,
     /// What the model gets.
     pub history: Vec<Message>,
     /// What the user sees.
@@ -586,9 +897,23 @@ pub struct Chat {
 }
 
 impl Chat {
-    /// A new chat with a provider.
+    /// A new chat with a provider, its tools as the provider alone says
+    /// (the compact set when it is marked for it, else
+    /// [`DEFAULT_TOOL_MODE`]); [`Chat::with_mode`] takes the mode the
+    /// settings chose ([`AiSettings::tool_mode`]).
     #[must_use]
     pub fn new(provider: &Provider) -> Self {
+        let mode = if provider.compact_tools {
+            ToolMode::Compact
+        } else {
+            DEFAULT_TOOL_MODE
+        };
+        Self::with_mode(provider, mode)
+    }
+
+    /// A new chat with a provider and its tools in `mode`.
+    #[must_use]
+    pub fn with_mode(provider: &Provider, mode: ToolMode) -> Self {
         let created = ai_core::usage::now();
         Self {
             id: format!("chat-{created}-{}", &mcp::random_hex()[..6]),
@@ -596,8 +921,8 @@ impl Chat {
             created,
             provider: provider.id.clone(),
             system: system_prompt(),
-            tools: tools(provider.compact_tools),
-            compact_tools: provider.compact_tools,
+            tools: tools(mode),
+            tool_mode: mode,
             history: Vec::new(),
             transcript: Vec::new(),
             pins: Vec::new(),
@@ -621,7 +946,9 @@ impl Chat {
     pub fn to_json(&self) -> Value {
         let mut v = json!({
             "id": self.id, "title": self.title, "created": self.created, "provider": self.provider,
-            "system": self.system, "compact_tools": self.compact_tools,
+            // `compact_tools` too, for versions that knew no tool modes.
+            "system": self.system, "tool_mode": self.tool_mode.id(),
+            "compact_tools": self.tool_mode == ToolMode::Compact,
             "tools": self.tools.iter().map(tool_json).collect::<Vec<_>>(),
             "history": self.history.iter().map(Message::to_json).collect::<Vec<_>>(),
             "transcript": self.transcript.iter().map(Shown::to_json).collect::<Vec<_>>(),
@@ -647,27 +974,38 @@ impl Chat {
         };
         let u = arr("usage");
         let n = |i: usize| u.get(i).and_then(Value::as_u64).unwrap_or(0);
+        let tools: Vec<ToolSpec> = arr("tools")
+            .iter()
+            .filter_map(|t| {
+                Some(ToolSpec {
+                    name: t.get("name")?.as_str()?.to_owned(),
+                    description: t.get("description")?.as_str()?.to_owned(),
+                    schema: t.get("schema")?.clone(),
+                    deferred: t.get("deferred").and_then(Value::as_bool).unwrap_or(false),
+                })
+            })
+            .collect();
+        // Chats saved before tool modes have `compact_tools` only; their
+        // tools say the rest.
+        let tool_mode = s("tool_mode")
+            .and_then(|m| ToolMode::from_id(&m))
+            .unwrap_or_else(|| {
+                if v.get("compact_tools").and_then(Value::as_bool) == Some(true) {
+                    ToolMode::Compact
+                } else if tools.iter().any(|t| t.deferred) {
+                    ToolMode::Deferred
+                } else {
+                    ToolMode::Full
+                }
+            });
         Some(Self {
             id: s("id")?,
             title: s("title").unwrap_or_default(),
             created: v.get("created").and_then(Value::as_u64).unwrap_or(0),
             provider: s("provider")?,
             system: s("system").unwrap_or_else(system_prompt),
-            tools: arr("tools")
-                .iter()
-                .filter_map(|t| {
-                    Some(ToolSpec {
-                        name: t.get("name")?.as_str()?.to_owned(),
-                        description: t.get("description")?.as_str()?.to_owned(),
-                        schema: t.get("schema")?.clone(),
-                        deferred: t.get("deferred").and_then(Value::as_bool).unwrap_or(false),
-                    })
-                })
-                .collect(),
-            compact_tools: v
-                .get("compact_tools")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            tools,
+            tool_mode,
             history: arr("history")
                 .iter()
                 .filter_map(Message::from_json)
@@ -1021,6 +1359,11 @@ pub struct AiSettings {
     pub compact_at: Option<f64>,
     /// What the assistant may change without asking (default Ask).
     pub mode: crate::settings::PermissionMode,
+    /// How new chats get their tools, per provider id: all or deferred (a
+    /// provider marked for the compact set has it whatever this says; one
+    /// without an entry takes [`DEFAULT_TOOL_MODE`]). See
+    /// [`AiSettings::tool_mode`].
+    pub tool_modes: BTreeMap<String, ToolMode>,
     where_: Option<PathBuf>,
     /// The key store given to these settings ([`AiSettings::with_store`]),
     /// in place of the system's.
@@ -1105,6 +1448,11 @@ impl AiSettings {
             "budgets": self.budgets.per_provider_json(),
             "compact_at": self.compact_at,
             "mode": self.mode.id(),
+            "tool_modes": self
+                .tool_modes
+                .iter()
+                .map(|(id, m)| (id.clone(), json!(m.id())))
+                .collect::<serde_json::Map<String, Value>>(),
         })
     }
 
@@ -1126,9 +1474,58 @@ impl AiSettings {
                 .and_then(Value::as_str)
                 .and_then(crate::settings::PermissionMode::from_id)
                 .unwrap_or_default(),
+            // Files written before tool modes have none; an entry this
+            // version does not know is left out (the default applies).
+            tool_modes: v
+                .get("tool_modes")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(id, x)| {
+                            let mode = ToolMode::from_id(x.as_str()?)?;
+                            (mode != ToolMode::Compact).then(|| (id.clone(), mode))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             where_: None,
             store: None,
         }
+    }
+
+    /// How new chats with `p` get their tools: the compact set when `p` is
+    /// marked for it, else the mode chosen for it (`ai.model tools=`), else
+    /// [`DEFAULT_TOOL_MODE`].
+    #[must_use]
+    pub fn tool_mode(&self, p: &Provider) -> ToolMode {
+        if p.compact_tools {
+            return ToolMode::Compact;
+        }
+        self.tool_modes
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&p.id))
+            .map_or(DEFAULT_TOOL_MODE, |(_, m)| *m)
+    }
+
+    /// Choose how new chats with the provider `id` get their tools (the
+    /// compact set is the provider's own mark, kept in `ai.json` as
+    /// before). Chats already begun keep theirs.
+    ///
+    /// # Errors
+    /// No provider has that id.
+    pub fn set_tool_mode(&mut self, id: &str, mode: ToolMode) -> Result<(), String> {
+        let p = self
+            .providers
+            .iter_mut()
+            .find(|p| p.id.eq_ignore_ascii_case(id))
+            .ok_or_else(|| format!("there is no provider {id}"))?;
+        p.compact_tools = mode == ToolMode::Compact;
+        let own = p.id.clone();
+        self.tool_modes.retain(|k, _| !k.eq_ignore_ascii_case(&own));
+        if mode != ToolMode::Compact {
+            self.tool_modes.insert(own, mode);
+        }
+        Ok(())
     }
 
     /// Save (a no-op in memory).
@@ -1946,7 +2343,7 @@ mod tests {
         let p = ai_core::providers::presets().remove(0).provider;
         let mut c = Chat::new(&p);
         assert!(c.tools.len() > 60, "the full set");
-        let small = tools(true);
+        let small = tools(ToolMode::Compact);
         assert_eq!(small[0].name, COMMAND_TOOL);
         assert!(small.iter().any(|t| t.name == "find") && small.len() == 6);
         let tc = tool_call(
@@ -2465,9 +2862,391 @@ mod tests {
                 .all(|t| t.get("deferred").is_none())
         );
         chat.tools[1].deferred = true;
+        chat.tool_mode = ToolMode::Deferred;
         let v = chat.to_json();
         assert_eq!(v["tools"][1]["deferred"], true);
         assert!(v["tools"][0].get("deferred").is_none());
         assert_eq!(Chat::from_json(&v).unwrap(), chat);
+    }
+
+    #[test]
+    fn assistant_tool_names_never_clash_with_engine_tools() {
+        // Every command, the hidden ones too: a future `tool.search` must
+        // not shadow the assistant's own tools.
+        for s in crate::api::specs() {
+            let name = crate::agent::tool_name(s.name);
+            assert!(
+                !ASSISTANT_TOOLS.contains(&name.as_str()) && name != COMMAND_TOOL,
+                "{} takes the tool name {name}",
+                s.name
+            );
+        }
+        for t in crate::agent::tools() {
+            let name = t["name"].as_str().unwrap();
+            assert!(!ASSISTANT_TOOLS.contains(&name), "{name}");
+        }
+        // Each mode's names are unique.
+        for mode in ToolMode::ALL {
+            let names: BTreeSet<String> = tools(mode).into_iter().map(|t| t.name).collect();
+            assert_eq!(names.len(), tools(mode).len(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn deferred_mode_loads_the_core_and_defers_the_rest() {
+        let engine = crate::agent::tools();
+        let d = tools(ToolMode::Deferred);
+        assert_eq!(d.len(), engine.len() + 2, "every engine tool and the two");
+        assert_eq!(d, tools(ToolMode::Deferred), "a fixed order");
+        let loaded: BTreeSet<&str> = d
+            .iter()
+            .filter(|t| !t.deferred)
+            .map(|t| t.name.as_str())
+            .collect();
+        let want: BTreeSet<&str> = LOADED_TOOLS
+            .iter()
+            .copied()
+            .chain([TOOL_SEARCH, CALL_TOOL])
+            .collect();
+        assert_eq!(loaded, want);
+        assert!(d.iter().any(|t| t.name == "align" && t.deferred));
+        // The same specs as the full set, only the flag differs.
+        let full = tools(ToolMode::Full);
+        for t in &full {
+            let x = d.iter().find(|x| x.name == t.name).unwrap();
+            assert_eq!(
+                (&x.description, &x.schema),
+                (&t.description, &t.schema),
+                "{}",
+                t.name
+            );
+        }
+        assert!(full.iter().all(|t| !t.deferred));
+        // The meter counts what is sent: the loaded tools only.
+        let tokens = |tools: &[ToolSpec]| ai_core::context::breakdown("", tools, &[]).tools;
+        assert!(
+            tokens(&d) * 5 < tokens(&full),
+            "{} of {}",
+            tokens(&d),
+            tokens(&full)
+        );
+    }
+
+    #[test]
+    fn old_chats_compact_tools_flag_maps_to_mode() {
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut v = Chat::new(&p).to_json();
+        v.as_object_mut().unwrap().remove("tool_mode");
+        assert_eq!(Chat::from_json(&v).unwrap().tool_mode, ToolMode::Full);
+        v["compact_tools"] = json!(true);
+        assert_eq!(Chat::from_json(&v).unwrap().tool_mode, ToolMode::Compact);
+        // Without either key, the saved tools say it.
+        let mut d = Chat::with_mode(&p, ToolMode::Deferred).to_json();
+        d.as_object_mut().unwrap().remove("tool_mode");
+        d.as_object_mut().unwrap().remove("compact_tools");
+        assert_eq!(Chat::from_json(&d).unwrap().tool_mode, ToolMode::Deferred);
+        // Written with both keys, read back the same.
+        for mode in ToolMode::ALL {
+            let chat = Chat::with_mode(&p, mode);
+            let v = chat.to_json();
+            assert_eq!(v["tool_mode"], mode.id());
+            assert_eq!(v["compact_tools"], mode == ToolMode::Compact);
+            assert_eq!(Chat::from_json(&v).unwrap(), chat);
+        }
+        assert_eq!(ToolMode::from_id(" Deferred "), Some(ToolMode::Deferred));
+        assert_eq!(ToolMode::from_id("some"), None);
+    }
+
+    #[test]
+    fn tool_modes_per_provider_round_trip_in_ai_json() {
+        let presets = ai_core::providers::presets();
+        let of = |id: &str| {
+            presets
+                .iter()
+                .find(|x| x.provider.id == id)
+                .unwrap()
+                .provider
+                .clone()
+        };
+        let mut ai = AiSettings::in_memory();
+        ai.providers.push(of("anthropic"));
+        ai.providers.push(of("openai"));
+        assert_eq!(ai.tool_mode(&ai.providers[0]), DEFAULT_TOOL_MODE);
+        ai.set_tool_mode("Anthropic", ToolMode::Deferred).unwrap();
+        ai.set_tool_mode("openai", ToolMode::Compact).unwrap();
+        assert!(ai.set_tool_mode("nobody", ToolMode::Full).is_err());
+        assert_eq!(ai.tool_mode(&ai.providers[0]), ToolMode::Deferred);
+        assert!(
+            ai.providers[1].compact_tools,
+            "compact is the provider's mark"
+        );
+        assert_eq!(ai.tool_mode(&ai.providers[1]), ToolMode::Compact);
+        let text = serde_json::to_string(&ai.to_json()).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["tool_modes"], json!({"anthropic": "deferred"}));
+        let back = AiSettings::from_json(&v);
+        assert_eq!(back, ai);
+        // Back from compact: the mark goes, the mode is kept.
+        ai.set_tool_mode("openai", ToolMode::Full).unwrap();
+        assert!(!ai.providers[1].compact_tools);
+        assert_eq!(ai.tool_mode(&ai.providers[1]), ToolMode::Full);
+        // An older file has none; a word this version does not know is
+        // left out.
+        let old = AiSettings::from_json(&json!({"mode": "ask"}));
+        assert!(old.tool_modes.is_empty());
+        let odd = AiSettings::from_json(&json!({"tool_modes": {"a": "sometimes", "b": "full"}}));
+        assert_eq!(odd.tool_modes.len(), 1);
+        // A session's new chat takes the provider's mode.
+        let s = Session::new(
+            &back,
+            back.providers[0].clone(),
+            Arc::new(NoNet),
+            Arc::new(|| {}),
+        );
+        assert_eq!(s.chat.tool_mode, ToolMode::Deferred);
+        assert!(s.chat.tools.iter().any(|t| t.name == TOOL_SEARCH));
+    }
+
+    /// A transport for sessions that never send.
+    struct NoNet;
+
+    impl ai_core::http::Transport for NoNet {
+        fn send(
+            &self,
+            _: &ai_core::http::HttpRequest,
+            _: &mut dyn FnMut(&[u8]) -> bool,
+            _: &std::sync::atomic::AtomicBool,
+        ) -> Result<ai_core::http::HttpHead, ai_core::http::HttpError> {
+            panic!("no request is sent in this test")
+        }
+    }
+
+    #[test]
+    fn tool_search_answers_from_the_chats_deferred_tools() {
+        let deferred = tools(ToolMode::Deferred);
+        let r = tool_search_result(&deferred, &json!({"query": "put paths onto a frame"}));
+        assert!(!r.is_error);
+        let parts = result_parts(&r);
+        let Part::ToolRefs(names) = &parts[0] else {
+            panic!("found tools first: {parts:?}")
+        };
+        assert!(names.iter().take(3).any(|n| n == "align"), "{names:?}");
+        assert_eq!(names.len(), SEARCH_DEFAULT);
+        // Only deferred tools are found (the loaded ones are there already).
+        for n in names {
+            assert!(deferred.iter().any(|t| &t.name == n && t.deferred), "{n}");
+        }
+        // The text, for providers without deferred loading: each tool with
+        // its description and arguments, to be called through call_tool.
+        let Part::Text(text) = &parts[1] else {
+            panic!("then the text: {parts:?}")
+        };
+        assert!(
+            text.starts_with("Found ") && text.contains("call_tool"),
+            "{text}"
+        );
+        let align = deferred.iter().find(|t| t.name == "align").unwrap();
+        assert!(text.contains(&format!("align: {}", align.description)));
+        assert!(text.contains(&serde_json::to_string(&align.schema).unwrap()));
+        // Limits: one, at most ten, the default five.
+        let one = tool_search_result(&deferred, &json!({"query": "target", "limit": 1}));
+        assert!(matches!(&result_parts(&one)[0], Part::ToolRefs(n) if n.len() == 1));
+        let many = tool_search_result(&deferred, &json!({"query": "target path", "limit": 50}));
+        assert!(matches!(&result_parts(&many)[0], Part::ToolRefs(n) if n.len() == 10));
+        // Nothing fits: no tools, words that help.
+        let none = tool_search_result(&deferred, &json!({"query": "xyzzyq"}));
+        let p = result_parts(&none);
+        assert!(matches!(&p[0], Part::ToolRefs(n) if n.is_empty()));
+        assert!(matches!(&p[1], Part::Text(t) if t.contains("No tool fits")));
+        // No query, and a chat whose tools are all there: errors that say
+        // what to do.
+        let e = tool_search_result(&deferred, &json!({"query": "  "}));
+        assert!(e.is_error);
+        assert!(
+            result_parts(&e)
+                .iter()
+                .any(|p| matches!(p, Part::Text(t) if t.contains("needs query")))
+        );
+        let e = tool_search_result(&tools(ToolMode::Full), &json!({"query": "align"}));
+        assert!(e.is_error);
+    }
+
+    #[test]
+    fn request_tools_declare_called_deferred_tools_off_anthropic() {
+        let d = tools(ToolMode::Deferred);
+        let history = vec![Message {
+            role: Role::Assistant,
+            parts: vec![Part::ToolCall {
+                id: "t1".into(),
+                name: "align".into(),
+                input: json!({}),
+            }],
+            native: None,
+        }];
+        // Anthropic's own API takes deferred tools: the chat's tools as
+        // they are.
+        assert_eq!(request_tools(&d, &history, true), d);
+        // Elsewhere the called tool is declared in full, nothing else moves.
+        let sent = request_tools(&d, &history, false);
+        assert_eq!(sent.len(), d.len());
+        for (a, b) in d.iter().zip(&sent) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(b.deferred, a.deferred && a.name != "align", "{}", a.name);
+        }
+        // No call yet, or no deferred tools: unchanged.
+        assert_eq!(request_tools(&d, &[], false), d);
+        let full = tools(ToolMode::Full);
+        assert_eq!(request_tools(&full, &history, false), full);
+    }
+
+    #[test]
+    fn a_chain_takes_deferred_tools_only_when_every_provider_does() {
+        let preset = |id: &str| {
+            ai_core::providers::presets()
+                .into_iter()
+                .map(|p| p.provider)
+                .find(|p| p.id == id)
+                .unwrap()
+        };
+        let anthropic = preset("anthropic");
+        let openai = preset("openai");
+        let mut local = anthropic.clone();
+        local.base_url = "http://127.0.0.1:9/".into();
+        assert_eq!(chain_defers(&[]), (false, false));
+        assert_eq!(
+            chain_defers(std::slice::from_ref(&anthropic)),
+            (true, false)
+        );
+        assert_eq!(
+            chain_defers(&[anthropic.clone(), anthropic.clone()]),
+            (true, false)
+        );
+        // Anthropic's own API first, then a provider without deferred
+        // loading (or the other way round): mixed, not native.
+        assert_eq!(
+            chain_defers(&[anthropic.clone(), openai.clone()]),
+            (false, true)
+        );
+        assert_eq!(
+            chain_defers(&[local.clone(), anthropic.clone()]),
+            (false, true)
+        );
+        // None of them takes deferred tools: neither.
+        assert_eq!(chain_defers(&[openai, local]), (false, false));
+        // On a mixed chain a found-tools part goes out of every tool
+        // result, its text stays; elsewhere the history is as it is.
+        let history = vec![Message {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "s1".into(),
+                name: TOOL_SEARCH.into(),
+                parts: vec![
+                    Part::ToolRefs(vec!["align".into()]),
+                    Part::Text("Found align.".into()),
+                ],
+                is_error: false,
+            }],
+            native: None,
+        }];
+        assert_eq!(request_history(&history, false), history);
+        let sent = request_history(&history, true);
+        assert!(matches!(&sent[0].parts[0],
+            Part::ToolResult { parts, .. } if parts == &[Part::Text("Found align.".into())]));
+    }
+
+    #[test]
+    fn call_tool_runs_through_the_agent_layer_with_permissions() {
+        use crate::agent::{Env, Next};
+        use crate::settings::PermissionMode;
+        let mut app = crate::hook::AppAutomation::new(crate::state::AppState::demo());
+        let target = |app: &crate::hook::AppAutomation| {
+            let id = app.state.target_by_name("Target_10").unwrap();
+            app.state.station.target_world_pose(id).unwrap().translation
+        };
+        let before = target(&app);
+        // The same decision for a call through call_tool as for the direct
+        // call, whatever the mode, the window and the command's kind.
+        fn same(app: &mut crate::hook::AppAutomation, env: Env, name: &str, args: Value) -> Next {
+            let direct = tool_call(name, &args).unwrap();
+            let via = tool_call(CALL_TOOL, &json!({"name": name, "arguments": args})).unwrap();
+            assert_eq!(via.name, direct.name);
+            assert_eq!(via.arguments, direct.arguments);
+            assert_eq!(via.client, direct.client);
+            let a = crate::agent::call(app, &env, &direct);
+            let b = crate::agent::call(app, &env, &via);
+            assert_eq!(a, b, "{name} in {env:?}");
+            a
+        }
+        let ask = Env {
+            mode: PermissionMode::Ask,
+            window: true,
+        };
+        let auto = Env {
+            mode: PermissionMode::Auto,
+            window: true,
+        };
+        // A change in Ask waits for its card, exactly like the direct call.
+        let align =
+            json!({"paths": "Path_10", "to": "Table.top", "from": "wobj_plate", "offset": 50});
+        match same(&mut app, ask, "align", align.clone()) {
+            Next::Approve(a) => {
+                assert!(!a.files);
+                assert!(a.rows.iter().any(|r| r.contains("move by")), "{:?}", a.rows);
+            }
+            other => panic!("a card expected: {other:?}"),
+        }
+        // In Auto it runs (the caller runs it; nothing has run yet).
+        assert!(matches!(
+            same(&mut app, auto, "align", align),
+            Next::Run { .. }
+        ));
+        assert_eq!(target(&app), before, "deciding changes nothing");
+        // Files always ask, in Auto too; restoring (destructive) as well.
+        for (name, args) in [
+            ("backup_create", json!({"path": "cell.osbackup"})),
+            (
+                "backup_restore",
+                json!({"path": "cell.osbackup", "to": "restored"}),
+            ),
+        ] {
+            match same(&mut app, auto, name, args) {
+                Next::Approve(a) => assert!(a.files, "{name}"),
+                other => panic!("{name}: a card expected: {other:?}"),
+            }
+        }
+        // A command hidden from AI clients is unknown both ways.
+        for hidden in ["dev_enable", "ext_python", "ai_key"] {
+            assert_eq!(
+                same(&mut app, auto, hidden, json!({})),
+                Next::Reply(mcp::ToolReply::Unknown),
+                "{hidden}"
+            );
+        }
+        // A name written as a command; arguments as JSON text; no
+        // arguments at all.
+        let c = tool_call(CALL_TOOL, &json!({"name": "target.spin"})).unwrap();
+        assert_eq!(c.name, "target_spin");
+        assert!(c.arguments.is_empty());
+        let c = tool_call(
+            CALL_TOOL,
+            &json!({"name": "find", "arguments": "{\"text\": \"table\"}"}),
+        )
+        .unwrap();
+        assert_eq!(c.arguments["text"], "table");
+        // What call_tool refuses, in words.
+        for (input, says) in [
+            (json!({}), "needs name"),
+            (json!({"name": TOOL_SEARCH}), "not tool_search"),
+            (json!({"name": CALL_TOOL}), "not call_tool"),
+            (json!({"name": COMMAND_TOOL}), "not command"),
+            (json!({"name": "find", "arguments": [1]}), "is an object"),
+            (
+                json!({"name": "find", "arguments": "{oops"}),
+                "is an object",
+            ),
+        ] {
+            let e = tool_call(CALL_TOOL, &input).unwrap_err();
+            assert!(e.contains(says), "{input}: {e}");
+        }
     }
 }
