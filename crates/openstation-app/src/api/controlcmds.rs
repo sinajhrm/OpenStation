@@ -691,8 +691,13 @@ pub(super) fn pace(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
     if !handle.is_threaded() {
         return Err(ApiError::new(PACE_IS_FOR_THE_WINDOW));
     }
+    // Answered by the controller's thread once the pace is set and the view
+    // shows it, as every other change to the controller is.
     handle
-        .send(HostCmd::SetPace(pace))
+        .call_virtual(move |vc| {
+            vc.set_pace(pace);
+            Ok(String::new())
+        })
         .map_err(|e| refusal(&e))?;
     let what = match pace {
         Pace::RealTime(rate) => format!("the program runs at {rate} robot seconds per second"),

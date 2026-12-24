@@ -995,6 +995,30 @@ fn controller_wait_is_refused_with_a_window() {
     h.run("controller.stop").unwrap();
 }
 
+/// `controller.pace` answers when the window's controller has the new
+/// pace, as the other `controller.*` commands answer when their change is
+/// made: the pace read right after the command is the one it set (CI run
+/// 51679027901 once read the pace before it on Windows).
+#[test]
+fn controller_pace_answers_when_the_window_controller_has_it() {
+    use openstation_app::ui::Startup;
+    use openstation_app::ui::testkit::Headless;
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.run("controller.load").unwrap();
+    let paces = [
+        ("0.1", Pace::RealTime(0.1)),
+        ("max", Pace::Max),
+        ("2", Pace::RealTime(2.0)),
+        ("realtime", Pace::RealTime(1.0)),
+    ];
+    for (rate, want) in paces.into_iter().cycle().take(40) {
+        h.run(&format!("controller.pace rate={rate}")).unwrap();
+        let handle = h.app.automation.controller.handle().unwrap().clone();
+        assert_eq!(handle.pace(), Some(want), "rate={rate}");
+    }
+}
+
 /// Every `controller.*` command, with arguments that pass the engine's
 /// own checks.
 fn every_controller_call(export: &Path) -> Vec<String> {
