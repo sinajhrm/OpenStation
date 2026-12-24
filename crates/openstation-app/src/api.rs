@@ -702,6 +702,15 @@ impl Args<'_> {
     }
 }
 
+/// The commands with a documented name and an older one: (documented,
+/// older). Each pair is two specs with the same run function (the engine
+/// has no aliases), and every list that looks a command up by name holds
+/// both: hidden from AI clients, refused while the assistant is off, run
+/// by the window. `help` lists the documented name first, and the older
+/// one's summary says "Same as" it.
+pub const DOCUMENTED_NAMES: [(&str, &str); 2] =
+    [("ai.chat.new", "ai.new"), ("ai.provider.test", "ai.test")];
+
 /// Every command of the engine, in the order `help` lists them.
 #[must_use]
 pub fn specs() -> &'static [Spec] {

@@ -385,7 +385,7 @@ pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
     })
 }
 
-/// `ai.test`: one tiny request.
+/// `ai.provider.test` (and `ai.test`): one tiny request.
 pub(super) fn test(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     super::netcmds::need_assistant(ctx)?;
     let id = a.text("provider").map(str::to_owned);
@@ -878,8 +878,9 @@ pub(super) fn fallback(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiEr
     })
 }
 
-/// `ai.compact`, `ai.new`, `ai.stop`, `ai.continue`, `ai.pin`, `ai.chat.open`:
-/// the window's Assistant panel runs them (an open chat is there).
+/// `ai.compact`, `ai.chat.new` (and `ai.new`), `ai.stop`, `ai.continue`,
+/// `ai.pin`, `ai.instructions`, `ai.chat.open`: the window's Assistant
+/// panel runs them (an open chat is there).
 pub(super) fn window_only(_: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
     Err(ApiError::new(
         "this is for the open chat in the Assistant panel (the OpenStation window)",

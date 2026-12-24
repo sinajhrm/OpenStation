@@ -52,6 +52,9 @@ pub const COMMAND_TOOL: &str = "command";
 /// Tools of the compact set besides `command`.
 const COMPACT_TOOLS: [&str; 5] = ["overview", "find", "describe", "help", "view"];
 
+/// The note's words when the user takes a chat's instructions away.
+const INSTRUCTIONS_NONE: &str = "none now: the earlier instructions for this chat no longer apply";
+
 /// The deferred mode's tool that finds tools by words.
 pub const TOOL_SEARCH: &str = "tool_search";
 
@@ -894,6 +897,13 @@ pub struct Chat {
     /// The fallback model it stays on after a decline (none: its own
     /// provider's model). Saved as `"sticky": {"provider", "model"}`.
     pub sticky: Option<Sticky>,
+    /// The user's instructions for this chat (`ai.instructions`; empty:
+    /// none). They reach the model in the user's messages, never in the
+    /// system prompt, which stays fixed ([`Chat::instructions_for_next`]).
+    pub instructions: String,
+    /// The instructions as the model last got them: a change goes with the
+    /// next message as a note.
+    pub instructions_sent: String,
 }
 
 impl Chat {
@@ -930,7 +940,36 @@ impl Chat {
             usage: ai_core::Usage::default(),
             cost: 0.0,
             sticky: None,
+            instructions: String::new(),
+            instructions_sent: String::new(),
         }
+    }
+
+    /// What the next user message carries about the chat's instructions,
+    /// and the instructions then count as sent: in the chat's first
+    /// message the instructions as `<instructions>…</instructions>` (none
+    /// when there are none); later, only when they changed since the model
+    /// last got them, a note `<instructions changed>…</instructions
+    /// changed>` with the new ones (or that there are none now). The
+    /// system prompt never changes, so the provider's cached prefix stays.
+    pub fn instructions_for_next(&mut self) -> Option<String> {
+        let first = self.history.is_empty();
+        let now = self.instructions.trim();
+        let said = if first {
+            (!now.is_empty()).then(|| format!("<instructions>{now}</instructions>"))
+        } else if now == self.instructions_sent.trim() {
+            None
+        } else if now.is_empty() {
+            Some(format!(
+                "<instructions changed>{INSTRUCTIONS_NONE}</instructions changed>"
+            ))
+        } else {
+            Some(format!(
+                "<instructions changed>{now}</instructions changed>"
+            ))
+        };
+        self.instructions_sent = now.to_owned();
+        said
     }
 
     /// The history ends in tool calls still waiting for their results.
@@ -958,6 +997,14 @@ impl Chat {
         });
         if let Some(s) = &self.sticky {
             v["sticky"] = json!({"provider": s.provider, "model": s.model});
+        }
+        // Only when there are some: a chat without instructions saves as
+        // before.
+        if !self.instructions.is_empty() {
+            v["instructions"] = json!(self.instructions);
+        }
+        if !self.instructions_sent.is_empty() {
+            v["instructions_sent"] = json!(self.instructions_sent);
         }
         v
     }
@@ -1043,6 +1090,9 @@ impl Chat {
                     model: text("model")?,
                 })
             }),
+            // Chats saved before per-chat instructions have none.
+            instructions: s("instructions").unwrap_or_default(),
+            instructions_sent: s("instructions_sent").unwrap_or_default(),
         })
     }
 
@@ -1729,6 +1779,15 @@ pub fn apply_summary(chat: &mut Chat, summary: &str) -> (u64, u64) {
         text.push_str("\n\nThe last messages, word for word:\n");
         text.push_str(&tail);
     }
+    // The chat's instructions as the model last got them stay word for
+    // word, like the pins (a change not sent yet still goes as a note with
+    // the next message).
+    let sent = chat.instructions_sent.trim();
+    if !sent.is_empty() {
+        text.push_str(&format!(
+            "\n\nThe user's instructions for this chat (word for word):\n<instructions>{sent}</instructions>"
+        ));
+    }
     chat.history = ai_core::context::compacted(&text, &chat.pins);
     let after = estimate(chat);
     chat.transcript.push(Shown::Compacted { before, after });
@@ -2114,6 +2173,12 @@ fn markdown_raw(chat: &Chat) -> String {
             &chat.title
         }
     );
+    if !chat.instructions.trim().is_empty() {
+        s.push_str(&format!(
+            "_Instructions for this chat:_ {}\n\n",
+            chat.instructions.trim()
+        ));
+    }
     for t in &chat.transcript {
         match t {
             Shown::User(x) => s.push_str(&format!("**You:** {x}\n\n")),
@@ -2955,6 +3020,96 @@ mod tests {
         }
         assert_eq!(ToolMode::from_id(" Deferred "), Some(ToolMode::Deferred));
         assert_eq!(ToolMode::from_id("some"), None);
+    }
+
+    #[test]
+    fn old_chats_load_without_instructions() {
+        // A chat saved before per-chat instructions: none, and nothing to
+        // tell the model about them.
+        let old = json!({
+            "id": "chat-1", "provider": "anthropic", "title": "t",
+            "history": [Message::user("hi").to_json()],
+            "transcript": [{"user": "hi"}], "usage": [1, 2, 3, 4], "cost": 0.0,
+        });
+        let mut c = Chat::from_json(&old).unwrap();
+        assert_eq!(c.history.len(), 1);
+        assert_eq!(c.instructions, "");
+        assert_eq!(c.instructions_sent, "");
+        assert_eq!(c.instructions_for_next(), None);
+        // A chat without instructions saves as before (no new keys).
+        let p = ai_core::providers::presets().remove(0).provider;
+        let plain = Chat::new(&p).to_json();
+        assert!(plain.get("instructions").is_none());
+        assert!(plain.get("instructions_sent").is_none());
+        // With them: both kept, read back the same, and in the Markdown.
+        let mut chat = Chat::new(&p);
+        chat.instructions = "answer in millimetres".into();
+        assert!(chat.instructions_for_next().is_some());
+        let back = Chat::from_json(&chat.to_json()).unwrap();
+        assert_eq!(back, chat);
+        assert_eq!(back.instructions_sent, "answer in millimetres");
+        assert!(
+            markdown(&back).contains("_Instructions for this chat:_ answer in millimetres"),
+            "{}",
+            markdown(&back)
+        );
+    }
+
+    #[test]
+    fn instructions_go_in_the_first_message_then_as_notes() {
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut chat = Chat::new(&p);
+        // No instructions: the first message says nothing about them.
+        assert_eq!(chat.instructions_for_next(), None);
+        // In the first message, whole.
+        chat.instructions = "  answer in millimetres ".into();
+        assert_eq!(
+            chat.instructions_for_next().as_deref(),
+            Some("<instructions>answer in millimetres</instructions>")
+        );
+        chat.history.push(Message::user("first"));
+        // Unchanged: nothing more is said.
+        assert_eq!(chat.instructions_for_next(), None);
+        // Changed: a note with the new ones, once.
+        chat.instructions = "answer in inches".into();
+        assert_eq!(
+            chat.instructions_for_next().as_deref(),
+            Some("<instructions changed>answer in inches</instructions changed>")
+        );
+        assert_eq!(chat.instructions_for_next(), None);
+        // Taken away: the note says there are none now.
+        chat.instructions = String::new();
+        assert_eq!(
+            chat.instructions_for_next().as_deref(),
+            Some(&*format!(
+                "<instructions changed>{INSTRUCTIONS_NONE}</instructions changed>"
+            ))
+        );
+        assert_eq!(chat.instructions_for_next(), None);
+        // The system prompt is the chat's own throughout.
+        assert_eq!(chat.system, system_prompt());
+    }
+
+    #[test]
+    fn instructions_stay_word_for_word_through_a_summary() {
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut chat = Chat::new(&p);
+        chat.instructions = "answer in millimetres".into();
+        let _ = chat.instructions_for_next();
+        chat.history.push(Message::user("first"));
+        apply_summary(&mut chat, "The user asked about the table.");
+        let text = chat.history[0].text();
+        assert!(
+            text.contains("<instructions>answer in millimetres</instructions>"),
+            "{text}"
+        );
+        // A change not sent yet is not in the summary: it goes as a note.
+        let mut chat = Chat::new(&p);
+        chat.history.push(Message::user("first"));
+        chat.instructions = "answer in inches".into();
+        apply_summary(&mut chat, "Summary.");
+        assert!(!chat.history[0].text().contains("inches"));
+        assert!(chat.instructions_for_next().is_some());
     }
 
     #[test]

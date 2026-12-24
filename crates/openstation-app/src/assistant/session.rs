@@ -130,6 +130,9 @@ struct Asked {
     parts: usize,
     /// Where the words are in the transcript.
     shown: usize,
+    /// The chat's instructions as the model had got them before: a
+    /// declined request takes the instructions it carried back out too.
+    instructions_sent: String,
 }
 
 /// A chat going on.
@@ -510,11 +513,22 @@ impl Session {
             len: self.chat.history.len(),
             parts: self.chat.history.last().map_or(0, |m| m.parts.len()),
             shown: self.chat.transcript.len(),
+            instructions_sent: self.chat.instructions_sent.clone(),
         };
+        // The chat's instructions: in the first message, later a change as
+        // a note before the words (the system prompt never changes).
+        let instructions = self.chat.instructions_for_next();
         if self.chat.history.is_empty() {
+            let body = match instructions {
+                Some(i) => format!("{i}\n\n{body}"),
+                None => body,
+            };
             let first = super::first_message(&body, &super::overview(app));
             self.chat.history.push(first);
         } else {
+            if let Some(note) = instructions {
+                self.push_user(Part::Text(note));
+            }
             self.push_user(Part::Text(body));
         }
         self.asked = Some(asked);
@@ -542,6 +556,26 @@ impl Session {
         );
         self.next();
         Ok(())
+    }
+
+    /// The user's instructions for this chat (`ai.instructions`; empty
+    /// takes them away). They go with the next message: in it when it is
+    /// the chat's first, else as a note that they changed. `true` when
+    /// they changed (the transcript says so, and the chat is saved).
+    pub fn set_instructions(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        if text == self.chat.instructions {
+            return false;
+        }
+        text.clone_into(&mut self.chat.instructions);
+        use crate::i18n::{WorkText as W, fill, tw};
+        self.chat.transcript.push(Shown::Notice(if text.is_empty() {
+            tw(W::AssistInstrNoticeCleared).to_owned()
+        } else {
+            fill(tw(W::AssistInstrNoticeSet), &[&super::short(text, 300)])
+        }));
+        self.save();
+        true
     }
 
     /// The user goes on past the budget (this chat).
@@ -1081,19 +1115,35 @@ impl Session {
         }
         self.chat.excluded.insert(asked.shown);
         self.declined = Some(asked.text);
+        // The instructions (or their change) left with the words: they go
+        // again with the next message.
+        self.chat.instructions_sent = asked.instructions_sent;
         true
     }
 
     /// `f` on the chat with the request still waiting for its first answer
-    /// left out (as if excluded), when there is one.
+    /// left out (as if excluded), when there is one, and with the chat's
+    /// instructions as the model had them before that request: a summary
+    /// made meanwhile keeps the instructions the model had got, while the
+    /// change (or the first message's instructions) stays with the waiting
+    /// request, so that a decline takes it back out whole.
     fn without_asked<R>(&mut self, f: impl FnOnce(&mut Chat) -> R) -> R {
-        let added = self
-            .asked
-            .as_ref()
-            .is_some_and(|a| self.chat.excluded.insert(a.shown));
+        let (added, sent) = match &self.asked {
+            Some(a) => (
+                self.chat.excluded.insert(a.shown),
+                Some(std::mem::replace(
+                    &mut self.chat.instructions_sent,
+                    a.instructions_sent.clone(),
+                )),
+            ),
+            None => (false, None),
+        };
         let r = f(&mut self.chat);
         if added && let Some(a) = &self.asked {
             self.chat.excluded.remove(&a.shown);
+        }
+        if let Some(sent) = sent {
+            self.chat.instructions_sent = sent;
         }
         r
     }

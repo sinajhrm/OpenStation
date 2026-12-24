@@ -215,7 +215,7 @@ mod tests {
         .unwrap();
         // Off (the default): refused before any transport, with the
         // sentence that says where to switch it on.
-        for line in ["ai.test", "ai.ask text=hello"] {
+        for line in ["ai.provider.test", "ai.test", "ai.ask text=hello"] {
             let e = run(&mut ctx, line).unwrap_err();
             assert_eq!(e.message, tw(W::AiOff), "{line}");
         }

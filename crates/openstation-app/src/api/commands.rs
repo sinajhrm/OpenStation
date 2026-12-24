@@ -29,6 +29,11 @@ const FRAME: Param = opt(
     Kind::Frame,
     "axes: world (default), own, wobj, or a target, work object or part",
 );
+const AI_PROVIDER: Param = opt(
+    "provider",
+    Kind::Text,
+    "the provider (default: the default one)",
+);
 
 /// Every command, in the order `help` lists them.
 ///
@@ -1673,8 +1678,8 @@ pub(super) static SPECS: &[Spec] = &[
     // The `mcp.*` and `ai.*` commands below are the user's own switches:
     // `Setting`, except the two lists (`Read`). A few of them also write a
     // file the user names (`mcp.setup write=`, `ai.chat.export`,
-    // `ai.usage path=`, `ai.prices path=`) or reach a provider (`ai.test`,
-    // `ai.ask`). They are not `File` because `File` is exactly the set of
+    // `ai.usage path=`, `ai.prices path=`) or reach a provider
+    // (`ai.provider.test` / `ai.test`, `ai.ask`). They are not `File` because `File` is exactly the set of
     // commands AI clients are asked about in every mode, and these are
     // never offered to an AI client; they are not `Read` either.
     Spec {
@@ -1961,16 +1966,24 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::assistcmds::model,
     },
+    // The documented name first (`help` lists it first), then the older
+    // name: two specs, one run function (the engine has no aliases). Every
+    // list of command names that holds one holds the other
+    // (`super::DOCUMENTED_NAMES`).
     Spec {
-        name: "ai.test",
+        name: "ai.provider.test",
         summary: "Ask a provider for one word: is it set up right? (a few tokens)",
-        params: &[opt(
-            "provider",
-            Kind::Text,
-            "the provider (default: the default one)",
-        )],
+        params: &[AI_PROVIDER],
         edits: false,
         // It sends a request to the provider and spends a few tokens.
+        kind: CmdKind::Setting,
+        run: super::assistcmds::test,
+    },
+    Spec {
+        name: "ai.test",
+        summary: "Same as ai.provider.test: ask a provider for one word (a few tokens)",
+        params: &[AI_PROVIDER],
+        edits: false,
         kind: CmdKind::Setting,
         run: super::assistcmds::test,
     },
@@ -2013,14 +2026,19 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::assistcmds::mode,
     },
+    // The documented name first, then the older one (see `ai.provider.test`).
+    Spec {
+        name: "ai.chat.new",
+        summary: "Start a new chat in the Assistant panel",
+        params: &[AI_PROVIDER],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::assistcmds::window_only,
+    },
     Spec {
         name: "ai.new",
-        summary: "Start a new chat in the Assistant panel",
-        params: &[opt(
-            "provider",
-            Kind::Text,
-            "the provider (default: the default one)",
-        )],
+        summary: "Same as ai.chat.new: start a new chat in the Assistant panel",
+        params: &[AI_PROVIDER],
         edits: false,
         kind: CmdKind::Setting,
         run: super::assistcmds::window_only,
@@ -2045,6 +2063,18 @@ pub(super) static SPECS: &[Spec] = &[
         name: "ai.pin",
         summary: "Pin a note to the open chat: kept word for word through compaction",
         params: &[req("text", Kind::Text, "the note")],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::assistcmds::window_only,
+    },
+    Spec {
+        name: "ai.instructions",
+        summary: "The open chat's own instructions (text= sets them, text=\"\" takes them away; none: shows them); they go with the next message",
+        params: &[opt(
+            "text",
+            Kind::Text,
+            "what the assistant should keep to in this chat",
+        )],
         edits: false,
         kind: CmdKind::Setting,
         run: super::assistcmds::window_only,

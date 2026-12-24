@@ -12,9 +12,9 @@
 //!   (Compact does it now), a reached budget asks before going on.
 //! - Below: the input; `@name` describes a thing to the model, Enter
 //!   sends, Shift+Enter starts a new line.
-//! - Everything here is an engine command too (`ai.ask`, `ai.new`,
-//!   `ai.stop`, `ai.compact`, `ai.pin`, `ai.mode`, `ai.chat.open`, …),
-//!   shown in the Command line as the panel runs it.
+//! - Everything here is an engine command too (`ai.ask`, `ai.chat.new`,
+//!   `ai.stop`, `ai.compact`, `ai.pin`, `ai.instructions`, `ai.mode`,
+//!   `ai.chat.open`, …), shown in the Command line as the panel runs it.
 
 use super::OpenStationApp;
 use super::shell::fill;
@@ -29,18 +29,33 @@ use mcp::{ToolReply, ToolResult};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
-/// Commands the window runs itself (an open chat is here).
-pub(super) const WINDOW_COMMANDS: [&str; 10] = [
+/// Commands the window runs itself (an open chat is here). A documented
+/// name stands beside its older one ([`crate::api::DOCUMENTED_NAMES`]).
+pub(super) const WINDOW_COMMANDS: [&str; 13] = [
     "ai.ask",
+    "ai.chat.new",
     "ai.new",
     "ai.stop",
     "ai.continue",
     "ai.pin",
+    "ai.instructions",
     "ai.compact",
     "ai.chat.open",
     "ai.chat.export",
+    "ai.provider.test",
     "ai.test",
     "ai.fallback",
+];
+
+/// The window's commands that would reach a provider: refused while "Use
+/// the assistant" is off (the network guard refuses them too, as a
+/// backstop).
+const REACH_PROVIDER: [&str; 5] = [
+    "ai.ask",
+    "ai.provider.test",
+    "ai.test",
+    "ai.compact",
+    "ai.continue",
 ];
 
 /// What the ribbon's AI tab asks for.
@@ -98,6 +113,9 @@ pub(super) struct AssistUi {
     /// its id): on which provider (none: the same) and the model typed.
     /// One row per provider, as every provider's row is drawn each frame.
     fallback_new: std::collections::BTreeMap<String, (Option<String>, String)>,
+    /// The open chat's instructions being edited in the header (none: the
+    /// editor is closed).
+    instructions: Option<String>,
 }
 
 /// How often Preferences read the spending again from disk while no chat
@@ -206,6 +224,7 @@ impl OpenStationApp {
         let s = Session::new(&self.settings.ai, p.clone(), transport, wake)
             .with_helpers(Arc::clone(&self.assist.helpers));
         self.assist.session = Some(s);
+        self.assist.instructions = None;
         self.assist.focus = true;
         Ok(p.id)
     }
@@ -224,13 +243,8 @@ impl OpenStationApp {
     /// The window's `ai.*` commands that need the open chat.
     pub(super) fn assistant_call(&mut self, call: &Call) -> Result<Outcome, ApiError> {
         let name = call.name.to_ascii_lowercase();
-        // What would reach a provider waits for "Use the assistant" (the
-        // network guard refuses it too, as a backstop).
-        if matches!(
-            name.as_str(),
-            "ai.ask" | "ai.test" | "ai.compact" | "ai.continue"
-        ) && !self.settings.ai_enabled()
-        {
+        // What would reach a provider waits for "Use the assistant".
+        if REACH_PROVIDER.contains(&name.as_str()) && !self.settings.ai_enabled() {
             return Err(ApiError::new(tw(W::AiOff)));
         }
         match name.as_str() {
@@ -256,7 +270,7 @@ impl OpenStationApp {
                 s.send(&mut self.automation, &text).map_err(ApiError::new)?;
                 Ok(Outcome::say(fill(tw(W::AssistAsked), &[&s.provider.id])))
             }
-            "ai.new" => {
+            "ai.chat.new" | "ai.new" => {
                 let id = self.assist_new(call.get("provider"))?;
                 self.focus_dock_panel(super::dock::DockPanel::Assistant);
                 Ok(Outcome::say(fill(tw(W::AssistNewChat), &[&id])))
@@ -286,6 +300,28 @@ impl OpenStationApp {
                 s.chat.pins.push(text);
                 s.save();
                 Ok(Outcome::say(tw(W::AssistPinned)))
+            }
+            // text= sets the open chat's instructions (empty takes them
+            // away); without it they are shown.
+            "ai.instructions" => {
+                let text = call.get("text").map(|t| t.trim().to_owned());
+                let s = self.open_session()?;
+                let Some(text) = text else {
+                    let now = s.chat.instructions.clone();
+                    return Ok(Outcome::say(if now.is_empty() {
+                        tw(W::AssistInstrNone).to_owned()
+                    } else {
+                        fill(tw(W::AssistInstrAre), &[&now])
+                    }));
+                };
+                let changed = s.set_instructions(&text);
+                self.assist.instructions = None;
+                Ok(Outcome::say(match (text.is_empty(), changed) {
+                    (true, true) => tw(W::AssistInstrCleared).to_owned(),
+                    (true, false) => tw(W::AssistInstrNone).to_owned(),
+                    (false, true) => fill(tw(W::AssistInstrSet), &[&text]),
+                    (false, false) => fill(tw(W::AssistInstrAre), &[&text]),
+                }))
             }
             "ai.compact" => {
                 let focus = call.get("focus").map(str::to_owned);
@@ -323,6 +359,7 @@ impl OpenStationApp {
                         .with_helpers(Arc::clone(&self.assist.helpers)),
                 );
                 self.assist.chats = None;
+                self.assist.instructions = None;
                 self.focus_dock_panel(super::dock::DockPanel::Assistant);
                 Ok(Outcome::say(fill(tw(W::AssistOpened), &[&title])))
             }
@@ -390,7 +427,7 @@ impl OpenStationApp {
                 }
                 r
             }
-            "ai.test" => {
+            "ai.provider.test" | "ai.test" => {
                 let p = self
                     .settings
                     .ai
@@ -473,7 +510,7 @@ impl OpenStationApp {
     /// The ribbon's AI tab.
     pub(super) fn ai_act(&mut self, a: AiAct) {
         match a {
-            AiAct::New => self.assist_run(Call::new("ai.new")),
+            AiAct::New => self.assist_run(Call::new("ai.chat.new")),
             AiAct::Compact => self.assist_run(Call::new("ai.compact")),
             AiAct::Stop => self.assist_run(Call::new("ai.stop")),
             AiAct::Chats => {
@@ -747,6 +784,7 @@ impl OpenStationApp {
         }
         let empty = s.chat.history.is_empty();
         let busy = s.busy();
+        let instructions = s.chat.instructions.clone();
         let mut calls: Vec<Call> = Vec::new();
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("assistant_provider")
@@ -758,7 +796,7 @@ impl OpenStationApp {
                         if ui.selectable_label(p.id == current, label).clicked() && p.id != current
                         {
                             calls.push(Call::new("ai.provider.use").with("id", &p.id));
-                            calls.push(Call::new("ai.new").with("provider", &p.id));
+                            calls.push(Call::new("ai.chat.new").with("provider", &p.id));
                         }
                     }
                 })
@@ -770,7 +808,7 @@ impl OpenStationApp {
                     .on_hover_text(tw(W::AssistNewChatTip))
                     .clicked()
                 {
-                    calls.push(Call::new("ai.new"));
+                    calls.push(Call::new("ai.chat.new"));
                 }
                 if ui
                     .button(tw(W::AssistChats))
@@ -779,8 +817,59 @@ impl OpenStationApp {
                 {
                     self.assist.chats = Some(self.assist_list());
                 }
+                if ui
+                    .selectable_label(self.assist.instructions.is_some(), tw(W::AssistInstrButton))
+                    .on_hover_text(tw(W::AssistInstrTip))
+                    .clicked()
+                {
+                    self.assist.instructions = match self.assist.instructions {
+                        Some(_) => None,
+                        None => Some(instructions.clone()),
+                    };
+                }
             });
         });
+        // The chat's own instructions: the editor while it is open, else a
+        // line with them when there are some.
+        let mut keep: Option<String> = None;
+        let mut cancel = false;
+        if let Some(edit) = self.assist.instructions.as_mut() {
+            ui.label(
+                egui::RichText::new(tw(W::AssistInstrTitle))
+                    .small()
+                    .strong(),
+            );
+            ui.add(
+                egui::TextEdit::multiline(edit)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(tw(W::AssistInstrHint)),
+            );
+            ui.horizontal(|ui| {
+                if ui.small_button(tw(W::AssistInstrKeep)).clicked() {
+                    keep = Some(edit.trim().to_owned());
+                }
+                if ui.small_button(tw(W::AssistInstrCancel)).clicked() {
+                    cancel = true;
+                }
+            });
+        } else if !instructions.is_empty() {
+            ui.label(
+                egui::RichText::new(fill(
+                    tw(W::AssistInstrLine),
+                    &[&assistant::short(&instructions, 80)],
+                ))
+                .small()
+                .weak(),
+            )
+            .on_hover_text(&instructions);
+        }
+        if cancel {
+            self.assist.instructions = None;
+        }
+        if let Some(text) = keep {
+            calls.push(Call::new("ai.instructions").with("text", text));
+        }
         if let Some((who, _)) = &sticky {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -1833,7 +1922,7 @@ impl OpenStationApp {
                         .on_hover_text(tw(W::AiPrefTestTip))
                         .clicked()
                     {
-                        calls.push(Call::new("ai.test").with("provider", &p.id));
+                        calls.push(Call::new("ai.provider.test").with("provider", &p.id));
                     }
                     if testing {
                         ui.add(egui::Spinner::new().size(12.0));
@@ -2259,6 +2348,7 @@ fn demo_script() -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -2274,6 +2364,76 @@ mod tests {
         assert_eq!(short_tokens(950), "950");
         assert_eq!(short_tokens(12_345), "12.3k");
         assert_eq!(short_tokens(1_050_000), "1.05M");
+    }
+
+    /// A documented name and its older one are the same command wherever a
+    /// command is looked up by name: the same spec (kind, arguments, run
+    /// function's answers), hidden from AI clients alike, in the window's
+    /// list and in its list of what is refused while the assistant is off
+    /// alike; `help` lists the documented name first.
+    #[test]
+    fn documented_names_are_looked_up_like_the_older_ones() {
+        use crate::api::{self, Ctx, DOCUMENTED_NAMES};
+        let rows = api::help(None).rows;
+        let at = |name: &str| {
+            rows.iter()
+                .position(|r| r.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("help does not list {name}"))
+        };
+        let mut app = crate::hook::AppAutomation::new(crate::state::AppState::demo());
+        for (doc, old) in DOCUMENTED_NAMES {
+            let (d, o) = (api::find(doc).unwrap(), api::find(old).unwrap());
+            assert_eq!(d.kind, o.kind, "{doc} / {old}");
+            assert_eq!(d.edits, o.edits, "{doc} / {old}");
+            let params = |s: &api::Spec| {
+                s.params
+                    .iter()
+                    .map(|p| (p.key, p.required, p.help))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(params(d), params(o), "{doc} / {old}");
+            // Hidden from AI clients, by tool name and by the agent's rules.
+            for n in [doc, old] {
+                assert!(agent::spec_of(&agent::tool_name(n)).is_none(), "{n}");
+            }
+            assert_eq!(agent::is_reading(d), agent::is_reading(o));
+            assert_eq!(agent::always_asks(d), agent::always_asks(o));
+            assert_eq!(agent::tried_on_copy(d), agent::tried_on_copy(o));
+            // The window runs both, and refuses both while the assistant is
+            // off, or neither.
+            assert!(WINDOW_COMMANDS.contains(&doc) && WINDOW_COMMANDS.contains(&old));
+            assert_eq!(
+                REACH_PROVIDER.contains(&doc),
+                REACH_PROVIDER.contains(&old),
+                "{doc} / {old}"
+            );
+            // Without a window, the same answer from the same run function
+            // (the assistant off, in memory: nothing reaches a provider).
+            let mut settings = crate::settings::Settings::in_memory();
+            let mut answer = |n: &str| {
+                let mut ctx = Ctx {
+                    app: &mut app,
+                    settings: Some(&mut settings),
+                };
+                api::run(&mut ctx, &Call::new(n)).map(|o| o.message)
+            };
+            let (a, b) = (answer(doc), answer(old));
+            assert!(a.is_err(), "{doc}: {a:?}");
+            assert_eq!(a, b, "{doc} / {old}");
+            // help: the documented name first, the older one points at it.
+            assert!(at(doc) < at(old), "{doc} before {old}");
+            assert!(
+                o.summary
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("same as {doc}")),
+                "{old}: {}",
+                o.summary
+            );
+            assert!(!d.summary.to_ascii_lowercase().contains("same as"));
+        }
+        // The test is refused while off, both names (the window's list).
+        assert!(REACH_PROVIDER.contains(&"ai.provider.test"));
+        assert!(WINDOW_COMMANDS.contains(&"ai.instructions"));
     }
 
     #[test]

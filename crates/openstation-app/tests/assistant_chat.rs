@@ -12,7 +12,11 @@
 //! Gemini). Tool search: in the deferred tool mode the model finds a tool
 //! by words and calls it (by name on Anthropic's own API, through
 //! `call_tool` elsewhere), the tools the same bytes in every request, a
-//! hidden command never reached and a file command still asking.
+//! hidden command never reached and a file command still asking. Per-chat
+//! instructions (`ai.instructions`, in the window): in the chat's first
+//! message, a change as a note with the next one, the system prompt never
+//! changed; the documented names `ai.chat.new` and `ai.provider.test` run
+//! the same commands as `ai.new` and `ai.test`.
 //!
 //! E2E SC-M8-03 (the tests at the end): a provider's fallback models. An
 //! overloaded provider hands the request to its fallback, the rest of the
@@ -977,8 +981,10 @@ fn the_ai_commands_set_up_providers_keys_modes_and_budgets() {
     for window_only in [
         "ai.compact",
         "ai.stop",
+        "ai.chat.new",
         "ai.new",
         "ai.pin text=x",
+        "ai.instructions text=x",
         "ai.chat.open id=x",
         "ai.continue",
     ] {
@@ -3037,6 +3043,356 @@ fn the_meter_counts_a_deferred_tool_once_it_goes_in_full() {
             .iter()
             .any(|t| t.name == "align" && !t.deferred)
     );
+}
+
+/// A fresh, empty scratch folder unique to this test.
+fn scratch(test: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "openstation-assistant-{test}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The window (settings in memory, the assistant off) with the scripted
+/// provider, the demo station or the synthetic backup at `backup` open, and
+/// Anthropic set up at a local address that signs in with nothing.
+fn window_with(
+    t: &Arc<Scripted>,
+    backup: Option<&std::path::Path>,
+) -> openstation_app::ui::testkit::Headless {
+    let mut h =
+        openstation_app::ui::testkit::Headless::new(openstation_app::ui::Startup::default());
+    h.use_assistant_transport(t.clone());
+    h.frames(2);
+    if let Some(b) = backup {
+        h.run(&format!("open path=\"{}\"", b.display())).unwrap();
+        assert!(h.app.automation.state.cell.is_some());
+    }
+    h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9 auth=none")
+        .unwrap();
+    h
+}
+
+/// Frames until the assistant waits for the user again.
+fn settle(h: &mut openstation_app::ui::testkit::Headless) {
+    h.frames(2);
+    let mut frames = 0;
+    while h.assistant_settling() && frames < 2000 {
+        h.frames(1);
+        frames += 1;
+    }
+    h.frames(2);
+}
+
+/// Every text of a request's message, joined.
+fn message_text(m: &Value) -> String {
+    m["content"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// SC-M8-02, per-chat instructions, in the window with the demo station and
+/// with an opened backup: `ai.instructions` on a new chat (`ai.chat.new`)
+/// goes into the chat's first message, the system prompt never changes,
+/// and a change goes with the next message as a note.
+#[test]
+fn per_chat_instructions_reach_the_model() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    let dir = scratch("instructions");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        // GIVEN the window with a scripted provider, the assistant on, and
+        // a new chat whose instructions are "answer in millimetres".
+        let t = Scripted::ok(vec![
+            turn("The table is 600 mm from the robot.", None),
+            turn("Its top is at 750 mm.", None),
+            turn("About 47 inches wide.", None),
+        ]);
+        let mut h = window_with(&t, with_backup.then_some(backup.as_path()));
+        h.run("ai.enable").unwrap();
+        assert_eq!(
+            h.run("ai.chat.new").unwrap().message,
+            fill(tw(W::AssistNewChat), &["anthropic"])
+        );
+        assert_eq!(
+            h.run("ai.instructions").unwrap().message,
+            tw(W::AssistInstrNone)
+        );
+        let set = h
+            .run("ai.instructions text=\"answer in millimetres\"")
+            .unwrap();
+        assert_eq!(
+            set.message,
+            fill(tw(W::AssistInstrSet), &["answer in millimetres"])
+        );
+        assert_eq!(
+            h.run("ai.instructions").unwrap().message,
+            fill(tw(W::AssistInstrAre), &["answer in millimetres"])
+        );
+        // The panel's header shows them.
+        h.frames(3);
+        let line = fill(tw(W::AssistInstrLine), &["answer in millimetres"]);
+        assert!(
+            h.texts().contains(&line),
+            "backup open: {with_backup}; {line:?} not in {:#?}",
+            h.texts()
+        );
+        // The header's Instructions button opens the editor with them;
+        // Keep runs `ai.instructions` (shown in the Command line) and
+        // closes it.
+        assert!(
+            h.click_text(tw(W::AssistInstrButton)),
+            "backup open: {with_backup}"
+        );
+        h.frames(2);
+        assert!(h.texts().iter().any(|x| x == tw(W::AssistInstrTitle)));
+        assert!(h.click_text(tw(W::AssistInstrKeep)));
+        h.frames(2);
+        assert!(
+            h.console_commands()
+                .iter()
+                .any(|c| c == "ai.instructions text=\"answer in millimetres\""),
+            "{:?}",
+            h.console_commands()
+        );
+        assert!(!h.texts().iter().any(|x| x == tw(W::AssistInstrTitle)));
+        // WHEN the user asks twice, changes the instructions, asks again.
+        h.run("ai.ask text=\"Where is the table?\"").unwrap();
+        settle(&mut h);
+        h.run("ai.ask text=\"How high is it?\"").unwrap();
+        settle(&mut h);
+        h.run("ai.instructions text=\"answer in inches\"").unwrap();
+        h.run("ai.ask text=\"And its width?\"").unwrap();
+        settle(&mut h);
+        // THEN the first request's first message holds the instructions,
+        // after the station and before the words.
+        let seen = t.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "backup open: {with_backup}");
+        let first = message_text(&seen[0]["messages"][0]);
+        assert!(
+            first.contains(
+                "<instructions>answer in millimetres</instructions>\n\nWhere is the table?"
+            ),
+            "{first}"
+        );
+        let station_end = first.find("</station>").expect("the station block");
+        let instr = first.find("<instructions>").expect("the instructions");
+        assert!(station_end < instr, "{first}");
+        // The system prompt is the same bytes in every request and holds
+        // no instructions.
+        let system = seen[0]["system"].to_string();
+        for s in &seen {
+            assert_eq!(s["system"].to_string(), system);
+        }
+        assert!(
+            !system.contains("answer in millimetres") && !system.contains("answer in inches"),
+            "{system}"
+        );
+        // The second request carries no note (nothing changed); the first
+        // message goes again as it was.
+        let second = seen[1]["messages"].as_array().unwrap();
+        assert_eq!(message_text(&second[0]), first);
+        assert!(
+            !seen[1].to_string().contains("instructions changed"),
+            "{}",
+            seen[1]
+        );
+        // The third carries the change as a note, before the words.
+        let third = seen[2]["messages"].as_array().unwrap();
+        let last = third.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(
+            message_text(last),
+            "<instructions changed>answer in inches</instructions changed>\nAnd its width?"
+        );
+        assert_eq!(
+            seen[2].to_string().matches("instructions changed>").count(),
+            2,
+            "one note (its two tags)"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A first message the model declines takes its instructions out of the
+/// history with the words: they go again with the next message.
+#[test]
+fn a_declined_first_message_takes_its_instructions_back() {
+    let (ai, p) = setup();
+    let t = Scripted::ok(vec![
+        turn_refused("", None, Some("cyber")),
+        turn("Here it is.", None),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &p, &t);
+    assert!(s.set_instructions("answer in millimetres"));
+    assert!(!s.set_instructions(" answer in millimetres "), "unchanged");
+    s.send(&mut app, "Where is the table?").unwrap();
+    drive(&mut s, &mut app);
+    assert!(s.chat.history.is_empty());
+    assert_eq!(s.chat.instructions_sent, "");
+    s.send(&mut app, "Where is the table, please?").unwrap();
+    drive(&mut s, &mut app);
+    let seen = t.seen.lock().unwrap();
+    let first = message_text(&seen[1]["messages"][0]);
+    assert!(
+        first.contains(
+            "<instructions>answer in millimetres</instructions>\n\nWhere is the table, please?"
+        ),
+        "{first}"
+    );
+    assert_eq!(s.chat.instructions_sent, "answer in millimetres");
+}
+
+/// A summary made while a request with changed instructions waits for its
+/// first answer keeps the instructions the model had got; the change stays
+/// with the request, so a decline takes it back out whole and the history
+/// and what the model was told agree (for a new text and for none).
+#[test]
+fn a_summary_before_a_declined_change_keeps_the_old_instructions() {
+    for changed in ["answer in inches", ""] {
+        let (mut ai, p) = setup();
+        ai.compact_at = Some(0.5);
+        let t = Scripted::ok(vec![
+            turn("The table is 600 mm from the robot.", None),
+            // The context is full when the user writes again: a summary
+            // first ...
+            turn("Goal: look at the station. It has a table.", None),
+            // ... then the request's first answer is declined ...
+            turn_refused("", None, Some("cyber")),
+            // ... and it is sent again.
+            turn("It is wide.", None),
+        ]);
+        let mut app = AppAutomation::new(AppState::demo());
+        let mut s = session(&ai, &p, &t);
+        // GIVEN instructions the model has got.
+        assert!(s.set_instructions("answer in millimetres"));
+        s.send(&mut app, "Where is the table?").unwrap();
+        assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+        // WHEN they change, the next request is summarized first and then
+        // declined.
+        s.provider.context_window = Some(200);
+        assert!(s.set_instructions(changed));
+        s.send(&mut app, "And its width?").unwrap();
+        let step = drive(&mut s, &mut app);
+        assert!(matches!(step, Step::Finished), "{changed:?}: {step:?}");
+        {
+            let seen = t.seen.lock().unwrap();
+            assert_eq!(seen.len(), 3, "turn, summary, declined turn");
+            assert!(seen[1].get("tools").is_none(), "the summary request");
+            // The declined request: the summary with the old instructions,
+            // then the change as a note before the words.
+            let msgs = seen[2]["messages"].to_string();
+            assert!(
+                msgs.contains("<instructions>answer in millimetres</instructions>"),
+                "{changed:?}: {msgs}"
+            );
+            assert!(!msgs.contains("<instructions>answer in inches"), "{msgs}");
+            assert_eq!(msgs.matches("<instructions changed>").count(), 1, "{msgs}");
+        }
+        // THEN the history (the summary) and what the model was told agree:
+        // both the old instructions.
+        assert_eq!(s.declined.as_deref(), Some("And its width?"));
+        assert_eq!(s.chat.history.len(), 1);
+        assert_eq!(s.chat.instructions_sent, "answer in millimetres");
+        let history = format!("{:?}", s.chat.history);
+        assert!(
+            history.contains("<instructions>answer in millimetres</instructions>"),
+            "{changed:?}: {history}"
+        );
+        assert!(!history.contains("answer in inches"), "{history}");
+        assert!(!history.contains("instructions changed"), "{history}");
+        // Sent again, the change goes again as its note.
+        s.provider.context_window = None;
+        s.send(&mut app, "And its width?").unwrap();
+        assert!(matches!(drive(&mut s, &mut app), Step::Finished));
+        let seen = t.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let again = seen[3]["messages"].to_string();
+        assert!(
+            again.contains("<instructions>answer in millimetres</instructions>"),
+            "{again}"
+        );
+        assert_eq!(
+            again.matches("<instructions changed>").count(),
+            1,
+            "{again}"
+        );
+        if !changed.is_empty() {
+            assert!(
+                again.contains(&format!("<instructions changed>{changed}")),
+                "{again}"
+            );
+        }
+        assert_eq!(s.chat.instructions_sent, changed);
+    }
+}
+
+/// The documented names run the same command as the older ones, in the
+/// window (where both are the panel's): `ai.chat.new` and `ai.new` open a
+/// new chat, `ai.provider.test` and `ai.test` send the same one-word request
+/// and say the same; both are refused while the assistant is off; `help`
+/// lists both documented names first.
+#[test]
+fn documented_names_run_the_same_command() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    let t = Scripted::ok(vec![turn("OK", None), turn("OK", None)]);
+    let mut h = window_with(&t, None);
+    // Off: both refused, nothing sent.
+    for n in ["ai.provider.test", "ai.test"] {
+        assert_eq!(h.run(n).unwrap_err().message, tw(W::AiOff), "{n}");
+    }
+    assert!(t.urls.lock().unwrap().is_empty());
+    h.run("ai.enable").unwrap();
+    let mut said = Vec::new();
+    for n in ["ai.provider.test", "ai.test"] {
+        let r = h.run(n).unwrap();
+        assert_eq!(r.message, fill(tw(W::AiPrefTesting), &["anthropic"]), "{n}");
+        let mut frames = 0;
+        while !h.status().starts_with("anthropic answers") && frames < 2000 {
+            h.frames(1);
+            frames += 1;
+        }
+        // "anthropic answers in <ms> ms: OK": the same but for the time.
+        let status = h.status().to_owned();
+        let (head, tail) = status.split_once(" ms: ").unwrap();
+        assert!(head.starts_with("anthropic answers in "), "{status}");
+        said.push(tail.to_owned());
+    }
+    assert_eq!(said, ["OK", "OK"]);
+    let seen = t.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], seen[1], "the same request");
+    let urls = t.urls.lock().unwrap().clone();
+    assert!(urls.iter().all(|u| u.ends_with("/v1/messages")), "{urls:?}");
+    // A new chat, by either name.
+    for n in ["ai.chat.new", "ai.new"] {
+        assert_eq!(
+            h.run(n).unwrap().message,
+            fill(tw(W::AssistNewChat), &["anthropic"]),
+            "{n}"
+        );
+    }
+    // help lists the documented names, each before its older name.
+    let rows = h.run("help").unwrap().rows;
+    let at = |name: &str| {
+        rows.iter()
+            .position(|r| r.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("help does not list {name}"))
+    };
+    for (doc, old) in openstation_app::api::DOCUMENTED_NAMES {
+        assert!(at(doc) < at(old), "{doc} before {old}");
+    }
 }
 
 /// The rows `ai.fallback provider=<id>` lists.

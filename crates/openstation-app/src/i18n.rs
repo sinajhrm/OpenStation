@@ -3384,6 +3384,22 @@ work_texts! {
     AiPrefToolsDeferred => "Found on demand",
     AiPrefToolsCompact => "Small set",
     AssistContextDeferred => " {} more tools are found on demand and count nothing until found.",
+    // Per-chat instructions (M8-2a8): the Assistant panel's header and the
+    // answers of `ai.instructions`.
+    AssistInstrButton => "Instructions",
+    AssistInstrTip => "Instructions for this chat only, such as the units or the tone of the answers. They go with your next message (ai.instructions).",
+    AssistInstrTitle => "Instructions for this chat",
+    AssistInstrHint => "For example: answer in millimetres",
+    AssistInstrKeep => "Keep",
+    AssistInstrCancel => "Cancel",
+    AssistInstrLine => "Instructions: {}",
+    AssistInstrNone => "this chat has no instructions (ai.instructions text=...)",
+    AssistInstrAre => "this chat's instructions: {}",
+    AssistInstrSet => "instructions for this chat: {} (they go with the next message)",
+    AssistInstrCleared => "this chat has no instructions now (the next message says so)",
+    // The transcript's notices when a chat's instructions change.
+    AssistInstrNoticeSet => "instructions for this chat: {}",
+    AssistInstrNoticeCleared => "no instructions for this chat now",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that
