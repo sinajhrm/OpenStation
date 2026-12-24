@@ -1,0 +1,31 @@
+{
+  "format": "openstation-expect",
+  "version": 1,
+  "note": "PlasmaCut-01, variant arc-fails: hole 3 never gets an arc; the wait times out, RETRY once, times out again, RAISE, and the run stops with the unhandled timeout. Written by hand, never blessed; see ../../README.md for each number.",
+  "robotware": "6.10.01",
+  "error": "ERR_WAIT_MAXTIME",
+  "io": [
+    ["doTorchOn", 1, "program"], ["diArcOk", 1, "rule"], ["doTorchOn", 0, "program"], ["diArcOk", 0, "rule"],
+    ["doTorchOn", 1, "program"], ["diArcOk", 1, "rule"], ["doTorchOn", 0, "program"], ["diArcOk", 0, "rule"],
+    ["doTorchOn", 1, "program"], ["doTorchOn", 0, "program"], ["doTorchOn", 1, "program"], ["doTorchOn", 0, "program"]
+  ],
+  "rule_delays": true,
+  "cycle": { "lower_bound_s": 11.8023, "nominal_s": 13.156821, "measured_with": "e48f0ee (the engine as of that commit; first verified run, package M4-d2)" },
+  "log": {
+    "must_contain_in_order": [
+      "program started: main", "MoveC pH2E0", "MoveL pH3:",
+      "WaitSignal diArcOk = 1: timed out after 2 s, error ERR_WAIT_MAXTIME",
+      "error ERR_WAIT_MAXTIME handled in TorchOn",
+      "WaitTime 0.5 s",
+      "WaitSignal diArcOk = 1: timed out after 2 s, error ERR_WAIT_MAXTIME",
+      "error ERR_WAIT_MAXTIME handled in TorchOn",
+      "error: unhandled error ERR_WAIT_MAXTIME"
+    ],
+    "must_not_contain": ["MoveL pH3E0", "MoveC pH3E", "pH4", "program ended", "is ignored (v1)", "not available in the virtual controller"],
+    "exactly": [["timed out", 2], ["handled in TorchOn", 2], ["WaitTime 0.5 s", 1], ["unhandled error", 1]]
+  },
+  "rims": [
+    { "part": "PlasmaPlate", "near_target": "pH1", "moves": ["MoveC pH1E90", "MoveC pH1E270"], "start_target": "pH1E0", "radius_mm": 15, "tol_mm": 0.01, "min_sweep_deg": 359.9 },
+    { "part": "PlasmaPlate", "near_target": "pH2", "moves": ["MoveC pH2E90", "MoveC pH2E270"], "start_target": "pH2E0", "radius_mm": 15, "tol_mm": 0.01, "min_sweep_deg": 359.9 }
+  ]
+}

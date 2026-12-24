@@ -12,10 +12,10 @@
     ["doTorchOn", 1, "program"], ["diArcOk", 1, "rule"], ["doTorchOn", 0, "program"], ["diArcOk", 0, "rule"]
   ],
   "rule_delays": true,
-  "cycle": { "lower_bound_s": 14.0047 },
+  "cycle": { "lower_bound_s": 14.0047, "nominal_s": 15.770688, "measured_with": "e48f0ee (the engine as of that commit; first verified run, package M4-d2)" },
   "log": {
     "must_contain_in_order": ["program started: main", "MoveC pH1E0", "MoveC pH2E0", "MoveC pH3E0", "MoveC pH4E0", "program ended"],
-    "must_not_contain": ["error:", "is ignored (v1)", "not available in the virtual controller"],
+    "must_not_contain": ["error:", "ERR_WAIT_MAXTIME", "is ignored (v1)", "not available in the virtual controller"],
     "exactly": [["WaitSignal diArcOk = 1", 4], ["WaitSignal diArcOk = 0", 4]]
   },
   "rims": [

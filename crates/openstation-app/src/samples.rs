@@ -140,6 +140,64 @@ pub fn plasmacut_01() -> Result<AppState, String> {
     plasmacut_01_built().map(|b| b.state)
 }
 
+/// A failure-injection variant of PlasmaCut-01: the same station, with the
+/// arc's answer to the torch scripted so that hole 3's strike fails.
+///
+/// The k-th time `doTorchOn` becomes 1 is the k-th strike: hole 1 is the
+/// first, hole 2 the second, hole 3 the third; a strike again from the
+/// error handler is the fourth, and hole 4 then strikes fifth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant {
+    /// The arc answers strikes 1, 2 and from 4 on: hole 3's first strike
+    /// times out, the handler strikes again and `RETRY` succeeds.
+    ArcRetry,
+    /// The arc answers strikes 1 and 2 only: hole 3 times out twice and
+    /// the run stops with the timeout's error.
+    ArcFails,
+}
+
+impl Variant {
+    /// The variant's name, as its files are named (`variants/<name>.*`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ArcRetry => "arc-retry",
+            Self::ArcFails => "arc-fails",
+        }
+    }
+
+    /// The strikes the arc answers, as `io.react`'s occurrence arguments.
+    fn strikes(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::ArcRetry => &[("nth", "1"), ("nth", "2"), ("from", "4")],
+            Self::ArcFails => &[("nth", "1"), ("nth", "2")],
+        }
+    }
+}
+
+/// [`plasmacut_01_variant_built`]'s station.
+///
+/// # Errors
+/// As [`plasmacut_01_variant_built`].
+pub fn plasmacut_01_variant(variant: Variant) -> Result<AppState, String> {
+    plasmacut_01_variant_built(variant).map(|b| b.state)
+}
+
+/// PlasmaCut-01 with the arc's answer of `variant`: the complete station
+/// (program run as written), with one scripted input per answered strike
+/// (`io.react ... nth=` / `from=`) in place of the one that answers every
+/// strike; the arc still drops 0.05 s after the torch is switched off.
+///
+/// # Errors
+/// The command that failed, with its reason.
+pub fn plasmacut_01_variant_built(variant: Variant) -> Result<Built, String> {
+    let mut b = Builder::new();
+    plasmacut_cell_with(&mut b, variant.strikes())?;
+    b.run(Call::new("rapid.write").with("text", PLASMACUT01_MOD))?;
+    b.run(Call::new("program.runs").with("from", "code"))?;
+    Ok(b.done())
+}
+
 /// [`plasmacut_01_bare_built`]'s station.
 ///
 /// # Errors
@@ -148,8 +206,16 @@ pub fn plasmacut_01_bare() -> Result<AppState, String> {
     plasmacut_01_bare_built().map(|b| b.state)
 }
 
-/// The cell of PlasmaCut-01: everything but the program.
+/// The cell of PlasmaCut-01: everything but the program; the arc answers
+/// every strike.
 fn plasmacut_cell(b: &mut Builder) -> Result<(), String> {
+    plasmacut_cell_with(b, &[])
+}
+
+/// The cell of PlasmaCut-01 with the arc answering the strikes `strikes`
+/// names (`io.react`'s `nth=` / `from=`, one scripted input each); none
+/// named: one scripted input that answers every strike.
+fn plasmacut_cell_with(b: &mut Builder, strikes: &[(&str, &str)]) -> Result<(), String> {
     b.run(
         Call::new("station.new")
             .with("name", "PlasmaCut-01")
@@ -198,14 +264,20 @@ fn plasmacut_cell(b: &mut Builder) -> Result<(), String> {
             .with("names", "diArcOk")
             .with("type", "di"),
     )?;
-    b.run(
+    let arc_on = || {
         Call::new("io.react")
             .with("when", "doTorchOn")
             .with("becomes", "1")
             .with("after", "0.3")
             .with("signal", "diArcOk")
-            .with("value", "1"),
-    )?;
+            .with("value", "1")
+    };
+    if strikes.is_empty() {
+        b.run(arc_on())?;
+    }
+    for (occurrence, k) in strikes {
+        b.run(arc_on().with(occurrence, k))?;
+    }
     b.run(
         Call::new("io.react")
             .with("when", "doTorchOn")

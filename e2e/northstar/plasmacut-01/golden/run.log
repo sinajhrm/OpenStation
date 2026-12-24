@@ -1,0 +1,107 @@
+0.000000 1 start main PlasmaCut01:32:5 program started: main
+0.000000 2 exec main PlasmaCut01:33:9
+0.000000 3 exec Hole1 PlasmaCut01:40:9
+0.000000 4 exec Hole1 PlasmaCut01:41:9
+0.000000 5 note Hole1 PlasmaCut01:41:9 note: a zone between a joint move and a linear or circular move runs as a stop point (OpenStation does not blend mixed corners)
+0.745258 6 move Hole1 PlasmaCut01:40:9 MoveJ pH1App: 0.745 s (t=0.745 s)
+1.058711 7 move Hole1 PlasmaCut01:41:9 MoveL pH1: 0.313 s (t=1.059 s)
+1.058711 8 exec Hole1 PlasmaCut01:42:9
+1.058711 9 exec TorchOn PlasmaCut01:84:9
+1.058711 10 exec TorchOn PlasmaCut01:85:9
+1.058711 11 io TorchOn PlasmaCut01:85:9 Set doTorchOn := 1 (t=1.059 s)
+1.058711 12 exec TorchOn PlasmaCut01:86:9
+1.358711 13 io TorchOn PlasmaCut01:86:9 Input diArcOk := 1 (rule 1, t=1.359 s)
+1.358711 14 wait TorchOn PlasmaCut01:86:9 WaitSignal diArcOk = 1: 0.300 s (t=1.359 s)
+1.358711 15 exec Hole1 PlasmaCut01:43:9
+1.758711 16 move Hole1 PlasmaCut01:43:9 MoveL pH1E0: 0.400 s (t=1.759 s)
+1.758711 17 exec Hole1 PlasmaCut01:44:9
+2.961611 18 move Hole1 PlasmaCut01:44:9 MoveC pH1E180: 1.203 s (t=2.962 s)
+2.961611 19 exec Hole1 PlasmaCut01:45:9
+4.164510 20 move Hole1 PlasmaCut01:45:9 MoveC pH1E0: 1.203 s (t=4.165 s)
+4.164510 21 exec Hole1 PlasmaCut01:46:9
+4.164510 22 exec TorchOff PlasmaCut01:101:9
+4.164510 23 io TorchOff PlasmaCut01:101:9 Set doTorchOn := 0 (t=4.165 s)
+4.164510 24 exec TorchOff PlasmaCut01:102:9
+4.214510 25 io TorchOff PlasmaCut01:102:9 Input diArcOk := 0 (rule 2, t=4.215 s)
+4.214510 26 wait TorchOff PlasmaCut01:102:9 WaitSignal diArcOk = 0: 0.050 s (t=4.215 s)
+4.214510 27 exec Hole1 PlasmaCut01:47:9
+4.214510 28 exec main PlasmaCut01:34:9
+4.214510 29 exec Hole2 PlasmaCut01:51:9
+4.371543 30 move Hole1 PlasmaCut01:47:9 MoveL pH1App: 0.157 s (t=4.372 s)
+4.371543 31 exec Hole2 PlasmaCut01:52:9
+4.542338 32 move Hole2 PlasmaCut01:51:9 MoveJ pH2App: 0.171 s (t=4.542 s)
+4.855791 33 move Hole2 PlasmaCut01:52:9 MoveL pH2: 0.313 s (t=4.856 s)
+4.855791 34 exec Hole2 PlasmaCut01:53:9
+4.855791 35 exec TorchOn PlasmaCut01:84:9
+4.855791 36 exec TorchOn PlasmaCut01:85:9
+4.855791 37 io TorchOn PlasmaCut01:85:9 Set doTorchOn := 1 (t=4.856 s)
+4.855791 38 exec TorchOn PlasmaCut01:86:9
+5.155791 39 io TorchOn PlasmaCut01:86:9 Input diArcOk := 1 (rule 1, t=5.156 s)
+5.155791 40 wait TorchOn PlasmaCut01:86:9 WaitSignal diArcOk = 1: 0.300 s (t=5.156 s)
+5.155791 41 exec Hole2 PlasmaCut01:54:9
+5.554985 42 move Hole2 PlasmaCut01:54:9 MoveL pH2E0: 0.399 s (t=5.555 s)
+5.554985 43 exec Hole2 PlasmaCut01:55:9
+6.757884 44 move Hole2 PlasmaCut01:55:9 MoveC pH2E180: 1.203 s (t=6.758 s)
+6.757884 45 exec Hole2 PlasmaCut01:56:9
+7.960784 46 move Hole2 PlasmaCut01:56:9 MoveC pH2E0: 1.203 s (t=7.961 s)
+7.960784 47 exec Hole2 PlasmaCut01:57:9
+7.960784 48 exec TorchOff PlasmaCut01:101:9
+7.960784 49 io TorchOff PlasmaCut01:101:9 Set doTorchOn := 0 (t=7.961 s)
+7.960784 50 exec TorchOff PlasmaCut01:102:9
+8.010784 51 io TorchOff PlasmaCut01:102:9 Input diArcOk := 0 (rule 2, t=8.011 s)
+8.010784 52 wait TorchOff PlasmaCut01:102:9 WaitSignal diArcOk = 0: 0.050 s (t=8.011 s)
+8.010784 53 exec Hole2 PlasmaCut01:58:9
+8.010784 54 exec main PlasmaCut01:35:9
+8.010784 55 exec Hole3 PlasmaCut01:62:9
+8.167816 56 move Hole2 PlasmaCut01:58:9 MoveL pH2App: 0.157 s (t=8.168 s)
+8.167816 57 exec Hole3 PlasmaCut01:63:9
+8.343374 58 move Hole3 PlasmaCut01:62:9 MoveJ pH3App: 0.176 s (t=8.343 s)
+8.656821 59 move Hole3 PlasmaCut01:63:9 MoveL pH3: 0.313 s (t=8.657 s)
+8.656821 60 exec Hole3 PlasmaCut01:64:9
+8.656821 61 exec TorchOn PlasmaCut01:84:9
+8.656821 62 exec TorchOn PlasmaCut01:85:9
+8.656821 63 io TorchOn PlasmaCut01:85:9 Set doTorchOn := 1 (t=8.657 s)
+8.656821 64 exec TorchOn PlasmaCut01:86:9
+8.956821 65 io TorchOn PlasmaCut01:86:9 Input diArcOk := 1 (rule 1, t=8.957 s)
+8.956821 66 wait TorchOn PlasmaCut01:86:9 WaitSignal diArcOk = 1: 0.300 s (t=8.957 s)
+8.956821 67 exec Hole3 PlasmaCut01:65:9
+9.356821 68 move Hole3 PlasmaCut01:65:9 MoveL pH3E0: 0.400 s (t=9.357 s)
+9.356821 69 exec Hole3 PlasmaCut01:66:9
+10.559721 70 move Hole3 PlasmaCut01:66:9 MoveC pH3E180: 1.203 s (t=10.560 s)
+10.559721 71 exec Hole3 PlasmaCut01:67:9
+11.762620 72 move Hole3 PlasmaCut01:67:9 MoveC pH3E0: 1.203 s (t=11.763 s)
+11.762620 73 exec Hole3 PlasmaCut01:68:9
+11.762620 74 exec TorchOff PlasmaCut01:101:9
+11.762620 75 io TorchOff PlasmaCut01:101:9 Set doTorchOn := 0 (t=11.763 s)
+11.762620 76 exec TorchOff PlasmaCut01:102:9
+11.812620 77 io TorchOff PlasmaCut01:102:9 Input diArcOk := 0 (rule 2, t=11.813 s)
+11.812620 78 wait TorchOff PlasmaCut01:102:9 WaitSignal diArcOk = 0: 0.050 s (t=11.813 s)
+11.812620 79 exec Hole3 PlasmaCut01:69:9
+11.812620 80 exec main PlasmaCut01:36:9
+11.812620 81 exec Hole4 PlasmaCut01:73:9
+11.969653 82 move Hole3 PlasmaCut01:69:9 MoveL pH3App: 0.157 s (t=11.970 s)
+11.969653 83 exec Hole4 PlasmaCut01:74:9
+12.145210 84 move Hole4 PlasmaCut01:73:9 MoveJ pH4App: 0.176 s (t=12.145 s)
+12.458663 85 move Hole4 PlasmaCut01:74:9 MoveL pH4: 0.313 s (t=12.459 s)
+12.458663 86 exec Hole4 PlasmaCut01:75:9
+12.458663 87 exec TorchOn PlasmaCut01:84:9
+12.458663 88 exec TorchOn PlasmaCut01:85:9
+12.458663 89 io TorchOn PlasmaCut01:85:9 Set doTorchOn := 1 (t=12.459 s)
+12.458663 90 exec TorchOn PlasmaCut01:86:9
+12.758663 91 io TorchOn PlasmaCut01:86:9 Input diArcOk := 1 (rule 1, t=12.759 s)
+12.758663 92 wait TorchOn PlasmaCut01:86:9 WaitSignal diArcOk = 1: 0.300 s (t=12.759 s)
+12.758663 93 exec Hole4 PlasmaCut01:76:9
+13.157857 94 move Hole4 PlasmaCut01:76:9 MoveL pH4E0: 0.399 s (t=13.158 s)
+13.157857 95 exec Hole4 PlasmaCut01:77:9
+14.360756 96 move Hole4 PlasmaCut01:77:9 MoveC pH4E180: 1.203 s (t=14.361 s)
+14.360756 97 exec Hole4 PlasmaCut01:78:9
+15.563656 98 move Hole4 PlasmaCut01:78:9 MoveC pH4E0: 1.203 s (t=15.564 s)
+15.563656 99 exec Hole4 PlasmaCut01:79:9
+15.563656 100 exec TorchOff PlasmaCut01:101:9
+15.563656 101 io TorchOff PlasmaCut01:101:9 Set doTorchOn := 0 (t=15.564 s)
+15.563656 102 exec TorchOff PlasmaCut01:102:9
+15.613656 103 io TorchOff PlasmaCut01:102:9 Input diArcOk := 0 (rule 2, t=15.614 s)
+15.613656 104 wait TorchOff PlasmaCut01:102:9 WaitSignal diArcOk = 0: 0.050 s (t=15.614 s)
+15.613656 105 exec Hole4 PlasmaCut01:80:9
+15.770688 106 move Hole4 PlasmaCut01:80:9 MoveL pH4App: 0.157 s (t=15.771 s)
+15.770688 107 end main PlasmaCut01:32:5 program ended: cycle time 15.771 s

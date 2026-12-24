@@ -1,0 +1,28 @@
+{
+  "format": "openstation-run-report",
+  "version": 1.0,
+  "entry": "main",
+  "speed_pct": 100.0,
+  "cycle_time_s": 15.77068834976837,
+  "final_joints_rad": [0.031239833430268277, 0.1584810279709643, 0.1916687156358412, -3.693567628812744e-18, 1.220646583188091, 3.1728324870200613],
+  "final_joints_deg": [1.7899106082460694, 9.080294035631002, 10.981808470626833, -2.1162583647711329e-16, 69.93789749374217, 181.78991060824606],
+  "io": [
+    {"t": 1.0587113698874446, "signal": "doTorchOn", "value": 1.0, "source": "program"},
+    {"t": 1.3587113698874447, "signal": "diArcOk", "value": 1.0, "source": "rule 1"},
+    {"t": 4.164509954610123, "signal": "doTorchOn", "value": 0.0, "source": "program"},
+    {"t": 4.214509954610123, "signal": "diArcOk", "value": 0.0, "source": "rule 2"},
+    {"t": 4.855791423536692, "signal": "doTorchOn", "value": 1.0, "source": "program"},
+    {"t": 5.155791423536692, "signal": "diArcOk", "value": 1.0, "source": "rule 1"},
+    {"t": 7.960783556646496, "signal": "doTorchOn", "value": 0.0, "source": "program"},
+    {"t": 8.010783556646496, "signal": "diArcOk", "value": 0.0, "source": "rule 2"},
+    {"t": 8.656821332044252, "signal": "doTorchOn", "value": 1.0, "source": "program"},
+    {"t": 8.956821332044253, "signal": "diArcOk", "value": 1.0, "source": "rule 1"},
+    {"t": 11.762619916766917, "signal": "doTorchOn", "value": 0.0, "source": "program"},
+    {"t": 11.812619916766918, "signal": "diArcOk", "value": 0.0, "source": "rule 2"},
+    {"t": 12.458663408927844, "signal": "doTorchOn", "value": 1.0, "source": "program"},
+    {"t": 12.758663408927845, "signal": "diArcOk", "value": 1.0, "source": "rule 1"},
+    {"t": 15.563655542037646, "signal": "doTorchOn", "value": 0.0, "source": "program"},
+    {"t": 15.613655542037646, "signal": "diArcOk", "value": 0.0, "source": "rule 2"}
+  ],
+  "error": null
+}
