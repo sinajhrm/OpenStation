@@ -40,6 +40,12 @@
   - Merged AP schema, entity pages (AIM): `https://www.steptools.com/stds/stp_aim/html/t_<entity>.html` (attribute orders; inherited attributes first, the Part 21 order of a simple instance). Cite as `AIM t_<entity>`.
   - Part 21 exchange structure: only secondary sources so far (Wikipedia "ISO 10303-21"); what rests on them stays under A35.
   - Real exporter files: NIST MBE PMI test files (`https://www.nist.gov/el/systems-integration-division-73400/mbe-pmi-validation-and-conformance-testing/download-free-cad`), "can be used without any restrictions", not committed while the user's answer is open. They show how exporters write files; they never define the standard.
+- **The managed Python for extensions (M8-4a1):** the pins and the facts behind the runtime are logged in [decisions.md](decisions.md), "Round 10 of the completion plan", M8-4a1.
+  - uv installation and releases: `https://docs.astral.sh/uv/getting-started/installation/`, `https://github.com/astral-sh/uv/releases` (the pinned version's SHA-256 values from `https://github.com/astral-sh/uv/releases/download/<version>/<asset>.sha256`).
+  - uv CLI (`uv python install`, `uv python find`, `uv sync --script`, `uv tool install`, `--offline`): `https://docs.astral.sh/uv/reference/cli/`; environment variables: `https://docs.astral.sh/uv/reference/environment/`; storage: `https://docs.astral.sh/uv/reference/storage/`; scripts guide: `https://docs.astral.sh/uv/guides/scripts/`.
+  - PEP 723 inline script metadata: `https://packaging.python.org/en/latest/specifications/inline-script-metadata/`.
+  - ruff on PyPI: `https://pypi.org/pypi/ruff/json`.
+  - Windows `tar`: `https://learn.microsoft.com/en-us/windows/tar/`; WinHTTP redirect defaults: `https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags`; process creation flags: `https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags`.
 
 ## Policy
 

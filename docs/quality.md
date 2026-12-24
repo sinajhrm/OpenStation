@@ -24,7 +24,7 @@ How the parse budget and the gate run: CI's `bench` job (`.github/workflows/ci.y
 - Archive extraction guarded against zip-slip and size bombs.
 - Controller credentials in the OS keyring — never plaintext, never logged.
 - All network input validated.
-- Diagnostics-bundle export (log tail + station summary + versions) for support.
+- Diagnostics-bundle export (log tail + station summary + versions) for support. *Built 2026-12-24 (REL-a1): `diagnostics`, `diagnostics.save`, File ▸ Save diagnostics…, redacted, names only when asked; scenario SC-M0-03, diagnostics half (the crash half follows with REL-a2).*
 
 ## Accessibility basics
 

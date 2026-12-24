@@ -274,8 +274,12 @@ directly; on macOS and Linux copy and paste work inside OpenStation only
   cell** and **Close backup** ask first: **Save** (a station is saved; a
   backup is written as a `.tar` you choose), **Don't save**, or **Cancel**.
 - While a station has unsaved changes, a copy of it is written every two
-  minutes to `autosave` in your settings folder. Saving, or leaving with
-  Don't save, removes the copy.
+  minutes to `autosave` in your settings folder. It is written in the
+  background, so the window keeps working; the status bar shows
+  "Autosave" while it runs, and **Cancel** skips that copy. The copy is
+  always whole: it is written beside the old one and then put in its
+  place. Saving, or leaving with Don't save, removes the copy, also while
+  an autosave is still being written.
 - If OpenStation did not end normally (a crash, a power cut), the next
   start offers **Open the copy**, **Throw it away** or **Not now**. The
   recovered station opens as "Recovered station", unsaved: press Ctrl+S to
@@ -647,6 +651,32 @@ the whole check on the optimized program (see "Setting up and running").
 | `api.serve on= port=` | The local API (Preferences ▸ Automation): `on=true` (the default) serves, `on=false` stops, `port=` (1024 to 65535) moves it and keeps it on or off. The window's preference: refused without a window; not offered to AI applications. |
 | `net.report` | Every connection, listener and program start of this session, allowed or refused, and the switches in effect. AI applications may run it. |
 
+**Collisions** (the same with a station and with a backup open; see
+"Checking and recording a run"):
+
+| Command | What it does |
+|---|---|
+| `collision.check [what=run\|pose] [clearance=] [tip=] [bodies=]` | Checks the last run (`run`, the default) or the robot where it stands (`pose`) and lists each pair with its contact time, then "N collisions in M positions". `clearance=` (mm) also lists near misses; `tip=` (mm, 5 by default) leaves the tool's last part before the TCP out; `bodies=` keeps only pairs with these bodies. Reads only. |
+| `collision.matrix [a= b= on=] [reset=true] [clearance=]` | Without arguments, lists the pairs that are not checked and why. `a= [b=] on=true\|false` turns every pair between the bodies named on or off; `reset=true` puts every pair back; `clearance=` sets the station's near-miss distance. Each change is one undo step and is saved with the station. |
+
+**Developer** (Python extensions; none of these is offered to AI
+applications):
+
+| Command | What it does |
+|---|---|
+| `dev.enable on=` | The Developer section: `true` (the default) switches it on, `false` off. Works without a window too; kept in the settings. |
+| `ext.python action= path= yes=` | Python for extensions. `status` (the default) lists it; `install` and `update` download (uv, then Python and ruff through uv), only with the Developer section on and `yes=true` (the window asks with a card instead); `use path=` chooses another Python, `use` alone goes back to OpenStation's own. |
+| `ext.mode mode=` | What runs of extensions you start may change without asking: `plan`, `ask` (Keep or Undo, the default) or `auto`. |
+
+**Diagnostics** (see "Getting help: diagnostics"):
+
+| Command | What it does |
+|---|---|
+| `diagnostics names= lines=` | The diagnostics bundle (reads only). |
+| `diagnostics.save path= names= lines=` | Writes it to a text file (an AI application is always asked first). |
+| `log.level level=` | How much the log keeps (`error`, `warn`, `info`, `debug`, `trace`, `off`). |
+| `log.folder` | Shows the log folder (in the window); names it otherwise. |
+
 Wherever a command takes `objects=`, an entry can be a name (`*` for any
 run of characters, capitals ignored), `@sel`, `@all`, or `id:<n>`:
 exactly the object with that id. Names need not be unique (a file
@@ -662,6 +692,58 @@ did; the exit code is 0 when all ran, 1 at the first that failed (the
 line is named). Secret arguments (`key=`, `token=`, `password=` and the
 like) print as `••••`. Rust programs use `openstation_app::api::run` the
 same way.
+
+### Getting help: diagnostics
+
+OpenStation keeps a log of every run: the window, `--serve` and `--mcp`
+write it to the `logs` folder beside your settings (File ▸ **Open the log
+folder**, or `log.folder`). Each run has its own file,
+`openstation-<date>-<time>-<process>.log`; the ten newest are kept, each
+at most 5 MiB. Verification runs, `--script` and `--exec` keep their log
+in memory only.
+
+**How much it keeps.** Edit ▸ Preferences ▸ **Log detail**: error, warn,
+info (the default), debug, trace or off; or `log.level level=debug`. To
+change it for one run only, set the environment variable
+`OPENSTATION_LOG=debug` before starting OpenStation.
+
+**The diagnostics bundle.** When you ask for help, File ▸ **Save
+diagnostics…** writes a text file (or type `diagnostics.save
+path=<file>`; `diagnostics` shows the same text in the Command line). It
+holds the version and build, your system and graphics adapter, your
+settings (no ports or paths; only how many AI providers you set up), how
+many network attempts OpenStation made, what is open (how many parts,
+work objects, targets, paths and moves, whether the program builds, the
+last simulation), how many crash reports there are, and the last lines of
+the log of this run and of the run before. In those log lines, the status
+bar's messages and the details of failed commands say "(left out:
+names=true shows it)" and the names of routines and tasks show as `‹…›`;
+the time, the kind of line and the commands' names stay. Add `names=true`
+to include the names of parts, paths, routines, modules and the file, and
+the left-out log text (every number in it then shows as `#`); add
+`lines=1000` for more log lines (at most 2000).
+
+**What it never holds.** Keys and tokens (also those OpenStation got from
+environment variables, token commands or sign-ins), secret arguments such
+as `key=` or `authorization:` (shown as `••••`), your home, settings and
+temporary folders (shown as `~`, `<config>` and `<temp>`), full paths (a
+file shows by its name only: `cell.ostation`, or `~/…/cell.ostation`
+below your home folder) and coordinates. The log file itself, on your
+computer, has the same redaction but keeps the status bar's messages
+whole. Read the file before you send it to anyone: OpenStation never
+sends it anywhere. This works the same with a station and with an opened
+backup.
+
+**A line typed by mistake.** When a typed line is refused because its
+first word is no command, or because a word of it is no argument of the
+command, that word is not written to the log at all: the log notes that
+such a line was refused, and the status bar alone shows the word. So a
+key pasted into the Command line by mistake, alone or with `key=`
+forgotten, stays out of the log file and out of every bundle. One case
+is left: a key OpenStation has never stored cannot be told from other
+text, so one typed as the *value* of an argument that is not secret (as
+a file name, say) is kept like any other value, in the log file on your
+computer and in a bundle saved with `names=true`.
 
 ### Other programs: the OpenStation API on this computer
 
@@ -736,6 +818,25 @@ Notes on the providers:
 - *Anthropic (Claude), Console sign-in with ant* uses Anthropic's `ant`
   program instead of a key. Sign in once with `ant auth login`.
 - The dot in front of a provider marks the one new chats use.
+- **macOS and Linux** reach the providers through the system's `curl`
+  program. That includes the models on this computer, since every request
+  goes through it. macOS has `curl` already. On Linux install it if it is
+  missing (on Ubuntu: `sudo apt install curl`). Without it, a request says
+  "curl was not found: install curl to reach AI providers".
+  - Proxies come from the environment: `HTTPS_PROXY` (or `ALL_PROXY`) for
+    the proxy, `NO_PROXY` for the hosts that skip it. A proxy that needs a
+    password takes it in the address: `http://user:password@proxy:8080`.
+    Addresses on this computer never use the proxy.
+  - Certificates: macOS uses the system's trust store. Linux uses the
+    distribution's certificate bundle; add a company root certificate
+    with the distribution's own tool (on Ubuntu:
+    `update-ca-certificates`).
+  - OpenStation starts curl as `curl -q -K -`: your `~/.curlrc` is not
+    read, and keys, addresses and messages are passed on standard input,
+    never on the command line. A large request body goes through a private
+    temporary file that is removed when the request ends.
+  - **Stop** ends a request through curl within a tenth of a second, even
+    while the provider sends nothing.
 - *Azure OpenAI (Microsoft Foundry)* and *Claude in Microsoft Foundry*
   reach a model you deployed in your own Azure resource. Pick them under
   *Add a provider* in Preferences ▸ AI providers (after the other
@@ -912,6 +1013,23 @@ with ×. A model on another provider receives the chat's history.
 - Other errors (a wrong key, a bad request, a failed sign-in) are shown as
   they are.
 
+**When a provider cannot be reached.** OpenStation says why: the
+provider's name does not resolve (no network, or a proxy in the way), the
+connection failed (nothing answers at that address), the provider did not
+answer in time, the connection was reset, or the secure connection failed
+(often a wrong clock on this computer, or a company proxy whose root
+certificate is missing). The message names the provider's host only, for
+example "cannot reach api.example.com: the name does not resolve; check
+the network connection or the proxy; providers on this computer still
+work". A name that does not resolve is tried once more, the others up to
+four times; then, if the provider has fallback models at another provider
+(one on this computer counts), the next one is asked. Each attempt waits
+up to 5 minutes for an answer (10 minutes for a provider on this
+computer), so with the four retries a provider that never answers is given
+up only after about five times that wait (about 25 minutes, or 50 on this
+computer); a provider's `timeout_s` in `ai.json` sets another wait per
+attempt, in seconds. The same messages come on every system.
+
 **Chats** lists your earlier chats. Open one to go on with it.
 **AI ▸ Export chat…** saves the open one as Markdown or JSON.
 
@@ -1027,6 +1145,43 @@ is still as it was.
 station or the file `--open` names. There, a change in Ask mode is asked
 through the application, or comes back as a preview to `apply`.
 `--headless` never uses the window. `view` needs the window.
+
+### Python extensions: the Developer section
+
+Edit ▸ Preferences ▸ **Developer**. **Python extensions** switches the
+Developer section on or off (`dev.enable`); it is off for a new
+installation. Extensions are Python programs that add commands, buttons
+and panels; Python can reach your files and the network like any program
+you run, so install only extensions you trust. Extensions themselves do
+not run yet: this section sets up the Python they will start with.
+
+- **Python for extensions** shows which Python extensions start with and
+  where it comes from (named by the `OPENSTATION_PYTHON` variable, chosen
+  here, or managed by OpenStation), the versions of uv and ruff, and the
+  versions this build pins.
+- **Install Python…** opens a card that says what is downloaded and where
+  it goes: OpenStation downloads uv 0.14.0 from GitHub (about 16 MB on
+  Windows) and checks it against the SHA-256 it pins, then uv installs
+  Python 3.14 and ruff 0.17.8 into OpenStation's own folder
+  (`%LOCALAPPDATA%\OpenStation\python` on Windows). Nothing is downloaded
+  before you press **Install**, and nothing is put on PATH or in the
+  registry. Install runs in the background (the status bar shows its
+  steps and a **Cancel** button). Behind a company proxy, uv needs
+  `HTTPS_PROXY` set. After that, extensions start offline: the network is
+  used again only by **Update…** or when you approve an extension's
+  libraries. The same card is offered once when you switch the section on
+  and no Python is found. This install has not yet been run for real.
+- **Use another Python** takes the path of a `python.exe` (`python3`
+  elsewhere) instead of the managed one; **Use OpenStation's own** goes
+  back.
+- **Extension runs** (Plan, Ask, Auto) is what a run of an extension you
+  start may change without asking (`ext.mode`); it applies once
+  extensions run.
+
+From the Command line, `ext.python` lists the Python for extensions and
+the pins without downloading; `ext.python action=install yes=true`
+downloads (only with the Developer section on). The commands are in the
+Command line's tables under "Developer".
 
 ## Building and programming a station from scratch
 
@@ -2647,8 +2802,44 @@ not built yet).
     each move names, and the robot stands where the station places it.
   - Hidden objects are not checked. Pairs next to each other on the arm,
     and robot pairs whose shapes touch at the all-zero pose, are left out.
-  - The check runs from the window only for now: there is no command for
-    it in the Command line, scripts or AI clients yet.
+  - The button runs `collision.check`, so the Command line shows the
+    command and, when the check is done, what it found.
+- **Collision commands.** In the Command line (or a script, or `--exec`;
+  AI applications can call them too):
+  - `collision.check` checks the last run, as the button does.
+    `collision.check what=pose` checks the robot where it stands now (no
+    run needed). `clearance=5` also lists pairs closer than 5 mm as near
+    misses; `tip=10` leaves the tool's last 10 mm before the TCP out (5 by
+    default); `bodies=tool,IRB4600_link6` looks only at pairs with one of
+    those bodies. In the window every check runs in the background with
+    its progress and **Cancel**, wherever it comes from (the button, a
+    typed line, the local API, an AI application).
+  - `collision.matrix` lists the pairs that are not checked, with the
+    reason (next to each other on the arm, touching at the all-zero pose,
+    turned off by you). `collision.matrix a=tTool b=Fence on=false` stops
+    checking the tool against the Fence; `a=links b=parts on=false` does
+    it for every link and every part at once (one undo step). Without
+    `b=`, every pair among the bodies of `a=` is set.
+    `collision.matrix reset=true` puts every pair back to its default;
+    `collision.matrix clearance=5` makes 5 mm the station's near-miss
+    distance for every check. The pairs and the clearance are saved with
+    the station (such a station is saved as station format 6; an older
+    OpenStation refuses that file with "station format version 6 is not
+    supported by this build" rather than dropping the settings).
+  - Bodies are named as the station names them: the robot's base
+    (`IRB4600`), its links (`IRB4600_link1` to `IRB4600_link6`), the tool
+    by its name (`tool0` when no tool is mounted) and every visible part,
+    fixture and obstacle (a STEP assembly's parts each by their own name).
+    The groups `robot` (base and links), `links`, `tool` and `parts`, a
+    pattern such as `IRB4600_link*`, `@sel` (what is selected) and `@all`
+    name several at once; a part whose name is exactly one of the group
+    words is that part.
+  - A hidden part is not checked: naming it is refused with the way to
+    show it. So is a part that hangs under one of the robot's links or its
+    tool (it moves with the arm) and a part without a shape (no mesh); the
+    groups and patterns leave such parts out. A body with itself, two
+    parts, and the robot's base with a part are never checked, whatever
+    the matrix says.
 - **Measure** (D, Geometry ▸ Measure, right-click ▸ Measure): distances,
   chains, angles, holes, points, frames and clearances in any frame and
   unit — see [Measuring](#measuring-d).

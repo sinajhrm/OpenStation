@@ -4,7 +4,7 @@ ENG-2a	eng-2	lib	M	4	done	M8-3a6,M8-5b3b,M6-a1b	codec crate: hashes, checksums, 
 ENG-2b	eng-2	lib	M	6	done	ENG-2a,M6-b2,M8-3a3	codec::http1: one HTTP/1.1 head and body reader for the RWS transport, the mocks and the loopback listener
 ENG-2c	eng-2	app	S	5	done	ENG-2a	App and station-model use codec (PNG checksums, Base64 test helper); no private copy is left
 ENG-2d	eng-2	lib	S	6	done	ENG-2b,ENG-2c,M8-3c1	The MCP server's HTTP/1.1 reader moves to codec::http1 with its row in the table of what each reader accepts
-ENG-2e	eng-2	lib	S	9	open	M3-c11,M4-c7	The shared part of the golden-file helper moves to fuzzkit::golden; the virtual controller's tests keep its names
+ENG-2e	eng-2	lib	S	9	done	M3-c11,M4-c7	The shared part of the golden-file helper moves to fuzzkit::golden; the virtual controller's tests keep its names
 ENG-2f	eng-2	lib	S	10	open	ENG-2e	The scan of the engine's number formats cannot be fooled, and the close hold knows the TPWrite number (review findings)
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
@@ -25,7 +25,7 @@ M2-a8	m2-display-snap	app	S	3	done	M2-a3	Viewport playback commands playback.see
 M2-b1	m2-perf	app	M	2	done	M2-a2	Perf harness first: generated torus, orbit step, vsync switch, perf commands, launcher
 M2-b2	m2-perf	app	M	3	done	M2-b1,M3-b1a,M3-b1b	Mesh caches, sort-based edges, ray query on shared BVH, Arc meshes
 M2-b3	m2-perf	app	S	4	done	M2-b2	Import path: one transform, exact weld, timing, background prewarm, CSR adjacency
-M2-b4	m2-perf	app	M	6	open	M2-b3,M2-c6	App per-frame work, lazy edge upload, background autosave through fsutil::write_atomic
+M2-b4	m2-perf	app	M	6	done	M2-b3,M2-c6	App per-frame work, lazy edge upload, background autosave through fsutil::write_atomic
 M2-b5	m2-perf	app	S	7	open	M2-b4	Acceptance run, SC-M2-20 E2E, docs
 M2-b6	m2-perf	app	M	8	open	M2-b5,M2-d3	Station load: measure sample stations and 1M station, fix what misses
 M2-c1	m2-step	lib	M	0	done		Complex-instance accessors and the NURBS core
@@ -57,7 +57,7 @@ M3-b1a	m3-collision	lib	S	0	done		station-model BVH with AABB and nearest querie
 M3-b1b	m3-collision	lib	M	1	done	M3-b1a	kine::collide shapes, signed-volumes GJK, TriMesh over the shared BVH
 M3-b2	m3-collision	lib	M	2	done	M3-b1b	Scene, collision matrix, conservative-advancement contact time, scripted interference scene, bench
 M3-b3	m3-collision	app	M	4	done	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.rs rewrite, tool pieces, undo step, backup mode
-M3-b4a	m3-collision	app	M	5	open	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
+M3-b4a	m3-collision	app	M	5	done	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
 M3-b4b	m3-collision	app	M	6	open	M3-b4a,M2-a5	Window: contact highlight, live check, event log, matrix editor, post-run check
 M4-a1	m4-signals-interrupts	lib	M	5	done	M3-c6	Error model, ERR table, retry limit, TPWrite fix and the D3 ADR
 M4-a2a	m4-signals-interrupts	lib	M	8	done	M4-a1,M4-c2,M4-c3	Signal matrix, scripted inputs, outputs, blocked waits and motion on the machine
@@ -122,7 +122,7 @@ M8-2a5b	m8-s2	app	M	6	open	M8-2a5a	Deferred tool mode in the assistant: tool_sea
 M8-2a5c	m8-s2	app	S	30	optional	M8-2a5b,M8-live-1,M8-live-2a,M8-live-2b,M8-live-3	Optional OpenAI native client tool_search, off by default
 M8-2a8	m8-s2	app	S	7	open	M8-2a5b	Per-chat instructions and documented names ai.chat.new, ai.provider.test
 M8-2a9	m8-s2	app	M	8	open	M8-2a8	Pictures in the input, Markdown messages, collapsible tool rows
-M8-2a6a	m8-s2	lib	S	7	open	M8-3b-4,M8-3c1,M8-3a6	Per-provider timeouts and reach errors in ai-core: timeout_ms, Unreachable and Reach, the WinHTTP codes, TurnError::Offline
+M8-2a6a	m8-s2	lib	S	7	done	M8-3b-4,M8-3c1,M8-3a6	Per-provider timeouts and reach errors in ai-core: timeout_ms, Unreachable and Reach, the WinHTTP codes, TurnError::Offline
 M8-2a6	m8-s2	app	M	9	open	M8-2a9,M8-3a6,M8-2a6a	Capped tool results with read_more, ai.result, timeout= and the offline words in the assistant
 M8-2a7	m8-s2	app	M	10	open	M8-2a6,M8-2a9	Allow rules from Spec kind, Apply all, sent-data log, ai.context, @module attachments
 M8-2a10	m8-s2	app	M	11	open	M8-2a7	Models endpoint, model and effort controls, cheaper summaries
@@ -132,7 +132,7 @@ M8-3a2	m8-s3-oauth	lib	M	2	done	M8-3a1	Loopback listener, browser opener, discov
 M8-3a3	m8-s3-oauth	lib	S	3	done	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
 M8-3a4	m8-s3-oauth	lib	M	5	done	M8-3a2,M8-3b-2,M8-2a4a,M8-2a4b	Chunked token store, token cache with cross-process lock, OAuth arm of auth::apply, sign-out
 M8-3a6	m8-s3-oauth	lib	M	3	done	M8-3a2	RS256 ID-token signature check for ChatGPT, own bignum, JWKS fetch
-M8-3a5	m8-s3-oauth	lib	M	7	open	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
+M8-3a5	m8-s3-oauth	lib	M	7	done	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
 M8-3a7	m8-s3-oauth	app	L	12	open	M8-3a5,M8-3b-2,M8-2a8,M8-2a10	App: signin/signout commands, Preferences cards, demo scene, E2E SC-M8-09
 M8-3b-1	m8-s3-clouds	lib	S	0	done		Primitives: crate-private crypto.rs, public timefmt.rs, http::form_urlencode
 M8-3b-2	m8-s3-clouds	app	M	2	done	M8-3b-1,M8-3a1	SigV4 signer and single sign-in step auth::apply with client reorder
@@ -145,7 +145,7 @@ M8-3b-6	m8-s3-clouds	lib	M	7	done	M8-3b-1,M8-3b-2,M8-3b-4	Google ADC authorized_
 M8-3b-7	m8-s3-clouds	lib	S	3	done	M8-3b-2	Azure CLI token source and Azure OpenAI and Foundry presets
 M8-3b-8	m8-s3-clouds	app	M	13	open	M8-3b-4,M8-3b-5b,M8-3b-6,M8-3b-7,M8-3a7	App: cloud engine commands, Preferences fields, SC-M8-04 E2E, docs
 M8-3b-9	m8-s3-clouds	app	S	14	optional	M8-3b-8,M8-3c1	Optional: bedrock-mantle and Claude Platform on AWS presets with workspace field
-M8-4a1	m8-s4-ext	app	M	5	open	M8-3c1	Developer switch and the managed runtime (uv, Python, ruff) with netguard purposes
+M8-4a1	m8-s4-ext	app	M	5	done	M8-3c1	Developer switch and the managed runtime (uv, Python, ruff) with netguard purposes
 M8-4a2-1	m8-s4-ext	app	M	13	open	M8-4a1,M8-5b2,M2-a3	Extension process, protocol, run loop, shared procjob.rs, access by command kind
 M8-4a2-2	m8-s4-ext	app	M	14	open	M8-4a2-1,M8-6a1	Run-time x.* commands in engine, tool layer, MCP and assistant (SpecRef, Next::Extension)
 M8-4a3	m8-s4-ext	app	M	15	open	M8-4a2-2	Python SDK with generated typed calls, stubs and its own tests
@@ -168,7 +168,7 @@ M8-5b4a	m8-s5-extras	app	M	15	open	M8-5b3a,M8-5b3b,M8-5b2,M8-5a1,M8-3c1,M8-3c3,M
 M8-5b4b	m8-s5-extras	app	M	16	open	M8-5b4a,M2-a5	MCP client window: External and ServerAsks cards, forms, Preferences
 M8-3c3	m8-s6-everywhere	app	M	6	done	M8-3b-2,M8-3a4	Test-safe key store, Redactor, masked call display, leak fixes (early, W8)
 M8-3c1	m8-s6-everywhere	app	M	4	done	M6-b1,M6-a2,M8-3a2,M8-3b-2	netguard crate, every existing site guarded, assistant switch, api.serve, net.report
-M8-3c2	m8-s6-everywhere	app	S	5	open	M8-3c1	No-network test: headless session, netstat poll, report file, CI smoke step
+M8-3c2	m8-s6-everywhere	app	S	5	done	M8-3c1	No-network test: headless session, netstat poll, report file, CI smoke step
 M8-3c5	m8-s6-everywhere	lib	S	9	open	REL-c2,M8-4a1,M8-3c1	No transport follows a redirect; a download follows hop by hop through the guard (review finding)
 M8-3c4	m8-s6-everywhere	app	M	14	open	M8-3c3,M8-3c1,M8-3a7,M8-3b-8	Planted-secret test incl. sign-in and cloud secrets; pack deny-list
 M8-ev1	m8-s6-everywhere	app	M	24	open	M8-4a2-1,M8-4a2-2,M8-4b3,M8-5b4a,M8-5b4b,M8-6a4,M6-c1a,M6-c1b,M7-a5,REL-a5,REL-a7	Engine-coverage audit: classification, ratchets, outside-engine undo counter
@@ -182,7 +182,7 @@ M8-6a3	m8-s6-everywhere	app	M	16	open	M8-6a2,M2-b4	Restart into a branch build a
 M8-6a4	m8-s6-everywhere	app	M	18	open	M8-6a3,M8-4b2	Updates merge user branches; Source mode panel; the real run
 REL-b5	release	lib	S	0	done		First publication: privacy scan, one clean commit, first CI run
 REL-b4	release	app	S	5	open	M4-c1,M8-3c1,M1-a2a	Versioning: drop path-dependency versions, version_line, RELEASING.md, release-check
-REL-a1	release	app	M	7	open	M8-3c1,M8-3c3,M8-3b-1	Log file, diagnostics bundle, diagnostics/log commands, redaction on Redactor
+REL-a1	release	app	M	7	done	M8-3c1,M8-3c3,M8-3b-1	Log file, diagnostics bundle, diagnostics/log commands, redaction on Redactor
 REL-a2	release	app	S	8	open	REL-a1	Crash reports: panic hook, next-start card, crash.list/show
 REL-b1a	release	app	S	6	open	REL-b4	Windows program: GUI subsystem, terminal attach, generated icon
 REL-b1b	release	lib	M	7	open	REL-b1a	Third-party notices, NSIS per-user installer, installer command in both launchers
@@ -203,7 +203,7 @@ REL-a8b	release	app	M	29	open	REL-a8a	Write the missing E2E scenarios in batches
 REL-b2	release	lib	M	25	open	REL-b1b,REL-c1,REL-c2,REL-c3,REL-c4	macOS dmg and Linux AppImage plus deb packaging scripts
 REL-b3	release	lib	M	26	open	M1-a3,M1-a5,REL-a3c,REL-b1b,REL-b2	CI: coverage, release-mode nightly, release workflow with draft release
 REL-c1	xplat	app	S	0	done		Cross-target clippy for Linux and macOS from the development PC
-REL-c2	xplat	lib	M	8	open	M8-3c1,M8-2a6a,M8-3b-4	HTTPS off Windows through the system curl, tested on both transports
+REL-c2	xplat	lib	M	8	done	M8-3c1,M8-2a6a,M8-3b-4	HTTPS off Windows through the system curl, tested on both transports
 REL-c3a	xplat	lib	M	9	open	REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	Key stores for macOS and Linux in ai-core through security and secret-tool: secrets.rs split, Cached with peek, the child runner
 REL-c3	xplat	app	S	10	open	REL-c3a,REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	App side of the system key store: prime_secrets, peek in Preferences, the shared fake provider, SC-M8-30 through curl
 REL-c4	xplat	app	S	24	open	M2-b4,M8-6a3,M8-2a9,M8-3c1,M8-3c3,M6-c1a,M6-c1b,M8-4a2-1,M8-4a2-2,REL-c2	Recovery file locks, private api.txt, Windows-only clients hidden, system.info
