@@ -141,10 +141,27 @@ pub(super) static SPECS: &[Spec] = &[
                 Kind::Text,
                 "the robot: an id or name from robot.models (default irb4600-40-2.55)",
             ),
+            opt(
+                "robotware",
+                Kind::Text,
+                "the RobotWare its program is checked for (default 6.10.01)",
+            ),
         ],
         edits: true,
         kind: CmdKind::File,
         run: station_new,
+    },
+    Spec {
+        name: "station.robotware",
+        summary: "Change the RobotWare the station's program is checked for; lists what is verified for it",
+        params: &[req(
+            "version",
+            Kind::Text,
+            "a RobotWare version such as 6.10.01 or 8.3 (a backup's own cannot be changed)",
+        )],
+        edits: true,
+        kind: CmdKind::Edit,
+        run: station_robotware,
     },
     Spec {
         name: "open",
@@ -2094,6 +2111,9 @@ fn station_new(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         name: a.text("name").unwrap_or("Station_1").to_owned(),
         table: a.flag_or("table", false)?,
         robot,
+        robotware: a
+            .text("robotware")
+            .map_or(defaults.robotware.clone(), str::to_owned),
         ..defaults
     };
     let fresh = AppState::new_station(&spec)?;
@@ -2107,6 +2127,32 @@ fn station_new(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         ),
         rows: Vec::new(),
         reloaded: true,
+    })
+}
+
+/// `station.robotware`: the station's target RobotWare (ADR-009), one undo
+/// step. The rows are what this build verifies for it, one line per area
+/// (`Target::notes`), so the caller sees at once what is checked for the
+/// version it chose.
+fn station_robotware(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let changed = ctx
+        .app
+        .state
+        .set_robotware(a.need("version")?)
+        .map_err(ApiError::new)?;
+    let version = ctx.app.state.program.robotware.clone();
+    let rows = rapid_core::target::Target::parse(&version)
+        .map(|t| t.notes())
+        .unwrap_or_default();
+    let message = if changed {
+        format!("target RobotWare {version}: the program is checked for it from now on")
+    } else {
+        format!("target RobotWare is already {version}")
+    };
+    Ok(Outcome {
+        message,
+        rows,
+        reloaded: false,
     })
 }
 

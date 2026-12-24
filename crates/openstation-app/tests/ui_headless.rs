@@ -323,6 +323,163 @@ fn sc_m2_16_open_recent_in_the_file_menu_and_through_the_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SC-M2-19 in the window: the Controller tab's Virtual controller card
+/// edits a station's target RobotWare by typing into its field, shows what
+/// is verified for the version in force, and shows an opened backup's
+/// RobotWare (from the backup's index) without a field. The engine half is
+/// `tests/e2e_scenarios.rs::sc_m2_19_the_target_robotware_is_changed_saved_and_reloaded`.
+#[test]
+fn sc_m2_19_the_controller_card_edits_the_station_robotware() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    use rapid_core::target::Target;
+    let notes = |v: &str| Target::parse(v).unwrap().notes();
+
+    // GIVEN the demo station (RobotWare 6.10.01) and the Controller tab.
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 1600.0));
+    h.show_controller_tab();
+    h.frames(3);
+    // THEN the card shows the version in its field and what is verified
+    // for it, one line per area.
+    let texts = h.texts();
+    assert!(texts.iter().any(|t| t == "6.10.01"), "{texts:#?}");
+    for line in notes("6.10.01") {
+        assert!(texts.contains(&line), "{line:?} not in {texts:#?}");
+    }
+    let steps = h.app.automation.state.journal.undo_len();
+
+    // WHEN a text that is no version is typed and Enter pressed.
+    assert!(h.type_into(Headless::robotware_field(), "nine"));
+    // THEN it is refused under the field, naming the text (and, as every
+    // status sentence, in the status bar and the event log); nothing
+    // changes.
+    let refusal = fill(tw(W::BadRobotWare), &["nine"]);
+    let shown = |h: &Headless| h.texts().iter().filter(|t| **t == refusal).count();
+    assert_eq!(shown(&h), 3, "{:#?}", h.texts());
+    assert_eq!(h.status(), refusal);
+    assert_eq!(h.app.automation.state.program.robotware, "6.10.01");
+    assert_eq!(h.app.automation.state.journal.undo_len(), steps);
+
+    // WHEN RobotWare 7.1 is typed over it and Enter pressed.
+    assert!(h.type_into(Headless::robotware_field(), "7.1"));
+    // THEN the station's program is for 7.1, in one undo step; the refusal
+    // is gone from under the field and the status bar (the event log keeps
+    // it) and the card lists what is (not) verified for 7.1 instead.
+    assert_eq!(h.app.automation.state.program.robotware, "7.1");
+    assert_eq!(h.app.automation.state.journal.undo_len(), steps + 1);
+    assert!(
+        h.status().starts_with("target RobotWare 7.1"),
+        "{}",
+        h.status()
+    );
+    assert_eq!(shown(&h), 1, "{:#?}", h.texts());
+    let texts = h.texts();
+    for line in notes("7.1") {
+        assert!(texts.contains(&line), "{line:?} not in {texts:#?}");
+    }
+    assert!(!texts.contains(&notes("6.10.01")[0]), "{texts:#?}");
+
+    // WHEN that is undone: the field follows the station back.
+    h.run("undo").unwrap();
+    h.frames(2);
+    assert_eq!(h.app.automation.state.program.robotware, "6.10.01");
+    assert!(h.texts().iter().any(|t| t == "6.10.01"));
+
+    // WHEN the same release is typed spelled another way (6.10.1).
+    let steps = h.app.automation.state.journal.undo_len();
+    assert!(h.type_into(Headless::robotware_field(), "6.10.1"));
+    // THEN it is no change: nothing recorded, the answer says so, and the
+    // field shows the station's spelling again (not the typed one, which
+    // would leave Apply on for a version already set).
+    assert_eq!(h.app.automation.state.program.robotware, "6.10.01");
+    assert_eq!(h.app.automation.state.journal.undo_len(), steps);
+    assert_eq!(h.status(), "target RobotWare is already 6.10.01");
+    let texts = h.texts();
+    assert!(texts.iter().any(|t| t == "6.10.01"), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t == "6.10.1"), "{texts:#?}");
+
+    // GIVEN the synthetic backup opened in the same window.
+    let dir = scratch("sc-m2-19-window");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    h.show_controller_tab();
+    h.frames(3);
+    // THEN the same card shows the backup's RobotWare as its index names it,
+    // says where it comes from, lists what is verified for it, and has no
+    // field to type into; the command is refused with the same sentence.
+    let rw = h
+        .app
+        .automation
+        .state
+        .cell
+        .as_ref()
+        .unwrap()
+        .robotware
+        .clone()
+        .unwrap();
+    let texts = h.texts();
+    assert!(texts.contains(&rw), "{rw} not in {texts:#?}");
+    assert!(
+        texts.iter().any(|t| t == tw(W::VcRobotWareBackup)),
+        "{texts:#?}"
+    );
+    for line in notes(&rw) {
+        assert!(texts.contains(&line), "{line:?} not in {texts:#?}");
+    }
+    assert!(!h.type_into(Headless::robotware_field(), "6.16.03"));
+    let err = h.run("station.robotware version=6.16.03").unwrap_err();
+    assert_eq!(err.message, tw(W::RobotWareFromBackup));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-M2-19, the RAPID tab: a Check made for one RobotWare is not shown
+/// once the station's target RobotWare changes, so the tab never says it
+/// builds clean for a version it was not checked against.
+#[test]
+fn sc_m2_19_a_rapid_check_for_another_robotware_is_not_shown() {
+    let clean_line = |v: &str| tr(Text::ProgramChecksClean).replacen("{}", v, 1);
+    let says_clean = |h: &Headless| {
+        let prefix = tr(Text::ProgramChecksClean).replacen("{}.", "", 1);
+        h.texts().iter().any(|t| t.starts_with(&prefix))
+    };
+
+    // GIVEN the demo station's program written as RAPID, on the RAPID tab.
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 1600.0));
+    h.app.automation.state.sync_to_rapid().unwrap();
+    h.show_rapid_tab();
+    h.frames(3);
+    assert!(!says_clean(&h), "{:#?}", h.texts());
+    // WHEN Check is clicked.
+    assert!(
+        h.click_text(tr(Text::ProgramCheck)),
+        "one Check button: {:#?}",
+        h.texts()
+    );
+    // THEN the tab says it builds clean for RobotWare 6.10.01.
+    assert!(
+        h.texts().contains(&clean_line("6.10.01")),
+        "{:#?}",
+        h.texts()
+    );
+
+    // WHEN the station's target RobotWare is changed to 6.16.03.
+    h.run("station.robotware version=6.16.03").unwrap();
+    h.frames(2);
+    // THEN the check made for 6.10.01 is gone: no "builds clean" line, for
+    // either version, until Check runs again.
+    assert!(!says_clean(&h), "{:#?}", h.texts());
+    // AND a new Check says it builds clean for 6.16.03.
+    assert!(h.click_text(tr(Text::ProgramCheck)));
+    assert!(
+        h.texts().contains(&clean_line("6.16.03")),
+        "{:#?}",
+        h.texts()
+    );
+}
+
 /// The program of SC-M3-13, shared with the engine scenario.
 #[path = "common/singular_moves.rs"]
 #[allow(dead_code)]

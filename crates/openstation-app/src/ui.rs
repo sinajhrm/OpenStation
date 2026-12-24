@@ -233,8 +233,10 @@ pub struct OpenStationApp {
     /// Which program view is open.
     program_tab: ProgramTab,
     /// The RAPID tab's last Check/Simulate build outcome (its diagnostics
-    /// stay visible under the editor).
-    rapid_check: Option<program::BuildResult>,
+    /// stay visible under the editor), with the RobotWare it was built for:
+    /// once the station's target RobotWare changes it is dropped, so the tab
+    /// never says "builds clean" for a version it was not checked against.
+    rapid_check: Option<(String, program::BuildResult)>,
     /// Playback speed: virtual seconds per wall-clock second.
     play_rate: f64,
     /// Color the TCP trace by speed (blue slow → red fast) instead of
@@ -1359,7 +1361,14 @@ impl OpenStationApp {
                 ui.label(egui::RichText::new(tw(W::RapidEmptyHint)).weak());
             }
         }
-        if let Some(check) = &self.rapid_check {
+        if self
+            .rapid_check
+            .as_ref()
+            .is_some_and(|(built_for, _)| *built_for != robotware)
+        {
+            self.rapid_check = None;
+        }
+        if let Some((_, check)) = &self.rapid_check {
             if !check.diagnostics.is_empty() {
                 show_diagnostics(ui, &check.diagnostics, "rapid_diags");
             }
@@ -1394,7 +1403,7 @@ impl OpenStationApp {
                 } else {
                     tr(Text::StatusCheckFailed).replacen("{}", &format!("{errors} error(s)"), 1)
                 };
-                self.rapid_check = Some(built);
+                self.rapid_check = Some((robotware.to_owned(), built));
             }
             Err(e) => {
                 self.status = tr(Text::StatusCheckFailed).replacen("{}", &e.to_string(), 1);
@@ -1432,7 +1441,7 @@ impl OpenStationApp {
                 self.status = tr(Text::StatusSimBuildFailed).replacen("{}", &e.to_string(), 1);
                 if let program::SimError::Build(b) = e {
                     // The text tab shows its own diagnostics under the editor.
-                    self.rapid_check = Some(*b);
+                    self.rapid_check = Some((robotware.to_owned(), *b));
                 }
             }
         }

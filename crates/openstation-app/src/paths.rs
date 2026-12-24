@@ -50,6 +50,38 @@ impl AppState {
         }
     }
 
+    /// Change the target RobotWare the station's program is written and
+    /// checked for (ADR-009: the target can be changed later, and that
+    /// re-checks everything: every build reads it from the program). The
+    /// version is kept as the manuals write releases (`6.16.3` becomes
+    /// `6.16.03`). One undo step; a version equal to the one set records
+    /// nothing: versions are compared as versions (`6.16.3` equals
+    /// `6.16.03`), so a station file that spells its RobotWare another way
+    /// keeps its text. Returns whether it changed.
+    ///
+    /// # Errors
+    /// A sentence naming the text when it is not a RobotWare version this
+    /// build understands, or when a backup is open: a backup's RobotWare is
+    /// the one its index names.
+    pub fn set_robotware(&mut self, text: &str) -> Result<bool, String> {
+        let text = text.trim();
+        if self.cell.is_some() {
+            return Err(tw(W::RobotWareFromBackup).to_owned());
+        }
+        let target = rapid_core::target::Target::parse(text)
+            .map_err(|_| fill(tw(W::BadRobotWare), &[&text]))?;
+        let same = rapid_core::target::Target::parse(&self.program.robotware)
+            .is_ok_and(|now| now.version() == target.version());
+        if same {
+            return Ok(false);
+        }
+        let version = target.version().to_string();
+        let before = self.program.clone();
+        let old = std::mem::replace(&mut self.program.robotware, version.clone());
+        self.record_program(before, fill(tw(W::JournalRobotWare), &[&old, &version]));
+        Ok(true)
+    }
+
     /// A name no station object, target or path uses (case-insensitive,
     /// as RAPID compares names): `base_10`, `base_20`, …
     #[must_use]
@@ -587,6 +619,85 @@ mod tests {
 
     use super::*;
     use crate::program;
+
+    #[test]
+    fn set_robotware_refuses_bad_text_and_backups() {
+        let mut state = AppState::demo();
+        assert_eq!(state.program.robotware, "6.10.01");
+        // Text that is not a version, and a version of no known line, are
+        // refused naming the text; nothing changes, nothing is recorded.
+        for bad in ["nine", "6", "6.x", "9.1", ""] {
+            let err = state.set_robotware(bad).unwrap_err();
+            assert_eq!(err, fill(tw(W::BadRobotWare), &[&bad]), "{bad:?}");
+        }
+        assert_eq!(state.program.robotware, "6.10.01");
+        assert_eq!(state.journal.undo_len(), 0);
+
+        // With a backup open the backup's RobotWare stands: refused, even
+        // for a good version, and the station's own is untouched.
+        let root = std::env::temp_dir().join(format!(
+            "openstation-paths-robotware-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let backup = root.join("SampleCell");
+        crate::imported::write_sample_backup(&backup).unwrap();
+        let mut state = AppState::default();
+        state.import_backup(&backup).unwrap();
+        let steps = state.journal.undo_len();
+        let before = state.program.robotware.clone();
+        assert_eq!(
+            state.set_robotware("6.16.03").unwrap_err(),
+            tw(W::RobotWareFromBackup)
+        );
+        assert_eq!(state.program.robotware, before);
+        assert_eq!(state.journal.undo_len(), steps);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_robotware_is_one_undo_step() {
+        let mut state = AppState::demo();
+        // Written as the manuals write releases; surrounding spaces go.
+        assert_eq!(state.set_robotware(" 6.16.3 "), Ok(true));
+        assert_eq!(state.program.robotware, "6.16.03");
+        assert_eq!(state.journal.undo_len(), 1);
+        // The same version again records nothing.
+        assert_eq!(state.set_robotware("6.16.03"), Ok(false));
+        assert_eq!(state.journal.undo_len(), 1);
+        // Every build reads the new target: the program builds for it.
+        let built = program::build(&state.station, state.robot.as_ref(), &state.program).unwrap();
+        assert!(built.is_clean(), "{:?}", built.diagnostics);
+        // One undo puts the old version back, one redo the new one; the
+        // step names both versions.
+        let label = state.undo().unwrap();
+        assert!(label.contains("RobotWare 6.10.01 to 6.16.03"), "{label:?}");
+        assert_eq!(state.program.robotware, "6.10.01");
+        assert_eq!(state.journal.undo_len(), 0);
+        state.redo().unwrap();
+        assert_eq!(state.program.robotware, "6.16.03");
+    }
+
+    #[test]
+    fn set_robotware_compares_versions_not_spellings() {
+        // A station file written by hand (or by an older build) keeps its
+        // RobotWare as written: "6.16.3" loads as "6.16.3".
+        let mut state = AppState::demo();
+        state.program.robotware = "6.16.3".to_owned();
+        // The same release spelled as the manuals write it is no change:
+        // nothing recorded, the stored text untouched.
+        for same in ["6.16.03", "6.16.3", " 6.16.003 "] {
+            assert_eq!(state.set_robotware(same), Ok(false), "{same:?}");
+        }
+        assert_eq!(state.program.robotware, "6.16.3");
+        assert_eq!(state.journal.undo_len(), 0);
+        // Another release is a change, kept in the manuals' form.
+        assert_eq!(state.set_robotware("6.16.4"), Ok(true));
+        assert_eq!(state.program.robotware, "6.16.04");
+        assert_eq!(state.journal.undo_len(), 1);
+    }
 
     #[test]
     fn paths_are_added_renamed_reordered_and_each_change_undoes() {

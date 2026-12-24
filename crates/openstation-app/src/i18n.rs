@@ -1326,6 +1326,8 @@ work_texts! {
     Cancel => "Cancel",
     StationNeedsName => "Give the station a name.",
     BadRobotWare => "'{}' is not a RobotWare version this build understands (for example 6.10.01).",
+    RobotWareFromBackup => "A backup is open: its RobotWare comes from the backup's index and is not changed here.",
+    JournalRobotWare => "RobotWare {} to {}",
     BadNumber => "A number is not a number (or not finite).",
     StatusNewStation => "New station {} with an {}. Make or import parts (Geometry tab), then program paths.",
     // Tabs.
@@ -1735,6 +1737,8 @@ work_texts! {
     // Controller tab.
     VcTitle => "Virtual controller",
     VcRobotWare => "RobotWare",
+    VcRobotWareTip => "The RobotWare the station's program is written and checked for. Type another version and press Enter or Apply: the program is checked against it from then on (one undo step).",
+    VcRobotWareBackup => "From the backup: a backup's RobotWare is the one its index names, and it is not changed here.",
     VcRobot => "Robot",
     VcTask => "Task",
     VcProgram => "Program",
@@ -3143,6 +3147,22 @@ mod tests {
         for c in "°×−•–—·Ø…".chars() {
             if !ctx.fonts_mut(|f| f.has_glyph(&proportional, c)) {
                 missing.push((0, c, "ui code"));
+            }
+        }
+        // What the Controller card shows under the RobotWare: the
+        // verification lines of the RAPID crate, for every line it knows
+        // (verified, past the manuals on file, and unverified).
+        for version in ["5.15", "6.10.01", "6.16.03", "6.17", "7.1", "8.3", "8.4"] {
+            let Ok(target) = rapid_core::target::Target::parse(version) else {
+                missing.push((0, '?', "a RobotWare version in the glyph test"));
+                continue;
+            };
+            for line in target.notes() {
+                for c in line.chars().filter(|c| !c.is_ascii()) {
+                    if !ctx.fonts_mut(|f| f.has_glyph(&proportional, c)) {
+                        missing.push((0, c, "RobotWare notes"));
+                    }
+                }
             }
         }
         assert!(missing.is_empty(), "{missing:#?}");

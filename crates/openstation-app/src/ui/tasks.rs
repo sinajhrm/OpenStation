@@ -59,9 +59,11 @@ impl Tasks {
 /// the history or settings, or play back. Every other command that changes
 /// something runs in the background there (every backup edit rebuilds the
 /// whole program).
-const ON_THE_WINDOW: [&str; 16] = [
+const ON_THE_WINDOW: [&str; 17] = [
     "open",
     "station.new",
+    // Never edits a backup (with one open it is refused at once).
+    "station.robotware",
     "save",
     "import",
     "undo",

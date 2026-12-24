@@ -229,15 +229,17 @@ impl AppState {
         if name.is_empty() {
             return Err(tw(W::StationNeedsName).to_owned());
         }
-        if rapid_core::target::Target::parse(spec.robotware.trim()).is_err() {
-            return Err(fill(tw(W::BadRobotWare), &[&spec.robotware.trim()]));
-        }
+        // Kept as the manuals write releases, as `set_robotware` keeps it.
+        let robotware = rapid_core::target::Target::parse(spec.robotware.trim())
+            .map_err(|_| fill(tw(W::BadRobotWare), &[&spec.robotware.trim()]))?
+            .version()
+            .to_string();
         if !spec.base.is_finite() {
             return Err(tw(W::BadNumber).to_owned());
         }
         let mut state = Self::default();
         state.station_name = Some(name.to_owned());
-        state.program.robotware = spec.robotware.trim().to_owned();
+        state.program.robotware = robotware;
         let base = Pose::from_translation(spec.base);
         let mut robot =
             robot::spawn_robot(&mut state.station, spec.robot, base).map_err(|e| e.to_string())?;

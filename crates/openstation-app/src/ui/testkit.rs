@@ -104,27 +104,120 @@ impl Headless {
         self.app.show_properties = true;
     }
 
+    /// Show the Controller tab's panel (the virtual controller's cards), as
+    /// a click on the ribbon's Controller tab does; the same panel for a
+    /// station and for an opened backup.
+    pub fn show_controller_tab(&mut self) {
+        self.app.ribbon = super::ribbon::RibbonTab::Controller;
+        self.app.show_properties = true;
+    }
+
+    /// Show a station's Program ▸ RAPID tab (the module text with Check and
+    /// Simulate text), as Synchronize to RAPID does after it writes the
+    /// code.
+    pub fn show_rapid_tab(&mut self) {
+        self.app.ribbon = super::ribbon::RibbonTab::Home;
+        self.app.station_tab = super::StationTab::Program;
+        self.app.program_tab = super::ProgramTab::Rapid;
+        self.app.show_properties = true;
+    }
+
+    /// Click, with the primary button, the middle of the one text the last
+    /// frame drew that reads exactly `text` (a button's caption), as a user
+    /// does: move there, press, release. Returns false, clicking nothing,
+    /// when no text or more than one reads so.
+    pub fn click_text(&mut self, text: &str) -> bool {
+        fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    out.push(t.pos + t.galley.rect.center().to_vec2());
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &self.shapes {
+            walk(&clipped.shape, text, &mut found);
+        }
+        let [pos] = found[..] else {
+            return false;
+        };
+        let button = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        self.frame_with(vec![button(true)]);
+        self.frame_with(vec![button(false)]);
+        self.frames(1);
+        true
+    }
+
+    /// The id of the Controller card's RobotWare field (a station's; a
+    /// backup's RobotWare is shown, not edited), for
+    /// [`Headless::type_into`].
+    #[must_use]
+    pub fn robotware_field() -> egui::Id {
+        super::controller::robotware_field()
+    }
+
+    /// Type into a text field the last frame laid out, as a user does:
+    /// focus it, select what it holds (Ctrl+A, Cmd+A on macOS), type
+    /// `text` over it, press Enter. Returns false when the field did not
+    /// take the focus (it is not on screen).
+    pub fn type_into(&mut self, field: egui::Id, text: &str) -> bool {
+        let key = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        self.ctx.memory_mut(|m| m.request_focus(field));
+        self.frame_with(Vec::new());
+        if !self.ctx.memory(|m| m.has_focus(field)) {
+            return false;
+        }
+        self.frame_with(vec![
+            key(egui::Key::A, egui::Modifiers::COMMAND),
+            egui::Event::Text(text.to_owned()),
+        ]);
+        self.frame_with(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        self.frames(1);
+        true
+    }
+
     /// Run `n` frames, 1/60 s apart, at the window's size ([`SIZE`] unless
     /// [`Headless::set_size`] changed it).
     pub fn frames(&mut self, n: usize) {
         for _ in 0..n {
-            let mut raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
-                time: Some(self.t),
-                predicted_dt: FRAME_S as f32,
-                ..egui::RawInput::default()
-            };
-            self.app.raw_input_hook(&self.ctx, &mut raw);
-            let (app, frame) = (&mut self.app, &mut self.frame);
-            let mut out = self.ctx.run_ui(raw, |ui| {
-                app.logic(ui.ctx(), frame);
-                app.ui(ui, frame);
-            });
-            // No painter takes the font and image uploads here.
-            out.textures_delta.clear();
-            self.shapes = out.shapes;
-            self.t += FRAME_S;
+            self.frame_with(Vec::new());
         }
+    }
+
+    /// One frame with these input events (keys, typed text), as the system
+    /// sends them to the window.
+    fn frame_with(&mut self, events: Vec<egui::Event>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+            time: Some(self.t),
+            predicted_dt: FRAME_S as f32,
+            events,
+            ..egui::RawInput::default()
+        };
+        self.app.raw_input_hook(&self.ctx, &mut raw);
+        let (app, frame) = (&mut self.app, &mut self.frame);
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx(), frame);
+            app.ui(ui, frame);
+        });
+        // No painter takes the font and image uploads here.
+        out.textures_delta.clear();
+        self.shapes = out.shapes;
+        self.t += FRAME_S;
     }
 
     /// Play a `--demo-menu` script (`context`, `hide`, `hover`, `recent`,

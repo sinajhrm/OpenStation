@@ -1131,6 +1131,23 @@ fn station_new_takes_a_robot() {
     );
 }
 
+#[test]
+fn station_new_takes_robotware() {
+    let mut app = AppAutomation::new(AppState::demo());
+    // Given: the program is checked for it from the start, written as the
+    // manuals write releases.
+    run(&mut app, "station.new name=Later robotware=6.16.3");
+    assert_eq!(app.state.program.robotware, "6.16.03");
+    assert_eq!(app.state.journal.undo_len(), 0);
+    // Not given: the default.
+    run(&mut app, "station.new name=Default");
+    assert_eq!(app.state.program.robotware, "6.10.01");
+    // A text that is no version is refused naming it; the station stays.
+    let said = fails(&mut app, "station.new name=Bad robotware=nine");
+    assert!(said.contains("'nine'"), "{said}");
+    assert_eq!(app.state.station_name.as_deref(), Some("Default"));
+}
+
 /// The SC-M3-13 program (four MoveLs, the second near the wrist
 /// singularity, the fourth near the shoulder singularity), shared with the
 /// scenario suites.

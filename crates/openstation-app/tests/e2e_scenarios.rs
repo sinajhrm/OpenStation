@@ -4081,6 +4081,92 @@ fn sc_m2_16_open_recent_lists_opens_and_forgets() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SC-M2-19: the station's target RobotWare is changed after the station
+/// was made, saved, reloaded, refused when it is no version, undone, and
+/// refused with a backup open (a backup's RobotWare comes from its index).
+/// The Controller card doing the same in the window is
+/// `tests/ui_headless.rs::sc_m2_19_the_controller_card_edits_the_station_robotware`.
+#[test]
+fn sc_m2_19_the_target_robotware_is_changed_saved_and_reloaded() {
+    use openstation_app::program;
+    use rapid_core::target::Target;
+
+    let dir = scratch("sc-m2-19");
+    // GIVEN the demo station, its program for RobotWare 6.10.01.
+    let mut app = AppAutomation::new(AppState::demo());
+    assert_eq!(app.state.program.robotware, "6.10.01");
+    let steps = app.state.journal.undo_len();
+
+    // WHEN its target is changed to RobotWare 6.16.03.
+    let out = engine(&mut app, "station.robotware version=6.16.03").unwrap();
+    // THEN the answer names the version, its rows are what this build
+    // verifies for it, it is one undo step, and the program builds for it.
+    assert_eq!(
+        out.message,
+        "target RobotWare 6.16.03: the program is checked for it from now on"
+    );
+    assert_eq!(out.rows, Target::parse("6.16.03").unwrap().notes());
+    assert_eq!(out.rows.len(), 3);
+    assert_eq!(app.state.program.robotware, "6.16.03");
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+    let built = program::build(
+        &app.state.station,
+        app.state.robot.as_ref(),
+        &app.state.program,
+    )
+    .unwrap();
+    assert!(built.is_clean(), "{:?}", built.diagnostics);
+    // AND the same version again changes nothing and records nothing.
+    let out = engine(&mut app, "station.robotware version=6.16.3").unwrap();
+    assert_eq!(out.message, "target RobotWare is already 6.16.03");
+    assert_eq!(app.state.journal.undo_len(), steps + 1);
+
+    // WHEN it is saved and loaded through the facade in a fresh app.
+    let file = dir.join("robotware.ostation");
+    engine(&mut app, &format!("save path=\"{}\"", file.display())).unwrap();
+    let mut fresh = AppAutomation::new(AppState::demo());
+    fresh.load_station(&file).unwrap();
+    // THEN the reloaded station is for RobotWare 6.16.03.
+    assert_eq!(fresh.state.program.robotware, "6.16.03");
+
+    // WHEN a text that is no version is given there.
+    let fresh_steps = fresh.state.journal.undo_len();
+    let err = engine(&mut fresh, "station.robotware version=nine").unwrap_err();
+    // THEN it is refused naming the text, and nothing changes.
+    assert_eq!(
+        err,
+        "'nine' is not a RobotWare version this build understands (for example 6.10.01)."
+    );
+    assert_eq!(fresh.state.program.robotware, "6.16.03");
+    assert_eq!(fresh.state.journal.undo_len(), fresh_steps);
+
+    // WHEN the change is undone in the first app.
+    engine(&mut app, "undo").unwrap();
+    // THEN its program is for RobotWare 6.10.01 again.
+    assert_eq!(app.state.program.robotware, "6.10.01");
+    assert_eq!(app.state.journal.undo_len(), steps);
+
+    // GIVEN the synthetic sample backup opened (RobotWare from its index).
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    engine(&mut app, &format!("open path=\"{}\"", backup.display())).unwrap();
+    let cell_rw = app.state.cell.as_ref().unwrap().robotware.clone();
+    let station_rw = app.state.program.robotware.clone();
+    let backup_steps = app.state.journal.undo_len();
+    // WHEN the command is given.
+    let err = engine(&mut app, "station.robotware version=6.16.03").unwrap_err();
+    // THEN it is refused, saying where a backup's RobotWare comes from, and
+    // neither the backup's nor the station's RobotWare changes.
+    assert_eq!(
+        err,
+        "A backup is open: its RobotWare comes from the backup's index and is not changed here."
+    );
+    assert_eq!(app.state.cell.as_ref().unwrap().robotware, cell_rw);
+    assert_eq!(app.state.program.robotware, station_rw);
+    assert_eq!(app.state.journal.undo_len(), backup_steps);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // M3 motion through the app: SC-M3-10, SC-M3-11, SC-M3-12.
 //

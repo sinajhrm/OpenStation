@@ -46,6 +46,13 @@ pub(super) struct VcState {
     pub events: Vec<VcEvent>,
     /// The status line last logged.
     pub last_status: String,
+    /// The RobotWare field as typed (a station's; a backup's is read-only).
+    pub rw_text: String,
+    /// The station's RobotWare the field was last filled from: when the
+    /// station's changes (undo, another station) the field follows it.
+    pub rw_from: String,
+    /// Why the last Apply was refused, until the next one.
+    pub rw_error: Option<String>,
 }
 
 impl Default for VcState {
@@ -57,6 +64,9 @@ impl Default for VcState {
             pp: "main".to_owned(),
             events: Vec::new(),
             last_status: String::new(),
+            rw_text: String::new(),
+            rw_from: String::new(),
+            rw_error: None,
         }
     }
 }
@@ -75,6 +85,12 @@ fn is_warning(text: &str) -> bool {
     ]
     .iter()
     .any(|w| t.contains(w))
+}
+
+/// The id of the Controller card's RobotWare field: fixed, so the field
+/// keeps its cursor wherever the card is docked (and tests can type into it).
+pub(super) fn robotware_field() -> egui::Id {
+    egui::Id::unique("vc_robotware")
 }
 
 fn clock(at_s: f64) -> String {
@@ -205,6 +221,26 @@ impl OpenStationApp {
         }
     }
 
+    /// Apply the RobotWare field through the engine (`station.robotware`):
+    /// a refusal stays under the field until the next Apply. Once taken the
+    /// field shows the station's RobotWare as stored, also when the typed
+    /// text was the same release spelled another way ("already …"), so the
+    /// field and the Apply button never stay on a spelling the station
+    /// does not hold.
+    fn apply_robotware(&mut self) {
+        let call =
+            crate::api::Call::new("station.robotware").with("version", self.vc.rw_text.trim());
+        match self.run_call(&call) {
+            Ok(_) => {
+                self.vc.rw_error = None;
+                let now = &self.automation.state.program.robotware;
+                self.vc.rw_text.clone_from(now);
+                self.vc.rw_from.clone_from(now);
+            }
+            Err(e) => self.vc.rw_error = Some(e.message),
+        }
+    }
+
     /// The Controller tab's panel.
     #[allow(clippy::too_many_lines)]
     pub(super) fn controller_panel(&mut self, ui: &mut egui::Ui) {
@@ -260,13 +296,51 @@ impl OpenStationApp {
                 .map_or_else(String::new, |r| crate::modeling::robot_name(r.description)),
         };
         let running = self.playing || self.cell_ui.is_running();
+        // A backup's RobotWare is the one its index names: shown, not
+        // edited. A station's is a field that runs `station.robotware`.
+        let backup = state.cell.is_some();
+        // What this build verifies for the version in force (ADR-009),
+        // the backup's or the station's, one line per area.
+        let notes = rapid_core::target::Target::parse(&robotware)
+            .map(|t| t.notes())
+            .unwrap_or_default();
+        if backup {
+            // A station opened after the backup fills the field afresh.
+            self.vc.rw_from.clear();
+            self.vc.rw_error = None;
+        } else if self.vc.rw_from != robotware {
+            self.vc.rw_text.clone_from(&robotware);
+            self.vc.rw_from.clone_from(&robotware);
+            self.vc.rw_error = None;
+        }
+        let mut apply = false;
         kit::card(ui, tw(W::VcTitle), |ui| {
             egui::Grid::new("vc_info")
                 .num_columns(2)
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
                     ui.label(tw(W::VcRobotWare));
-                    ui.strong(&robotware);
+                    if backup {
+                        ui.strong(&robotware);
+                    } else {
+                        ui.horizontal(|ui| {
+                            let field = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.vc.rw_text)
+                                        .id(robotware_field())
+                                        .desired_width(90.0),
+                                )
+                                .on_hover_text(tw(W::VcRobotWareTip));
+                            let typed = self.vc.rw_text.trim() != robotware;
+                            let enter =
+                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let clicked = ui
+                                .add_enabled(typed, egui::Button::new(tw(W::BtnApply)))
+                                .on_hover_text(tw(W::VcRobotWareTip))
+                                .clicked();
+                            apply = typed && (enter || clicked);
+                        });
+                    }
                     ui.end_row();
                     ui.label(tw(W::VcRobot));
                     ui.strong(&robot_name);
@@ -278,11 +352,23 @@ impl OpenStationApp {
                     ui.label(&tool);
                     ui.end_row();
                 });
+            if let Some(err) = &self.vc.rw_error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            }
+            if backup {
+                ui.label(egui::RichText::new(tw(W::VcRobotWareBackup)).small().weak());
+            }
+            for line in &notes {
+                ui.add(egui::Label::new(egui::RichText::new(line).small().weak()).wrap());
+            }
             // The program line can be long: it wraps under its caption.
             ui.label(tw(W::VcProgram));
             ui.add(egui::Label::new(&program).wrap());
             ui.label(egui::RichText::new(tw(W::VcHonest)).small().weak());
         });
+        if apply {
+            self.apply_robotware();
+        }
         kit::card(ui, tw(W::VcStateTitle), |ui| {
             let chip = |ui: &mut egui::Ui, on: bool, text: &str| {
                 let color = if on {
