@@ -33,7 +33,14 @@
 //! within the same chord error of the surface), and lifted back onto the
 //! exact surface. Boundary points are the exact edge samples, shared by
 //! both faces of an edge, so the mesh has no cracks along edges.
+//!
+//! An assembly ([`assembly`]) is read through its product structure: each
+//! distinct shape once, with the units and stated accuracy of its own
+//! representation context, and placed wherever the file uses it. [`read`]
+//! merges every placed shape into one part; [`assembly::read_assembly`]
+//! keeps the shapes and their placements apart.
 
+pub mod assembly;
 mod nurbs;
 pub mod part21;
 pub mod sample;
@@ -96,7 +103,7 @@ pub struct CadPart {
     /// Faces left out, each with the reason.
     pub skipped: Vec<String>,
     /// Facts about the import worth showing the user (units assumed,
-    /// assembly placements not applied, …).
+    /// parts merged with their assembly placements, …).
     pub notes: Vec<String>,
     /// Millimetres per length unit of the file.
     pub mm_per_unit: f64,
@@ -3046,6 +3053,32 @@ fn unit_size(ex: &Exchange, id: u64, depth: usize) -> Option<f64> {
     None
 }
 
+/// The length units (millimetres each) and plane-angle units (radians
+/// each) a `GLOBAL_UNIT_ASSIGNED_CONTEXT` record lists, in its order.
+/// `global_unit_assigned_context`: context_identifier, context_type,
+/// units — the partial record of a complex context instance holds only
+/// `units` (STEP Tools merged AP schema page, opened 2026-12-23).
+fn listed_units(ex: &Exchange, ctx: &Record) -> (Vec<f64>, Vec<f64>) {
+    let mut lengths = Vec::new();
+    let mut angles = Vec::new();
+    for u in ctx.params.first().and_then(Param::as_list).unwrap_or(&[]) {
+        let Some(uid) = u.as_ref_id() else { continue };
+        let Some(unit) = ex.get(uid) else { continue };
+        let is = |n: &str| unit.names().any(|x| x == n);
+        if is("LENGTH_UNIT")
+            && let Some(mm) = unit_size(ex, uid, 0)
+        {
+            lengths.push(mm);
+        }
+        if is("PLANE_ANGLE_UNIT")
+            && let Some(rad) = unit_size(ex, uid, 0)
+        {
+            angles.push(rad);
+        }
+    }
+    (lengths, angles)
+}
+
 /// Millimetres per length unit and radians per angle unit, from the
 /// representation contexts; notes say what was assumed.
 fn units(ex: &Exchange, notes: &mut Vec<String>) -> (f64, f64) {
@@ -3055,20 +3088,14 @@ fn units(ex: &Exchange, notes: &mut Vec<String>) -> (f64, f64) {
         let Some(ctx) = inst.part("GLOBAL_UNIT_ASSIGNED_CONTEXT") else {
             continue;
         };
-        for u in ctx.params.first().and_then(Param::as_list).unwrap_or(&[]) {
-            let Some(uid) = u.as_ref_id() else { continue };
-            let Some(unit) = ex.get(uid) else { continue };
-            let is = |n: &str| unit.names().any(|x| x == n);
-            if is("LENGTH_UNIT")
-                && let Some(mm) = unit_size(ex, uid, 0)
-                && !lengths.contains(&mm)
-            {
+        let (l, a) = listed_units(ex, ctx);
+        for mm in l {
+            if !lengths.contains(&mm) {
                 lengths.push(mm);
             }
-            if is("PLANE_ANGLE_UNIT")
-                && let Some(rad) = unit_size(ex, uid, 0)
-                && !angles.contains(&rad)
-            {
+        }
+        for rad in a {
+            if !angles.contains(&rad) {
                 angles.push(rad);
             }
         }
@@ -3111,59 +3138,59 @@ fn shell_faces(ex: &Exchange) -> Vec<u64> {
     out
 }
 
-fn has_entity(ex: &Exchange, name: &str) -> bool {
-    ex.instances
-        .values()
-        .any(|i: &Instance| i.names().any(|n| n == name))
-}
-
-/// The distance uncertainty the file states, millimetres. Each
-/// `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT` states the smallest length value
-/// of its `uncertainty` set, converted through that value's own unit
+/// The distance uncertainty one `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT`
+/// record states, millimetres: the smallest length value of its
+/// `uncertainty` set, converted through that value's own unit
 /// (`uncertainty_measure_with_unit`: value_component, unit_component,
 /// name, description — STEP Tools merged AP schema page, opened
-/// 2026-12-23). `None` when the file states none.
+/// 2026-12-23). `None` when it states no length value.
+fn context_uncertainty(ex: &Exchange, ctx: &Record) -> Option<f64> {
+    let mut stated: Option<f64> = None;
+    for item in ctx.params.first().and_then(Param::as_list).unwrap_or(&[]) {
+        let Some(measure) = item
+            .as_ref_id()
+            .and_then(|id| ex.get(id))
+            .and_then(|m| m.part("UNCERTAINTY_MEASURE_WITH_UNIT"))
+        else {
+            continue;
+        };
+        let (Some(value), Some(unit)) = (
+            measure.param(0).and_then(Param::as_num),
+            measure.param(1).and_then(Param::as_ref_id),
+        ) else {
+            continue;
+        };
+        let is_length = ex
+            .get(unit)
+            .is_some_and(|u| u.names().any(|n| n == "LENGTH_UNIT"));
+        let Some(size) = unit_size(ex, unit, 0).filter(|_| is_length) else {
+            continue;
+        };
+        let mm = value * size;
+        if mm.is_finite() && mm > 0.0 && stated.is_none_or(|s| mm < s) {
+            stated = Some(mm);
+        }
+    }
+    stated
+}
+
+/// The distance uncertainty the file states, millimetres: of each
+/// context, what [`context_uncertainty`] says it states. `None` when the
+/// file states none.
 ///
 /// One number for the whole file — of several contexts the most lenient
-/// one: the reader does not yet know which context a face belongs to (nor
-/// whether a context holds geometry at all), and a face must not be
-/// refused for a neighbour's tighter number. Reading each shape with its
-/// own context's number comes with per-context units (the assembly
-/// reader).
+/// one, as a face must not be refused for a neighbour's tighter number.
+/// Used only where the reader cannot tell which context a face belongs
+/// to: a file read without its product structure, and shapes no product
+/// places. A shape the product structure reaches is read with its own
+/// context's number ([`context_units`]).
 fn stated_uncertainty(ex: &Exchange) -> Option<f64> {
     let mut greatest: Option<f64> = None;
     for inst in ex.instances.values() {
         let Some(ctx) = inst.part("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT") else {
             continue;
         };
-        // What this context states: the smallest of its length values.
-        let mut stated: Option<f64> = None;
-        for item in ctx.params.first().and_then(Param::as_list).unwrap_or(&[]) {
-            let Some(measure) = item
-                .as_ref_id()
-                .and_then(|id| ex.get(id))
-                .and_then(|m| m.part("UNCERTAINTY_MEASURE_WITH_UNIT"))
-            else {
-                continue;
-            };
-            let (Some(value), Some(unit)) = (
-                measure.param(0).and_then(Param::as_num),
-                measure.param(1).and_then(Param::as_ref_id),
-            ) else {
-                continue;
-            };
-            let is_length = ex
-                .get(unit)
-                .is_some_and(|u| u.names().any(|n| n == "LENGTH_UNIT"));
-            let Some(size) = unit_size(ex, unit, 0).filter(|_| is_length) else {
-                continue;
-            };
-            let mm = value * size;
-            if mm.is_finite() && mm > 0.0 && stated.is_none_or(|s| mm < s) {
-                stated = Some(mm);
-            }
-        }
-        if let Some(mm) = stated
+        if let Some(mm) = context_uncertainty(ex, ctx)
             && greatest.is_none_or(|g| mm > g)
         {
             greatest = Some(mm);
@@ -3172,9 +3199,42 @@ fn stated_uncertainty(ex: &Exchange) -> Option<f64> {
     greatest
 }
 
-/// The size of the part, millimetres: the diagonal of the bounds of every
-/// point the file holds (0 when it holds none).
-fn part_size(ex: &Exchange, mm: f64) -> f64 {
+/// What one representation context declares: millimetres per length
+/// unit, radians per angle unit, and the distance uncertainty it states
+/// (millimetres) — each `None` when the context does not declare it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct ContextUnits {
+    pub(crate) mm: Option<f64>,
+    pub(crate) rad: Option<f64>,
+    pub(crate) uncertainty_mm: Option<f64>,
+}
+
+/// The units and the stated distance uncertainty of the representation
+/// context `#ctx`. A context is usually a complex instance whose
+/// `GLOBAL_UNIT_ASSIGNED_CONTEXT` and `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT`
+/// records each hold only their own attribute (docs/plan/m2-step.md
+/// Facts 26 and 30). Of several length or angle units the first counts,
+/// as in [`units`].
+pub(crate) fn context_units(ex: &Exchange, ctx: u64) -> ContextUnits {
+    let Some(inst) = ex.get(ctx) else {
+        return ContextUnits::default();
+    };
+    let (lengths, angles) = inst
+        .part("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+        .map(|r| listed_units(ex, r))
+        .unwrap_or_default();
+    ContextUnits {
+        mm: lengths.first().copied(),
+        rad: angles.first().copied(),
+        uncertainty_mm: inst
+            .part("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT")
+            .and_then(|r| context_uncertainty(ex, r)),
+    }
+}
+
+/// The diagonal of the bounds of every point the file holds, in the
+/// file's own numbers (0 when it holds none).
+fn point_spread(ex: &Exchange) -> f64 {
     let mut bounds: Option<(DVec3, DVec3)> = None;
     for inst in ex.instances.values() {
         let Some(r) = inst.simple().filter(|r| r.name == "CARTESIAN_POINT") else {
@@ -3188,58 +3248,89 @@ fn part_size(ex: &Exchange, mm: f64) -> f64 {
             }
         }
     }
-    let size = bounds.map_or(0.0, |(lo, hi)| lo.distance(hi) * mm);
+    bounds.map_or(0.0, |(lo, hi)| lo.distance(hi))
+}
+
+/// The size of the part, millimetres, from [`point_spread`] and the
+/// millimetres per file unit.
+fn part_size(spread: f64, mm: f64) -> f64 {
+    let size = spread * mm;
     if size.is_finite() { size } else { 0.0 }
 }
 
 /// How far a boundary point may lie from its B-spline surface, or a
-/// vertex from its B-spline curve or polyline, and still count as on it:
-/// millimetres.
+/// vertex from its B-spline curve or polyline, and still count as on it,
+/// for a stated distance uncertainty and a part size (both millimetres).
 ///
 /// ASSUMPTION (STEP splines, U4 in docs/plan/m2-step.md): OpenStation's
 /// rule, not a standard's — the greatest of [`ON_SPLINE_TOL_MM`], twice
-/// the uncertainty the file states (at most [`MAX_FILE_TOL_MM`]: real
-/// exporter files place boundary points up to their own uncertainty off
-/// the surface) and [`TOL_PER_SIZE`] of the part's size. What lies
-/// farther off is skipped and named, never bent onto the surface.
-fn boundary_tolerance(ex: &Exchange, mm: f64) -> f64 {
-    let stated = stated_uncertainty(ex).map_or(0.0, |u| (2.0 * u).min(MAX_FILE_TOL_MM));
-    ON_SPLINE_TOL_MM
-        .max(stated)
-        .max(TOL_PER_SIZE * part_size(ex, mm))
+/// the stated uncertainty (at most [`MAX_FILE_TOL_MM`]: real exporter
+/// files place boundary points up to their own uncertainty off the
+/// surface) and [`TOL_PER_SIZE`] of the part's size. What lies farther
+/// off is skipped and named, never bent onto the surface.
+fn tolerance_for(uncertainty_mm: Option<f64>, size_mm: f64) -> f64 {
+    let stated = uncertainty_mm.map_or(0.0, |u| (2.0 * u).min(MAX_FILE_TOL_MM));
+    ON_SPLINE_TOL_MM.max(stated).max(TOL_PER_SIZE * size_mm)
 }
 
-/// Read a STEP file's text.
-///
-/// # Errors
-/// [`StepError`] when the file is not Part 21, holds no shells, or no face
-/// is in the supported subset.
-pub fn read(text: &str) -> Result<CadPart, StepError> {
-    let ex = part21::parse(text)?;
-    let mut notes = Vec::new();
-    let (mm, rad) = units(&ex, &mut notes);
-    if has_entity(&ex, "ITEM_DEFINED_TRANSFORMATION") || has_entity(&ex, "MAPPED_ITEM") {
-        notes.push(
-            "the file is an assembly: its parts are shown in their own coordinates \
-             (assembly placements are not applied yet)"
-                .to_owned(),
-        );
+/// [`tolerance_for`] the whole file: the most lenient uncertainty it
+/// states ([`stated_uncertainty`]) and the spread of all its points.
+fn boundary_tolerance(ex: &Exchange, mm: f64) -> f64 {
+    tolerance_for(stated_uncertainty(ex), part_size(point_spread(ex), mm))
+}
+
+/// How one shape's numbers are read: millimetres and radians per file
+/// unit, and the boundary tolerance in millimetres
+/// ([`tolerance_for`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShapeUnits {
+    pub(crate) mm: f64,
+    pub(crate) rad: f64,
+    pub(crate) tol: f64,
+}
+
+/// Why [`read_shape`] made no part.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShapeFailure {
+    /// Every face was skipped: the reasons, deduplicated, and each face
+    /// left out with its reason.
+    NoSupportedFaces {
+        why: Vec<String>,
+        skipped: Vec<String>,
+    },
+    /// The tessellation broke a mesh invariant.
+    Mesh(MeshError),
+}
+
+impl From<ShapeFailure> for StepError {
+    fn from(f: ShapeFailure) -> Self {
+        match f {
+            ShapeFailure::NoSupportedFaces { why, .. } => Self::NoSupportedFaces(why),
+            ShapeFailure::Mesh(m) => Self::Mesh(m),
+        }
     }
-    let faces = shell_faces(&ex);
-    if faces.is_empty() {
-        return Err(StepError::NoShapes);
-    }
+}
+
+/// The faces `faces` (in the order given: ascending ids) read as one part
+/// by a reader of their own — own edge and circle caches, own units and
+/// tolerance — after the `notes` so far.
+pub(crate) fn read_shape(
+    ex: &Exchange,
+    faces: &[u64],
+    units: ShapeUnits,
+    mut notes: Vec<String>,
+) -> Result<CadPart, ShapeFailure> {
     let mut reader = Reader {
-        ex: &ex,
-        mm,
-        rad,
-        tol: boundary_tolerance(&ex, mm),
+        ex,
+        mm: units.mm,
+        rad: units.rad,
+        tol: units.tol,
         edges: HashMap::new(),
         circles: BTreeMap::new(),
         round_spline_edges: 0,
     };
     let mut meshes = Vec::with_capacity(faces.len());
-    for fid in faces {
+    for &fid in faces {
         meshes.push((format!("face #{fid}"), reader.face(fid)));
     }
     match reader.round_spline_edges {
@@ -3250,10 +3341,47 @@ pub fn read(text: &str) -> Result<CadPart, StepError> {
             "{n} round edges are B-spline curves; their centres are not snap points"
         )),
     }
-    assemble(meshes, reader.circles, notes, mm).map_err(|e| match e {
-        AssembleError::NoSupportedFaces(why) => StepError::NoSupportedFaces(why),
-        AssembleError::Mesh(m) => StepError::Mesh(m),
+    // Kept for the assembly reader: a shape whose faces are all left out
+    // drops from the assembly, and its faces stay listed.
+    let skipped: Vec<String> = meshes
+        .iter()
+        .filter_map(|(label, face)| face.as_ref().err().map(|why| format!("{label}: {why}")))
+        .collect();
+    assemble(meshes, reader.circles, notes, units.mm).map_err(|e| match e {
+        AssembleError::NoSupportedFaces(why) => ShapeFailure::NoSupportedFaces { why, skipped },
+        AssembleError::Mesh(m) => ShapeFailure::Mesh(m),
     })
+}
+
+/// The file read without its product structure: every face of every
+/// shell, in the file's own coordinates, with one set of units and one
+/// tolerance for the whole file. The reading of a file that has no
+/// product structure, or whose products reach none of its shells.
+fn read_every_shell(ex: &Exchange) -> Result<CadPart, StepError> {
+    let mut notes = Vec::new();
+    let (mm, rad) = units(ex, &mut notes);
+    let faces = shell_faces(ex);
+    if faces.is_empty() {
+        return Err(StepError::NoShapes);
+    }
+    let units = ShapeUnits {
+        mm,
+        rad,
+        tol: boundary_tolerance(ex, mm),
+    };
+    read_shape(ex, &faces, units, notes).map_err(StepError::from)
+}
+
+/// Read a STEP file's text as one part: every shape the file holds, each
+/// at its assembly placement ([`assembly::read_assembly`], then
+/// [`assembly::CadAssembly::into_part`]). A file with one part reads as
+/// that part in its own coordinates.
+///
+/// # Errors
+/// [`StepError`] when the file is not Part 21, holds no shells, or no face
+/// is in the supported subset.
+pub fn read(text: &str) -> Result<CadPart, StepError> {
+    assembly::read_assembly(text)?.into_part()
 }
 
 /// Why [`assemble`] made no part.

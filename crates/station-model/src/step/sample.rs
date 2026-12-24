@@ -1,11 +1,12 @@
 //! Synthetic STEP parts for tests and the demo, written as AP214 boundary
-//! representations: a rectangular plate with round through-holes, and a
-//! block with a curved (B-spline) top.
+//! representations: a rectangular plate with round through-holes, a
+//! block with a curved (B-spline) top, and assemblies of plates
+//! ([`assembly_step`]).
 //!
 //! Nothing here comes from a user's CAD: dimensions are parameters, and
 //! [`plasma_plate`] is the north-star "PlasmaCut-01" plate (300 × 200 ×
-//! 10 mm, four Ø30 mm holes; docs/north-star.md). [`pillow_step`] is a
-//! shape made up for this project.
+//! 10 mm, four Ø30 mm holes; docs/north-star.md). [`pillow_step`] and the
+//! assemblies are made up for this project.
 //!
 //! No trigonometric function is called anywhere here (a 45° weight is the
 //! constant `FRAC_1_SQRT_2`), so the text written is the same on every
@@ -122,13 +123,47 @@ const RING_KNOTS: ([usize; 5], [f64; 5]) = ([3, 2, 2, 2, 3], [0.0, 0.25, 0.5, 0.
 pub(crate) struct Writer {
     out: String,
     next: u64,
+    /// The product context and the product definition context, once
+    /// written: every product of the file shares them.
+    contexts: Option<(u64, u64)>,
 }
+
+/// What [`Writer::product`] wrote for one product: its definition and the
+/// definition's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Product {
+    pub(crate) pd: u64,
+    pub(crate) pds: u64,
+}
+
+/// A product with its shape: what [`Writer::plate_part`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Component {
+    pub(crate) product: Product,
+    /// Its representation context: its own instance, as every product's
+    /// shape gets one.
+    pub(crate) ctx: u64,
+    /// The placement at its origin, an item of its shape representation.
+    pub(crate) origin: u64,
+    /// Further placements among its shape representation's items.
+    pub(crate) marks: Vec<u64>,
+    /// Its shape representation.
+    pub(crate) rep: u64,
+}
+
+/// A placement as written: location, axis (z) and ref_direction (x).
+type Axes = ([f64; 3], [f64; 3], [f64; 3]);
+
+const X: [f64; 3] = [1.0, 0.0, 0.0];
+const Y: [f64; 3] = [0.0, 1.0, 0.0];
+const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
 impl Writer {
     pub(crate) fn new() -> Self {
         Self {
             out: String::new(),
             next: 0,
+            contexts: None,
         }
     }
 
@@ -154,20 +189,77 @@ impl Writer {
         ))
     }
 
-    /// The product entities common exporters write for a part called
-    /// `name`, and its units. Returns what [`Writer::solid`] needs to tie
-    /// the shape to them: the product's shape definition, the
-    /// representation context and a placement at the origin.
-    fn product(&mut self, name: &str) -> (u64, u64, u64) {
-        let app = self.add("APPLICATION_CONTEXT('automotive design')");
+    /// Millimetre/radian units and their representation context, stating
+    /// the distance uncertainty `uncertainty` (mm).
+    #[cfg(test)]
+    pub(crate) fn mm_context_stating(&mut self, uncertainty: f64) -> u64 {
+        let mm = self.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        let rad = self.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+        let unc = self.add(&format!(
+            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{mm},\
+             'distance_accuracy_value','confusion accuracy')",
+            real(uncertainty)
+        ));
         self.add(&format!(
-            "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,\
-             #{app})"
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))\
+             GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{rad}))\
+             REPRESENTATION_CONTEXT('','3D Context with UNIT and UNCERTAINTY'))"
+        ))
+    }
+
+    /// Inch/radian units and their representation context: the inch as a
+    /// `CONVERSION_BASED_UNIT` of 25.4 mm, as the public exporter files
+    /// in inches write it (docs/plan/m2-step.md, Fact 30), stating a
+    /// distance uncertainty of 0.00001 inch.
+    pub(crate) fn inch_context(&mut self) -> u64 {
+        let mm = self.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        let factor = self.add(&format!(
+            "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#{mm})"
         ));
-        let pc = self.add(&format!("PRODUCT_CONTEXT('',#{app},'mechanical')"));
-        let pdc = self.add(&format!(
-            "PRODUCT_DEFINITION_CONTEXT('part definition',#{app},'design')"
+        let dims = self.add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)");
+        let inch = self.add(&format!(
+            "(CONVERSION_BASED_UNIT('INCH',#{factor})LENGTH_UNIT()NAMED_UNIT(#{dims}))"
         ));
+        let rad = self.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+        let sr = self.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())");
+        let unc = self.add(&format!(
+            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#{inch},\
+             'distance_accuracy_value','confusion accuracy')"
+        ));
+        self.add(&format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))\
+             GLOBAL_UNIT_ASSIGNED_CONTEXT((#{inch},#{rad},#{sr}))\
+             REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))"
+        ))
+    }
+
+    /// The product entities common exporters write for a part called
+    /// `name` (the application contexts only with the file's first
+    /// product).
+    ///
+    /// Attribute orders: `product` id, name, description,
+    /// frame_of_reference; `product_definition_formation` id,
+    /// description, of_product; `product_definition` id, description,
+    /// formation, frame_of_reference; `product_definition_shape` name,
+    /// description, definition (STEP Tools merged AP schema pages, opened
+    /// 2026-12-23; docs/plan/m2-step.md Fact 19).
+    pub(crate) fn product(&mut self, name: &str) -> Product {
+        let (pc, pdc) = match self.contexts {
+            Some(contexts) => contexts,
+            None => {
+                let app = self.add("APPLICATION_CONTEXT('automotive design')");
+                self.add(&format!(
+                    "APPLICATION_PROTOCOL_DEFINITION('international standard',\
+                     'automotive_design',2000,#{app})"
+                ));
+                let pc = self.add(&format!("PRODUCT_CONTEXT('',#{app},'mechanical')"));
+                let pdc = self.add(&format!(
+                    "PRODUCT_DEFINITION_CONTEXT('part definition',#{app},'design')"
+                ));
+                self.contexts = Some((pc, pdc));
+                (pc, pdc)
+            }
+        };
         let product = self.add(&format!("PRODUCT('{name}','{name}','',(#{pc}))"));
         self.add(&format!(
             "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{product}))"
@@ -175,21 +267,157 @@ impl Writer {
         let pdf = self.add(&format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
         let pd = self.add(&format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"));
         let pds = self.add(&format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+        Product { pd, pds }
+    }
+
+    /// A part called `name` and its units: what [`Writer::solid`] needs to
+    /// tie a shape to it — the product's shape definition, its
+    /// representation context and a placement at the origin.
+    fn part(&mut self, name: &str) -> (u64, u64, u64) {
+        let product = self.product(name);
         let ctx = self.mm_context();
-        let origin = self.placement([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-        (pds, ctx, origin)
+        let origin = self.placement([0.0; 3], Z, X);
+        (product.pds, ctx, origin)
     }
 
     /// The `faces` as one closed shell and solid called `name`, in the
-    /// shape representation of the product [`Writer::product`] wrote.
-    fn solid(&mut self, name: &str, faces: &[u64], (pds, ctx, origin): (u64, u64, u64)) {
+    /// shape representation of the part [`Writer::part`] wrote; returns
+    /// the representation.
+    fn solid(&mut self, name: &str, faces: &[u64], (pds, ctx, origin): (u64, u64, u64)) -> u64 {
+        let rep = self.brep(name, faces, ctx, &[origin]);
+        self.sdr(pds, rep);
+        rep
+    }
+
+    /// The `faces` as one closed shell and solid called `name`, in an
+    /// `ADVANCED_BREP_SHAPE_REPRESENTATION` in the context `ctx` whose
+    /// items are `items` and the solid; returns the representation.
+    pub(crate) fn brep(&mut self, name: &str, faces: &[u64], ctx: u64, items: &[u64]) -> u64 {
         let fl: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
         let shell = self.add(&format!("CLOSED_SHELL('',({}))", fl.join(",")));
         let solid = self.add(&format!("MANIFOLD_SOLID_BREP('{name}',#{shell})"));
-        let rep = self.add(&format!(
-            "ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{origin},#{solid}),#{ctx})"
-        ));
-        self.add(&format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"));
+        let mut all = items.to_vec();
+        all.push(solid);
+        self.shape_rep("ADVANCED_BREP_SHAPE_REPRESENTATION", &all, ctx)
+    }
+
+    /// A representation of the type `kind` holding `items` in the context
+    /// `ctx` (`representation`: name, items, context_of_items — Fact 19).
+    pub(crate) fn shape_rep(&mut self, kind: &str, items: &[u64], ctx: u64) -> u64 {
+        let list: Vec<String> = items.iter().map(|i| format!("#{i}")).collect();
+        self.add(&format!("{kind}('',({}),#{ctx})", list.join(",")))
+    }
+
+    /// `rep` as the shape of the product shape definition `pds`
+    /// (`shape_definition_representation`: definition,
+    /// used_representation — Fact 19).
+    pub(crate) fn sdr(&mut self, pds: u64, rep: u64) -> u64 {
+        self.add(&format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"))
+    }
+
+    /// One use of the product definition `child` in the assembly `parent`
+    /// (`next_assembly_usage_occurrence`: id, name, description,
+    /// relating_product_definition, related_product_definition,
+    /// reference_designator — Fact 19; the relating one is the assembly,
+    /// Fact 21).
+    pub(crate) fn nauo(&mut self, id: &str, parent_pd: u64, child_pd: u64) -> u64 {
+        self.add(&format!(
+            "NEXT_ASSEMBLY_USAGE_OCCURRENCE('{id}','{id}','',#{parent_pd},#{child_pd},$)"
+        ))
+    }
+
+    /// The transformation that takes the placement `a1` (in the
+    /// component's representation) onto `a2` (in the assembly's)
+    /// (`item_defined_transformation`: name, description,
+    /// transform_item_1, transform_item_2 — Facts 20, 21).
+    pub(crate) fn idt(&mut self, a1: u64, a2: u64) -> u64 {
+        self.add(&format!("ITEM_DEFINED_TRANSFORMATION('','',#{a1},#{a2})"))
+    }
+
+    /// The component's representation `child_rep` (rep_1) placed in the
+    /// assembly's `parent_rep` (rep_2) by the transformation `idt`, as a
+    /// complex instance whose partial records hold only their own
+    /// attributes (Facts 18, 20, 21).
+    pub(crate) fn rrwt(&mut self, child_rep: u64, parent_rep: u64, idt: u64) -> u64 {
+        self.add(&format!(
+            "(REPRESENTATION_RELATIONSHIP('','',#{child_rep},#{parent_rep})\
+             REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{idt})\
+             SHAPE_REPRESENTATION_RELATIONSHIP())"
+        ))
+    }
+
+    /// Ties the shape relationship `rrwt` to the occurrence `nauo`
+    /// through the occurrence's shape definition (written here)
+    /// (`context_dependent_shape_representation`: representation_relation,
+    /// represented_product_relation — Fact 20).
+    pub(crate) fn cdsr(&mut self, rrwt: u64, nauo: u64) -> u64 {
+        let pds = self.add(&format!("PRODUCT_DEFINITION_SHAPE('','',#{nauo})"));
+        self.add(&format!(
+            "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{rrwt},#{pds})"
+        ))
+    }
+
+    /// The representation `rep` mapped with its placement `origin` onto
+    /// the placement `target` of the representation that will hold the
+    /// returned `MAPPED_ITEM` (`representation_map`: mapping_origin,
+    /// mapped_representation; `mapped_item`: name, mapping_source,
+    /// mapping_target — Facts 20, 23).
+    pub(crate) fn mapped_item(&mut self, rep: u64, origin: u64, target: u64) -> u64 {
+        let map = self.add(&format!("REPRESENTATION_MAP(#{origin},#{rep})"));
+        self.add(&format!("MAPPED_ITEM('',#{map},#{target})"))
+    }
+
+    /// One occurrence `id` of the part `child` in the assembly product
+    /// `parent` whose shape representation is `parent_rep`, placed by a
+    /// representation relationship with transformation from the part's
+    /// placement `source` onto the assembly's placement `target` (ISO/TS
+    /// 10303-1345 F.2.3, Facts 21, 24). Returns the occurrence and the
+    /// relationship.
+    pub(crate) fn place(
+        &mut self,
+        id: &str,
+        (parent, parent_rep): (Product, u64),
+        child: &Component,
+        source: u64,
+        target: u64,
+    ) -> (u64, u64) {
+        let nauo = self.nauo(id, parent.pd, child.product.pd);
+        let idt = self.idt(source, target);
+        let rrwt = self.rrwt(child.rep, parent_rep, idt);
+        self.cdsr(rrwt, nauo);
+        (nauo, rrwt)
+    }
+
+    /// The plate as a part called `name`: product, a context of its own
+    /// (written by `context`), a placement at the origin and the `marks`
+    /// among its shape representation's items, then the plate's faces as
+    /// one solid.
+    pub(crate) fn plate_part(
+        &mut self,
+        name: &str,
+        plate: &Plate,
+        context: fn(&mut Self) -> u64,
+        marks: &[Axes],
+    ) -> Component {
+        let product = self.product(name);
+        let ctx = context(self);
+        let origin = self.placement([0.0; 3], Z, X);
+        let marks: Vec<u64> = marks
+            .iter()
+            .map(|&(o, z, x)| self.placement(o, z, x))
+            .collect();
+        let faces = self.plate_faces(plate);
+        let mut items = vec![origin];
+        items.extend(&marks);
+        let rep = self.brep(name, &faces, ctx, &items);
+        self.sdr(product.pds, rep);
+        Component {
+            product,
+            ctx,
+            origin,
+            marks,
+            rep,
+        }
     }
 
     /// The whole file around the data written so far.
@@ -477,12 +705,24 @@ impl Writer {
 /// The plate as a complete STEP (AP214) file.
 #[must_use]
 pub fn plate_step(plate: &Plate) -> String {
-    let (w, d, t) = (plate.width, plate.depth, plate.thickness);
     let mut s = Writer::new();
-    let product = s.product("plate");
+    s.plate_part("plate", plate, Writer::mm_context, &[]);
+    s.finish()
+}
 
-    // Box corners: 0–3 bottom (z = 0), 4–7 top (z = t), counter-clockwise
-    // seen from +z.
+impl Writer {
+    /// The plate's faces (a closed solid's), written into this file.
+    pub(crate) fn plate_faces(&mut self, plate: &Plate) -> Vec<u64> {
+        faces_of_plate(self, plate)
+    }
+}
+
+/// The plate's faces, written by `s` (see [`Writer::plate_faces`]).
+fn faces_of_plate(s: &mut Writer, plate: &Plate) -> Vec<u64> {
+    let (w, d, t) = (plate.width, plate.depth, plate.thickness);
+
+    // Box corners: 0–3 bottom (z = 0), 4–7 top (z = t),
+    // counter-clockwise seen from +z.
     let corners = [
         [0.0, 0.0, 0.0],
         [w, 0.0, 0.0],
@@ -495,24 +735,9 @@ pub fn plate_step(plate: &Plate) -> String {
     ];
     let v: Vec<(u64, [f64; 3])> = corners.iter().map(|&p| (s.vertex(p), p)).collect();
     let line = |s: &mut Writer, a: usize, b: usize| s.line_edge(v[a], v[b]);
-    let (e01, e12, e23, e30) = (
-        line(&mut s, 0, 1),
-        line(&mut s, 1, 2),
-        line(&mut s, 2, 3),
-        line(&mut s, 3, 0),
-    );
-    let (e45, e56, e67, e74) = (
-        line(&mut s, 4, 5),
-        line(&mut s, 5, 6),
-        line(&mut s, 6, 7),
-        line(&mut s, 7, 4),
-    );
-    let (e04, e15, e26, e37) = (
-        line(&mut s, 0, 4),
-        line(&mut s, 1, 5),
-        line(&mut s, 2, 6),
-        line(&mut s, 3, 7),
-    );
+    let (e01, e12, e23, e30) = (line(s, 0, 1), line(s, 1, 2), line(s, 2, 3), line(s, 3, 0));
+    let (e45, e56, e67, e74) = (line(s, 4, 5), line(s, 5, 6), line(s, 6, 7), line(s, 7, 4));
+    let (e04, e15, e26, e37) = (line(s, 0, 4), line(s, 1, 5), line(s, 2, 6), line(s, 3, 7));
 
     let mut faces = Vec::new();
     let mut top_bounds = vec![{
@@ -535,8 +760,8 @@ pub fn plate_step(plate: &Plate) -> String {
                 s.add(&format!("CIRCLE('',#{p},{})", real(r)))
             }
         };
-        let top_c = rim(&mut s, t);
-        let bot_c = rim(&mut s, 0.0);
+        let top_c = rim(s, t);
+        let bot_c = rim(s, 0.0);
         // The wall: a cylinder, or the same cylinder as a B-spline.
         let cyl = if matches!(plate.style, HoleStyle::SplineSeam | HoleStyle::SplineBand) {
             s.spline_wall([cx, cy], r, (0.0, t))
@@ -642,9 +867,7 @@ pub fn plate_step(plate: &Plate) -> String {
         let b = s.bound(lp, true);
         faces.push(s.face(&[b], plane, true));
     }
-
-    s.solid("plate", &faces, product);
-    s.finish()
+    faces
 }
 
 /// Side of the pillow's square footprint, mm.
@@ -703,7 +926,7 @@ fn even_controls(mults: &[usize], knots: &[f64], side: f64) -> Vec<f64> {
 #[must_use]
 pub fn pillow_step() -> String {
     let mut s = Writer::new();
-    let product = s.product("pillow");
+    let product = s.part("pillow");
     let side = PILLOW_SIDE;
     let (u, v) = (
         (&PILLOW_KNOTS_U.0[..], &PILLOW_KNOTS_U.1[..]),
@@ -816,5 +1039,134 @@ pub fn pillow_step() -> String {
         faces.push(s.face(&[b], plane, true));
     }
     s.solid("pillow", &faces, product);
+    s.finish()
+}
+
+/// How [`assembly_step`] ties its parts into an assembly: the layouts of
+/// ISO/TS 10303-1345 Annex F (docs/plan/m2-step.md, Facts 21-24). Every
+/// placement is written with exact unit directions and whole-number
+/// locations, so the placements a reader derives are exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssemblyLayout {
+    /// "Fixture" holds the north-star plate ("Plate") twice, each
+    /// occurrence placed by a representation relationship with
+    /// transformation tied to its occurrence (F.2.3): the plate's origin
+    /// put at (1000, 0, 0), and at (1000, 500, 0) turned +90° about Z.
+    Placed,
+    /// The same two occurrences placed by mapped items, each mapped item
+    /// alone in a shape representation of its own that is the shape of
+    /// its occurrence (F.2.2).
+    Mapped,
+    /// "Cell" holds the sub-assembly "Pair" (its origin put at
+    /// (0, 1000, 0), turned +90° about Z), which holds the plate twice
+    /// through mapped items among the pair's own items: the plate's origin
+    /// put at (300, 0, 0); and the plate's centre (150, 100, 0) put at
+    /// (0, 0, 100) with the plate's Z along the pair's X and its X along
+    /// the pair's Y.
+    Nested,
+    /// "Fixture", in millimetres, holds "Block", modelled in inches (a
+    /// 4 × 2 × 0.5 inch plate with one hole of 0.5 inch at (1, 1)), the
+    /// block's point (1, 0, 0) inch put at (500, 0, 0) mm.
+    MixedUnits,
+}
+
+/// A synthetic assembly as a complete STEP (AP214) file. Every product's
+/// shape representation has a context instance of its own: a
+/// representation relationship with transformation joins two
+/// representations whose contexts are different instances (Fact 31).
+#[must_use]
+pub fn assembly_step(layout: AssemblyLayout) -> String {
+    let mut s = Writer::new();
+    match layout {
+        AssemblyLayout::Placed | AssemblyLayout::Mapped => {
+            let plate = s.plate_part("Plate", &plasma_plate(), Writer::mm_context, &[]);
+            let fixture = s.product("Fixture");
+            let ctx = s.mm_context();
+            let origin = s.placement([0.0; 3], Z, X);
+            let targets = [
+                s.placement([1000.0, 0.0, 0.0], Z, X),
+                s.placement([1000.0, 500.0, 0.0], Z, Y),
+            ];
+            let rep = s.shape_rep(
+                "SHAPE_REPRESENTATION",
+                &[origin, targets[0], targets[1]],
+                ctx,
+            );
+            s.sdr(fixture.pds, rep);
+            for (k, target) in targets.into_iter().enumerate() {
+                let id = format!("Plate-{}", k + 1);
+                if layout == AssemblyLayout::Placed {
+                    s.place(&id, (fixture, rep), &plate, plate.origin, target);
+                } else {
+                    let nauo = s.nauo(&id, fixture.pd, plate.product.pd);
+                    let item = s.mapped_item(plate.rep, plate.origin, target);
+                    // The mapped item's target is in the fixture's context,
+                    // so its own representation shares that context.
+                    let occurrence = s.shape_rep("SHAPE_REPRESENTATION", &[item], ctx);
+                    let pds = s.add(&format!("PRODUCT_DEFINITION_SHAPE('','',#{nauo})"));
+                    s.sdr(pds, occurrence);
+                }
+            }
+        }
+        AssemblyLayout::Nested => {
+            let plate = s.plate_part(
+                "Plate",
+                &plasma_plate(),
+                Writer::mm_context,
+                &[([150.0, 100.0, 0.0], Z, X)],
+            );
+            let pair = s.product("Pair");
+            let pair_ctx = s.mm_context();
+            let pair_origin = s.placement([0.0; 3], Z, X);
+            let first = s.placement([300.0, 0.0, 0.0], Z, X);
+            let second = s.placement([0.0, 0.0, 100.0], X, Y);
+            let m1 = s.mapped_item(plate.rep, plate.origin, first);
+            let m2 = s.mapped_item(plate.rep, plate.marks[0], second);
+            let pair_rep = s.shape_rep(
+                "SHAPE_REPRESENTATION",
+                &[pair_origin, first, second, m1, m2],
+                pair_ctx,
+            );
+            s.sdr(pair.pds, pair_rep);
+            s.nauo("Plate-1", pair.pd, plate.product.pd);
+            s.nauo("Plate-2", pair.pd, plate.product.pd);
+            let pair_part = Component {
+                product: pair,
+                ctx: pair_ctx,
+                origin: pair_origin,
+                marks: vec![first, second],
+                rep: pair_rep,
+            };
+            let cell = s.product("Cell");
+            let cell_ctx = s.mm_context();
+            let cell_origin = s.placement([0.0; 3], Z, X);
+            let at = s.placement([0.0, 1000.0, 0.0], Z, Y);
+            let cell_rep = s.shape_rep("SHAPE_REPRESENTATION", &[cell_origin, at], cell_ctx);
+            s.sdr(cell.pds, cell_rep);
+            s.place("Pair-1", (cell, cell_rep), &pair_part, pair_origin, at);
+        }
+        AssemblyLayout::MixedUnits => {
+            let block_plate = Plate {
+                width: 4.0,
+                depth: 2.0,
+                thickness: 0.5,
+                holes: vec![(1.0, 1.0, 0.5)],
+                style: HoleStyle::Seam,
+            };
+            let block = s.plate_part(
+                "Block",
+                &block_plate,
+                Writer::inch_context,
+                &[([1.0, 0.0, 0.0], Z, X)],
+            );
+            let fixture = s.product("Fixture");
+            let ctx = s.mm_context();
+            let origin = s.placement([0.0; 3], Z, X);
+            let target = s.placement([500.0, 0.0, 0.0], Z, X);
+            let rep = s.shape_rep("SHAPE_REPRESENTATION", &[origin, target], ctx);
+            s.sdr(fixture.pds, rep);
+            s.place("Block-1", (fixture, rep), &block, block.marks[0], target);
+        }
+    }
     s.finish()
 }
