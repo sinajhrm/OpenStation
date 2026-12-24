@@ -15,9 +15,12 @@ serde_json = "1"
 # proxies that sign in, company root certificates) and secrets in Windows
 # Credential Manager - the same windows-sys the app already uses (ADR-012),
 # no new crate. Win32_Security_Cryptography is for BCryptGenRandom alone:
-# the random bytes of a sign-in (oauth/random.rs).
+# the random bytes of a sign-in (oauth/random.rs). Win32_UI_Shell,
+# Win32_UI_WindowsAndMessaging and Win32_System_Com are for ShellExecuteW
+# (with SW_SHOWNORMAL) and CoInitializeEx alone: opening the sign-in page in
+# the user's browser (oauth/browser.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Credentials", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true

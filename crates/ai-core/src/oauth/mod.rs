@@ -10,19 +10,35 @@
 //! - [`request`]: the one place a sign-in request is built;
 //! - [`token`]: what a token endpoint answers (RFC 6749 §5);
 //! - [`jwt`]: the claims of an identity token and their checks (OpenID
-//!   Connect Core §3.1.3.7).
+//!   Connect Core §3.1.3.7);
+//! - [`discovery`]: a server's published settings (OpenID Connect
+//!   Discovery, RFC 8414);
+//! - [`loopback`]: the address on this computer the browser comes back to;
+//! - [`browser`]: opening the sign-in page in the user's browser;
+//! - [`flow`]: the browser sign-in (authorization code with PKCE);
+//! - [`mock`]: a sign-in server, a plain transport and a browser stand-in
+//!   on this computer, for tests and verification scenes.
 //!
-//! The flows themselves (the browser with a loopback address, a device
-//! code, renewing, signing out) and keeping the tokens come with the next
-//! packages. Nothing here holds interface text for the window: errors are
-//! plain English sentences, like every other error of this crate.
+//! The device-code flow, renewing, signing out and keeping the tokens come
+//! with the next packages. Nothing here holds interface text for the
+//! window: errors are plain English sentences, like every other error of
+//! this crate, and the pages the browser is shown are given by the caller.
 
+pub mod browser;
+pub mod discovery;
+pub mod flow;
+mod http1;
 pub mod jwt;
+pub mod loopback;
+pub mod mock;
 pub mod pkce;
 pub mod random;
 pub mod request;
 pub mod token;
 
+pub use browser::{Opener, SystemBrowser};
+pub use flow::{BrowserOpts, Ctx, Record, SignedIn, Step, sign_in_browser};
+pub use loopback::{Expect, Loopback, Pages};
 pub use pkce::Pkce;
 pub use token::TokenSet;
 
@@ -185,6 +201,10 @@ pub enum OAuthError {
         /// The provider's id.
         provider: String,
     },
+    /// This computer could not do its part of a sign-in (no random bytes,
+    /// no port for the browser's answer, a provider whose sign-in is not
+    /// built); holds why.
+    Local(String),
 }
 
 /// One sentence of a server's words, short enough for a sentence of
@@ -351,6 +371,11 @@ impl std::fmt::Display for OAuthError {
                 "The sign-in to {provider} has ended and could not be renewed: sign in again \
                  (Preferences, AI providers, Sign in, or ai.provider.signin id={provider})."
             ),
+            Self::Local(detail) => write!(
+                f,
+                "The sign-in could not be started on this computer: {}.",
+                tail(detail, "it failed")
+            ),
         }
     }
 }
@@ -392,6 +417,7 @@ impl std::fmt::Debug for OAuthError {
                 .debug_struct("RefreshEnded")
                 .field("provider", provider)
                 .finish(),
+            Self::Local(detail) => f.debug_tuple("Local").field(detail).finish(),
         }
     }
 }
@@ -480,7 +506,8 @@ impl OAuthError {
             | Self::IdToken(_)
             | Self::NotSignedIn(_)
             | Self::Store(_)
-            | Self::RefreshEnded { .. } => self.to_string(),
+            | Self::RefreshEnded { .. }
+            | Self::Local(_) => self.to_string(),
         }
     }
 }
@@ -519,6 +546,7 @@ mod tests {
             OAuthError::RefreshEnded {
                 provider: "work".to_owned(),
             },
+            OAuthError::Local("no port could be opened".to_owned()),
         ]
     }
 
@@ -543,6 +571,7 @@ mod tests {
             OAuthError::NotSignedIn(_) => 13,
             OAuthError::Store(_) => 14,
             OAuthError::RefreshEnded { .. } => 15,
+            OAuthError::Local(_) => 16,
         }
     }
 
@@ -563,7 +592,7 @@ mod tests {
     fn oauth_error_display_is_one_sentence_per_variant() {
         let all = every_variant();
         let numbers: Vec<usize> = all.iter().map(number).collect();
-        assert_eq!(numbers, (0..16).collect::<Vec<_>>(), "a variant is missing");
+        assert_eq!(numbers, (0..17).collect::<Vec<_>>(), "a variant is missing");
         let texts: Vec<String> = all.iter().map(ToString::to_string).collect();
         for (e, text) in all.iter().zip(&texts) {
             assert!(is_one_sentence(text), "{e:?}: {text}");
@@ -598,6 +627,10 @@ mod tests {
             "Not signed in to work: Preferences, AI providers, Sign in."
         );
         assert!(texts[15].contains("ai.provider.signin id=work"));
+        assert_eq!(
+            texts[16],
+            "The sign-in could not be started on this computer: no port could be opened."
+        );
         // The address of a browser that did not open stays out of the
         // sentence and its hint out of the debug text.
         assert!(!texts[2].contains("http"));
@@ -628,6 +661,7 @@ mod tests {
             OAuthError::IdToken(String::new()),
             OAuthError::NotSignedIn(String::new()),
             OAuthError::Store(String::new()),
+            OAuthError::Local(String::new()),
         ] {
             let text = e.to_string();
             assert!(is_one_sentence(&text), "{text}");
@@ -699,6 +733,7 @@ mod tests {
                 OAuthError::IdToken(words.to_owned()),
                 OAuthError::NotSignedIn(words.to_owned()),
                 OAuthError::Store(words.to_owned()),
+                OAuthError::Local(words.to_owned()),
             ] {
                 let text = e.to_string();
                 assert!(is_one_sentence(&text), "{words:?}: {text}");
@@ -832,6 +867,7 @@ mod tests {
                     | OAuthError::NotSignedIn(_)
                     | OAuthError::Store(_)
                     | OAuthError::RefreshEnded { .. }
+                    | OAuthError::Local(_)
             );
             assert_eq!(
                 e.what_to_do("work", &entra()) == e.to_string(),

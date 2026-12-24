@@ -1,0 +1,963 @@
+//! A sign-in server, a plain-HTTP transport and a browser stand-in, all on
+//! this computer, for the tests and the verification scenes. Always
+//! compiled (the release program's verification scene uses them), std
+//! only, listening on `127.0.0.1` alone, and started only by a test or a
+//! scene that runs with settings kept in memory.
+//!
+//! - [`MockAuth`]: an authorization server with the routes the flows need
+//!   so far: the published settings at both well-known addresses (OpenID
+//!   Connect Discovery §4 and RFC 8414 §3), `GET /authorize` and the
+//!   `authorization_code` grant on `POST /token`. It checks what a real
+//!   server checks (RFC 7636 §4.6: `BASE64URL-ENCODE(SHA256(ASCII(
+//!   code_verifier))) == code_challenge`; RFC 6749 §4.1.3: the same
+//!   `redirect_uri`; RFC 8252 §8.5: no client secret from a native app)
+//!   and can be told to misbehave ([`MockFail`]).
+//! - [`PlainHttp`]: a [`Transport`] for `http://` on this computer, so the
+//!   flows run without WinHTTP or curl.
+//! - [`MockBrowser`]: an [`Opener`] that does what a browser does with the
+//!   sign-in page, without one: it asks for the page, follows the redirect
+//!   to the loopback address, and records what it saw.
+//!
+//! The identity tokens it issues are unsigned (`alg` none) and its tokens
+//! are random text: nothing here is a real credential.
+
+use super::browser::{Opener, check_url};
+use super::discovery::on_this_computer;
+use super::http1;
+use super::random;
+use crate::crypto::{b64url_encode, sha256};
+use crate::http::{self, HttpError, HttpHead, Transport, Url};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How the mock sign-in server behaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockConfig {
+    /// The client id it accepts (besides [`MockConfig::issued_client_id`]).
+    pub client_id: String,
+    /// A client id it hands out, as a server with dynamic registration does
+    /// (Sign in with ChatGPT): when set, its answer to the browser carries
+    /// it as `client_id`, and `/authorize` and `/token` accept it as well
+    /// as [`MockConfig::client_id`].
+    pub issued_client_id: Option<String>,
+    /// A path after the server's address that makes up its issuer
+    /// (`/realm`), or empty.
+    pub issuer_path: String,
+    /// The lifetime of an access token (`expires_in`, seconds).
+    pub access_ttl: u64,
+    /// It names itself (`iss`) in its answer to the browser and says so in
+    /// its settings (RFC 9207).
+    pub iss_param: bool,
+    /// Its settings are at the OpenID Connect address; when not, that
+    /// address answers 404 and only the RFC 8414 one answers.
+    pub oidc_discovery: bool,
+    /// Its settings list the PKCE methods (`code_challenge_methods_supported`).
+    pub list_pkce_methods: bool,
+    /// Its token answers carry `scope`.
+    pub scope_in_response: bool,
+    /// The account's email in the identity token.
+    pub account: String,
+    /// How it misbehaves, if it does.
+    pub fail: Option<MockFail>,
+}
+
+impl Default for MockConfig {
+    fn default() -> Self {
+        Self {
+            client_id: "openstation-test".to_owned(),
+            issued_client_id: None,
+            issuer_path: String::new(),
+            access_ttl: 3600,
+            iss_param: false,
+            oidc_discovery: true,
+            list_pkce_methods: true,
+            scope_in_response: false,
+            account: "test@example.invalid".to_owned(),
+            fail: None,
+        }
+    }
+}
+
+/// One way for the mock server to misbehave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockFail {
+    /// The user refuses on the sign-in page (`error=access_denied`).
+    DenyConsent,
+    /// The answer to the browser carries another `state`.
+    WrongState,
+    /// The answer to the browser names another issuer (`iss`).
+    WrongIss,
+    /// The answer to the browser leaves `iss` out, even when its settings
+    /// say it is sent.
+    DropIss,
+    /// The answer to the browser leaves `client_id` out, even when a client
+    /// id is issued.
+    DropClientId,
+    /// The answer to the browser carries a client id other than the issued
+    /// one ([`OTHER_CLIENT_ID`]), whether one is issued or not.
+    OtherClientId,
+    /// The code exchange answers `invalid_grant`.
+    InvalidGrantExchange,
+    /// The token endpoint answers 500.
+    Server500,
+    /// Its settings name another issuer.
+    IssuerMismatch,
+    /// Its settings list only the `plain` PKCE method.
+    NoS256,
+    /// The sign-in page waits this long before it sends the browser back.
+    SlowCallback(Duration),
+}
+
+/// The client id the answer to the browser carries with
+/// [`MockFail::OtherClientId`]; `/token` does not accept it.
+pub const OTHER_CLIENT_ID: &str = "mock-other-client";
+
+/// A request the mock server received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    /// `GET`, `POST` ...
+    pub method: String,
+    /// The path, without the query.
+    pub path: String,
+    /// The query's names and values.
+    pub query: Vec<(String, String)>,
+    /// The names and values of a form body.
+    pub form: Vec<(String, String)>,
+    /// The headers, as sent.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Seen {
+    /// The first value of `name` in the query or the form.
+    #[must_use]
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .chain(&self.form)
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A code handed out by `/authorize`, waiting for its exchange.
+#[derive(Debug)]
+struct Grant {
+    challenge: String,
+    redirect_uri: String,
+    client_id: String,
+    nonce: Option<String>,
+    resource: Option<String>,
+    scope: String,
+    used: bool,
+}
+
+/// What the server thread and the test share.
+#[derive(Debug)]
+struct Shared {
+    config: MockConfig,
+    base: String,
+    seen: Mutex<Vec<Seen>>,
+    grants: Mutex<HashMap<String, Grant>>,
+    stop: AtomicBool,
+}
+
+/// A running mock sign-in server. Dropping it stops the server.
+#[derive(Debug)]
+pub struct MockAuth {
+    /// The server's address: `http://127.0.0.1:<port>`.
+    pub base: String,
+    shared: Arc<Shared>,
+    addr: SocketAddr,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// A lock that a panicked holder left behind is still usable here: the
+/// data are a test's records.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Now, in unix seconds.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl MockAuth {
+    /// Start a server with `config` on a free port of `127.0.0.1`.
+    ///
+    /// # Errors
+    /// No port could be opened.
+    pub fn start(config: MockConfig) -> Result<Self, String> {
+        // netguard: Mock (Reach::Listen { port: 0 }; allowed only while the
+        // policy's mock flag is set).
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("the mock sign-in server could not open a port ({e})"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("the mock sign-in server's port is unknown ({e})"))?;
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let shared = Arc::new(Shared {
+            config,
+            base: base.clone(),
+            seen: Mutex::new(Vec::new()),
+            grants: Mutex::new(HashMap::new()),
+            stop: AtomicBool::new(false),
+        });
+        let server = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("mock-auth".to_owned())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    if server.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(stream) = stream {
+                        server.serve(stream);
+                    }
+                }
+            })
+            .map_err(|e| format!("the mock sign-in server could not start ({e})"))?;
+        Ok(Self {
+            base,
+            shared,
+            addr,
+            thread: Some(thread),
+        })
+    }
+
+    /// The issuer: the address and the configured path.
+    #[must_use]
+    pub fn issuer(&self) -> String {
+        self.shared.issuer()
+    }
+
+    /// Every request received so far, in order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<Seen> {
+        lock(&self.shared.seen).clone()
+    }
+}
+
+impl Drop for MockAuth {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        // Wake the blocked accept.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Shared {
+    fn issuer(&self) -> String {
+        format!("{}{}", self.base, self.config.issuer_path)
+    }
+
+    fn fails(&self, f: MockFail) -> bool {
+        self.config.fail == Some(f)
+    }
+
+    /// `id` is the configured client id or the issued one.
+    fn knows_client(&self, id: &str) -> bool {
+        id == self.config.client_id || self.config.issued_client_id.as_deref() == Some(id)
+    }
+
+    /// Answer one connection.
+    fn serve(&self, mut stream: TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let stop = || self.stop.load(Ordering::Relaxed);
+        let Ok((head, rest)) =
+            http1::read_head(&mut stream, 64 * 1024, Duration::from_secs(5), &stop)
+        else {
+            return;
+        };
+        let Some((method, target)) = head.request_line() else {
+            return;
+        };
+        let len = head.content_length().ok().flatten().unwrap_or(0);
+        if len > http::FETCH_LIMIT {
+            return;
+        }
+        let Ok(body) = http1::read_body(&mut stream, rest, len, Duration::from_secs(5), &stop)
+        else {
+            return;
+        };
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let is_form = head
+            .header("Content-Type")
+            .is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"));
+        let seen = Seen {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: http::parse_query(query),
+            form: if is_form {
+                http::parse_query(&String::from_utf8_lossy(&body))
+            } else {
+                Vec::new()
+            },
+            headers: head.headers.clone(),
+        };
+        lock(&self.seen).push(seen.clone());
+        let reply = self.route(&seen);
+        let _ = stream.write_all(&reply);
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
+
+    fn route(&self, r: &Seen) -> Vec<u8> {
+        let ip = &self.config.issuer_path;
+        let oidc = format!("{ip}/.well-known/openid-configuration");
+        let rfc8414 = format!("/.well-known/oauth-authorization-server{ip}");
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", p) if p == oidc && self.config.oidc_discovery => {
+                json_reply(200, &self.settings())
+            }
+            ("GET", p) if p == rfc8414 => json_reply(200, &self.settings()),
+            ("GET", "/authorize") => self.authorize(r),
+            ("POST", "/token") => self.token(r),
+            _ => http1::response(404, &[("Content-Type", "text/plain")], b"not found"),
+        }
+    }
+
+    /// The published settings.
+    fn settings(&self) -> Value {
+        let issuer = if self.fails(MockFail::IssuerMismatch) {
+            format!("{}/someone-else", self.issuer())
+        } else {
+            self.issuer()
+        };
+        let mut doc = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{}/authorize", self.base),
+            "token_endpoint": format!("{}/token", self.base),
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "authorization_response_iss_parameter_supported": self.config.iss_param,
+        });
+        if self.config.list_pkce_methods {
+            let methods = if self.fails(MockFail::NoS256) {
+                json!(["plain"])
+            } else {
+                json!(["S256"])
+            };
+            doc["code_challenge_methods_supported"] = methods;
+        }
+        doc
+    }
+
+    /// `GET /authorize`: check the request, hand out a code, send the
+    /// browser back.
+    fn authorize(&self, r: &Seen) -> Vec<u8> {
+        let refuse =
+            |why: &str| http1::response(400, &[("Content-Type", "text/plain")], why.as_bytes());
+        let p = |name| r.param(name).unwrap_or_default();
+        if p("response_type") != "code" {
+            return refuse("response_type must be code");
+        }
+        if !self.knows_client(p("client_id")) {
+            return refuse("unknown client_id");
+        }
+        let redirect_uri = p("redirect_uri");
+        if !Url::parse(redirect_uri).is_ok_and(|u| !u.secure && on_this_computer(&u)) {
+            return refuse("redirect_uri must be a loopback http:// address");
+        }
+        if p("code_challenge_method") != "S256" || p("code_challenge").is_empty() {
+            return refuse("PKCE with S256 is required");
+        }
+        if p("state").is_empty() {
+            return refuse("state is required");
+        }
+        if let Some(MockFail::SlowCallback(wait)) = self.config.fail {
+            let started = Instant::now();
+            while started.elapsed() < wait && !self.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let code = format!("mock-code-{}", random::token(18).unwrap_or_default());
+        lock(&self.grants).insert(
+            code.clone(),
+            Grant {
+                challenge: p("code_challenge").to_owned(),
+                redirect_uri: redirect_uri.to_owned(),
+                client_id: p("client_id").to_owned(),
+                nonce: r.param("nonce").map(str::to_owned),
+                resource: r.param("resource").map(str::to_owned),
+                scope: p("scope").to_owned(),
+                used: false,
+            },
+        );
+        let state = if self.fails(MockFail::WrongState) {
+            "not-the-state-of-this-sign-in"
+        } else {
+            p("state")
+        };
+        let issuer = self.issuer();
+        let mut back: Vec<(&str, &str)> = if self.fails(MockFail::DenyConsent) {
+            vec![
+                ("error", "access_denied"),
+                ("error_description", "The user declined"),
+                ("state", state),
+            ]
+        } else {
+            vec![("code", &code), ("state", state)]
+        };
+        // A code comes with the issued client id; a refusal without one.
+        if self.fails(MockFail::OtherClientId) {
+            back.push(("client_id", OTHER_CLIENT_ID));
+        } else if let Some(issued) = &self.config.issued_client_id
+            && !self.fails(MockFail::DropClientId)
+            && !self.fails(MockFail::DenyConsent)
+        {
+            back.push(("client_id", issued));
+        }
+        if self.fails(MockFail::WrongIss) {
+            back.push(("iss", "https://evil.example.invalid"));
+        } else if self.config.iss_param && !self.fails(MockFail::DropIss) {
+            back.push(("iss", &issuer));
+        }
+        let joiner = if redirect_uri.contains('?') { '&' } else { '?' };
+        let location = format!("{redirect_uri}{joiner}{}", http::form_urlencode(&back));
+        http1::response(302, &[("Location", &location)], b"")
+    }
+
+    /// `POST /token`.
+    fn token(&self, r: &Seen) -> Vec<u8> {
+        let error = |status, code: &str, description: &str| {
+            json_reply(
+                status,
+                &json!({"error": code, "error_description": description}),
+            )
+        };
+        if self.fails(MockFail::Server500) {
+            return error(500, "server_error", "The mock server fails on purpose");
+        }
+        match r.param("grant_type") {
+            Some("authorization_code") => {}
+            _ => {
+                return error(
+                    400,
+                    "unsupported_grant_type",
+                    "Only authorization_code is served",
+                );
+            }
+        }
+        if r.param("client_secret").is_some() {
+            return error(401, "invalid_client", "A native app sends no client secret");
+        }
+        if self.fails(MockFail::InvalidGrantExchange) {
+            return error(400, "invalid_grant", "The code is no longer valid");
+        }
+        let p = |name| r.param(name).unwrap_or_default();
+        let mut grants = lock(&self.grants);
+        let Some(grant) = grants.get_mut(p("code")) else {
+            return error(400, "invalid_grant", "Unknown code");
+        };
+        if grant.used {
+            return error(400, "invalid_grant", "The code was used before");
+        }
+        grant.used = true;
+        if p("redirect_uri") != grant.redirect_uri {
+            return error(400, "invalid_grant", "redirect_uri does not match");
+        }
+        // The client the code was asked for, or the client id issued with
+        // it.
+        let client_id = p("client_id");
+        if client_id != grant.client_id
+            && self.config.issued_client_id.as_deref() != Some(client_id)
+        {
+            return error(
+                400,
+                "invalid_grant",
+                "The code was issued to another client",
+            );
+        }
+        if b64url_encode(&sha256(p("code_verifier").as_bytes())) != grant.challenge {
+            return error(400, "invalid_grant", "code_verifier does not match");
+        }
+        if r.param("resource") != grant.resource.as_deref() {
+            // RFC 8707 §2: "invalid_target  The requested resource is
+            // invalid, missing, unknown, or malformed."
+            return error(400, "invalid_target", "resource does not match");
+        }
+        let now = unix_now();
+        let mut answer = json!({
+            "access_token": format!("mock-at-{}", random::token(24).unwrap_or_default()),
+            "token_type": "Bearer",
+            "expires_in": self.config.access_ttl,
+            "refresh_token": format!("mock-rt-{}", random::token(24).unwrap_or_default()),
+        });
+        if grant.scope.split(' ').any(|s| s == "openid") {
+            let mut claims = json!({
+                "iss": self.issuer(),
+                "sub": "mock-user-1",
+                "aud": client_id,
+                "iat": now,
+                "exp": now + self.config.access_ttl,
+                "email": self.config.account,
+            });
+            if let Some(nonce) = &grant.nonce {
+                claims["nonce"] = json!(nonce);
+            }
+            answer["id_token"] = json!(unsigned_jwt(&claims));
+        }
+        if self.config.scope_in_response {
+            answer["scope"] = json!(grant.scope);
+        }
+        json_reply(200, &answer)
+    }
+}
+
+/// An unsigned JWT (`alg` none, an empty signature) with these claims.
+fn unsigned_jwt(claims: &Value) -> String {
+    format!(
+        "{}.{}.",
+        b64url_encode(br#"{"alg":"none","typ":"JWT"}"#),
+        b64url_encode(claims.to_string().as_bytes())
+    )
+}
+
+/// A JSON answer that must not be cached.
+fn json_reply(status: u16, body: &Value) -> Vec<u8> {
+    http1::response(
+        status,
+        &[
+            ("Content-Type", "application/json"),
+            ("Cache-Control", "no-store"),
+        ],
+        body.to_string().as_bytes(),
+    )
+}
+
+/// Connect to the host of `url` on this computer: the one place this file
+/// opens a connection. It is reached from [`PlainHttp::send`] (the guarded
+/// site, which has the request's purpose) and from [`MockBrowser`]'s
+/// visits (a browser's own connections, which the network guard does not
+/// check one by one: the real browser is guarded where it is started,
+/// [`SystemBrowser::open`](super::browser::SystemBrowser)).
+fn connect(url: &Url) -> Result<TcpStream, HttpError> {
+    let addrs = (url.host.as_str(), url.port)
+        .to_socket_addrs()
+        .map_err(|e| HttpError::Io(format!("cannot find {} ({e})", url.host)))?;
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(HttpError::Io(match last {
+        Some(e) => format!("cannot reach {}:{} ({e})", url.host, url.port),
+        None => format!("cannot find {}", url.host),
+    }))
+}
+
+/// How long an answer may stay silent before [`PlainHttp`] gives up.
+const SILENCE: Duration = Duration::from_secs(30);
+
+/// One request over plain HTTP/1.1 on this computer, the answer's body
+/// streamed to `sink`.
+fn exchange(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    sink: &mut dyn FnMut(&[u8]) -> bool,
+    cancel: &AtomicBool,
+) -> Result<HttpHead, HttpError> {
+    let u = Url::parse(url)?;
+    if u.secure {
+        return Err(HttpError::Unsupported(
+            "the plain transport speaks http:// only".to_owned(),
+        ));
+    }
+    if !on_this_computer(&u) {
+        return Err(HttpError::Unsupported(
+            "the plain transport talks to this computer only".to_owned(),
+        ));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HttpError::Cancelled);
+    }
+    let mut stream = connect(&u)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let host = if u.host.contains(':') {
+        format!("[{}]:{}", u.host, u.port)
+    } else {
+        format!("{}:{}", u.host, u.port)
+    };
+    let mut head = format!("{method} {} HTTP/1.1\r\nHost: {host}\r\n", u.path);
+    for (k, v) in headers {
+        if ["host", "content-length", "connection"]
+            .iter()
+            .any(|own| k.eq_ignore_ascii_case(own))
+        {
+            continue;
+        }
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    let io = |e: std::io::Error| HttpError::Io(format!("cannot send to {} ({e})", u.host));
+    stream.write_all(head.as_bytes()).map_err(io)?;
+    stream.write_all(body).map_err(io)?;
+    stream.flush().map_err(io)?;
+
+    let stopped = || cancel.load(Ordering::Relaxed);
+    let (answer, rest) =
+        http1::read_head(&mut stream, 64 * 1024, SILENCE, &stopped).map_err(|e| {
+            if http1::is_stopped(&e) {
+                HttpError::Cancelled
+            } else {
+                HttpError::Io(format!("no answer from {} ({e})", u.host))
+            }
+        })?;
+    let status = answer
+        .status()
+        .ok_or_else(|| HttpError::Io(format!("the answer from {} has no status line", u.host)))?;
+    if answer
+        .header("Transfer-Encoding")
+        .is_some_and(|t| t.to_ascii_lowercase().contains("chunked"))
+    {
+        return Err(HttpError::Unsupported(
+            "the plain transport reads no chunked answers".to_owned(),
+        ));
+    }
+    let length = answer
+        .content_length()
+        .map_err(|e| HttpError::Io(format!("the answer from {}: {e}", u.host)))?;
+    let mut got = 0usize;
+    let mut deliver = |bytes: &[u8], got: &mut usize| -> Result<bool, HttpError> {
+        let take = match length {
+            Some(n) => bytes.len().min(n.saturating_sub(*got)),
+            None => bytes.len(),
+        };
+        *got += take;
+        if take > 0 && !sink(&bytes[..take]) {
+            return Err(HttpError::Cancelled);
+        }
+        Ok(length.is_some_and(|n| *got >= n))
+    };
+    let mut done = length == Some(0) || deliver(&rest, &mut got)?;
+    let mut chunk = [0u8; 16 * 1024];
+    let mut quiet_since = Instant::now();
+    while !done {
+        if stopped() {
+            return Err(HttpError::Cancelled);
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if length.is_some() {
+                    return Err(HttpError::Io(format!(
+                        "the answer from {} stopped early",
+                        u.host
+                    )));
+                }
+                done = true;
+            }
+            Ok(n) => {
+                quiet_since = Instant::now();
+                done = deliver(&chunk[..n], &mut got)?;
+            }
+            Err(e) if http1::is_retry(e.kind()) => {
+                if quiet_since.elapsed() > SILENCE {
+                    return Err(HttpError::Io(format!(
+                        "the answer from {} went silent",
+                        u.host
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(HttpError::Io(format!(
+                    "reading from {} failed ({e})",
+                    u.host
+                )));
+            }
+        }
+    }
+    Ok(HttpHead {
+        status,
+        headers: answer.headers,
+    })
+}
+
+/// A transport for `http://` addresses on this computer: plain HTTP/1.1,
+/// one connection per request, the body read by `Content-Length` or to the
+/// end of the connection. Refuses `https://` and other computers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlainHttp;
+
+impl Transport for PlainHttp {
+    // netguard: <request purpose> (Reach::Connect { host, port } of
+    // `req.url`; the network guard checks the purpose `req` carries here,
+    // before the connection, as the real transports do).
+    fn send(
+        &self,
+        req: &crate::http::HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        cancel: &AtomicBool,
+    ) -> Result<HttpHead, HttpError> {
+        exchange(&req.method, &req.url, &req.headers, &req.body, sink, cancel)
+    }
+}
+
+/// One page the browser stand-in asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Visit {
+    /// The address asked for.
+    pub url: String,
+    /// The answer's status (0 when there was none).
+    pub status: u16,
+    /// The answer's body as text, or the error when there was no answer.
+    pub body: String,
+}
+
+/// What the browser stand-in's threads share.
+#[derive(Debug, Default)]
+struct Visits {
+    pages: Mutex<Vec<Visit>>,
+    running: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// A stand-in for the browser: it asks for the sign-in page, follows the
+/// redirects (to the loopback address in the end) and records each page.
+/// Each `open` runs on a thread of its own and returns at once, as a real
+/// browser does, so the sign-in can listen meanwhile.
+#[derive(Debug, Clone, Default)]
+pub struct MockBrowser {
+    first: Vec<String>,
+    refuse: bool,
+    shared: Arc<Visits>,
+}
+
+/// The most redirects followed for one page.
+const MOST_REDIRECTS: usize = 5;
+
+impl MockBrowser {
+    /// A browser that follows every redirect.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Before it follows a redirect, it also asks the redirect's host for
+    /// `path` (a browser asks for `/favicon.ico`).
+    #[must_use]
+    pub fn fetching_first(mut self, path: &str) -> Self {
+        self.first.push(path.to_owned());
+        self
+    }
+
+    /// A browser that cannot be opened: `open` fails.
+    #[must_use]
+    pub fn refusing() -> Self {
+        Self {
+            refuse: true,
+            ..Self::default()
+        }
+    }
+
+    /// Every page asked for so far, in order.
+    #[must_use]
+    pub fn visits(&self) -> Vec<Visit> {
+        lock(&self.shared.pages).clone()
+    }
+
+    /// Wait until every `open` so far has finished its pages.
+    pub fn wait_idle(&self) {
+        let running: Vec<JoinHandle<()>> = lock(&self.shared.running).drain(..).collect();
+        for t in running {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Ask for one page; give its status, its `Location` and the visit.
+fn visit(url: &str) -> (u16, Option<String>, Visit) {
+    let mut body = Vec::new();
+    let result = exchange(
+        "GET",
+        url,
+        &[],
+        &[],
+        &mut |chunk| {
+            body.extend_from_slice(chunk);
+            true
+        },
+        &AtomicBool::new(false),
+    );
+    match result {
+        Ok(head) => {
+            let location = head
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Location"))
+                .map(|(_, v)| v.clone());
+            let v = Visit {
+                url: url.to_owned(),
+                status: head.status,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            };
+            (head.status, location, v)
+        }
+        Err(e) => (
+            0,
+            None,
+            Visit {
+                url: url.to_owned(),
+                status: 0,
+                body: e.to_string(),
+            },
+        ),
+    }
+}
+
+/// `scheme://authority` of an address.
+fn origin(url: &str) -> Option<&str> {
+    let start = url.find("://")? + 3;
+    let end = url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| start + i);
+    Some(&url[..end])
+}
+
+impl Opener for MockBrowser {
+    fn open(&self, url: &str) -> Result<(), String> {
+        if self.refuse {
+            return Err("the stand-in browser does not open".to_owned());
+        }
+        check_url(url)?;
+        let first = self.first.clone();
+        let shared = Arc::clone(&self.shared);
+        let start = url.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("mock-browser".to_owned())
+            .spawn(move || {
+                let mut next = start;
+                for _ in 0..=MOST_REDIRECTS {
+                    let (status, location, page) = visit(&next);
+                    lock(&shared.pages).push(page);
+                    let Some(location) = location.filter(|_| (300..400).contains(&status)) else {
+                        break;
+                    };
+                    if let Some(o) = origin(&location) {
+                        for path in &first {
+                            let (_, _, page) = visit(&format!("{o}{path}"));
+                            lock(&shared.pages).push(page);
+                        }
+                    }
+                    next = location;
+                }
+            });
+        let t = spawned.map_err(|e| format!("the stand-in browser could not start ({e})"))?;
+        lock(&self.shared.running).push(t);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_refuses_https_and_other_computers() {
+        let idle = AtomicBool::new(false);
+        for (url, want) in [
+            (
+                "https://127.0.0.1:1/x",
+                "the plain transport speaks http:// only",
+            ),
+            (
+                "http://example.com/x",
+                "the plain transport talks to this computer only",
+            ),
+            (
+                "http://127.evil.example/x",
+                "the plain transport talks to this computer only",
+            ),
+        ] {
+            assert_eq!(
+                exchange("GET", url, &[], &[], &mut |_| true, &idle),
+                Err(HttpError::Unsupported(want.to_owned()))
+            );
+        }
+        assert_eq!(
+            exchange(
+                "GET",
+                "http://127.0.0.1:1/x",
+                &[],
+                &[],
+                &mut |_| true,
+                &AtomicBool::new(true)
+            ),
+            Err(HttpError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn the_mock_serves_its_settings_and_counts_requests() {
+        let mock = MockAuth::start(MockConfig {
+            issuer_path: "/realm".to_owned(),
+            ..MockConfig::default()
+        })
+        .unwrap();
+        let mut body = Vec::new();
+        let head = PlainHttp
+            .send(
+                &super::super::request::get(&format!(
+                    "{}/realm/.well-known/openid-configuration",
+                    mock.base
+                )),
+                &mut |c| {
+                    body.extend_from_slice(c);
+                    true
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(head.status, 200);
+        let doc: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["issuer"], mock.issuer());
+        assert_eq!(doc["code_challenge_methods_supported"], json!(["S256"]));
+        let seen = mock.requests();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path, "/realm/.well-known/openid-configuration");
+        assert!(
+            seen[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Accept" && v == "application/json")
+        );
+        // Anything else is not found.
+        let (status, _, _) = visit(&format!("{}/favicon.ico", mock.base));
+        assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn origins_are_cut_from_addresses() {
+        assert_eq!(
+            origin("http://127.0.0.1:5/cb?x=1"),
+            Some("http://127.0.0.1:5")
+        );
+        assert_eq!(
+            origin("http://localhost:5?code=1"),
+            Some("http://localhost:5")
+        );
+        assert_eq!(origin("http://[::1]:5"), Some("http://[::1]:5"));
+        assert_eq!(origin("nothing"), None);
+    }
+}

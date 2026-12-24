@@ -101,7 +101,13 @@ mod tests {
         // The scan looked at the folder it means to: the files of this
         // package are all there, this one included.
         for name in [
+            "browser.rs",
+            "discovery.rs",
+            "flow.rs",
+            "http1.rs",
             "jwt.rs",
+            "loopback.rs",
+            "mock.rs",
             "mod.rs",
             "pkce.rs",
             "random.rs",
