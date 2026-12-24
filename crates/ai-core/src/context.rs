@@ -29,6 +29,7 @@ fn part_tokens(p: &Part) -> u64 {
         Part::Image { .. } => IMAGE_TOKENS,
         Part::ToolCall { name, input, .. } => estimate(name) + estimate(&input.to_string()) + 8,
         Part::ToolResult { parts, .. } => parts.iter().map(part_tokens).sum::<u64>() + 8,
+        Part::ToolRefs(names) => estimate(&crate::chat::tool_refs_text(names)),
     }
 }
 
@@ -59,13 +60,17 @@ impl Breakdown {
     }
 }
 
-/// The context of a request, part by part (raw estimates).
+/// The context of a request, part by part (raw estimates). Deferred tools
+/// count nothing, on every provider: the formats without deferred loading
+/// do not send them, and Anthropic keeps them out of the prompt prefix
+/// ("the API excludes deferred tools from the system-prompt prefix", tool
+/// search page); a tool a search loads is counted where it lands, in the
+/// tool results.
 #[must_use]
 pub fn breakdown(system: &str, tools: &[ToolSpec], messages: &[Message]) -> Breakdown {
     let mut b = Breakdown {
         instructions: estimate(system),
-        tools: tools
-            .iter()
+        tools: crate::chat::loaded_tools(tools)
             .map(|t| estimate(&t.name) + estimate(&t.description) + estimate(&t.schema.to_string()))
             .sum(),
         ..Breakdown::default()
@@ -166,10 +171,7 @@ fn transcript(messages: &[Message]) -> String {
                 } => {
                     let text: String = parts
                         .iter()
-                        .filter_map(|q| match q {
-                            Part::Text(t) => Some(t.as_str()),
-                            _ => None,
-                        })
+                        .filter_map(Part::neutral_text)
                         .collect::<Vec<_>>()
                         .join(" ");
                     let short: String = text.chars().take(1500).collect();
@@ -182,6 +184,9 @@ fn transcript(messages: &[Message]) -> String {
                     s.push_str(&format!("{name}{failed} answered: {short}{more}\n"));
                 }
                 Part::Thinking(_) => {}
+                Part::ToolRefs(names) => {
+                    s.push_str(&format!("{who}: {}\n", crate::chat::tool_refs_text(names)));
+                }
             }
         }
     }
@@ -280,5 +285,51 @@ mod tests {
         let mut m = Meter::default();
         m.calibrate(1000, 1500);
         assert_eq!(m.tokens(1000), 1250);
+    }
+
+    #[test]
+    fn deferred_tools_count_zero_in_the_meter() {
+        let tool = |name: &str, deferred: bool| ToolSpec {
+            name: name.into(),
+            description: "Carry targets, parts or paths as one body onto a frame".into(),
+            schema: json!({"type": "object", "properties": {"to": {"type": "string"}}}),
+            deferred,
+        };
+        let loaded = [tool("find", false)];
+        let with_deferred = [tool("find", false), tool("align", true), tool("path", true)];
+        let base = breakdown("system", &loaded, &[]).tools;
+        assert!(base > 0);
+        assert_eq!(breakdown("system", &with_deferred, &[]).tools, base);
+        // The same tool loaded costs its estimate.
+        let all_loaded = [
+            tool("find", false),
+            tool("align", false),
+            tool("path", false),
+        ];
+        assert!(breakdown("system", &all_loaded, &[]).tools > base);
+        // Every tool deferred means none is: all are counted.
+        let all_deferred = [tool("find", true), tool("align", true), tool("path", true)];
+        assert_eq!(
+            breakdown("system", &all_deferred, &[]).tools,
+            breakdown("system", &all_loaded, &[]).tools
+        );
+        // Found tools are counted where they land, in the tool result.
+        let found = Message {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "1".into(),
+                name: "tool_search".into(),
+                parts: vec![Part::ToolRefs(vec!["align".into()])],
+                is_error: false,
+            }],
+            native: None,
+        };
+        let b = breakdown("system", &with_deferred, std::slice::from_ref(&found));
+        assert_eq!(b.messages, 8 + estimate("Tools found: align."));
+        assert!(
+            compaction_request(&[found], None)[0]
+                .text()
+                .contains("tool_search answered: Tools found: align.")
+        );
     }
 }

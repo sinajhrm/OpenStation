@@ -547,6 +547,8 @@ fn scrub_part(p: &mut Part) {
             Redactor::scrub_json(input);
         }
         Part::ToolResult { parts, .. } => parts.iter_mut().for_each(scrub_part),
+        // The names of tools a search found are text like any other.
+        Part::ToolRefs(names) => names.iter_mut().for_each(scrub_string),
         Part::Image { .. } => {}
     }
 }
@@ -1129,6 +1131,57 @@ mod tests {
     /// One server-sent event of Anthropic's stream.
     fn sse(v: &serde_json::Value) -> String {
         format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap())
+    }
+
+    #[test]
+    fn every_kind_of_part_is_scrubbed_also_inside_a_tool_result() {
+        use serde_json::json;
+        // A value of this test alone (the list of secrets is shared by the
+        // whole test binary).
+        let secret = "osk-parts-7c1e9a40b2d3-planted";
+        Redactor::register(secret);
+        let with = |what: &str| format!("{what} {secret}");
+        let mut part = Part::ToolResult {
+            id: "call_1".to_owned(),
+            name: "tool_search".to_owned(),
+            parts: vec![
+                Part::Text(with("text")),
+                Part::Thinking(with("thought")),
+                Part::ToolCall {
+                    id: with("id"),
+                    name: with("name"),
+                    input: json!({"q": with("argument")}),
+                },
+                // The names a tool search found (deferred tools).
+                Part::ToolRefs(vec!["align".to_owned(), with("found")]),
+                Part::Image {
+                    media_type: "image/png".to_owned(),
+                    data: "AAAA".to_owned(),
+                },
+            ],
+            is_error: false,
+        };
+        scrub_part(&mut part);
+        let shown = format!("{part:?}");
+        assert!(!shown.contains(secret), "{shown}");
+        let Part::ToolResult { parts, .. } = &part else {
+            panic!("still a tool result");
+        };
+        assert_eq!(parts[0], Part::Text("text ••••".to_owned()));
+        assert_eq!(parts[1], Part::Thinking("thought ••••".to_owned()));
+        assert_eq!(
+            parts[2],
+            Part::ToolCall {
+                id: "id ••••".to_owned(),
+                name: "name ••••".to_owned(),
+                input: json!({"q": "argument ••••"}),
+            }
+        );
+        // A name without the value stays as it is.
+        assert_eq!(
+            parts[3],
+            Part::ToolRefs(vec!["align".to_owned(), "found ••••".to_owned()])
+        );
     }
 
     #[test]

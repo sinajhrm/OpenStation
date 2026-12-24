@@ -53,6 +53,36 @@ pub enum Part {
     },
     /// What the model said of its thinking (shown, never sent back as text).
     Thinking(String),
+    /// Tools a tool search found, by name (inside a [`Part::ToolResult`]).
+    /// Anthropic's own API takes them as `tool_reference` blocks that load
+    /// the deferred tools they name; every other wire format gets them as
+    /// text ([`tool_refs_text`]).
+    ToolRefs(Vec<String>),
+}
+
+impl Part {
+    /// The part as text for a wire format that takes a tool result as text:
+    /// a text part as it is, found tools as [`tool_refs_text`]; anything
+    /// else has no text.
+    #[must_use]
+    pub fn neutral_text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::Text(t) => Some(std::borrow::Cow::Borrowed(t.as_str())),
+            Self::ToolRefs(names) => Some(std::borrow::Cow::Owned(tool_refs_text(names))),
+            _ => None,
+        }
+    }
+}
+
+/// Found tools in words, for a wire format without tool references:
+/// `Tools found: align, path_move.`
+#[must_use]
+pub fn tool_refs_text(names: &[String]) -> String {
+    if names.is_empty() {
+        "No tools found.".to_owned()
+    } else {
+        format!("Tools found: {}.", names.join(", "))
+    }
 }
 
 /// The provider's own form of an assistant turn.
@@ -181,6 +211,7 @@ fn part_json(p: &Part) -> Value {
             "parts": parts.iter().map(part_json).collect::<Vec<_>>(),
         }),
         Part::Thinking(t) => json!({"type": "thinking", "text": t}),
+        Part::ToolRefs(names) => json!({"type": "tool_refs", "tool_refs": names}),
     }
 }
 
@@ -208,6 +239,13 @@ fn part_from_json(v: &Value) -> Option<Part> {
             is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
         },
         "thinking" => Part::Thinking(s("text")?),
+        "tool_refs" => Part::ToolRefs(
+            v.get("tool_refs")?
+                .as_array()?
+                .iter()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect(),
+        ),
         _ => return None,
     })
 }
@@ -221,6 +259,28 @@ pub struct ToolSpec {
     pub description: String,
     /// Its arguments (JSON Schema, an object).
     pub schema: Value,
+    /// Loaded only when a tool search finds it. Anthropic's own API gets
+    /// it with `defer_loading: true` (on the models that take tool
+    /// search); every other wire format leaves it out of the request
+    /// ([`loaded_tools`]).
+    pub deferred: bool,
+}
+
+/// Some tools are deferred and some are not. Only then is anything
+/// deferred: a request whose tools are all deferred sends them all as
+/// loaded tools, because Anthropic refuses a request with no tool left
+/// loaded ("At least one tool must have defer_loading=false", tool search
+/// page) and on the other formats the model could call nothing.
+#[must_use]
+pub fn defers(tools: &[ToolSpec]) -> bool {
+    tools.iter().any(|t| t.deferred) && tools.iter().any(|t| !t.deferred)
+}
+
+/// The tools a request sends in full where there is no deferred loading:
+/// every tool but the deferred ones ([`defers`]), in their order.
+pub fn loaded_tools(tools: &[ToolSpec]) -> impl Iterator<Item = &ToolSpec> {
+    let defer = defers(tools);
+    tools.iter().filter(move |t| !(defer && t.deferred))
 }
 
 /// How hard the model thinks (providers that take it).
@@ -632,5 +692,67 @@ mod tests {
         assert_eq!(Message::from_json(&r.to_json()).unwrap(), r);
         assert_eq!(m.tool_calls().count(), 1);
         assert_eq!(Effort::from_id("XHigh"), Some(Effort::XHigh));
+    }
+
+    #[test]
+    fn tool_refs_round_trip_in_message_json() {
+        let r = Message {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "s1".into(),
+                name: "tool_search".into(),
+                parts: vec![
+                    Part::ToolRefs(vec!["align".into(), "path_move".into()]),
+                    Part::Text("align: Carry targets onto a frame".into()),
+                ],
+                is_error: false,
+            }],
+            native: None,
+        };
+        let v = r.to_json();
+        let saved = &v["parts"][0]["parts"][0];
+        assert_eq!(saved["type"], "tool_refs");
+        assert_eq!(saved["tool_refs"], json!(["align", "path_move"]));
+        assert_eq!(Message::from_json(&v).unwrap(), r);
+        // An empty search survives too.
+        let empty = Message {
+            role: Role::User,
+            parts: vec![Part::ToolRefs(Vec::new())],
+            native: None,
+        };
+        assert_eq!(Message::from_json(&empty.to_json()).unwrap(), empty);
+        assert_eq!(
+            Part::ToolRefs(vec!["align".into()]).neutral_text().unwrap(),
+            "Tools found: align."
+        );
+        assert_eq!(tool_refs_text(&[]), "No tools found.");
+    }
+
+    fn spec(name: &str, deferred: bool) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            schema: json!({"type": "object"}),
+            deferred,
+        }
+    }
+
+    #[test]
+    fn loaded_tools_leave_out_deferred_ones_unless_all_are() {
+        let mixed = [
+            spec("find", false),
+            spec("align", true),
+            spec("view", false),
+        ];
+        assert!(defers(&mixed));
+        let names: Vec<&str> = loaded_tools(&mixed).map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["find", "view"]);
+        // All deferred: nothing is, so the model can still call them.
+        let all = [spec("align", true), spec("path_move", true)];
+        assert!(!defers(&all));
+        assert_eq!(loaded_tools(&all).count(), 2);
+        let none = [spec("find", false)];
+        assert!(!defers(&none));
+        assert_eq!(loaded_tools(&none).count(), 1);
     }
 }

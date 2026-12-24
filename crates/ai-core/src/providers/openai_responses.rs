@@ -14,7 +14,9 @@
 //!   ones (`input_tokens_details.cached_tokens`, `cache_write_tokens`).
 
 use super::{Decoder, Provider, WireError};
-use crate::chat::{ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage};
+use crate::chat::{
+    ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage, loaded_tools,
+};
 use crate::http::HttpRequest;
 use crate::sse;
 use crate::usage::{ModelInfo, Price};
@@ -86,13 +88,15 @@ fn input_items(m: &Message, model: &str, out: &mut Vec<Value>) {
                         }
                         for q in parts {
                             match q {
-                                Part::Text(t) => {
-                                    output.push(json!({"type": "input_text", "text": t}))
-                                }
                                 Part::Image { media_type, data } => output.push(json!({
                                     "type": "input_image", "image_url": data_url(media_type, data)
                                 })),
-                                _ => {}
+                                // Text, and found tools in words.
+                                _ => {
+                                    if let Some(t) = q.neutral_text() {
+                                        output.push(json!({"type": "input_text", "text": t}));
+                                    }
+                                }
                             }
                         }
                         if output.is_empty() {
@@ -145,9 +149,10 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         body["instructions"] = json!(req.system);
     }
     if !req.tools.is_empty() {
-        body["tools"] = json!(req
-            .tools
-            .iter()
+        // Deferred tools are not sent: OpenAI's own client tool search is
+        // not used (brief m8-s2, optional package M8-2a5c); a found tool is
+        // named in its tool result as text.
+        body["tools"] = json!(loaded_tools(req.tools)
             .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.schema, "strict": false}))
             .collect::<Vec<_>>());
         body["tool_choice"] = json!("auto");
@@ -499,6 +504,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
                     name: "find".into(),
                     description: "d".into(),
                     schema: json!({"type": "object"}),
+                    deferred: false,
                 }],
                 max_output: 32_000,
                 effort: Some(crate::chat::Effort::Medium),

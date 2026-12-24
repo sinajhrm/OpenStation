@@ -112,6 +112,7 @@ fn replay(p: &Provider, t: &Turn) -> Value {
         name: n.to_owned(),
         description: format!("The {n} tool."),
         schema: json!({"type": "object"}),
+        deferred: false,
     });
     let r = providers::request(
         p,

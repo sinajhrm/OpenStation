@@ -16,7 +16,9 @@
 //!   `cachedContentTokenCount`; thinking counts as output).
 
 use super::{Decoder, Provider, WireError};
-use crate::chat::{ChatRequest, Effort, Event, Message, Native, Part, Role, Stop, Turn, Usage};
+use crate::chat::{
+    ChatRequest, Effort, Event, Message, Native, Part, Role, Stop, Turn, Usage, loaded_tools,
+};
 use crate::http::HttpRequest;
 use crate::sse;
 use crate::usage::{ModelInfo, Price};
@@ -73,13 +75,8 @@ fn content(m: &Message, model: &str) -> Option<Value> {
                         parts: res,
                         is_error,
                     } => {
-                        let text: Vec<&str> = res
-                            .iter()
-                            .filter_map(|q| match q {
-                                Part::Text(t) => Some(t.as_str()),
-                                _ => None,
-                            })
-                            .collect();
+                        // Text, and found tools in words.
+                        let text: Vec<_> = res.iter().filter_map(Part::neutral_text).collect();
                         let key = if *is_error { "error" } else { "result" };
                         let mut fr = json!({"name": name, "response": {key: text.join("\n")}});
                         if !id.is_empty() && !id.starts_with("gemini_") {
@@ -145,9 +142,10 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         body["systemInstruction"] = json!({"parts": [{"text": req.system}]});
     }
     if !req.tools.is_empty() {
-        body["tools"] = json!([{"functionDeclarations": req
-            .tools
-            .iter()
+        // Deferred tools are not sent: generateContent "doesn't support"
+        // tool retrieval (Google's tool retrieval page); a found tool is
+        // named in its tool result as text.
+        body["tools"] = json!([{"functionDeclarations": loaded_tools(req.tools)
             .map(|t| json!({"name": t.name, "description": t.description, "parametersJsonSchema": t.schema}))
             .collect::<Vec<_>>()}]);
         body["toolConfig"] = json!({"functionCallingConfig": {"mode": "AUTO"}});
@@ -420,6 +418,7 @@ data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc7\
                     name: "find".into(),
                     description: "d".into(),
                     schema: json!({"type": "object"}),
+                    deferred: false,
                 }],
                 max_output: 8192,
                 effort: Some(Effort::High),

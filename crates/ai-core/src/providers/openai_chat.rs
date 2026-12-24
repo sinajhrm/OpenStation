@@ -17,7 +17,9 @@
 //!   shown as thinking.
 
 use super::{Decoder, Provider, WireError};
-use crate::chat::{ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage};
+use crate::chat::{
+    ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage, loaded_tools,
+};
 use crate::http::HttpRequest;
 use crate::sse;
 use serde_json::{Value, json};
@@ -44,12 +46,10 @@ fn messages(req: &ChatRequest<'_>) -> Vec<Value> {
                             is_error,
                             ..
                         } => {
+                            // Text, and found tools in words.
                             let mut text: String = parts
                                 .iter()
-                                .filter_map(|q| match q {
-                                    Part::Text(t) => Some(t.as_str()),
-                                    _ => None,
-                                })
+                                .filter_map(Part::neutral_text)
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             if *is_error {
@@ -123,9 +123,9 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         body["max_tokens"] = json!(req.max_output);
     }
     if !req.tools.is_empty() {
-        body["tools"] = json!(req
-            .tools
-            .iter()
+        // Deferred tools are not sent (Chat Completions has no deferred
+        // loading); a found tool is named in its tool result as text.
+        body["tools"] = json!(loaded_tools(req.tools)
             .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))
             .collect::<Vec<_>>());
     }
@@ -481,6 +481,7 @@ data: [DONE]\n\n";
                     name: "find".into(),
                     description: "d".into(),
                     schema: json!({"type": "object"}),
+                    deferred: false,
                 }],
                 max_output: 4096,
                 effort: None,

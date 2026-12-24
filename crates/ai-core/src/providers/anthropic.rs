@@ -11,6 +11,10 @@
 //!   `tool_choice` (current models refuse it);
 //! - tools with `eager_input_streaming` (their arguments are checked by
 //!   OpenStation's engine before anything runs);
+//! - tool search on Anthropic's own API, on the models that take it:
+//!   deferred tools with `defer_loading: true` and found tools as
+//!   `tool_reference` blocks (see `native_tool_refs`); elsewhere deferred
+//!   tools are left out and found tools go as text;
 //! - server-side refusal fallbacks (`fallbacks: "default"`) on the models
 //!   that take them, on Anthropic's own API;
 //! - an assistant turn replayed exactly as it is kept (thinking blocks
@@ -24,7 +28,8 @@
 
 use super::{Decoder, Provider, WireError};
 use crate::chat::{
-    Attempt, AttemptOutcome, ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage,
+    Attempt, AttemptOutcome, ChatRequest, Event, Message, Native, Part, Role, Stop, ToolSpec, Turn,
+    Usage, defers, loaded_tools, tool_refs_text,
 };
 use crate::http::HttpRequest;
 use crate::sse;
@@ -142,6 +147,92 @@ pub fn server_fallbacks(p: &Provider, model: &str) -> bool {
         && fallbacks(model)
 }
 
+/// The model families that take tool search, matched by prefix (the 5.x
+/// families), and the older ids matched exactly: the supported models of
+/// Anthropic's tool search page (read 2026-12-23; "Both tool search
+/// variants are available on Claude 4.5 and later models"). Read the page
+/// again when a model ships.
+const TOOL_SEARCH_FAMILIES: [&str; 5] = [
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+];
+const TOOL_SEARCH_MODELS: [&str; 6] = [
+    "claude-haiku-4-5-20251001",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-opus-4-5-20251101",
+];
+
+/// The model takes tool search: deferred tools (`defer_loading: true`) and
+/// `tool_reference` blocks in tool results. A 5.x family matches with any
+/// version after it (`claude-opus-5-5`), the older ids only exactly.
+#[must_use]
+pub fn tool_refs(model: &str) -> bool {
+    let m = super::base_model(model);
+    TOOL_SEARCH_FAMILIES.iter().any(|f| {
+        m.strip_prefix(f)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    }) || TOOL_SEARCH_MODELS.contains(&m.as_str())
+}
+
+/// Requests of this provider for this model carry deferred tools with
+/// `defer_loading: true` and found tools as `tool_reference` blocks:
+/// Anthropic's own API, a model that takes tool search. Anywhere else
+/// (another address speaking this format, Amazon Bedrock's InvokeModel,
+/// Google Cloud's rawPredict, another model) deferred tools are left out
+/// and found tools go as text, as on the other wire formats.
+// ASSUMPTION: whether a gateway, Bedrock's InvokeModel or Google Cloud's
+// rawPredict takes `defer_loading` or `tool_reference` blocks is not
+// documented on the pages the briefs read (docs/decisions.md, package
+// M8-2a5a; brief m8-s2 A12), so only Anthropic's own API gets them.
+#[must_use]
+pub fn native_tool_refs(p: &Provider, model: &str) -> bool {
+    Surface::of(p) == Surface::Direct
+        && p.kind == super::Kind::Anthropic
+        && p.base_url.contains("api.anthropic.com")
+        && tool_refs(model)
+}
+
+/// A tool result's found tools as `tool_reference` blocks, when the result
+/// holds found tools and every one of them is a tool this request sends
+/// with `defer_loading: true` ("Every tool referenced must have a
+/// corresponding tool definition in the top-level `tools` parameter"; an
+/// unknown name is refused with a 400). Only the blocks go: whether text
+/// may sit beside them is not documented (brief m8-s2 A11). `None`: the
+/// result goes as text and pictures.
+// ASSUMPTION: the tool search page says referenced tools are "normally"
+// deferred; whether the API takes a reference to a tool sent without
+// `defer_loading` (a loaded tool, or every tool when all are deferred and
+// so none is marked) is not documented on the pages the briefs read
+// (docs/decisions.md, package M8-2a5a; brief m8-s2 A11), so such a result
+// goes as text.
+fn reference_blocks(parts: &[Part], tools: &[ToolSpec]) -> Option<Vec<Value>> {
+    let names: Vec<&String> = parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::ToolRefs(names) => Some(names),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let marked = defers(tools);
+    let deferred_here = |n: &String| marked && tools.iter().any(|t| &t.name == n && t.deferred);
+    if names.is_empty() || !names.iter().all(|n| deferred_here(n)) {
+        return None;
+    }
+    Some(
+        names
+            .into_iter()
+            .map(|n| json!({"type": "tool_reference", "tool_name": n}))
+            .collect(),
+    )
+}
+
 fn block_type(block: &Value) -> Option<&str> {
     block.get("type").and_then(Value::as_str)
 }
@@ -210,20 +301,25 @@ fn after_handover(blocks: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-fn user_part(p: &Part) -> Option<Value> {
+/// A user part as the request carries it. `refs`: the request's tools when
+/// found tools go as `tool_reference` blocks ([`native_tool_refs`]).
+fn user_part(p: &Part, refs: Option<&[ToolSpec]>) -> Option<Value> {
     match p {
         Part::Text(t) if !t.is_empty() => Some(json!({"type": "text", "text": t})),
         Part::Image { media_type, data } => Some(json!({
             "type": "image",
             "source": {"type": "base64", "media_type": media_type, "data": data}
         })),
+        Part::ToolRefs(names) => Some(json!({"type": "text", "text": tool_refs_text(names)})),
         Part::ToolResult {
             id,
             parts,
             is_error,
             ..
         } => {
-            let content: Vec<Value> = parts.iter().filter_map(user_part).collect();
+            let content: Vec<Value> = refs
+                .and_then(|tools| reference_blocks(parts, tools))
+                .unwrap_or_else(|| parts.iter().filter_map(|q| user_part(q, None)).collect());
             Some(json!({
                 "type": "tool_result",
                 "tool_use_id": id,
@@ -237,13 +333,15 @@ fn user_part(p: &Part) -> Option<Value> {
 
 /// A message as the request carries it. `fallback_blocks`: the request
 /// goes with the server-side fallback beta, so `fallback` blocks may stay.
-fn message(m: &Message, fallback_blocks: bool) -> Value {
+/// `refs`: the request's tools when found tools go as `tool_reference`
+/// blocks.
+fn message(m: &Message, fallback_blocks: bool, refs: Option<&[ToolSpec]>) -> Value {
     match m.role {
         Role::User => {
             // Tool results come first in their message.
             let mut parts: Vec<&Part> = m.parts.iter().collect();
             parts.sort_by_key(|p| !matches!(p, Part::ToolResult { .. }));
-            json!({"role": "user", "content": parts.into_iter().filter_map(user_part).collect::<Vec<_>>()})
+            json!({"role": "user", "content": parts.into_iter().filter_map(|p| user_part(p, refs)).collect::<Vec<_>>()})
         }
         Role::Assistant => {
             // A turn Anthropic wrote goes back as it is kept, whatever
@@ -300,28 +398,47 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
     // block is accepted only with a `server-side-fallback` beta, even on a
     // request that doesn't set `fallbacks`."
     let beta = fallback || (own_api && holds_fallback_block(req.messages));
+    // Tool search: deferred tools and `tool_reference` blocks, or neither.
+    let refs = native_tool_refs(p, req.model);
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_output,
         "stream": true,
-        "messages": req.messages.iter().map(|m| message(m, beta)).collect::<Vec<_>>(),
+        "messages": req.messages.iter().map(|m| message(m, beta, refs.then_some(req.tools))).collect::<Vec<_>>(),
         "cache_control": {"type": "ephemeral"},
     });
     if !req.system.is_empty() {
         body["system"] = json!([{"type": "text", "text": req.system}]);
     }
     if !req.tools.is_empty() {
-        body["tools"] = json!(
+        let tool = |t: &ToolSpec| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "input_schema": t.schema,
+                "eager_input_streaming": true,
+            })
+        };
+        let tools: Vec<Value> = if refs {
+            // "You still send every tool's full definition in the `tools`
+            // array on every request, including the deferred ones." The
+            // top-level `cache_control` stays: only a deferred tool may not
+            // carry its own.
+            let defer = defers(req.tools);
             req.tools
                 .iter()
-                .map(|t| json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "input_schema": t.schema,
-                    "eager_input_streaming": true,
-                }))
-                .collect::<Vec<_>>()
-        );
+                .map(|t| {
+                    let mut v = tool(t);
+                    if defer && t.deferred {
+                        v["defer_loading"] = json!(true);
+                    }
+                    v
+                })
+                .collect()
+        } else {
+            loaded_tools(req.tools).map(tool).collect()
+        };
+        body["tools"] = json!(tools);
     }
     if adaptive(req.model) {
         body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
@@ -931,6 +1048,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                     name: "find".into(),
                     description: "d".into(),
                     schema: json!({"type": "object"}),
+                    deferred: false,
                 }],
                 max_output: 64_000,
                 effort: Some(crate::chat::Effort::High),
@@ -960,7 +1078,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             native: None,
             ..turn.message.clone()
         };
-        let v = message(&neutral, false);
+        let v = message(&neutral, false, None);
         let blocks = v["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0]["type"], "text");
@@ -985,7 +1103,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             ],
             native: None,
         };
-        let v = message(&result, false);
+        let v = message(&result, false, None);
         assert_eq!(v["content"][0]["type"], "tool_result");
         assert_eq!(v["content"][0]["content"][1]["source"]["type"], "base64");
         // Older models: no thinking or effort fields.
@@ -1754,6 +1872,247 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                 usage: u(412, 0, 0, 264),
                 outcome: AttemptOutcome::Answered,
             }]
+        );
+    }
+
+    fn tool(name: &str, deferred: bool) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: format!("The {name} tool."),
+            schema: json!({"type": "object"}),
+            deferred,
+        }
+    }
+
+    /// Three tools, the middle one deferred.
+    fn three_tools() -> Vec<ToolSpec> {
+        vec![
+            tool("find", false),
+            tool("align", true),
+            tool("view", false),
+        ]
+    }
+
+    fn ask_with(p: &Provider, model: &str, msgs: &[Message], tools: &[ToolSpec]) -> Value {
+        let r = request(
+            p,
+            &ChatRequest {
+                model,
+                system: "",
+                messages: msgs,
+                tools,
+                max_output: 1000,
+                effort: None,
+            },
+        );
+        serde_json::from_slice(&r.body).unwrap()
+    }
+
+    fn tool_names(body: &Value) -> Vec<&str> {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect()
+    }
+
+    fn deferred_names(body: &Value) -> Vec<&str> {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t.get("defer_loading").is_some())
+            .map(|t| {
+                assert_eq!(t["defer_loading"], true);
+                t["name"].as_str().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_marks_deferred_specs() {
+        let p = provider();
+        assert!(p.base_url.contains("api.anthropic.com"));
+        let body = ask_with(&p, "claude-opus-5-5", &[Message::user("q")], &three_tools());
+        // Every tool goes in full, the deferred one marked, no other.
+        assert_eq!(tool_names(&body), ["find", "align", "view"]);
+        assert_eq!(deferred_names(&body), ["align"]);
+        assert_eq!(body["tools"][1]["input_schema"], json!({"type": "object"}));
+        // No deferred tool carries its own cache mark (a 400); the request's
+        // top-level one stays.
+        assert!(body["tools"][1].get("cache_control").is_none());
+        assert_eq!(body["cache_control"]["type"], "ephemeral");
+        // Every tool deferred: none is marked (Anthropic refuses a request
+        // with no loaded tool).
+        let all = [tool("align", true), tool("path_move", true)];
+        let body = ask_with(&p, "claude-opus-5-5", &[Message::user("q")], &all);
+        assert_eq!(tool_names(&body), ["align", "path_move"]);
+        assert!(deferred_names(&body).is_empty());
+    }
+
+    #[test]
+    fn deferred_falls_back_to_neutral_off_anthropic_api() {
+        let local = Provider {
+            base_url: "http://127.0.0.1:9".into(),
+            ..provider()
+        };
+        let mut invoke = provider();
+        invoke.route = super::super::Route::BedrockInvoke;
+        let mut vertex = provider();
+        vertex.route = super::super::Route::VertexRawPredict;
+        // Each cloud route behind an address naming api.anthropic.com: the
+        // route alone decides.
+        for p in [&mut invoke, &mut vertex] {
+            p.base_url = "https://api.anthropic.com/cloud-gateway".into();
+        }
+        let cases = [
+            (&local, "claude-opus-5-5"),
+            (&invoke, "claude-opus-5-5"),
+            (&vertex, "claude-opus-5-5"),
+            // Anthropic's own API, a model without tool search.
+            (&provider(), "claude-instant-9"),
+        ];
+        let found = Message {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "toolu_s".into(),
+                name: "tool_search".into(),
+                parts: vec![Part::ToolRefs(vec!["align".into()])],
+                is_error: false,
+            }],
+            native: None,
+        };
+        for (p, model) in cases {
+            assert!(!native_tool_refs(p, model), "{} {model}", p.base_url);
+            let body = ask_with(p, model, std::slice::from_ref(&found), &three_tools());
+            assert_eq!(tool_names(&body), ["find", "view"], "{:?} {model}", p.route);
+            assert!(
+                !body.to_string().contains("defer_loading"),
+                "{:?} {model}",
+                p.route
+            );
+            let content = &body["messages"][0]["content"][0]["content"];
+            assert_eq!(
+                content,
+                &json!([{"type": "text", "text": "Tools found: align."}]),
+                "{:?} {model}",
+                p.route
+            );
+        }
+        assert!(native_tool_refs(&provider(), "claude-opus-5-5"));
+    }
+
+    #[test]
+    fn tool_search_models_match_the_documented_list() {
+        // The supported models of Anthropic's tool search page, as the
+        // brief lists them (Fact 30), and the fable / mythos 5.x ids.
+        for m in [
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-opus-4-5-20251101",
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-mythos-5-2",
+            "claude-mythos-5-1",
+        ] {
+            assert!(tool_refs(m), "{m}");
+        }
+        // Unknown ids, and a family name run on into another word.
+        for m in [
+            "claude-instant-9",
+            "claude-opus-50",
+            "claude-sonnet-5x",
+            "gpt-6.2-sol",
+            "",
+        ] {
+            assert!(!tool_refs(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn tool_reference_blocks_on_anthropics_own_api() {
+        let p = provider();
+        let result = |names: &[&str]| Message {
+            role: Role::User,
+            parts: vec![Part::ToolResult {
+                id: "toolu_s".into(),
+                name: "tool_search".into(),
+                parts: vec![
+                    Part::ToolRefs(names.iter().map(|n| (*n).to_owned()).collect()),
+                    Part::Text("align: Carry targets onto a frame".into()),
+                ],
+                is_error: false,
+            }],
+            native: None,
+        };
+        let body = ask_with(&p, "claude-opus-5-5", &[result(&["align"])], &three_tools());
+        let block = &body["messages"][0]["content"][0];
+        assert_eq!(block["type"], "tool_result");
+        assert_eq!(block["tool_use_id"], "toolu_s");
+        // Only the reference: the text beside it is left out.
+        assert_eq!(
+            block["content"],
+            json!([{"type": "tool_reference", "tool_name": "align"}])
+        );
+        // A name the request has no tool for would be refused (400): the
+        // whole result goes as text instead.
+        let body = ask_with(
+            &p,
+            "claude-opus-5-5",
+            &[result(&["align", "nope"])],
+            &three_tools(),
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"],
+            json!([
+                {"type": "text", "text": "Tools found: align, nope."},
+                {"type": "text", "text": "align: Carry targets onto a frame"}
+            ])
+        );
+        // Nothing found: text.
+        let body = ask_with(&p, "claude-opus-5-5", &[result(&[])], &three_tools());
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"][0]["text"],
+            "No tools found."
+        );
+        // A found tool sent without `defer_loading` (a loaded tool here):
+        // whether a reference to it is taken is not documented, so the
+        // whole result goes as text.
+        let body = ask_with(
+            &p,
+            "claude-opus-5-5",
+            &[result(&["align", "find"])],
+            &three_tools(),
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"],
+            json!([
+                {"type": "text", "text": "Tools found: align, find."},
+                {"type": "text", "text": "align: Carry targets onto a frame"}
+            ])
+        );
+        // Every tool deferred, so none is marked: text again.
+        let all = [tool("align", true), tool("path_move", true)];
+        let body = ask_with(&p, "claude-opus-5-5", &[result(&["align"])], &all);
+        assert!(deferred_names(&body).is_empty());
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"],
+            json!([
+                {"type": "text", "text": "Tools found: align."},
+                {"type": "text", "text": "align: Carry targets onto a frame"}
+            ])
         );
     }
 }

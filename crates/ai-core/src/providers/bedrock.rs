@@ -16,7 +16,8 @@
 //!   the next request goes to the same model, else its text and `toolUse`
 //!   blocks;
 //! - `system`, `toolConfig` (`toolSpec` with `inputSchema.json`, `toolChoice`
-//!   `auto`), `inferenceConfig.maxTokens`;
+//!   `auto`; deferred tools left out, found tools named as text),
+//!   `inferenceConfig.maxTokens`;
 //! - cache points (`{"cachePoint": {"type": "default"}}`) after the tools,
 //!   the system prompt and the last two user messages on Claude (at most 4),
 //!   after the system prompt and the last two user messages on Amazon Nova
@@ -41,7 +42,10 @@
 //! decoder.
 
 use super::{Decoder, Provider, WireError, anthropic, base_model, label};
-use crate::chat::{ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage};
+use crate::chat::{
+    ChatRequest, Event, Message, Native, Part, Role, Stop, Turn, Usage, loaded_tools,
+    tool_refs_text,
+};
 use crate::http::HttpRequest;
 use crate::sse;
 use serde_json::{Value, json};
@@ -137,6 +141,8 @@ fn user_block(p: &Part) -> Option<Value> {
                 .filter_map(|q| match q {
                     Part::Text(t) if !t.is_empty() => Some(json!({"text": t})),
                     Part::Image { media_type, data } => Some(image(media_type, data)),
+                    // Found tools in words: Converse has no tool references.
+                    Part::ToolRefs(names) => Some(json!({"text": tool_refs_text(names)})),
                     _ => None,
                 })
                 .collect();
@@ -221,9 +227,11 @@ pub fn request(p: &Provider, req: &ChatRequest<'_>) -> HttpRequest {
         body["system"] = json!(system);
     }
     if !req.tools.is_empty() {
-        let mut tools: Vec<Value> = req
-            .tools
-            .iter()
+        // Deferred tools are not sent, as on the other formats without
+        // deferred loading: the briefs source no tool search for Converse,
+        // only its `toolConfig` shape, so a found tool is named in its tool
+        // result as text (docs/decisions.md, package M8-2a5a).
+        let mut tools: Vec<Value> = loaded_tools(req.tools)
             .map(|t| {
                 json!({"toolSpec": {
                     "name": t.name,
@@ -673,6 +681,7 @@ mod tests {
                 name: n.to_owned(),
                 description: format!("The {n} tool."),
                 schema: json!({"type": "object"}),
+                deferred: false,
             })
             .to_vec()
     }

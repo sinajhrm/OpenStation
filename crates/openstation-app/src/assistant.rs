@@ -57,6 +57,7 @@ pub fn tools(compact: bool) -> Vec<ToolSpec> {
         name: t["name"].as_str().unwrap_or_default().to_owned(),
         description: t["description"].as_str().unwrap_or_default().to_owned(),
         schema: t["inputSchema"].clone(),
+        deferred: false,
     };
     if !compact {
         return all.iter().map(spec).collect();
@@ -75,6 +76,7 @@ pub fn tools(compact: bool) -> Vec<ToolSpec> {
             "required": ["text"],
             "additionalProperties": false
         }),
+        deferred: false,
     }];
     v.extend(
         all.iter()
@@ -539,6 +541,16 @@ pub struct Sticky {
     pub model: String,
 }
 
+/// A chat's tool as saved: `deferred` only when the tool is deferred, so
+/// chats without deferred tools save as before.
+fn tool_json(t: &ToolSpec) -> Value {
+    let mut v = json!({"name": t.name, "description": t.description, "schema": t.schema});
+    if t.deferred {
+        v["deferred"] = json!(true);
+    }
+    v
+}
+
 /// A chat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chat {
@@ -610,7 +622,7 @@ impl Chat {
         let mut v = json!({
             "id": self.id, "title": self.title, "created": self.created, "provider": self.provider,
             "system": self.system, "compact_tools": self.compact_tools,
-            "tools": self.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "schema": t.schema})).collect::<Vec<_>>(),
+            "tools": self.tools.iter().map(tool_json).collect::<Vec<_>>(),
             "history": self.history.iter().map(Message::to_json).collect::<Vec<_>>(),
             "transcript": self.transcript.iter().map(Shown::to_json).collect::<Vec<_>>(),
             "pins": self.pins, "excluded": self.excluded.iter().collect::<Vec<_>>(),
@@ -648,6 +660,7 @@ impl Chat {
                         name: t.get("name")?.as_str()?.to_owned(),
                         description: t.get("description")?.as_str()?.to_owned(),
                         schema: t.get("schema")?.clone(),
+                        deferred: t.get("deferred").and_then(Value::as_bool).unwrap_or(false),
                     })
                 })
                 .collect(),
@@ -2434,5 +2447,27 @@ mod tests {
         let mut broken = v.clone();
         broken["sticky"] = json!({"provider": "openai"});
         assert_eq!(Chat::from_json(&broken).unwrap().sticky, None);
+    }
+
+    #[test]
+    fn chat_tools_keep_their_deferred_flag() {
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut chat = Chat::new(&p);
+        assert!(!chat.tools.is_empty());
+        assert!(chat.tools.iter().all(|t| !t.deferred));
+        // Saved as before when nothing is deferred.
+        let v = chat.to_json();
+        assert!(
+            v["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t.get("deferred").is_none())
+        );
+        chat.tools[1].deferred = true;
+        let v = chat.to_json();
+        assert_eq!(v["tools"][1]["deferred"], true);
+        assert!(v["tools"][0].get("deferred").is_none());
+        assert_eq!(Chat::from_json(&v).unwrap(), chat);
     }
 }
