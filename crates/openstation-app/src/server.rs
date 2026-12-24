@@ -170,6 +170,9 @@ impl Server {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let token = new_token();
+        // The key is written to the connection file by design, and to no
+        // other file, log or answer: scrubbed from every text from now on.
+        ai_core::secrets::Redactor::register(&token);
         if let Some(f) = &file {
             if let Some(dir) = f.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -564,6 +567,17 @@ mod tests {
         w.write_all(b"no.such.command\n").unwrap();
         assert!(line(&mut r).contains("\"ok\":false"));
         assert!(worker.join().unwrap(), "the command changed the station");
+    }
+
+    #[test]
+    fn the_api_key_is_registered_with_the_redactor_when_the_server_starts() {
+        let server = Server::start(0, None, Arc::new(|| {})).unwrap();
+        let token = server.token().to_owned();
+        drop(server);
+        assert_eq!(
+            ai_core::secrets::Redactor::scrub(&format!("token {token}")),
+            "token ••••"
+        );
     }
 
     #[test]

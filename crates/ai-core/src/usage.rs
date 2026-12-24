@@ -400,10 +400,18 @@ impl Ledger {
     }
 
     /// Record a turn (written at once; a failed write keeps it in memory).
+    /// Its words are scrubbed of every secret first
+    /// ([`crate::secrets::Redactor`]).
     ///
     /// # Errors
     /// The file cannot be written.
-    pub fn record(&mut self, e: Entry) -> Result<(), String> {
+    pub fn record(&mut self, mut e: Entry) -> Result<(), String> {
+        use crate::secrets::Redactor;
+        for text in [&mut e.provider, &mut e.model, &mut e.chat] {
+            if let std::borrow::Cow::Owned(clean) = Redactor::scrub(text) {
+                *text = clean;
+            }
+        }
         let line = format!("{}\n", e.to_json());
         self.entries.push(e);
         if let Some(p) = &self.path {
@@ -875,6 +883,30 @@ mod tests {
         assert_eq!(again.entries().len(), 4);
         assert!(again.csv().lines().count() == 5);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_ledger_file_holds_no_registered_secret() {
+        let secret = "osk-ledger-3c4d5e6f7a8b-planted";
+        crate::secrets::Redactor::register(secret);
+        let dir =
+            std::env::temp_dir().join(format!("openstation-ledger-secret-{}", std::process::id()));
+        let path = dir.join("usage.jsonl");
+        let mut l = Ledger::load(Some(path.clone()));
+        l.record(Entry {
+            at: 20_808 * 86_400,
+            provider: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            chat: format!("a chat about {secret}"),
+            usage: Usage::default(),
+            cost: None,
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(!text.contains(secret), "{text}");
+        assert!(text.contains("a chat about ••••"), "{text}");
+        assert!(!l.csv().contains(secret));
     }
 
     #[test]

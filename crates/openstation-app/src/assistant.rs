@@ -1007,7 +1007,34 @@ pub struct AiSettings {
     /// What the assistant may change without asking (default Ask).
     pub mode: crate::settings::PermissionMode,
     where_: Option<PathBuf>,
+    /// The key store given to these settings ([`AiSettings::with_store`]),
+    /// in place of the system's.
+    store: Option<InjectedStore>,
 }
+
+/// A key store given to [`AiSettings`] (tests, verification runs). Two
+/// settings are equal in it when they share the same store.
+#[derive(Clone)]
+struct InjectedStore(std::sync::Arc<dyn ai_core::secrets::SecretStore>);
+
+impl std::fmt::Debug for InjectedStore {
+    /// Never what it holds.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InjectedStore")
+    }
+}
+
+impl PartialEq for InjectedStore {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The environment variable that keeps keys in memory only, for a child
+/// process a test starts (its whole environment chosen by the test):
+/// `OPENSTATION_SECRET_STORE=memory`. Nothing is kept after the process
+/// ends; harmless if a user sets it.
+pub const SECRET_STORE_VAR: &str = "OPENSTATION_SECRET_STORE";
 
 impl AiSettings {
     /// The folder beside the user's settings.
@@ -1034,6 +1061,22 @@ impl AiSettings {
         Self {
             where_: path,
             ..Self::from_json(&v)
+        }
+    }
+
+    /// The settings in `folder` (in memory when `None`), with their keys in
+    /// `store` and never in the system's credential store: the one way
+    /// tests make settings (docs/decisions.md, package M8-3c3). Their
+    /// sign-in reads no variable, file or program of this computer either
+    /// ([`AiSettings::env`]).
+    #[must_use]
+    pub fn with_store(
+        folder: Option<PathBuf>,
+        store: std::sync::Arc<dyn ai_core::secrets::SecretStore>,
+    ) -> Self {
+        Self {
+            store: Some(InjectedStore(store)),
+            ..Self::load(folder)
         }
     }
 
@@ -1069,6 +1112,7 @@ impl AiSettings {
                 .and_then(crate::settings::PermissionMode::from_id)
                 .unwrap_or_default(),
             where_: None,
+            store: None,
         }
     }
 
@@ -1137,42 +1181,56 @@ impl AiSettings {
             .map_or_else(PriceTable::default, |t| PriceTable::with_overrides(&t))
     }
 
-    /// Kept in memory only (verification runs): keys too.
+    /// Kept in memory only (verification runs): no file is read or
+    /// written. Keys follow [`AiSettings::keys_in_memory`].
     #[must_use]
     pub fn in_memory_only(&self) -> bool {
         self.where_.is_none()
     }
 
-    /// Where keys are kept: the system's credential store, or memory for
-    /// runs that keep everything in memory.
+    /// Keys are kept in memory (or in the store these settings were given),
+    /// never in the system's credential store: settings in memory, settings
+    /// made [`AiSettings::with_store`], or a process started with
+    /// `OPENSTATION_SECRET_STORE=memory` ([`SECRET_STORE_VAR`]).
     #[must_use]
-    pub fn secrets(&self) -> &'static dyn ai_core::secrets::SecretStore {
-        Self::secrets_for(self.in_memory_only())
+    pub fn keys_in_memory(&self) -> bool {
+        self.in_memory_only()
+            || self.store.is_some()
+            || std::env::var(SECRET_STORE_VAR)
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("memory"))
     }
 
-    /// The key store for in-memory runs (`true`) or the system's.
+    /// Where keys are kept: the store these settings were given, else
+    /// memory when [`AiSettings::keys_in_memory`] (one store for the whole
+    /// process), else the system's credential store.
     #[must_use]
-    pub fn secrets_for(memory: bool) -> &'static dyn ai_core::secrets::SecretStore {
-        static MEMORY: std::sync::OnceLock<ai_core::secrets::MemoryStore> =
-            std::sync::OnceLock::new();
-        static SYSTEM: std::sync::OnceLock<Box<dyn ai_core::secrets::SecretStore>> =
-            std::sync::OnceLock::new();
-        if memory {
-            MEMORY.get_or_init(ai_core::secrets::MemoryStore::default)
+    pub fn secrets(&self) -> std::sync::Arc<dyn ai_core::secrets::SecretStore> {
+        use ai_core::secrets::{MemoryStore, SecretStore};
+        use std::sync::{Arc, OnceLock};
+        static MEMORY: OnceLock<Arc<MemoryStore>> = OnceLock::new();
+        static SYSTEM: OnceLock<Arc<dyn SecretStore>> = OnceLock::new();
+        if let Some(InjectedStore(s)) = &self.store {
+            return Arc::clone(s);
+        }
+        if self.keys_in_memory() {
+            let memory: Arc<dyn SecretStore> = MEMORY.get_or_init(Arc::default).clone();
+            memory
         } else {
-            SYSTEM.get_or_init(ai_core::secrets::system).as_ref()
+            Arc::clone(SYSTEM.get_or_init(|| Arc::from(ai_core::secrets::system())))
         }
     }
 
     /// The environment the sign-in step reads (variables, the home folder,
     /// files such as `~/.aws/config`, other programs): an empty one for
-    /// runs that keep everything in memory, so a verification run or a
-    /// test never reads the user's environment or runs their commands;
-    /// this process's own otherwise. The same memory test as
-    /// [`AiSettings::secrets`].
+    /// settings in memory and for settings given a store
+    /// ([`AiSettings::with_store`]), so a verification run or a test never
+    /// reads the user's environment or runs their commands; this process's
+    /// own otherwise. Under `OPENSTATION_SECRET_STORE=memory` it stays this
+    /// process's own: that variable is set only on a child process whose
+    /// whole environment the test chose.
     #[must_use]
     pub fn env(&self) -> std::sync::Arc<dyn ai_core::auth::Env> {
-        if self.in_memory_only() {
+        if self.in_memory_only() || self.store.is_some() {
             std::sync::Arc::new(ai_core::auth::MapEnv::empty())
         } else {
             std::sync::Arc::new(ai_core::auth::SystemEnv)
@@ -1565,7 +1623,8 @@ pub fn ask_headless(
     }
     Ok(s.chat)
 }
-/// Save a chat in `dir`.
+/// Save a chat in `dir`, scrubbed of every secret
+/// ([`ai_core::secrets::Redactor`]).
 ///
 /// # Errors
 /// The file cannot be written.
@@ -1573,9 +1632,42 @@ pub fn save_chat(dir: &std::path::Path, chat: &Chat) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(
         dir.join(format!("{}.json", chat.id)),
-        serde_json::to_string(&chat.to_json()).unwrap_or_default(),
+        chat_text(chat, ChatForm::Saved),
     )
     .map_err(|e| e.to_string())
+}
+
+/// How a chat is written out ([`chat_text`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatForm {
+    /// As kept beside the settings (compact JSON).
+    Saved,
+    /// Exported as JSON (indented).
+    Json,
+    /// Exported as Markdown.
+    Markdown,
+}
+
+/// A chat as text, scrubbed of every secret registered in this run
+/// ([`ai_core::secrets::Redactor`]): what the kept chats and both exports
+/// (the engine's and the window's) write.
+#[must_use]
+pub fn chat_text(chat: &Chat, form: ChatForm) -> String {
+    let json = |pretty: bool| {
+        let mut v = chat.to_json();
+        ai_core::secrets::Redactor::scrub_json(&mut v);
+        if pretty {
+            serde_json::to_string_pretty(&v)
+        } else {
+            serde_json::to_string(&v)
+        }
+        .unwrap_or_default()
+    };
+    match form {
+        ChatForm::Saved => json(false),
+        ChatForm::Json => json(true),
+        ChatForm::Markdown => markdown(chat),
+    }
 }
 
 /// The chats kept in `dir`, newest first.
@@ -1594,9 +1686,14 @@ pub fn load_chats(dir: &std::path::Path) -> Vec<Chat> {
     v
 }
 
-/// A chat as Markdown (export).
+/// A chat as Markdown (export, and what `ai.ask` prints), scrubbed of
+/// every secret ([`ai_core::secrets::Redactor`]).
 #[must_use]
 pub fn markdown(chat: &Chat) -> String {
+    ai_core::secrets::Redactor::scrub(&markdown_raw(chat)).into_owned()
+}
+
+fn markdown_raw(chat: &Chat) -> String {
     let mut s = format!(
         "# {}\n\n",
         if chat.title.is_empty() {
@@ -1687,6 +1784,146 @@ mod tests {
             kept.env().var("PATH").is_some(),
             std::env::var("PATH").is_ok_and(|v| !v.is_empty())
         );
+    }
+
+    use ai_core::secrets::{Redactor, SecretStore};
+    use std::sync::Arc;
+
+    /// A fresh scratch folder for one test.
+    fn scratch(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-{test}-{}-{}",
+            std::process::id(),
+            mcp::random_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn an_injected_store_keeps_keys_out_of_the_system_store() {
+        use crate::api::{self, Call, Ctx};
+        let planted = "osk-injected-6a5b4c3d2e1f-planted";
+        let dir = scratch("injected-store");
+        let store = Arc::new(ai_core::secrets::MemoryStore::default());
+        let mut settings = crate::settings::Settings::in_memory();
+        settings.ai = AiSettings::with_store(Some(dir.clone()), store.clone());
+        // Settings with files, keys in the given store only.
+        assert!(!settings.ai.in_memory_only());
+        assert!(settings.ai.keys_in_memory());
+        let mut app = crate::hook::AppAutomation::new(crate::state::AppState::demo());
+        let mut run = |line: &str| {
+            let mut ctx = Ctx {
+                app: &mut app,
+                settings: Some(&mut settings),
+            };
+            api::run(&mut ctx, &Call::parse(line).unwrap())
+        };
+        run("ai.provider.add id=injected kind=anthropic url=http://127.0.0.1:9 model=m").unwrap();
+        assert_eq!(Redactor::scrub(planted), planted, "registered before");
+        let said = run(&format!("ai.key provider=injected key={planted}")).unwrap();
+        assert_eq!(
+            said.message,
+            "the key of injected is kept in memory (this run only)"
+        );
+        // The given store holds it; the settings hand out that store.
+        let name = ai_core::secrets::key_name("injected");
+        assert_eq!(store.get(&name).unwrap().as_deref(), Some(planted));
+        assert_eq!(
+            settings.ai.secrets().get(&name).unwrap().as_deref(),
+            Some(planted)
+        );
+        // A key set and never used is scrubbed from every text already.
+        assert_eq!(Redactor::scrub(&format!("[{planted}]")), "[••••]");
+        // ai.json, kept in the folder, has the provider and not the key.
+        let json = std::fs::read_to_string(dir.join("ai.json")).unwrap();
+        assert!(
+            json.contains("\"injected\"") && !json.contains(planted),
+            "{json}"
+        );
+        // Two settings given two stores keep their keys apart.
+        let other =
+            AiSettings::with_store(None, Arc::new(ai_core::secrets::MemoryStore::default()));
+        assert_eq!(other.secrets().get(&name).unwrap(), None);
+        assert_ne!(other, settings.ai);
+        // Forgetting the key empties the given store.
+        let mut ctx = Ctx {
+            app: &mut crate::hook::AppAutomation::default(),
+            settings: Some(&mut settings),
+        };
+        api::run(
+            &mut ctx,
+            &Call::parse("ai.key provider=injected key=").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(store.get(&name).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn injected_store_settings_read_no_system_environment() {
+        // Settings given a store, with a folder or without, sign in from an
+        // empty environment: no variable, no home folder, no program.
+        let dir = scratch("injected-env");
+        for folder in [Some(dir.clone()), None] {
+            let ai = AiSettings::with_store(
+                folder.clone(),
+                Arc::new(ai_core::secrets::MemoryStore::default()),
+            );
+            let env = ai.env();
+            for name in [
+                "PATH",
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+                "AWS_ACCESS_KEY_ID",
+            ] {
+                assert_eq!(env.var(name), None, "{name} with folder {folder:?}");
+            }
+            assert_eq!(env.home(), None);
+            assert!(env.run(&["aws".to_owned()], false).is_err());
+        }
+        // The same folder without an injected store reads this process's.
+        let kept = AiSettings::load(Some(dir));
+        assert_eq!(
+            kept.env().var("PATH").is_some(),
+            std::env::var("PATH").is_ok_and(|v| !v.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_kept_and_exported_chat_holds_no_registered_secret() {
+        let planted = "osk-chat-save-0f1e2d3c4b5a-planted";
+        Redactor::register(planted);
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut chat = Chat::new(&p);
+        chat.title = format!("about {planted}");
+        chat.history
+            .push(Message::user(format!("my key is {planted}")));
+        chat.transcript
+            .push(Shown::User(format!("my key is {planted}")));
+        chat.transcript.push(Shown::Assistant {
+            text: format!("I will not repeat {planted}."),
+            thinking: planted.to_owned(),
+            meta: None,
+        });
+        chat.transcript
+            .push(Shown::Notice(format!("{planted} (HTTP 401)")));
+        let dir = scratch("chat-save");
+        save_chat(&dir, &chat).unwrap();
+        let kept = std::fs::read_to_string(dir.join(format!("{}.json", chat.id))).unwrap();
+        assert!(!kept.contains(planted), "{kept}");
+        assert!(kept.contains("my key is ••••"), "{kept}");
+        // It still reads back as a chat.
+        let back = load_chats(&dir);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].title, "about ••••");
+        for form in [ChatForm::Saved, ChatForm::Json, ChatForm::Markdown] {
+            let text = chat_text(&chat, form);
+            assert!(!text.contains(planted), "{form:?}: {text}");
+            assert!(text.contains("••••"), "{form:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

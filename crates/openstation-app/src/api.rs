@@ -45,12 +45,20 @@ use crate::hook::AppAutomation;
 use glam::DVec3;
 
 /// One command: its name and its arguments in the order given.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Call {
     /// The command (`path.repeat`).
     pub name: String,
     /// `key=value` arguments.
     pub args: Vec<(String, String)>,
+}
+
+/// Secret values hidden, as in [`Call::masked`]: a `{:?}` in a log or an
+/// error never shows a key either.
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Call").field(&self.masked()).finish()
+    }
 }
 
 impl Call {
@@ -136,18 +144,41 @@ impl Call {
     }
 }
 
-/// Argument names whose values are secret (keys, tokens): hidden in the
-/// Command line, its history and logs.
-const SECRET_KEYS: [&str; 5] = ["key", "token", "secret", "password", "api_key"];
+/// Argument names whose values are secret (keys, tokens): hidden wherever a
+/// call is shown (the Command line, its history, script output, logs). The
+/// one list: every package that adds a secret-bearing argument adds its
+/// name here. `code` is not on it (it is an ordinary argument name
+/// elsewhere), so no command takes an authorization code as an argument.
+pub(crate) const SECRET_KEYS: [&str; 9] = [
+    "key",
+    "token",
+    "secret",
+    "password",
+    "api_key",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+];
+
+/// `name` is the name of a secret argument ([`SECRET_KEYS`]).
+fn is_secret_arg(name: &str) -> bool {
+    SECRET_KEYS.iter().any(|s| name.eq_ignore_ascii_case(s))
+}
 
 impl Call {
-    /// The text form with secret values hidden (`key=••••`).
+    /// The text form with secret values hidden (`key=••••`), and any other
+    /// value that holds a registered secret scrubbed
+    /// ([`ai_core::secrets::Redactor`]). This is how a call is shown
+    /// (`Display`); [`Call::to_text`] stays exact.
     #[must_use]
     pub fn masked(&self) -> String {
         let mut c = self.clone();
         for (k, v) in &mut c.args {
-            if SECRET_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)) && !v.is_empty() {
+            if is_secret_arg(k) && !v.is_empty() {
                 "••••".clone_into(v);
+            } else if let std::borrow::Cow::Owned(clean) = ai_core::secrets::Redactor::scrub(v) {
+                *v = clean;
             }
         }
         c.to_text()
@@ -159,11 +190,9 @@ impl Call {
 pub fn masked_line(line: &str) -> String {
     match parse_script(line) {
         Ok(calls)
-            if calls.iter().any(|(_, c)| {
-                c.args
-                    .iter()
-                    .any(|(k, _)| SECRET_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)))
-            }) =>
+            if calls
+                .iter()
+                .any(|(_, c)| c.args.iter().any(|(k, _)| is_secret_arg(k))) =>
         {
             calls
                 .iter()
@@ -171,13 +200,15 @@ pub fn masked_line(line: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("; ")
         }
-        _ => line.to_owned(),
+        _ => ai_core::secrets::Redactor::scrub(line).into_owned(),
     }
 }
 
+/// A call as it is shown: masked ([`Call::masked`]), so printing a call
+/// never shows a key. [`Call::to_text`] is the exact text form.
 impl std::fmt::Display for Call {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_text())
+        f.write_str(&self.masked())
     }
 }
 
@@ -735,6 +766,56 @@ pub fn complete(line: &str) -> Vec<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_display_is_masked_and_to_text_exact() {
+        let planted = "osk-call-display-2b3c4d5e6f70";
+        // Every secret argument name, in any case.
+        for name in SECRET_KEYS {
+            for spelled in [name.to_owned(), name.to_ascii_uppercase()] {
+                let c = Call::new("ai.key")
+                    .with("provider", "fake")
+                    .with(&spelled, planted);
+                let shown = c.to_string();
+                assert_eq!(shown, format!("ai.key provider=fake {spelled}=••••"));
+                assert_eq!(c.masked(), shown);
+                assert!(!format!("{c:?}").contains(planted), "{c:?}");
+                // The text form is exact: it reads back as the same call.
+                assert_eq!(
+                    c.to_text(),
+                    format!("ai.key provider=fake {spelled}={planted}")
+                );
+                assert_eq!(Call::parse(&c.to_text()).unwrap(), c);
+                assert_eq!(
+                    masked_line(&c.to_text()),
+                    format!("ai.key provider=fake {spelled}=••••")
+                );
+            }
+        }
+        for name in ["access_token", "refresh_token", "id_token", "client_secret"] {
+            assert!(SECRET_KEYS.contains(&name), "{name}");
+        }
+        assert!(
+            !SECRET_KEYS.contains(&"code"),
+            "code is an ordinary argument"
+        );
+        // An empty secret stays empty (it forgets a key).
+        assert_eq!(
+            Call::parse("ai.key provider=x key=").unwrap().to_string(),
+            "ai.key provider=x key=\"\""
+        );
+        // A registered secret under another name is scrubbed from what is
+        // shown, and stays in the text form.
+        let other = "osk-call-display-other-8899aabb";
+        ai_core::secrets::Redactor::register(other);
+        let c = Call::new("run").with("path", format!("C:/{other}/s.oscmd"));
+        assert_eq!(c.to_string(), "run path=C:/••••/s.oscmd");
+        assert!(c.to_text().contains(other));
+        assert_eq!(masked_line(&format!("open path={other}")), "open path=••••");
+        // Calls without secrets show as their text.
+        let plain = Call::parse("moves.set moves=Seam_1:2-5 speed=v500").unwrap();
+        assert_eq!(plain.to_string(), plain.to_text());
+    }
 
     #[test]
     fn a_call_reads_and_writes_its_text_form() {

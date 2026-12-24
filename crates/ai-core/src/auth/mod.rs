@@ -30,7 +30,7 @@ pub mod sigv4;
 
 use crate::http::{HttpRequest, Transport};
 use crate::providers::{Auth, AwsSource, Provider};
-use crate::secrets::{Helpers, SecretStore, key_name};
+use crate::secrets::{Helpers, Redactor, SecretStore, key_name};
 use sigv4::AwsCredentials;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -447,8 +447,10 @@ impl CredCache {
         }
     }
 
-    /// Keep a credential under `key` (the one before is replaced).
+    /// Keep a credential under `key` (the one before is replaced). Its
+    /// secret parts are registered with the [`Redactor`] first.
     pub fn put(&self, key: &str, cached: Cached) {
+        register_cred(&cached.value);
         if let Ok(mut map) = self.0.lock() {
             map.insert(key.to_owned(), cached);
         }
@@ -457,6 +459,23 @@ impl CredCache {
     /// Drop the credential under `key`; what was kept, if anything.
     pub fn remove(&self, key: &str) -> Option<Cached> {
         self.0.lock().ok()?.remove(key)
+    }
+}
+
+/// Register a credential's secret parts with the [`Redactor`]: an AWS
+/// secret access key and session token, a bearer token. (An AWS access key
+/// id names the key; it is not secret and stays readable in messages.)
+fn register_cred(c: &Cred) {
+    match c {
+        Cred::Aws(a) => register_aws(a),
+        Cred::Token(t) => Redactor::register(t),
+    }
+}
+
+fn register_aws(a: &AwsCredentials) {
+    Redactor::register(&a.secret_access_key);
+    if let Some(t) = &a.session_token {
+        Redactor::register(t);
     }
 }
 
@@ -480,7 +499,8 @@ pub fn token_request(
 
 /// Sign `req` in for provider `p`: a key or token header, or the AWS
 /// signature (which covers every header already on the request, so this
-/// runs last, just before sending).
+/// runs last, just before sending). Every secret it hands out is
+/// registered with the [`Redactor`] first.
 ///
 /// # Errors
 /// See [`SignInError`].
@@ -496,6 +516,7 @@ pub fn apply(p: &Provider, req: &mut HttpRequest, ctx: &AuthCtx<'_>) -> Result<(
                 .ok_or_else(|| {
                     SignInError::Missing(format!("no key is kept for {} (Preferences, AI)", p.id))
                 })?;
+            Redactor::register(&key);
             push(req, place.header(key.trim()));
         }
         Auth::EnvKey(place, var) => {
@@ -506,6 +527,7 @@ pub fn apply(p: &Provider, req: &mut HttpRequest, ctx: &AuthCtx<'_>) -> Result<(
                 .ok_or_else(|| {
                     SignInError::Missing(format!("the environment variable {var} is not set"))
                 })?;
+            Redactor::register(&key);
             push(req, place.header(key.trim()));
         }
         Auth::Helper {
@@ -517,6 +539,7 @@ pub fn apply(p: &Provider, req: &mut HttpRequest, ctx: &AuthCtx<'_>) -> Result<(
                 .helpers
                 .token(command, Duration::from_secs(*ttl_s))
                 .map_err(SignInError::Failed)?;
+            Redactor::register(&token);
             push(req, place.header(&token));
         }
         Auth::AwsSigV4 {
@@ -531,6 +554,7 @@ pub fn apply(p: &Provider, req: &mut HttpRequest, ctx: &AuthCtx<'_>) -> Result<(
                 )));
             }
             let creds = aws_credentials(p, source, ctx)?;
+            register_aws(&creds);
             sigv4::sign(
                 req,
                 &creds,
@@ -568,6 +592,7 @@ pub fn apply(p: &Provider, req: &mut HttpRequest, ctx: &AuthCtx<'_>) -> Result<(
                 };
                 ctx.helpers.oauth.access_token(&p.id, o, ctx.secrets, &cx)?
             };
+            Redactor::register(&token);
             push(req, o.place.header(&token));
         }
     }
@@ -762,6 +787,102 @@ mod tests {
         assert!(signed(&p, &cx).unwrap().is_empty());
         store.delete(&key_name("anthropic")).unwrap();
         assert!(store.get(&key_name("anthropic")).unwrap().is_none());
+    }
+
+    /// Each secret the sign-in step hands out is registered with the
+    /// redactor by the step itself, and so is each credential the cache
+    /// takes: before, a text holding it comes back as it was; after, the
+    /// value is masked.
+    #[test]
+    fn apply_registers_every_secret_it_hands_out() {
+        let stored = "osk-auth-stored-7d6c5b4a3f2e";
+        let from_env = "osk-auth-env-1a2b3c4d5e6f";
+        let from_helper = "osk-auth-helper-9f8e7d6c5b4a";
+        let aws_secret = "osk-auth-aws-secret-0f1e2d3c";
+        let aws_session = "osk-auth-aws-session-4b5a6978";
+        let cached = "osk-auth-cached-token-a1b2c3d4";
+        let all = [
+            stored,
+            from_env,
+            from_helper,
+            aws_secret,
+            aws_session,
+            cached,
+        ];
+        for v in all {
+            assert_eq!(Redactor::scrub(v), v, "{v} registered before the test");
+        }
+        let store = MemoryStore::default();
+        let helpers = Helpers::default();
+        let env = MapEnv::empty()
+            .with_var("OPENSTATION_TEST_REGISTERED_KEY", from_env)
+            .with_var("AWS_ACCESS_KEY_ID", "AKIAOPENSTATIONTEST1")
+            .with_var("AWS_SECRET_ACCESS_KEY", aws_secret)
+            .with_var("AWS_SESSION_TOKEN", aws_session);
+        let stop = AtomicBool::new(false);
+        let cx = ctx(&store, &helpers, &env, &stop);
+        let mut p = presets().remove(0).provider;
+        p.id = "registers".to_owned();
+        store.set(&key_name(&p.id), stored).unwrap();
+        signed(&p, &cx).unwrap();
+        assert_eq!(Redactor::scrub(&format!("[{stored}]")), "[••••]");
+        p.auth = Auth::EnvKey(KeyPlace::Bearer, "OPENSTATION_TEST_REGISTERED_KEY".into());
+        signed(&p, &cx).unwrap();
+        assert_eq!(Redactor::scrub(from_env), "••••");
+        p.auth = Auth::Helper {
+            command: format!("echo {from_helper}"),
+            place: KeyPlace::Bearer,
+            ttl_s: 60,
+        };
+        signed(&p, &cx).unwrap();
+        assert_eq!(Redactor::scrub(from_helper), "••••");
+        signed(&aws(AwsSource::Env), &cx).unwrap();
+        assert_eq!(Redactor::scrub(aws_secret), "••••");
+        assert_eq!(Redactor::scrub(aws_session), "••••");
+        // The access key id names the key and stays readable.
+        assert_eq!(
+            Redactor::scrub("AKIAOPENSTATIONTEST1"),
+            "AKIAOPENSTATIONTEST1"
+        );
+        helpers.creds.put(
+            "registers:token",
+            Cached {
+                value: Cred::Token(cached.to_owned()),
+                expires_at: None,
+                from_cache_source: true,
+            },
+        );
+        assert_eq!(Redactor::scrub(cached), "••••");
+        // The OAuth branch: a sign-in that ends with a key (OpenRouter's) is
+        // read from the store by the step itself, not by the token cache.
+        let signed_in_key = "osk-auth-openrouter-key-6c5d4e3f";
+        assert_eq!(Redactor::scrub(signed_in_key), signed_in_key);
+        p.id = "registers-signin".to_owned();
+        p.auth = Auth::OAuth(Box::new(crate::oauth::OAuth {
+            profile: crate::oauth::Profile::OpenRouterKey,
+            client_id: String::new(),
+            scopes: Vec::new(),
+            resource: None,
+            endpoints: crate::oauth::Endpoints::Fixed {
+                authorize: "http://127.0.0.1:1/authorize".to_owned(),
+                token: "http://127.0.0.1:1/token".to_owned(),
+                device: None,
+                revoke: None,
+                issuer: None,
+                jwks: None,
+                iss_param: false,
+            },
+            redirect: crate::oauth::Redirect {
+                host: crate::oauth::LoopHost::Ip4,
+                path: "/callback".to_owned(),
+                preferred_port: 0,
+            },
+            place: KeyPlace::Bearer,
+            device: false,
+        }));
+        store.set(&key_name(&p.id), signed_in_key).unwrap();
+        signed(&p, &cx).unwrap();
+        assert_eq!(Redactor::scrub(&format!("[{signed_in_key}]")), "[••••]");
     }
 
     #[test]

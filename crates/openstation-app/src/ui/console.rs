@@ -47,7 +47,15 @@ pub(super) struct ConsoleUi {
 }
 
 impl ConsoleUi {
-    fn push(&mut self, line: Line) {
+    /// Add a line, scrubbed of every registered secret
+    /// ([`ai_core::secrets::Redactor`]): with a station or a backup open,
+    /// whatever the line came from.
+    fn push(&mut self, mut line: Line) {
+        let (Line::Command(text) | Line::Said(text) | Line::Row(text) | Line::Failed(text)) =
+            &mut line;
+        if let std::borrow::Cow::Owned(clean) = ai_core::secrets::Redactor::scrub(text) {
+            *text = clean;
+        }
         self.log.push(line);
         if self.log.len() > MAX_LOG {
             let extra = self.log.len() - MAX_LOG;
@@ -349,7 +357,7 @@ impl OpenStationApp {
     /// `run path=file.oscmd`: every command of a script, stopping at the
     /// first that fails.
     fn run_script_file(&mut self, call: &Call) {
-        self.console.push(Line::Command(call.to_text()));
+        self.console.push(Line::Command(call.masked()));
         let Some(path) = call.get("path") else {
             self.console
                 .push(Line::Failed("run needs path=…".to_owned()));

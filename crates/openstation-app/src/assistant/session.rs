@@ -154,7 +154,7 @@ pub struct Session {
     /// each try is billed) until the user sends or asks for Compact.
     summary_declined: bool,
     transport: Arc<dyn Transport>,
-    secrets: &'static dyn SecretStore,
+    secrets: Arc<dyn SecretStore>,
     helpers: Arc<Helpers>,
     env: Arc<dyn Env>,
     wake: Wake,
@@ -705,7 +705,7 @@ impl Session {
         let estimate = ai_core::context::breakdown(&system, &tools, &history).total();
         self.switches.clear();
         let transport = Arc::clone(&self.transport);
-        let secrets = self.secrets;
+        let secrets = Arc::clone(&self.secrets);
         let helpers = Arc::clone(&self.helpers);
         let env = Arc::clone(&self.env);
         let wake = Arc::clone(&self.wake);
@@ -715,7 +715,7 @@ impl Session {
             .spawn(move || {
                 let client = ai_core::Client {
                     transport: transport.as_ref(),
-                    secrets,
+                    secrets: secrets.as_ref(),
                     helpers: &helpers,
                     env: env.as_ref(),
                 };

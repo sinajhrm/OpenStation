@@ -290,11 +290,12 @@ impl OpenStationApp {
                     .ok_or_else(|| ApiError::new("ai.chat.export needs path=…"))?;
                 match self.assist.session.as_ref().filter(|s| s.chat.id == id) {
                     Some(s) => {
-                        let text = if path.to_ascii_lowercase().ends_with(".json") {
-                            serde_json::to_string_pretty(&s.chat.to_json()).unwrap_or_default()
+                        let form = if path.to_ascii_lowercase().ends_with(".json") {
+                            assistant::ChatForm::Json
                         } else {
-                            assistant::markdown(&s.chat)
+                            assistant::ChatForm::Markdown
                         };
+                        let text = assistant::chat_text(&s.chat, form);
                         std::fs::write(path, text)
                             .map_err(|e| ApiError::new(format!("{path}: {e}")))?;
                         Ok(Outcome::say(format!("chat written to {path}")))
@@ -352,7 +353,7 @@ impl OpenStationApp {
                     .cloned()
                     .ok_or_else(|| ApiError::new(tw(W::AssistNoProviderCmd)))?;
                 let (tx, rx) = mpsc::channel();
-                let memory = self.settings.ai.in_memory_only();
+                let store = self.settings.ai.secrets();
                 let env = self.settings.ai.env();
                 let transport = self.assist_transport();
                 let helpers = Arc::clone(&self.assist.helpers);
@@ -364,7 +365,7 @@ impl OpenStationApp {
                         let _ = tx.send(test_provider(
                             &p,
                             transport.as_ref(),
-                            memory,
+                            store.as_ref(),
                             &helpers,
                             env.as_ref(),
                         ));
@@ -1864,13 +1865,13 @@ impl OpenStationApp {
 fn test_provider(
     p: &ai_core::Provider,
     transport: &dyn Transport,
-    memory: bool,
+    secrets: &dyn ai_core::secrets::SecretStore,
     helpers: &ai_core::secrets::Helpers,
     env: &dyn ai_core::auth::Env,
 ) -> Result<String, String> {
     let client = ai_core::Client {
         transport,
-        secrets: crate::assistant::AiSettings::secrets_for(memory),
+        secrets,
         helpers,
         env,
     };

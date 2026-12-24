@@ -350,10 +350,26 @@ fn turn_in(kind: Kind, text: &str, calls: &[(&str, &str, Value)]) -> String {
     }
 }
 
+/// Settings with a key store of their own (`AiSettings::with_store`): keys
+/// never reach the system's credential store, and two tests running at once
+/// never share one. `folder`: where the settings, chats and ledger are kept
+/// (`None`: in memory).
+fn own_store(folder: Option<std::path::PathBuf>) -> AiSettings {
+    AiSettings::with_store(folder, Arc::new(ai_core::secrets::MemoryStore::default()))
+}
+
+/// Keep the test key of `p` in `ai`'s store (a provider made by another
+/// `setup_kind` call has its key in that call's store).
+fn keep_key(ai: &AiSettings, p: &ai_core::Provider) {
+    ai.secrets()
+        .set(&ai_core::secrets::key_name(&p.id), "sk-test")
+        .unwrap();
+}
+
 /// A provider of this wire format (its preset) at a local address that is
 /// never reached, with a key and the full tool set.
 fn setup_kind(kind: Kind) -> (AiSettings, ai_core::Provider) {
-    let mut ai = AiSettings::in_memory();
+    let mut ai = own_store(None);
     let mut p = ai_core::providers::presets()
         .into_iter()
         .map(|x| x.provider)
@@ -373,7 +389,7 @@ fn setup_kind(kind: Kind) -> (AiSettings, ai_core::Provider) {
 }
 
 fn setup() -> (AiSettings, ai_core::Provider) {
-    let mut ai = AiSettings::in_memory();
+    let mut ai = own_store(None);
     let mut p = ai_core::providers::presets().remove(0).provider;
     p.base_url = "http://127.0.0.1:9".into();
     ai.providers.push(p.clone());
@@ -762,6 +778,7 @@ fn a_provider_budget_waits_for_go_on() {
     let mut settings = openstation_app::settings::Settings::in_memory();
     settings.ai = ai;
     settings.ai.providers.push(openai.clone());
+    keep_key(&settings.ai, &openai);
     let mut app = AppAutomation::new(AppState::demo());
     fn run(
         app: &mut AppAutomation,
@@ -921,6 +938,7 @@ fn tool_arguments_read_as_commands() {
 fn the_ai_commands_set_up_providers_keys_modes_and_budgets() {
     use openstation_app::api::{self, Call, Ctx};
     let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = own_store(None);
     let mut app = AppAutomation::new(AppState::demo());
     let mut run = |line: &str| {
         let mut ctx = Ctx {
@@ -929,7 +947,6 @@ fn the_ai_commands_set_up_providers_keys_modes_and_budgets() {
         };
         api::run(&mut ctx, &Call::parse(line).unwrap())
     };
-    // Its own id: the in-memory key store is shared by the tests running at once.
     run("ai.provider.add preset=anthropic id=claude-cmd").unwrap();
     let local = run("ai.provider.add preset=ollama").unwrap();
     assert!(
@@ -1863,14 +1880,14 @@ fn limit_headers(requests: u64, input: u64) -> Vec<(String, String)> {
 fn each_answer_shows_its_cost_and_the_limits() {
     use openstation_app::api::{self, Call, Ctx};
     // Settings in a folder of their own (the ledger, the chats and the
-    // limits are files there); the provider signs in with nothing, so no
-    // test reads the system's credential store.
+    // limits are files there) with a key store of their own; the provider
+    // signs in with nothing.
     let dir = std::env::temp_dir().join(format!(
         "openstation-cost-{}-{}",
         std::process::id(),
         mcp::random_hex()
     ));
-    let mut ai = AiSettings::load(Some(dir.clone()));
+    let mut ai = own_store(Some(dir.clone()));
     let mut p = ai_core::providers::presets().remove(0).provider;
     p.base_url = "http://127.0.0.1:9".into();
     p.auth = ai_core::Auth::None;
@@ -2019,6 +2036,7 @@ fn with_fallback() -> (AiSettings, ai_core::Provider, ai_core::Provider) {
         model: "gpt-6.2-sol".into(),
     }];
     ai.providers = vec![anthropic.clone(), openai.clone()];
+    keep_key(&ai, &openai);
     (ai, anthropic, openai)
 }
 
@@ -2281,14 +2299,14 @@ fn a_decline_moves_the_chat_to_the_fallback() {
 
 #[test]
 fn refusal_switch_sticks_for_the_chat_until_reset() {
-    // Settings in a folder of their own (the chats are saved there); both
-    // providers sign in with nothing, so no key is involved.
+    // Settings in a folder of their own (the chats are saved there) with a
+    // key store of their own; both providers sign in with nothing.
     let dir = std::env::temp_dir().join(format!(
         "openstation-fallback-{}-{}",
         std::process::id(),
         mcp::random_hex()
     ));
-    let mut ai = AiSettings::load(Some(dir.clone()));
+    let mut ai = own_store(Some(dir.clone()));
     let (_, mut anthropic, openai) = with_fallback();
     anthropic.auth = ai_core::Auth::None;
     let mut openai = openai;
@@ -2406,6 +2424,7 @@ fn over_budget_provider_is_left_out_of_the_chain() {
 fn the_fallback_command_sets_lists_and_clears() {
     use openstation_app::api::{self, Call, Ctx};
     let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = own_store(None);
     let mut app = AppAutomation::new(AppState::demo());
     let mut run = |line: &str| {
         let mut ctx = Ctx {

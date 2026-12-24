@@ -1,0 +1,203 @@
+//! What OpenStation prints when it runs commands without a window
+//! (`--script` / `--exec`, and the request log of `--serve`) never shows a
+//! key: the calls are shown masked and every line is scrubbed of the
+//! secrets registered in the run.
+//!
+//! The child process gets a temporary profile (its settings folder, home
+//! and local folders all inside it) and `OPENSTATION_SECRET_STORE=memory`,
+//! so it keeps the key in its own memory: nothing of this computer's
+//! settings or credential store is read or written. This test never
+//! changes its own environment.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A fresh, empty folder for this test.
+fn scratch(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "openstation-script-{test}-{}-{}",
+        std::process::id(),
+        mcp::random_hex()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Every file under `dir` whose bytes hold `needle`.
+fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if std::fs::read(&p)
+                .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn script_output_never_shows_a_key() {
+    let planted = format!("osk-{}-planted", mcp::random_hex());
+    let profile = scratch("profile");
+    let home = profile.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let commands = format!(
+        "ai.provider.add id=x kind=anthropic url=http://127.0.0.1:9 model=m; \
+         ai.key provider=x key={planted}; ai.provider.list"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_openstation-app"))
+        .args(["--exec", &commands])
+        // The settings folder of every system, and the home folders, in
+        // the temporary profile.
+        .env("APPDATA", &profile)
+        .env("LOCALAPPDATA", profile.join("local"))
+        .env("XDG_CONFIG_HOME", &profile)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("OPENSTATION_SECRET_STORE", "memory")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "exit {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status.code()
+    );
+    // The key is in neither output.
+    assert!(!stdout.contains(&planted), "stdout:\n{stdout}");
+    assert!(!stderr.contains(&planted), "stderr:\n{stderr}");
+    // The call is shown masked, and the key was kept (in memory: the
+    // variable kept it out of the system's credential store).
+    assert!(
+        stdout.contains("> ai.key provider=x key=••••"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("the key of x is kept in memory (this run only)"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("key kept"), "stdout:\n{stdout}");
+    // The settings were kept in the temporary profile, and no file there
+    // holds the key.
+    let settings_folder = if cfg!(windows) {
+        profile.join("OpenStation")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("OpenStation")
+    } else {
+        profile.join("openstation")
+    };
+    let ai_json = settings_folder.join("ai.json");
+    let json = std::fs::read_to_string(&ai_json).unwrap();
+    assert!(json.contains("\"x\""), "{json}");
+    assert_eq!(files_holding(&profile, &planted), Vec::<PathBuf>::new());
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// The `--serve` child this test started; ended when the test ends, also
+/// when it fails.
+struct Served(std::process::Child);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn serve_log_never_shows_a_key() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let planted = format!("osk-{}-served", mcp::random_hex());
+    let profile = scratch("serve");
+    let home = profile.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let api_file = profile.join("api.txt");
+    let child = Command::new(env!("CARGO_BIN_EXE_openstation-app"))
+        // Any free port; the connection file in the temporary profile.
+        .args(["--serve", "0", "--api-file"])
+        .arg(&api_file)
+        .env("APPDATA", &profile)
+        .env("LOCALAPPDATA", profile.join("local"))
+        .env("XDG_CONFIG_HOME", &profile)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("OPENSTATION_SECRET_STORE", "memory")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut served = Served(child);
+
+    // The port and key, once the server wrote them (30 s at most).
+    let started = std::time::Instant::now();
+    let (port, token) = loop {
+        let text = std::fs::read_to_string(&api_file).unwrap_or_default();
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(" = "))
+                .map(str::to_owned)
+        };
+        if let (Some(p), Some(t)) = (field("port"), field("token")) {
+            break (p.parse::<u16>().unwrap(), t);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the server wrote no connection file"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    // A line with a secret argument; the provider does not exist, so the
+    // call fails before anything keeps or registers the key.
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let mut out = stream.try_clone().unwrap();
+    let mut answers = BufReader::new(stream);
+    let mut answer = String::new();
+    writeln!(out, "token {token}").unwrap();
+    answers.read_line(&mut answer).unwrap();
+    assert!(answer.contains("\"ok\":true"), "{answer}");
+    answer.clear();
+    writeln!(out, "ai.key provider=nobody key={planted}").unwrap();
+    answers.read_line(&mut answer).unwrap();
+    assert!(answer.contains("\"ok\":false"), "{answer}");
+    assert!(!answer.contains(&planted), "{answer}");
+
+    // The log line of the request was printed before the answer was sent.
+    let _ = served.0.kill();
+    let _ = served.0.wait();
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut s) = served.0.stdout.take() {
+        let _ = s.read_to_string(&mut stdout);
+    }
+    if let Some(mut s) = served.0.stderr.take() {
+        let _ = s.read_to_string(&mut stderr);
+    }
+    assert!(
+        stdout.contains("> ai.key provider=nobody key=••••"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!stdout.contains(&planted), "stdout:\n{stdout}");
+    assert!(!stderr.contains(&planted), "stderr:\n{stderr}");
+    // Nor the local API's own key (registered when the server started).
+    assert!(!stdout.contains(&token), "stdout:\n{stdout}");
+    drop(served);
+    let _ = std::fs::remove_dir_all(&profile);
+}

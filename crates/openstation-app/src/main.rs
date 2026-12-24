@@ -83,11 +83,39 @@ use station_model::scene::DisplayMode;
 /// Marker returned by `--smoke` runs for log scraping in CI.
 const SMOKE_OK: &str = "smoke: window opened and closed cleanly";
 
-#[allow(clippy::print_stdout, clippy::print_stderr)] // CLI output is this binary's user interface
+/// Print a line to standard output, scrubbed of every secret registered
+/// in this run (`ai_core::secrets::Redactor`): every line this program
+/// prints goes through here or [`say_err`], so a key typed in a script or
+/// sent to `--serve` never shows in its output.
+#[allow(clippy::print_stdout)] // the CLI's output
+fn say(line: &str) {
+    println!("{}", ai_core::secrets::Redactor::scrub(line));
+}
+
+/// [`say`] for standard error (errors; the `--mcp` log).
+#[allow(clippy::print_stderr)] // the CLI's output
+fn say_err(line: &str) {
+    eprintln!("{}", ai_core::secrets::Redactor::scrub(line));
+}
+
+/// `println!` through [`say`].
+macro_rules! say {
+    ($($t:tt)*) => {
+        say(&format!($($t)*))
+    };
+}
+
+/// `eprintln!` through [`say_err`].
+macro_rules! say_err {
+    ($($t:tt)*) => {
+        say_err(&format!($($t)*))
+    };
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
-        println!("openstation {}", env!("CARGO_PKG_VERSION"));
+        say!("openstation {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     // The OpenStation API without a window: a script file, or commands.
@@ -104,13 +132,13 @@ fn main() -> eframe::Result {
             (Some(Some(path)), _) => match std::fs::read_to_string(&path) {
                 Ok(t) => t,
                 Err(e) => {
-                    eprintln!("{path}: {e}");
+                    say_err!("{path}: {e}");
                     std::process::exit(2);
                 }
             },
             (_, Some(Some(commands))) => commands,
             _ => {
-                eprintln!(
+                say_err!(
                     "--script needs a file of commands, --exec the commands (\"help\" lists \
                      them)"
                 );
@@ -132,7 +160,7 @@ fn main() -> eframe::Result {
             .position(|a| a == "--api-file")
             .and_then(|i| args.get(i + 1))
             .map(std::path::PathBuf::from);
-        let log = |line: &str| eprintln!("{line}");
+        let log = |line: &str| say_err(line);
         match openstation_app::mcpserve::run_stdio(
             open.as_deref(),
             args.iter().any(|a| a == "--headless"),
@@ -141,7 +169,7 @@ fn main() -> eframe::Result {
         ) {
             Ok(_) => std::process::exit(0),
             Err(e) => {
-                eprintln!("OpenStation MCP: {e}");
+                say_err!("OpenStation MCP: {e}");
                 std::process::exit(1);
             }
         }
@@ -152,7 +180,7 @@ fn main() -> eframe::Result {
             Some(p) => match p.parse::<u16>() {
                 Ok(p) => p,
                 Err(_) => {
-                    eprintln!(
+                    say_err!(
                         "--serve takes a port number (default {})",
                         openstation_app::server::DEFAULT_PORT
                     );
@@ -175,7 +203,7 @@ fn main() -> eframe::Result {
             .get(i + 1)
             .map(|p| openstation_app::perf::start(std::path::Path::new(p)));
         if !matches!(started, Some(Ok(()))) {
-            eprintln!("--perf-log needs a file it can write, e.g. --perf-log frames.txt");
+            say_err!("--perf-log needs a file it can write, e.g. --perf-log frames.txt");
             std::process::exit(2);
         }
     }
@@ -202,7 +230,7 @@ fn main() -> eframe::Result {
         match args.get(i + 1) {
             Some(path) => smoke = SmokeMode::Shot(path.into()),
             None => {
-                eprintln!("--smoke-shot needs a file path, e.g. --smoke-shot shot.png");
+                say_err!("--smoke-shot needs a file path, e.g. --smoke-shot shot.png");
                 std::process::exit(2);
             }
         }
@@ -216,7 +244,7 @@ fn main() -> eframe::Result {
             Some(i) => match args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
                 Some(t) if (TRIANGLES_MIN..=TRIANGLES_MAX).contains(&t) => t,
                 _ => {
-                    eprintln!(
+                    say_err!(
                         "--triangles needs a whole number from {TRIANGLES_MIN} to \
                          {TRIANGLES_MAX}, e.g. --triangles 1000000"
                     );
@@ -229,7 +257,7 @@ fn main() -> eframe::Result {
             Some(i) => match args.get(i + 1) {
                 Some(p) if !p.starts_with("--") => Some(std::path::PathBuf::from(p)),
                 _ => {
-                    eprintln!("--perf-out needs a file path, e.g. --perf-out perf.json");
+                    say_err!("--perf-out needs a file path, e.g. --perf-out perf.json");
                     std::process::exit(2);
                 }
             },
@@ -255,7 +283,7 @@ fn main() -> eframe::Result {
             Some("points") => Some(DisplayMode::Points),
             Some("bbox") => Some(DisplayMode::BoundingBox),
             other => {
-                eprintln!(
+                say_err!(
                     "--demo-mode needs one of: shaded, shaded-edges, wireframe, points, bbox \
                      (got {other:?})"
                 );
@@ -271,9 +299,7 @@ fn main() -> eframe::Result {
             Some(s) if !s.starts_with("--") => match s.parse::<f64>() {
                 Ok(f) if (0.0..=1.0).contains(&f) => f,
                 _ => {
-                    eprintln!(
-                        "--demo-sim takes an optional playback fraction in 0..=1 (got {s:?})"
-                    );
+                    say_err!("--demo-sim takes an optional playback fraction in 0..=1 (got {s:?})");
                     std::process::exit(2);
                 }
             },
@@ -287,7 +313,7 @@ fn main() -> eframe::Result {
         match args.get(i + 1) {
             Some(path) if !path.starts_with("--") => open.push(std::path::PathBuf::from(path)),
             _ => {
-                eprintln!(
+                say_err!(
                     "--open needs a backup folder, .tar, .ostation, or a part file \
                      (.step, .stp, .sat, .stl, .obj, .gltf, .glb)"
                 );
@@ -308,7 +334,7 @@ fn main() -> eframe::Result {
                 place = Some(glam::DVec3::new(x, y, z));
             }
             _ => {
-                eprintln!("--place needs x,y,z in millimetres, e.g. --place 1340.8,-205.3,490");
+                say_err!("--place needs x,y,z in millimetres, e.g. --place 1340.8,-205.3,490");
                 std::process::exit(2);
             }
         }
@@ -341,7 +367,7 @@ fn main() -> eframe::Result {
         match args.get(i + 1) {
             Some(t) if TAB_FLAGS.contains(&t.as_str()) => tab = Some(t.clone()),
             other => {
-                eprintln!(
+                say_err!(
                     "--tab needs one of: {} (got {other:?})",
                     TAB_FLAGS.join(", ")
                 );
@@ -356,7 +382,7 @@ fn main() -> eframe::Result {
         match args.get(i + 1) {
             Some(t) if TOOL_FLAGS.contains(&t.as_str()) => tool = Some(t.clone()),
             other => {
-                eprintln!(
+                say_err!(
                     "--tool needs one of: {} (got {other:?})",
                     TOOL_FLAGS.join(", ")
                 );
@@ -374,7 +400,7 @@ fn main() -> eframe::Result {
                 theme = Some(t.clone());
             }
             other => {
-                eprintln!("--theme needs one of: dark, light, contrast (got {other:?})");
+                say_err!("--theme needs one of: dark, light, contrast (got {other:?})");
                 std::process::exit(2);
             }
         }
@@ -386,7 +412,7 @@ fn main() -> eframe::Result {
                 demo_work = Some(m.clone());
             }
             other => {
-                eprintln!(
+                say_err!(
                     "--demo-work needs one of: {} (got {other:?})",
                     openstation_app::ui::DEMO_WORK.join(", ")
                 );
@@ -403,7 +429,7 @@ fn main() -> eframe::Result {
                 demo_menu = Some(m.clone());
             }
             other => {
-                eprintln!(
+                say_err!(
                     "--demo-menu needs one of: {} (got {other:?})",
                     openstation_app::ui::DEMO_MENUS.join(", ")
                 );
@@ -460,18 +486,18 @@ fn main() -> eframe::Result {
         Box::new(move |cc| Ok(Box::new(OpenStationApp::new(cc, startup)))),
     )?;
     if is_smoke {
-        println!("{SMOKE_OK}");
+        say!("{SMOKE_OK}");
     }
     if is_perf_check {
         match openstation_app::perf::take_check_outcome() {
             Some(outcome) => {
                 for line in &outcome.lines {
-                    println!("{line}");
+                    say!("{line}");
                 }
                 std::process::exit(if outcome.passed { 0 } else { 1 });
             }
             None => {
-                eprintln!("perf: FAIL - the window closed before the check finished");
+                say_err!("perf: FAIL - the window closed before the check finished");
                 std::process::exit(1);
             }
         }
@@ -481,17 +507,16 @@ fn main() -> eframe::Result {
 
 /// Serve the OpenStation API to programs on this computer without a
 /// window, on an empty station, until the process is stopped (Ctrl+C).
-#[allow(clippy::print_stdout, clippy::print_stderr)] // the CLI's output
 fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
     use openstation_app::server::{self, Server};
     let srv = match Server::start(port, file, std::sync::Arc::new(|| {})) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("cannot serve on 127.0.0.1:{port}: {e}");
+            say_err!("cannot serve on 127.0.0.1:{port}: {e}");
             return 1;
         }
     };
-    println!(
+    say!(
         "OpenStation API on 127.0.0.1:{} (send `token <key>` first; the key is in {}). Ctrl+C stops.",
         srv.port(),
         srv.file()
@@ -511,7 +536,8 @@ fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
     };
     loop {
         if let Some(request) = srv.next_timeout(std::time::Duration::from_millis(50)) {
-            println!("> {}", request.text);
+            // Secret arguments masked, as the Command line shows them.
+            say!("> {}", openstation_app::api::masked_line(&request.text));
             let mut ctx = openstation_app::api::Ctx {
                 app: &mut headless.app,
                 settings: None,
@@ -527,13 +553,12 @@ fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
 /// Run commands of the OpenStation API on an empty station without a
 /// window, printing what each did; 0 when all ran, 1 at the first that
 /// failed (the ones before it stay done), 2 when the text cannot be read.
-#[allow(clippy::print_stdout, clippy::print_stderr)] // the CLI's output
 fn run_headless(text: &str) -> i32 {
     use openstation_app::api::{self, Ctx};
     let calls = match api::parse_script(text) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{e}");
+            say_err!("{e}");
             return 2;
         }
     };
@@ -543,18 +568,19 @@ fn run_headless(text: &str) -> i32 {
         settings: None,
     };
     for (line, call) in calls {
-        println!("> {call}");
+        // A call shows masked (`key=••••`).
+        say!("> {call}");
         match api::run(&mut ctx, &call) {
             Ok(outcome) => {
                 if !outcome.message.is_empty() {
-                    println!("  {}", outcome.message);
+                    say!("  {}", outcome.message);
                 }
                 for row in outcome.rows {
-                    println!("    {row}");
+                    say!("    {row}");
                 }
             }
             Err(e) => {
-                eprintln!("line {line}: {}: {e}", call.name);
+                say_err!("line {line}: {}: {e}", call.name);
                 return 1;
             }
         }

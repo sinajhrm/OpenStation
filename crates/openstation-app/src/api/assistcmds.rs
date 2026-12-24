@@ -312,11 +312,14 @@ pub(super) fn key(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> 
             ai.secrets().delete(&name).map_err(ApiError::new)?;
             return Ok(Outcome::say(format!("the key of {} is forgotten", p.id)));
         }
+        // Scrubbed from every text from now on, even a key set and never
+        // used in this run.
+        secrets::Redactor::register(&key);
         ai.secrets().set(&name, &key).map_err(ApiError::new)?;
         Ok(Outcome::say(format!(
             "the key of {} is kept in {}",
             p.id,
-            if ai.in_memory_only() {
+            if ai.keys_in_memory() {
                 "memory (this run only)"
             } else {
                 "the system's credential store"
@@ -362,21 +365,20 @@ pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
 /// `ai.test`: one tiny request.
 pub(super) fn test(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let id = a.text("provider").map(str::to_owned);
-    let (p, store, env) = with_ai(ctx, false, |ai| {
+    let (p, secrets_store, env) = with_ai(ctx, false, |ai| {
         Ok((
             ai.provider(id.as_deref())
                 .cloned()
                 .ok_or_else(|| ApiError::new("no provider is set up (ai.provider.add)"))?,
-            ai.in_memory_only(),
+            ai.secrets(),
             ai.env(),
         ))
     })?;
-    let secrets_store = AiSettings::secrets_for(store);
     let transport = ai_core::http::system();
     let helpers = ai_core::secrets::Helpers::default();
     let client = ai_core::Client {
         transport: transport.as_ref(),
-        secrets: secrets_store,
+        secrets: secrets_store.as_ref(),
         helpers: &helpers,
         env: env.as_ref(),
     };
@@ -494,11 +496,12 @@ pub(super) fn chat_export(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, Ap
             .iter()
             .find(|c| c.id == id)
             .ok_or_else(|| ApiError::new(format!("there is no chat {id}")))?;
-        let text = if path.to_ascii_lowercase().ends_with(".json") {
-            serde_json::to_string_pretty(&c.to_json()).unwrap_or_default()
+        let form = if path.to_ascii_lowercase().ends_with(".json") {
+            assistant::ChatForm::Json
         } else {
-            assistant::markdown(c)
+            assistant::ChatForm::Markdown
         };
+        let text = assistant::chat_text(c, form);
         std::fs::write(&path, text).map_err(|e| ApiError::new(format!("{path}: {e}")))?;
         Ok(Outcome::say(format!("chat written to {path}")))
     })

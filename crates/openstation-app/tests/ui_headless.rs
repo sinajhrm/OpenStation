@@ -828,6 +828,67 @@ fn sc_m8_02_each_answer_shows_its_cost_in_the_panel_for_every_source() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A key typed in the Command line never shows there, with the demo station
+/// and with an opened backup alike: the call is shown masked, and a line
+/// that holds the key elsewhere (a file name that failed) is scrubbed. The
+/// same lines for both (one window for every source).
+#[test]
+fn a_key_never_shows_in_the_command_line_for_every_source() {
+    let planted = "osk-window-mask-4d3c2b1a0f9e-planted";
+    let dir = scratch("command-line-mask");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut shown = Vec::new();
+    for with_backup in [false, true] {
+        // GIVEN the window (settings in memory) with the Command line open.
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 2400.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.type_line("view.command_line");
+        // WHEN the user types a key, then a script whose name holds it.
+        h.type_line("ai.provider.add preset=anthropic id=maskwin");
+        h.type_line(&format!("ai.key provider=maskwin key={planted}"));
+        h.type_line(&format!("run path=\"nowhere/{planted}.oscmd\""));
+        h.frames(3);
+        // THEN neither the log nor the window shows it.
+        let commands: Vec<String> = h
+            .console_commands()
+            .into_iter()
+            .filter(|c| c.starts_with("ai.") || c.starts_with("run"))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "ai.provider.add preset=anthropic id=maskwin",
+                "ai.key provider=maskwin key=••••",
+                "run path=nowhere/••••.oscmd",
+            ],
+            "backup open: {with_backup}"
+        );
+        let texts = h.texts();
+        assert!(
+            texts.iter().any(|t| t.contains("key=••••")),
+            "backup open: {with_backup}: {texts:#?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("nowhere/••••.oscmd:")),
+            "the failure is shown, scrubbed: {texts:#?}"
+        );
+        assert!(
+            texts.iter().all(|t| !t.contains(planted)),
+            "backup open: {with_backup}: {texts:#?}"
+        );
+        shown.push(commands);
+    }
+    assert_eq!(shown[0], shown[1], "the same lines with a backup open");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SC-M8-02 in the window, with the demo station and with an opened
 /// backup: the line under the assistant's input shows today's spending
 /// against the day's limit (the chat's provider's own when it has one,

@@ -237,6 +237,19 @@ impl Token {
         })
     }
 
+    /// Register its secrets (the access and refresh tokens, the client
+    /// secret) with the [`crate::secrets::Redactor`] before any is sent.
+    fn register(&self) {
+        use crate::secrets::Redactor;
+        Redactor::register(&self.access_token);
+        for s in [&self.refresh_token, &self.client_secret]
+            .into_iter()
+            .flatten()
+        {
+            Redactor::register(s);
+        }
+    }
+
     /// It can be refreshed at `now`: the four refresh fields are there and
     /// the registration has not run out.
     fn refreshable(&self, now: u64) -> bool {
@@ -414,6 +427,7 @@ enum Refresh {
 /// Ask IAM Identity Center for a new access token with the refresh token
 /// (`CreateToken`, grant `refresh_token`; not signed).
 fn refresh(s: &Settings, old: &Token, ctx: &AuthCtx<'_>) -> Result<Token, Refresh> {
+    old.register();
     let (Some(client_id), Some(client_secret), Some(refresh_token)) =
         (&old.client_id, &old.client_secret, &old.refresh_token)
     else {
@@ -468,6 +482,7 @@ fn role_credentials(
     token: &Token,
     ctx: &AuthCtx<'_>,
 ) -> Result<AwsCredentials, SignInError> {
+    token.register();
     let p = &s.profile;
     let url = format!(
         "https://portal.sso.{}.amazonaws.com/federation/credentials?account_id={}&role_name={}",

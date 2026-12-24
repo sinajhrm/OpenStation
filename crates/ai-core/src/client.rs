@@ -21,15 +21,20 @@
 //! conversation ([`FallbackReason`] says when). Each entry is one
 //! [`Client::turn`] with its own sign-in; the chain adds no retry and no
 //! sign-in of its own.
+//!
+//! Everything a turn hands out (events, the finished turn, errors) is
+//! scrubbed of every secret registered with [`Redactor`], so a provider
+//! that echoes a key cannot put it into a chat.
 
 use crate::auth::{self, AuthCtx, Env};
 use crate::chat::{
-    Attempt, AttemptOutcome, ChatRequest, Event, Limit, RateLimits, Stop, Turn, Usage,
+    Attempt, AttemptOutcome, ChatRequest, Event, Limit, Part, RateLimits, Stop, Turn, Usage,
 };
 use crate::eventstream::Frames;
 use crate::http::{HttpError, Transport};
 use crate::providers::{self, Auth, Provider};
-use crate::secrets::{Helpers, SecretStore};
+use crate::secrets::{Helpers, Redactor, ScrubStream, SecretStore};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -428,6 +433,165 @@ fn wait(d: Duration, cancel: &AtomicBool) -> bool {
     !cancel.load(Ordering::Relaxed)
 }
 
+/// A provider's words, scrubbed of every registered secret before they
+/// leave the client (docs/decisions.md, package M8-3c3): a provider that
+/// echoes a key, in its answer, its thinking, a tool call's arguments or an
+/// error, never puts it into the session, its cards, the transcript or a
+/// saved chat. Streamed text and thinking go through a [`ScrubStream`]
+/// each, so a key split across two deltas is caught too; what one holds
+/// back comes out before the next event of another kind, and at the end.
+struct Scrubbed<'f> {
+    out: &'f mut dyn FnMut(Event),
+    text: ScrubStream,
+    thinking: ScrubStream,
+}
+
+impl<'f> Scrubbed<'f> {
+    fn new(out: &'f mut dyn FnMut(Event)) -> Self {
+        Self {
+            out,
+            text: ScrubStream::default(),
+            thinking: ScrubStream::default(),
+        }
+    }
+
+    fn flush_text(&mut self) {
+        let rest = self.text.finish();
+        if !rest.is_empty() {
+            (self.out)(Event::Text(rest));
+        }
+    }
+
+    fn flush_thinking(&mut self) {
+        let rest = self.thinking.finish();
+        if !rest.is_empty() {
+            (self.out)(Event::Thinking(rest));
+        }
+    }
+
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::Text(t) => {
+                self.flush_thinking();
+                let now = self.text.push(&t);
+                if !now.is_empty() {
+                    (self.out)(Event::Text(now));
+                }
+            }
+            Event::Thinking(t) => {
+                self.flush_text();
+                let now = self.thinking.push(&t);
+                if !now.is_empty() {
+                    (self.out)(Event::Thinking(now));
+                }
+            }
+            other => {
+                self.flush_thinking();
+                self.flush_text();
+                (self.out)(scrub_event(other));
+            }
+        }
+    }
+
+    /// The turn is over: what is held back comes out, then the result,
+    /// scrubbed.
+    fn end(mut self, r: Result<Turn, TurnError>) -> Result<Turn, TurnError> {
+        self.flush_thinking();
+        self.flush_text();
+        r.map(scrub_turn).map_err(scrub_error)
+    }
+}
+
+fn scrub_string(s: &mut String) {
+    if let Cow::Owned(clean) = Redactor::scrub(s) {
+        *s = clean;
+    }
+}
+
+fn scrub_event(e: Event) -> Event {
+    match e {
+        Event::Text(mut t) => {
+            scrub_string(&mut t);
+            Event::Text(t)
+        }
+        Event::Thinking(mut t) => {
+            scrub_string(&mut t);
+            Event::Thinking(t)
+        }
+        Event::Notice(mut n) => {
+            scrub_string(&mut n);
+            Event::Notice(n)
+        }
+        Event::ToolCall { mut id, mut name } => {
+            scrub_string(&mut id);
+            scrub_string(&mut name);
+            Event::ToolCall { id, name }
+        }
+        Event::Fallback {
+            from,
+            to,
+            mut reason,
+        } => {
+            scrub_string(&mut reason);
+            Event::Fallback { from, to, reason }
+        }
+    }
+}
+
+fn scrub_part(p: &mut Part) {
+    match p {
+        Part::Text(t) | Part::Thinking(t) => scrub_string(t),
+        Part::ToolCall { id, name, input } => {
+            scrub_string(id);
+            scrub_string(name);
+            Redactor::scrub_json(input);
+        }
+        Part::ToolResult { parts, .. } => parts.iter_mut().for_each(scrub_part),
+        Part::Image { .. } => {}
+    }
+}
+
+/// The turn's message (its parts and the provider's own form of it, which
+/// is saved with the chat and replayed) and its stop words, scrubbed.
+fn scrub_turn(mut t: Turn) -> Turn {
+    t.message.parts.iter_mut().for_each(scrub_part);
+    if let Some(n) = &mut t.message.native {
+        Redactor::scrub_json(&mut n.value);
+    }
+    match &mut t.stop {
+        Stop::Refusal { category, .. } => {
+            if let Some(c) = category {
+                scrub_string(c);
+            }
+        }
+        Stop::Other(w) => scrub_string(w),
+        Stop::EndTurn | Stop::ToolUse | Stop::MaxTokens => {}
+    }
+    t
+}
+
+fn scrub_error(e: TurnError) -> TurnError {
+    match e {
+        TurnError::SignIn(mut m) => {
+            scrub_string(&mut m);
+            TurnError::SignIn(m)
+        }
+        TurnError::Network(mut m) => {
+            scrub_string(&mut m);
+            TurnError::Network(m)
+        }
+        TurnError::Stream(mut m) => {
+            scrub_string(&mut m);
+            TurnError::Stream(m)
+        }
+        TurnError::Status { code, mut message } => {
+            scrub_string(&mut message);
+            TurnError::Status { code, message }
+        }
+        TurnError::Cancelled => TurnError::Cancelled,
+    }
+}
+
 /// What a turn needs.
 pub struct Client<'a> {
     /// HTTP.
@@ -479,8 +643,11 @@ impl Client<'_> {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Turn, TurnError> {
-        self.turn_of(p, framing, req, cancel, on_event)
-            .map_err(|f| f.error)
+        let mut scrub = Scrubbed::new(on_event);
+        let r = self
+            .turn_of(p, framing, req, cancel, &mut |e| scrub.event(e))
+            .map_err(|f| f.error);
+        scrub.end(r)
     }
 
     /// Run one turn on the first provider of `chain` that answers: the
@@ -508,6 +675,20 @@ impl Client<'_> {
     /// # Errors
     /// See [`TurnError`]; an empty chain is a [`TurnError::SignIn`].
     pub fn turn_chain(
+        &self,
+        chain: &[Provider],
+        req: &ChatRequest<'_>,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Turn, TurnError> {
+        let mut scrub = Scrubbed::new(on_event);
+        let r = self.chain_of(chain, req, cancel, &mut |e| scrub.event(e));
+        scrub.end(r)
+    }
+
+    /// [`Client::turn_chain`] before its events, turn and error are
+    /// scrubbed.
+    fn chain_of(
         &self,
         chain: &[Provider],
         req: &ChatRequest<'_>,
@@ -943,6 +1124,128 @@ mod tests {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    /// One server-sent event of Anthropic's stream.
+    fn sse(v: &serde_json::Value) -> String {
+        format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap())
+    }
+
+    #[test]
+    fn client_scrubs_an_echoed_key_from_text_errors_and_tool_arguments() {
+        use serde_json::json;
+        // The key is never registered by this test: the sign-in step does
+        // it when it hands the key out.
+        let key = "osk-client-echo-5a4b3c2d1e0f-planted";
+        let (head, tail) = key.split_at(15);
+        let store = MemoryStore::default();
+        let p = crate::providers::presets().remove(0).provider;
+        store.set(&crate::secrets::key_name(&p.id), key).unwrap();
+        // A provider that echoes the key: in its thinking, in its text
+        // (split across two deltas), in a tool call's arguments.
+        let delta = |i: u32, d: serde_json::Value| {
+            sse(&json!({"type": "content_block_delta", "index": i, "delta": d}))
+        };
+        let start = |i: u32, b: serde_json::Value| {
+            sse(&json!({"type": "content_block_start", "index": i, "content_block": b}))
+        };
+        let stop = |i: u32| sse(&json!({"type": "content_block_stop", "index": i}));
+        let body = [
+            sse(
+                &json!({"type": "message_start", "message": {"model": "claude-opus-5-5",
+                "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+            ),
+            start(
+                0,
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+            ),
+            delta(
+                0,
+                json!({"type": "thinking_delta", "thinking": format!("They sent {key}.")}),
+            ),
+            delta(0, json!({"type": "signature_delta", "signature": "sig"})),
+            stop(0),
+            start(1, json!({"type": "text", "text": ""})),
+            delta(
+                1,
+                json!({"type": "text_delta", "text": format!("Your key is {head}")}),
+            ),
+            delta(
+                1,
+                json!({"type": "text_delta", "text": format!("{tail}, keep it.")}),
+            ),
+            stop(1),
+            start(
+                2,
+                json!({"type": "tool_use", "id": "toolu_1", "name": "find", "input": {}}),
+            ),
+            delta(
+                2,
+                json!({"type": "input_json_delta",
+                    "partial_json": json!({"text": format!("the key {key}")}).to_string()}),
+            ),
+            stop(2),
+            sse(
+                &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 9}}),
+            ),
+        ]
+        .concat();
+        let (r, events, sent) = turn_with(
+            &p,
+            vec![(200, Vec::new(), body)],
+            &store,
+            &Helpers::default(),
+            &MapEnv::empty(),
+        );
+        // The key went to the provider as it is.
+        assert_eq!(header(&sent[0], "x-api-key"), Some(key));
+        let turn = r.unwrap();
+        // Nothing handed out holds it: the events, the message, the tool
+        // call's arguments, the provider's own form saved with the chat.
+        let shown: String = events
+            .iter()
+            .map(|e| match e {
+                Event::Text(t) => t.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(shown, "Your key is ••••, keep it.");
+        let thought: String = events
+            .iter()
+            .map(|e| match e {
+                Event::Thinking(t) => t.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(thought, "They sent ••••.");
+        for e in &events {
+            assert!(!format!("{e:?}").contains(head), "{e:?}");
+        }
+        assert_eq!(turn.message.text(), "Your key is ••••, keep it.");
+        let (_, name, input) = turn.message.tool_calls().next().unwrap();
+        assert_eq!(name, "find");
+        assert_eq!(input["text"], "the key ••••");
+        let saved = turn.message.to_json().to_string();
+        assert!(!saved.contains(key), "{saved}");
+        assert!(saved.contains("Your key is ••••"), "{saved}");
+        // An error body that echoes it: the error says what went wrong,
+        // without the key.
+        let refused = json!({"type": "error", "error": {"type": "authentication_error",
+            "message": format!("invalid x-api-key: {key}")}})
+        .to_string();
+        let (r, _, _) = turn_with(
+            &p,
+            vec![(401, Vec::new(), refused)],
+            &store,
+            &Helpers::default(),
+            &MapEnv::empty(),
+        );
+        let e = r.unwrap_err();
+        assert!(matches!(e, TurnError::Status { code: 401, .. }), "{e:?}");
+        let text = e.to_string();
+        assert!(!text.contains(key), "{text}");
+        assert!(text.contains("invalid x-api-key: ••••"), "{text}");
     }
 
     /// A provider signed for AWS with the keys of the environment.
@@ -2248,6 +2551,17 @@ mod tests {
         assert_eq!(sent, 2);
     }
 
+    /// The text the events showed, put together.
+    fn shown_text(events: &[Event]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn text_in_the_last_open_event_counts_as_shown() {
         no_backoff();
@@ -2269,11 +2583,9 @@ mod tests {
                 r.unwrap_err(),
                 TurnError::Stream("the answer ended before it was complete".into())
             );
-            let shown = events
-                .iter()
-                .filter(|e| matches!(e, Event::Text(s) if s == "Hello"))
-                .count();
-            assert_eq!(shown, 1, "{events:?}");
+            // The word was shown once (in whatever pieces the stream's
+            // scrubbing lets it through).
+            assert_eq!(shown_text(&events), "Hello", "{events:?}");
         }
         // The same word in an event that was closed: the same end (this
         // path counted its words before).
@@ -2583,11 +2895,7 @@ mod tests {
         assert!(matches!(r, Err(TurnError::Stream(_))), "{r:?}");
         assert_eq!(sent, 1);
         assert!(switches(&events).is_empty(), "{events:?}");
-        let shown = events
-            .iter()
-            .filter(|e| matches!(e, Event::Text(s) if s == "Hi"))
-            .count();
-        assert_eq!(shown, 1, "{events:?}");
+        assert_eq!(shown_text(&events), "Hi", "{events:?}");
     }
 
     #[test]

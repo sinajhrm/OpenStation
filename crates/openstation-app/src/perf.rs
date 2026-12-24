@@ -78,8 +78,15 @@ pub fn note(line: &str) {
     if let Some(log) = LOG.get()
         && let Ok(mut f) = log.lock()
     {
-        let _ = writeln!(f, "{line}");
+        let _ = write_line(&mut *f, line);
     }
+}
+
+/// One log line, scrubbed of every registered secret (defence in depth:
+/// only timing text reaches the log today, but a file name or a call
+/// passed later must not carry a key into it).
+fn write_line(out: &mut dyn Write, line: &str) -> std::io::Result<()> {
+    writeln!(out, "{}", ai_core::secrets::Redactor::scrub(line))
 }
 
 /// End of a frame that took `total`: a slow one is written with its parts
@@ -642,6 +649,17 @@ mod tests {
         assert!(s.start.is_none() || on());
         drop(s);
         frame_end(1, Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_perf_log_line_holds_no_registered_secret() {
+        use ai_core::secrets::Redactor;
+        let planted = "osk-perf-log-3c9e1a7b5d2f-planted";
+        assert_eq!(Redactor::scrub(planted), planted, "registered before");
+        Redactor::register(planted);
+        let mut out = Vec::new();
+        write_line(&mut out, &format!("load {planted}.glb: 12.0 ms")).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "load ••••.glb: 12.0 ms\n");
     }
 
     #[test]

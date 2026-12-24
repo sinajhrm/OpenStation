@@ -24,7 +24,7 @@ use super::flow::{self, Ctx, Record, Revoked};
 use super::token::TokenSet;
 use super::{OAuth, OAuthError, Profile, store};
 use crate::crypto::{hex, sha256};
-use crate::secrets::SecretStore;
+use crate::secrets::{Redactor, SecretStore};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
@@ -265,6 +265,19 @@ fn take_lock(
     }
 }
 
+/// Register a kept sign-in's tokens (access, refresh, identity) with the
+/// [`Redactor`] as they are taken into the cache. (The sign-in profiles
+/// OpenStation has are public clients: there is no client secret to
+/// register.)
+fn register(rec: Option<&Record>) {
+    if let Some(t) = rec.and_then(|r| r.tokens.as_ref()) {
+        Redactor::register(&t.access_token);
+        for s in [&t.refresh_token, &t.id_token].into_iter().flatten() {
+            Redactor::register(s);
+        }
+    }
+}
+
 /// The sentence of a provider nobody is signed in to.
 fn not_signed_in(provider_id: &str) -> OAuthError {
     OAuthError::NotSignedIn(format!(
@@ -300,7 +313,7 @@ impl TokenCache {
     pub fn put(&self, provider_id: &str, rec: Record) {
         let slot = self.slot(provider_id);
         let mut slot = lock(&slot);
-        // Redactor: register (M8-3c3)
+        register(Some(&rec));
         *slot = Slot {
             rec: Some(rec),
             loaded: true,
@@ -359,7 +372,7 @@ impl TokenCache {
         if !slot.loaded {
             slot.rec = store::load(store, provider_id)?;
             slot.loaded = true;
-            // Redactor: register (M8-3c3)
+            register(slot.rec.as_ref());
         }
         let mut tokens = slot
             .rec
@@ -402,7 +415,7 @@ impl TokenCache {
                     .and_then(|r| r.tokens.as_ref())
                     .map(|t| t.access_token.as_str());
                 if kept_access != Some(tokens.access_token.as_str()) {
-                    // Redactor: register (M8-3c3)
+                    register(kept.as_ref());
                     slot.rec = kept;
                     slot.forced = false;
                     tokens = slot
@@ -426,7 +439,7 @@ impl TokenCache {
                     tokens: Some(renewed),
                     ..rec
                 };
-                // Redactor: register (M8-3c3)
+                register(Some(&rec));
                 slot.rec = Some(rec.clone());
                 slot.forced = false;
                 store::save(store, provider_id, &rec)?;
@@ -536,6 +549,168 @@ mod tests {
     }
 
     #[test]
+    fn tokens_taken_into_the_cache_are_registered_with_the_redactor() {
+        let access = "osk-oauth-access-6e5d4c3b2a19";
+        let refresh = "osk-oauth-refresh-0a9b8c7d6e5f";
+        let id = "osk-oauth-id-token-1f2e3d4c5b6a";
+        for v in [access, refresh, id] {
+            assert_eq!(Redactor::scrub(v), v, "{v} registered before the test");
+        }
+        let rec = Record {
+            tokens: Some(TokenSet {
+                access_token: access.to_owned(),
+                refresh_token: Some(refresh.to_owned()),
+                id_token: Some(id.to_owned()),
+                ..tokens(1_900_000_000, Some(3600))
+            }),
+            ..Record::default()
+        };
+        TokenCache::default().put("registered", rec);
+        for v in [access, refresh, id] {
+            assert_eq!(Redactor::scrub(&format!("<{v}>")), "<••••>", "{v}");
+        }
+    }
+
+    /// A sign-in with fixed endpoints on a port nothing listens on: no test
+    /// here reaches a network.
+    fn fixed_oauth() -> OAuth {
+        use super::super::{Endpoints, LoopHost, Redirect};
+        OAuth {
+            profile: Profile::Oidc,
+            client_id: "openstation-test".to_owned(),
+            scopes: Vec::new(),
+            resource: None,
+            endpoints: Endpoints::Fixed {
+                authorize: "http://127.0.0.1:1/authorize".to_owned(),
+                token: "http://127.0.0.1:1/token".to_owned(),
+                device: None,
+                revoke: None,
+                issuer: None,
+                jwks: None,
+                iss_param: false,
+            },
+            redirect: Redirect {
+                host: LoopHost::Ip4,
+                path: "/callback".to_owned(),
+                preferred_port: 0,
+            },
+            place: crate::KeyPlace::Bearer,
+            device: false,
+        }
+    }
+
+    /// A transport that gives one fixed token answer, in memory.
+    struct Canned(&'static [u8]);
+
+    impl crate::http::Transport for Canned {
+        fn send(
+            &self,
+            _req: &crate::http::HttpRequest,
+            sink: &mut dyn FnMut(&[u8]) -> bool,
+            _cancel: &AtomicBool,
+        ) -> Result<crate::http::HttpHead, crate::http::HttpError> {
+            if !sink(self.0) {
+                return Err(crate::http::HttpError::Cancelled);
+            }
+            Ok(crate::http::HttpHead {
+                status: 200,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    /// Every point where `access_token` takes tokens registers them: the
+    /// first load from the store, the re-read after another program
+    /// renewed the sign-in, and a renewal.
+    #[test]
+    fn access_token_registers_what_it_loads_rereads_and_renews() {
+        use crate::http::Unavailable;
+        use crate::secrets::MemoryStore;
+
+        const T0: u64 = 1_900_000_000;
+        let o = fixed_oauth();
+        let idle = AtomicBool::new(false);
+        let fresh = |access: &str| Record {
+            tokens: Some(TokenSet {
+                access_token: access.to_owned(),
+                ..tokens(T0, Some(3600))
+            }),
+            ..Record::default()
+        };
+
+        // The first load: an unexpired sign-in kept in the store.
+        let loaded = "osk-oauth-loaded-from-store-41c7d2";
+        assert_eq!(Redactor::scrub(loaded), loaded, "registered before");
+        let s = MemoryStore::default();
+        store::save(&s, "loaded", &fresh(loaded)).unwrap();
+        let cx = Ctx {
+            transport: &Unavailable,
+            now: T0,
+            cancel: &idle,
+        };
+        let got = TokenCache::default().access_token("loaded", &o, &s, &cx);
+        assert_eq!(got.unwrap(), loaded);
+        assert_eq!(Redactor::scrub(&format!("<{loaded}>")), "<••••>");
+
+        // The re-read: this program's token is due, another program kept a
+        // renewed one meanwhile (found under the lock, nothing renewed).
+        let reread = "osk-oauth-reread-under-lock-9b3e60";
+        assert_eq!(Redactor::scrub(reread), reread, "registered before");
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-oauth-unit-reread-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = MemoryStore::default();
+        let cache = TokenCache::default();
+        assert!(cache.set_lock_dir(dir.clone()));
+        cache.put("reread", fresh("osk-oauth-old-due-token-5d1a"));
+        let due = T0 + 3600 - 30;
+        store::save(
+            &s,
+            "reread",
+            &Record {
+                tokens: Some(TokenSet {
+                    access_token: reread.to_owned(),
+                    ..tokens(due, Some(3600))
+                }),
+                ..Record::default()
+            },
+        )
+        .unwrap();
+        let cx = Ctx {
+            transport: &Unavailable,
+            now: due,
+            cancel: &idle,
+        };
+        assert_eq!(cache.access_token("reread", &o, &s, &cx).unwrap(), reread);
+        assert_eq!(Redactor::scrub(&format!("<{reread}>")), "<••••>");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A renewal: the server's new access and refresh tokens.
+        let renewed = "osk-oauth-renewed-access-2f8c4e";
+        let rotated = "osk-oauth-rotated-refresh-7a0d13";
+        for v in [renewed, rotated] {
+            assert_eq!(Redactor::scrub(v), v, "{v} registered before");
+        }
+        let s = MemoryStore::default();
+        let cache = TokenCache::default();
+        cache.put("renewed", fresh("osk-oauth-due-before-renewal-c3"));
+        let server = Canned(
+            br#"{"access_token":"osk-oauth-renewed-access-2f8c4e","token_type":"Bearer","expires_in":3600,"refresh_token":"osk-oauth-rotated-refresh-7a0d13"}"#,
+        );
+        let cx = Ctx {
+            transport: &server,
+            now: due,
+            cancel: &idle,
+        };
+        assert_eq!(cache.access_token("renewed", &o, &s, &cx).unwrap(), renewed);
+        for v in [renewed, rotated] {
+            assert_eq!(Redactor::scrub(&format!("<{v}>")), "<••••>", "{v}");
+        }
+    }
+
+    #[test]
     fn the_margin_is_a_tenth_of_the_lifetime_within_bounds() {
         const T0: u64 = 1_900_000_000;
         // An hour: 360 s, cut to 300.
@@ -611,8 +786,6 @@ mod tests {
 
     #[test]
     fn a_lock_held_elsewhere_leaves_a_usable_token_in_use() {
-        use super::super::{Endpoints, LoopHost, Redirect};
-        use crate::KeyPlace;
         use crate::http::Unavailable;
         use crate::secrets::MemoryStore;
 
@@ -627,28 +800,7 @@ mod tests {
         // Another program holds the lock (a fresh file) and keeps it.
         std::fs::write(lock_path(&dir, ID), "1").unwrap();
 
-        let o = OAuth {
-            profile: Profile::Oidc,
-            client_id: "openstation-test".to_owned(),
-            scopes: Vec::new(),
-            resource: None,
-            endpoints: Endpoints::Fixed {
-                authorize: "http://127.0.0.1:1/authorize".to_owned(),
-                token: "http://127.0.0.1:1/token".to_owned(),
-                device: None,
-                revoke: None,
-                issuer: None,
-                jwks: None,
-                iss_param: false,
-            },
-            redirect: Redirect {
-                host: LoopHost::Ip4,
-                path: "/callback".to_owned(),
-                preferred_port: 0,
-            },
-            place: KeyPlace::Bearer,
-            device: false,
-        };
+        let o = fixed_oauth();
         let s = MemoryStore::default();
         let rec = Record {
             tokens: Some(tokens(T0, Some(3600))),
