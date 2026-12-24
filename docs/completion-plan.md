@@ -10,7 +10,7 @@ Written 2026-12-23, when the user asked for a plan to finish every milestone, th
 - **This file** is the index: what is open, what needs a person, the package groups and the order.
 - **[plan/README.md](plan/README.md)** holds the decisions every brief must follow and the working rules for a package. Read it before a brief.
 - **One brief per area** in `docs/plan/`: what exists (file and line), what is missing, the facts with their sources, the chosen approach, and each package's files, tests and scenario ids. Each brief was written by a researcher, re-checked by a second agent against its sources (about 480 facts confirmed, about 160 corrected), compared with the others by a critic, and then brought in line with the decisions.
-- **[plan/packages.tsv](plan/packages.tsv)** lists all 212 packages with their brief, whether they build the app, their size, what they depend on and their status (`open`, `running`, `done`, `optional`, `with-user`). A package is ready when everything it depends on is `done`.
+- **[plan/packages.tsv](plan/packages.tsv)** lists all 213 packages with their brief, whether they build the app, their size, what they depend on and their status (`open`, `running`, `done`, `optional`, `with-user`). A package is ready when everything it depends on is `done`.
 
 ## Where we stand (2026-12-24)
 

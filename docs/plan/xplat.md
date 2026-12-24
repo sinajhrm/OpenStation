@@ -428,7 +428,7 @@ Order and waves (critic section 5): REL-c2 in wave 10 (small-crate lane, after M
 - **Docs:** progress.md (output quoted; "checked, not built or run"); decisions.md one line (targets installed under D9, why); USER_GUIDE "Building" (how to cross-check).
 
 ### REL-c2 - HTTPS through the system curl (M; ai-core only, does not build the app crate)
-- **Depends on:** the user's OK on D8; M8-3c1 (netguard, `HttpRequest.purpose`, `netguard::allow` in the tests); M8-2a6 (`timeout_ms`, `HttpError::Unreachable`/`Reach`, its tests in `winhttp_local.rs`); M8-3b-4 (its tests in `winhttp_local.rs`). M6-a4 lands later and writes its test into `http_local.rs` (F16, m6-rws already says so).
+- **Depends on:** the user's OK on D8; M8-3c1 (netguard, `HttpRequest.purpose`, `netguard::allow` in the tests); M8-2a6a, the ai-core half of M8-2a6 since 2026-12-24 (`timeout_ms`, `HttpError::Unreachable`/`Reach`, its tests in `winhttp_local.rs`; where this brief says M8-2a6 for those, it means M8-2a6a); M8-3b-4 (its tests in `winhttp_local.rs`). M6-a4 lands later and writes its test into `http_local.rs` (F16, m6-rws already says so).
 - **Files:** add `crates/ai-core/src/curl.rs`; change `http.rs` (`system()`, module docs at `:5-9`, the `Unsupported` text), `lib.rs` (`pub mod curl;` and the doc list at `:11`); rename `tests/winhttp_local.rs` to `tests/http_local.rs` (carrying every test the earlier packages added) and make it run every test for each transport available: `[WinHttp (cfg windows), Curl::system() if available()]` (on Windows both run: curl 8.23 is present).
 - **Unit tests (`curl.rs`):**
   - `config_quotes_escapes_and_refuses_line_breaks`: `\`, `"`, tab, VT; CR/LF in a header or the URL refused.
