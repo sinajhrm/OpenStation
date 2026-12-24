@@ -94,6 +94,10 @@ pub struct AppAutomation {
     /// script can list the reports after the window stopped. Only read:
     /// such a run installs no crash hook and writes no report there.
     pub crash_reports: Option<std::path::PathBuf>,
+    /// The controller the `controller.*` commands act on
+    /// ([`crate::controller_host`]): made at the first of them, none on a
+    /// trial copy (where every one of them is refused).
+    pub controller: crate::controller_host::ControllerSlot,
 }
 
 /// The viewport's playback of the last run: the same for a station's run
@@ -141,6 +145,7 @@ impl AppAutomation {
             collisions: None,
             diag: None,
             crash_reports: None,
+            controller: crate::controller_host::ControllerSlot::NotYet,
         }
     }
 
@@ -179,6 +184,9 @@ impl AppAutomation {
     /// - `diag`: none: nothing tried on a copy reads the user's logs or
     ///   crash reports or opens their folder.
     /// - `crash_reports`: none, for the same reason.
+    /// - `controller`: marked as a trial copy's: the controller is one
+    ///   thing, not part of the station, so no `controller.*` command runs
+    ///   on a copy.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -194,6 +202,7 @@ impl AppAutomation {
             collisions: None,
             diag: None,
             crash_reports: None,
+            controller: crate::controller_host::ControllerSlot::TrialCopy,
         }
     }
 
@@ -407,7 +416,11 @@ fn report_out(
 impl AppAutomation {
     /// Run a procedure of the imported cell (any runnable one, not only
     /// `main`), from the robot's current joints.
-    fn simulate_cell(&mut self, request: &SimulationRequest) -> Result<SimulationReport> {
+    fn simulate_cell(
+        &mut self,
+        request: &SimulationRequest,
+        speed_pct: u8,
+    ) -> Result<SimulationReport> {
         let Some(cell) = self.state.cell.as_mut() else {
             return Err(AutomationError::InvalidState {
                 reason: "no controller backup is open".to_owned(),
@@ -426,7 +439,8 @@ impl AppAutomation {
         let settings = crate::imported::RunSettings {
             entry: request.entry.clone(),
             start_joints,
-            speed_override: 1.0,
+            // 100 % is 1.0 to the bit.
+            speed_override: f64::from(speed_pct.clamp(1, 100)) / 100.0,
             warm_start: false,
         };
         let io = self.state.io.setup_for_run(Some(&*cell));
@@ -823,8 +837,29 @@ impl AutomationHook for AppAutomation {
     }
 
     fn simulate(&mut self, request: &SimulationRequest) -> Result<SimulationReport> {
+        self.simulate_with(request, 100)
+    }
+
+    fn probe(&self, probe: &Probe) -> Result<ProbeValue> {
+        self.probe_value(probe)
+    }
+}
+
+impl AppAutomation {
+    /// [`AutomationHook::simulate`] at a speed override of `speed_pct`
+    /// percent (1 to 100; 100 is what `simulate` runs at): the engine's
+    /// `simulate speed=`. The request type of the automation API stays as
+    /// it is; the override is this application's own.
+    ///
+    /// # Errors
+    /// As [`AutomationHook::simulate`].
+    pub fn simulate_with(
+        &mut self,
+        request: &SimulationRequest,
+        speed_pct: u8,
+    ) -> Result<SimulationReport> {
         if self.state.cell.is_some() {
-            return self.simulate_cell(request);
+            return self.simulate_cell(request, speed_pct);
         }
         if !request.entry.eq_ignore_ascii_case("main") {
             return Err(AutomationError::InvalidState {
@@ -841,15 +876,22 @@ impl AutomationHook for AppAutomation {
         };
         let started = std::time::Instant::now();
         crate::diag::log_run_start("main");
-        let controls = program::RunControls {
-            io: self.state.io.setup_for_run(None),
-            ..program::RunControls::default()
-        };
-        let sim =
-            program::simulate_with(&self.state.station, robot, &self.state.program, &controls)
-                .map_err(|e| AutomationError::InvalidState {
-                    reason: format!("simulation could not start: {e}"),
-                })?;
+        // The options every station run starts from: a controller that
+        // hosts the station's program is given the same.
+        let opts = program::station_run_options(
+            &self.state,
+            "main",
+            speed_pct,
+            &program::RunControls::default(),
+        );
+        let sim = program::generate_source(&self.state.station, Some(robot), &self.state.program)
+            .map_err(program::SimError::Program)
+            .and_then(|source| {
+                program::run_with_options(&robot.model, source, &self.state.program.robotware, opts)
+            })
+            .map_err(|e| AutomationError::InvalidState {
+                reason: format!("simulation could not start: {e}"),
+            })?;
         let report = &sim.report;
         crate::diag::log_run("main", report);
         let outcome = report.error.clone();
@@ -882,7 +924,8 @@ impl AutomationHook for AppAutomation {
         Ok(out)
     }
 
-    fn probe(&self, probe: &Probe) -> Result<ProbeValue> {
+    /// [`AutomationHook::probe`].
+    fn probe_value(&self, probe: &Probe) -> Result<ProbeValue> {
         match probe {
             Probe::EntityList => {
                 let mut names: Vec<EntityId> = self
@@ -1000,6 +1043,22 @@ impl AutomationHook for AppAutomation {
             )),
             _ => Err(unsupported("this probe", "a later milestone")),
         }
+    }
+
+    /// The canonical text of the last run's execution log: every executed
+    /// statement and every event with its virtual time in whole
+    /// microseconds and its `Module:line:col`
+    /// ([`virtual_controller::execlog`]). The same bytes for the same
+    /// program, options and actions, whichever way the run was started
+    /// (`simulate`, the window, a hosted controller). `None` without a
+    /// run, or when the text the run was made from no longer builds.
+    ///
+    /// The `ExecutionLog` probe keeps giving the report log; this is the
+    /// log that is hashed and compared between runs.
+    #[must_use]
+    pub fn last_exec_log_text(&self) -> Option<String> {
+        let sim = self.last_sim.as_ref()?;
+        crate::vcbuild::canonical_log(&self.state, &sim.source, &sim.report.exec_log)
     }
 }
 

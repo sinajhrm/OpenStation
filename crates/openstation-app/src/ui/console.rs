@@ -142,10 +142,13 @@ impl OpenStationApp {
                 Ok(Some(o)) => Ok(o),
                 Err(e) => Err(e),
             },
+            // (A run at a speed override of its own goes through the
+            // engine: the window's Simulate runs at 100 %.)
             "simulate"
-                if call
-                    .get("entry")
-                    .is_none_or(|e| e.eq_ignore_ascii_case("main")) =>
+                if call.get("speed").is_none()
+                    && call
+                        .get("entry")
+                        .is_none_or(|e| e.eq_ignore_ascii_case("main")) =>
             {
                 // The window's own run; a station's run is then checked for
                 // collisions in the background unless `collisions=false`

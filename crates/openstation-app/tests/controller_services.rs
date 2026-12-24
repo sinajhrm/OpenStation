@@ -1,0 +1,1560 @@
+//! The controller's execution services through the engine commands
+//! (`controller.*`) and through its host: the scenarios SC-M4-20 (steps,
+//! stops and the pointers on the virtual controller) and SC-M4-21 (the
+//! execution log of a run through the host is the log of a headless run),
+//! and the rules of the commands themselves.
+//!
+//! The backup of these tests is the synthetic sample
+//! (`write_sample_backup`) with its main module replaced by a program
+//! written here; nothing comes from a real cell.
+//!
+//! "The same log" and "equal hashes" compare runs made here, in one test
+//! run on one machine: no number of a run is compared with stored digits.
+//! Times inside moves come from another run of the same test.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use automation_api::{AutomationHook, Probe, ProbeValue, SimulationRequest};
+use controller_api::{ControllerError, ErrorKind, ExecState, RobotController, RunMode, StartMode};
+use openstation_app::api::{self, Call, CmdKind, Ctx, Outcome};
+use openstation_app::controller_host::{
+    ControllerHandle, HostCmd, HostCore, HostView, MAX_KEPT_EVENTS,
+};
+use openstation_app::hook::AppAutomation;
+use openstation_app::imported::write_sample_backup;
+use openstation_app::state::AppState;
+use openstation_app::{agent, program, vcbuild};
+use virtual_controller::controller::{Pace, VirtualController};
+use virtual_controller::exec::RunReport;
+
+// ---- Helpers -----------------------------------------------------------------
+
+/// A fresh folder of this test's own under the system temp folder.
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "openstation-controller-{tag}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Run a command without a window.
+fn try_run(app: &mut AppAutomation, text: &str) -> Result<Outcome, String> {
+    let call = Call::parse(text).unwrap();
+    let mut ctx = Ctx {
+        app,
+        settings: None,
+    };
+    api::run(&mut ctx, &call).map_err(|e| e.message)
+}
+
+#[track_caller]
+fn run(app: &mut AppAutomation, text: &str) -> Outcome {
+    try_run(app, text).unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+#[track_caller]
+fn fails(app: &mut AppAutomation, text: &str) -> String {
+    match try_run(app, text) {
+        Ok(o) => panic!("{text} should be refused, but: {}", o.message),
+        Err(e) => e,
+    }
+}
+
+/// The row of a listing that starts with `label`, without the label.
+#[track_caller]
+fn row<'a>(outcome: &'a Outcome, label: &str) -> &'a str {
+    outcome
+        .rows
+        .iter()
+        .find_map(|r| r.strip_prefix(label))
+        .unwrap_or_else(|| panic!("no row {label:?} in {:#?}", outcome.rows))
+}
+
+/// A pointer row `Module:line:col in Routine` as (module, line, routine).
+#[track_caller]
+fn pointer(text: &str) -> (String, u32, String) {
+    let (place, routine) = text
+        .split_once(" in ")
+        .unwrap_or_else(|| panic!("not a pointer: {text:?}"));
+    let mut parts = place.split(':');
+    let module = parts.next().unwrap().to_owned();
+    let line = parts.next().unwrap().parse().unwrap();
+    (module, line, routine.to_owned())
+}
+
+/// The program pointer of a `controller.state` listing.
+#[track_caller]
+fn pp(state: &Outcome) -> (String, u32, String) {
+    pointer(row(state, "program pointer: "))
+}
+
+/// The line (from 1) of the program below that holds `needle`.
+#[track_caller]
+fn line_of(needle: &str) -> u32 {
+    let at = MAIN
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} is not in the program"));
+    u32::try_from(MAIN[..at].matches('\n').count() + 1).unwrap()
+}
+
+/// The main module of the scenarios, in the sample backup's place: `main`
+/// calls `PathA` and `PathB` (three zoned linear moves and one to a stop
+/// point each), adds 1 to the module variable `nCount` after each, sets a
+/// digital output of the sample's EIO.cfg, waits half a second, and goes
+/// home (a joint move of the sample's system module: the one move planned
+/// after the change of the speed override in SC-M4-20). The tool and the
+/// work object are the sample's, which its other modules use.
+const MAIN: &str = "MODULE MainModule
+  PERS tooldata tTorch:=[TRUE,[[0,0,300],[1,0,0,0]],[3,[0,0,120],[1,0,0,0],0,0,0]];
+  TASK PERS wobjdata wTable:=[FALSE,TRUE,\"\",[[1300,-250,500],[1,0,0,0]],[[0,0,0],[1,0,0,0]]];
+  CONST robtarget pA1:=[[100,100,50],[0,0,1,0],[0,0,0,0],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];
+  CONST robtarget pA2:=[[300,100,50],[0,0,1,0],[0,0,0,0],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];
+  CONST robtarget pA3:=[[300,300,50],[0,0,1,0],[0,0,0,0],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];
+  CONST robtarget pA4:=[[100,300,50],[0,0,1,0],[0,0,0,0],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];
+  CONST robtarget pB1:=[[100,100,120],[0,0,1,0],[0,0,0,0],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];
+  CONST robtarget pB2:=[[300,100,120],[0,0,1,0],[0,0,0,0],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];
+  CONST robtarget pB3:=[[300,300,120],[0,0,1,0],[0,0,0,0],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];
+  CONST robtarget pB4:=[[100,300,120],[0,0,1,0],[0,0,0,0],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];
+  VAR num nCount := 0;
+  PROC main()
+    PathA;
+    nCount := nCount + 1;
+    PathB;
+    nCount := nCount + 1;
+    SetDO doTorch, 1;
+    WaitTime 0.5;
+    GoHome;
+  ENDPROC
+  PROC PathA()
+    MoveL pA1,v200,z10,tTorch\\WObj:=wTable;
+    MoveL pA2,v200,z10,tTorch\\WObj:=wTable;
+    MoveL pA3,v200,z10,tTorch\\WObj:=wTable;
+    MoveL pA4,v200,fine,tTorch\\WObj:=wTable;
+  ENDPROC
+  PROC PathB()
+    MoveL pB1,v200,z10,tTorch\\WObj:=wTable;
+    MoveL pB2,v200,z10,tTorch\\WObj:=wTable;
+    MoveL pB3,v200,z10,tTorch\\WObj:=wTable;
+    MoveL pB4,v200,fine,tTorch\\WObj:=wTable;
+  ENDPROC
+ENDMODULE
+";
+
+/// The synthetic backup in the new folder `dir/name`: the sample backup
+/// with [`MAIN`] as its main module (written with CRLF line ends, as the
+/// sample's files are).
+fn backup_folder(dir: &Path, name: &str) -> PathBuf {
+    let cell = dir.join(name);
+    write_sample_backup(&cell).unwrap();
+    let main = cell
+        .join("RAPID")
+        .join("TASK1")
+        .join("PROGMOD")
+        .join("MainModule.mod");
+    assert!(main.is_file(), "the sample's main module");
+    std::fs::write(&main, MAIN.replace('\n', "\r\n")).unwrap();
+    cell
+}
+
+/// That backup opened.
+fn backup_app(dir: &Path, name: &str) -> AppAutomation {
+    let cell = backup_folder(dir, name);
+    let mut app = AppAutomation::default();
+    run(&mut app, &format!("open path=\"{}\"", cell.display()));
+    let opened = app.state.cell.as_ref().expect("the backup is open");
+    assert!(opened.build.is_clean(), "{:#?}", opened.build.diagnostics);
+    app
+}
+
+/// The demo station.
+fn demo() -> AppAutomation {
+    AppAutomation::new(AppState::demo())
+}
+
+/// The canonical execution log of the program loaded in the controller.
+fn execlog(app: &mut AppAutomation) -> Vec<String> {
+    run(app, "controller.execlog").rows
+}
+
+/// The SHA-256 of that log.
+fn execlog_hash(app: &mut AppAutomation) -> String {
+    let hash = run(app, "controller.execlog hash=true");
+    assert_eq!(hash.rows.len(), 1);
+    assert_eq!(hash.rows[0].len(), 64, "{}", hash.rows[0]);
+    hash.rows[0].clone()
+}
+
+/// A virtual time in whole microseconds as `controller.wait until=` takes
+/// it.
+fn seconds(us: u64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
+/// The last run's timed instructions of the main module, as (line,
+/// start, end).
+fn marks_of_main(app: &AppAutomation) -> Vec<(u32, f64, f64)> {
+    let cell = app.state.cell.as_ref().expect("a backup");
+    let main = cell
+        .modules
+        .iter()
+        .position(|m| m.file_name == "MainModule.mod")
+        .expect("MainModule");
+    cell.insights
+        .as_ref()
+        .expect("the run's insights")
+        .marks
+        .iter()
+        .filter_map(|m| {
+            let at = m.at?;
+            (at.module == main).then(|| (u32::try_from(at.line).unwrap(), m.t_start, m.t_end))
+        })
+        .collect()
+}
+
+/// The mark of the instruction on the line that holds `needle`.
+#[track_caller]
+fn mark(marks: &[(u32, f64, f64)], needle: &str) -> (f64, f64) {
+    let line = line_of(needle);
+    marks
+        .iter()
+        .find(|(l, _, _)| *l == line)
+        .map(|(_, a, b)| (*a, *b))
+        .unwrap_or_else(|| panic!("no mark on the line of {needle:?}: {marks:?}"))
+}
+
+// ---- SC-M4-20 ------------------------------------------------------------------
+
+/// The steps of the scenario up to the watch: load, three steps into.
+fn load_and_step(app: &mut AppAutomation) {
+    let loaded = run(app, "controller.load");
+    assert!(
+        loaded.message.starts_with("loaded the backup's task ("),
+        "{}",
+        loaded.message
+    );
+    for _ in 0..3 {
+        run(app, "controller.start step=into");
+    }
+}
+
+/// SC-M4-20: step, stop and the program pointer on the virtual controller.
+#[test]
+fn sc_m4_20_step_pause_and_pointers_on_the_virtual_controller() {
+    let dir = scratch("sc-m4-20");
+
+    // GIVEN the synthetic backup; WHEN controller.load and three steps
+    // into; THEN after each step the robot stands and the program pointer
+    // is on the line the scenario names.
+    let mut app = backup_app(&dir, "a");
+    run(&mut app, "controller.load");
+    let not_started = run(&mut app, "controller.state");
+    assert_eq!(row(&not_started, "state: "), "stopped: not started");
+    assert_eq!(row(&not_started, "motion pointer: "), "none");
+    let want = [
+        ("    PathA;", "main"),
+        ("MoveL pA1", "PathA"),
+        ("MoveL pA2", "PathA"),
+    ];
+    let mut joints = Vec::new();
+    for (needle, routine) in want {
+        let stepped = run(&mut app, "controller.start step=into");
+        assert!(
+            stepped.message.starts_with("stepped"),
+            "{}",
+            stepped.message
+        );
+        let state = run(&mut app, "controller.state");
+        assert_eq!(row(&state, "state: "), "stopped: the step is done");
+        assert_eq!(
+            pp(&state),
+            ("MainModule".to_owned(), line_of(needle), routine.to_owned()),
+            "after the step to {needle}"
+        );
+        // The robot stands: the same joints and the same virtual time at
+        // two later states.
+        let later = run(&mut app, "controller.state");
+        assert_eq!(row(&state, "joints (deg): "), row(&later, "joints (deg): "));
+        assert_eq!(row(&state, "virtual time: "), row(&later, "virtual time: "));
+        joints.push(row(&state, "joints (deg): ").to_owned());
+    }
+    // The third step made PathA's first move: the robot is elsewhere, and
+    // the motion pointer is on that move.
+    assert_eq!(joints[0], joints[1]);
+    assert_ne!(joints[1], joints[2]);
+    let state = run(&mut app, "controller.state");
+    assert_eq!(
+        pointer(row(&state, "motion pointer: ")),
+        (
+            "MainModule".to_owned(),
+            line_of("MoveL pA1"),
+            "PathA".to_owned()
+        )
+    );
+    let watched = run(&mut app, "controller.watch add=nCount");
+    assert_eq!(watched.rows, ["nCount = 0 (num)"]);
+
+    // The same steps on a second copy of the backup, run to the end at
+    // 100 %: where PathB's moves are in time, and the log to compare with.
+    let mut full = backup_app(&dir, "full");
+    load_and_step(&mut full);
+    run(&mut full, "controller.start");
+    let ended = run(&mut full, "controller.wait");
+    assert_eq!(row(&ended, "state: "), "stopped: the program ended");
+    let full_marks = marks_of_main(&full);
+    let (b2_start, b2_end) = mark(&full_marks, "MoveL pB2");
+    assert!(b2_end > b2_start);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let inside_b = ((b2_start + b2_end) / 2.0 * 1e6) as u64;
+    let full_log = execlog(&mut full);
+
+    // WHEN controller.start; controller.wait until=<a time inside PathB's
+    // chain>; THEN the program pointer is on PathB's last line (the move
+    // to the stop point played the whole chain, so the interpreter is
+    // past it) while the motion pointer is on one of PathB's moves, and
+    // nCount reads 1.
+    let started = run(&mut app, "controller.start");
+    assert!(
+        started.message.starts_with("started"),
+        "{}",
+        started.message
+    );
+    let at = run(
+        &mut app,
+        &format!("controller.wait until={}", seconds(inside_b)),
+    );
+    assert_eq!(row(&at, "state: "), "stopped");
+    assert_eq!(
+        row(&at, "virtual time: "),
+        format!("{} s", seconds(inside_b))
+    );
+    assert_eq!(
+        pp(&at),
+        (
+            "MainModule".to_owned(),
+            line_of("PROC PathB()") + 5,
+            "PathB".to_owned()
+        )
+    );
+    assert_eq!(
+        pointer(row(&at, "motion pointer: ")),
+        (
+            "MainModule".to_owned(),
+            line_of("MoveL pB2"),
+            "PathB".to_owned()
+        )
+    );
+    assert_eq!(run(&mut app, "controller.watch").rows, ["nCount = 1 (num)"]);
+
+    // WHEN controller.speed pct=50; controller.start; controller.wait;
+    // THEN the run ends with nCount 2.
+    let slower = run(&mut app, "controller.speed pct=50");
+    assert!(
+        slower.message.starts_with("speed override 50 %"),
+        "{}",
+        slower.message
+    );
+    run(&mut app, "controller.start");
+    let ended = run(&mut app, "controller.wait");
+    assert_eq!(row(&ended, "state: "), "stopped: the program ended");
+    assert_eq!(row(&ended, "speed override: "), "50 %");
+    assert_eq!(run(&mut app, "controller.watch").rows, ["nCount = 2 (num)"]);
+    let log = execlog(&mut app);
+    let hash = execlog_hash(&mut app);
+
+    // The canonical log equals that of another headless run that sets
+    // 50 % at the same microsecond, however its time was cut.
+    let mut replay = backup_app(&dir, "replay");
+    load_and_step(&mut replay);
+    run(&mut replay, "controller.start");
+    run(
+        &mut replay,
+        &format!("controller.wait until={}", seconds(inside_b / 2)),
+    );
+    run(&mut replay, "controller.start");
+    run(
+        &mut replay,
+        &format!("controller.wait until={}", seconds(inside_b)),
+    );
+    run(&mut replay, "controller.speed pct=50");
+    run(&mut replay, "controller.start");
+    run(&mut replay, "controller.wait");
+    assert_eq!(execlog(&mut replay), log);
+    assert_eq!(execlog_hash(&mut replay), hash);
+
+    // One Control record names the change, at that microsecond; the run
+    // at 100 % has none, and is the same log up to there.
+    let controls: Vec<usize> = (0..log.len())
+        .filter(|i| log[*i].contains(" control - "))
+        .collect();
+    assert_eq!(controls.len(), 1, "{log:#?}");
+    let change = &log[controls[0]];
+    assert!(
+        change.starts_with(&format!("{} ", seconds(inside_b)))
+            && change.contains("speed override 50 %"),
+        "{change}"
+    );
+    assert!(!full_log.iter().any(|l| l.contains(" control - ")));
+    assert_eq!(log[..controls[0]], full_log[..controls[0]]);
+    assert_ne!(hash, execlog_hash(&mut full));
+
+    // The moves planned before the change keep their times (PathB's whole
+    // chain was planned when its last move ran); the move planned after
+    // it takes longer than at 100 %; the wait takes its 0.5 s in both.
+    let marks = marks_of_main(&app);
+    for needle in ["MoveL pB1", "MoveL pB2", "MoveL pB3", "MoveL pB4"] {
+        assert_eq!(mark(&marks, needle), mark(&full_marks, needle), "{needle}");
+    }
+    let duration = |marks: &[(u32, f64, f64)], needle: &str| {
+        let (a, b) = mark(marks, needle);
+        b - a
+    };
+    for marks in [&marks, &full_marks] {
+        let wait = duration(marks, "WaitTime 0.5");
+        assert!((wait - 0.5).abs() < 1e-9, "the wait took {wait} s");
+    }
+    let home = |app: &AppAutomation| {
+        let report = &app.last_sim.as_ref().expect("the last run").report;
+        let last = report.marks.last().expect("marks");
+        last.t_end - last.t_start
+    };
+    assert!(
+        home(&app) > home(&full) * 1.2,
+        "going home took {} s at 50 % and {} s at 100 %",
+        home(&app),
+        home(&full)
+    );
+    assert!(
+        log.iter().any(|l| l.contains("WaitTime 0.5 s"))
+            && full_log.iter().any(|l| l.contains("WaitTime 0.5 s"))
+    );
+}
+
+// ---- Run insights of a hosted run -------------------------------------------------
+
+/// The lines of the main module whose moves the last run's insights list
+/// as slower than their speed data.
+fn slow_lines(app: &AppAutomation) -> Vec<u32> {
+    let insights = app
+        .state
+        .cell
+        .as_ref()
+        .and_then(|c| c.insights.as_ref())
+        .expect("the run's insights");
+    insights
+        .slow
+        .iter()
+        .filter_map(|s| insights.marks.get(s.mark)?.at)
+        .map(|at| u32::try_from(at.line).unwrap())
+        .collect()
+}
+
+/// The speed override the last run's move on the line of `needle` was
+/// planned with.
+#[track_caller]
+fn planned_with(app: &AppAutomation, needle: &str) -> Option<f64> {
+    let line = usize::try_from(line_of(needle)).unwrap();
+    let cell = app.state.cell.as_ref().expect("a backup");
+    let main = cell
+        .modules
+        .iter()
+        .position(|m| m.file_name == "MainModule.mod")
+        .expect("MainModule");
+    let insights = cell.insights.as_ref().expect("the run's insights");
+    let report = &app.last_sim.as_ref().expect("the last run").report;
+    assert_eq!(insights.marks.len(), report.marks.len());
+    let i = insights
+        .marks
+        .iter()
+        .position(|m| m.at.is_some_and(|at| at.module == main && at.line == line))
+        .unwrap_or_else(|| panic!("no mark on the line of {needle:?}"));
+    report.marks[i].speed_override
+}
+
+/// A run of the scenario's backup whose speed override is `first` up to
+/// the middle of the move on the line of `inside`, and `then` from there.
+fn run_with_a_change(dir: &Path, name: &str, first: u8, inside: &str, then: u8) -> AppAutomation {
+    // Where that move is in time, from a run at `first` all the way.
+    let mut whole = backup_app(dir, &format!("{name}-whole"));
+    run(&mut whole, &format!("controller.speed pct={first}"));
+    run(&mut whole, "controller.load");
+    run(&mut whole, "controller.start");
+    run(&mut whole, "controller.wait");
+    // Nothing of the program is slower than its speed data at one
+    // override for the whole run.
+    assert_eq!(
+        slow_lines(&whole),
+        Vec::<u32>::new(),
+        "{first} % all the way"
+    );
+    let (start, end) = mark(&marks_of_main(&whole), inside);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let at = ((start + end) / 2.0 * 1e6) as u64;
+
+    let mut app = backup_app(dir, name);
+    run(&mut app, &format!("controller.speed pct={first}"));
+    run(&mut app, "controller.load");
+    run(&mut app, "controller.start");
+    run(&mut app, &format!("controller.wait until={}", seconds(at)));
+    run(&mut app, &format!("controller.speed pct={then}"));
+    run(&mut app, "controller.start");
+    let ended = run(&mut app, "controller.wait");
+    assert_eq!(row(&ended, "state: "), "stopped: the program ended");
+    app
+}
+
+/// "Slower than their speed data" judges each move by the speed override
+/// it was planned with. A chain of fly-by points is planned as a whole, so
+/// a change of the override while the robot is on it does not reach its
+/// later moves, although they begin after the change.
+#[test]
+fn a_move_is_judged_by_the_override_it_was_planned_with() {
+    let dir = scratch("planned-override");
+    let duration = |app: &AppAutomation, needle: &str| {
+        let (a, b) = mark(&marks_of_main(app), needle);
+        b - a
+    };
+
+    // From 25 % to 100 % while the robot is on PathB's second move: the
+    // rest of that chain was planned at 25 % and runs at 25 %, which is
+    // not slow for a move planned at 25 %.
+    let up = run_with_a_change(&dir, "up", 25, "MoveL pB2", 100);
+    for needle in [
+        "MoveL pA1",
+        "MoveL pA4",
+        "MoveL pB1",
+        "MoveL pB3",
+        "MoveL pB4",
+    ] {
+        assert_eq!(planned_with(&up, needle), Some(0.25), "{needle}");
+    }
+    // (They did run at a quarter of their speed: four times a move of the
+    // same length at 100 %, which the run below has.)
+    assert_eq!(slow_lines(&up), Vec::<u32>::new());
+    // The run's settings name the override it started with, in the cell's
+    // insights as for playback.
+    let cell = up.state.cell.as_ref().unwrap();
+    assert_eq!(
+        cell.insights.as_ref().unwrap().settings.speed_override,
+        0.25
+    );
+    assert_eq!(
+        up.last_sim
+            .as_ref()
+            .and_then(|s| s.run())
+            .map(|r| r.speed_override),
+        Some(0.25)
+    );
+    // Going home was planned after the change: at 100 %.
+    let report = &up.last_sim.as_ref().unwrap().report;
+    assert_eq!(
+        report.marks.last().and_then(|m| m.speed_override),
+        Some(1.0)
+    );
+
+    // From 100 % to 25 % while the robot is on PathA's second move: PathA
+    // keeps its 100 %, and PathB, planned after the change, is judged at
+    // the 25 % it ran at.
+    let down = run_with_a_change(&dir, "down", 100, "MoveL pA2", 25);
+    for needle in ["MoveL pA1", "MoveL pA3", "MoveL pA4"] {
+        assert_eq!(planned_with(&down, needle), Some(1.0), "{needle}");
+    }
+    for needle in ["MoveL pB1", "MoveL pB2", "MoveL pB4"] {
+        assert_eq!(planned_with(&down, needle), Some(0.25), "{needle}");
+    }
+    assert_eq!(slow_lines(&down), Vec::<u32>::new());
+    // The two runs' moves of the same length, the one at a quarter of the
+    // other's speed: far enough apart that a move judged by the wrong
+    // override is listed (more than twice its time, and half a second).
+    let (quarter, full) = (duration(&up, "MoveL pB3"), duration(&down, "MoveL pA3"));
+    assert!(
+        quarter > 3.0 * full && quarter - full > 1.0,
+        "{quarter} s at 25 % against {full} s at 100 %"
+    );
+    let (quarter, full) = (duration(&down, "MoveL pB3"), duration(&down, "MoveL pA3"));
+    assert!(
+        quarter > 3.0 * full && quarter - full > 1.0,
+        "{quarter} s at 25 % against {full} s at 100 %"
+    );
+}
+
+/// `controller.wait` (until the program stops) has no end for a program
+/// that runs in cycles: it is refused, and a time or a stop at the end of
+/// the cycle gives it one.
+#[test]
+fn controller_wait_needs_an_end_for_a_program_in_cycles() {
+    let mut app = demo();
+    run(&mut app, "controller.load");
+    run(&mut app, "controller.start cycle=forever");
+    // (A short wall time limit: a wait that took the program on would give
+    // up after it with another sentence, not run for an hour.)
+    let said = fails(&mut app, "controller.wait timeout=5");
+    assert_eq!(
+        said,
+        "the program runs in cycles and has no end to wait for: give controller.wait a time \
+         (until=<seconds>), or ask for a stop at the end of the cycle first (controller.stop \
+         mode=cycle)"
+    );
+    assert_eq!(
+        fails(&mut app, "controller.wait until=stopped timeout=5"),
+        said
+    );
+    // Nothing ran meanwhile.
+    let state = run(&mut app, "controller.state");
+    assert_eq!(row(&state, "state: "), "running");
+    assert_eq!(row(&state, "virtual time: "), "0.000000 s");
+    assert_eq!(row(&state, "cycle: "), "forever");
+    // To a time: the program is stopped there, in a later cycle.
+    let once = {
+        let mut one = demo();
+        run(&mut one, "controller.load");
+        run(&mut one, "controller.start");
+        let ended = run(&mut one, "controller.wait");
+        assert_eq!(row(&ended, "state: "), "stopped: the program ended");
+        one.last_sim.as_ref().unwrap().report.cycle_time_s
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let later = (once * 2.5 * 1e6) as u64;
+    let at = run(
+        &mut app,
+        &format!("controller.wait until={}", seconds(later)),
+    );
+    assert_eq!(row(&at, "state: "), "stopped");
+    assert_eq!(row(&at, "virtual time: "), format!("{} s", seconds(later)));
+    // (Which cycle that is depends on how long the later cycles take: the
+    // robot begins them where the program left it.)
+    let cycles_started = |app: &mut AppAutomation| {
+        execlog(app)
+            .iter()
+            .filter(|l| l.contains(" control - ") && l.contains("cycle "))
+            .count()
+    };
+    let before = cycles_started(&mut app);
+    assert!(before >= 2, "{:#?}", execlog(&mut app));
+    // With a stop at the end of the cycle asked for, the wait has its end:
+    // the cycle in progress, and no other after it.
+    run(&mut app, "controller.start cycle=forever");
+    run(&mut app, "controller.stop mode=cycle");
+    let ended = run(&mut app, "controller.wait");
+    assert_eq!(row(&ended, "state: "), "stopped at the end of the cycle");
+    assert_eq!(cycles_started(&mut app), before);
+    // A program that runs once has its end, as before.
+    run(&mut app, "controller.start");
+    let ended = run(&mut app, "controller.wait");
+    assert_eq!(row(&ended, "state: "), "stopped: the program ended");
+    assert_eq!(cycles_started(&mut app), before);
+}
+
+/// A window's host follows the clock also while commands keep coming: the
+/// wall time up to a command is the running program's.
+#[test]
+fn commands_sent_while_a_program_runs_cost_it_no_time() {
+    let dir = scratch("host-clock");
+    let app = backup_app(&dir, "a");
+    let program = vcbuild::open_program(&app.state, "main").unwrap();
+    let mut controller = VirtualController::new(program.robot, program.base, program.start_joints);
+    controller.load_built(program.built).unwrap();
+    let handle = ControllerHandle::threaded(controller).unwrap();
+    // The wall clock and the virtual time, both read on the host's thread:
+    // where the program is started, and after the last command.
+    let (tx, rx) = mpsc::channel::<(Instant, u64)>();
+    let at_start = tx.clone();
+    handle
+        .call_virtual(move |vc| {
+            vc.start(StartMode::Continue, RunMode::Once)?;
+            let _ = at_start.send((Instant::now(), vc.now_us()));
+            Ok(String::new())
+        })
+        .unwrap();
+    // A client that asks for the state without a pause (a window that
+    // syncs its watch list, an AI client that polls).
+    let asking = Instant::now();
+    let mut asked = 0_u32;
+    while asking.elapsed() < Duration::from_millis(300) {
+        let exec = handle
+            .call(|c| Ok(format!("{:?}", c.state().exec)))
+            .unwrap();
+        assert_eq!(exec, "Running", "the program is over after {asked} calls");
+        asked += 1;
+    }
+    handle
+        .call_virtual(move |vc| {
+            let _ = tx.send((Instant::now(), vc.now_us()));
+            Ok(String::new())
+        })
+        .unwrap();
+    let (wall_0, virtual_0) = rx.recv().unwrap();
+    let (wall_1, virtual_1) = rx.recv().unwrap();
+    assert!(asked > 20, "{asked} calls");
+    let wall_us = wall_1.duration_since(wall_0).as_secs_f64() * 1e6;
+    #[allow(clippy::cast_precision_loss)]
+    let virtual_us = (virtual_1 - virtual_0) as f64;
+    // At real-time pace the program got the wall time that passed: never
+    // more, and all but what lies between the readings and the pumps next
+    // to them (a host that gave a running program no time across a
+    // command gets next to none here).
+    assert!(
+        virtual_us <= wall_us + 1.0 && virtual_us > 0.8 * wall_us,
+        "{virtual_us} µs of virtual time in {wall_us} µs of wall time, {asked} calls"
+    );
+}
+
+// ---- SC-M4-21 ------------------------------------------------------------------
+
+/// A run of the open source through a host that is pumped with scripted
+/// wall times.
+struct HostRun {
+    /// The canonical execution log.
+    log: String,
+    report: RunReport,
+    /// How many times the host was pumped, and what one pump cost (wall
+    /// microseconds).
+    pumps: usize,
+    median_us: f64,
+    max_us: f64,
+    /// The median of the last tenth of the pumps over the median of the
+    /// first tenth: a pump late in the run against one early in it.
+    late_over_early: f64,
+}
+
+/// Run the open source of `app` through a [`HostCore`] at real-time pace,
+/// pumped with frames of 7, 16.667 and 33.333 ms and one stall of 250 ms.
+/// At every pump the joints the host publishes are those of the finished
+/// run at the same virtual time.
+fn host_run(app: &AppAutomation) -> HostRun {
+    let program = vcbuild::open_program(&app.state, "main").unwrap();
+    let mut controller = VirtualController::new(program.robot, program.base, program.start_joints);
+    controller.load_built(program.built).unwrap();
+    let mut core = HostCore::new(controller);
+    core.apply(HostCmd::SetPace(Pace::RealTime(1.0)));
+    let (tx, rx) = mpsc::channel();
+    core.apply(HostCmd::Call(
+        Box::new(|c| {
+            c.start(StartMode::Continue, RunMode::Once)
+                .map(|()| String::new())
+        }),
+        tx,
+    ));
+    rx.try_recv().unwrap().unwrap();
+    let frames_ms = [7.0, 16.667, 33.333];
+    let mut published = Vec::new();
+    let mut costs = Vec::new();
+    while core.view().state.exec == ExecState::Running {
+        let i = published.len();
+        let ms = if i == 40 { 250.0 } else { frames_ms[i % 3] };
+        let before = Instant::now();
+        core.pump(Duration::from_secs_f64(ms / 1000.0));
+        costs.push(before.elapsed().as_secs_f64() * 1e6);
+        // Of the rule that a pump does no work that grows with the run,
+        // what holds without a clock, field by field of the view: no report
+        // of the run while it goes on (it is copied once, at the end), the
+        // events within their fixed number, nothing watched (none was
+        // asked for), the log's length and not the log. The pattern names
+        // every field, so a field added to the view does not compile here
+        // until it is weighed too.
+        let HostView {
+            state,
+            joints_rad,
+            watch,
+            events,
+            finished,
+            log_len: _,
+            started_with_pct: _,
+        } = core.view();
+        if state.exec == ExecState::Running {
+            assert!(finished.is_none(), "a report at pump {i}");
+        }
+        assert!(events.len() <= MAX_KEPT_EVENTS, "{} events", events.len());
+        assert!(watch.is_empty(), "{} watched values", watch.len());
+        published.push((state.virtual_time_s.unwrap(), *joints_rad));
+        assert!(i < 1_000_000, "the run does not end");
+    }
+    let report = core
+        .view_mut()
+        .finished
+        .take()
+        .expect("the report of the run that ended");
+    assert!(report.error.is_none(), "{:?}", report.error);
+    // The view holds no copy of the run: only the length of its log.
+    assert_eq!(core.view().log_len, report.exec_log.len());
+    for (t, joints) in &published {
+        assert_eq!(
+            program::joints_at(&report.trajectory, *t),
+            Some(*joints),
+            "the joints published at {t} s"
+        );
+    }
+    let (tx, rx) = mpsc::channel();
+    core.apply(HostCmd::Virtual(
+        Box::new(|vc| {
+            vc.exec_log_text()
+                .ok_or_else(|| ControllerError::new(ErrorKind::NotLoaded, "nothing loaded"))
+        }),
+        tx,
+    ));
+    let log = rx.try_recv().unwrap().unwrap();
+    // The median: what a pump costs when it only moves time. The few that
+    // plan a path cost what the planning costs, whatever ran before.
+    let median = |c: &[f64]| {
+        let mut sorted = c.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        sorted[sorted.len() / 2]
+    };
+    let tenth = (costs.len() / 10).max(1);
+    HostRun {
+        log,
+        report,
+        pumps: costs.len(),
+        median_us: median(&costs),
+        max_us: costs.iter().copied().fold(0.0, f64::max),
+        late_over_early: median(&costs[costs.len() - tenth..]) / median(&costs[..tenth]).max(1e-3),
+    }
+}
+
+/// A headless run of the open source: its log and the log's hash.
+fn headless_run(app: &mut AppAutomation) -> (String, String) {
+    run(app, "controller.load");
+    run(app, "controller.start");
+    let ended = run(app, "controller.wait");
+    assert_eq!(row(&ended, "state: "), "stopped: the program ended");
+    let mut log = execlog(app).join("\n");
+    log.push('\n');
+    (log, execlog_hash(app))
+}
+
+/// SC-M4-21: the log of a run through the host equals the headless log.
+#[test]
+#[allow(clippy::print_stdout)] // what one pump cost, for the progress notes
+fn sc_m4_21_host_run_log_equals_headless_log() {
+    let dir = scratch("sc-m4-21");
+    for what in ["the synthetic backup", "the demo station"] {
+        let make = |name: &str| {
+            if what == "the demo station" {
+                demo()
+            } else {
+                backup_app(&dir, name)
+            }
+        };
+        // GIVEN the source; WHEN it runs through the host's pump with
+        // irregular frames and headless.
+        let mut app = make("one");
+        let host = host_run(&app);
+        let (log, hash) = headless_run(&mut app);
+        // THEN the canonical logs are the same bytes and their hashes
+        // equal (two runs of this test, on this machine).
+        assert_eq!(host.log, log, "{what}");
+        assert_eq!(
+            backup::sha256::hex_digest(host.log.as_bytes()),
+            hash,
+            "{what}"
+        );
+        // A run with moves, cut into many pumps.
+        assert!(host.log.contains(" move "), "{what}:\n{}", host.log);
+        assert!(host.pumps > 50, "{what}: {} pumps", host.pumps);
+        // The headless run is kept as the last run, the same run.
+        let last = &app.last_sim.as_ref().expect("the last run").report;
+        assert_eq!(last.log, host.report.log, "{what}");
+        assert_eq!(last.final_joints, host.report.final_joints, "{what}");
+        assert_eq!(
+            app.last_exec_log_text().as_deref(),
+            Some(log.as_str()),
+            "{what}"
+        );
+        // A second headless run from the same start: the same hash.
+        let mut again = make("two");
+        assert_eq!(headless_run(&mut again).1, hash, "{what}");
+        // What one pump costs (wall time on this machine, for the notes;
+        // not a pass mark: the rule is that it does not grow with the run).
+        println!(
+            "pump cost, {what}: {} pumps of a run of {:.1} s with {} log records, median {:.1} \
+             us, max {:.1} us, late over early {:.2}",
+            host.pumps,
+            host.report.cycle_time_s,
+            host.report.exec_log.len(),
+            host.median_us,
+            host.max_us,
+            host.late_over_early
+        );
+    }
+}
+
+// ---- The commands' rules ---------------------------------------------------------
+
+#[test]
+fn controller_commands_refuse_without_a_program() {
+    let needs_one = "no program is loaded in the controller — run controller.load first";
+    let mut app = demo();
+    let export = scratch("no-program").join("log.txt");
+    for call in [
+        "controller.start".to_owned(),
+        "controller.start step=into".to_owned(),
+        "controller.stop".to_owned(),
+        "controller.pp".to_owned(),
+        "controller.pp to=main line=3".to_owned(),
+        "controller.restart".to_owned(),
+        "controller.watch".to_owned(),
+        "controller.watch add=nCount".to_owned(),
+        "controller.execlog".to_owned(),
+        "controller.execlog hash=true".to_owned(),
+        format!("controller.execlog.export path=\"{}\"", export.display()),
+        "controller.wait".to_owned(),
+    ] {
+        assert_eq!(fails(&mut app, &call), needs_one, "{call}");
+    }
+    assert!(!export.exists());
+    // What needs no program works, and says so.
+    let state = run(&mut app, "controller.state");
+    assert_eq!(row(&state, "state: "), "no program loaded");
+    run(&mut app, "controller.speed pct=40");
+    run(&mut app, "controller.opmode mode=manual");
+    let state = run(&mut app, "controller.state");
+    assert_eq!(row(&state, "speed override: "), "25 %");
+    assert_eq!(row(&state, "mode: "), "manual");
+    run(&mut app, "controller.opmode mode=auto");
+    assert_eq!(
+        row(&run(&mut app, "controller.state"), "speed override: "),
+        "40 %"
+    );
+    run(&mut app, "controller.motors on=false");
+    assert_eq!(row(&run(&mut app, "controller.state"), "motors: "), "off");
+    // Values that are none are refused by name.
+    for (call, why) in [
+        ("controller.speed pct=0", "is not a speed override"),
+        ("controller.speed pct=101", "is not a speed override"),
+        (
+            "controller.start step=back",
+            "is not one of into, over, out, motion",
+        ),
+        (
+            "controller.stop mode=now",
+            "is not one of stop, instr, cycle, qstop",
+        ),
+        (
+            "controller.opmode mode=fast",
+            "is not one of auto, manual, manual-full",
+        ),
+        ("controller.pace rate=never", "is not a pace"),
+        ("controller.pace rate=0", "is not a pace"),
+        (
+            "controller.pace rate=1000.5",
+            "is faster than a pace that follows the clock can be (at most 1000 robot seconds",
+        ),
+        (
+            "controller.pace rate=100000000000000000",
+            "give max to run the program as fast as it can be computed",
+        ),
+        ("controller.wait until=soon", "is not a virtual time"),
+        ("controller.wait until=1.2345678", "is not a virtual time"),
+    ] {
+        let said = fails(&mut app, call);
+        assert!(said.contains(why), "{call}: {said}");
+    }
+    // The pace is the window's.
+    assert!(fails(&mut app, "controller.pace rate=max").starts_with("the pace is for the window"),);
+    // A station without a robot has nothing to load.
+    let mut empty = AppAutomation::default();
+    let said = fails(&mut empty, "controller.load");
+    assert!(said.starts_with("the station has no robot"), "{said}");
+    // With the motors off a loaded program does not start.
+    run(&mut app, "controller.load");
+    let said = fails(&mut app, "controller.start");
+    assert!(said.starts_with("the motors are off"), "{said}");
+    run(&mut app, "controller.motors on=true");
+    run(&mut app, "controller.start");
+    // An entry that is no routine is refused at the load.
+    let said = fails(&mut demo(), "controller.load entry=Nowhere");
+    assert!(said.contains("no path named 'Nowhere'"), "{said}");
+}
+
+#[test]
+fn controller_wait_is_refused_with_a_window() {
+    use openstation_app::ui::Startup;
+    use openstation_app::ui::testkit::Headless;
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    let said = h.run("controller.wait").unwrap_err().message;
+    assert_eq!(
+        said,
+        "controller.wait is for scripts; the window shows the run live (controller.state says \
+         where it is)"
+    );
+    // Also with a program loaded and started.
+    h.run("controller.load").unwrap();
+    h.run("controller.pace rate=0.001").unwrap();
+    h.run("controller.start").unwrap();
+    assert!(h.run("controller.wait until=1").is_err());
+    h.run("controller.stop").unwrap();
+}
+
+/// Every `controller.*` command, with arguments that pass the engine's
+/// own checks.
+fn every_controller_call(export: &Path) -> Vec<String> {
+    let calls: Vec<String> = [
+        "controller.load",
+        "controller.restart",
+        "controller.start",
+        "controller.stop",
+        "controller.pp",
+        "controller.speed pct=50",
+        "controller.motors on=true",
+        "controller.opmode mode=auto",
+        "controller.pace rate=max",
+        "controller.state",
+        "controller.watch",
+        "controller.execlog",
+        "controller.wait",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain([format!(
+        "controller.execlog.export path=\"{}\"",
+        export.display()
+    )])
+    .collect();
+    // The list is the engine's.
+    let mut listed: Vec<&str> = calls.iter().map(|c| c.split(' ').next().unwrap()).collect();
+    let mut specs: Vec<&str> = api::specs()
+        .iter()
+        .map(|s| s.name)
+        .filter(|n| n.starts_with("controller."))
+        .collect();
+    listed.sort_unstable();
+    specs.sort_unstable();
+    assert_eq!(listed, specs);
+    calls
+}
+
+#[test]
+fn controller_commands_refused_on_a_trial_copy() {
+    let on_a_copy = "controller commands do not run on a trial copy: the controller is one thing \
+                     beside the station, not a part of it that can be tried out";
+    let export = scratch("copy").join("log.txt");
+    let mut app = demo();
+    // Also when the station's own controller has a program loaded.
+    run(&mut app, "controller.load");
+    let mut copy = app.trial_copy();
+    for call in every_controller_call(&export) {
+        assert_eq!(fails(&mut copy, &call), on_a_copy, "{call}");
+    }
+    assert!(!export.exists());
+    // A change tried on a copy for an AI client ends the same way.
+    let tried = agent::try_on_copy(&app, &Call::parse("controller.state").unwrap());
+    assert_eq!(tried.err().map(|e| e.message).as_deref(), Some(on_a_copy));
+    // The station's own controller is untouched.
+    assert_eq!(
+        row(&run(&mut app, "controller.state"), "state: "),
+        "stopped: not started"
+    );
+}
+
+#[test]
+fn controller_specs_have_their_kind() {
+    let kinds = [
+        ("controller.load", CmdKind::Controller),
+        ("controller.restart", CmdKind::Controller),
+        ("controller.start", CmdKind::Controller),
+        ("controller.stop", CmdKind::Controller),
+        ("controller.pp", CmdKind::Controller),
+        ("controller.speed", CmdKind::Controller),
+        ("controller.motors", CmdKind::Controller),
+        ("controller.opmode", CmdKind::Controller),
+        ("controller.pace", CmdKind::Controller),
+        ("controller.state", CmdKind::Read),
+        ("controller.watch", CmdKind::Read),
+        ("controller.execlog", CmdKind::Read),
+        ("controller.execlog.export", CmdKind::File),
+        // Without a window the program runs inside it.
+        ("controller.wait", CmdKind::Controller),
+    ];
+    let named: Vec<&str> = api::specs()
+        .iter()
+        .map(|s| s.name)
+        .filter(|n| n.starts_with("controller."))
+        .collect();
+    assert_eq!(named.len(), kinds.len(), "{named:?}");
+    for (name, kind) in kinds {
+        let spec = api::find(name).unwrap_or_else(|| panic!("no command {name}"));
+        assert_eq!(spec.kind, kind, "{name}");
+        // None is an undo step, and none is tried on a copy first.
+        assert!(!spec.edits, "{name}");
+        assert!(!agent::tried_on_copy(spec), "{name}");
+        // Only what reads is reading; only the export asks as a file does.
+        assert_eq!(agent::is_reading(spec), kind == CmdKind::Read, "{name}");
+        assert_eq!(agent::always_asks(spec), kind == CmdKind::File, "{name}");
+    }
+    // simulate runs the program too, and takes its own speed.
+    let simulate = api::find("simulate").unwrap();
+    assert_eq!(simulate.kind, CmdKind::Controller);
+    assert!(simulate.params.iter().any(|p| p.key == "speed"));
+}
+
+#[test]
+fn host_options_equal_simulate_options() {
+    let mut app = demo();
+    // A station with a cell of its own, so that the options are not the
+    // defaults.
+    run(&mut app, "io.signal.add names=doGrip type=do");
+    run(&mut app, "io.signal.add names=diPart type=di");
+    run(&mut app, "io.at t=0.25 signal=diPart value=1");
+    let controls = program::RunControls::default();
+    let hosted = vcbuild::station_program(&app.state, "main", &controls).unwrap();
+    let simulated = program::station_run_options(&app.state, "main", 100, &controls);
+    let host = &hosted.built.options;
+    assert_eq!(host.entry, simulated.entry);
+    assert_eq!(host.max_instructions, simulated.max_instructions);
+    assert_eq!(
+        host.max_virtual_s.to_bits(),
+        simulated.max_virtual_s.to_bits()
+    );
+    assert_eq!(host.sample_dt.to_bits(), simulated.sample_dt.to_bits());
+    assert_eq!(
+        host.speed_override.to_bits(),
+        simulated.speed_override.to_bits()
+    );
+    assert_eq!(host.base_pose, simulated.base_pose);
+    assert_eq!(host.start_joints, simulated.start_joints);
+    assert_eq!(host.io, simulated.io);
+    assert_eq!(host.max_retries, simulated.max_retries);
+    assert_eq!(host.max_exec_records, simulated.max_exec_records);
+    assert!(host.stop.is_none() && simulated.stop.is_none());
+    assert!(host.progress_ms.is_none() && simulated.progress_ms.is_none());
+    // They are the station's: its signals, its rule, its robot's joints.
+    assert_eq!(host.io.signals.len(), 2);
+    assert_eq!(host.io.rules.len(), 1);
+    assert_eq!(host.start_joints, app.state.robot.as_ref().unwrap().joints);
+    assert_eq!(hosted.start_joints, host.start_joints);
+    // And so a run through the controller is the run simulate makes.
+    let mut plain = AppAutomation::new(app.state.scratch());
+    run(&mut plain, "simulate");
+    let (log, _) = headless_run(&mut app);
+    let hosted_run = &app.last_sim.as_ref().unwrap().report;
+    let simulated_run = &plain.last_sim.as_ref().unwrap().report;
+    assert_eq!(hosted_run.log, simulated_run.log);
+    assert_eq!(
+        hosted_run.cycle_time_s.to_bits(),
+        simulated_run.cycle_time_s.to_bits()
+    );
+    assert_eq!(hosted_run.io_trace, simulated_run.io_trace);
+    assert_eq!(plain.last_exec_log_text().as_deref(), Some(log.as_str()));
+}
+
+/// How many moves a report log lists.
+fn moves(log: &[String]) -> usize {
+    log.iter().filter(|l| l.starts_with("Move")).count()
+}
+
+#[test]
+fn simulate_honours_speed_for_station_runs() {
+    let mut full = demo();
+    let said = run(&mut full, "simulate");
+    assert!(said.message.starts_with("ran main: "), "{}", said.message);
+    let at_100 = full.last_sim.as_ref().unwrap().report.clone();
+    assert!(at_100.error.is_none());
+
+    let mut half = demo();
+    let said = run(&mut half, "simulate speed=50");
+    assert!(
+        said.message.starts_with("ran main at 50 % speed: "),
+        "{}",
+        said.message
+    );
+    let at_50 = half.last_sim.as_ref().unwrap();
+    assert!(at_50.report.error.is_none());
+    // Slower, and the same moves.
+    assert!(
+        at_50.report.cycle_time_s > at_100.cycle_time_s * 1.2,
+        "{} s at 50 % against {} s",
+        at_50.report.cycle_time_s,
+        at_100.cycle_time_s
+    );
+    assert!(moves(&at_100.log) > 0);
+    assert_eq!(moves(&at_50.report.log), moves(&at_100.log));
+    assert_eq!(at_50.run().map(|r| r.speed_override), Some(0.5));
+    // The override is this run's alone: it is not written into the log.
+    assert!(at_50.report.overrides.is_empty());
+
+    // speed=100 is the plain run; the automation API's simulate too.
+    let mut same = demo();
+    run(&mut same, "simulate speed=100");
+    let report = &same.last_sim.as_ref().unwrap().report;
+    assert_eq!(report.log, at_100.log);
+    let mut through_api = demo();
+    let out = through_api
+        .simulate(&SimulationRequest {
+            entry: "main".to_owned(),
+            timeout_s: 600.0,
+        })
+        .unwrap();
+    assert_eq!(out.log, at_100.log);
+    assert_eq!(out.cycle_time_s.to_bits(), at_100.cycle_time_s.to_bits());
+
+    for refused in [
+        "simulate speed=0",
+        "simulate speed=101",
+        "simulate speed=fast",
+    ] {
+        let said = fails(&mut demo(), refused);
+        assert!(
+            said.contains("is not a speed override"),
+            "{refused}: {said}"
+        );
+    }
+    // A backup's run takes it too.
+    let dir = scratch("speed");
+    let mut backup = backup_app(&dir, "full");
+    run(&mut backup, "simulate entry=main");
+    let cycle = backup.last_sim.as_ref().unwrap().report.cycle_time_s;
+    let mut slow = backup_app(&dir, "half");
+    run(&mut slow, "simulate entry=main speed=50");
+    assert!(slow.last_sim.as_ref().unwrap().report.cycle_time_s > cycle * 1.2);
+}
+
+/// The calls of the test below in a window, and what each answered: the
+/// first row of the state after it.
+fn window_calls(h: &mut openstation_app::ui::testkit::Headless) -> Vec<String> {
+    let mut answers = Vec::new();
+    let state = |h: &mut openstation_app::ui::testkit::Headless| {
+        let state = h.run("controller.state").unwrap();
+        row(&state, "state: ").to_owned()
+    };
+    h.run("controller.load").unwrap();
+    answers.push(state(h));
+    // Nearly standing still against the clock, so that the stop lands
+    // while the program runs.
+    h.run("controller.pace rate=0.001").unwrap();
+    let started = h.run("controller.start").unwrap();
+    assert!(
+        started.message.starts_with("started"),
+        "{}",
+        started.message
+    );
+    answers.push(state(h));
+    h.run("controller.stop").unwrap();
+    answers.push(state(h));
+    assert!(h.run("controller.wait").is_err());
+    // As fast as it can be computed, to the end.
+    h.run("controller.pace rate=max").unwrap();
+    h.run("controller.start").unwrap();
+    let waiting = Instant::now();
+    loop {
+        let now = state(h);
+        if now != "running" {
+            answers.push(now);
+            break;
+        }
+        assert!(
+            waiting.elapsed() < Duration::from_secs(120),
+            "the program does not end in the window"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    answers
+}
+
+/// One window for every source: the Controller tab of a station's window
+/// and of a backup's window are to use the same calls, so the same calls
+/// must do the same on both. A window's run is also the headless run: a
+/// stop and a start, and the pace, write nothing.
+#[test]
+fn the_backup_window_and_the_station_window_use_the_same_controller_calls() {
+    use openstation_app::ui::Startup;
+    use openstation_app::ui::testkit::Headless;
+    let dir = scratch("windows");
+    let cell = backup_folder(&dir, "cell");
+    let mut answers = Vec::new();
+    for with_backup in [false, true] {
+        let what = if with_backup { "backup" } else { "station" };
+        let mut h = Headless::new(Startup::default());
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", cell.display())).unwrap();
+            h.frames(2);
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        // The same source without a window, from the same robot posture.
+        let mut headless = AppAutomation::new(h.app.automation.state.scratch());
+        let (log, hash) = headless_run(&mut headless);
+
+        let said = window_calls(&mut h);
+        assert_eq!(
+            said,
+            [
+                "stopped: not started",
+                "running",
+                "stopped",
+                "stopped: the program ended"
+            ],
+            "{what}"
+        );
+        let in_window = h.run("controller.execlog").unwrap().rows;
+        assert_eq!(in_window.join("\n") + "\n", log, "{what}");
+        assert_eq!(
+            h.run("controller.execlog hash=true").unwrap().rows,
+            [hash],
+            "{what}"
+        );
+        let first = h.run("controller.execlog from=1 count=1").unwrap();
+        assert_eq!(first.rows.len(), 1, "{what}");
+        assert!(
+            first.rows[0].starts_with("0.000000 1 start main "),
+            "{what}: {}",
+            first.rows[0]
+        );
+        // The run that ended is the window's last run.
+        let last = h.app.automation.last_sim.as_ref().expect("the last run");
+        assert_eq!(
+            last.report.log,
+            headless.last_sim.as_ref().unwrap().report.log,
+            "{what}"
+        );
+        answers.push(said);
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+#[test]
+fn report_log_and_probe_are_unchanged() {
+    // The demo program through simulate, as before this package.
+    let mut plain = demo();
+    let report = plain
+        .simulate(&SimulationRequest {
+            entry: "main".to_owned(),
+            timeout_s: 600.0,
+        })
+        .unwrap();
+    assert!(moves(&report.log) > 0);
+    assert_eq!(
+        report.log.first().map(String::as_str),
+        Some("program started: main")
+    );
+
+    // The same program through the controller commands.
+    let mut hosted = demo();
+    let (canonical, _) = headless_run(&mut hosted);
+    // The execution-log probe serves the report log of that run: the
+    // same lines simulate reports, none of the canonical log's.
+    let ProbeValue::Log(log) = hosted.probe(&Probe::ExecutionLog).unwrap() else {
+        panic!("ExecutionLog answered with the wrong variant");
+    };
+    assert_eq!(log, report.log);
+    assert_eq!(
+        hosted
+            .last_sim
+            .as_ref()
+            .unwrap()
+            .report
+            .cycle_time_s
+            .to_bits(),
+        report.cycle_time_s.to_bits()
+    );
+    assert_ne!(canonical.lines().count(), log.len());
+    assert!(canonical.lines().all(|l| !l.is_empty()));
+    // A second simulate gives the same log again, and the probe that log.
+    let mut again = demo();
+    let second = again
+        .simulate(&SimulationRequest {
+            entry: "main".to_owned(),
+            timeout_s: 600.0,
+        })
+        .unwrap();
+    assert_eq!(second.log, report.log);
+    assert_eq!(second.cycle_time_s.to_bits(), report.cycle_time_s.to_bits());
+    let ProbeValue::Log(log) = again.probe(&Probe::ExecutionLog).unwrap() else {
+        panic!("ExecutionLog answered with the wrong variant");
+    };
+    assert_eq!(log, second.log);
+    // The robot stands where the run ended, and playback shows its end.
+    let end = hosted.last_sim.as_ref().unwrap().report.final_joints;
+    assert_eq!(hosted.state.robot.as_ref().unwrap().joints, end);
+    assert_eq!(hosted.playback.t.to_bits(), report.cycle_time_s.to_bits());
+}
+
+#[test]
+fn the_program_pointer_goes_to_a_line_of_the_loaded_text() {
+    let dir = scratch("pp");
+    let mut app = backup_app(&dir, "a");
+    run(&mut app, "controller.load");
+    // To a routine, to main, to a line of a routine.
+    let said = run(&mut app, "controller.pp to=PathB");
+    assert!(
+        said.message.starts_with("the program pointer is on PathB"),
+        "{}",
+        said.message
+    );
+    assert_eq!(
+        pp(&run(&mut app, "controller.state")),
+        (
+            "MainModule".to_owned(),
+            line_of("MoveL pB1"),
+            "PathB".to_owned()
+        )
+    );
+    run(&mut app, "controller.pp");
+    assert_eq!(pp(&run(&mut app, "controller.state")).2, "main");
+    let line = line_of("MoveL pA3");
+    run(&mut app, &format!("controller.pp to=PathA line={line}"));
+    assert_eq!(
+        pp(&run(&mut app, "controller.state")),
+        ("MainModule".to_owned(), line, "PathA".to_owned())
+    );
+    // A line outside the routine named, and a routine that is none.
+    let said = fails(&mut app, &format!("controller.pp to=PathB line={line}"));
+    assert!(said.contains("is not in the routine PathB"), "{said}");
+    let said = fails(&mut app, "controller.pp to=PathZ");
+    assert!(said.contains("PathZ"), "{said}");
+    assert!(fails(&mut app, "controller.pp column=3").contains("goes with line="));
+    // From there the program runs to PathA's end and stops (PathA is the
+    // entry now): two moves were made.
+    run(&mut app, "controller.start");
+    let ended = run(&mut app, "controller.wait");
+    assert_eq!(row(&ended, "state: "), "stopped: the program ended");
+    assert_eq!(moves(&app.last_sim.as_ref().unwrap().report.log), 2);
+
+    // The text changes: a line of it no longer names a line of what is
+    // loaded, until it is loaded again.
+    let mut ctx = Ctx {
+        app: &mut app,
+        settings: None,
+    };
+    api::run(
+        &mut ctx,
+        &Call::new("rapid.write")
+            .with("module", "MainModule")
+            .with("text", MAIN.replace("WaitTime 0.5;", "WaitTime 0.25;")),
+    )
+    .unwrap();
+    let said = fails(&mut app, &format!("controller.pp to=PathA line={line}"));
+    assert!(
+        said.starts_with("the program changed since it was loaded"),
+        "{said}"
+    );
+    // The program that is loaded still runs (it is the controller's), but
+    // its run is not kept as the last run of a text it was not made from.
+    let kept = app.last_sim.as_ref().map(program::Simulation::run_id);
+    run(&mut app, "controller.pp to=PathB");
+    run(&mut app, "controller.start");
+    let ended = run(&mut app, "controller.wait");
+    assert_eq!(row(&ended, "state: "), "stopped: the program ended");
+    assert_eq!(app.last_sim.as_ref().map(program::Simulation::run_id), kept);
+    run(&mut app, "controller.load");
+    run(&mut app, &format!("controller.pp to=PathA line={line}"));
+}
+
+/// The commands as an AI client's tools (the MCP tool layer): each is a
+/// tool; what acts on the controller or reads it runs without a card, as
+/// `simulate` does (the station does not change), and the export asks as
+/// every command that writes a file.
+#[test]
+fn controller_commands_are_tools_of_the_mcp_layer() {
+    use mcp::{Map, ToolCall, Value, json};
+    use openstation_app::agent::{Env, Next};
+    use openstation_app::settings::PermissionMode;
+    let tool = |command: &str, args: Value| ToolCall {
+        name: agent::tool_name(command),
+        arguments: args.as_object().cloned().unwrap_or_default(),
+        answers: Map::new(),
+        can_ask: false,
+        client: "test".to_owned(),
+    };
+    let offered: Vec<String> = agent::tools()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    for spec in api::specs()
+        .iter()
+        .filter(|s| s.name.starts_with("controller."))
+    {
+        assert!(
+            offered.contains(&agent::tool_name(spec.name)),
+            "{} is not offered as a tool",
+            spec.name
+        );
+    }
+    let mut app = demo();
+    let env = Env {
+        mode: PermissionMode::Ask,
+        window: false,
+    };
+    let mut said = Vec::new();
+    for (command, args) in [
+        ("controller.load", json!({})),
+        ("controller.speed", json!({"pct": 50})),
+        ("controller.start", json!({})),
+        ("controller.wait", json!({})),
+        ("controller.watch", json!({})),
+        ("controller.state", json!({})),
+    ] {
+        let Next::Run { call, changes } = agent::call(&mut app, &env, &tool(command, args)) else {
+            panic!("{command} is not run at once");
+        };
+        assert!(changes.is_empty(), "{command}");
+        let result = agent::run_live(&mut app, &call, &changes);
+        assert!(!result.is_error, "{command}: {:?}", result.content);
+        said.push(format!("{:?}", result.content));
+    }
+    assert!(
+        said.last().is_some_and(|s| s.contains("the program ended")),
+        "{said:#?}"
+    );
+    assert!(app.last_sim.is_some());
+    // A file is the user's to decide: not run at once.
+    let export = agent::call(
+        &mut app,
+        &env,
+        &tool("controller.execlog.export", json!({"path": "run.log"})),
+    );
+    assert!(!matches!(export, Next::Run { .. }), "{export:?}");
+}
+
+#[test]
+fn the_execution_log_is_listed_hashed_and_exported() {
+    let mut app = demo();
+    let (log, hash) = headless_run(&mut app);
+    let lines: Vec<&str> = log.lines().collect();
+    // A stretch of it.
+    let some = run(&mut app, "controller.execlog from=3 count=4");
+    assert_eq!(some.rows, lines[2..6]);
+    assert_eq!(
+        some.message,
+        format!("4 of {} records from line 3", lines.len())
+    );
+    assert!(fails(&mut app, "controller.execlog from=0").contains("lines count from 1"));
+    // Every line: time, number, kind, routine, place.
+    for (i, line) in lines.iter().enumerate() {
+        let mut parts = line.split(' ');
+        let time = parts.next().unwrap();
+        assert!(
+            time.split_once('.').is_some_and(|(_, us)| us.len() == 6),
+            "{line}"
+        );
+        assert_eq!(parts.next().unwrap(), (i + 1).to_string(), "{line}");
+    }
+    // Exported: the same bytes, whose hash is the log's.
+    let file = scratch("export").join("run.log");
+    let said = run(
+        &mut app,
+        &format!("controller.execlog.export path=\"{}\"", file.display()),
+    );
+    assert!(
+        said.message.starts_with("wrote the execution log ("),
+        "{}",
+        said.message
+    );
+    let written = std::fs::read(&file).unwrap();
+    assert_eq!(written, log.as_bytes());
+    assert_eq!(backup::sha256::hex_digest(&written), hash);
+    // Restarted, the controller holds the program afresh: an empty log.
+    run(&mut app, "controller.restart");
+    assert!(execlog(&mut app).is_empty());
+    assert_eq!(
+        row(&run(&mut app, "controller.state"), "state: "),
+        "stopped: not started"
+    );
+}

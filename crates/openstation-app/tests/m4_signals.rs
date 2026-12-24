@@ -615,6 +615,86 @@ fn sc_m4_02_scripted_inputs_timeouts_and_retry() {
     assert!(err.contains("ERR_WAIT_MAXTIME"), "{err}");
 }
 
+/// A trap routine that waits while the robot is still on the move it
+/// interrupted: the time of that wait was spent once, on the move. The
+/// backup's time per routine counts it for the move's routine and not a
+/// second time for the trap routine, so the times never add up to more
+/// than the cycle (the run's trap list says which instructions ran in a
+/// trap routine).
+#[test]
+fn a_trap_routines_wait_inside_a_move_is_counted_once_in_the_time_per_routine() {
+    let dir = scratch("trap-time");
+    let cell = dir.join("cell");
+    write_sample_backup(&cell).unwrap();
+    let mut backup = AppAutomation::default();
+    line(&mut backup, &format!("open path=\"{}\"", cell.display()));
+    // The sample's main module with a timer interrupt 0.2 s into the run,
+    // whose trap routine waits 0.3 s; its tool and work object stay.
+    let text = "MODULE MainModule\n  PERS tooldata \
+                tTorch:=[TRUE,[[0,0,300],[1,0,0,0]],[3,[0,0,120],[1,0,0,0],0,0,0]];\n  TASK PERS \
+                wobjdata \
+                wTable:=[FALSE,TRUE,\"\",[[1300,-250,500],[1,0,0,0]],[[0,0,0],[1,0,0,0]]];\n  VAR \
+                intnum iTick;\n  PROC main()\n    CONNECT iTick WITH trTick;\n    ITimer \\Single, \
+                0.2, iTick;\n    GoHome;\n    Seam_1;\n    IDelete iTick;\n  ENDPROC\n  TRAP \
+                trTick\n    WaitTime 0.3;\n  ENDTRAP\nENDMODULE\n";
+    run(
+        &mut backup,
+        Call::new("rapid.write")
+            .with("module", "MainModule")
+            .with("text", text),
+    );
+    line(&mut backup, "simulate entry=main");
+    let report = backup.last_sim.as_ref().unwrap().report.clone();
+    assert!(report.error.is_none(), "{:?}", report.error);
+    // The trap routine ran once, from 0.2 s to 0.5 s.
+    assert_eq!(report.traps.len(), 1, "{:?}", report.traps);
+    let trap = &report.traps[0];
+    assert!((trap.t_start - 0.2).abs() < 1e-9 && (trap.t_end - 0.5).abs() < 1e-9);
+    let cell = backup.state.cell.as_ref().unwrap();
+    let insights = cell.insights.as_ref().expect("the run's insights");
+    let tick = cell.build.routine_by_name("trTick").expect("trTick");
+    // How much of the trap routine's wait fell inside moves of other
+    // routines (the robot was moving all that while).
+    let on_moves: f64 = insights
+        .marks
+        .iter()
+        .filter(|m| m.mv.is_some() && m.routine != Some(tick))
+        .map(|m| (m.t_end.min(trap.t_end) - m.t_start.max(trap.t_start)).max(0.0))
+        .sum();
+    assert!(
+        on_moves > 0.1,
+        "the wait is to overlap a move, but only {on_moves} s of it does"
+    );
+    let counted = insights
+        .stats
+        .routines
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("trTick"))
+        .map_or(0.0, |(_, t)| *t);
+    assert!(
+        (counted - (0.3 - on_moves)).abs() < 1e-9,
+        "trTick is counted {counted} s; {on_moves} s of its 0.3 s wait were on a move"
+    );
+    let total: f64 = insights.stats.routines.iter().map(|(_, t)| *t).sum();
+    assert!(
+        total <= insights.stats.cycle_s + 1e-9,
+        "the routines add up to {total} s of a cycle of {} s",
+        insights.stats.cycle_s
+    );
+    // The time not counted twice is the wait's, not a move's: the moves'
+    // own times are whole.
+    let moving: f64 = insights
+        .marks
+        .iter()
+        .filter(|m| m.mv.is_some())
+        .map(|m| m.t_end - m.t_start)
+        .sum();
+    assert!(
+        total >= moving - 1e-9,
+        "{total} s against {moving} s of moves"
+    );
+}
+
 /// The window's Command line: the io.* edits change the window's own I/O
 /// model and history, for a station and for an opened backup alike (a
 /// backup's program edits run on a copy of it in the background; the

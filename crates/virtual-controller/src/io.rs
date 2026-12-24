@@ -461,14 +461,17 @@ pub enum IoSource {
     Rule(u32),
     /// The automatic answer to a wait (A30).
     Answer,
+    /// Somebody set it by hand while the program was loaded (a controller's
+    /// "set signal" service).
+    Forced,
 }
 
 impl IoSource {
     /// Whether the simulated cell, not the program, set the value: a
-    /// scripted input or an automatic answer.
+    /// scripted input, an automatic answer or a value set by hand.
     #[must_use]
     pub fn is_simulated(self) -> bool {
-        matches!(self, Self::Rule(_) | Self::Answer)
+        matches!(self, Self::Rule(_) | Self::Answer | Self::Forced)
     }
 }
 
@@ -822,6 +825,33 @@ impl IoState {
     /// The value of a signal now (0 for an id the run does not have).
     pub(crate) fn value(&self, id: SigId) -> f64 {
         self.sigs.get(id).map_or(0.0, |s| s.value)
+    }
+
+    /// Whether signal `id` can hold `v`, by the rules for the signal list
+    /// ([`IoSetup::validate`]): 0 or 1 for a digital signal, a number
+    /// within its limits for an analog one, a whole number its width holds
+    /// for a group. A name outside the list is a digital signal (A-M4-U20).
+    ///
+    /// # Errors
+    /// Why it cannot, as the end of a sentence.
+    pub(crate) fn can_hold(&self, id: SigId, v: f64) -> Result<(), String> {
+        let Some(sig) = self.sigs.get(id) else {
+            return Err("the run does not have this signal".to_owned());
+        };
+        if !v.is_finite() {
+            return Err("the value is not a number".to_owned());
+        }
+        check_value(
+            &SignalDef {
+                name: sig.name.clone(),
+                kind: sig.kind.unwrap_or(SignalKind::Di),
+                initial: 0.0,
+                min: sig.min,
+                max: sig.max,
+                bits: sig.bits,
+            },
+            v,
+        )
     }
 
     /// A new token for a delayed change, a pulse end or an automatic

@@ -27,6 +27,9 @@ netguard = { path = "../netguard" }
 program-ir = { path = "../program-ir" }
 rapid-core = { path = "../rapid-core" }
 virtual-controller = { path = "../virtual-controller" }
+# Decision D1: the controller services trait the application drives every
+# controller through (`controller_host`). Workspace crate, no dependencies.
+controller-api = { path = "../controller-api" }
 station-model = { path = "../station-model" }
 viewport = { path = "../viewport" }
 # ADR-007: glam is the workspace 3D math library; bytemuck is already in the

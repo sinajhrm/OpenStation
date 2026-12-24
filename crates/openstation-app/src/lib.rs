@@ -81,6 +81,13 @@
 //! - [`io`]: the simulated I/O of the station or the opened backup (signal
 //!   list, scripted inputs, automatic answer) that every run uses and the
 //!   `io.*` commands change.
+//! - [`controller_host`]: the host of a controller (the virtual one today):
+//!   commands applied one at a time, a pump, and a view of what the
+//!   controller shows; on a thread for the window, in place without one.
+//!   The `controller.*` commands act through it.
+//! - [`vcbuild`]: the open source (a station's program, an opened backup's
+//!   task) built into what the hosted virtual controller loads, with the
+//!   run options of a plain run of the same source.
 
 pub mod agent;
 pub mod align;
@@ -94,6 +101,7 @@ pub mod clipboard;
 pub mod codeassist;
 pub mod codesync;
 pub mod collision;
+pub mod controller_host;
 pub mod diag;
 pub mod display;
 pub mod edgepath;
@@ -135,4 +143,5 @@ pub mod state;
 pub mod station_backup;
 pub mod transform;
 pub mod ui;
+pub mod vcbuild;
 pub mod workflow;

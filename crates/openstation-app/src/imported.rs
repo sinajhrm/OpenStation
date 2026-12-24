@@ -1172,9 +1172,37 @@ impl SimJob {
         }
         let report = exec::execute(&self.module, &self.robot, &self.opts);
         let wall_s = started.elapsed().as_secs_f64();
-        let mut insights = insights(&self, &report, wall_s);
+        let mut insights = insights(&self, &report, wall_s, self.opts.speed_override);
         insights.start = start;
         (report, insights)
+    }
+
+    /// The program, the robot and the run options of the job: what a
+    /// controller that hosts the backup's program is loaded with
+    /// ([`crate::vcbuild::open_program`]), so that it runs what
+    /// [`SimJob::run`] runs.
+    #[must_use]
+    pub fn program_parts(&self) -> (&ModuleIr, &RobotModel, &ExecOptions) {
+        (&self.module, &self.robot, &self.opts)
+    }
+
+    /// The revision of the cell the job was prepared from.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// What a run of this job's program means for the cell when the run
+    /// was made elsewhere (on a hosted controller): the insights
+    /// [`SimJob::run`] gives for its own run. `start_override` is the
+    /// speed override the run started with, as a fraction (the changes
+    /// made during the run are in the report): the insights' settings
+    /// name it, whatever override the job was prepared with.
+    #[must_use]
+    pub fn insights_of(&self, report: &RunReport, wall_s: f64, start_override: f64) -> RunInsights {
+        let mut insights = insights(self, report, wall_s, start_override);
+        insights.settings.speed_override = start_override;
+        insights
     }
 }
 
@@ -3383,7 +3411,9 @@ impl ImportedCell {
     }
 }
 
-fn insights(job: &SimJob, report: &RunReport, wall_s: f64) -> RunInsights {
+/// The insights of `report`, a run of `job`'s program that started with
+/// the speed override `start_override` (a fraction).
+fn insights(job: &SimJob, report: &RunReport, wall_s: f64, start_override: f64) -> RunInsights {
     let build = &job.build;
     let image = &build.image;
     let base = job.base;
@@ -3414,27 +3444,60 @@ fn insights(job: &SimJob, report: &RunReport, wall_s: f64) -> RunInsights {
     let marks: Vec<MarkAt> = report
         .marks
         .iter()
-        .map(|m| {
-            let routine = build.routine_at(m.span.start);
-            let mv = move_at.get(&m.span.start).copied();
-            let dt = (m.t_end - m.t_start).max(0.0);
-            if let Some(slot) = routine.and_then(|r| routine_time.get_mut(r)) {
-                *slot += dt;
-            }
-            if mv.is_some() {
-                moves += 1;
-            } else if dt > 0.0 {
-                wait_s += dt;
-            }
-            MarkAt {
-                t_start: m.t_start,
-                t_end: m.t_end,
-                at: at_of(image, &job.lines, m.span),
-                routine,
-                mv,
-            }
+        .map(|m| MarkAt {
+            t_start: m.t_start,
+            t_end: m.t_end,
+            at: at_of(image, &job.lines, m.span),
+            routine: build.routine_at(m.span.start),
+            mv: move_at.get(&m.span.start).copied(),
         })
         .collect();
+    // A trap routine runs while the routine it interrupted waits or while
+    // the robot is still on that routine's move. The time of the trap
+    // routine's own instructions (a wait in it) that falls inside such a
+    // move was spent once, on the move: it counts for the move's routine
+    // and not a second time for the trap routine, so that the times per
+    // routine never add up to more than the cycle. Which marks belong to
+    // a trap routine's run is read from the report's trap list.
+    let moving: Vec<(f64, f64, Option<usize>)> = if report.traps.is_empty() {
+        Vec::new()
+    } else {
+        marks
+            .iter()
+            .filter(|m| m.mv.is_some())
+            .map(|m| (m.t_start, m.t_end, m.routine))
+            .collect()
+    };
+    let in_trap_run = |m: &MarkAt| {
+        m.routine
+            .and_then(|r| build.routines.get(r))
+            .is_some_and(|routine| {
+                report.traps.iter().any(|run| {
+                    run.trap.eq_ignore_ascii_case(&routine.name)
+                        && run.t_start <= m.t_start
+                        && (run.t_end.is_nan() || m.t_start <= run.t_end)
+                })
+            })
+    };
+    for m in &marks {
+        let mut dt = (m.t_end - m.t_start).max(0.0);
+        if dt > 0.0 && !moving.is_empty() && in_trap_run(m) {
+            let on_a_move: f64 = moving
+                .iter()
+                .filter(|(_, _, routine)| *routine != m.routine)
+                .map(|(from, to, _)| (to.min(m.t_end) - from.max(m.t_start)).max(0.0))
+                .sum();
+            dt = (dt - on_a_move).max(0.0);
+        }
+        if let Some(slot) = m.routine.and_then(|r| routine_time.get_mut(r)) {
+            *slot += dt;
+        }
+        if m.mv.is_some() {
+            moves += 1;
+        } else if dt > 0.0 {
+            wait_s += dt;
+        }
+    }
     let routines = build
         .routines
         .iter()
@@ -3523,14 +3586,26 @@ fn insights(job: &SimJob, report: &RunReport, wall_s: f64) -> RunInsights {
         .collect();
     motions.sort_by(|a, b| a.t_start.total_cmp(&b.t_start));
     let (tcp_speed, path) = run_path_stats(&job.robot, &report.trajectory, &tcp_world, &motions);
-    // The engine runs at speed data × override (exec.rs).
-    let ovr = job.opts.speed_override.clamp(1e-3, 1.0);
+    // The engine runs each move at speed data × the override the move was
+    // planned with (exec.rs): the one in force when its instruction was
+    // executed, which its mark carries. A change made on a hosted
+    // controller does not reach the moves planned before it (a chain of
+    // fly-by points is planned as a whole when its last move is executed),
+    // though the robot may begin them long after the change; so a move is
+    // not judged by the override in force when it began. A plain run has
+    // one value for all its moves. (`marks` is `report.marks`, entry for
+    // entry.)
+    let start_ovr = start_override.clamp(1e-3, 1.0);
     let timed: Vec<TimedMove> = marks
         .iter()
+        .zip(&report.marks)
         .enumerate()
-        .filter_map(|(i, m)| {
+        .filter_map(|(i, (m, mark))| {
             let mv = build.moves.get(m.mv?)?;
             let speed = mv.speed_data?;
+            let ovr = mark
+                .speed_override
+                .map_or(start_ovr, |planned| planned.clamp(1e-3, 1.0));
             matches!(mv.kind, MotionKind::Linear | MotionKind::Circular).then_some(TimedMove {
                 mark: i,
                 t_start: m.t_start,
@@ -4773,6 +4848,7 @@ mod tests {
             t_start,
             t_end,
             span: pir::Span::new(at, at + 4),
+            speed_override: None,
         };
         let report = RunReport {
             // A joint move, an instant signal change, a linear move.

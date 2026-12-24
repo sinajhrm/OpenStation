@@ -673,10 +673,19 @@ impl Engine {
                 if !args.is_empty() {
                     return Err(fatal("Break takes no arguments", span));
                 }
-                // ASSUMPTION: A-M4-U14 - a run without a window does not
-                // stop at Break: the log says where it was, and the run
-                // goes on (docs/decisions.md, package M4-a2a).
+                // ASSUMPTION: A-M4-U14 - a run nobody can start again does
+                // not stop at Break: the log says where it was, and the
+                // run goes on (docs/decisions.md, package M4-a2a). On a
+                // controller somebody acts on, the run stops before the
+                // next statement and a start goes on from there; the moves
+                // queued before the Break are made first, as before any
+                // instruction that is not a move (A28), where a controller
+                // stops the robot at once (docs/decisions.md, package
+                // M4-c5).
                 self.record(LogKind::Note, format!("Break (t={:.3} s)", self.clock));
+                if self.program_stops {
+                    self.stop_requested = true;
+                }
                 Ok(())
             }
             SysProc::ISignalDi => self.exec_isignal(SignalKind::Di, args, frame, depth, span),
@@ -722,6 +731,7 @@ impl Engine {
             t_start: self.clock,
             t_end: self.clock,
             span,
+            speed_override: None,
         });
     }
 
@@ -1169,6 +1179,60 @@ pub(crate) const MOVE_IN_UNDO: &str = "a move inside an UNDO handler is not run:
 /// `problem`.
 pub(crate) fn undo_handler_failed(name: &str, problem: &str) -> String {
     format!("error in the UNDO handler of {name}: {problem}")
+}
+
+/// A value as a RAPID literal, for the variable watch: `TRUE` / `FALSE`,
+/// a number as programs print it, a string between double quotes, a record
+/// or an array as an aggregate `[a,b,...]`.
+///
+/// In a string literal "a back slash or double quote character ... must be
+/// written twice" (Kernel p. 25, §2.7), so both are doubled here.
+pub(crate) fn literal(v: &Value) -> String {
+    let mut out = String::new();
+    push_literal(&mut out, v);
+    out
+}
+
+fn push_literal(out: &mut String, v: &Value) {
+    match v {
+        Value::Num(n) => out.push_str(&fmt_num(*n)),
+        Value::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
+        Value::Str(s) => {
+            out.push('"');
+            for c in s.chars() {
+                if c == '"' || c == '\\' {
+                    out.push(c);
+                }
+                out.push(c);
+            }
+            out.push('"');
+        }
+        Value::Aggregate(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_literal(out, item);
+            }
+            out.push(']');
+        }
+    }
+}
+
+/// The name of a data type as RAPID writes it (`num`, `bool`, `string`,
+/// `switch`, or the type's own name); empty for a compiler temporary whose
+/// type has no name.
+pub(crate) fn type_name(ty: &program_ir::ir::TypeRef) -> String {
+    use program_ir::ir::TypeRef;
+    match ty {
+        TypeRef::Num => "num".to_owned(),
+        TypeRef::Bool => "bool".to_owned(),
+        TypeRef::Str => "string".to_owned(),
+        TypeRef::Flag => "switch".to_owned(),
+        TypeRef::Unknown => String::new(),
+        TypeRef::Named(name) => name.clone(),
+    }
 }
 
 /// The note for `IDelete` of an interrupt that is not connected.
@@ -1960,6 +2024,7 @@ impl Engine {
             t_start: since,
             t_end: self.clock,
             span,
+            speed_override: None,
         });
         self.record(
             LogKind::Wait,

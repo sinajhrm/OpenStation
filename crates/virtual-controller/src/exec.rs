@@ -318,6 +318,12 @@ pub struct ExecMark {
     pub t_end: f64,
     /// Source range of the instruction.
     pub span: Span,
+    /// For a move: the speed override it was planned with, as a fraction
+    /// (0.5 for 50 %): the one in force when its instruction was executed,
+    /// which a later change does not touch, however long the move then
+    /// waits in a chain or the robot takes to get to it. `None` for
+    /// everything that is not a move.
+    pub speed_override: Option<f64>,
 }
 
 /// How close one executed `MoveL` or `MoveC` came to each singularity:
@@ -450,7 +456,10 @@ pub struct RunReport {
     /// Before the first one, the override the run started with holds:
     /// [`ExecOptions::speed_override`], or the value set on the machine
     /// before its first start, which is not listed. A move keeps the
-    /// override in force when its instruction was executed. Empty for a
+    /// override in force when its instruction was executed, which its
+    /// mark carries ([`ExecMark::speed_override`]): a change does not
+    /// reach the moves planned before it, though the robot may make them
+    /// long after. Empty for a
     /// run nobody acted on. On a machine whose program is started again
     /// after its end, a change made between the two runs is listed at the
     /// time of that end.
@@ -739,6 +748,9 @@ struct QueuedMove {
     sing: SingMode,
     /// The routine of the move instruction, for its log records.
     routine: Option<u32>,
+    /// The speed override the move was planned with (a fraction), for its
+    /// execution mark.
+    speed_override: f64,
 }
 
 /// A joint move waiting in the joint queue (fly-by between joint moves).
@@ -981,6 +993,19 @@ pub(crate) struct Engine {
     /// An UNDO handler runs (the program pointer is being moved): no trap
     /// routine starts, and a motion instruction is refused (`machine.rs`).
     pub(crate) undoing: bool,
+    /// How many instructions had been executed, and where the clock stood
+    /// (s), when the run in progress began: the limits of
+    /// [`ExecOptions::max_instructions`] and [`ExecOptions::max_virtual_s`]
+    /// count from there. Both 0 for the first run of a program, so a run
+    /// nobody acts on is limited as it always was (`machine.rs`).
+    pub(crate) budget_from: u64,
+    pub(crate) time_from: f64,
+    /// The program's own temporary stop instruction stops the run (somebody
+    /// is there to start it again); without it the instruction only writes
+    /// its note (`machine.rs`).
+    pub(crate) program_stops: bool,
+    /// Such an instruction ran: the run stops before the next statement.
+    pub(crate) stop_requested: bool,
 }
 
 impl Engine {
@@ -1047,7 +1072,18 @@ impl Engine {
             traps: Vec::new(),
             stop_points: false,
             undoing: false,
+            budget_from: 0,
+            time_from: 0.0,
+            program_stops: false,
+            stop_requested: false,
         }
+    }
+
+    /// The virtual time (s) the run in progress may not pass: its time
+    /// limit, counted from where the run began (for a first run, the limit
+    /// itself, to the last bit).
+    pub(crate) fn virtual_limit(&self) -> f64 {
+        self.time_from + self.opts.max_virtual_s
     }
 
     /// How many moves wait in the look-ahead queues.
@@ -1163,7 +1199,7 @@ impl Engine {
             )]
             p.store((self.clock.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
         }
-        if self.instructions > self.opts.max_instructions {
+        if self.instructions - self.budget_from > self.opts.max_instructions {
             return Err(fatal(
                 format!(
                     "instruction budget exceeded ({} instructions) — runaway loop?",
@@ -1172,7 +1208,7 @@ impl Engine {
                 span,
             ));
         }
-        if self.clock > self.opts.max_virtual_s {
+        if self.clock > self.virtual_limit() {
             return Err(fatal(
                 format!(
                     "virtual time limit exceeded ({} s)",
@@ -1271,6 +1307,7 @@ impl Engine {
                     t_start: self.clock,
                     t_end: self.clock,
                     span,
+                    speed_override: None,
                 });
                 Ok(Step::Next)
             }
@@ -1285,6 +1322,7 @@ impl Engine {
                     t_start: self.clock,
                     t_end: self.clock,
                     span,
+                    speed_override: None,
                 });
                 Ok(Step::Next)
             }
@@ -1396,6 +1434,7 @@ impl Engine {
                     t_start: self.clock,
                     t_end: self.clock + s,
                     span,
+                    speed_override: None,
                 });
                 Ok(Step::Block(Box::new(Blocked {
                     kind: WaitKind::Time { seconds: s },
@@ -2140,7 +2179,7 @@ impl Engine {
         // moves that wait in the queue come before it and take at least
         // their own times.
         if let Some(t) = timed
-            && self.clock + self.queued_joint_time() + t > self.opts.max_virtual_s
+            && self.clock + self.queued_joint_time() + t > self.virtual_limit()
         {
             return Err(fatal(
                 format!(
@@ -2322,6 +2361,7 @@ impl Engine {
                     tcp_to_flange,
                     sing,
                     routine: self.at.routine,
+                    speed_override: ovr,
                 });
                 // ASSUMPTION: S5 (plan brief m4-services) - while the run
                 // is stepped, every move runs as a stop point; how fly-by
@@ -2546,6 +2586,7 @@ impl Engine {
                 t_start: start + prev_t,
                 t_end: start + end_t,
                 span: q.span,
+                speed_override: Some(q.leg.speed_scale),
             };
             self.marks.push(mark);
             self.motion_marks.push(mark);
@@ -2626,6 +2667,7 @@ impl Engine {
                 t_start: start + prev_t,
                 t_end: start + end_t,
                 span: q.instr_span,
+                speed_override: Some(q.speed_override),
             };
             self.marks.push(mark);
             self.motion_marks.push(mark);
@@ -2937,6 +2979,43 @@ impl Engine {
         }
     }
 
+    /// Somebody sets signal `id` to `v` by hand, now: the value, its entry
+    /// in the trace (`name` as the signal is listed) and what the cell does
+    /// in answer (the scripted inputs that watch the signal). The caller
+    /// writes the record of the action. With `interrupts`, the interrupts
+    /// ordered on the signal's edge are generated too. Returns whether the
+    /// value changed; a value the signal has already changes nothing and
+    /// is not traced.
+    pub(crate) fn hand_write(&mut self, id: SigId, name: &str, v: f64, interrupts: bool) -> bool {
+        if !self.io.set(id, v, IoSource::Forced) {
+            return false;
+        }
+        self.io_trace.push(IoEvent {
+            t: self.clock,
+            name: name.to_owned(),
+            value: v,
+            simulated: IoSource::Forced.is_simulated(),
+            source: IoSource::Forced,
+        });
+        for (after, target, value, rule) in self.io.rules_for(id, v) {
+            self.io.schedule(
+                self.clock + after,
+                EventKind::Input {
+                    sig: target,
+                    value,
+                    rule,
+                },
+            );
+        }
+        if interrupts && !self.interrupts.is_empty() {
+            let generated = self.interrupts.on_change(id, v, self.clock);
+            for (intno, what) in generated {
+                self.note_generated(intno, what);
+            }
+        }
+        true
+    }
+
     /// An instruction sets `id` to `v` `delay` seconds from now, and the
     /// program goes on. A later delayed change of the same signal replaces
     /// this one.
@@ -3212,6 +3291,7 @@ impl Engine {
             t_start: since,
             t_end: self.clock,
             span,
+            speed_override: None,
         });
         // The wait is over, whatever ended it: its automatic answer, if it
         // has not come yet, never comes. An answer happens only while its

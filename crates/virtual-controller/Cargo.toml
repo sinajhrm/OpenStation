@@ -15,6 +15,10 @@ kine = { path = "../kine" }
 station-model = { path = "../station-model" }
 # 3D math (ADR-007).
 glam = "0.34.3"
+# The controller services trait this crate implements for the virtual
+# controller (`src/controller.rs`; decision D1). Workspace crate without
+# dependencies of its own.
+controller-api = { path = "../controller-api" }
 
 [dev-dependencies]
 # Tests only: `tests/corpus_motion_settings.rs` runs RAPID corpus files, so

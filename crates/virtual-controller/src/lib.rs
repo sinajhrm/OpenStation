@@ -53,8 +53,19 @@
 //! ([`machine::Machine::snapshot`]), and what happens is given out as
 //! events when the observer has got to it
 //! ([`machine::Machine::take_events`]). What changes a run is a `Control`
-//! record of the execution log; a stop is not. Not built yet: variable
-//! watch, running a program in cycles, and a signal set by hand.
+//! record of the execution log; a stop is not.
+//!
+//! The controller (M4-c5): [`controller::VirtualController`] implements
+//! the controller services trait of `controller-api`
+//! (`RobotController`) over a machine: load, program pointer, start, stop
+//! and steps, speed override, motors and operating mode, signals read and
+//! set by hand, the variable watch with RAPID literals, state and events.
+//! With it the machine gained what a controller that lives long needs:
+//! [`machine::Machine::watch`], running in cycles
+//! ([`machine::Machine::set_run_forever`]), a signal set by hand
+//! ([`machine::Machine::set_signal`]), a stop at `Break`
+//! ([`machine::Machine::set_program_stops`]), and limits that count for
+//! each run of the program, not for the life of the machine.
 //!
 //! Execution log (M4-c3): every run also writes an [`execlog::ExecLog`]
 //! ([`exec::RunReport::exec_log`]): one record per executed statement and
@@ -106,6 +117,7 @@
 //! `ISignalAO`, `ISignalGI`, `ISignalGO`, `IError`, `IPers` and
 //! `IVarValue` are honest "not supported yet" errors.
 
+pub mod controller;
 pub mod exec;
 pub mod execlog;
 pub mod faults;

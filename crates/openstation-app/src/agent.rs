@@ -1140,7 +1140,7 @@ mod tests {
     /// The commands that asked in every mode when that was a list of names
     /// in this file, before commands declared a kind. A package that adds
     /// a File command adds its name here.
-    const FILE_COMMANDS: [&str; 18] = [
+    const FILE_COMMANDS: [&str; 19] = [
         "open",
         "save",
         "import",
@@ -1159,6 +1159,7 @@ mod tests {
         "backup.verify",
         "backup.restore",
         "diagnostics.save",
+        "controller.execlog.export",
     ];
 
     fn spec(name: &str) -> &'static Spec {

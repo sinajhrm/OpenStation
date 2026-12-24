@@ -26,7 +26,7 @@ use rapid_core::target::Target;
 use rapid_core::{check, lower, parser};
 use station_model::scene::{ObjectId, Pose, Station, TargetId};
 use std::collections::BTreeMap;
-use virtual_controller::exec::{self, ExecOptions, RunReport, TrajSample};
+use virtual_controller::exec::{self, ExecOptions, RunReport};
 
 /// The predefined TCP speeds offered by the program panel: every `vN` of
 /// 3HAC050917-001 §3.75 (the executor's `sysdata` holds the same table).
@@ -1271,24 +1271,89 @@ pub fn run_source(
     entry: &str,
     controls: &RunControls,
 ) -> Result<Simulation, SimError> {
-    let built = build_source(source, robotware).map_err(SimError::Program)?;
-    let Some(module) = built.module.clone() else {
-        return Err(SimError::Build(Box::new(built)));
-    };
-    let opts = ExecOptions {
+    run_with_options(
+        model,
+        source,
+        robotware,
+        run_options(base_pose, start_joints, entry, 100, controls),
+    )
+}
+
+/// The options of a run of a station program: the one place they are
+/// made. A plain run ([`run_source`], `simulate`), the run of one path and
+/// the program a controller hosts ([`crate::vcbuild::station_program`])
+/// all start from these, so the same source gives the same run whichever
+/// way it is started. `speed_pct` is the speed override, 1 to 100 (a value
+/// outside is taken as the nearer end).
+#[must_use]
+pub fn run_options(
+    base_pose: Pose,
+    start_joints: [f64; 6],
+    entry: &str,
+    speed_pct: u8,
+    controls: &RunControls,
+) -> ExecOptions {
+    ExecOptions {
         entry: entry.to_owned(),
         base_pose,
         start_joints,
+        // 100 % is the engine's own default, to the bit.
+        speed_override: f64::from(speed_pct.clamp(1, 100)) / 100.0,
         stop: controls.stop.clone(),
         progress_ms: controls.progress_ms.clone(),
         io: controls.io.clone(),
         ..ExecOptions::default()
+    }
+}
+
+/// [`run_options`] for the station of `state`: its robot's base and
+/// joints now, and the station's simulated I/O
+/// ([`crate::io::IoModel::setup_for_run`], whatever `controls.io` holds).
+/// A station without a robot gives the identity base and zero joints;
+/// whoever runs it refuses such a station first.
+#[must_use]
+pub fn station_run_options(
+    state: &crate::state::AppState,
+    entry: &str,
+    speed_pct: u8,
+    controls: &RunControls,
+) -> ExecOptions {
+    let (base_pose, start_joints) = state
+        .robot
+        .as_ref()
+        .map_or((Pose::IDENTITY, [0.0; 6]), |r| {
+            (
+                state.station.world_pose(r.base).unwrap_or(Pose::IDENTITY),
+                r.joints,
+            )
+        });
+    let controls = RunControls {
+        io: state.io.setup_for_run(None),
+        ..controls.clone()
+    };
+    run_options(base_pose, start_joints, entry, speed_pct, &controls)
+}
+
+/// Build RAPID text and run it with `opts` as they are (from
+/// [`run_options`]): what every station run ends in.
+///
+/// # Errors
+/// As [`simulate_source`].
+pub fn run_with_options(
+    model: &kine::model::RobotModel,
+    source: String,
+    robotware: &str,
+    opts: ExecOptions,
+) -> Result<Simulation, SimError> {
+    let built = build_source(source, robotware).map_err(SimError::Program)?;
+    let Some(module) = built.module.clone() else {
+        return Err(SimError::Build(Box::new(built)));
     };
     let report = exec::execute(&module, model, &opts);
-    // A station run: full speed, no warm start.
+    // A station run: no warm start.
     let run = crate::imported::RunSettings {
-        entry: entry.to_owned(),
-        start_joints,
+        entry: opts.entry.clone(),
+        start_joints: opts.start_joints,
         speed_override: opts.speed_override,
         warm_start: false,
     };
@@ -1366,31 +1431,11 @@ pub fn simulate_path_with(
 }
 
 /// The joint vector at virtual time `t`, interpolated between trajectory
-/// samples and clamped to the ends. `None` for an empty trajectory.
-#[must_use]
-pub fn joints_at(trajectory: &[TrajSample], t: f64) -> Option<[f64; 6]> {
-    let first = trajectory.first()?;
-    let last = trajectory.last()?;
-    if t <= first.t {
-        return Some(first.joints);
-    }
-    if t >= last.t {
-        return Some(last.joints);
-    }
-    let idx = trajectory.partition_point(|s| s.t <= t);
-    let b = trajectory.get(idx)?;
-    let a = trajectory.get(idx.checked_sub(1)?)?;
-    let span = b.t - a.t;
-    if span <= f64::EPSILON {
-        return Some(b.joints);
-    }
-    let s = (t - a.t) / span;
-    let mut joints = a.joints;
-    for (j, bj) in joints.iter_mut().zip(&b.joints) {
-        *j += s * (bj - *j);
-    }
-    Some(joints)
-}
+/// samples and clamped to the ends; `None` for an empty trajectory. The
+/// virtual controller's own function: what playback shows of a finished
+/// run at a time is, to the bit, what a controller that still computes
+/// the run shows at that time.
+pub use virtual_controller::exec::joints_at;
 
 /// The confdata for a target, by seeded IK; `[0, 0, 0, 0]` when it cannot
 /// be computed (no robot, unreachable) — simulation then reports the real
@@ -1474,6 +1519,7 @@ mod tests {
     use super::*;
     use crate::state::AppState;
     use kine::fk;
+    use virtual_controller::exec::TrajSample;
 
     fn demo() -> AppState {
         AppState::demo()
@@ -1731,6 +1777,7 @@ mod tests {
                     t_start: 1.0,
                     t_end: 2.5,
                     span,
+                    speed_override: None,
                 }],
                 closest: vec![exec::MoveClosest {
                     span,

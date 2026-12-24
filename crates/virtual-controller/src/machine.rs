@@ -14,7 +14,7 @@
 //! reached. Time passes for the program only while it waits: a wait
 //! (`WaitTime`, a wait on a signal) and the robot finishing a path it was
 //! sent on are blocked states of the activation that waits
-//! ([`WaitKind`]), and the time step moves the interpreter's clock from
+//! (`WaitKind`), and the time step moves the interpreter's clock from
 //! one instant to the next (the next event of the simulated I/O, or the
 //! end of the wait, whichever is first), applying the events of each
 //! instant (scripted inputs, delayed outputs, pulse ends, automatic
@@ -112,6 +112,18 @@
 //! between two steps, and the simulated I/O keeps what it would have to
 //! take back only while the interpreter is ahead of an observer.
 //!
+//! More services for a machine that lives long (a controller): the
+//! program's data read as RAPID literals ([`Machine::watch`]); running in
+//! cycles, where the end of the entry routine starts it again until a
+//! stop at the end of the cycle ([`Machine::set_run_forever`],
+//! [`StopMode::Cycle`]; the program passes main: its interrupts stay
+//! connected); a signal set by hand ([`Machine::set_signal`]);
+//! and a stop at the program's own temporary stop instruction
+//! ([`Machine::set_program_stops`]). The limits on instructions and on
+//! virtual time hold for each run of the program from its beginning (a
+//! start after an end, a cycle, a move of the program pointer), not for
+//! the life of the machine.
+//!
 // ASSUMPTION: S10 (plan brief m4-services) - a function called inside an
 // expression runs to completion on a stack of its own, without a point
 // where the run can pause: motion inside it advances the interpreter's
@@ -129,12 +141,12 @@ use program_ir::ir::{
 
 use crate::exec::{
     Engine, ExecMark, ExecOptions, Flow, Frame, IoEvent, RecordAt, RunError, RunReport, STOPPED,
-    Step, TcpSample, TrajSample, TrapRun, WriteBack, fatal, flushes_first, is_compound_head,
-    joints_at, raise, wait_forever,
+    Step, TcpSample, TrajSample, TrapRun, WriteBack, fatal, flushes_first, fmt_num,
+    is_compound_head, joints_at, raise, wait_forever,
 };
 use crate::execlog::{ExecLog, LogKind, LogRecord, SourceMap};
 use crate::faults::Fault;
-use crate::io::{IoState, SigId, WaitOpts, signal_names};
+use crate::io::{IoState, SigId, SignalKind, WaitOpts, signal_names};
 use crate::rapid_sys;
 use crate::value::Value;
 use std::sync::atomic::Ordering;
@@ -927,8 +939,9 @@ impl Engine {
     /// The latest time at which a queued event can happen now: the clock,
     /// but never past the run's time limit.
     fn event_horizon(&self) -> f64 {
-        if self.clock > self.opts.max_virtual_s {
-            self.opts.max_virtual_s
+        let limit = self.virtual_limit();
+        if self.clock > limit {
+            limit
         } else {
             self.clock
         }
@@ -942,9 +955,10 @@ impl Engine {
     /// The time of the next queued event the run can still take (none
     /// past the time limit).
     fn next_event(&self) -> Option<f64> {
+        let limit = self.virtual_limit();
         self.io
             .next_time()
-            .filter(|t| self.opts.max_virtual_s.is_nan() || *t <= self.opts.max_virtual_s)
+            .filter(|t| limit.is_nan() || *t <= limit)
     }
 
     /// Whether the wait `b` is over at the clock (with the signal values
@@ -1008,7 +1022,7 @@ impl Engine {
             // as long as it lasts: one whose next look lies past the run's
             // time limit ends there (it has no end of its own otherwise).
             let next = next.min(poll);
-            if next > self.opts.max_virtual_s {
+            if next > self.virtual_limit() {
                 return Err(fatal(
                     format!(
                         "virtual time limit exceeded ({} s)",
@@ -1039,7 +1053,7 @@ impl Engine {
             // time limit (the limit stops a run the instructions would
             // not; waits with an end of their own reach it at the next
             // instruction, as before).
-            if next > self.opts.max_virtual_s {
+            if next > self.virtual_limit() {
                 return Err(fatal(
                     format!(
                         "virtual time limit exceeded ({} s)",
@@ -1418,6 +1432,7 @@ impl Engine {
             t_start: blocked.since,
             t_end: self.clock,
             span: blocked.span,
+            speed_override: None,
         });
         // The automatic answer of a wait that ended never comes.
         if let WaitKind::Signal { sig, .. } = &blocked.kind
@@ -1850,6 +1865,14 @@ pub enum StopReason {
     Instruction,
     /// The program pointer was moved, and nothing has run since.
     PpMoved,
+    /// An instruction of the program asked for a temporary stop
+    /// ([`Machine::set_program_stops`]); the program pointer is on the
+    /// statement after it.
+    Program,
+    /// A stop at the end of the cycle was asked for
+    /// ([`StopMode::Cycle`]), and the entry routine has ended; the program
+    /// pointer is on its first statement and a start runs it again.
+    Cycle,
 }
 
 /// How far one step goes ([`Machine::start`]).
@@ -1880,6 +1903,11 @@ pub enum StopMode {
     /// When the instruction that runs now is done: the robot finishes the
     /// path it is on, a wait ends.
     Instruction,
+    /// When the entry routine has ended: a program that runs in cycles
+    /// ([`Machine::set_run_forever`]) does not start its next one and
+    /// stops there ([`StopReason::Cycle`]). A program that runs once ends
+    /// as it would have.
+    Cycle,
 }
 
 /// What kind of refusal a [`ServiceError`] is.
@@ -2105,6 +2133,43 @@ pub struct Machine {
     /// What the last [`MachineEvent::State`] said of the state, the two
     /// pointers and the speed override.
     shown: Option<Shown>,
+    /// The program runs in cycles: when its entry routine ends cleanly it
+    /// starts again ([`Machine::set_run_forever`]).
+    forever: bool,
+    /// A stop at the end of the cycle was asked for ([`StopMode::Cycle`]).
+    stop_at_cycle_end: bool,
+    /// The number of the cycle in progress, from 1.
+    cycle: u32,
+    /// The program ended through its own end instruction (not by reaching
+    /// the end of its entry routine): it does not start another cycle.
+    ended_itself: bool,
+}
+
+/// What [`Machine::watch`] read: one data object of the program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watched {
+    /// The declared type as the program's language writes it; empty when
+    /// the object has no named type.
+    pub type_name: String,
+    /// The value as a literal of the program's language; `None` for an
+    /// object that has no value (yet).
+    pub value: Option<String>,
+    /// The routine whose data it is (an index into
+    /// [`ModuleIr::routines`]); `None` for module data.
+    pub routine: Option<usize>,
+    /// Where it is declared.
+    pub declared: Span,
+}
+
+/// One signal as a machine has it now ([`Machine::signals`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalNow {
+    /// The name as the signal list (or the program) writes it.
+    pub name: String,
+    /// Its kind; `None` for a name outside the signal list.
+    pub kind: Option<SignalKind>,
+    /// Its value.
+    pub value: f64,
 }
 
 /// What a [`MachineEvent::State`] is compared by.
@@ -2134,6 +2199,10 @@ impl Machine {
             given_io: Given::default(),
             given_log: Given::default(),
             shown: None,
+            forever: false,
+            stop_at_cycle_end: false,
+            cycle: 1,
+            ended_itself: false,
         }
     }
 
@@ -2223,7 +2292,11 @@ impl Machine {
         if matches!(self.state, MachineState::Ready) {
             self.state = MachineState::Running;
         }
-        if matches!(self.state, MachineState::Running) && !self.loaded && self.ending.is_none() {
+        if matches!(self.state, MachineState::Running)
+            && !self.started
+            && self.stack.is_empty()
+            && self.ending.is_none()
+        {
             self.begin();
         }
         // What the run does later than this is kept, so that a move of the
@@ -2297,11 +2370,15 @@ impl Machine {
     /// program counts as loaded only when the load went through, so that
     /// nothing can run later on a load that failed.
     fn begin(&mut self) {
-        if let Err(flow) = self.core.load(&self.module) {
-            self.end_with(flow);
-            return;
+        // (A signal set by hand before the first start has loaded the
+        // program already.)
+        if !self.loaded {
+            if let Err(flow) = self.core.load(&self.module) {
+                self.end_with(flow);
+                return;
+            }
+            self.loaded = true;
         }
-        self.loaded = true;
         let entry = match startable(&self.module, &self.core.opts.entry) {
             Ok(entry) => entry,
             Err(refusal) => {
@@ -2343,7 +2420,10 @@ impl Machine {
     /// and signals keep their values, and what the ended run had ordered
     /// for later (a delayed output, the end of a pulse) still comes at its
     /// time; interrupts and the motion settings start anew. Nothing is
-    /// aborted, so no UNDO handler runs.
+    /// aborted, so no UNDO handler runs. After a stop at the end of a
+    /// cycle ([`StopReason::Cycle`]) the start is the program's next
+    /// cycle: its interrupts stay connected and are permitted again; the
+    /// motion settings start anew as at every cycle.
     ///
     /// # Steps
     ///
@@ -2375,8 +2455,12 @@ impl Machine {
     // and a start is refused until it is moved. None of the three is
     // stated in the manuals read (docs/decisions.md, package M4-c4).
     pub fn start(&mut self, step: Option<StepMode>) -> Result<(), ServiceError> {
+        // Whether the program begins again at its entry routine, and how:
+        // as its next cycle (`Some(true)`) or from the beginning.
         let again = match &self.state {
-            MachineState::Ready | MachineState::Stopped(_) => false,
+            // A cycle stop left the program past main: its next cycle.
+            MachineState::Stopped(StopReason::Cycle) => Some(true),
+            MachineState::Ready | MachineState::Stopped(_) => None,
             MachineState::Running => {
                 return Err(ServiceError::new(
                     ServiceErrorKind::InvalidState,
@@ -2395,25 +2479,28 @@ impl Machine {
             }
             // After a clean end the program pointer is on the entry
             // routine's first statement (S6): the program runs again.
-            MachineState::Ended { error: None } => true,
+            MachineState::Ended { error: None } => Some(false),
         };
-        if again {
+        if let Some(next_cycle) = again {
             // A step that cannot be taken is refused before anything
             // changes (a step out: the entry routine has no caller).
             if let Some(mode) = step {
                 self.step_goal(mode)?;
             }
-            self.begin_again()?;
+            self.begin_again(next_cycle)?;
         }
         let goal = match step {
             Some(mode) => Some(self.step_goal(mode)?),
             None => None,
         };
         self.goal = goal;
+        // A start forgets a stop that was still waited for.
         self.stop_at_instruction = false;
-        self.watching = goal.is_some();
+        self.stop_at_cycle_end = false;
+        self.core.stop_requested = false;
+        self.watching = goal.is_some() || self.core.program_stops;
         self.core.stop_points = goal.is_some();
-        if self.loaded && !self.started {
+        if self.loaded && !self.started && !self.stack.is_empty() {
             // The program pointer was moved before the program ever ran:
             // the program starts where it stands.
             self.started = true;
@@ -2429,7 +2516,9 @@ impl Machine {
     /// routine, on the data and the signals as they are. The stack is one
     /// new activation of the routine, the retry counter, the interrupts
     /// and the motion settings are those of a start from the beginning,
-    /// and the log goes on with the new run's first line.
+    /// and the log goes on with the new run's first line. With
+    /// `next_cycle` (after a stop at the end of a cycle) the interrupts
+    /// stay as the cycle left them ([`Self::run_again`]).
     // ASSUMPTION: S6 (plan brief m4-services) - a start after a clean end
     // runs the program again from the entry routine. Added here: nothing
     // was aborted, so nothing is taken back and no UNDO handler runs;
@@ -2440,14 +2529,14 @@ impl Machine {
     // beginning" (3HAC050917-001 rev AC, IDelete p. 255, IDisable p. 256,
     // AccSet p. 28). The rest is not stated in the manuals read
     // (docs/decisions.md, package M4-c4).
-    fn begin_again(&mut self) -> Result<(), ServiceError> {
+    //
+    // With `next_cycle` (a start after a stop at the end of a cycle) the
+    // program has passed main and goes on with its next cycle: see
+    // `run_again`.
+    fn begin_again(&mut self, next_cycle: bool) -> Result<(), ServiceError> {
         let module = Arc::clone(&self.module);
         let entry = startable(&module, &self.core.opts.entry).map_err(not_startable)?;
         self.end_services();
-        self.ending = None;
-        self.stack.clear();
-        self.core.retries = 0;
-        self.core.interrupts.reset();
         // The start is at the observer's time, the first whole microsecond
         // at or after the end of the run before: what the new run writes
         // is not stamped before a user's action recorded since that end.
@@ -2456,14 +2545,134 @@ impl Machine {
             self.core.clock = now;
             self.core.io.now = now;
         }
-        self.started = true;
-        self.run_t0 = self.core.clock;
-        self.core.record_start(&module, entry);
-        if let Err(flow) = self.core.enter_first(&module, entry, &mut self.stack) {
+        if let Err(flow) = self.run_again(&module, entry, next_cycle) {
             return Err(self.fail(flow));
         }
+        Ok(())
+    }
+
+    /// The program begins again at routine `entry`, at the interpreter's
+    /// clock, on the data and the signals as they are: what a start after
+    /// a clean end and the next cycle of a program that runs in cycles
+    /// have in common. The limits on instructions and virtual time count
+    /// from here.
+    ///
+    /// A start after a clean end is a start from the beginning: interrupts
+    /// are erased and permitted. With `next_cycle` the program has passed
+    /// main instead: its interrupts stay connected and ordered, those that
+    /// wait keep waiting, and interrupts are permitted again. The motion
+    /// settings are at their defaults either way.
+    // "IEnable is automatically set ... when starting program execution
+    // from the beginning ... after executing one cycle (passing main)"
+    // (3HAC050917-001 rev AC, IEnable p. 256): interrupts are permitted at
+    // a cycle as at a start from the beginning.
+    //
+    // ASSUMPTION: A-M4-c5-4 - the next cycle keeps the interrupts. The
+    // manual erases them when "the program is restarted from the
+    // beginning" (IDelete p. 255), and the IEnable list names passing main
+    // apart from a start from the beginning, so a cycle is read not to be
+    // one: a connection made once (a guarded initialization) serves every
+    // cycle, a program that connects the same interrupt variable again in
+    // its next cycle without IDelete fails there (still connected), and
+    // an interrupt that waits at the end of a cycle runs its trap routine
+    // where the next cycle begins. Read from these lists, not stated
+    // outright, and not checked on a controller (docs/decisions.md,
+    // package M4-c5).
+    //
+    // ASSUMPTION: A-M4-c5-5 - the motion settings (AccSet and the others
+    // of `MotionSettings`) are at their defaults at every cycle, as at a
+    // start from the beginning. AccSet's list of when its defaults are set
+    // (p. 28) names ResetRAPID, a load, a start from the beginning and
+    // moves of the program pointer, not passing main; what a cycle does to
+    // the settings is not stated in the manuals read, and the package's
+    // first behaviour is kept (docs/decisions.md, package M4-c5).
+    fn run_again(
+        &mut self,
+        module: &Arc<ModuleIr>,
+        entry: usize,
+        next_cycle: bool,
+    ) -> Result<(), Flow> {
+        self.ending = None;
+        self.ended_itself = false;
+        self.stack.clear();
+        self.core.retries = 0;
+        if next_cycle {
+            self.core.interrupts.enabled = true;
+        } else {
+            self.core.interrupts.reset();
+        }
+        self.started = true;
+        self.run_t0 = self.core.clock;
+        self.new_run_limits();
+        self.core.record_start(module, entry);
+        self.core.enter_first(module, entry, &mut self.stack)?;
         self.fresh_at = self.core.instructions;
         Ok(())
+    }
+
+    /// A run of the program begins here (a start after an end, a cycle, a
+    /// move of the program pointer): the limits on instructions and on
+    /// virtual time count from now.
+    // The limits guard one run of a program against never ending. A
+    // machine that lives long (a controller that runs its program again
+    // and again, or in cycles) would otherwise end a sound program when
+    // its runs add up to the limit (docs/decisions.md, package M4-c5).
+    fn new_run_limits(&mut self) {
+        self.core.budget_from = self.core.instructions;
+        self.core.time_from = self.core.clock;
+    }
+
+    /// Whether the program runs in cycles.
+    #[must_use]
+    pub fn run_forever(&self) -> bool {
+        self.forever
+    }
+
+    /// Run the program in cycles (`true`) or once: in cycles, the clean
+    /// end of the entry routine starts it again at the same virtual time,
+    /// on the data and signals as they are, until a stop at the end of the
+    /// cycle ([`StopMode::Cycle`]) or any other stop. The program passes
+    /// main, it is not started from the beginning: its interrupts stay
+    /// connected (and are permitted again; A-M4-c5-4); the motion settings
+    /// are at their defaults (A-M4-c5-5). Each cycle writes
+    /// its "program ended" line (with the cycle's own time), a `Control`
+    /// record `cycle <n> started` and the "program started" line of the
+    /// next. A program that ends itself (its own end instruction), or
+    /// with an error, does not start another cycle; neither does one whose
+    /// cycle took no virtual time, which ends with an error (it would
+    /// start again for ever at one instant).
+    pub fn set_run_forever(&mut self, on: bool) {
+        self.forever = on;
+    }
+
+    /// The number of the cycle in progress, from 1 (it stays 1 for a
+    /// program that runs once).
+    #[must_use]
+    pub fn cycle(&self) -> u32 {
+        self.cycle
+    }
+
+    /// Whether a stop at the end of the cycle in progress was asked for
+    /// ([`StopMode::Cycle`]) and has not taken effect yet.
+    #[must_use]
+    pub fn stops_at_cycle_end(&self) -> bool {
+        self.stop_at_cycle_end
+    }
+
+    /// Whether the program's own temporary stop instruction stops the
+    /// run.
+    #[must_use]
+    pub fn program_stops(&self) -> bool {
+        self.core.program_stops
+    }
+
+    /// Let the program's own temporary stop instruction stop the run
+    /// ([`StopReason::Program`]): for a machine somebody is there to start
+    /// again. Without it (the default) the instruction only writes its
+    /// note and the run goes on, so that a run nobody acts on ends.
+    pub fn set_program_stops(&mut self, on: bool) {
+        self.core.program_stops = on;
+        self.watching = self.goal.is_some() || self.stop_at_instruction || on;
     }
 
     /// Stop the run so that it can go on later ([`start`](Self::start)).
@@ -2502,15 +2711,20 @@ impl Machine {
                 self.stop_at_instruction = true;
                 self.watching = true;
             }
+            // Looked at where the entry routine ends, nowhere else.
+            StopMode::Cycle => self.stop_at_cycle_end = true,
         }
         Ok(())
     }
 
-    /// No step is in progress and no stop is waited for any more.
+    /// No step is in progress and no stop is waited for any more (a stop
+    /// at the end of the cycle stays asked for: it is looked at only where
+    /// the entry routine ends).
     fn end_services(&mut self) {
         self.goal = None;
         self.stop_at_instruction = false;
-        self.watching = false;
+        self.core.stop_requested = false;
+        self.watching = self.core.program_stops;
     }
 
     /// The goal of a step of `mode` from where the program pointer is.
@@ -2589,6 +2803,12 @@ impl Machine {
         }
         if self.stop_at_instruction && self.core.clock >= self.core.motion_until {
             return Some(StopReason::Instruction);
+        }
+        // The program's own temporary stop instruction ran: the run stops
+        // before the statement after it (the instruction plays the queued
+        // moves first, so the robot stands).
+        if self.core.stop_requested && self.core.clock >= self.core.motion_until {
+            return Some(StopReason::Program);
         }
         let goal = self.goal.as_ref()?;
         if self.core.interrupts.in_trap > 0 {
@@ -2840,8 +3060,13 @@ impl Machine {
             Err(flow) => return Err(self.fail(flow)),
         }
         self.fresh_at = self.core.instructions;
-        // The run that starts here counts its time from now.
+        // The run that starts here counts its time, and its limits, from
+        // now; a stop at the end of the cycle that was asked for is
+        // forgotten with the program that was abandoned.
         self.run_t0 = now;
+        self.new_run_limits();
+        self.ended_itself = false;
+        self.stop_at_cycle_end = false;
         // (7)
         let name = module
             .routines
@@ -3070,6 +3295,15 @@ impl Machine {
         self.core.log.push(text);
     }
 
+    /// Write a record of something its owner did to the run that the
+    /// machine has no service of its own for (a controller's motors going
+    /// off): a `Control` record of `what`, followed by the observer's time
+    /// as every such record has it (`... (t=1.250 s)`).
+    pub fn note_action(&mut self, what: &str) {
+        let now = seconds_at(self.now_us);
+        self.control(format!("{what} (t={now:.3} s)"));
+    }
+
     // ---- Services: speed override, pointers ---------------------------------
 
     /// Set the speed override to `pct` percent of the programmed speeds
@@ -3231,6 +3465,225 @@ impl Machine {
         Some(self.core.io.value(id))
     }
 
+    /// Every signal with its value now, sorted by name (without regard to
+    /// case). Before the program is loaded: the signals of the run's
+    /// signal list with their start values (the names only the program
+    /// uses are known once it is loaded).
+    #[must_use]
+    pub fn signals(&self) -> Vec<SignalNow> {
+        let mut out: Vec<SignalNow> = if self.loaded {
+            self.core
+                .io
+                .sigs
+                .iter()
+                .map(|s| SignalNow {
+                    name: s.name.clone(),
+                    kind: s.kind,
+                    value: s.value,
+                })
+                .collect()
+        } else {
+            self.core
+                .opts
+                .io
+                .signals
+                .iter()
+                .map(|d| SignalNow {
+                    name: d.name.clone(),
+                    kind: Some(d.kind),
+                    value: d.initial,
+                })
+                .collect()
+        };
+        out.sort_by_cached_key(|s| s.name.to_lowercase());
+        out
+    }
+
+    /// Set signal `name` (matched without regard to case) to `value` by
+    /// hand, at the observer's time: an input as the cell would set it, or
+    /// an output over the program's head. The change is in the I/O trace
+    /// ([`crate::io::IoSource::Forced`]) and the log (a `Control` record),
+    /// and the scripted inputs that watch the signal answer it. While the
+    /// program runs, the interrupts ordered on the signal are generated
+    /// too. Returns whether the value changed: setting the value the
+    /// signal has does nothing and writes nothing.
+    ///
+    /// A wait on the signal reads it when the run goes on: a stopped
+    /// program whose wait finds the awaited value at the start ends the
+    /// wait there, and a change made and taken back while the program was
+    /// stopped is not seen ("If program execution is stopped, and later
+    /// restarted, the instruction evaluates the current value of the
+    /// signal. Any change during program stop is rejected",
+    /// 3HAC050917-001 rev AC pp. 1027, 1033).
+    ///
+    /// A machine that has not run yet loads its program first (its signals
+    /// and data get their start values), as a move of the program pointer
+    /// does.
+    ///
+    /// # Errors
+    /// [`ServiceErrorKind::NotFound`] for a name the run does not know;
+    /// [`ServiceErrorKind::Refused`] for a value the signal cannot hold;
+    /// [`ServiceErrorKind::Program`] when the program cannot be loaded
+    /// (the run has then ended with that error).
+    // ASSUMPTION: A-M4-c5-1 - while the program is stopped, a signal set by
+    // hand generates no interrupt: "Interrupts that come or have not been
+    // handled when program execution is stopped will be neglected"
+    // (3HAC050917-001 rev AC pp. 163-164) is read as covering a stop that
+    // can go on, not only the program's end. The cell's own reactions
+    // (scripted inputs) answer the change in every state: they are not the
+    // program's (docs/decisions.md, package M4-c5).
+    pub fn set_signal(&mut self, name: &str, value: f64) -> Result<bool, ServiceError> {
+        if !self.loaded {
+            let module = Arc::clone(&self.module);
+            if let Err(flow) = self.core.load(&module) {
+                return Err(self.load_failed(flow));
+            }
+            self.loaded = true;
+        }
+        let Some(id) = self.core.io.lookup(&name.to_lowercase()) else {
+            return Err(ServiceError::new(
+                ServiceErrorKind::NotFound,
+                format!(
+                    "there is no signal named '{name}' (the signals are those of the signal list \
+                     and the names the program uses)"
+                ),
+            ));
+        };
+        let shown = self
+            .core
+            .io
+            .sig(id)
+            .map_or_else(|| name.to_owned(), |s| s.name.clone());
+        if let Err(why) = self.core.io.can_hold(id, value) {
+            return Err(ServiceError::new(
+                ServiceErrorKind::Refused,
+                format!("signal {shown} cannot be set to {value}: {why}"),
+            ));
+        }
+        // The action is at the observer's time (as a change of the speed
+        // override is): an interpreter that is behind it, in a wait or
+        // before its next statement, is brought up to it. After the end of
+        // a run the clock stays where the run ended.
+        let now = seconds_at(self.now_us);
+        if self.core.clock < now && !matches!(self.state, MachineState::Ended { .. }) {
+            self.core.clock = now;
+            self.core.io.now = now;
+        }
+        let running = matches!(self.state, MachineState::Running);
+        let context = self.core.at;
+        self.core.at = RecordAt {
+            routine: None,
+            span: self.module.span,
+            t: Some(self.core.clock),
+        };
+        let changed = self.core.hand_write(id, &shown, value, running);
+        self.core.at = context;
+        if changed {
+            self.control(format!(
+                "signal {shown} set to {} by hand (t={now:.3} s)",
+                fmt_num(value)
+            ));
+        }
+        Ok(changed)
+    }
+
+    /// Read the data object `name` (matched without regard to case) as a
+    /// literal of the program's language: module data at any time, and,
+    /// while the program does not run, the parameters and the data of the
+    /// routine the program pointer is in (a trap routine's when one is on
+    /// top), which come before module data of the same name. With
+    /// `routine`, only that routine's own data is looked at.
+    ///
+    /// # Errors
+    /// [`ServiceErrorKind::NotFound`] when nothing of the program has the
+    /// name; [`ServiceErrorKind::InvalidState`] when it is a routine's
+    /// data and the program runs, or is stopped in another routine: such
+    /// data exists only while its routine runs.
+    pub fn watch(&self, name: &str, routine: Option<&str>) -> Result<Watched, ServiceError> {
+        let identity = name.to_lowercase();
+        let wanted = routine.map(str::to_lowercase);
+        let stopped = !matches!(self.state, MachineState::Running);
+        // The routine the program pointer is in, when its data can be read.
+        if stopped
+            && let Some(top) = self.stack.last()
+            && let Some(r) = self.module.routines.get(top.frame.routine)
+            && wanted.as_ref().is_none_or(|w| *w == r.name.identity)
+        {
+            let local = |ty, value: Option<&Option<Value>>, declared| Watched {
+                type_name: rapid_sys::type_name(ty),
+                value: value.and_then(|v| v.as_ref()).map(rapid_sys::literal),
+                routine: Some(top.frame.routine),
+                declared,
+            };
+            if let Some(i) = r.params.iter().position(|p| p.name.identity == identity) {
+                let p = &r.params[i];
+                return Ok(local(&p.ty, top.frame.params.get(i), p.span));
+            }
+            let declared = r.slots.iter().position(|s| {
+                s.name.identity == identity && !matches!(s.origin, program_ir::ir::SlotOrigin::Temp)
+            });
+            if let Some(i) = declared {
+                let s = &r.slots[i];
+                return Ok(local(&s.ty, top.frame.slots.get(i), s.span));
+            }
+        }
+        if wanted.is_none()
+            && let Some(i) = self
+                .module
+                .data
+                .iter()
+                .position(|d| d.name.identity == identity)
+        {
+            let d = &self.module.data[i];
+            return Ok(Watched {
+                type_name: rapid_sys::type_name(&d.ty),
+                value: self
+                    .core
+                    .module_data
+                    .get(i)
+                    .and_then(|v| v.as_ref())
+                    .map(rapid_sys::literal),
+                routine: None,
+                declared: d.span,
+            });
+        }
+        // Not readable now, or not there at all: a routine that declares
+        // the name says which.
+        let owner = self.module.routines.iter().find(|r| {
+            wanted.as_ref().is_none_or(|w| *w == r.name.identity)
+                && (r.params.iter().any(|p| p.name.identity == identity)
+                    || r.slots.iter().any(|s| {
+                        s.name.identity == identity
+                            && !matches!(s.origin, program_ir::ir::SlotOrigin::Temp)
+                    }))
+        });
+        Err(match owner {
+            Some(r) if !stopped => ServiceError::new(
+                ServiceErrorKind::InvalidState,
+                format!(
+                    "{name} is data of the routine {}: it can be read while the program is \
+                     stopped in that routine, not while it runs",
+                    r.name.display
+                ),
+            ),
+            Some(r) => ServiceError::new(
+                ServiceErrorKind::InvalidState,
+                format!(
+                    "{name} is data of the routine {}, and the program pointer is not in it: \
+                     such data exists only while its routine runs",
+                    r.name.display
+                ),
+            ),
+            None => ServiceError::new(
+                ServiceErrorKind::NotFound,
+                match routine {
+                    Some(r) => format!("the routine {r} has no data named '{name}'"),
+                    None => format!("the program has no data named '{name}'"),
+                },
+            ),
+        })
+    }
+
     /// What the machine shows now: its state, the observer's time, the
     /// two pointers, the robot's joints, the speed override and the depth
     /// of the call stack, read together.
@@ -3322,6 +3775,7 @@ impl Machine {
         let error = match flow {
             Flow::Stop => {
                 self.stack.clear();
+                self.ended_itself = true;
                 None
             }
             Flow::Fatal(e) => Some(e),
@@ -3344,11 +3798,14 @@ impl Machine {
     /// interrupts were still waiting for their trap routine (interrupts
     /// disabled with IDisable, or queued behind a trap routine the end
     /// interrupted).
+    ///
+    /// A program that runs in cycles and has reached the end of its entry
+    /// routine has not ended: it passes main, and its interrupts stay as
+    /// they are for the next cycle (A-M4-c5-4, [`Self::run_again`]).
     fn program_ended(&mut self, error: Option<RunError>) {
-        let dropped = self.core.interrupts.drop_all();
-        if dropped > 0 {
-            let note = rapid_sys::interrupts_dropped_note(dropped, self.core.clock);
-            self.core.record(LogKind::Note, note);
+        let passes_main = self.forever && error.is_none() && !self.ended_itself;
+        if !passes_main {
+            self.drop_interrupts();
         }
         // A trap routine the end interrupted ends with it.
         for run in &mut self.core.traps {
@@ -3357,6 +3814,16 @@ impl Machine {
             }
         }
         self.ending = Some(error);
+    }
+
+    /// Nothing responds to interrupts any more: the connections and the
+    /// queue are dropped, with a note when interrupts were still waiting.
+    fn drop_interrupts(&mut self) {
+        let dropped = self.core.interrupts.drop_all();
+        if dropped > 0 {
+            let note = rapid_sys::interrupts_dropped_note(dropped, self.core.clock);
+            self.core.record(LogKind::Note, note);
+        }
     }
 
     /// The run is over: the last lines of the log.
@@ -3393,9 +3860,78 @@ impl Machine {
                 self.core.clock - self.run_t0
             );
             self.core.record(LogKind::End, text);
+            if self.forever && !self.ended_itself {
+                self.next_cycle();
+                return;
+            }
         }
+        // (Interrupts kept for a next cycle that does not come - the
+        // program was set to run once while the robot finished - go now.)
+        self.drop_interrupts();
+        self.stop_at_cycle_end = false;
         self.end_services();
         self.state = MachineState::Ended { error };
+    }
+
+    /// The entry routine of a program that runs in cycles has ended
+    /// cleanly, and the robot has finished: a stop at the end of the cycle
+    /// that was asked for takes effect; otherwise the next cycle starts
+    /// here, at the interpreter's clock. Either way the program has
+    /// passed main: its interrupts stay connected (A-M4-c5-4).
+    fn next_cycle(&mut self) {
+        if self.stop_at_cycle_end {
+            self.stop_at_cycle_end = false;
+            self.end_services();
+            self.state = MachineState::Stopped(StopReason::Cycle);
+            return;
+        }
+        let module = Arc::clone(&self.module);
+        let at_module = RecordAt {
+            routine: None,
+            span: module.span,
+            t: Some(self.core.clock),
+        };
+        // A cycle that took no virtual time would start again for ever at
+        // this one instant: nothing outside the program could ever happen.
+        if self.core.clock <= self.run_t0 {
+            let error = RunError {
+                message: format!(
+                    "the program ended at the time it began (t={:.3} s): run in cycles it would \
+                     start again for ever without time passing; give it a wait or a move, or \
+                     run it once",
+                    self.core.clock
+                ),
+                span: module.span,
+            };
+            self.core.at = at_module;
+            // The program is over: nothing responds to interrupts.
+            self.drop_interrupts();
+            self.core
+                .record(LogKind::Error, format!("error: {}", error.message));
+            self.end_services();
+            self.state = MachineState::Ended { error: Some(error) };
+            return;
+        }
+        let entry = match startable(&module, &self.core.opts.entry) {
+            Ok(entry) => entry,
+            Err(refusal) => {
+                self.end_with(fatal(refusal.message, refusal.span));
+                return;
+            }
+        };
+        self.cycle = self.cycle.saturating_add(1);
+        // The record of the restart is the program's own, at the clock:
+        // nobody acted, so it does not depend on where an observer is.
+        self.core.at = at_module;
+        self.core.record(
+            LogKind::Control,
+            format!("cycle {} started (t={:.3} s)", self.cycle, self.core.clock),
+        );
+        if let Err(flow) = self.run_again(&module, entry, true) {
+            // The entry routine's own data could not be given its values:
+            // the run ends with that error when the next step sees it.
+            self.end_with(flow);
+        }
     }
 
     /// What ran so far, as a report. Before the run has ended, the report

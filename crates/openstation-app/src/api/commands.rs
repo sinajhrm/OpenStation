@@ -1112,6 +1112,11 @@ pub(super) static SPECS: &[Spec] = &[
                 Kind::Bool,
                 "check a station's run for collisions afterwards (default true; an opened backup's run: collision.check)",
             ),
+            opt(
+                "speed",
+                Kind::Integer,
+                "the speed override of this run in percent, 1 to 100 (100)",
+            ),
         ],
         edits: false,
         // It runs the program on the virtual controller and keeps the run
@@ -2482,6 +2487,189 @@ pub(super) static SPECS: &[Spec] = &[
         edits: false,
         kind: CmdKind::Read,
         run: super::iocmds::value,
+    },
+    // ---- Controller (M4): `super::controlcmds`. The execution services
+    // of the virtual controller, for a station's program and an opened
+    // backup's task alike. The names are shared with a real controller's
+    // commands (`controller.log` and the connection commands are not
+    // these). None is an undo step; none is tried on a copy.
+    Spec {
+        name: "controller.load",
+        summary: "Build the open program (the station's, or the opened backup's task) and load it into the controller",
+        params: &[opt(
+            "entry",
+            Kind::Text,
+            "the routine the program pointer starts on (main)",
+        )],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::load,
+    },
+    Spec {
+        name: "controller.restart",
+        summary: "Load the program again from the start: data and signals at their start values, program pointer on its entry, motors on",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::restart,
+    },
+    Spec {
+        name: "controller.start",
+        summary: "Start the loaded program from the program pointer, or run one step of it",
+        params: &[
+            opt(
+                "step",
+                Kind::Choice(&super::controlcmds::STEPS),
+                "one step: into a called routine, over it, out of this one, or to the next move",
+            ),
+            opt(
+                "cycle",
+                Kind::Choice(&super::controlcmds::CYCLES),
+                "run main once (once), or again each time it ends (forever)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::start,
+    },
+    Spec {
+        name: "controller.stop",
+        summary: "Stop the running program so that it can go on later",
+        params: &[opt(
+            "mode",
+            Kind::Choice(&super::controlcmds::STOPS),
+            "at once (stop, qstop), when its instruction is done (instr), at the end of main (cycle)",
+        )],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::stop,
+    },
+    Spec {
+        name: "controller.pp",
+        summary: "Move the program pointer: to main, to a routine, or to a line of a routine",
+        params: &[
+            opt("to", Kind::Text, "the routine (main)"),
+            opt("module", Kind::Text, "the module that holds it"),
+            opt(
+                "line",
+                Kind::Integer,
+                "a line of the module's text inside the routine: the program pointer goes to its statement",
+            ),
+            opt("column", Kind::Integer, "the column on that line (1)"),
+        ],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::pp,
+    },
+    Spec {
+        name: "controller.speed",
+        summary: "The speed override: the moves run at this share of their programmed speed",
+        params: &[req("pct", Kind::Integer, "percent, 1 to 100")],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::speed,
+    },
+    Spec {
+        name: "controller.motors",
+        summary: "Switch the controller's motors on or off (off stops a running program)",
+        params: &[req("on", Kind::Bool, "on or off")],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::motors,
+    },
+    Spec {
+        name: "controller.opmode",
+        summary: "The virtual controller's operating mode: automatic, manual (reduced speed) or manual full speed",
+        params: &[req(
+            "mode",
+            Kind::Choice(&super::controlcmds::OPMODES),
+            "auto, manual (the speed override is 25 % at the most) or manual-full",
+        )],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::opmode,
+    },
+    Spec {
+        name: "controller.pace",
+        summary: "How fast the virtual controller's time runs against the clock (window only)",
+        params: &[req(
+            "rate",
+            Kind::Text,
+            "realtime, max, or robot seconds per second above 0 and up to 1000",
+        )],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::pace,
+    },
+    Spec {
+        name: "controller.state",
+        summary: "Where the controller is: running or stopped and why, program pointer, motion pointer, speed override, motors, mode, virtual time",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::controlcmds::state,
+    },
+    Spec {
+        name: "controller.watch",
+        summary: "The values of watched program data as RAPID literals; add= and remove= change the watch list",
+        params: &[
+            opt("add", Kind::Text, "data names to watch, comma-separated"),
+            opt(
+                "remove",
+                Kind::Text,
+                "names to stop watching, comma-separated",
+            ),
+        ],
+        edits: false,
+        // It changes only which values the controller's view shows, never
+        // the program or the station.
+        kind: CmdKind::Read,
+        run: super::controlcmds::watch,
+    },
+    Spec {
+        name: "controller.execlog",
+        summary: "The execution log of the loaded program: every executed statement and event with its virtual time, or its SHA-256",
+        params: &[
+            opt("from", Kind::Integer, "the first line to list, from 1 (1)"),
+            opt("count", Kind::Integer, "how many lines (all)"),
+            opt(
+                "hash",
+                Kind::Bool,
+                "the SHA-256 of the whole log instead of its lines",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::controlcmds::execlog,
+    },
+    Spec {
+        name: "controller.execlog.export",
+        summary: "Write the execution log to a text file",
+        params: &[req("path", Kind::File, "the file to write")],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::controlcmds::execlog_export,
+    },
+    Spec {
+        name: "controller.wait",
+        summary: "Scripts only: let the started program run until it stops, or until a virtual time, where it is stopped",
+        params: &[
+            opt(
+                "until",
+                Kind::Text,
+                "stopped, or a virtual time in seconds with up to 6 decimals, where the program is stopped and controller.start goes on; a program that runs in cycles needs a time, or a stop at the end of its cycle asked for first (stopped)",
+            ),
+            opt(
+                "timeout",
+                Kind::Number,
+                "wall seconds to give up after (3600)",
+            ),
+        ],
+        edits: false,
+        // Without a window the program runs inside this command, so it
+        // acts on the controller as controller.start does.
+        kind: CmdKind::Controller,
+        run: super::controlcmds::wait,
     },
 ];
 
@@ -4203,9 +4391,15 @@ fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         entry: a.text("entry").unwrap_or("main").to_owned(),
         timeout_s: 3600.0,
     };
+    // The speed override of this run alone (100 % when not given): never
+    // the controller's own, which belongs to the program loaded there.
+    let speed = match a.text("speed") {
+        None => 100,
+        Some(_) => super::controlcmds::percent(a, "speed")?,
+    };
     let report = ctx
         .app
-        .simulate(&request)
+        .simulate_with(&request, speed)
         .map_err(|e| ApiError::new(e.to_string()))?;
     // A station's run is checked for collisions at once (D24).
     let checked = super::collisioncmds::after_station_run(
@@ -4213,10 +4407,17 @@ fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         collisions,
         a.text("collisions").is_some(),
     );
-    Ok(Outcome::say(format!(
-        "ran {}: {:.1} s of robot time{checked}",
-        request.entry, report.cycle_time_s
-    )))
+    Ok(Outcome::say(if speed == 100 {
+        format!(
+            "ran {}: {:.1} s of robot time{checked}",
+            request.entry, report.cycle_time_s
+        )
+    } else {
+        format!(
+            "ran {} at {speed} % speed: {:.1} s of robot time{checked}",
+            request.entry, report.cycle_time_s
+        )
+    }))
 }
 
 /// `motion.singularities`: the moves of the last run (station or open

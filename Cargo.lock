@@ -2373,6 +2373,7 @@ dependencies = [
  "backup",
  "bytemuck",
  "codec",
+ "controller-api",
  "eframe",
  "fuzzkit",
  "glam",
@@ -3565,6 +3566,7 @@ dependencies = [
 name = "virtual-controller"
 version = "0.0.1"
 dependencies = [
+ "controller-api",
  "fuzzkit",
  "glam",
  "kine",

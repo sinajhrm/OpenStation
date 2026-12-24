@@ -213,7 +213,8 @@ pub fn rule_text(rule: &IoRule) -> String {
 }
 
 /// Where a change of the trace came from, as `io.trace` and the golden
-/// traces write it: `program`, `delayed`, `pulse`, `rule <n>`, `answer`.
+/// traces write it: `program`, `delayed`, `pulse`, `rule <n>`, `answer`,
+/// `by hand` (a signal set on the controller while its program was loaded).
 #[must_use]
 pub fn source_word(source: IoSource) -> String {
     match source {
@@ -222,7 +223,8 @@ pub fn source_word(source: IoSource) -> String {
         IoSource::Pulse => "pulse".to_owned(),
         IoSource::Rule(n) => format!("rule {n}"),
         IoSource::Answer => "answer".to_owned(),
-        // A source a later virtual controller adds (forced signals).
+        IoSource::Forced => "by hand".to_owned(),
+        // A source a later virtual controller adds.
         _ => "other".to_owned(),
     }
 }

@@ -2059,6 +2059,50 @@ fn override_change_inside_a_flushed_chain_waits_for_the_next_plan() {
     // The move after it was executed after the change.
     let (slow, fast) = (durations(&changed)[6], durations(&full)[6]);
     assert!(slow > 2.0 * fast, "{slow} s against {fast} s");
+    // Each move's mark carries the override it was planned with: 100 %
+    // for the chain, also for the three moves the robot began after the
+    // change, and 25 % for the move that was executed after it.
+    let planned = |report: &RunReport| -> Vec<Option<f64>> {
+        report.marks.iter().map(|m| m.speed_override).collect()
+    };
+    let at = seconds(middle_us(&full.marks[2]));
+    assert!(changed.marks[3..6].iter().all(|m| m.t_start > at));
+    assert_eq!(planned(&changed)[..6], [Some(1.0); 6]);
+    assert_eq!(planned(&changed)[6], Some(0.25));
+    assert_eq!(planned(&full), [Some(1.0); 7]);
+}
+
+#[test]
+fn a_mark_carries_the_override_its_move_was_planned_with() {
+    // What is not a move has none; a run started at an override carries
+    // that one; a change reaches the moves executed after it.
+    let prog = two_moves();
+    let planned = |report: &RunReport| -> Vec<Option<f64>> {
+        report.marks.iter().map(|m| m.speed_override).collect()
+    };
+    let full = prog.run(IoSetup::default());
+    assert_eq!(planned(&full), [Some(1.0), None, Some(1.0)]);
+    let half = execute(
+        &prog.module,
+        &RobotModel::irb4600_40_255(),
+        &ExecOptions {
+            speed_override: 0.5,
+            ..ExecOptions::default()
+        },
+    );
+    assert_eq!(planned(&half), [Some(0.5), None, Some(0.5)]);
+    // Set before the first start (not among the report's changes), then
+    // changed during the wait.
+    let mut machine = prog.machine(IoSetup::default());
+    machine.set_speed_override(50).expect("allowed");
+    machine.advance_to_us(micros(half.marks[0].t_end + 0.25));
+    assert_eq!(prog.pp(&machine), "WaitTime 0.5;");
+    machine.set_speed_override(20).expect("allowed");
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine));
+    let changed = machine.into_report();
+    assert_eq!(planned(&changed), [Some(0.5), None, Some(0.2)]);
+    assert_eq!(changed.overrides.len(), 1);
 }
 
 #[test]
@@ -2382,4 +2426,717 @@ fn what_a_pp_move_takes_back_was_never_an_event() {
         1
     );
     assert_eq!(events.signals.len(), machine.io_trace().len());
+}
+
+// ---- What a controller needs of the machine (M4-c5) ------------------------------
+//
+// The variable watch, running in cycles, a signal set by hand, a stop at
+// the program's own stop instruction, and limits that count for each run.
+
+/// What the watch reads of `name`: its type and its literal.
+#[track_caller]
+fn watched(machine: &Machine, name: &str) -> (String, Option<String>) {
+    let w = machine
+        .watch(name, None)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    (w.type_name, w.value)
+}
+
+#[test]
+fn watch_returns_rapid_literals() {
+    // "A string literal is a sequence of zero or more characters enclosed
+    // by the double quote character"; a double quote inside "must be
+    // written twice" (kernel 3HAC050946-001 rev L p. 25).
+    let prog = Prog::new(
+        "VAR num nCount := 3;\nVAR num nHalf := 0.5;\nVAR bool bDone := TRUE;\n\
+         VAR string sName := \"a \"\"quoted\"\" name\";\n\
+         CONST robtarget pHome := [[1100,0,1300.5],[0,0,1,0],[0,-1,0,0],\
+         [9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];\n\
+         VAR num aTable{3} := [1,2,3];\nVAR num nLater;",
+        "  nCount := nCount + 1;\n  WaitTime 1;\n  bDone := FALSE;",
+        "",
+    );
+    let mut machine = prog.machine(IoSetup::default());
+    // Before the program is loaded its data has no values.
+    assert_eq!(watched(&machine, "nCount"), ("num".to_owned(), None));
+    // Module data is read while the program runs.
+    machine.advance_to_us(500_000);
+    assert_eq!(*machine.state(), MachineState::Running);
+    let lit = |s: &str| Some(s.to_owned());
+    assert_eq!(watched(&machine, "nCount"), ("num".to_owned(), lit("4")));
+    assert_eq!(watched(&machine, "NCOUNT"), ("num".to_owned(), lit("4")));
+    assert_eq!(watched(&machine, "nHalf"), ("num".to_owned(), lit("0.5")));
+    assert_eq!(watched(&machine, "bDone"), ("bool".to_owned(), lit("TRUE")));
+    assert_eq!(
+        watched(&machine, "sName"),
+        ("string".to_owned(), lit("\"a \"\"quoted\"\" name\""))
+    );
+    assert_eq!(
+        watched(&machine, "pHome"),
+        (
+            "robtarget".to_owned(),
+            lit(
+                "[[1100,0,1300.5],[0,0,1,0],[0,-1,0,0],[9000000000,9000000000,9000000000,\
+                 9000000000,9000000000,9000000000]]"
+            )
+        )
+    );
+    assert_eq!(
+        watched(&machine, "aTable"),
+        ("num".to_owned(), lit("[1,2,3]"))
+    );
+    assert_eq!(watched(&machine, "nLater"), ("num".to_owned(), lit("0")));
+    let home = machine.watch("pHome", None).expect("pHome");
+    assert_eq!(home.routine, None);
+    assert_eq!(
+        prog.line_at(home.declared.start).get(..21),
+        Some("CONST robtarget pHome")
+    );
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine));
+    assert_eq!(
+        watched(&machine, "bDone"),
+        ("bool".to_owned(), lit("FALSE"))
+    );
+}
+
+#[test]
+fn watch_unknown_symbol_is_not_found() {
+    let prog = Prog::new("VAR num nCount := 3;", "  nCount := 4;", "");
+    let mut machine = prog.machine(IoSetup::default());
+    machine.advance_to_end();
+    let missing = machine.watch("nNothing", None).expect_err("no such data");
+    assert_eq!(missing.kind, ServiceErrorKind::NotFound);
+    assert_eq!(missing.message, "the program has no data named 'nNothing'");
+    // Module data is not a routine's.
+    let in_main = machine
+        .watch("nCount", Some("main"))
+        .expect_err("not data of main");
+    assert_eq!(in_main.kind, ServiceErrorKind::NotFound);
+    assert_eq!(
+        in_main.message,
+        "the routine main has no data named 'nCount'"
+    );
+    assert_eq!(watched(&machine, "nCount").1.as_deref(), Some("4"));
+}
+
+#[test]
+fn watch_locals_when_stopped() {
+    let prog = Prog::new(
+        "VAR num nLocal := 100;",
+        "  PathA 7;",
+        "PROC PathA(num nTimes)\n  VAR num nLocal := 2;\n  nLocal := nLocal + nTimes;\n  \
+         WaitTime 1;\n  nLocal := 0;\nENDPROC",
+    );
+    let path_a = prog
+        .module
+        .routines
+        .iter()
+        .position(|r| r.name.identity == "patha")
+        .expect("PathA");
+    let mut machine = prog.machine(IoSetup::default());
+    machine.advance_to_us(500_000);
+    // While the program runs: module data only; a routine's data is not
+    // read from a program in motion.
+    assert_eq!(watched(&machine, "nLocal").1.as_deref(), Some("100"));
+    let running = machine.watch("nTimes", None).expect_err("it runs");
+    assert_eq!(running.kind, ServiceErrorKind::InvalidState);
+    assert!(running.message.contains("not while it runs"), "{running}");
+
+    machine.stop(StopMode::Stop).expect("stops");
+    // Stopped inside PathA: its parameter and its own data, which come
+    // before module data of the same name.
+    let local = machine.watch("nLocal", None).expect("nLocal");
+    assert_eq!(local.value.as_deref(), Some("9"));
+    assert_eq!(local.routine, Some(path_a));
+    let param = machine.watch("nTimes", Some("PathA")).expect("nTimes");
+    assert_eq!(
+        (param.type_name.as_str(), param.value.as_deref()),
+        ("num", Some("7"))
+    );
+    assert_eq!(param.routine, Some(path_a));
+    // Asked for in another routine: not there.
+    let in_main = machine
+        .watch("nLocal", Some("main"))
+        .expect_err("not in main");
+    assert_eq!(in_main.kind, ServiceErrorKind::NotFound);
+
+    // With the program pointer in main, PathA's data does not exist.
+    machine.pp_to_main().expect("the pointer moves");
+    let gone = machine
+        .watch("nTimes", None)
+        .expect_err("PathA is not running");
+    assert_eq!(gone.kind, ServiceErrorKind::InvalidState);
+    assert!(
+        gone.message.contains("the program pointer is not in it"),
+        "{gone}"
+    );
+    assert_eq!(watched(&machine, "nLocal").1.as_deref(), Some("100"));
+}
+
+/// A program of one second a cycle that counts its cycles in module data.
+fn counting_cycles() -> Prog {
+    Prog::new(
+        "VAR num n := 0;",
+        "  n := n + 1;\n  WaitTime 1;\n  TPWrite \"cycle \"\\Num:=n;",
+        "",
+    )
+}
+
+#[test]
+fn forever_cycle_restarts_main_until_cycle_stop() {
+    let prog = counting_cycles();
+    let mut machine = prog.machine(IoSetup::default());
+    assert!(!machine.run_forever());
+    machine.set_run_forever(true);
+    machine.advance_to_us(2_500_000);
+    // Two cycles are over and the third runs: module data keeps counting.
+    assert_eq!(*machine.state(), MachineState::Running);
+    assert_eq!(machine.cycle(), 3);
+    assert_eq!(watched(&machine, "n").1.as_deref(), Some("3"));
+    assert_eq!(
+        records_of(machine.exec_log(), LogKind::Control),
+        [
+            (1_000_000, "cycle 2 started (t=1.000 s)".to_owned()),
+            (2_000_000, "cycle 3 started (t=2.000 s)".to_owned()),
+        ]
+    );
+    // Each cycle ends with its own time and starts with its own line.
+    assert_eq!(
+        records_of(machine.exec_log(), LogKind::End),
+        [
+            (1_000_000, "program ended: cycle time 1.000 s".to_owned()),
+            (2_000_000, "program ended: cycle time 1.000 s".to_owned()),
+        ]
+    );
+    assert_eq!(records_of(machine.exec_log(), LogKind::Start).len(), 3);
+
+    // A stop at the end of the cycle: the third cycle ends, no fourth
+    // starts, and the program pointer is on main's first statement.
+    machine.stop(StopMode::Cycle).expect("asked for");
+    machine.advance_to_end();
+    assert!(
+        stopped(&machine, StopReason::Cycle),
+        "{:?}",
+        machine.state()
+    );
+    assert_eq!(machine.now_us(), 3_000_000);
+    assert_eq!(machine.cycle(), 3);
+    assert_eq!(prog.pp(&machine), "n := n + 1;");
+    assert_eq!(records_of(machine.exec_log(), LogKind::End).len(), 3);
+    assert_eq!(records_of(machine.exec_log(), LogKind::Control).len(), 2);
+    assert_eq!(tp_lines(machine.log()), ["cycle 1", "cycle 2", "cycle 3"]);
+    // Stopped, nothing runs.
+    machine.advance_to_us(9_000_000);
+    assert_eq!(machine.now_us(), 3_000_000);
+
+    // A start runs the program again; run once, it ends.
+    machine.set_run_forever(false);
+    machine.start(None).expect("starts again");
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine));
+    assert_eq!(machine.now_us(), 4_000_000);
+    assert_eq!(
+        tp_lines(machine.log()),
+        ["cycle 1", "cycle 2", "cycle 3", "cycle 4"]
+    );
+    assert_log_rules(machine.exec_log(), machine.log());
+
+    // The cycles do not depend on how the time is cut.
+    let run = |chunk_us: u64| {
+        let mut m = prog.machine(IoSetup::default());
+        m.set_run_forever(true);
+        let mut t = 0;
+        while t < 2_500_000 {
+            t = (t + chunk_us).min(2_500_000);
+            m.advance_to_us(t);
+        }
+        prog.canonical(m.exec_log())
+    };
+    let whole = run(2_500_000);
+    assert_eq!(run(300_000), whole);
+    assert_eq!(run(16_667), whole);
+    assert_eq!(whole.matches(" control - ").count(), 2, "{whole}");
+}
+
+#[test]
+fn a_cycle_that_takes_no_time_ends_with_an_error() {
+    // Nothing outside the program could ever happen at one instant: a
+    // program that ends where it began is not started again for ever.
+    let prog = Prog::new("VAR num n := 0;", "  n := n + 1;", "");
+    let mut machine = prog.machine(IoSetup::default());
+    machine.set_run_forever(true);
+    machine.advance_to_end();
+    let MachineState::Ended { error: Some(error) } = machine.state() else {
+        panic!("{:?}", machine.state());
+    };
+    assert!(
+        error
+            .message
+            .starts_with("the program ended at the time it began (t=0.000 s)"),
+        "{}",
+        error.message
+    );
+    assert_eq!(watched(&machine, "n").1.as_deref(), Some("1"));
+    assert_eq!(machine.cycle(), 1);
+    // A program that ends itself is not started again either.
+    let stops = Prog::new("", "  WaitTime 1;\n  Stop;", "");
+    let mut machine = stops.machine(IoSetup::default());
+    machine.set_run_forever(true);
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine), "{:?}", machine.state());
+    assert_eq!(machine.cycle(), 1);
+}
+
+/// A program made to run in cycles: `main` connects its interrupt once (a
+/// guarded initialization: `init`, with the order of the interrupt in it,
+/// runs in the first cycle only), then waits a second; the trap routine
+/// counts in module data.
+fn connects_once(init: &str) -> Prog {
+    Prog::new(
+        "VAR intnum irPart;\nVAR bool bInit := FALSE;\nVAR num parts := 0;",
+        &format!(
+            "  IF NOT bInit THEN\n    CONNECT irPart WITH trPart;\n{init}    bInit := TRUE;\n  \
+             ENDIF\n  WaitTime 1;"
+        ),
+        "TRAP trPart\n  parts := parts + 1;\n  TPWrite \"part \"\\Num:=parts;\nENDTRAP",
+    )
+}
+
+/// The start times of the trap routines that ran so far.
+fn trap_starts(machine: &Machine) -> Vec<f64> {
+    machine.report().traps.iter().map(|t| t.t_start).collect()
+}
+
+/// A part passes the eye in the middle of each of the first three seconds.
+fn a_part_each_second() -> IoSetup {
+    inputs(&[
+        (0.5, "diPart", 1.0),
+        (0.75, "diPart", 0.0),
+        (1.5, "diPart", 1.0),
+        (1.75, "diPart", 0.0),
+        (2.5, "diPart", 1.0),
+        (2.75, "diPart", 0.0),
+    ])
+}
+
+#[test]
+fn interrupt_connections_survive_passing_main() {
+    // A cycle is not a start from the beginning (A-M4-c5-4): the manual
+    // erases interrupts when "the program is restarted from the beginning"
+    // (3HAC050917-001 rev AC p. 255) and names "after executing one cycle
+    // (passing main)" only where interrupts are permitted again (p. 256).
+    // The connection of the first cycle serves every cycle.
+    let prog = connects_once("    ISignalDI diPart, 1, irPart;\n");
+    let mut machine = prog.machine(a_part_each_second());
+    machine.set_run_forever(true);
+    machine.advance_to_us(2_900_000);
+    assert_eq!(*machine.state(), MachineState::Running);
+    assert_eq!(machine.cycle(), 3);
+    assert_eq!(tp_lines(machine.log()), ["part 1", "part 2", "part 3"]);
+    assert_eq!(trap_starts(&machine), [0.5, 1.5, 2.5]);
+    // Nothing was dropped where a cycle ended.
+    assert!(
+        !machine.log().iter().any(|l| l.contains("dropped")),
+        "{:#?}",
+        machine.log()
+    );
+    assert_log_rules(machine.exec_log(), machine.log());
+
+    // A stop at the end of the cycle and a start: the next cycle, on the
+    // same connection.
+    let mut machine = prog.machine(a_part_each_second());
+    machine.set_run_forever(true);
+    machine.advance_to_us(600_000);
+    machine.stop(StopMode::Cycle).expect("asked for");
+    machine.advance_to_end();
+    assert!(stopped(&machine, StopReason::Cycle));
+    assert_eq!(machine.now_us(), 1_000_000);
+    machine.set_run_forever(false);
+    machine.start(None).expect("the next cycle");
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine), "{:?}", machine.state());
+    assert_eq!(machine.now_us(), 2_000_000);
+    assert_eq!(trap_starts(&machine), [0.5, 1.5]);
+    // The program has ended now (it ran once): a start after that is a
+    // start from the beginning, its interrupts are erased, and since the
+    // guard in module data still says "connected", nothing answers the
+    // third part.
+    machine.start(None).expect("from the beginning");
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine));
+    assert_eq!(machine.now_us(), 3_000_000);
+    assert_eq!(tp_lines(machine.log()), ["part 1", "part 2"]);
+}
+
+#[test]
+fn passing_main_permits_interrupts_again() {
+    // "IEnable is automatically set ... after executing one cycle (passing
+    // main)" (3HAC050917-001 rev AC p. 256). The first cycle disables
+    // interrupts and never enables them: the timer that runs out at 0.5 s
+    // waits, and its trap routine runs where the second cycle begins.
+    let prog = connects_once("    ITimer \\Single, 0.5, irPart;\n    IDisable;\n");
+    let mut machine = prog.machine(IoSetup::default());
+    machine.set_run_forever(true);
+    machine.advance_to_us(900_000);
+    assert!(trap_starts(&machine).is_empty());
+    machine.advance_to_us(1_500_000);
+    assert_eq!(machine.cycle(), 2);
+    assert_eq!(trap_starts(&machine), [1.0]);
+    assert_eq!(tp_lines(machine.log()), ["part 1"]);
+    // Run once, the same program ends with the interrupt still waiting:
+    // it is dropped, with its note.
+    let mut once = prog.machine(IoSetup::default());
+    once.advance_to_end();
+    assert!(ended_cleanly(&once));
+    assert!(trap_starts(&once).is_empty());
+    assert!(
+        once.log()
+            .iter()
+            .any(|l| l.starts_with("note: 1 interrupt(s) still waiting")),
+        "{:#?}",
+        once.log()
+    );
+}
+
+#[test]
+fn connecting_again_in_the_next_cycle_needs_the_interrupt_deleted() {
+    // The other side of the same rule: a program that connects its
+    // interrupt variable in every cycle finds it still connected in the
+    // second one (ERR_ALRDYCNT), unless it deletes the interrupt first, as
+    // programs made for cycles do.
+    let body = |first: &str| {
+        format!("{first}  CONNECT irTick WITH trTick;\n  ITimer 0.4, irTick;\n  WaitTime 1;")
+    };
+    let trap = "TRAP trTick\n  ticks := ticks + 1;\nENDTRAP";
+    let decls = "VAR intnum irTick;\nVAR num ticks := 0;";
+    let again = Prog::new(decls, &body(""), trap);
+    let mut machine = again.machine(IoSetup::default());
+    machine.set_run_forever(true);
+    // (To a time, not to the end: a machine that let the second cycle
+    // connect again would run in cycles for ever.)
+    machine.advance_to_us(5_000_000);
+    let MachineState::Ended { error: Some(error) } = machine.state() else {
+        panic!("{:?}", machine.state());
+    };
+    assert!(error.message.contains("ERR_ALRDYCNT"), "{}", error.message);
+    assert_eq!(machine.now_us(), 1_000_000);
+    assert_eq!(machine.cycle(), 2);
+    // Run once it is sound, and so is a start after its end (from the
+    // beginning: the interrupts were erased).
+    let mut once = again.machine(IoSetup::default());
+    once.advance_to_end();
+    assert!(ended_cleanly(&once), "{:?}", once.state());
+    once.start(None).expect("from the beginning");
+    once.advance_to_end();
+    assert!(ended_cleanly(&once), "{:?}", once.state());
+
+    let deletes = Prog::new(decls, &body("  IDelete irTick;\n"), trap);
+    let mut machine = deletes.machine(IoSetup::default());
+    machine.set_run_forever(true);
+    machine.advance_to_us(2_500_000);
+    assert_eq!(*machine.state(), MachineState::Running);
+    assert_eq!(machine.cycle(), 3);
+    // The timer of each cycle: at 0.4 and 0.8 s after the cycle began.
+    assert_eq!(watched(&machine, "ticks").1.as_deref(), Some("5"));
+}
+
+#[test]
+fn motion_settings_start_anew_at_each_cycle() {
+    // The acceleration is set once, in the first cycle. The motion
+    // settings are at their defaults at every cycle (A-M4-c5-5, an
+    // assumption: the manual's list of when AccSet's defaults are set,
+    // 3HAC050917-001 rev AC p. 28, does not name passing main), so the
+    // second cycle's move to jB is the move of a program that never set
+    // it. The move to jB is the same move in every cycle: from jA.
+    let decls = format!("{JOINTS}\nVAR bool bInit := FALSE;");
+    let body = |init: &str| {
+        format!(
+            "  IF NOT bInit THEN\n{init}    bInit := TRUE;\n  ENDIF\n  MoveAbsJ jA, v7000, fine, \
+             tool0;\n  MoveAbsJ jB, v7000, fine, tool0;"
+        )
+    };
+    // How long the move to jB took in the first two cycles.
+    let to_jb = |prog: &Prog| -> [f64; 2] {
+        let mut machine = prog.machine(IoSetup::default());
+        machine.set_run_forever(true);
+        let mut t_us = 0;
+        while machine.cycle() < 3 {
+            t_us += 100_000;
+            machine.advance_to_us(t_us);
+            assert!(t_us < 120_000_000, "{:?}", machine.state());
+        }
+        let took: Vec<f64> = machine
+            .motion_marks()
+            .iter()
+            .filter(|m| prog.line_at(m.span.start).contains("jB"))
+            .map(|m| m.t_end - m.t_start)
+            .collect();
+        [took[0], took[1]]
+    };
+    let slowed = to_jb(&Prog::new(&decls, &body("    AccSet 20, 20;\n"), ""));
+    let plain = to_jb(&Prog::new(&decls, &body(""), ""));
+    // In the first cycle the setting makes the move slower; in the second
+    // the move takes what it takes without it, to the rounding of the sums
+    // of its start time.
+    assert!(
+        slowed[0] > plain[0] * 1.05,
+        "{} s with the acceleration set, {} s without",
+        slowed[0],
+        plain[0]
+    );
+    assert!(
+        (slowed[1] - plain[1]).abs() < 1e-9,
+        "{} s in the second cycle after the first set the acceleration, {} s without",
+        slowed[1],
+        plain[1]
+    );
+    assert!((plain[0] - plain[1]).abs() < 1e-9, "{plain:?}");
+}
+
+/// The entries of the I/O trace that were set by hand: time, name, value.
+fn set_by_hand(machine: &Machine) -> Vec<(f64, String, f64)> {
+    machine
+        .io_trace()
+        .iter()
+        .filter(|e| e.source == virtual_controller::io::IoSource::Forced)
+        .map(|e| (e.t, e.name.clone(), e.value))
+        .collect()
+}
+
+#[test]
+fn blocked_waitdi_is_reevaluated_on_resume() {
+    // "If program execution is stopped, and later restarted, the
+    // instruction evaluates the current value of the signal. Any change
+    // during program stop is rejected" (3HAC050917-001 rev AC pp. 1027,
+    // 1033).
+    let prog = Prog::new("", "  WaitDI diGo, 1;\n  TPWrite \"go\";", "");
+    // The cell would set the input at 10 s.
+    let mut machine = prog.machine(inputs(&[(10.0, "diGo", 1.0)]));
+    machine.advance_to_us(500_000);
+    machine.stop(StopMode::Stop).expect("stops");
+
+    // Set and taken back while the program is stopped: the wait does not
+    // see it.
+    assert_eq!(machine.set_signal("diGo", 1.0), Ok(true));
+    assert_eq!(machine.signal("diGo"), Some(1.0));
+    assert_eq!(machine.set_signal("DIGO", 0.0), Ok(true));
+    machine.start(None).expect("goes on");
+    machine.advance_to_us(600_000);
+    assert_eq!(*machine.state(), MachineState::Running);
+    assert_eq!(prog.pp(&machine), "WaitDI diGo, 1;");
+    assert!(records_of(machine.exec_log(), LogKind::Wait).is_empty());
+
+    // Set while the program is stopped and left: the wait reads it at the
+    // start and is over there, 9.4 s before the cell's own input.
+    machine.stop(StopMode::Stop).expect("stops");
+    assert_eq!(machine.set_signal("diGo", 1.0), Ok(true));
+    // The value it has already: nothing happens and nothing is written.
+    assert_eq!(machine.set_signal("diGo", 1.0), Ok(false));
+    machine.start(None).expect("goes on");
+    machine.advance_to_us(600_000);
+    assert!(ended_cleanly(&machine), "{:?}", machine.state());
+    assert_eq!(machine.now_us(), 600_000);
+    assert_eq!(
+        records_of(machine.exec_log(), LogKind::Wait),
+        [(
+            600_000,
+            "WaitSignal diGo = 1: 0.600 s (t=0.600 s)".to_owned()
+        )]
+    );
+    assert_eq!(tp_lines(machine.log()), ["go"]);
+    assert_eq!(
+        records_of(machine.exec_log(), LogKind::Control),
+        [
+            (
+                500_000,
+                "signal diGo set to 1 by hand (t=0.500 s)".to_owned()
+            ),
+            (
+                500_000,
+                "signal diGo set to 0 by hand (t=0.500 s)".to_owned()
+            ),
+            (
+                600_000,
+                "signal diGo set to 1 by hand (t=0.600 s)".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        set_by_hand(&machine),
+        [
+            (0.5, "diGo".to_owned(), 1.0),
+            (0.5, "diGo".to_owned(), 0.0),
+            (0.6, "diGo".to_owned(), 1.0),
+        ]
+    );
+    // The cell's input at 10 s never came: the run was over.
+    assert_eq!(machine.io_trace().len(), 3);
+    assert_log_rules(machine.exec_log(), machine.log());
+
+    // What cannot be set is refused with its reason, and changes nothing.
+    let unknown = machine.set_signal("diNothing", 1.0).expect_err("unknown");
+    assert_eq!(unknown.kind, ServiceErrorKind::NotFound);
+    let two = machine
+        .set_signal("diGo", 2.0)
+        .expect_err("not a digital value");
+    assert_eq!(two.kind, ServiceErrorKind::Refused);
+    assert!(two.message.contains("a digital signal is 0 or 1"), "{two}");
+    assert_eq!(machine.io_trace().len(), 3);
+}
+
+#[test]
+fn a_signal_set_by_hand_is_answered_by_the_cell() {
+    // The cell reacts to a value set by hand as to any change: 0.2 s after
+    // doFeed becomes 1 it sets diPart.
+    let io = IoSetup {
+        rules: vec![IoRule {
+            id: 1,
+            trigger: Trigger::When {
+                signal: "doFeed".to_owned(),
+                becomes: 1.0,
+                after_s: 0.2,
+                occurrence: Occurrence::Every,
+            },
+            signal: "diPart".to_owned(),
+            value: 1.0,
+        }],
+        ..IoSetup::default()
+    };
+    let prog = Prog::new(
+        "",
+        "  WaitTime 1;\n  WaitDI diPart, 1;\n  TPWrite \"part\";",
+        "",
+    );
+    let mut machine = prog.machine(io);
+    // Before the first start the program is loaded for it; the signals
+    // are listed with their values, sorted by name.
+    assert!(machine.signals().is_empty());
+    assert_eq!(machine.set_signal("diPart", 0.0), Ok(false));
+    let names: Vec<(String, f64)> = machine
+        .signals()
+        .into_iter()
+        .map(|s| (s.name, s.value))
+        .collect();
+    assert_eq!(
+        names,
+        [("diPart".to_owned(), 0.0), ("doFeed".to_owned(), 0.0)]
+    );
+    assert!(machine.log().is_empty());
+
+    machine.advance_to_us(500_000);
+    // While it runs.
+    assert_eq!(machine.set_signal("doFeed", 1.0), Ok(true));
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine), "{:?}", machine.state());
+    let trace: Vec<(f64, &str, f64)> = machine
+        .io_trace()
+        .iter()
+        .map(|e| (e.t, e.name.as_str(), e.value))
+        .collect();
+    assert_eq!(trace, [(0.5, "doFeed", 1.0), (0.7, "diPart", 1.0)]);
+    assert_eq!(
+        machine.io_trace()[1].source,
+        virtual_controller::io::IoSource::Rule(1)
+    );
+    // The wait began at 1 s with the input already there.
+    assert_eq!(
+        records_of(machine.exec_log(), LogKind::Wait)
+            .last()
+            .map(|(t, _)| *t),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        machine.log().first().map(String::as_str),
+        Some("program started: main")
+    );
+}
+
+/// [`Prog::new`] for RobotWare 6, where `Break` is the instruction that
+/// stops execution (the frontend's default target reads it as the loop
+/// keyword).
+fn rw6_prog(decls: &str, body: &str) -> Prog {
+    let text = format!("MODULE MainModule\n{decls}\nPROC main()\n{body}\nENDPROC\nENDMODULE\n");
+    let target = rapid_core::target::Target::parse("6.10.01").expect("a RobotWare 6 target");
+    let parsed = rapid_core::parser::parse_module_for(&text, &target);
+    let ast = parsed
+        .module
+        .unwrap_or_else(|| panic!("does not parse: {:?}\n{text}", parsed.diagnostics));
+    let problems: Vec<_> = rapid_core::check::check_module_for(&ast, &target)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(problems.is_empty(), "{problems:?}\n{text}");
+    let lowered = rapid_core::lower::lower_module(&ast);
+    let module = lowered
+        .module
+        .unwrap_or_else(|| panic!("does not lower: {:?}", lowered.diagnostics));
+    Prog {
+        text,
+        module: Arc::new(module),
+    }
+}
+
+#[test]
+fn a_break_stops_a_machine_somebody_can_start_again() {
+    let prog = rw6_prog("VAR num n := 0;", "  n := 1;\n  Break;\n  n := 2;");
+    // A run nobody acts on writes its note and goes on.
+    let plain = prog.run(IoSetup::default());
+    assert!(plain.error.is_none());
+    assert!(plain.log.contains(&"Break (t=0.000 s)".to_owned()));
+
+    let mut machine = prog.machine(IoSetup::default());
+    assert!(!machine.program_stops());
+    machine.set_program_stops(true);
+    machine.advance_to_end();
+    assert!(
+        stopped(&machine, StopReason::Program),
+        "{:?}",
+        machine.state()
+    );
+    assert_eq!(prog.pp(&machine), "n := 2;");
+    assert_eq!(watched(&machine, "n").1.as_deref(), Some("1"));
+    machine.start(None).expect("goes on");
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine));
+    assert_eq!(watched(&machine, "n").1.as_deref(), Some("2"));
+    // The stop wrote nothing: the log is the plain run's.
+    assert_eq!(
+        prog.canonical(machine.exec_log()),
+        prog.canonical(&plain.exec_log)
+    );
+}
+
+#[test]
+fn the_limits_count_for_each_run_of_the_program() {
+    // Each run waits one second longer than the one before. The limits
+    // (2.5 s of virtual time, 5 instructions) hold for one run each: the
+    // second run, which ends at 3 s after 6 instructions in all, is
+    // sound; the third, of 3 s, is not.
+    let prog = Prog::new(
+        "VAR num n := 0;",
+        "  n := n + 1;\n  WaitTime n;\n  TPWrite \"ran\";",
+        "",
+    );
+    let opts = ExecOptions {
+        max_virtual_s: 2.5,
+        max_instructions: 5,
+        ..ExecOptions::default()
+    };
+    let mut machine = prog.machine_with(opts);
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine), "{:?}", machine.state());
+    assert_eq!(machine.now_us(), 1_000_000);
+    machine.start(None).expect("the second run");
+    machine.advance_to_end();
+    assert!(ended_cleanly(&machine), "{:?}", machine.state());
+    assert_eq!(machine.now_us(), 3_000_000);
+    assert_eq!(machine.instructions(), 6);
+    machine.start(None).expect("the third run");
+    machine.advance_to_end();
+    let MachineState::Ended { error: Some(error) } = machine.state() else {
+        panic!("{:?}", machine.state());
+    };
+    assert_eq!(error.message, "virtual time limit exceeded (2.5 s)");
+    assert_eq!(tp_lines(machine.log()), ["ran", "ran"]);
 }

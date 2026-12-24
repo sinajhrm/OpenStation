@@ -26,6 +26,7 @@ mod assistcmds;
 mod backupcmds;
 mod collisioncmds;
 pub mod commands;
+mod controlcmds;
 mod diagcmds;
 mod displaycmds;
 mod importcmds;
