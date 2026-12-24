@@ -4,8 +4,9 @@
 //! `<hex>  <relative path>` line per file, sorted by path) and
 //! `PACKAGE.txt` (the human-readable label). Verification re-hashes every
 //! listed file; a single flipped byte is reported with the file named.
-//! Restore verifies first and is atomic: the destination appears complete
-//! or not at all.
+//! Restore reads every file once, checks it against the manifest and writes
+//! those same bytes through [`restore::restore_tree`]: the destination
+//! appears complete or not at all.
 //!
 //! Manifest paths are relative, `/`-separated, and pass
 //! [`safe_path::check_all`] (no `..`, drive letters, leading separators,
@@ -14,9 +15,10 @@
 //! only: a link or junction anywhere on a listed path is refused, and the
 //! size and count caps of [`Limits`] apply.
 
+use crate::restore::{self, Existing, Fault, RestoreError, Tree};
 use crate::safe_path::{self, Limits, PathProblem};
 use crate::sha256;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -48,8 +50,9 @@ pub enum PackageError {
         /// The offending text.
         text: String,
     },
-    /// A path given to create is one of the package's own file names
-    /// ([`MANIFEST`], [`LABEL`]).
+    /// A path given to create, or listed in the manifest, is one of the
+    /// package's own file names ([`MANIFEST`], [`LABEL`]), or the restore
+    /// marker ([`restore::MARKER`]) or a path under a folder of that name.
     UnsafePath(String),
     /// A path in the manifest (or given to create) may not be written to
     /// disk.
@@ -78,6 +81,10 @@ pub enum PackageError {
         /// Hash of the bytes on disk.
         actual: String,
     },
+    /// The verified files could not be written to the destination (the
+    /// restore engine's error; the destination was left as it was unless
+    /// the message says otherwise).
+    Restore(RestoreError),
 }
 
 impl std::fmt::Display for PackageError {
@@ -124,6 +131,7 @@ impl std::fmt::Display for PackageError {
                  {actual}) — the package was modified or corrupted",
                 path.display()
             ),
+            Self::Restore(e) => write!(f, "{e}"),
         }
     }
 }
@@ -149,10 +157,14 @@ fn io_err(path: &Path, e: &std::io::Error) -> PackageError {
     }
 }
 
-/// True for the package's own file names, compared as a disk that ignores
-/// case would.
+/// True for the package's own file names, and for the restore marker or
+/// any path under a folder of that name (a restore refuses both), compared
+/// as a disk that ignores case would.
 fn is_own_name(rel: &str) -> bool {
-    rel.eq_ignore_ascii_case(MANIFEST) || rel.eq_ignore_ascii_case(LABEL)
+    let top = rel.split('/').next().unwrap_or(rel);
+    rel.eq_ignore_ascii_case(MANIFEST)
+        || rel.eq_ignore_ascii_case(LABEL)
+        || top.eq_ignore_ascii_case(restore::MARKER)
 }
 
 /// Every path through [`safe_path::check_all`].
@@ -275,8 +287,13 @@ fn plain_file(
     }
 }
 
-/// Parse a manifest into `(relative path, hex hash)` pairs.
-fn read_manifest(dir: &Path, limits: &Limits) -> Result<Vec<(String, String)>, PackageError> {
+/// A parsed manifest: `(relative path, hex hash)` pairs, and the bytes read.
+type Manifest = (Vec<(String, String)>, Vec<u8>);
+
+/// Read the manifest once and parse it into `(relative path, hex hash)`
+/// pairs; the bytes read are returned too, so a restore writes exactly the
+/// manifest that was checked.
+fn read_manifest(dir: &Path, limits: &Limits) -> Result<Manifest, PackageError> {
     let path = dir.join(MANIFEST);
     match lstat(&path)? {
         Some(meta) if is_link(&meta) => return Err(PackageError::Link(path)),
@@ -289,7 +306,7 @@ fn read_manifest(dir: &Path, limits: &Limits) -> Result<Vec<(String, String)>, P
     let bytes = read_capped(&path, cap)?.ok_or_else(|| PackageError::TooLarge {
         what: format!("{MANIFEST} is longer than {cap} bytes"),
     })?;
-    let text = String::from_utf8(bytes).map_err(|_| PackageError::Io {
+    let text = std::str::from_utf8(&bytes).map_err(|_| PackageError::Io {
         path: path.clone(),
         error: "the manifest is not UTF-8 text".to_owned(),
     })?;
@@ -317,7 +334,7 @@ fn read_manifest(dir: &Path, limits: &Limits) -> Result<Vec<(String, String)>, P
         out.push((rel.to_owned(), hash.to_ascii_lowercase()));
     }
     check_paths(out.iter().map(|(rel, _)| rel.as_str()), limits)?;
-    Ok(out)
+    Ok((out, bytes))
 }
 
 /// Verify every file in the package against its manifest. Returns the
@@ -336,7 +353,20 @@ pub fn verify(dir: &Path) -> Result<usize, PackageError> {
 
 /// [`verify`] with explicit caps.
 fn verify_limited(dir: &Path, limits: &Limits) -> Result<usize, PackageError> {
-    let entries = read_manifest(dir, limits)?;
+    read_verified(dir, limits, &mut |_, _| {})
+}
+
+/// Read the package once and check it: the manifest, every listed file
+/// (its hash) and the label. `keep` receives each checked file's path and
+/// bytes (the listed files, then the label when there is one, then the
+/// manifest), so a restore writes exactly the bytes that were checked.
+/// Returns the number of listed files.
+fn read_verified(
+    dir: &Path,
+    limits: &Limits,
+    keep: &mut dyn FnMut(&str, Vec<u8>),
+) -> Result<usize, PackageError> {
+    let (entries, manifest) = read_manifest(dir, limits)?;
     let mut checked = BTreeSet::new();
     let mut total: u64 = 0;
     for (rel, expected) in &entries {
@@ -363,8 +393,18 @@ fn verify_limited(dir: &Path, limits: &Limits) -> Result<usize, PackageError> {
                 actual,
             });
         }
+        keep(rel, bytes);
     }
-    label(dir)?;
+    if let Some(path) = label(dir)? {
+        // The label is not hashed; it is capped like one file and does not
+        // count toward the listed files' total.
+        let bytes =
+            read_capped(&path, limits.max_file_bytes)?.ok_or_else(|| PackageError::TooLarge {
+                what: format!("{LABEL} is larger than {} bytes", limits.max_file_bytes),
+            })?;
+        keep(LABEL, bytes);
+    }
+    keep(MANIFEST, manifest);
     Ok(entries.len())
 }
 
@@ -381,51 +421,57 @@ fn label(dir: &Path) -> Result<Option<PathBuf>, PackageError> {
     }
 }
 
-/// Verify `src`, then copy it to `dest` atomically: files are staged into
-/// a fresh sibling directory (a name that already exists is skipped, never
-/// reused or deleted) and moved into place with one rename, so `dest`
-/// exists complete or not at all. `dest` must not exist. Returns the
-/// number of files restored.
+/// Restore the package `src` to `dest`: every file is read once, checked
+/// against the manifest, and those same bytes (with the manifest and the
+/// label) are written through [`restore::restore_tree`], so `dest` appears
+/// complete or not at all, and a file changed after it was checked is never
+/// restored. `dest` must not exist or be an empty folder (its parent
+/// folders are created); the restored folder carries the restore marker.
+/// Returns the number of files restored (the listed files).
 ///
 /// # Errors
-/// [`PackageError`] from verification, or naming the path that failed.
+/// [`PackageError`] from verification (the same errors [`verify`] gives),
+/// [`PackageError::DestinationExists`] for a file or a folder with content
+/// at `dest`, or [`PackageError::Restore`] naming the step that failed.
 pub fn restore(src: &Path, dest: &Path) -> Result<usize, PackageError> {
-    let count = verify(src)?;
-    if dest.exists() {
-        return Err(PackageError::DestinationExists(dest.to_path_buf()));
-    }
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| io_err(parent, &e))?;
-    }
-    let stage = safe_path::create_staging_dir(dest).map_err(|e| io_err(dest, &e))?;
-    let result = copy_tree(src, &stage)
-        .and_then(|()| fs::rename(&stage, dest).map_err(|e| io_err(dest, &e)));
-    if let Err(e) = result {
-        // The stage is the fresh folder made above, never someone else's.
-        let _ = fs::remove_dir_all(&stage);
-        return Err(e);
-    }
-    Ok(count)
+    restore_limited(src, dest, &Limits::DEFAULT, Fault::None)
 }
 
-/// Copy the manifest-listed files plus manifest and label into `dest`.
-fn copy_tree(src: &Path, dest: &Path) -> Result<(), PackageError> {
-    let entries = read_manifest(src, &Limits::DEFAULT)?;
-    fs::create_dir_all(dest).map_err(|e| io_err(dest, &e))?;
-    let mut names: Vec<String> = entries.into_iter().map(|(rel, _)| rel).collect();
-    names.push(MANIFEST.to_owned());
-    if label(src)?.is_some() {
-        names.push(LABEL.to_owned());
-    }
-    for rel in names {
-        let from = src.join(&rel);
-        let to = dest.join(&rel);
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(|e| io_err(parent, &e))?;
+/// [`restore`] with explicit caps and a test fault.
+fn restore_limited(
+    src: &Path,
+    dest: &Path,
+    limits: &Limits,
+    fault: Fault,
+) -> Result<usize, PackageError> {
+    let mut files = BTreeMap::new();
+    let count = read_verified(src, limits, &mut |rel, bytes| {
+        files.insert(rel.to_owned(), bytes);
+    })?;
+    let tree = Tree::new(&files, &[]);
+    // `read_verified` applied the caps to the listed files only; the label
+    // and the manifest it read too are allowed for on top, so the restore
+    // refuses nothing that verification accepted.
+    let own: Vec<u64> = [LABEL, MANIFEST]
+        .iter()
+        .filter_map(|name| files.get(*name))
+        .map(|bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+        .collect();
+    let write_limits = Limits {
+        max_entries: limits.max_entries.saturating_add(own.len()),
+        max_total_bytes: own
+            .iter()
+            .fold(limits.max_total_bytes, |sum, len| sum.saturating_add(*len)),
+        max_file_bytes: own.iter().copied().fold(limits.max_file_bytes, u64::max),
+        ..*limits
+    };
+    match restore::restore_tree(&tree, dest, Existing::Refuse, &write_limits, fault) {
+        Ok(_) => Ok(count),
+        Err(RestoreError::DestNotEmpty(_) | RestoreError::DestIsFile(_)) => {
+            Err(PackageError::DestinationExists(dest.to_path_buf()))
         }
-        fs::copy(&from, &to).map_err(|e| io_err(&from, &e))?;
+        Err(e) => Err(PackageError::Restore(e)),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -631,6 +677,78 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Restore refuses nothing verify accepts: at exactly the caps of the
+    /// listed files (the label and the manifest come on top, and the
+    /// manifest alone is larger than the file cap here), and for a path
+    /// under a folder with the restore marker's name, which both refuse.
+    #[test]
+    fn restore_and_verify_agree_at_the_edges() {
+        let root = temp_dir("agree");
+        let pkg = root.join("pkg");
+        create(&pkg, &sample_files(), "x").unwrap();
+        let exact = Limits {
+            max_file_bytes: 28,
+            max_total_bytes: 42,
+            max_entries: 2,
+            ..Limits::DEFAULT
+        };
+        assert!(fs::metadata(pkg.join(MANIFEST)).unwrap().len() > 28);
+        assert_eq!(verify_limited(&pkg, &exact).unwrap(), 2);
+        let dest = root.join("restored");
+        assert_eq!(
+            restore_limited(&pkg, &dest, &exact, Fault::None).unwrap(),
+            2
+        );
+        assert_eq!(verify(&dest).unwrap(), 2);
+        // One byte or one file fewer allowed: both refuse.
+        for tight in [
+            Limits {
+                max_total_bytes: 41,
+                ..exact
+            },
+            Limits {
+                max_entries: 1,
+                ..exact
+            },
+        ] {
+            assert!(matches!(
+                verify_limited(&pkg, &tight),
+                Err(PackageError::TooLarge { .. })
+            ));
+            let again = root.join("again");
+            assert!(matches!(
+                restore_limited(&pkg, &again, &tight, Fault::None),
+                Err(PackageError::TooLarge { .. })
+            ));
+            assert!(!again.exists());
+        }
+        // A listed file under a folder named like the restore marker.
+        let marked = root.join("marked");
+        create(&marked, &sample_files(), "x").unwrap();
+        fs::create_dir(marked.join(".OpenStation-Restore")).unwrap();
+        fs::write(marked.join(".OpenStation-Restore/readme.txt"), b"hi").unwrap();
+        let manifest = marked.join(MANIFEST);
+        let mut text = fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!(
+            "{}  .OpenStation-Restore/readme.txt\n",
+            sha256::hex_digest(b"hi")
+        ));
+        fs::write(&manifest, text).unwrap();
+        let err = verify(&marked).unwrap_err();
+        assert!(matches!(err, PackageError::UnsafePath(_)), "{err}");
+        let err = restore(&marked, &root.join("from-marked")).unwrap_err();
+        assert!(matches!(err, PackageError::UnsafePath(_)), "{err}");
+        assert!(!root.join("from-marked").exists());
+        let err = create(
+            &root.join("other"),
+            &[(".openstation-restore/a.txt".to_owned(), Vec::new())],
+            "x",
+        )
+        .unwrap_err();
+        assert!(matches!(err, PackageError::UnsafePath(_)), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn restore_never_deletes_existing_partial() {
         let root = temp_dir("partial");
@@ -670,6 +788,76 @@ mod tests {
         ];
         want.sort();
         assert_eq!(names, want);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Every restore fault (see `restore::Fault`) on a package restore into
+    /// a new folder: the destination is either complete and verifies, or
+    /// absent, and nothing else is left beside it once a crash's stage is
+    /// removed.
+    #[test]
+    fn restore_faults_leave_the_package_complete_or_absent() {
+        let root = temp_dir("faults");
+        let pkg = root.join("pkg");
+        create(&pkg, &sample_files(), "x").unwrap();
+        // Two listed files, the label and the manifest.
+        for fault in Fault::every(4) {
+            let dest = root.join("restored");
+            let result = restore_limited(&pkg, &dest, &Limits::DEFAULT, fault);
+            let pid = std::process::id();
+            if fault == Fault::CrashAfterStaging {
+                fs::remove_dir_all(root.join(format!(".restored.osrestore-{pid}-0"))).unwrap();
+            }
+            let mut names: Vec<String> = fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            match result {
+                Ok(n) => {
+                    assert_eq!(n, 2, "{fault:?}");
+                    assert_eq!(verify(&dest).unwrap(), 2, "{fault:?}");
+                    assert_eq!(names, vec!["pkg", "restored"], "{fault:?}");
+                    fs::remove_dir_all(&dest).unwrap();
+                }
+                Err(e) => {
+                    // A staged file altered after it was written is caught
+                    // by the read-back, which names it.
+                    let caught = match &e {
+                        PackageError::Restore(RestoreError::Injected(f)) => *f == fault,
+                        PackageError::Restore(RestoreError::Reread { path, .. }) => {
+                            fault == Fault::AlterStagedFile && path == MANIFEST
+                        }
+                        _ => false,
+                    };
+                    assert!(caught, "{fault:?}: {e}");
+                    assert_eq!(names, vec!["pkg"], "{fault:?}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_into_an_empty_folder_and_marker_name_refused() {
+        let root = temp_dir("empty-dest");
+        let pkg = root.join("pkg");
+        create(&pkg, &sample_files(), "x").unwrap();
+        let dest = root.join("restored");
+        fs::create_dir(&dest).unwrap();
+        assert_eq!(restore(&pkg, &dest).unwrap(), 2);
+        assert_eq!(verify(&dest).unwrap(), 2);
+        // The restored folder carries the marker, unlisted, which verify
+        // does not mind.
+        assert!(dest.join(restore::MARKER).is_file());
+        // A package may not list the marker's name.
+        let err = create(
+            &root.join("other"),
+            &[(".OpenStation-Restore".to_owned(), Vec::new())],
+            "x",
+        )
+        .unwrap_err();
+        assert!(matches!(err, PackageError::UnsafePath(_)), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 

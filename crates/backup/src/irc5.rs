@@ -29,6 +29,7 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
+use crate::restore::{self, Fault, RestoreError, Tree};
 use crate::safe_path::{self, Limits, PathProblem};
 use crate::tar::{EntryKind, TarArchive, TarError};
 
@@ -74,6 +75,10 @@ pub enum Irc5Error {
         /// Why.
         problem: PathProblem,
     },
+    /// Writing the backup as a folder failed (the restore engine's error;
+    /// the destination was left as it was unless the message says
+    /// otherwise).
+    Write(RestoreError),
 }
 
 impl fmt::Display for Irc5Error {
@@ -101,6 +106,7 @@ impl fmt::Display for Irc5Error {
                 "{}; nothing was written",
                 safe_path::message(path, problem)
             ),
+            Self::Write(e) => write!(f, "{e}"),
         }
     }
 }
@@ -491,74 +497,57 @@ impl Irc5Backup {
         Ok(changed)
     }
 
-    /// Write the backup as a folder at `dest` (which must not exist), with
-    /// the given files' contents replaced (keys are paths inside the
-    /// backup, spelled as [`Irc5Backup::file_paths`] gives them).
+    /// Write the backup as a folder at `dest` (which must not exist, or be
+    /// an empty folder), with the given files' contents replaced (keys are
+    /// paths inside the backup, spelled as [`Irc5Backup::file_paths`] gives
+    /// them).
     ///
-    /// Every path is checked ([`safe_path::check_all`]) before anything is
-    /// written. The folder is staged in a fresh sibling folder (a name that
-    /// already exists is skipped, never reused or deleted) and renamed into
-    /// place, so a failure leaves no half-written backup behind.
+    /// Written through [`restore::create_tree`]: every path is checked
+    /// ([`safe_path::check_all`]) before anything is written, the folder is
+    /// staged in a fresh sibling folder (a name that already exists is
+    /// skipped, never reused or deleted), every file is read back, and the
+    /// folder is moved into place, so a failure leaves no half-written
+    /// backup behind. No restore marker is added: the folder holds the
+    /// backup's files only.
     ///
     /// # Errors
     /// [`Irc5Error::DestinationExists`], [`Irc5Error::UnknownFile`],
-    /// [`Irc5Error::UnsafePath`], or an I/O failure.
+    /// [`Irc5Error::UnsafePath`], or [`Irc5Error::Write`].
     pub fn export_dir(
         &self,
         dest: &Path,
         replacements: &BTreeMap<String, Vec<u8>>,
     ) -> Result<ExportSummary, Irc5Error> {
-        let changed = self.changed(replacements)?;
-        refuse_existing(dest)?;
-        let dirs: Vec<String> = self.dirs.iter().map(|d| format!("{d}/")).collect();
-        safe_path::check_all(
-            dirs.iter()
-                .map(String::as_str)
-                .chain(self.files.keys().map(String::as_str)),
-            &Limits::DEFAULT,
-        )
-        .map_err(|(path, problem)| Irc5Error::UnsafePath { path, problem })?;
-        create_parent(dest)?;
-        let staging = safe_path::create_staging_dir(dest).map_err(|e| io_error(dest, &e))?;
-        let result = self
-            .write_tree(&staging, replacements)
-            .and_then(|()| fs::rename(&staging, dest).map_err(|e| io_error(dest, &e)));
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        result.map(|()| ExportSummary {
-            files: self.files.len(),
-            changed,
-        })
+        self.export_dir_with(dest, replacements, Fault::None)
     }
 
-    /// Write every folder and file under `root`.
-    fn write_tree(
+    /// [`Irc5Backup::export_dir`] with a test fault.
+    fn export_dir_with(
         &self,
-        root: &Path,
+        dest: &Path,
         replacements: &BTreeMap<String, Vec<u8>>,
-    ) -> Result<(), Irc5Error> {
-        fs::create_dir_all(root).map_err(|e| io_error(root, &e))?;
-        for dir in &self.dirs {
-            let path = root.join(dir);
-            fs::create_dir_all(&path).map_err(|e| io_error(&path, &e))?;
-        }
-        for (logical, original) in &self.files {
-            let path = root.join(logical);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+        fault: Fault,
+    ) -> Result<ExportSummary, Irc5Error> {
+        let changed = self.changed(replacements)?;
+        let tree = Tree {
+            replaced: Some(replacements),
+            ..Tree::new(&self.files, &self.dirs)
+        };
+        match restore::create_tree(&tree, dest, &Limits::DEFAULT, fault) {
+            Ok(_) => Ok(ExportSummary {
+                files: self.files.len(),
+                changed,
+            }),
+            Err(RestoreError::UnsafePath { path, problem }) => {
+                Err(Irc5Error::UnsafePath { path, problem })
             }
-            let data = replacements.get(logical).unwrap_or(original);
-            // `create_new`: a second name for the same file (which the
-            // path check refuses) can never overwrite the first.
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .and_then(|mut f| f.write_all(data))
-                .map_err(|e| io_error(&path, &e))?;
+            Err(RestoreError::DestNotEmpty(_) | RestoreError::DestIsFile(_)) => {
+                Err(Irc5Error::DestinationExists {
+                    path: dest.display().to_string(),
+                })
+            }
+            Err(e) => Err(Irc5Error::Write(e)),
         }
-        Ok(())
     }
 
     /// Write the backup as a `.tar` at `dest` (which must not exist): the
@@ -1264,6 +1253,53 @@ mod tests {
         // Only the destinations: no staging of theirs is left.
         assert_eq!(listing(&root.join("new_sub").join("deeper")), vec!["out"]);
         assert_eq!(listing(&root.join("tar_sub")), vec!["out.tar"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder export goes through the restore engine: every fault leaves
+    /// the destination complete or absent, an empty folder is used, and the
+    /// backup gets no restore marker (it holds its own files only).
+    #[test]
+    fn export_dir_is_all_or_nothing_and_unmarked() {
+        let root = scratch("export-faults");
+        let backup = Irc5Backup::from_tar_bytes(tar_bytes(""), Path::new("mem.tar")).unwrap();
+        let pid = std::process::id();
+        for fault in Fault::every(backup.files.len()) {
+            let dest = root.join("out");
+            let result = backup.export_dir_with(&dest, &BTreeMap::new(), fault);
+            if fault == Fault::CrashAfterStaging {
+                fs::remove_dir_all(root.join(format!(".out.osrestore-{pid}-0"))).unwrap();
+            }
+            match result {
+                Ok(summary) => {
+                    assert_eq!(summary.files, 7, "{fault:?}");
+                    check_structure(&Irc5Backup::open(&dest).unwrap());
+                    assert_eq!(listing(&root), vec!["out"], "{fault:?}");
+                    fs::remove_dir_all(&dest).unwrap();
+                }
+                Err(e) => {
+                    // A staged file altered after it was written is caught
+                    // by the read-back, which names it.
+                    let want = if fault == Fault::AlterStagedFile {
+                        RestoreError::Reread {
+                            dest: dest.clone(),
+                            path: "BACKINFO/backinfo.txt".to_owned(),
+                        }
+                    } else {
+                        RestoreError::Injected(fault)
+                    };
+                    assert_eq!(e, Irc5Error::Write(want));
+                    assert!(listing(&root).is_empty(), "{fault:?}: {:?}", listing(&root));
+                }
+            }
+        }
+        let dest = root.join("empty");
+        fs::create_dir(&dest).unwrap();
+        backup.export_dir(&dest, &BTreeMap::new()).unwrap();
+        let again = Irc5Backup::open(&dest).unwrap();
+        check_structure(&again);
+        assert_eq!(again.files, backup.files);
+        assert!(!dest.join(restore::MARKER).exists());
         fs::remove_dir_all(&root).unwrap();
     }
 

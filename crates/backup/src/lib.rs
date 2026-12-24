@@ -23,7 +23,8 @@
 //! [`package`] — create / verify / restore of a manifest-hashed file
 //! package (`MANIFEST.sha256`, one line per file). Verification names the
 //! exact file a single flipped byte lands in; restore verifies first and
-//! is atomic (staged copy + one rename). Every path from an archive or a
+//! is atomic through [`restore`], the one folder-level atomic writer
+//! (staged copy, journal, swap, recovery). Every path from an archive or a
 //! manifest that is written to disk goes through [`safe_path`] first
 //! (traversal, Windows-reserved names and characters, case collisions,
 //! size and count caps). The app uses this for controller transfer packages
@@ -47,6 +48,7 @@
 pub mod cfg;
 pub mod irc5;
 pub mod package;
+pub mod restore;
 pub mod safe_path;
 pub mod sha256;
 pub mod tar;
