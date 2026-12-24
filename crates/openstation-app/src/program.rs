@@ -1883,10 +1883,26 @@ pub fn remember(
     decls: Vec<(DeclKey, String, String)>,
 ) -> Result<(), ProgramError> {
     let confs = written_target_confs(station, robot, program);
+    remember_with(station, robot, program, decls, &confs)
+}
+
+/// [`remember`] with the configurations [`written_target_confs`] gives for
+/// the program as it stands, when the caller has them already (the walk
+/// behind them is the costly part of a large program).
+///
+/// # Errors
+/// As [`remember`].
+pub(crate) fn remember_with(
+    station: &Station,
+    robot: Option<&RobotInstance>,
+    program: &mut Program,
+    decls: Vec<(DeclKey, String, String)>,
+    confs: &BTreeMap<TargetId, [i32; 4]>,
+) -> Result<(), ProgramError> {
     let writer = Writer::new(station, program, "tool0");
     let mut made = Vec::with_capacity(decls.len());
     for (key, text, lead) in decls {
-        let fingerprint = writer.decl(robot, &key, &confs)?;
+        let fingerprint = writer.decl(robot, &key, confs)?;
         let text = carried(text.trim());
         let extax = match key {
             DeclKey::Target(_) => fourth_component(&text),
@@ -4206,6 +4222,39 @@ mod tests {
         }
     }
 
+    /// Leave the program what Code to station took of a module before it
+    /// took whole modules (package M5-a3): each procedure's moves and its
+    /// calls of paths, a generated `main` calling the paths the code's main
+    /// called, nothing carried as written.
+    fn rows_only(state: &mut AppState) {
+        let p = &mut state.program;
+        p.paths.retain(|x| x.kind == PathKind::Proc);
+        for path in &mut p.paths {
+            let steps = path
+                .steps()
+                .into_iter()
+                .filter_map(|s| match s {
+                    PathStep::Move(row) => Some(PathStep::Move(ProgramRow::new(
+                        row.target, row.kind, &row.speed, &row.zone,
+                    ))),
+                    PathStep::Call(name) => Some(PathStep::Call(name)),
+                    PathStep::Instr(_) => None,
+                })
+                .collect();
+            path.set_steps(steps);
+            path.local = false;
+            path.locals.clear();
+            path.error = None;
+            path.backward = None;
+            path.undo = None;
+        }
+        p.main = MainDef::Generated;
+        p.doc = ModuleDoc::default();
+        for speed in p.speeds.values_mut() {
+            speed.rest = None;
+        }
+    }
+
     /// A station with everything a program held before: a tool, speeds of
     /// its own (one no move uses), two work objects and a target in none,
     /// several paths (one main does not call, one empty), calls and
@@ -4289,13 +4338,14 @@ mod tests {
         // Stations that are written: byte for byte the text they always
         // gave.
         let new_station = AppState::new_station(&crate::modeling::NewStation::default()).unwrap();
-        let plasmacut = crate::samples::plasmacut_01().unwrap();
+        let mut plasmacut = crate::samples::plasmacut_01().unwrap();
+        rows_only(&mut plasmacut);
         for (label, state, moves) in [
             ("the demo", demo(), 3),
             ("a tool and a speed", demo_with_tool_and_speed(), 3),
             ("a call", with_call(), 4),
             ("everything", busy_station(), 7),
-            ("PlasmaCut-01", plasmacut, 24),
+            ("PlasmaCut-01's rows", plasmacut, 24),
         ] {
             let text = both(label, &state).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(
@@ -5682,12 +5732,13 @@ mod tests {
             });
         };
 
-        // PlasmaCut-01. Its station holds the paths the code gives today
-        // (the moves and the calls between the holes and the torch
-        // routines); the rest is put into the model here, as the visual
-        // tools will: the retry counter, the torch routines' statements
-        // and the error handler.
+        // PlasmaCut-01. Its station is left with the paths' moves and the
+        // calls between the holes and the torch routines (Code to station
+        // takes the whole module since package M5-a3); the rest is put into
+        // the model here, as the visual tools will: the retry counter, the
+        // torch routines' statements and the error handler.
         let mut state = crate::samples::plasmacut_01().unwrap();
+        rows_only(&mut state);
         let p = &mut state.program;
         assert_eq!(
             p.paths.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
@@ -5738,6 +5789,7 @@ mod tests {
         state
             .sync_from_code(crate::samples::PICKPLACE01_MOD)
             .unwrap();
+        rows_only(&mut state);
         let p = &mut state.program;
         assert_eq!(
             p.paths.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),

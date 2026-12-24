@@ -329,6 +329,16 @@ pub struct CellMove {
     image_start: usize,
 }
 
+impl CellMove {
+    /// Where the whole instruction is written, through its `;`: the module
+    /// (index into the built texts) and the span of that module's text.
+    /// Code to station finds the move of a statement by its start.
+    #[must_use]
+    pub fn stmt_span(&self) -> Option<(usize, Span)> {
+        self.text.stmt
+    }
+}
+
 /// Where a move's instruction and operands are written, as spans of its
 /// module's text. Unlike `speed_span` / `zone_span` these are kept for
 /// expressions too (`Offs(p,0,0,80)`): path edits move operand texts

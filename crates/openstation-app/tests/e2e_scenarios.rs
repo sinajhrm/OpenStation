@@ -872,6 +872,173 @@ fn sc_m5_02_a_speed_changed_in_the_rapid_text_reaches_the_path() {
     assert!(again.contains(slower.trim()), "{again}");
 }
 
+/// The module of SC-M5-03 (`e2e/scenarios/SC-M5-03-whole-module-rows.md`).
+const SC_M5_03_MODULE: &str = "MODULE Fixture
+    ! Corners of a fixture, with a retry and an interrupt.
+    PERS tooldata tGun := [TRUE, [[0, 0, 200], [1, 0, 0, 0]], [2, [0, 0, 100], [1, 0, 0, 0], 0, 0, 0]];
+    TASK PERS wobjdata wobjFix := [FALSE, TRUE, \"\", [[1200, -200, 600], [1, 0, 0, 0]], [[0, 0, 0], [1, 0, 0, 0]]];
+    CONST robtarget pA := [[0, 0, 0], [0, 1, 0, 0], [-1, 0, 1, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    CONST robtarget pB := [[150, 0, 0], [0, 1, 0, 0], [-1, 0, 1, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    CONST robtarget pC := [[150, 100, 0], [0, 1, 0, 0], [-1, 0, 1, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]];
+    CONST robtarget pD := [[0, 100, 0], [0, 1, 0, 0], [-1, 0, 1, 0], [9E9, 9E9, 9E9, 9E9, 9E9, 9E9]]; ! last corner
+    VAR num nLoops := 0;
+    VAR num nSignals := 0;
+
+    PROC main()
+        Corners;
+    ENDPROC
+
+    LOCAL PROC Corners()
+        ! how often the wait was tried
+        VAR num nTry := 0;
+        MoveJ pA, v1000, z10, tGun \\WObj:=wobjFix;
+        MoveL pB, v200, fine, tGun \\WObj:=wobjFix; ! first edge
+        Set doGun; ! gun on
+        WaitDI diReady, 1 \\MaxTime:=2;
+        WaitTime 0.5;
+        Blink 2;
+        WHILE nLoops < 2 DO
+            nLoops := nLoops + 1;
+        ENDWHILE
+        MoveL pC, v200, z10, tGun \\WObj:=wobjFix;
+        MoveL pD, v200, fine, tGun \\WObj:=wobjFix;
+        Reset doGun;
+    ERROR
+        IF ERRNO = ERR_WAIT_MAXTIME AND nTry < 1 THEN
+            nTry := nTry + 1;
+            RETRY;
+        ENDIF
+        RAISE;
+    ENDPROC
+
+    PROC Blink(num times)
+        FOR i FROM 1 TO times DO
+            PulseDO doLamp;
+        ENDFOR
+    ENDPROC
+
+    TRAP trSignal
+        nSignals := nSignals + 1;
+    ENDTRAP
+ENDMODULE
+";
+
+/// SC-M5-03: a whole module becomes rows and comes back the same. A module
+/// with a tooldata, a work object, four targets, a LOCAL PROC with a local
+/// num and an ERROR handler with RETRY, a TRAP, Set, WaitDI \MaxTime,
+/// WaitTime, a call with an argument, a WHILE loop and comments is taken
+/// into a new IRB 4600-40/2.55 station and written back.
+#[test]
+fn sc_m5_03_whole_module_to_rows_and_back() {
+    use openstation_app::program::{PathKind, PathStep};
+    use rapid_core::ast::normalize::normalized;
+    use rapid_core::target::Target;
+
+    // GIVEN a new station with the IRB 4600-40/2.55 and an empty program.
+    let mut app = AppAutomation::default();
+    engine(
+        &mut app,
+        "station.new name=SC-M5-03 robot=irb4600-40-2.55 robotware=6.10.01",
+    )
+    .unwrap();
+    assert!(app.state.program.all_rows().next().is_none());
+    // WHEN rapid.write puts the module, then program.sync writes the code.
+    let mut ctx = openstation_app::api::Ctx {
+        app: &mut app,
+        settings: None,
+    };
+    let took = openstation_app::api::run(
+        &mut ctx,
+        &openstation_app::api::Call::new("rapid.write").with("text", SC_M5_03_MODULE),
+    )
+    .unwrap();
+    assert!(
+        took.message
+            .contains("2 path(s), 4 move(s), 7 code row(s); targets 4 added"),
+        "{}",
+        took.message
+    );
+    engine(&mut app, "program.sync").unwrap();
+    // THEN the station has the targets in the work object, …
+    let wobj = app.state.object_by_name("wobjFix").unwrap();
+    let wobj_pose = app.state.station.world_pose(wobj).unwrap();
+    for (name, at) in [
+        ("pA", [0.0, 0.0, 0.0]),
+        ("pB", [150.0, 0.0, 0.0]),
+        ("pC", [150.0, 100.0, 0.0]),
+        ("pD", [0.0, 100.0, 0.0]),
+    ] {
+        let id = app.state.target_by_name(name).unwrap();
+        let target = app
+            .state
+            .station
+            .targets()
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap();
+        assert_eq!(target.frame, Some(wobj), "{name}");
+        let world = app.state.station.target_world_pose(id).unwrap();
+        let want = wobj_pose.transform_point(glam::DVec3::from_array(at));
+        assert!((world.translation - want).length() < 1e-9, "{name}");
+    }
+    // … the paths have their move rows (drawn in 3D) and instruction rows,
+    // the trap routine is a trap path, …
+    let program = &app.state.program;
+    let shape: Vec<(&str, PathKind, usize, usize)> = program
+        .paths
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, p.rows.len(), p.instructions.len()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("Corners", PathKind::Proc, 4, 6),
+            ("trSignal", PathKind::Trap, 0, 1)
+        ]
+    );
+    let corners = &program.paths[0];
+    assert!(corners.local);
+    assert_eq!(
+        corners.locals,
+        ["! how often the wait was tried\nVAR num nTry := 0;"]
+    );
+    assert_eq!(corners.error.as_ref().map(|h| h.steps.len()), Some(2));
+    assert_eq!(
+        corners.steps().get(2),
+        Some(&PathStep::Instr("Set doGun; ! gun on".to_owned()))
+    );
+    for row in &corners.rows {
+        assert!(app.state.station.target_world_pose(row.target).is_some());
+    }
+    let main = program.explicit_main().unwrap();
+    assert_eq!(main.steps(), [PathStep::Call("Corners".to_owned())]);
+    // … the written code is the module's syntax tree, …
+    let code = app.state.rapid.as_ref().unwrap().text.clone();
+    let rw = Target::parse("6.10.01").unwrap();
+    let written = normalized(&code, Some(&rw)).unwrap();
+    assert!(
+        Some(&written) == normalized(SC_M5_03_MODULE, Some(&rw)).as_ref(),
+        "{code}"
+    );
+    assert!(code.contains("\n    TRAP trSignal\n"), "{code}");
+    // … and the comments are still in the text.
+    for comment in [
+        "! Corners of a fixture, with a retry and an interrupt.",
+        "! last corner",
+        "! how often the wait was tried",
+        "! first edge",
+        "! gun on",
+    ] {
+        assert!(code.contains(comment), "{comment}:\n{code}");
+    }
+    // The comparison can fail: a speed changed after the take is another
+    // tree.
+    app.state.program.paths[0].rows[1].speed = "v300".to_owned();
+    engine(&mut app, "program.sync").unwrap();
+    let changed = app.state.rapid.as_ref().unwrap().text.clone();
+    assert!(normalized(&changed, Some(&rw)) != Some(written));
+}
+
 #[test]
 fn sc_m2_04_a_placed_station_target_moves_and_the_program_follows() {
     use openstation_app::program::generate_source;
@@ -3382,7 +3549,11 @@ fn sc_m7_11_code_to_station_align_to_frames_and_snap_preview() {
         .pose
         .translation;
     assert!((local - DVec3::new(250.0, 165.0, 0.0)).length() < 1e-9);
-    assert_eq!(app.state.program.paths[0].name, "Approach");
+    // (main is kept as written, so it calls Approach first; the paths stand
+    // in the module's order.)
+    let first = app.state.program.main_calls()[0];
+    assert_eq!(app.state.program.paths[first].name, "Approach");
+    assert!((0..app.state.program.paths.len()).all(|i| app.state.program.in_main(i)));
     assert!(app.state.program.paths.iter().all(|p| p.in_main));
     assert_eq!(app.state.rapid_status(), RapidStatus::InSync);
     // AND the station's program runs, and writes the change back.

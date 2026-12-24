@@ -3527,24 +3527,18 @@ mod tests {
                  \"speeds\":{{\"vOwn\":12.5}}}}"
             )
         );
-        // The committed north-star stations were written before version 8
-        // existed (one runs its code: version 7; one has no program yet:
-        // version 3). Built again, each has the version and the program,
-        // targets, code and robot it has in its file, byte for byte. (The
-        // whole files are compared by the north-star tests, which allow for
-        // the mesh rounding of other systems.)
-        let files = [
-            (
-                crate::samples::plasmacut_01().unwrap(),
-                include_str!("../../../e2e/northstar/plasmacut-01/station.ostation"),
-                V_RUNS_FROM_CODE,
-            ),
-            (
-                crate::samples::plasmacut_01_bare().unwrap(),
-                include_str!("../../../e2e/northstar/plasmacut-01/bare.ostation"),
-                3.0,
-            ),
-        ];
+        // The committed north-star station without a program was written
+        // before version 8 existed (version 3). Built again, it has the
+        // version and the program, targets, code and robot it has in its
+        // file, byte for byte. (The whole files are compared by the
+        // north-star tests, which allow for the mesh rounding of other
+        // systems. The stations with their programs hold the whole module
+        // Code to station takes since package M5-a3, so they are version 8.)
+        let files = [(
+            crate::samples::plasmacut_01_bare().unwrap(),
+            include_str!("../../../e2e/northstar/plasmacut-01/bare.ostation"),
+            3.0,
+        )];
         for (state, file, version) in &files {
             let text = save_text(state).unwrap();
             assert_eq!(version_of(file), *version);

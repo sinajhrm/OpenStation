@@ -278,27 +278,45 @@ fn northstar_builders_report_what_code_to_station_took() {
         .iter()
         .find(|(c, _)| c.name == "rapid.write")
         .unwrap();
+    // Code to station takes the module statement by statement (package
+    // M5-a3): the torch routines' statements are code rows now (three in
+    // TorchOn, two in TorchOff; the handler's two are in its section).
     for part in [
-        "6 path(s), 24 move(s)",
+        "6 path(s), 24 move(s), 5 code row(s)",
         "targets 24 added",
         "work objects 1 added",
         "Robot tool: tTorch",
     ] {
         assert!(took.message.contains(part), "{part}: {}", took.message);
     }
-    let paths: Vec<(&str, usize)> = built
-        .state
-        .program
+    let program = &built.state.program;
+    let paths: Vec<(&str, usize, usize)> = program
         .paths
         .iter()
-        .map(|p| (p.name.as_str(), p.rows.len()))
+        .map(|p| (p.name.as_str(), p.rows.len(), p.instructions.len()))
         .collect();
     for hole in ["Hole1", "Hole2", "Hole3", "Hole4"] {
-        assert!(paths.contains(&(hole, 6)), "{paths:?}");
+        assert!(paths.contains(&(hole, 6, 0)), "{paths:?}");
     }
-    // The torch's routines hold no move: empty paths the holes call.
-    assert!(paths.contains(&("TorchOn", 0)), "{paths:?}");
-    assert!(paths.contains(&("TorchOff", 0)), "{paths:?}");
+    // The torch's routines hold no move: their statements, as written.
+    assert!(paths.contains(&("TorchOn", 0, 3)), "{paths:?}");
+    assert!(paths.contains(&("TorchOff", 0, 2)), "{paths:?}");
+    let torch_on = &program.paths[program.path_index("TorchOn").unwrap()];
+    assert_eq!(torch_on.error.as_ref().map(|h| h.steps.len()), Some(2));
+    // main as written; the station writes the original back as the same
+    // syntax tree.
+    assert!(program.explicit_main().is_some());
+    let rw = rapid_core::target::Target::parse("6.10.01").unwrap();
+    let same = |state: &openstation_app::state::AppState, original: &str| {
+        let text =
+            program::generate_source(&state.station, state.robot.as_ref(), &state.program).unwrap();
+        assert!(
+            rapid_core::ast::normalize::normalized(&text, Some(&rw))
+                == rapid_core::ast::normalize::normalized(original, Some(&rw)),
+            "{text}"
+        );
+    };
+    same(&built.state, samples::PLASMACUT01_MOD);
     // PickAndPlace-01's program on an IRB 1200 station.
     let mut app = AppAutomation::default();
     engine(
@@ -312,14 +330,20 @@ fn northstar_builders_report_what_code_to_station_took() {
         &mut app,
         &Call::new("rapid.write").with("text", samples::PICKPLACE01_MOD),
     );
+    // Its trap routine is a path too, its main is kept as written: four in
+    // main, two each in Pick and Place, six in WaitForPart, one in the trap.
     for part in [
-        "3 path(s), 6 move(s)",
+        "4 path(s), 6 move(s), 15 code row(s)",
         "targets 4 added",
         "work objects 2 added",
         "Robot tool: tGripper",
     ] {
         assert!(took.message.contains(part), "{part}: {}", took.message);
     }
+    let program = &app.state.program;
+    let trap = &program.paths[program.path_index("trSensor").unwrap()];
+    assert_eq!(trap.kind, program::PathKind::Trap);
+    same(&app.state, samples::PICKPLACE01_MOD);
 }
 
 #[test]
