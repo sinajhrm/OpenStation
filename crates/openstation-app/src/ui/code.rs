@@ -78,6 +78,94 @@ pub(super) struct CodeUi {
     /// A synchronization that would overwrite changes the other side does
     /// not have, waiting for the user to choose which side wins.
     pub sync_ask: Option<SyncAsk>,
+    /// The controller's program and motion pointer in the module shown,
+    /// as the last frame drew them.
+    pub markers: CodeMarkers,
+    /// Where the editor's right-click menu was opened (byte offset).
+    menu_at: Option<usize>,
+}
+
+/// The rows of the module shown where the Code tab marks the controller's
+/// program pointer (a yellow arrow) and motion pointer (a robot), read
+/// from the controller's state each frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodeMarkers {
+    /// The module shown (an index into the Code tab's modules).
+    pub module: usize,
+    /// The program pointer's line (from 1), when it is in this module.
+    pub pp: Option<u32>,
+    /// The motion pointer's line (from 1), when it is in this module.
+    pub mp: Option<u32>,
+    /// A program is loaded, but the text shown is not the text it was
+    /// loaded from: its lines would point elsewhere, so none is marked.
+    pub stale: bool,
+}
+
+/// What the editor's right-click menu asked for.
+enum CodeMenu {
+    /// The program pointer to this line (from 1).
+    PpHere(u32),
+    /// Watch this name.
+    Watch(String),
+}
+
+/// The line (from 1) of byte `at` of `text`.
+fn line_of(text: &str, at: usize) -> u32 {
+    let before = text.get(..at.min(text.len())).unwrap_or(text);
+    u32::try_from(before.matches('\n').count() + 1).unwrap_or(u32::MAX)
+}
+
+/// A word that can name program data: a RAPID identifier (a letter, then
+/// letters, digits and underscores).
+fn is_identifier(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The module name of a Code tab module's file name (the name without its
+/// extension), as the controller's pointers name modules.
+fn module_stem(file: &str) -> &str {
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem)
+}
+
+/// Paint the program pointer's arrow in `rect` (one row of the gutter).
+fn paint_pp_mark(painter: &egui::Painter, rect: egui::Rect) {
+    let c = rect.center();
+    let h = (rect.height() * 0.32).min(6.0);
+    let points = vec![
+        egui::pos2(c.x - h, c.y - h),
+        egui::pos2(c.x + h, c.y),
+        egui::pos2(c.x - h, c.y + h),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        egui::Color32::from_rgb(240, 196, 25),
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 90, 0)),
+    ));
+}
+
+/// Paint the motion pointer's robot in `rect` (one row of the gutter): a
+/// base, two links and the tool.
+fn paint_mp_mark(painter: &egui::Painter, rect: egui::Rect) {
+    let color = egui::Color32::from_rgb(70, 150, 230);
+    let stroke = egui::Stroke::new(1.6, color);
+    let s = (rect.height() * 0.4).min(6.0);
+    let c = rect.center();
+    let base = egui::pos2(c.x - s * 0.6, c.y + s);
+    let elbow = egui::pos2(c.x - s * 0.4, c.y - s * 0.6);
+    let wrist = egui::pos2(c.x + s * 0.8, c.y - s * 0.2);
+    painter.line_segment(
+        [
+            egui::pos2(base.x - s * 0.5, base.y),
+            egui::pos2(base.x + s * 0.5, base.y),
+        ],
+        stroke,
+    );
+    painter.line_segment([base, elbow], stroke);
+    painter.line_segment([elbow, wrist], stroke);
+    painter.circle_filled(elbow, 1.6, color);
+    painter.circle_filled(wrist, 1.8, color);
 }
 
 /// A synchronization asked for while the side it overwrites has changes of
@@ -148,8 +236,97 @@ fn char_of_byte(text: &str, byte: usize) -> usize {
 }
 
 impl OpenStationApp {
+    /// The controller's pointers in module `module` (file `file`) of the
+    /// Code tab, from the controller's state: marked only while the text
+    /// shown is the text the program was loaded from (a station's code as
+    /// the controller loaded it; a backup's module unchanged since the
+    /// load, with nothing typed and not applied). A frame reads the state
+    /// and compares one module's text, nothing that grows with the run.
+    fn code_markers(&self, module: usize, file: &str) -> CodeMarkers {
+        let mut markers = CodeMarkers {
+            module,
+            ..CodeMarkers::default()
+        };
+        let Some(handle) = self.automation.controller.handle() else {
+            return markers;
+        };
+        let state = handle.state();
+        let Some(source) = handle.source().filter(|_| state.loaded) else {
+            return markers;
+        };
+        let same = match self.automation.state.cell.as_ref() {
+            Some(cell) => {
+                source.backup
+                    && source
+                        .job
+                        .as_ref()
+                        .is_some_and(|j| j.revision() == cell.revision())
+                    && cell.modules.get(module).map(|m| &m.text) == self.code.buffers.get(module)
+            }
+            None => {
+                !source.backup
+                    && self
+                        .automation
+                        .state
+                        .rapid
+                        .as_ref()
+                        .is_some_and(|r| r.text == source.text)
+            }
+        };
+        if !same {
+            markers.stale = true;
+            return markers;
+        }
+        let stem = module_stem(file);
+        let line = |p: Option<&controller_api::PointerPos>| {
+            p.filter(|p| p.module.eq_ignore_ascii_case(stem))
+                .map(|p| p.begin.0)
+        };
+        markers.pp = line(state.program_pointer.as_ref());
+        markers.mp = line(state.motion_pointer.as_ref());
+        markers
+    }
+
+    /// The text of module `module` as the open program has it now (a
+    /// backup's module as applied; the station's code as its paths
+    /// generate it): a line of the Code tab names a line of the program
+    /// only while the Code tab shows this text.
+    fn code_open_text(&self, module: usize) -> Option<String> {
+        let state = &self.automation.state;
+        match state.cell.as_ref() {
+            Some(cell) => cell.modules.get(module).map(|m| m.text.clone()),
+            None => {
+                program::generate_source(&state.station, state.robot.as_ref(), &state.program).ok()
+            }
+        }
+    }
+
+    /// The editor's "Move the program pointer here": `controller.pp` to
+    /// `line` of the module shown (the routine that holds it), after the
+    /// open program is loaded. Refused here, before any command, when the
+    /// Code tab shows text that is not the open program's (typed and not
+    /// applied, or edited by hand in a station): its lines are not the
+    /// program's.
+    pub(super) fn code_pp_to_line(&mut self, line: u32) {
+        let modules = self.code_modules();
+        let Some((file, shown)) = modules.get(self.code.module).cloned() else {
+            return;
+        };
+        if self.code_open_text(self.code.module).as_deref() != Some(shown.as_str()) {
+            self.status = fill(tw(W::CodeNotLoadedText), &[&file]);
+            return;
+        }
+        if !self.vc_ensure_loaded() {
+            return;
+        }
+        let call = crate::api::Call::new("controller.pp")
+            .with("module", module_stem(&file))
+            .with("line", line.to_string());
+        let _ = self.run_call(&call);
+    }
+
     /// The modules the Code tab edits: (file name, text).
-    fn code_modules(&mut self) -> Vec<(String, String)> {
+    pub(super) fn code_modules(&mut self) -> Vec<(String, String)> {
         let state = &self.automation.state;
         if let Some(cell) = state.cell.as_ref() {
             if self.code.loaded != Some(cell.revision())
@@ -187,7 +364,7 @@ impl OpenStationApp {
     }
 
     /// The text being edited, mutably.
-    fn code_text_mut(&mut self) -> Option<&mut String> {
+    pub(super) fn code_text_mut(&mut self) -> Option<&mut String> {
         let m = self.code.module;
         if self.automation.state.cell.is_some() {
             self.code.buffers.get_mut(m)
@@ -868,6 +1045,12 @@ impl OpenStationApp {
 
         let module = self.code.module;
         let line_count = modules[module].1.lines().count().max(1);
+        // The controller's pointers, marked in the gutter.
+        let markers = self.code_markers(module, &modules[module].0);
+        self.code.markers = markers;
+        if markers.stale {
+            ui.label(egui::RichText::new(tw(W::CodeMarkersStale)).small().weak());
+        }
         let mut output = None;
         let mut changed = false;
         let row_h = ui
@@ -891,6 +1074,13 @@ impl OpenStationApp {
             )
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
+                    // The pointers' column, painted once the text is laid
+                    // out (each mark on its line's row).
+                    #[allow(clippy::cast_precision_loss, reason = "rows on screen")]
+                    let (marks, _) = ui.allocate_exact_size(
+                        egui::vec2(26.0, row_h * line_count as f32),
+                        egui::Sense::hover(),
+                    );
                     // Line numbers.
                     let numbers: String = (1..=line_count).map(|n| format!("{n:>4}\n")).collect();
                     let gutter = egui::RichText::new(numbers)
@@ -912,6 +1102,30 @@ impl OpenStationApp {
                         .layouter(&mut layouter)
                         .show(ui);
                     changed = out.response.changed();
+                    // The motion pointer's robot on the left, the program
+                    // pointer's arrow beside the line numbers.
+                    let row = |line: u32| {
+                        let index = usize::try_from(line).ok()?.checked_sub(1)?;
+                        let r = out.galley.rows.get(index)?.rect();
+                        let y = r.translate(out.galley_pos.to_vec2());
+                        Some((y.top(), y.bottom()))
+                    };
+                    let painter = ui.painter();
+                    let at = |x0: f32, (top, bottom): (f32, f32)| {
+                        egui::Rect::from_min_max(egui::pos2(x0, top), egui::pos2(x0 + 13.0, bottom))
+                    };
+                    if let Some(y) = markers.mp.and_then(row) {
+                        let rect = at(marks.left(), y);
+                        paint_mp_mark(painter, rect);
+                        ui.interact(rect, id.with("mp"), egui::Sense::hover())
+                            .on_hover_text(tw(W::CodeMpMarkTip));
+                    }
+                    if let Some(y) = markers.pp.and_then(row) {
+                        let rect = at(marks.left() + 13.0, y);
+                        paint_pp_mark(painter, rect);
+                        ui.interact(rect, id.with("pp"), egui::Sense::hover())
+                            .on_hover_text(tw(W::CodePpMarkTip));
+                    }
                     output = Some(out);
                 });
             });
@@ -921,6 +1135,52 @@ impl OpenStationApp {
         if let Some(range) = out.cursor_range {
             let text = self.code_text_mut().map(|t| t.clone()).unwrap_or_default();
             self.code.cursor = byte_of_char(&text, range.primary.index.0);
+        }
+        // The right-click menu: the program pointer to the line under the
+        // pointer, and a watch of the name there.
+        if out.response.secondary_clicked()
+            && let Some(pos) = out.response.interact_pointer_pos()
+        {
+            let at = out.galley.cursor_from_pos(pos - out.galley_pos);
+            let text = self.code_text_mut().map(|t| t.clone()).unwrap_or_default();
+            self.code.menu_at = Some(byte_of_char(&text, at.index.0));
+        }
+        let mut menu: Option<CodeMenu> = None;
+        if let Some(at) = self.code.menu_at {
+            let text = &modules[module].1;
+            let line = line_of(text, at);
+            let (s, e) = codeassist::word_at(text, at);
+            let word = text
+                .get(s..e)
+                .filter(|w| is_identifier(w))
+                .map(str::to_owned);
+            let open = out.response.context_menu(|ui| {
+                if ui
+                    .button(fill(tw(W::CodePpHere), &[&line]))
+                    .on_hover_text(tw(W::CodePpHereTip))
+                    .clicked()
+                {
+                    menu = Some(CodeMenu::PpHere(line));
+                    ui.close();
+                }
+                if let Some(word) = &word
+                    && ui
+                        .button(fill(tw(W::CodeWatchWord), &[word]))
+                        .on_hover_text(tw(W::CodeWatchWordTip))
+                        .clicked()
+                {
+                    menu = Some(CodeMenu::Watch(word.clone()));
+                    ui.close();
+                }
+            });
+            if open.is_none() && !out.response.secondary_clicked() {
+                self.code.menu_at = None;
+            }
+        }
+        match menu {
+            Some(CodeMenu::PpHere(line)) => self.code_pp_to_line(line),
+            Some(CodeMenu::Watch(name)) => self.vc_watch(&name),
+            None => {}
         }
         // Jump: set the cursor (and selection) and scroll there.
         if let Some((a, b)) = self.code.jump.take() {

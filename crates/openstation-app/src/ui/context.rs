@@ -460,7 +460,9 @@ impl OpenStationApp {
 /// rows, folded to one line each. `viewref`: the 3D scene alone, the
 /// station `station.new table=true` builds from the iso side at 1280 x 800
 /// pixels (the reference picture of `view` without the window).
-pub const DEMO_MENUS: [&str; 51] = [
+/// `controller`: the Controller tab during a live run of what is open
+/// (station or backup), a value watched.
+pub const DEMO_MENUS: [&str; 52] = [
     "context",
     "recent",
     "hover",
@@ -512,6 +514,7 @@ pub const DEMO_MENUS: [&str; 51] = [
     "opacity",
     "io",
     "viewref",
+    "controller",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays

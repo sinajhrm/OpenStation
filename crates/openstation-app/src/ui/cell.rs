@@ -802,13 +802,6 @@ impl CellUi {
         self.auto_open > 0
     }
 
-    /// What the next run starts with: the entry routine and the speed
-    /// override (%).
-    pub(super) fn set_run(&mut self, entry: &str, speed_pct: f64) {
-        entry.clone_into(&mut self.entry);
-        self.speed_pct = speed_pct.clamp(1.0, 100.0);
-    }
-
     /// A simulation is running in the background.
     pub(super) fn is_running(&self) -> bool {
         !self.running.is_empty()

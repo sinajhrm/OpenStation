@@ -915,7 +915,9 @@ impl OpenStationApp {
                         }
                         RibbonTab::Controller => {
                             use super::controller::VcAct;
-                            let vc = &self.vc;
+                            // What the buttons show is the controller's
+                            // own state, as its host last showed it.
+                            let shown = self.controller_shown();
                             group(ui, tw(W::GroupVc), |ui| {
                                 if big(
                                     ui,
@@ -930,29 +932,25 @@ impl OpenStationApp {
                                 if big(
                                     ui,
                                     Icon::Motors,
-                                    // Like Auto/Manual: the label is the state, the highlight too.
-                                    if vc.motors_on {
+                                    // Like the mode: the label is the state, the highlight too.
+                                    if shown.motors_on {
                                         tw(W::BtnMotorsOn)
                                     } else {
                                         tw(W::BtnMotorsOff)
                                     },
                                     tw(W::BtnMotorsTip),
                                     true,
-                                    vc.motors_on,
+                                    shown.motors_on,
                                 ) {
                                     go(Act::Controller(VcAct::Motors));
                                 }
                                 if big(
                                     ui,
                                     Icon::Gear,
-                                    if vc.auto {
-                                        tw(W::BtnAuto)
-                                    } else {
-                                        tw(W::BtnManual)
-                                    },
+                                    super::controller::mode_label(shown.mode),
                                     tw(W::BtnModeTip),
                                     true,
-                                    vc.auto,
+                                    shown.mode == controller_api::OperatingMode::Auto,
                                 ) {
                                     go(Act::Controller(VcAct::Mode));
                                 }
@@ -963,8 +961,8 @@ impl OpenStationApp {
                                     Icon::Play,
                                     tw(W::BtnStart),
                                     tw(W::BtnStartTip),
-                                    vc.motors_on,
-                                    false,
+                                    shown.motors_on && !shown.running,
+                                    shown.running,
                                 ) {
                                     go(Act::Controller(VcAct::Start));
                                 }
@@ -973,10 +971,20 @@ impl OpenStationApp {
                                     Icon::Stop,
                                     tw(W::BtnStop),
                                     tw(W::BtnStopTip),
-                                    has_run_or_running(self),
+                                    shown.running || has_run_or_running(self),
                                     false,
                                 ) {
                                     go(Act::Controller(VcAct::Stop));
+                                }
+                                if big(
+                                    ui,
+                                    Icon::Path,
+                                    tw(W::BtnStep),
+                                    tw(W::BtnStepTip),
+                                    shown.motors_on && !shown.running,
+                                    false,
+                                ) {
+                                    go(Act::Controller(VcAct::Step));
                                 }
                                 if big(
                                     ui,

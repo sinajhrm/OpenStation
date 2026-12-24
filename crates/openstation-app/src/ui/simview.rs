@@ -78,6 +78,12 @@ impl OpenStationApp {
                         });
                 });
             }
+            // The speed override of the window's runs, as in a backup's
+            // Run tab (M4-c6).
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::tc(crate::i18n::CellText::SpeedOverride));
+                ui.add(kit::slider(&mut self.work.run_speed.0, 1.0..=100.0).suffix(" %"));
+            });
             // The automatic answer, as in a backup's Run tab; changed in
             // the I/O tab.
             open_io = super::io::answer_line(ui, answer);

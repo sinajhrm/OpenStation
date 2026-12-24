@@ -767,6 +767,8 @@ fn host_run(app: &AppAutomation) -> HostRun {
             finished,
             log_len: _,
             started_with_pct: _,
+            pace: _,
+            starts: _,
         } = core.view();
         if state.exec == ExecState::Running {
             assert!(finished.is_none(), "a report at pump {i}");
@@ -1307,7 +1309,9 @@ fn the_backup_window_and_the_station_window_use_the_same_controller_calls() {
             "{what}: {}",
             first.rows[0]
         );
-        // The run that ended is the window's last run.
+        // The run that ended is the window's last run: the frame keeps it
+        // (and lists it in the Simulations manager).
+        h.frames(1);
         let last = h.app.automation.last_sim.as_ref().expect("the last run");
         assert_eq!(
             last.report.log,
@@ -1556,5 +1560,1141 @@ fn the_execution_log_is_listed_hashed_and_exported() {
     assert_eq!(
         row(&run(&mut app, "controller.state"), "state: "),
         "stopped: not started"
+    );
+}
+
+/// `controller.pp line=` without `to=` goes to the routine whose text
+/// holds the line (what the Code tab's "Move the program pointer here"
+/// sends); a line in no routine is refused with a sentence.
+#[test]
+fn the_program_pointer_goes_to_the_routine_that_holds_a_line() {
+    let dir = scratch("pp-line");
+    let mut app = backup_app(&dir, "a");
+    run(&mut app, "controller.load");
+    let line = line_of("MoveL pB3");
+    let said = run(&mut app, &format!("controller.pp line={line}"));
+    assert_eq!(
+        said.message.split(" — ").next(),
+        Some(format!("the program pointer is on line {line} of PathB").as_str())
+    );
+    assert_eq!(
+        pp(&run(&mut app, "controller.state")),
+        ("MainModule".to_owned(), line, "PathB".to_owned())
+    );
+    // With the module named, the same.
+    let line = line_of("MoveL pA2");
+    run(
+        &mut app,
+        &format!("controller.pp module=MainModule line={line}"),
+    );
+    assert_eq!(
+        pp(&run(&mut app, "controller.state")),
+        ("MainModule".to_owned(), line, "PathA".to_owned())
+    );
+    // A line of the module's data is in no routine.
+    let data = line_of("VAR num nCount");
+    let said = fails(
+        &mut app,
+        &format!("controller.pp module=MainModule line={data}"),
+    );
+    assert_eq!(
+        said,
+        format!("line {data} of MainModule is in no routine of the loaded program")
+    );
+    // A module the program does not have holds no routine either.
+    let said = fails(
+        &mut app,
+        &format!("controller.pp module=Nowhere line={line}"),
+    );
+    assert!(said.contains("is in no routine"), "{said}");
+}
+
+// ---- The window (M4-c6): Controller tab, Code tab markers, watch card ----
+
+use controller_api::{ControllerState, OperatingMode, StopCause};
+use openstation_app::i18n::{WorkText as W, fill, tw};
+use openstation_app::ui::Startup;
+use openstation_app::ui::testkit::Headless;
+
+/// The three kinds of source the window opens: the same window for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// The demo station.
+    Station,
+    /// The synthetic backup.
+    Backup,
+    /// A station file that links the synthetic backup.
+    StationFile,
+}
+
+const SOURCES: [Source; 3] = [Source::Station, Source::Backup, Source::StationFile];
+
+/// A window with `source` open, tall enough that the Controller tab's
+/// cards are laid out whole.
+fn window(source: Source, dir: &Path) -> Headless {
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 3200.0));
+    h.set_right_dock_width(560.0);
+    h.frames(2);
+    let open = match source {
+        Source::Station => None,
+        Source::Backup => Some(backup_folder(dir, "cell")),
+        Source::StationFile => {
+            // Saved from a window-less app with the backup open: the file
+            // links it.
+            let file = dir.join("linked.ostation");
+            let mut app = backup_app(dir, "linked");
+            run(&mut app, &format!("save path=\"{}\"", file.display()));
+            Some(file)
+        }
+    };
+    if let Some(path) = open {
+        h.run(&format!("open path=\"{}\"", path.display())).unwrap();
+        h.frames(2);
+        assert!(h.app.automation.state.cell.is_some(), "{source:?}");
+    }
+    if source == Source::StationFile {
+        assert!(h.app.automation.state.station_path.is_some());
+    }
+    h
+}
+
+/// The controller's state as the window reads it.
+#[track_caller]
+fn shown_state(h: &Headless) -> ControllerState {
+    h.app
+        .automation
+        .controller
+        .handle()
+        .expect("a controller")
+        .state()
+}
+
+/// The robot's joints in the window's station.
+fn robot_joints(h: &Headless) -> [f64; 6] {
+    h.app
+        .automation
+        .state
+        .robot
+        .as_ref()
+        .expect("a robot")
+        .joints
+}
+
+/// Frames until `done`, at most two minutes of wall time.
+#[track_caller]
+fn wait_for(h: &mut Headless, what: &str, mut done: impl FnMut(&mut Headless) -> bool) {
+    let start = Instant::now();
+    loop {
+        h.frames(1);
+        if done(h) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "{what} did not happen in the window"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Click, as a user does, the text `text` in the dock's panel (below the
+/// ribbon; the last one drawn there when the panel shows it twice).
+#[track_caller]
+fn press(h: &mut Headless, text: &str) {
+    let at = h
+        .text_centres(text)
+        .into_iter()
+        .rfind(|p| p.y > 150.0)
+        .unwrap_or_else(|| panic!("no {text:?} in the panel: {:#?}", h.texts()));
+    h.click_at(at);
+    h.frames(1);
+}
+
+/// Click, as a user does, the text `text` in the right dock (the
+/// Controller panel's column; the last one drawn there, so an open list's
+/// entry before the text it was opened from).
+#[track_caller]
+fn press_in_dock(h: &mut Headless, text: &str) {
+    let at = h
+        .text_centres(text)
+        .into_iter()
+        .rfind(|p| p.y > 150.0 && p.x > 1280.0 - 560.0)
+        .unwrap_or_else(|| panic!("no {text:?} in the dock: {:#?}", h.texts()));
+    h.click_at(at);
+    h.frames(1);
+}
+
+/// Click the Controller panel's speed override slider on its rail, between
+/// its caption and the value it shows: the override becomes the value
+/// under the pointer.
+#[track_caller]
+fn press_speed_slider(h: &mut Headless) {
+    let caption = h
+        .text_centres(tw(W::VcSpeed))
+        .into_iter()
+        .rfind(|p| p.y > 150.0)
+        .unwrap_or_else(|| panic!("no speed caption: {:#?}", h.texts()));
+    let pct = shown_state(h).speed_override_pct;
+    // The slider's own value, on the caption's row (the preset buttons
+    // after it show the same words further right).
+    let value = h
+        .text_centres(&format!("{pct} %"))
+        .into_iter()
+        .find(|p| (p.y - caption.y).abs() < 8.0 && p.x > caption.x)
+        .unwrap_or_else(|| panic!("no slider value {pct} %: {:#?}", h.texts()));
+    h.click_at(eframe::egui::pos2(
+        f32::midpoint(caption.x, value.x) + 20.0,
+        caption.y,
+    ));
+    h.frames(1);
+}
+
+/// Click the ribbon's button `text` (above the panels).
+#[track_caller]
+fn press_ribbon(h: &mut Headless, text: &str) {
+    let at = h
+        .text_centres(text)
+        .into_iter()
+        .find(|p| p.y <= 150.0)
+        .unwrap_or_else(|| panic!("no {text:?} in the ribbon: {:#?}", h.texts()));
+    h.click_at(at);
+    h.frames(1);
+}
+
+/// The last command the Command line shows.
+fn last_command(h: &Headless) -> String {
+    h.console_commands().last().cloned().unwrap_or_default()
+}
+
+/// A pointer as the Controller tab shows it.
+fn shown_pointer(p: &controller_api::PointerPos) -> String {
+    format!("{}:{} in {}", p.module, p.begin.0, p.routine)
+}
+
+/// The window shows `text` somewhere.
+#[track_caller]
+fn shows(h: &Headless, text: &str) -> bool {
+    h.texts().iter().any(|t| t == text)
+}
+
+/// Every button of the Controller tab, clicked as a user clicks it, in
+/// one window: each runs its `controller.*` command (the Command line
+/// shows it) and the tab then shows the controller's new state. Returns
+/// the commands in order.
+#[allow(clippy::too_many_lines)]
+fn drive_the_tab(h: &mut Headless, what: &str) -> Vec<String> {
+    h.show_controller_tab();
+    h.frames(3);
+    let mut ran = Vec::new();
+    let mut click = |h: &mut Headless, button: &str, command: &str| {
+        press(h, button);
+        assert_eq!(last_command(h), command, "{what}: {button}");
+        ran.push(command.to_owned());
+    };
+    // Load: stopped, not started, the program pointer shown.
+    click(h, tw(W::VcLoad), "controller.load");
+    h.frames(1);
+    let state = shown_state(h);
+    assert!(state.loaded, "{what}");
+    assert!(shows(h, tw(W::VcNotStarted)), "{what}");
+    assert!(
+        shows(h, &shown_pointer(state.program_pointer.as_ref().unwrap())),
+        "{what}: {:#?}",
+        h.texts()
+    );
+    // A step: when it is done the tab says so, with the new pointer.
+    click(h, tw(W::VcStepInto), "controller.start step=into");
+    wait_for(h, "the step", |h| {
+        shown_state(h).cause == Some(StopCause::StepDone)
+    });
+    h.frames(1);
+    let state = shown_state(h);
+    assert!(shows(h, tw(W::VcStepDone)), "{what}");
+    assert!(
+        shows(h, &shown_pointer(state.program_pointer.as_ref().unwrap())),
+        "{what}"
+    );
+    // The other steps, as fast as the program can be computed: into the
+    // routine called, out of it again, over one statement, to the next
+    // move. (Step out where the program pointer is in main is refused by
+    // the engine; the button still runs its command.)
+    click(h, tw(W::VcPaceMax), "controller.pace rate=max");
+    for (button, command) in [
+        (tw(W::VcStepInto), "controller.start step=into"),
+        (tw(W::VcStepOut), "controller.start step=out"),
+        (tw(W::VcStepOver), "controller.start step=over"),
+        (tw(W::VcNextMove), "controller.start step=motion"),
+    ] {
+        click(h, button, command);
+        wait_for(h, button, |h| shown_state(h).exec != ExecState::Running);
+        // Each step shows its pointer, and the robot stands where the
+        // controller has it.
+        h.frames(1);
+        let state = shown_state(h);
+        if let Some(pp) = state.program_pointer.as_ref() {
+            assert!(shows(h, &shown_pointer(pp)), "{what}: {button}");
+        }
+        let handle = h.app.automation.controller.handle().unwrap().clone();
+        assert_eq!(robot_joints(h), handle.joints_rad(), "{what}: {button}");
+    }
+    // The speed override: the slider (set where it is let go) and the
+    // presets.
+    press_speed_slider(h);
+    let sent = last_command(h);
+    let pct: u8 = sent
+        .strip_prefix("controller.speed pct=")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("{what}: the slider ran {sent:?}"));
+    assert!((2..100).contains(&pct), "{what}: {pct} %");
+    assert_eq!(shown_state(h).speed_override_pct, pct, "{what}");
+    // The operating modes.
+    click(h, "50 %", "controller.speed pct=50");
+    assert_eq!(shown_state(h).speed_override_pct, 50, "{what}");
+    click(h, tw(W::BtnManual), "controller.opmode mode=manual");
+    h.frames(1);
+    let state = shown_state(h);
+    assert_eq!(state.operating_mode, OperatingMode::ManualReduced);
+    // The 25 % rule as it is (the 250 mm/s cap waits for the owner).
+    assert_eq!(state.speed_override_pct, 25, "{what}");
+    assert!(shows(h, tw(W::VcManualCap)), "{what}");
+    assert!(shows(h, tw(W::VcManualMode)), "{what}");
+    click(
+        h,
+        tw(W::BtnManualFull),
+        "controller.opmode mode=manual-full",
+    );
+    assert_eq!(shown_state(h).speed_override_pct, 50, "{what}");
+    click(h, tw(W::BtnAuto), "controller.opmode mode=auto");
+    assert_eq!(shown_state(h).operating_mode, OperatingMode::Auto);
+    // A tenth of real time: the program is still running a moment later.
+    click(h, "0.1x", "controller.pace rate=0.1");
+    let pace = h.app.automation.controller.handle().unwrap().pace();
+    assert_eq!(pace, Some(Pace::RealTime(0.1)), "{what}");
+    let before = robot_joints(h);
+    click(h, tw(W::BtnStart), "controller.start");
+    wait_for(h, "a live run that moves the robot", |h| {
+        let s = shown_state(h);
+        s.exec == ExecState::Running && s.virtual_time_s.unwrap_or(0.0) > 0.05
+    });
+    h.frames(1);
+    assert!(shows(h, tw(W::VcRunning)), "{what}");
+    // Stopped: the robot stands where the controller has it, to the bit.
+    click(h, tw(W::BtnStop), "controller.stop");
+    wait_for(h, "the stop", |h| shown_state(h).exec == ExecState::Stopped);
+    h.frames(2);
+    let handle = h.app.automation.controller.handle().unwrap().clone();
+    assert_eq!(shown_state(h).cause, Some(StopCause::User), "{what}");
+    assert!(shows(h, tw(W::VcStoppedUser)), "{what}");
+    assert_eq!(robot_joints(h), handle.joints_rad(), "{what}");
+    assert_ne!(robot_joints(h), before, "{what}: the robot did not move");
+    // The motors.
+    click(h, tw(W::VcMotorsTurnOff), "controller.motors on=false");
+    h.frames(1);
+    assert!(!shown_state(h).motors_on, "{what}");
+    assert!(shows(h, tw(W::VcMotorsOffState)), "{what}");
+    click(h, tw(W::VcMotorsTurnOn), "controller.motors on=true");
+    assert!(shown_state(h).motors_on, "{what}");
+    // The program pointer back to main.
+    click(h, tw(W::BtnPpMain), "controller.pp");
+    let state = shown_state(h);
+    assert!(
+        state
+            .program_pointer
+            .as_ref()
+            .is_some_and(|p| p.routine.eq_ignore_ascii_case("main")),
+        "{what}"
+    );
+    // The program pointer to a routine, from the list (it shows the
+    // routine the pointer is in).
+    h.frames(1);
+    let routine = if h.app.automation.state.cell.is_some() {
+        "PathB".to_owned()
+    } else {
+        h.app.automation.state.program.paths[0].name.clone()
+    };
+    let at = state.program_pointer.as_ref().unwrap().routine.clone();
+    press_in_dock(h, &at);
+    press_in_dock(h, &routine);
+    assert_eq!(
+        last_command(h),
+        format!("controller.pp to={routine}"),
+        "{what}"
+    );
+    assert_eq!(
+        shown_state(h).program_pointer.map(|p| p.routine),
+        Some(routine.clone()),
+        "{what}"
+    );
+    click(h, tw(W::BtnPpMain), "controller.pp");
+    // As fast as it can be computed, to the end: the run is the last run,
+    // listed in the Simulations manager, the robot where it ended.
+    click(h, tw(W::VcPaceMax), "controller.pace rate=max");
+    click(h, tw(W::BtnStart), "controller.start");
+    wait_for(h, "the end of the run", |h| {
+        h.simulations()
+            .0
+            .is_some_and(|l| l.starts_with("Controller: "))
+    });
+    let last = h.app.automation.last_sim.as_ref().expect("the last run");
+    assert!(last.report.error.is_none(), "{what}");
+    let end = last.report.final_joints;
+    let cycle = last.report.cycle_time_s;
+    assert_eq!(robot_joints(h), end, "{what}");
+    assert_eq!(h.app.automation.playback.t.to_bits(), cycle.to_bits());
+    assert!(!h.app.automation.playback.playing, "{what}");
+    let said = fill(tw(W::VcLiveEnded), &["main"]);
+    let before_time = said.split("{}").next().unwrap_or_default();
+    assert!(
+        h.status().starts_with(before_time),
+        "{what}: {}",
+        h.status()
+    );
+    h.frames(1);
+    assert!(shows(h, tw(W::VcEnded)), "{what}");
+    // Restart, and the ribbon's step (the same command as the tab's).
+    click(h, tw(W::BtnRestart), "controller.restart");
+    press_ribbon(h, tw(W::BtnStep));
+    assert_eq!(last_command(h), "controller.start step=into", "{what}");
+    ran.push(last_command(h));
+    wait_for(h, "the ribbon's step", |h| {
+        shown_state(h).exec != ExecState::Running
+    });
+    // The ribbon's other Controller buttons run the same commands as the
+    // tab's: Start and Stop (at a tenth of real time, so that the stop
+    // lands while the program runs), the motors, the mode round.
+    let mut ribbon = |h: &mut Headless, button: &str, command: &str| {
+        press_ribbon(h, button);
+        assert_eq!(last_command(h), command, "{what}: the ribbon's {button}");
+        ran.push(command.to_owned());
+    };
+    press(h, "0.1x");
+    ribbon(h, tw(W::BtnStart), "controller.start");
+    wait_for(h, "the ribbon's start", |h| {
+        shown_state(h).exec == ExecState::Running
+    });
+    ribbon(h, tw(W::BtnStop), "controller.stop");
+    wait_for(h, "the ribbon's stop", |h| {
+        shown_state(h).exec == ExecState::Stopped
+    });
+    assert_eq!(shown_state(h).cause, Some(StopCause::User), "{what}");
+    ribbon(h, tw(W::BtnMotorsOn), "controller.motors on=false");
+    assert!(!shown_state(h).motors_on, "{what}");
+    ribbon(h, tw(W::BtnMotorsOff), "controller.motors on=true");
+    assert!(shown_state(h).motors_on, "{what}");
+    ribbon(h, tw(W::BtnAuto), "controller.opmode mode=manual");
+    ribbon(h, tw(W::BtnManual), "controller.opmode mode=manual-full");
+    ribbon(h, tw(W::BtnManualFull), "controller.opmode mode=auto");
+    assert_eq!(shown_state(h).operating_mode, OperatingMode::Auto, "{what}");
+    ran
+}
+
+/// M4-c6: every button of the Controller tab runs its engine command and
+/// the tab shows the state that follows, the same in a station's window,
+/// an opened backup's and a linked station file's.
+#[test]
+fn controller_tab_buttons_run_engine_commands() {
+    let mut ran = Vec::new();
+    for source in SOURCES {
+        let dir = scratch(&format!("tab-{source:?}"));
+        let mut h = window(source, &dir);
+        ran.push(drive_the_tab(&mut h, &format!("{source:?}")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert_eq!(ran[0], ran[1]);
+    assert_eq!(ran[1], ran[2]);
+}
+
+/// The line the Code tab's module `file` text holds `needle` on, from 1.
+#[track_caller]
+fn code_line(h: &mut Headless, needle: &str) -> u32 {
+    let text = h.code_text_mut().expect("a module in the Code tab").clone();
+    let at = text
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} is not in the Code tab"));
+    u32::try_from(text[..at].matches('\n').count() + 1).unwrap()
+}
+
+/// The Code tab with the main module of `source` shown.
+fn code_tab(h: &mut Headless, source: Source) {
+    h.show_code_tab();
+    if source != Source::Station {
+        assert!(h.show_code_module("MainModule"));
+    }
+    h.frames(2);
+}
+
+/// M4-c6: the Code tab marks the program pointer and the motion pointer on
+/// the lines the controller's state names, and none on a text that is not
+/// the loaded one; in each kind of window.
+#[test]
+fn code_tab_shows_pp_and_mp_markers() {
+    for source in SOURCES {
+        let what = format!("{source:?}");
+        let dir = scratch(&format!("marks-{source:?}"));
+        let mut h = window(source, &dir);
+        code_tab(&mut h, source);
+        // Nothing loaded: nothing marked.
+        assert_eq!(h.code_markers().1, None, "{what}");
+        h.run("controller.load").unwrap();
+        h.run("controller.pace rate=max").unwrap();
+        h.frames(1);
+        let state = shown_state(&h);
+        let (_, pp, mp, stale) = h.code_markers();
+        assert!(!stale, "{what}");
+        assert_eq!(
+            pp,
+            state.program_pointer.as_ref().map(|p| p.begin.0),
+            "{what}"
+        );
+        assert_eq!(mp, None, "{what}: no move has started");
+        // Steps until a move has run: both pointers marked, each on the
+        // line the state names.
+        let mut steps = 0;
+        while shown_state(&h).motion_pointer.is_none() {
+            h.run("controller.start step=into").unwrap();
+            wait_for(&mut h, "the step", |h| {
+                shown_state(h).cause == Some(StopCause::StepDone)
+            });
+            steps += 1;
+            assert!(steps < 20, "{what}: no move in 20 steps");
+        }
+        h.frames(1);
+        let state = shown_state(&h);
+        let (_, pp, mp, stale) = h.code_markers();
+        assert!(!stale, "{what}");
+        let pp_line = state.program_pointer.as_ref().map(|p| p.begin.0);
+        let mp_line = state.motion_pointer.as_ref().map(|p| p.begin.0);
+        assert!(pp_line.is_some() && mp_line.is_some(), "{what}");
+        assert_eq!((pp, mp), (pp_line, mp_line), "{what}");
+        // The program runs ahead of the robot: after the step the program
+        // pointer is past the move the robot made.
+        assert_ne!(pp, mp, "{what}");
+        if source != Source::Station {
+            assert_eq!(pp, Some(line_of("MoveL pA2")), "{what}");
+            assert_eq!(mp, Some(line_of("MoveL pA1")), "{what}");
+        }
+        // Text typed into the module: its lines are not the loaded
+        // program's, so nothing is marked and the tab says why.
+        h.code_text_mut().unwrap().insert_str(0, "! typed\n");
+        h.frames(1);
+        let (_, pp, mp, stale) = h.code_markers();
+        assert!(stale, "{what}");
+        assert_eq!((pp, mp), (None, None), "{what}");
+        assert!(shows(&h, tw(W::CodeMarkersStale)), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// M4-c6: the Watch card shows the watched data's values as the program
+/// runs (a typed name, or the Code tab's Watch), and Remove takes one off;
+/// in each kind of window.
+#[test]
+fn watch_card_refreshes_live_values() {
+    for source in SOURCES {
+        let what = format!("{source:?}");
+        let dir = scratch(&format!("watch-{source:?}"));
+        let mut h = window(source, &dir);
+        h.show_controller_tab();
+        h.frames(2);
+        // The name to watch: the backup's counter, or the station
+        // program's first piece of data.
+        let name = if source == Source::Station {
+            h.run("controller.load").unwrap();
+            let handle = h.app.automation.controller.handle().unwrap().clone();
+            handle
+                .call_virtual(|vc| {
+                    Ok(vc
+                        .program()
+                        .and_then(|p| p.module.data.first())
+                        .map(|d| d.name.display.clone())
+                        .unwrap_or_default())
+                })
+                .unwrap()
+        } else {
+            "nCount".to_owned()
+        };
+        assert!(!name.is_empty(), "{what}");
+        // Typed into the card: the open program is loaded first when it
+        // has to be, then watched.
+        assert!(h.type_into(Headless::watch_field(), &name), "{what}");
+        assert_eq!(
+            last_command(&h),
+            format!("controller.watch add={name}"),
+            "{what}"
+        );
+        h.frames(1);
+        assert!(shows(&h, &name), "{what}");
+        let values = h.app.automation.controller.handle().unwrap().watch_values();
+        assert_eq!(values.len(), 1, "{what}");
+        // Module data has a value once the program has started.
+        assert!(values[0].value.is_err(), "{what}: {values:?}");
+        if source == Source::Station {
+            h.run("controller.pace rate=max").unwrap();
+            h.run("controller.start").unwrap();
+            wait_for(&mut h, "the end of the run", |h| {
+                shown_state(h).cause == Some(StopCause::ProgramEnd)
+            });
+            let values = h.app.automation.controller.handle().unwrap().watch_values();
+            assert!(values[0].value.is_ok(), "{what}: {values:?}");
+            h.frames(1);
+            let shown = format!(
+                "{} ({})",
+                values[0].value.as_ref().unwrap(),
+                values[0].type_name
+            );
+            assert!(shows(&h, &shown), "{what}: {shown} not in {:#?}", h.texts());
+        } else {
+            // Live: the values the program gives it while it runs, then at
+            // its end.
+            h.run("controller.pace rate=4").unwrap();
+            h.run("controller.start").unwrap();
+            wait_for(&mut h, "nCount 0 while running", |h| {
+                shown_state(h).exec == ExecState::Running && shows(h, "0 (num)")
+            });
+            wait_for(&mut h, "nCount 1 while running", |h| {
+                shown_state(h).exec == ExecState::Running && shows(h, "1 (num)")
+            });
+            wait_for(&mut h, "nCount 2 at the end", |h| {
+                shown_state(h).exec == ExecState::Stopped && shows(h, "2 (num)")
+            });
+        }
+        // The Code tab's Watch runs the same command.
+        h.code_menu_watch(&name);
+        assert_eq!(
+            last_command(&h),
+            format!("controller.watch add={name}"),
+            "{what}"
+        );
+        // Remove takes it off the card.
+        h.show_controller_tab();
+        h.frames(2);
+        press(&mut h, tw(W::VcWatchRemove));
+        assert_eq!(
+            last_command(&h),
+            format!("controller.watch remove={name}"),
+            "{what}"
+        );
+        h.frames(1);
+        assert!(
+            h.app
+                .automation
+                .controller
+                .handle()
+                .unwrap()
+                .watch_values()
+                .is_empty(),
+            "{what}"
+        );
+        assert!(shows(&h, tw(W::VcWatchHint)), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// M4-c6: the Code tab's "Move the program pointer here" moves it to the
+/// line under the pointer; once the Code tab's text is no longer the
+/// program's (typed and not applied), it is refused before any command
+/// runs, with a sentence; in each kind of window.
+#[test]
+fn pp_to_cursor_refused_when_the_code_tab_text_changed() {
+    for source in SOURCES {
+        let what = format!("{source:?}");
+        let dir = scratch(&format!("cursor-{source:?}"));
+        let mut h = window(source, &dir);
+        code_tab(&mut h, source);
+        // A line inside a routine other than main.
+        let (line, routine) = if source == Source::Station {
+            let path = h.app.automation.state.program.paths[0].name.clone();
+            let line = code_line(&mut h, &format!("PROC {path}(")) + 1;
+            (line, path)
+        } else {
+            (line_of("MoveL pA3"), "PathA".to_owned())
+        };
+        code_line_count(&mut h, line);
+        h.code_menu_pp_here(line);
+        let sent = last_command(&h);
+        assert!(
+            sent.starts_with("controller.pp ") && sent.contains(&format!("line={line}")),
+            "{what}: {sent}"
+        );
+        let state = shown_state(&h);
+        let at = state.program_pointer.as_ref().unwrap();
+        assert_eq!(at.begin.0, line, "{what}");
+        assert_eq!(at.routine, routine, "{what}");
+        // Back to main; then text typed into the module and not applied.
+        h.run("controller.pp").unwrap();
+        let file = h.app.automation.state.cell.as_ref().map_or_else(
+            || format!("{}.mod", h.app.automation.state.program.module_name),
+            |_| "MainModule.mod".to_owned(),
+        );
+        h.code_text_mut().unwrap().insert_str(0, "! typed\n");
+        let commands = h.console_commands().len();
+        h.code_menu_pp_here(line);
+        assert_eq!(
+            h.console_commands().len(),
+            commands,
+            "{what}: a command ran"
+        );
+        assert_eq!(
+            h.status(),
+            fill(tw(W::CodeNotLoadedText), &[file.as_str()]),
+            "{what}"
+        );
+        let state = shown_state(&h);
+        assert!(
+            state
+                .program_pointer
+                .as_ref()
+                .is_some_and(|p| p.routine.eq_ignore_ascii_case("main")),
+            "{what}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `line` is a line of the Code tab's module (a check of the test's own
+/// line numbers).
+fn code_line_count(h: &mut Headless, line: u32) {
+    let text = h.code_text_mut().unwrap().clone();
+    assert!(
+        usize::try_from(line).unwrap() <= text.lines().count(),
+        "line {line} of {} lines",
+        text.lines().count()
+    );
+}
+
+/// A run that ends while no frame runs, read by a command first, is still
+/// the frame's to keep: it is the last run and the Simulations manager
+/// lists it (a command in the window leaves an ended run to the frame).
+#[test]
+fn a_run_that_ends_between_frames_is_listed_by_the_frame() {
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.run("controller.load").unwrap();
+    h.run("controller.pace rate=max").unwrap();
+    h.run("controller.start").unwrap();
+    let start = Instant::now();
+    while shown_state(&h).cause != Some(StopCause::ProgramEnd) {
+        assert!(start.elapsed() < Duration::from_secs(120), "no end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A command before the next frame: it reads the state and keeps
+    // nothing.
+    let said = h.run("controller.state").unwrap();
+    assert!(said.message.starts_with("stopped: the program ended"));
+    assert!(h.app.automation.last_sim.is_none());
+    h.frames(1);
+    assert_eq!(h.simulations().0, Some(fill(tw(W::VcRunLabel), &["main"])));
+    let last = h.app.automation.last_sim.as_ref().expect("the last run");
+    assert_eq!(robot_joints(&h), last.report.final_joints);
+}
+
+/// The verification scene of the Controller tab during a live run
+/// (`--demo-menu controller`): the tab shown, the program running at a
+/// tenth of real time, a value watched, the robot following the run.
+#[test]
+fn the_controller_scene_shows_a_live_run() {
+    let mut h = Headless::new(Startup {
+        demo_menu: Some("controller".to_owned()),
+        ..Startup::default()
+    });
+    h.set_size(eframe::egui::vec2(1280.0, 3200.0));
+    h.frames(3);
+    let state = shown_state(&h);
+    assert_eq!(state.exec, ExecState::Running);
+    assert_eq!(
+        h.app.automation.controller.handle().unwrap().pace(),
+        Some(Pace::RealTime(0.1))
+    );
+    assert_eq!(
+        h.app
+            .automation
+            .controller
+            .handle()
+            .unwrap()
+            .watch_values()
+            .len(),
+        1
+    );
+    let watched = format!(
+        "controller.watch add={}",
+        h.app.automation.controller.handle().unwrap().watch_values()[0]
+            .symbol
+            .name
+    );
+    assert_eq!(
+        h.console_commands(),
+        [
+            "controller.load",
+            watched.as_str(),
+            "controller.pace rate=0.1",
+            "controller.start",
+        ]
+    );
+    assert!(shows(&h, tw(W::VcRunning)));
+    assert!(shows(&h, tw(W::VcWatchTitle).to_uppercase().as_str()));
+    // Stopped, so the test leaves no program running.
+    h.run("controller.stop").unwrap();
+}
+
+/// Wait, without running a frame, until the controller's program stands.
+#[track_caller]
+fn wait_standing(handle: &ControllerHandle, what: &str) {
+    let waiting = Instant::now();
+    while handle.state().exec == ExecState::Running {
+        assert!(
+            waiting.elapsed() < Duration::from_secs(120),
+            "{what}: the program does not stop"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A step that starts and ends between two frames (at pace max the host
+/// does a step with a move within one pump) still moves the robot: the
+/// frame follows the host's joints whenever they changed, not only while
+/// it sees the program run; in each kind of window.
+#[test]
+fn a_step_done_between_frames_moves_the_robot() {
+    for source in SOURCES {
+        let what = format!("{source:?}");
+        let dir = scratch(&format!("step-frames-{source:?}"));
+        let mut h = window(source, &dir);
+        h.show_controller_tab();
+        h.run("controller.load").unwrap();
+        h.run("controller.pace rate=max").unwrap();
+        h.frames(2);
+        let handle = h.app.automation.controller.handle().unwrap().clone();
+        let start = robot_joints(&h);
+        assert_eq!(start, handle.joints_rad(), "{what}");
+        // Steps with no frame between them, until one has made a move.
+        let mut steps = 0;
+        while handle.state().motion_pointer.is_none() {
+            h.run("controller.start step=into").unwrap();
+            wait_standing(&handle, &what);
+            steps += 1;
+            assert!(steps < 20, "{what}: no move in 20 steps");
+        }
+        assert_eq!(handle.state().cause, Some(StopCause::StepDone), "{what}");
+        assert_ne!(handle.joints_rad(), start, "{what}: the step made no move");
+        // The frame after them never saw the program run.
+        h.frames(1);
+        assert_eq!(robot_joints(&h), handle.joints_rad(), "{what}");
+        // Next move, between frames too.
+        h.run("controller.start step=motion").unwrap();
+        wait_standing(&handle, &what);
+        h.frames(1);
+        assert_eq!(robot_joints(&h), handle.joints_rad(), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Run the loaded program to its end at pace max, and the frame after.
+fn run_to_the_end(h: &mut Headless, what: &str) {
+    h.run("controller.pace rate=max").unwrap();
+    h.run("controller.start").unwrap();
+    wait_for(h, what, |h| {
+        shown_state(h).cause == Some(StopCause::ProgramEnd)
+    });
+    h.frames(1);
+}
+
+/// The Execution log card shows a digest only while the log is the one
+/// hashed: a later run with as many records (another speed override,
+/// other times) is another log, and its digest is not the first one's;
+/// in each kind of window.
+#[test]
+fn the_log_hash_shown_is_the_hash_of_the_log_shown() {
+    let digest_shown = |h: &Headless| -> Vec<String> {
+        h.texts()
+            .into_iter()
+            .filter(|t| t.starts_with("SHA-256 "))
+            .collect()
+    };
+    for source in SOURCES {
+        let what = format!("{source:?}");
+        let dir = scratch(&format!("hash-{source:?}"));
+        let mut h = window(source, &dir);
+        h.show_controller_tab();
+        h.frames(2);
+        h.run("controller.load").unwrap();
+        run_to_the_end(&mut h, &what);
+        press_in_dock(&mut h, tw(W::VcExecLogHash));
+        assert_eq!(last_command(&h), "controller.execlog hash=true", "{what}");
+        h.frames(1);
+        let first = h.run("controller.execlog hash=true").unwrap().rows[0].clone();
+        assert_eq!(digest_shown(&h), [format!("SHA-256 {first}")], "{what}");
+        let handle = h.app.automation.controller.handle().unwrap().clone();
+        let records = handle.log_len();
+        // The same program again from its start, at half the speed.
+        h.run("controller.speed pct=50").unwrap();
+        h.run("controller.restart").unwrap();
+        run_to_the_end(&mut h, &what);
+        let second = h.run("controller.execlog hash=true").unwrap().rows[0].clone();
+        // The demo station's program has as many records at half the
+        // speed (the case a digest kept by the log's length alone shows
+        // wrongly); the backup's waits and chains give it another number.
+        if source == Source::Station {
+            assert_eq!(handle.log_len(), records, "{what}: not as many records");
+        }
+        assert_ne!(second, first, "{what}");
+        h.frames(1);
+        assert_eq!(digest_shown(&h), Vec::<String>::new(), "{what}");
+        // Asked again: this log's digest.
+        press_in_dock(&mut h, tw(W::VcExecLogHash));
+        h.frames(1);
+        assert_eq!(digest_shown(&h), [format!("SHA-256 {second}")], "{what}");
+        // Loaded again: an empty log, no digest of a run shown.
+        h.run("controller.load").unwrap();
+        h.frames(1);
+        assert_eq!(digest_shown(&h), Vec::<String>::new(), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Copy puts the execution log on the clipboard and leaves its rows out
+/// of the Command line: the command and its sentence are shown, the
+/// user's earlier commands stay.
+#[test]
+fn copy_keeps_the_log_out_of_the_command_line() {
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 3200.0));
+    h.set_right_dock_width(560.0);
+    h.show_controller_tab();
+    h.show_console();
+    h.frames(2);
+    h.run("controller.load").unwrap();
+    run_to_the_end(&mut h, "the run");
+    let handle = h.app.automation.controller.handle().unwrap().clone();
+    let log = handle
+        .call_virtual(|vc| {
+            vc.exec_log_text()
+                .ok_or_else(|| ControllerError::new(ErrorKind::NotLoaded, "nothing loaded"))
+        })
+        .unwrap();
+    let rows: Vec<&str> = log.lines().collect();
+    assert!(rows.len() > 3, "{log}");
+    press_in_dock(&mut h, tw(W::VcExecLogCopy));
+    h.frames(2);
+    assert_eq!(last_command(&h), "controller.execlog");
+    assert_eq!(
+        h.status(),
+        fill(tw(W::VcExecLogCopied), &[rows.len().to_string().as_str()])
+    );
+    // The Command line shows the command, and no row of the log (its
+    // last line would be at the bottom of the Command line).
+    let texts = h.texts();
+    assert!(
+        texts.iter().any(|t| t == "> controller.execlog"),
+        "{texts:#?}"
+    );
+    let last = rows.last().unwrap().trim();
+    assert!(
+        !texts.iter().any(|t| t.trim() == last),
+        "the log's last row is in the Command line: {last}"
+    );
+    assert!(h.console_commands().contains(&"controller.load".to_owned()));
+}
+
+/// A program still running when another source is opened is stopped
+/// (`controller.stop` follows the `open` in the Command line); its run is
+/// not the new source's last run, also once the pace would let it end.
+#[test]
+fn opening_another_source_stops_the_running_program() {
+    let dir = scratch("replaced");
+    let cell = backup_folder(&dir, "cell");
+    let mut h = window(Source::Station, &dir);
+    h.show_controller_tab();
+    h.frames(2);
+    h.run("controller.load").unwrap();
+    h.run("controller.pace rate=0.01").unwrap();
+    h.run("controller.start").unwrap();
+    wait_for(&mut h, "the run", |h| {
+        shown_state(h).exec == ExecState::Running
+    });
+    h.run(&format!("open path=\"{}\"", cell.display())).unwrap();
+    h.frames(2);
+    assert!(h.app.automation.state.cell.is_some());
+    // (The stop is run while the backup is put in place, so the Command
+    // line shows it just before the `open` it belongs to.)
+    let commands = h.console_commands();
+    let started = commands
+        .iter()
+        .rposition(|c| c == "controller.start")
+        .expect("the start");
+    assert_eq!(
+        commands[started + 1..]
+            .iter()
+            .map(|c| c.split(' ').next().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["controller.stop", "open"],
+        "{commands:#?}"
+    );
+    assert_eq!(shown_state(&h).exec, ExecState::Stopped);
+    // Whatever the controller does with it now, nothing of it is kept for
+    // the backup, and the backup's robot does not follow it.
+    h.run("controller.pace rate=max").unwrap();
+    h.run("controller.start").unwrap();
+    wait_for(&mut h, "the old program's end", |h| {
+        shown_state(h).cause == Some(StopCause::ProgramEnd)
+    });
+    h.frames(3);
+    assert_eq!(h.simulations().0, None);
+    assert!(h.app.automation.last_sim.is_none());
+    let handle = h.app.automation.controller.handle().unwrap().clone();
+    assert_ne!(robot_joints(&h), handle.joints_rad());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run of a program edited while it runs ends on the controller, but is
+/// not kept as the last run (its text is not the open program's), nor
+/// listed in the Simulations manager; in a station's window and a
+/// backup's.
+#[test]
+fn a_run_of_a_program_edited_meanwhile_is_not_kept() {
+    for source in [Source::Station, Source::Backup] {
+        let what = format!("{source:?}");
+        let dir = scratch(&format!("edited-{source:?}"));
+        let mut h = window(source, &dir);
+        h.show_controller_tab();
+        h.frames(2);
+        h.run("controller.load").unwrap();
+        h.run("controller.pace rate=0.01").unwrap();
+        h.run("controller.start").unwrap();
+        wait_for(&mut h, "the run", |h| {
+            shown_state(h).exec == ExecState::Running
+        });
+        let kept = h
+            .app
+            .automation
+            .last_sim
+            .as_ref()
+            .map(program::Simulation::run_id);
+        h.run("path.new name=Extra").unwrap();
+        assert!(h.settle(), "{what}");
+        let handle = h.app.automation.controller.handle().unwrap().clone();
+        assert_ne!(
+            vcbuild::open_source_hash(&h.app.automation.state),
+            handle.source().map(|s| s.hash),
+            "{what}: the edit did not change the program"
+        );
+        h.run("controller.pace rate=max").unwrap();
+        wait_for(&mut h, "the end of the run", |h| {
+            shown_state(h).cause == Some(StopCause::ProgramEnd)
+        });
+        h.frames(3);
+        assert_ne!(
+            h.simulations().0,
+            Some(fill(tw(W::VcRunLabel), &["main"])),
+            "{what}"
+        );
+        assert_eq!(
+            h.app
+                .automation
+                .last_sim
+                .as_ref()
+                .map(program::Simulation::run_id),
+            kept,
+            "{what}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The station's Run tab has a speed override, as an opened backup's Run
+/// tab has: Simulate main runs at it, the run `simulate speed=` makes from
+/// the same posture.
+#[test]
+fn the_station_run_tab_simulates_at_its_speed_override() {
+    use openstation_app::i18n::{CellText, tc};
+    let mut cycles = Vec::new();
+    for pct in [100_u8, 50] {
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 3200.0));
+        h.set_right_dock_width(560.0);
+        h.show_run_tab();
+        h.frames(2);
+        assert!(shows(&h, tc(CellText::SpeedOverride)), "{:#?}", h.texts());
+        let mut headless = AppAutomation::new(h.app.automation.state.scratch());
+        run(&mut headless, &format!("simulate speed={pct}"));
+        h.set_station_run_speed(f64::from(pct));
+        h.frames(1);
+        press(&mut h, tw(W::SimulateMain));
+        assert!(h.settle(), "the run at {pct} %");
+        let sim = h
+            .app
+            .automation
+            .last_sim
+            .as_ref()
+            .expect("the window's run");
+        let want = headless.last_sim.as_ref().unwrap();
+        assert!(sim.report.error.is_none(), "{pct} %");
+        assert_eq!(
+            sim.run().map(|r| r.speed_override),
+            Some(f64::from(pct) / 100.0),
+            "{pct} %"
+        );
+        // The same run, in this test run on this machine.
+        assert_eq!(sim.report.log, want.report.log, "{pct} %");
+        assert_eq!(
+            sim.report.cycle_time_s.to_bits(),
+            want.report.cycle_time_s.to_bits(),
+            "{pct} %"
+        );
+        cycles.push(sim.report.cycle_time_s);
+    }
+    assert!(
+        cycles[1] > cycles[0] * 1.2,
+        "{} s at 50 % against {} s",
+        cycles[1],
+        cycles[0]
+    );
+}
+
+/// What a window frame costs with a live run on the demo station against
+/// one with nothing running, early and late in the run (wall time of this
+/// test machine, printed for the package's notes; not a pass mark: the
+/// frame's controller work is one read of the host's view and of the
+/// joints, argued in `ui::controller`'s `controller_tick`).
+#[test]
+#[allow(clippy::print_stdout, clippy::cast_precision_loss)]
+fn a_live_run_frame_costs_what_a_still_frame_costs() {
+    let mut h = Headless::new(Startup::default());
+    h.show_controller_tab();
+    h.frames(5);
+    let time = |h: &mut Headless| {
+        let t = Instant::now();
+        h.frames(1);
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    let mut still: Vec<f64> = (0..120).map(|_| time(&mut h)).collect();
+    h.run("controller.load").unwrap();
+    h.run("controller.pace rate=0.25").unwrap();
+    let before = robot_joints(&h);
+    h.run("controller.start").unwrap();
+    let mut live = Vec::new();
+    while shown_state(&h).exec == ExecState::Running && live.len() < 100_000 {
+        live.push(time(&mut h));
+    }
+    h.frames(2);
+    assert!(live.len() > 20, "{} frames of a live run", live.len());
+    assert_ne!(robot_joints(&h), before, "the robot did not move");
+    let tenth = live.len() / 10;
+    let mut early: Vec<f64> = live[..tenth].to_vec();
+    let mut late: Vec<f64> = live[live.len() - tenth..].to_vec();
+    let largest = live.iter().copied().fold(0.0, f64::max);
+    println!(
+        "frame cost: still median {:.3} ms; live run {} frames, median {:.3} ms, largest {:.3} \
+         ms, first tenth median {:.3} ms, last tenth median {:.3} ms",
+        median(&mut still),
+        live.len(),
+        median(&mut live.clone()),
+        largest,
+        median(&mut early),
+        median(&mut late),
     );
 }

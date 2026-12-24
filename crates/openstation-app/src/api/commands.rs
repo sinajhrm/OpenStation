@@ -2843,7 +2843,11 @@ pub(super) static SPECS: &[Spec] = &[
         name: "controller.pp",
         summary: "Move the program pointer: to main, to a routine, or to a line of a routine",
         params: &[
-            opt("to", Kind::Text, "the routine (main)"),
+            opt(
+                "to",
+                Kind::Text,
+                "the routine (main; with line=, the routine that holds that line)",
+            ),
             opt("module", Kind::Text, "the module that holds it"),
             opt(
                 "line",

@@ -215,6 +215,96 @@ impl Headless {
         self.app.show_properties = true;
     }
 
+    /// Show the Code tab (the program's modules in the editor), as a click
+    /// on the ribbon's Code tab does; a station's code is written first
+    /// when it has none, as the verification scene does.
+    pub fn show_code_tab(&mut self) {
+        self.app.set_ribbon(super::ribbon::RibbonTab::Code);
+        if self.app.automation.state.cell.is_none() && self.app.automation.state.rapid.is_none() {
+            let _ = self.app.automation.state.sync_to_rapid();
+        }
+    }
+
+    /// Show the Code tab's module `name` (its file name, or that without
+    /// its extension). Returns false when no module has the name.
+    pub fn show_code_module(&mut self, name: &str) -> bool {
+        let modules = self.app.code_modules();
+        let Some(i) = modules.iter().position(|(file, _)| {
+            file.eq_ignore_ascii_case(name)
+                || file
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case(name))
+        }) else {
+            return false;
+        };
+        self.app.code.module = i;
+        true
+    }
+
+    /// The text the Code tab shows in its editor, typed and not applied
+    /// included, to change as typing does.
+    pub fn code_text_mut(&mut self) -> Option<&mut String> {
+        self.app.code_text_mut()
+    }
+
+    /// Where the Code tab marked the controller's pointers in the last
+    /// frame: (module shown, program pointer line, motion pointer line,
+    /// whether a loaded program's pointers were left out because the text
+    /// shown is not the text it was loaded from).
+    #[must_use]
+    pub fn code_markers(&self) -> (usize, Option<u32>, Option<u32>, bool) {
+        let m = self.app.code.markers;
+        (m.module, m.pp, m.mp, m.stale)
+    }
+
+    /// Choose "Move the program pointer here" in the Code tab editor's
+    /// right-click menu on line `line` of the module shown, and run it as
+    /// the menu does.
+    pub fn code_menu_pp_here(&mut self, line: u32) {
+        self.app.code_pp_to_line(line);
+        self.frames(1);
+    }
+
+    /// Choose "Watch" in the Code tab editor's right-click menu on the name
+    /// `name`, and run it as the menu does.
+    pub fn code_menu_watch(&mut self, name: &str) {
+        self.app.vc_watch(name);
+        self.frames(1);
+    }
+
+    /// The name of the run the Simulations manager plays (the active
+    /// run), if any, and how many earlier runs it keeps.
+    #[must_use]
+    pub fn simulations(&self) -> (Option<String>, usize) {
+        (
+            self.app
+                .sims
+                .active
+                .as_ref()
+                .map(|(_, label)| label.clone()),
+            self.app.sims.parked.len(),
+        )
+    }
+
+    /// The id of the Controller tab's Watch field, for
+    /// [`Headless::type_into`] (Enter there watches the name).
+    #[must_use]
+    pub fn watch_field() -> egui::Id {
+        super::controller::watch_field()
+    }
+
+    /// Set the station Run tab's speed override slider to `pct`, as a drag
+    /// of it does (Program ▸ Simulate runs at it).
+    pub fn set_station_run_speed(&mut self, pct: f64) {
+        self.app.work.run_speed.0 = pct;
+    }
+
+    /// Open the Command line at the bottom of the window, as its shortcut
+    /// does.
+    pub fn show_console(&mut self) {
+        self.app.console.show();
+    }
+
     /// Show a station's Program ▸ RAPID tab (the module text with Check and
     /// Simulate text), as Synchronize to RAPID does after it writes the
     /// code.

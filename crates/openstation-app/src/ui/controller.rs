@@ -1,7 +1,18 @@
 //! The Controller tab: OpenStation's virtual controller — what is loaded
-//! (RobotWare, robot, task, program), its state (operating mode, motors,
-//! execution, speed override, program pointer), starting and stopping it,
-//! and the event log of everything the application reported.
+//! (RobotWare, robot, task, program), its state as the controller's host
+//! shows it (execution, program and motion pointer, virtual time, operating
+//! mode, motors, speed override, pace), the buttons that act on it, the
+//! watch, the execution log, and the event log of everything the
+//! application reported.
+//!
+//! Every button runs a `controller.*` engine command through the window's
+//! command path ([`OpenStationApp::run_call`]): what a click did can be
+//! typed again or put in a script. Nothing of the controller's state is
+//! kept here: each frame reads it from the host
+//! ([`crate::controller_host::ControllerHandle`]), the same for a station,
+//! an opened backup and a station file that links one. While the program
+//! runs, the robot in the 3D view stands where the controller has it, and
+//! a run that ends becomes the last run, listed in the Simulations manager.
 //!
 //! These are the states of OpenStation's own virtual controller, not of a
 //! real one (the connection to a real controller is milestone M6).
@@ -9,9 +20,12 @@
 use super::OpenStationApp;
 use super::kit;
 use super::shell::fill;
+use crate::api::Call;
 use crate::i18n::{WorkText as W, tw};
 use crate::workflow::RapidStatus;
+use controller_api::{ControllerState, ExecState, OperatingMode, PointerPos, StopCause};
 use eframe::egui;
+use virtual_controller::controller::Pace;
 
 /// A controller action from the ribbon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +35,7 @@ pub(super) enum VcAct {
     Mode,
     Start,
     Stop,
+    Step,
     PpToMain,
     ClearLog,
     Io,
@@ -35,14 +50,10 @@ pub(super) struct VcEvent {
     pub warn: bool,
 }
 
-/// The virtual controller's state.
-#[derive(Debug, Clone, PartialEq)]
+/// The Controller tab's own state: what is typed and the event log. The
+/// controller's state is its host's, read every frame.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct VcState {
-    pub motors_on: bool,
-    pub auto: bool,
-    pub speed_pct: f64,
-    /// The routine a Start runs from.
-    pub pp: String,
     pub events: Vec<VcEvent>,
     /// The status line last logged.
     pub last_status: String,
@@ -58,24 +69,46 @@ pub(super) struct VcState {
     pub rw_from: String,
     /// Why the last Apply was refused, until the next one.
     pub rw_error: Option<String>,
+    /// The speed slider while it is dragged: the override is set once,
+    /// when the slider is let go.
+    speed_drag: Option<f64>,
+    /// The name typed into the Watch card.
+    pub watch_name: String,
+    /// The SHA-256 of the execution log last asked for, with the
+    /// controller's count of starts and the number of records the log had
+    /// then: shown while both are still the same (a later run of the same
+    /// length, after a load, a restart or another start, is another log).
+    log_hash: Option<(u64, usize, String)>,
+    /// The robot's joints the host showed at the last frame: when they
+    /// change (a step done between two frames, a stop, a restart) the
+    /// robot follows them, also when no frame saw the program run.
+    host_joints: Option<[f64; 6]>,
 }
 
-impl Default for VcState {
-    fn default() -> Self {
-        Self {
-            motors_on: true,
-            auto: true,
-            speed_pct: 100.0,
-            pp: "main".to_owned(),
-            events: Vec::new(),
-            last_status: String::new(),
-            typed_status: None,
-            rw_text: String::new(),
-            rw_from: String::new(),
-            rw_error: None,
-        }
-    }
+/// What the ribbon's Controller buttons show: the controller's state, or
+/// a fresh controller's when none is made yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ControllerShown {
+    pub running: bool,
+    pub motors_on: bool,
+    pub mode: OperatingMode,
 }
+
+/// The speed override presets (fact 15 of the services brief has 25, 50
+/// and 100 % on the FlexPendant; 75 % is OpenStation's).
+const SPEED_PRESETS: [u8; 4] = [25, 50, 75, 100];
+
+/// The paces offered, robot seconds per second (`None`: as fast as it can
+/// be computed).
+const PACES: [(Option<f64>, &str); 7] = [
+    (Some(0.1), "0.1x"),
+    (Some(0.25), "0.25x"),
+    (Some(0.5), "0.5x"),
+    (Some(1.0), "1x"),
+    (Some(2.0), "2x"),
+    (Some(4.0), "4x"),
+    (None, ""),
+];
 
 /// Words in a status line that make its log entry a warning.
 fn is_warning(text: &str) -> bool {
@@ -108,13 +141,101 @@ fn logged_status(status: &str, typed: Option<&str>) -> Option<String> {
     Some(status.replace(typed, &fixed))
 }
 
+/// The id of the Watch card's name field.
+pub(super) fn watch_field() -> egui::Id {
+    egui::Id::unique("vc_watch_name")
+}
+
 fn clock(at_s: f64) -> String {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let s = at_s.max(0.0) as u64;
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
+/// The label of an operating mode (the ribbon's button).
+pub(super) fn mode_label(mode: OperatingMode) -> &'static str {
+    match mode {
+        OperatingMode::ManualReduced => tw(W::BtnManual),
+        OperatingMode::ManualFull => tw(W::BtnManualFull),
+        _ => tw(W::BtnAuto),
+    }
+}
+
+/// The word of an operating mode in `controller.opmode mode=`.
+fn mode_word(mode: OperatingMode) -> &'static str {
+    match mode {
+        OperatingMode::ManualReduced => "manual",
+        OperatingMode::ManualFull => "manual-full",
+        _ => "auto",
+    }
+}
+
+/// The mode after `mode`, as the ribbon's button goes round them.
+fn next_mode(mode: OperatingMode) -> OperatingMode {
+    match mode {
+        OperatingMode::Auto => OperatingMode::ManualReduced,
+        OperatingMode::ManualReduced => OperatingMode::ManualFull,
+        _ => OperatingMode::Auto,
+    }
+}
+
+/// Why the program is not running, in the tab's words.
+fn standing(state: &ControllerState) -> String {
+    if state.exec == ExecState::Running {
+        return tw(W::VcRunning).to_owned();
+    }
+    match &state.cause {
+        None => tw(W::VcNotStarted).to_owned(),
+        Some(StopCause::StepDone) => tw(W::VcStepDone).to_owned(),
+        Some(StopCause::ProgramEnd) => tw(W::VcEnded).to_owned(),
+        Some(StopCause::Error(why)) => fill(tw(W::VcEndedError), &[why]),
+        Some(StopCause::Instruction) => tw(W::VcStoppedInstr).to_owned(),
+        Some(StopCause::Cycle) => tw(W::VcStoppedCycle).to_owned(),
+        Some(_) => tw(W::VcStoppedUser).to_owned(),
+    }
+}
+
+/// A pointer as `Module:line in Routine`.
+fn pointer_text(p: Option<&PointerPos>) -> String {
+    match p {
+        Some(p) => format!("{}:{} in {}", p.module, p.begin.0, p.routine),
+        None => tw(W::VcNone).to_owned(),
+    }
+}
+
+/// The index in [`PACES`] of `pace` (`u8::MAX` for none of them).
+fn pace_index(pace: Option<Pace>) -> u8 {
+    let found = PACES.iter().position(|(rate, _)| match (pace, rate) {
+        (Some(Pace::Max), None) => true,
+        (Some(Pace::RealTime(r)), Some(want)) => (r - want).abs() < 1e-9,
+        _ => false,
+    });
+    found.and_then(|i| u8::try_from(i).ok()).unwrap_or(u8::MAX)
+}
+
 impl OpenStationApp {
+    /// The controller, when a `controller.*` command has made it.
+    fn vc_handle(&self) -> Option<crate::controller_host::ControllerHandle> {
+        self.automation.controller.handle().cloned()
+    }
+
+    /// What the ribbon's Controller buttons show.
+    pub(super) fn controller_shown(&self) -> ControllerShown {
+        match self.vc_handle().map(|h| h.state()) {
+            Some(s) => ControllerShown {
+                running: s.exec == ExecState::Running,
+                motors_on: s.motors_on,
+                mode: s.operating_mode,
+            },
+            // A controller is made with its motors on, in Auto.
+            None => ControllerShown {
+                running: false,
+                motors_on: true,
+                mode: OperatingMode::Auto,
+            },
+        }
+    }
+
     /// Once per frame: a new status line goes into the event log.
     pub(super) fn log_status(&mut self, ctx: &egui::Context) {
         if self.status != self.vc.last_status {
@@ -176,7 +297,139 @@ impl OpenStationApp {
         }
     }
 
-    /// The routines a Start can run from.
+    /// Once per frame: the live run. While the controller's program runs
+    /// the robot stands where the controller has it (its host's joints:
+    /// to the bit what the finished run's playback shows at that time) and
+    /// the window keeps drawing; when the host's joints changed since the
+    /// last frame without a frame seeing the program run (a step that
+    /// started and ended between two frames, a stop, a restart) the robot
+    /// follows them too, while what is loaded is the open program. A run
+    /// that ended becomes the last run.
+    ///
+    /// A frame reads the host's view (the state, the joints) and nothing
+    /// that grows with the run: the report of a run is taken once, when
+    /// it has ended, and the open program's hash is computed only at a
+    /// frame whose joints changed while no program runs.
+    pub(super) fn controller_tick(&mut self, ctx: &egui::Context) {
+        let Some(handle) = self.vc_handle() else {
+            self.vc.host_joints = None;
+            return;
+        };
+        let running = handle.state().exec == ExecState::Running;
+        let joints = handle.joints_rad();
+        let moved = self.vc.host_joints != Some(joints);
+        self.vc.host_joints = Some(joints);
+        if running || (moved && self.vc_loaded_is_open(&handle)) {
+            let state = &mut self.automation.state;
+            if let Some(robot) = state.robot.as_mut()
+                && robot.joints != joints
+            {
+                robot.set_joints(&mut state.station, joints);
+            }
+            // One robot: a run played back gives way to the live one.
+            self.automation.playback.playing = false;
+            if running {
+                ctx.request_repaint();
+            }
+        }
+        if let Some(ended) = crate::api::take_ended_run(&self.automation, &handle) {
+            let end = ended.sim.report.cycle_time_s.max(0.0);
+            let label = fill(tw(W::VcRunLabel), &[&ended.entry]);
+            let rate = self.automation.playback.rate;
+            self.install_run(label, ended.sim, ended.insights, rate, true);
+            // The robot stands where the run ended: playback at its end.
+            self.automation.playback.playing = false;
+            self.automation.playback.t = end;
+            self.apply_playback();
+            self.status = fill(tw(W::VcLiveEnded), &[&ended.entry, &format!("{end:.2}")]);
+        }
+    }
+
+    /// The open source was replaced (another station or backup opened): a
+    /// program still running on the controller is the old source's, so it
+    /// is stopped (`controller.stop`, shown in the Command line), and the
+    /// robot of the new source no longer follows the controller (the frame
+    /// checks that what is loaded is the open program). Its run is not
+    /// kept as the new source's last run (the frame checks the source of
+    /// an ended run).
+    pub(super) fn controller_source_replaced(&mut self) {
+        if self.controller_shown().running {
+            self.vc_call(&Call::new("controller.stop"));
+        }
+    }
+
+    /// Run a `controller.*` command as every window command runs; true
+    /// when it was taken.
+    fn vc_call(&mut self, call: &Call) -> bool {
+        self.run_call(call).is_ok()
+    }
+
+    /// The open program has to be loaded before it can run: nothing is
+    /// loaded, or what is loaded is no longer the open program (another
+    /// source was opened, the program was edited). A running program is
+    /// never loaded over.
+    fn vc_needs_load(&self) -> bool {
+        let Some(handle) = self.vc_handle() else {
+            return true;
+        };
+        if handle.state().exec == ExecState::Running {
+            return false;
+        }
+        !self.vc_loaded_is_open(&handle)
+    }
+
+    /// What the controller holds is the open program: loaded from the
+    /// same kind of source (a backup or the station) with the same text.
+    fn vc_loaded_is_open(&self, handle: &crate::controller_host::ControllerHandle) -> bool {
+        handle.state().loaded
+            && handle.source().is_some_and(|source| {
+                source.backup == self.automation.state.cell.is_some()
+                    && crate::vcbuild::open_source_hash(&self.automation.state) == Some(source.hash)
+            })
+    }
+
+    /// `controller.load` first when the open program has to be loaded;
+    /// false when that was refused.
+    pub(super) fn vc_ensure_loaded(&mut self) -> bool {
+        !self.vc_needs_load() || self.vc_call(&Call::new("controller.load"))
+    }
+
+    /// Start, or one step (`step`: the word of `controller.start step=`),
+    /// loading the open program first when it has to be.
+    fn vc_start(&mut self, step: Option<&str>) {
+        if !self.vc_ensure_loaded() {
+            return;
+        }
+        let mut call = Call::new("controller.start");
+        if let Some(step) = step {
+            call = call.with("step", step);
+        }
+        self.vc_call(&call);
+    }
+
+    /// The program pointer to a routine (`None`: main).
+    fn vc_pp(&mut self, routine: Option<&str>) {
+        if !self.vc_ensure_loaded() {
+            return;
+        }
+        let mut call = Call::new("controller.pp");
+        if let Some(routine) = routine {
+            call = call.with("to", routine);
+        }
+        self.vc_call(&call);
+    }
+
+    /// Watch `name` (program data), loading the open program first when it
+    /// has to be.
+    pub(super) fn vc_watch(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || !self.vc_ensure_loaded() {
+            return;
+        }
+        self.vc_call(&Call::new("controller.watch").with("add", name));
+    }
+
+    /// The routines the program pointer can be put on.
     fn pp_choices(&self) -> Vec<String> {
         let state = &self.automation.state;
         match state.cell.as_ref() {
@@ -197,81 +450,40 @@ impl OpenStationApp {
     pub(super) fn controller_act(&mut self, _ctx: &egui::Context, act: VcAct) {
         match act {
             VcAct::Restart => {
-                self.drop_active_run();
-                self.automation.playback.t = 0.0;
-                self.vc.pp = "main".to_owned();
-                self.vc.motors_on = true;
-                self.status = tw(W::VcRestarted).to_owned();
+                // Nothing loaded yet: loading is the restart.
+                let loaded = self.vc_handle().is_some_and(|h| h.state().loaded);
+                let name = if loaded {
+                    "controller.restart"
+                } else {
+                    "controller.load"
+                };
+                self.vc_call(&Call::new(name));
             }
             VcAct::Motors => {
-                self.vc.motors_on = !self.vc.motors_on;
-                if !self.vc.motors_on {
-                    self.automation.playback.playing = false;
-                }
-                self.status = if self.vc.motors_on {
-                    tw(W::VcMotorsOn).to_owned()
-                } else {
-                    tw(W::VcMotorsOff).to_owned()
-                };
+                let on = !self.controller_shown().motors_on;
+                self.vc_call(&Call::new("controller.motors").with("on", on.to_string()));
             }
             VcAct::Mode => {
-                self.vc.auto = !self.vc.auto;
-                // Manual mode limits the speed to reduced speed's share.
-                self.status = if self.vc.auto {
-                    tw(W::VcAuto).to_owned()
-                } else {
-                    tw(W::VcManual).to_owned()
-                };
+                let mode = next_mode(self.controller_shown().mode);
+                self.vc_call(&Call::new("controller.opmode").with("mode", mode_word(mode)));
             }
-            VcAct::Start => self.vc_start(),
+            VcAct::Start => self.vc_start(None),
+            VcAct::Step => self.vc_start(Some("into")),
             VcAct::Stop => {
-                self.automation.playback.playing = false;
-                self.status = tw(W::VcStopped).to_owned();
+                if self.controller_shown().running {
+                    self.vc_call(&Call::new("controller.stop"));
+                } else if self.automation.playback.playing {
+                    // No program runs: Stop pauses the run played back.
+                    self.vc_call(&Call::new("playback.pause"));
+                }
             }
-            VcAct::PpToMain => {
-                let choices = self.pp_choices();
-                self.vc.pp = choices
-                    .iter()
-                    .find(|c| c.eq_ignore_ascii_case("main"))
-                    .or_else(|| choices.first())
-                    .cloned()
-                    .unwrap_or_else(|| "main".to_owned());
-                self.status = fill(tw(W::VcPpSet), &[&self.vc.pp]);
-            }
+            VcAct::PpToMain => self.vc_pp(None),
             VcAct::ClearLog => {
                 self.vc.events.clear();
                 self.vc.last_status.clone_from(&self.status);
             }
             // The I/O tab, for a station and an opened backup alike.
             VcAct::Io => self.show_io_tab(),
-        }
-    }
-
-    /// Start: run the program from the program pointer.
-    fn vc_start(&mut self) {
-        if !self.vc.motors_on {
-            self.status = tw(W::VcNeedsMotors).to_owned();
-            return;
-        }
-        let pp = self.vc.pp.clone();
-        if self.automation.state.cell.is_some() {
-            // Manual mode runs at reduced speed: at most 25 % here
-            // (OpenStation's stand-in, not a controller parameter).
-            let pct = if self.vc.auto {
-                self.vc.speed_pct
-            } else {
-                self.vc.speed_pct.min(25.0)
-            };
-            self.cell_ui.set_run(&pp, pct);
-            self.start_cell_run();
-            return;
-        }
-        if pp.eq_ignore_ascii_case("main") {
-            self.run_simulation();
-        } else if let Some(i) = self.automation.state.program.path_index(&pp) {
-            self.run_path_simulation(i);
-        } else {
-            self.status = fill(tw(W::VcNoRoutine), &[&pp]);
         }
     }
 
@@ -292,6 +504,73 @@ impl OpenStationApp {
                 self.vc.rw_from.clone_from(now);
             }
             Err(e) => self.vc.rw_error = Some(e.message),
+        }
+    }
+
+    /// Export the execution log to a file the user picks.
+    fn vc_export_log(&mut self) {
+        // Verification runs open no dialog.
+        if self.smoke != super::SmokeMode::Off {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(tw(W::VcExecLogDialog))
+            .add_filter(tw(W::VcExecLogFilter), &["txt", "log"])
+            .set_file_name("execution-log.txt")
+            .save_file()
+        else {
+            return;
+        };
+        self.vc_call(
+            &Call::new("controller.execlog.export").with("path", path.display().to_string()),
+        );
+    }
+
+    /// Copy the execution log (`controller.execlog`) to the clipboard.
+    ///
+    /// The command runs through the engine as every window command does
+    /// (its refusals and log lines are `api::run`'s), but the Command line
+    /// shows the command and its sentence without the log's rows: a long
+    /// run's log would fill its history (and cost a scrub per row on the
+    /// window's thread) for text that goes to the clipboard.
+    fn vc_copy_log(&mut self) {
+        self.finish_display_drag();
+        let call = Call::new("controller.execlog");
+        let result = {
+            let mut ctx = crate::api::Ctx {
+                app: &mut self.automation,
+                settings: Some(&mut self.settings),
+            };
+            crate::api::run(&mut ctx, &call)
+        };
+        let (rows, shown) = match result {
+            Ok(mut out) => (std::mem::take(&mut out.rows), Ok(out)),
+            Err(e) => (Vec::new(), Err(e)),
+        };
+        let copied = shown.is_ok();
+        self.after_call(&call, &shown);
+        if !copied {
+            return;
+        }
+        let mut text = rows.join("\n");
+        text.push('\n');
+        // Verification runs leave the user's clipboard alone.
+        if self.smoke == super::SmokeMode::Off {
+            self.egui.copy_text(text);
+        }
+        self.status = fill(tw(W::VcExecLogCopied), &[&rows.len()]);
+    }
+
+    /// The SHA-256 of the execution log (`controller.execlog hash=true`),
+    /// shown in the card while the log is still the one hashed.
+    fn vc_hash_log(&mut self) {
+        let (starts, log_len) = self
+            .vc_handle()
+            .map_or((0, 0), |h| (h.starts(), h.log_len()));
+        if let Ok(out) = self.run_call(&Call::new("controller.execlog").with("hash", "true"))
+            && let Some(digest) = out.rows.first()
+        {
+            self.vc.log_hash = Some((starts, log_len, digest.clone()));
         }
     }
 
@@ -349,7 +628,6 @@ impl OpenStationApp {
                 .as_ref()
                 .map_or_else(String::new, |r| crate::modeling::robot_name(r.description)),
         };
-        let running = self.automation.playback.playing || self.cell_ui.is_running();
         // A backup's RobotWare is the one its index names: shown, not
         // edited. A station's is a field that runs `station.robotware`.
         let backup = state.cell.is_some();
@@ -423,88 +701,9 @@ impl OpenStationApp {
         if apply {
             self.apply_robotware();
         }
-        kit::card(ui, tw(W::VcStateTitle), |ui| {
-            let chip = |ui: &mut egui::Ui, on: bool, text: &str| {
-                let color = if on {
-                    egui::Color32::from_rgb(56, 158, 92)
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.horizontal(|ui| {
-                    let (r, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(r.center(), 5.0, color);
-                    ui.label(text);
-                });
-            };
-            chip(
-                ui,
-                self.vc.auto,
-                if self.vc.auto {
-                    tw(W::VcAutoMode)
-                } else {
-                    tw(W::VcManualMode)
-                },
-            );
-            chip(
-                ui,
-                self.vc.motors_on,
-                if self.vc.motors_on {
-                    tw(W::VcMotorsOnState)
-                } else {
-                    tw(W::VcMotorsOffState)
-                },
-            );
-            chip(
-                ui,
-                running,
-                if running {
-                    tw(W::VcRunning)
-                } else {
-                    tw(W::VcIdle)
-                },
-            );
-            chip(
-                ui,
-                built,
-                if built {
-                    tw(W::VcBuilds)
-                } else {
-                    tw(W::VcDoesNotBuild)
-                },
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(tw(W::VcSpeed));
-                ui.add(
-                    crate::ui::kit::slider(&mut self.vc.speed_pct, 1.0..=100.0)
-                        .suffix(" %")
-                        .max_decimals(0),
-                );
-            });
-            let choices = self.pp_choices();
-            ui.horizontal(|ui| {
-                ui.label(tw(W::VcPp));
-                egui::ComboBox::from_id_salt("vc_pp")
-                    .selected_text(self.vc.pp.clone())
-                    .width(160.0)
-                    .show_ui(ui, |ui| {
-                        for c in &choices {
-                            ui.selectable_value(&mut self.vc.pp, c.clone(), c);
-                        }
-                    });
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if kit::primary(ui, tw(W::BtnStart), self.vc.motors_on).clicked() {
-                    self.vc_start();
-                }
-                if ui.button(tw(W::BtnStop)).clicked() {
-                    self.automation.playback.playing = false;
-                    self.status = tw(W::VcStopped).to_owned();
-                }
-            });
-        });
+        self.controller_state_card(ui, built);
+        self.controller_watch_card(ui);
+        self.controller_execlog_card(ui);
         kit::card(ui, tw(W::VcLogTitle), |ui| {
             if self.vc.events.is_empty() {
                 ui.label(egui::RichText::new(tw(W::VcLogEmpty)).weak());
@@ -526,6 +725,439 @@ impl OpenStationApp {
                     }
                 });
         });
+    }
+
+    /// The State card: what the controller shows, and the buttons that act
+    /// on it (each a `controller.*` command).
+    #[allow(clippy::too_many_lines)]
+    fn controller_state_card(&mut self, ui: &mut egui::Ui, built: bool) {
+        /// What a click in this card asked for.
+        enum Ask {
+            Load,
+            Start,
+            Stop,
+            Step(&'static str),
+            Restart,
+            Motors(bool),
+            Mode(OperatingMode),
+            Speed(u8),
+            Pace(Option<f64>),
+            Pp(Option<String>),
+        }
+        let handle = self.vc_handle();
+        let state = handle
+            .as_ref()
+            .map(crate::controller_host::ControllerHandle::state);
+        let pace = handle
+            .as_ref()
+            .and_then(crate::controller_host::ControllerHandle::pace);
+        let shown = self.controller_shown();
+        let running = shown.running;
+        let choices = self.pp_choices();
+        let mut ask: Option<Ask> = None;
+        kit::card(ui, tw(W::VcStateTitle), |ui| {
+            let chip = |ui: &mut egui::Ui, on: bool, text: &str| {
+                let color = if on {
+                    egui::Color32::from_rgb(56, 158, 92)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                ui.horizontal(|ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, color);
+                    ui.label(text);
+                });
+            };
+            chip(
+                ui,
+                shown.mode == OperatingMode::Auto,
+                match shown.mode {
+                    OperatingMode::ManualReduced => tw(W::VcManualMode),
+                    OperatingMode::ManualFull => tw(W::VcManualFullMode),
+                    _ => tw(W::VcAutoMode),
+                },
+            );
+            chip(
+                ui,
+                shown.motors_on,
+                if shown.motors_on {
+                    tw(W::VcMotorsOnState)
+                } else {
+                    tw(W::VcMotorsOffState)
+                },
+            );
+            match state.as_ref().filter(|s| s.loaded) {
+                Some(s) => chip(ui, running, &standing(s)),
+                None => chip(ui, false, tw(W::VcNotLoaded)),
+            }
+            chip(
+                ui,
+                built,
+                if built {
+                    tw(W::VcBuilds)
+                } else {
+                    tw(W::VcDoesNotBuild)
+                },
+            );
+            if let Some(s) = state.as_ref().filter(|s| s.loaded) {
+                egui::Grid::new("vc_pointers")
+                    .num_columns(2)
+                    .spacing([12.0, 2.0])
+                    .show(ui, |ui| {
+                        ui.label(tw(W::VcPp));
+                        ui.monospace(pointer_text(s.program_pointer.as_ref()));
+                        ui.end_row();
+                        ui.label(tw(W::VcMp));
+                        ui.monospace(pointer_text(s.motion_pointer.as_ref()));
+                        ui.end_row();
+                        ui.label(tw(W::VcTime));
+                        ui.monospace(format!("{:.3} s", s.virtual_time_s.unwrap_or(0.0)));
+                        ui.end_row();
+                    });
+            }
+            ui.add_space(4.0);
+            // Load, Start, Stop; the steps.
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!running, egui::Button::new(tw(W::VcLoad)))
+                    .on_hover_text(tw(W::VcLoadTip))
+                    .clicked()
+                {
+                    ask = Some(Ask::Load);
+                }
+                if kit::primary(ui, tw(W::BtnStart), shown.motors_on && !running)
+                    .on_hover_text(tw(W::BtnStartTip))
+                    .clicked()
+                {
+                    ask = Some(Ask::Start);
+                }
+                if ui
+                    .add_enabled(running, egui::Button::new(tw(W::BtnStop)))
+                    .on_hover_text(tw(W::BtnStopTip))
+                    .clicked()
+                {
+                    ask = Some(Ask::Stop);
+                }
+                if ui
+                    .button(tw(W::BtnRestart))
+                    .on_hover_text(tw(W::BtnRestartTip))
+                    .clicked()
+                {
+                    ask = Some(Ask::Restart);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (word, label, tip) in [
+                    ("into", W::VcStepInto, W::VcStepIntoTip),
+                    ("over", W::VcStepOver, W::VcStepOverTip),
+                    ("out", W::VcStepOut, W::VcStepOutTip),
+                    ("motion", W::VcNextMove, W::VcNextMoveTip),
+                ] {
+                    if ui
+                        .add_enabled(shown.motors_on && !running, egui::Button::new(tw(label)))
+                        .on_hover_text(tw(tip))
+                        .clicked()
+                    {
+                        ask = Some(Ask::Step(word));
+                    }
+                }
+            });
+            // The program pointer: to main, or to a routine.
+            ui.horizontal(|ui| {
+                ui.label(tw(W::VcPp));
+                let at = state
+                    .as_ref()
+                    .and_then(|s| s.program_pointer.as_ref())
+                    .map_or_else(|| "main".to_owned(), |p| p.routine.clone());
+                egui::ComboBox::from_id_salt("vc_pp")
+                    .selected_text(at.clone())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for c in &choices {
+                            if ui
+                                .selectable_label(c.eq_ignore_ascii_case(&at), c)
+                                .clicked()
+                            {
+                                ask = Some(Ask::Pp(Some(c.clone())));
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(tw(W::VcPpTip));
+                if ui
+                    .add_enabled(!running, egui::Button::new(tw(W::BtnPpMain)))
+                    .on_hover_text(tw(W::BtnPpMainTip))
+                    .clicked()
+                {
+                    ask = Some(Ask::Pp(None));
+                }
+            });
+            ui.add_space(4.0);
+            // The operating mode and the motors.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tw(W::VcMode));
+                let mut mode = shown.mode;
+                if kit::segmented(
+                    ui,
+                    &mut mode,
+                    &[
+                        (OperatingMode::Auto, tw(W::BtnAuto)),
+                        (OperatingMode::ManualReduced, tw(W::BtnManual)),
+                        (OperatingMode::ManualFull, tw(W::BtnManualFull)),
+                    ],
+                ) {
+                    ask = Some(Ask::Mode(mode));
+                }
+                let motors = if shown.motors_on {
+                    tw(W::VcMotorsTurnOff)
+                } else {
+                    tw(W::VcMotorsTurnOn)
+                };
+                if ui
+                    .button(motors)
+                    .on_hover_text(tw(W::BtnMotorsTip))
+                    .clicked()
+                {
+                    ask = Some(Ask::Motors(!shown.motors_on));
+                }
+            });
+            // The speed override: a slider set when it is let go, and the
+            // presets.
+            let in_force = f64::from(state.as_ref().map_or(100, |s| s.speed_override_pct));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tw(W::VcSpeed)).on_hover_text(tw(W::VcSpeedTip));
+                let mut value = self.vc.speed_drag.unwrap_or(in_force);
+                let slider = ui.add(
+                    kit::slider(&mut value, 1.0..=100.0)
+                        .suffix(" %")
+                        .max_decimals(0),
+                );
+                if slider.dragged() {
+                    self.vc.speed_drag = Some(value);
+                }
+                if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                    self.vc.speed_drag = None;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let pct = value.round().clamp(1.0, 100.0) as u8;
+                    ask = Some(Ask::Speed(pct));
+                }
+                for pct in SPEED_PRESETS {
+                    if ui
+                        .add(egui::Button::selectable(
+                            (in_force - f64::from(pct)).abs() < 0.5,
+                            format!("{pct} %"),
+                        ))
+                        .on_hover_text(tw(W::VcSpeedTip))
+                        .clicked()
+                    {
+                        ask = Some(Ask::Speed(pct));
+                    }
+                }
+            });
+            if shown.mode == OperatingMode::ManualReduced {
+                ui.label(egui::RichText::new(tw(W::VcManualCap)).small().weak());
+            }
+            // The pace: how fast the controller's time runs while watched.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tw(W::VcPace)).on_hover_text(tw(W::VcPaceTip));
+                let mut index = pace_index(pace);
+                let options: Vec<(u8, &str)> = PACES
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (rate, label))| {
+                        let label = if rate.is_none() {
+                            tw(W::VcPaceMax)
+                        } else {
+                            label
+                        };
+                        u8::try_from(i).ok().map(|i| (i, label))
+                    })
+                    .collect();
+                if kit::segmented(ui, &mut index, &options)
+                    && let Some((rate, _)) = PACES.get(usize::from(index))
+                {
+                    ask = Some(Ask::Pace(*rate));
+                }
+            });
+        });
+        match ask {
+            None => {}
+            Some(Ask::Load) => {
+                self.vc_call(&Call::new("controller.load"));
+            }
+            Some(Ask::Start) => self.vc_start(None),
+            Some(Ask::Stop) => {
+                self.vc_call(&Call::new("controller.stop"));
+            }
+            Some(Ask::Step(word)) => self.vc_start(Some(word)),
+            Some(Ask::Restart) => {
+                let ctx = self.egui.clone();
+                self.controller_act(&ctx, VcAct::Restart);
+            }
+            Some(Ask::Motors(on)) => {
+                self.vc_call(&Call::new("controller.motors").with("on", on.to_string()));
+            }
+            Some(Ask::Mode(mode)) => {
+                self.vc_call(&Call::new("controller.opmode").with("mode", mode_word(mode)));
+            }
+            Some(Ask::Speed(pct)) => {
+                self.vc_call(&Call::new("controller.speed").with("pct", pct.to_string()));
+            }
+            Some(Ask::Pace(rate)) => {
+                let rate = rate.map_or_else(|| "max".to_owned(), |r| r.to_string());
+                self.vc_call(&Call::new("controller.pace").with("rate", rate));
+            }
+            Some(Ask::Pp(routine)) => self.vc_pp(routine.as_deref()),
+        }
+    }
+
+    /// The Watch card: the watched data and their values as the host last
+    /// read them (live while the program runs).
+    fn controller_watch_card(&mut self, ui: &mut egui::Ui) {
+        let values = self
+            .vc_handle()
+            .map(|h| h.watch_values())
+            .unwrap_or_default();
+        let mut add = false;
+        let mut remove: Option<String> = None;
+        kit::card(ui, tw(W::VcWatchTitle), |ui| {
+            if values.is_empty() {
+                ui.label(egui::RichText::new(tw(W::VcWatchHint)).small().weak());
+            }
+            // One row a name (with its Remove), its value under it: a
+            // record's literal can be long, and wraps.
+            for w in &values {
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button(tw(W::VcWatchRemove))
+                        .on_hover_text(tw(W::VcWatchRemoveTip))
+                        .clicked()
+                    {
+                        remove = Some(w.symbol.name.clone());
+                    }
+                    ui.strong(egui::RichText::new(&w.symbol.name).monospace());
+                });
+                let value = match &w.value {
+                    Ok(literal) if w.type_name.is_empty() => egui::RichText::new(literal),
+                    Ok(literal) => egui::RichText::new(format!("{literal} ({})", w.type_name)),
+                    Err(why) => egui::RichText::new(why).color(ui.visuals().warn_fg_color),
+                };
+                ui.indent(("vc_watch_value", &w.symbol.name), |ui| {
+                    ui.add(egui::Label::new(value.monospace()).wrap());
+                });
+            }
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.vc.watch_name)
+                        .id(watch_field())
+                        .desired_width(140.0),
+                );
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let typed = !self.vc.watch_name.trim().is_empty();
+                let clicked = ui
+                    .add_enabled(typed, egui::Button::new(tw(W::VcWatchAdd)))
+                    .on_hover_text(tw(W::VcWatchAddTip))
+                    .clicked();
+                add = typed && (enter || clicked);
+            });
+        });
+        if add {
+            let name = std::mem::take(&mut self.vc.watch_name);
+            self.vc_watch(&name);
+        }
+        if let Some(name) = remove {
+            self.vc_call(&Call::new("controller.watch").with("remove", name));
+        }
+    }
+
+    /// The Execution log card: how long the log is, Copy, Export and its
+    /// hash.
+    fn controller_execlog_card(&mut self, ui: &mut egui::Ui) {
+        let handle = self.vc_handle();
+        let loaded = handle.as_ref().is_some_and(|h| h.state().loaded);
+        let log_len = handle
+            .as_ref()
+            .map_or(0, crate::controller_host::ControllerHandle::log_len);
+        let starts = handle
+            .as_ref()
+            .map_or(0, crate::controller_host::ControllerHandle::starts);
+        let (mut copy, mut export, mut hash) = (false, false, false);
+        kit::card(ui, tw(W::VcExecLogTitle), |ui| {
+            ui.label(egui::RichText::new(tw(W::VcExecLogHint)).small().weak());
+            if loaded {
+                ui.label(fill(tw(W::VcExecLogCount), &[&log_len]));
+            }
+            ui.horizontal(|ui| {
+                copy = ui
+                    .add_enabled(loaded, egui::Button::new(tw(W::VcExecLogCopy)))
+                    .on_hover_text(tw(W::VcExecLogCopyTip))
+                    .clicked();
+                export = ui
+                    .add_enabled(loaded, egui::Button::new(tw(W::VcExecLogExport)))
+                    .on_hover_text(tw(W::VcExecLogExportTip))
+                    .clicked();
+                hash = ui
+                    .add_enabled(loaded, egui::Button::new(tw(W::VcExecLogHash)))
+                    .on_hover_text(tw(W::VcExecLogHashTip))
+                    .clicked();
+            });
+            if let Some((at_starts, len, digest)) = &self.vc.log_hash
+                && *at_starts == starts
+                && *len == log_len
+                && loaded
+            {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(format!("SHA-256 {digest}")).monospace())
+                        .wrap(),
+                );
+            }
+        });
+        if copy {
+            self.vc_copy_log();
+        }
+        if export {
+            self.vc_export_log();
+        }
+        if hash {
+            self.vc_hash_log();
+        }
+    }
+
+    /// Verification screenshots (`--demo-menu controller`): the Controller
+    /// tab during a live run of what is open, the station's program or an
+    /// opened backup's task. The program is loaded, a value watched where
+    /// the program has one, and started at a tenth of real time, so that
+    /// it is still running when the picture is taken.
+    pub(super) fn demo_controller(&mut self) {
+        self.set_ribbon(super::ribbon::RibbonTab::Controller);
+        if !self.vc_call(&Call::new("controller.load")) {
+            return;
+        }
+        // A variable of the loaded program (its value changes while it
+        // runs), else its first piece of data.
+        let watched = self
+            .vc_handle()
+            .and_then(|h| {
+                h.call_virtual(|vc| {
+                    let data = vc.program().map(|p| &p.module.data);
+                    Ok(data
+                        .and_then(|d| {
+                            d.iter()
+                                .find(|x| x.storage == program_ir::ir::Storage::Variable)
+                                .or_else(|| d.first())
+                        })
+                        .map(|x| x.name.display.clone())
+                        .unwrap_or_default())
+                })
+                .ok()
+            })
+            .filter(|n| !n.is_empty());
+        if let Some(name) = watched {
+            self.vc_call(&Call::new("controller.watch").with("add", name));
+        }
+        self.vc_call(&Call::new("controller.pace").with("rate", "0.1"));
+        self.vc_call(&Call::new("controller.start"));
     }
 }
 

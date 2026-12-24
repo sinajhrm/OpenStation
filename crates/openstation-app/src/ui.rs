@@ -960,6 +960,8 @@ impl OpenStationApp {
             Some("simman") => app.demo_sim_manager(),
             // The I/O tab set up through the io.* commands, after a run.
             Some("io") => app.demo_io(),
+            // The Controller tab during a live run.
+            Some("controller") => app.demo_controller(),
             // Two paths selected, one of them dragged onto a third: both
             // are called (the scripted drag below).
             Some("dragcalls") => {
@@ -1076,6 +1078,8 @@ impl OpenStationApp {
 
     /// Reset the view-side state after the whole station was replaced.
     fn reset_after_load(&mut self) {
+        // A program still running on the controller is the old source's.
+        self.controller_source_replaced();
         self.automation.last_sim = None;
         self.automation.collisions = None;
         self.forget_runs();
@@ -1553,8 +1557,9 @@ impl OpenStationApp {
         crate::diag::log_run_start("main");
         // The one station run (`program::run_station`), as `simulate` and
         // a hosted controller have it: the text the station runs (its
-        // paths' or its code as written), its robot's joints now, its I/O.
-        let cfg = program::RunConfig::default();
+        // paths' or its code as written), its robot's joints now, its I/O;
+        // at the Run tab's speed override (M4-c6; at 100 % a plain run).
+        let cfg = program::RunConfig::new("main", self.work.run_speed.pct());
         // Verification runs simulate at once (the screenshot shows it).
         if self.smoke != SmokeMode::Off {
             let result = program::run_station(
@@ -2653,6 +2658,9 @@ impl eframe::App for OpenStationApp {
             self.poll_cell_job(&ctx);
             self.poll_tasks(&ctx);
             self.tick_playback(&ctx);
+            // The controller's live run moves the robot (after playback:
+            // a running program has the robot).
+            self.controller_tick(&ctx);
             self.collision_tick(&ctx);
             // Before the shortcuts: Esc while renaming in place ends only that.
             self.inline_rename_tick(&ctx);

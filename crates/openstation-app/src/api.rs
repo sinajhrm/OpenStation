@@ -55,6 +55,7 @@ pub(crate) use collisioncmds::{
     check_after_run as collision_check_after_run, finish_check as collision_finish,
     plan_check as collision_plan, runs_in_background as collision_check_in_background,
 };
+pub(crate) use controlcmds::take_ended_run;
 pub use devcmds::{
     SOURCE_DEV_OFF, preview as source_preview, stays_in_branch as source_stays_in_branch,
 };

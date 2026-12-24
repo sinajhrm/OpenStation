@@ -64,6 +64,29 @@ pub(super) struct WorkUi {
     pub opt: super::optimizer::OptState,
     /// Search filter for the station Paths & targets browser.
     pub tree_filter: String,
+    /// The speed override of the station's runs from the window
+    /// (Simulation ▸ Run, Program ▸ Simulate), as an opened backup's Run
+    /// tab has one.
+    pub run_speed: RunSpeed,
+}
+
+/// A speed override in percent, 1 to 100 (100 by default).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct RunSpeed(pub f64);
+
+impl Default for RunSpeed {
+    fn default() -> Self {
+        Self(100.0)
+    }
+}
+
+impl RunSpeed {
+    /// The override as `simulate speed=` takes it: whole percent, 1 to 100.
+    pub(super) fn pct(self) -> u8 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pct = self.0.round().clamp(1.0, 100.0) as u8;
+        pct
+    }
 }
 
 impl OpenStationApp {

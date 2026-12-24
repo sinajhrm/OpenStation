@@ -124,47 +124,82 @@ fn controller(ctx: &mut Ctx<'_>) -> Result<ControllerHandle, ApiError> {
     Ok(handle)
 }
 
-/// A run that ended on the controller becomes the last run, as one
-/// `simulate` made: the robot stands where it ended, playback shows its
-/// end, and an opened backup keeps its insights.
+/// A run that ended on the controller, made into what the application
+/// keeps of a run ([`take_ended_run`]).
+pub(crate) struct EndedRun {
+    /// The routine the run started from.
+    pub entry: String,
+    /// The run, kept as one `simulate` made.
+    pub sim: crate::program::Simulation,
+    /// An opened backup's insights of it (while the backup is the one
+    /// that was loaded, unchanged).
+    pub insights: Option<crate::imported::RunInsights>,
+}
+
+/// The run that ended on the controller since this was last asked, made
+/// into the last run it becomes, or `None`.
 ///
 /// Only while the open source is still the one that was loaded: a run of
 /// a program that has since been replaced (another station or backup was
-/// opened, the text was edited) is logged and not kept, since the robot
-/// and the text on screen are no longer its own.
-fn settle(app: &mut AppAutomation, handle: &ControllerHandle) {
-    let Some(report) = handle.take_finished() else {
-        return;
-    };
-    let Some(source) = handle.source() else {
-        return;
-    };
-    let start_override = f64::from(handle.started_with_pct().unwrap_or(100)) / 100.0;
-    crate::diag::log_run(&source.entry, &report);
+/// opened, the text was edited) is logged and dropped, since the robot and
+/// the text on screen are no longer its own. Without a window the command
+/// that saw the run end keeps it ([`settle`]); in a window the frame does,
+/// so that the Simulations manager lists it (docs/decisions.md, package
+/// M4-c6).
+pub(crate) fn take_ended_run(app: &AppAutomation, handle: &ControllerHandle) -> Option<EndedRun> {
+    let report = handle.take_finished()?;
+    let source = handle.source()?;
     if source.backup != app.state.cell.is_some()
         || crate::vcbuild::open_source_hash(&app.state) != Some(source.hash)
     {
-        return;
+        crate::diag::log_run(&source.entry, &report);
+        return None;
     }
-    if let (Some(job), Some(cell)) = (&source.job, app.state.cell.as_mut())
-        && cell.revision() == job.revision()
-    {
-        cell.record_run(job.insights_of(&report, 0.0, start_override));
-    }
-    if let Some(robot) = &mut app.state.robot {
-        robot.set_joints(&mut app.state.station, report.final_joints);
-    }
+    let start_override = f64::from(handle.started_with_pct().unwrap_or(100)) / 100.0;
+    let insights = match (&source.job, app.state.cell.as_ref()) {
+        (Some(job), Some(cell)) if cell.revision() == job.revision() => {
+            Some(job.insights_of(&report, 0.0, start_override))
+        }
+        _ => None,
+    };
     let run = crate::imported::RunSettings {
         entry: source.entry.clone(),
         start_joints: source.start_joints,
         speed_override: start_override,
         warm_start: false,
     };
+    Some(EndedRun {
+        entry: source.entry.clone(),
+        sim: crate::program::Simulation::new(source.text.clone(), Vec::new(), report).with_run(run),
+        insights,
+    })
+}
+
+/// A run that ended on the controller becomes the last run, as one
+/// `simulate` made: the robot stands where it ended, playback shows its
+/// end, and an opened backup keeps its insights ([`take_ended_run`]).
+///
+/// In a window this is the frame's to do (it also lists the run in the
+/// Simulations manager), so a command run there leaves the run to it.
+fn settle(ctx: &mut Ctx<'_>, handle: &ControllerHandle) {
+    if ctx.settings.is_some() {
+        return;
+    }
+    let app = &mut *ctx.app;
+    let Some(ended) = take_ended_run(app, handle) else {
+        return;
+    };
+    crate::diag::log_run(&ended.entry, &ended.sim.report);
+    if let (Some(insights), Some(cell)) = (ended.insights, app.state.cell.as_mut()) {
+        cell.record_run(insights);
+    }
+    let report = &ended.sim.report;
+    if let Some(robot) = &mut app.state.robot {
+        robot.set_joints(&mut app.state.station, report.final_joints);
+    }
     app.playback.playing = false;
     app.playback.t = report.cycle_time_s.max(0.0);
-    app.last_sim = Some(
-        crate::program::Simulation::new(source.text.clone(), Vec::new(), report).with_run(run),
-    );
+    app.last_sim = Some(ended.sim);
     app.collisions = None;
 }
 
@@ -253,7 +288,7 @@ fn state_rows(state: &ControllerState, log_len: usize) -> Vec<String> {
 
 /// The outcome of a command that acted on the controller: where it is now.
 fn done(ctx: &mut Ctx<'_>, handle: &ControllerHandle, what: &str) -> Outcome {
-    settle(ctx.app, handle);
+    settle(ctx, handle);
     let state = handle.state();
     Outcome::say(format!("{what} — {}", sentence(&state)))
 }
@@ -396,7 +431,8 @@ pub(super) fn stop(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
 /// `controller.pp`.
 pub(super) fn pp(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let handle = controller(ctx)?;
-    let to = a.text("to").unwrap_or("main").to_owned();
+    let named = a.text("to").map(str::to_owned);
+    let to = named.clone().unwrap_or_else(|| "main".to_owned());
     let module = a.text("module").map(str::to_owned);
     let line = match a.text("line") {
         None => None,
@@ -441,12 +477,17 @@ pub(super) fn pp(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
             format!("the program pointer is on {to}")
         }
         Some(line) => {
-            let routine = to.clone();
-            handle
+            let routine = handle
                 .call_virtual(move |vc| {
-                    let module = match module {
-                        Some(m) => m,
-                        None => module_of(vc, &routine)?,
+                    // Without to=, the routine is the one that holds the
+                    // line (the Code tab's "Move the program pointer
+                    // here" names only the line).
+                    let (module, routine) = match named {
+                        Some(routine) => match module {
+                            Some(m) => (m, routine),
+                            None => (module_of(vc, &routine)?, routine),
+                        },
+                        None => routine_at(vc, module.as_deref(), line)?,
                     };
                     vc.pp_to_cursor(
                         &routine,
@@ -456,13 +497,66 @@ pub(super) fn pp(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
                             column,
                         },
                     )
-                    .map(|()| String::new())
+                    .map(|()| routine)
                 })
                 .map_err(|e| refusal(&e))?;
-            format!("the program pointer is on line {line} of {to}")
+            format!("the program pointer is on line {line} of {routine}")
         }
     };
     Ok(done(ctx, &handle, &what))
+}
+
+/// The module and the routine of the loaded program whose text holds
+/// `line` of `module` (of any module when `module` is not given and only
+/// one routine holds such a line).
+fn routine_at(
+    vc: &VirtualController,
+    module: Option<&str>,
+    line: u32,
+) -> Result<(String, String), ControllerError> {
+    let Some(program) = vc.program() else {
+        return Err(ControllerError::new(ErrorKind::NotLoaded, NOT_LOADED));
+    };
+    let map = &program.map;
+    let mut found: Vec<(String, String)> = Vec::new();
+    for r in &program.module.routines {
+        let last = r.span.end.saturating_sub(1).max(r.span.start);
+        let (Some((m, first, _)), Some((m_end, end, _))) =
+            (map.locate(r.span.start), map.locate(last))
+        else {
+            continue;
+        };
+        let Some(name) = map.modules.get(m).map(|x| x.name.as_str()) else {
+            continue;
+        };
+        if m != m_end || module.is_some_and(|want| !want.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        if (first..=end).contains(&line) {
+            found.push((name.to_owned(), r.name.display.clone()));
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(ControllerError::new(
+            ErrorKind::NotFound,
+            match module {
+                Some(m) => format!("line {line} of {m} is in no routine of the loaded program"),
+                None => format!("line {line} is in no routine of the loaded program"),
+            },
+        )),
+        _ => Err(ControllerError::new(
+            ErrorKind::NotFound,
+            format!(
+                "line {line} is in a routine of more than one module ({}): give module=",
+                found
+                    .iter()
+                    .map(|(m, _)| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
 }
 
 /// A line or column number (from 1) of `key`, or `default` when not given.
@@ -610,7 +704,7 @@ pub(super) fn pace(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
 /// `controller.state`.
 pub(super) fn state(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
     let handle = controller(ctx)?;
-    settle(ctx.app, &handle);
+    settle(ctx, &handle);
     let state = handle.state();
     Ok(Outcome {
         message: sentence(&state),
@@ -859,7 +953,7 @@ pub(super) fn wait(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
         }
     }
     handle.pump(Duration::ZERO);
-    settle(ctx.app, &handle);
+    settle(ctx, &handle);
     let state = handle.state();
     if gave_up {
         return Err(ApiError::new(format!(

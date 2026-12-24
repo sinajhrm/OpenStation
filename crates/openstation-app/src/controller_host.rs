@@ -122,6 +122,13 @@ pub struct HostView {
     /// The speed override the loaded program first started with, in
     /// percent (a report lists only the changes made after that).
     pub started_with_pct: Option<u8>,
+    /// How virtual time follows wall time (`None` for a controller that
+    /// keeps its own time: a real one).
+    pub pace: Option<Pace>,
+    /// How many times a program was started (a step, a start after a stop
+    /// included): two views with the same count and the same log length
+    /// show the same execution log.
+    pub starts: u64,
 }
 
 /// A controller with its view: commands are applied to it and it is
@@ -171,6 +178,8 @@ impl HostCore {
                 finished: None,
                 log_len: 0,
                 started_with_pct: None,
+                pace: None,
+                starts: 0,
             },
             watch: Vec::new(),
             published_for: 0,
@@ -251,6 +260,8 @@ impl HostCore {
         self.view.joints_rad = vc.joints_now();
         self.view.log_len = vc.exec_log_len();
         self.view.started_with_pct = vc.started_with_pct();
+        self.view.pace = Some(vc.pace());
+        self.view.starts = vc.starts();
         self.view.watch = if self.watch.is_empty() {
             Vec::new()
         } else {
@@ -283,6 +294,8 @@ impl HostCore {
             shown.joints_rad = self.view.joints_rad;
             shown.log_len = self.view.log_len;
             shown.started_with_pct = self.view.started_with_pct;
+            shown.pace = self.view.pace;
+            shown.starts = self.view.starts;
             shown.watch.clone_from(&self.view.watch);
             keep(&mut shown.events, self.view.events.drain(..));
             if let Some(report) = self.view.finished.take() {
@@ -547,6 +560,19 @@ impl ControllerHandle {
     #[must_use]
     pub fn started_with_pct(&self) -> Option<u8> {
         self.with_view(|v| v.started_with_pct)
+    }
+
+    /// How virtual time follows wall time (`None` for a controller that
+    /// keeps its own time).
+    #[must_use]
+    pub fn pace(&self) -> Option<Pace> {
+        self.with_view(|v| v.pace)
+    }
+
+    /// How many times a program was started on the controller.
+    #[must_use]
+    pub fn starts(&self) -> u64 {
+        self.with_view(|v| v.starts)
     }
 
     /// What happened since the last call, oldest first.
