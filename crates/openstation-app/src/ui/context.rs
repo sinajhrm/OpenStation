@@ -90,6 +90,8 @@ impl OpenStationApp {
         }
         self.hover_at = Some(px);
         let filter = self.automation.state.selection_filter;
+        // Timed for `perf.report` (a pick is linear in triangles today).
+        let started = std::time::Instant::now();
         let what = if filter.allows_targets()
             && let Some(t) = self.pick_station_target(px, vp)
         {
@@ -101,6 +103,7 @@ impl OpenStationApp {
         } else {
             None
         };
+        self.record_pick(started, "hover");
         self.hover = what.and_then(|w| {
             let name = match w {
                 Focus::Object(id) => self.automation.state.station.object(id)?.name.clone(),
@@ -522,6 +525,17 @@ enum Step {
     Type(&'static str),
     /// A key pressed and released.
     Key(egui::Key, egui::Modifiers),
+    /// Press `button` (with `modifiers` held) at the 3D view's centre, move
+    /// `px_per_frame` sideways every frame (the direction turns every 60
+    /// frames, so the view stays on the scene), release after `frames`
+    /// moves or when [`DemoPointer::stop_orbit`] asks: a turn of the view
+    /// through the real input path (the perf check's orbit). Needs no mark.
+    Orbit {
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+        px_per_frame: f32,
+        frames: u32,
+    },
 }
 
 /// A short scripted pointer sequence (dev, verification screenshots): real
@@ -540,6 +554,10 @@ pub(super) struct DemoPointer {
     at: Option<egui::Pos2>,
     /// When a Wait step began.
     wait_from: Option<f64>,
+    /// Moves an Orbit step has made.
+    orbit_moves: u32,
+    /// An Orbit step releases at its next frame.
+    orbit_stop: bool,
 }
 
 /// How long a menu takes to open and fade in fully, s.
@@ -643,12 +661,36 @@ impl DemoPointer {
         };
         Some(Self {
             steps,
-            next: 0,
-            phase: 0,
-            sent_at: None,
-            at: None,
-            wait_from: None,
+            ..Self::default()
         })
+    }
+
+    /// One [`Step::Orbit`].
+    pub(super) fn orbit(
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+        px_per_frame: f32,
+        frames: u32,
+    ) -> Self {
+        Self {
+            steps: vec![Step::Orbit {
+                button,
+                modifiers,
+                px_per_frame,
+                frames,
+            }],
+            ..Self::default()
+        }
+    }
+
+    /// An Orbit step under way releases the button at its next frame.
+    pub(super) fn stop_orbit(&mut self) {
+        self.orbit_stop = true;
+    }
+
+    /// Every event sent (no settling time, unlike [`DemoPointer::done`]).
+    pub(super) fn finished(&self) -> bool {
+        self.next >= self.steps.len()
     }
 
     /// All events sent and the menu has had time to open (`now`: egui
@@ -739,6 +781,66 @@ impl OpenStationApp {
                 }
                 return;
             }
+            Step::Orbit {
+                button,
+                modifiers,
+                px_per_frame,
+                frames,
+            } => {
+                let view = self.viewport_rect;
+                if !view.is_positive() {
+                    return;
+                }
+                // egui keeps the keys held from `ModifiersChanged` events.
+                let keys = !modifiers.is_none();
+                let event = |pos, pressed| egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                };
+                let at = d.at.unwrap_or_else(|| view.center());
+                match d.phase {
+                    0 => {
+                        let c = view.center();
+                        raw.events.push(egui::Event::PointerMoved(c));
+                        d.at = Some(c);
+                        d.orbit_moves = 0;
+                        d.orbit_stop = false;
+                        d.phase = 1;
+                    }
+                    1 => {
+                        if keys {
+                            raw.events.push(egui::Event::ModifiersChanged(modifiers));
+                        }
+                        raw.events.push(event(at, true));
+                        d.phase = 2;
+                    }
+                    _ if d.orbit_moves >= frames || d.orbit_stop => {
+                        raw.events.push(event(at, false));
+                        if keys {
+                            raw.events
+                                .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+                        }
+                        d.phase = 0;
+                        d.orbit_stop = false;
+                        d.next += 1;
+                    }
+                    _ => {
+                        let sign = if (d.orbit_moves / 60) % 2 == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let to = at + egui::vec2(sign * px_per_frame, 0.0);
+                        raw.events.push(egui::Event::PointerMoved(to));
+                        d.at = Some(to);
+                        d.orbit_moves += 1;
+                    }
+                }
+                d.sent_at = raw.time;
+                return;
+            }
             _ => {}
         }
         let mark = match step {
@@ -747,7 +849,7 @@ impl OpenStationApp {
             | Step::Drag(m, _)
             | Step::ClickLeft(m)
             | Step::ClickName(m) => m,
-            Step::Wait(_) | Step::Type(_) | Step::Key(..) => return,
+            Step::Wait(_) | Step::Type(_) | Step::Key(..) | Step::Orbit { .. } => return,
         };
         let Some(rect) = self.marks.get(mark) else {
             return;
@@ -794,7 +896,8 @@ impl OpenStationApp {
                 raw.events.push(egui::Event::PointerMoved(pos));
                 d.next += 1;
             }
-            Step::Drag(..) | Step::Wait(_) | Step::Type(_) | Step::Key(..) => {}
+            Step::Drag(..) | Step::Wait(_) | Step::Type(_) | Step::Key(..) | Step::Orbit { .. } => {
+            }
             Step::Click(..) | Step::ClickLeft(_) | Step::ClickName(_) => {
                 let button = match step {
                     Step::Click(_, b) => b,

@@ -68,6 +68,31 @@ pub(super) fn drag_action(
     }
 }
 
+/// The button and keys that turn the view in `mode` with the Select tool
+/// (what a scripted orbit presses): the first of the plain buttons, then
+/// with Alt, then with Ctrl+Shift, that [`drag_action`] maps to a turn.
+#[must_use]
+pub(super) fn orbit_input(mode: NavMode) -> Option<(PointerButton, egui::Modifiers)> {
+    let keys = [
+        egui::Modifiers::NONE,
+        egui::Modifiers::ALT,
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    ];
+    keys.into_iter().find_map(|m| {
+        [
+            PointerButton::Primary,
+            PointerButton::Middle,
+            PointerButton::Secondary,
+        ]
+        .into_iter()
+        .find(|b| {
+            drag_action(mode, *b, m) == Some(NavAct::Orbit)
+                && !(*b == PointerButton::Primary && box_on_left(mode, m))
+        })
+        .map(|b| (b, m))
+    })
+}
+
 /// A left-button drag with keys `m` draws a selection box (Select tool).
 #[must_use]
 pub(super) fn box_on_left(mode: NavMode, m: egui::Modifiers) -> bool {
@@ -152,8 +177,10 @@ impl OpenStationApp {
                             if self.settings.orbit_at_pointer()
                                 && let Some(p) = press.filter(|p| rect.contains(*p))
                             {
+                                let started = std::time::Instant::now();
                                 self.orbit_pivot =
                                     self.automation.state.hit_at(local(p), vp).map(|h| h.point);
+                                self.record_pick(started, "orbit pivot");
                             }
                         }
                         let (dy, dp) = (-f64::from(drag.x) * 0.01, f64::from(drag.y) * 0.01);
@@ -295,5 +322,22 @@ mod tests {
         assert!(!box_on_left(NavMode::CtrlLeft, ctrl));
         assert!(box_on_left(NavMode::Standard, ctrl));
         assert!(!box_on_left(NavMode::Standard, none));
+    }
+
+    #[test]
+    fn a_scripted_orbit_presses_what_turns_the_view_in_every_mode() {
+        use PointerButton::{Middle, Primary};
+        let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let cases = [
+            (NavMode::Standard, Primary, egui::Modifiers::NONE),
+            (NavMode::CadMiddle, Middle, egui::Modifiers::NONE),
+            (NavMode::CtrlLeft, Primary, cs),
+            (NavMode::MiddleShift, Middle, egui::Modifiers::NONE),
+            (NavMode::AltButtons, Primary, egui::Modifiers::ALT),
+        ];
+        for (mode, button, keys) in cases {
+            assert_eq!(orbit_input(mode), Some((button, keys)), "{mode:?}");
+            assert_eq!(drag_action(mode, button, keys), Some(NavAct::Orbit));
+        }
     }
 }

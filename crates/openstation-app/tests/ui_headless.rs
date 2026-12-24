@@ -62,6 +62,117 @@ fn the_window_runs_frames_headless() {
     assert_eq!(h.app.automation.state.journal.undo_len(), 0);
 }
 
+/// The perf orbit in the window (M2-b1): `perf.orbit` typed as in the
+/// Command line turns the 3D view by a scripted drag through the real input
+/// path, counts the frames of each stage after the skipped ones, and puts
+/// everything back. The harness has no wgpu surface, so the run records
+/// the present mode as not controllable and never passes.
+#[test]
+fn orbit_step_turns_the_camera_and_counts_frames() {
+    use openstation_app::perf::{FLOOR, SKIP_FRAMES};
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    let yaw_before = h.app.automation.state.camera.yaw();
+    // WHEN a short orbit in one mode runs (0.5 s at the harness's 60 frames
+    // a second: 30 frames per stage).
+    h.run("perf.orbit seconds=0.5 modes=wireframe").unwrap();
+    let mut frames = 0;
+    let mut yaw_during = yaw_before;
+    let mut wireframe_seen = false;
+    while h.app.automation.perf.last_orbit.is_none() && frames < 400 {
+        h.frames(1);
+        frames += 1;
+        let state = &h.app.automation.state;
+        if state.camera.yaw() != yaw_before {
+            yaw_during = state.camera.yaw();
+        }
+        wireframe_seen |= state.station.global_mode == Some(DisplayMode::Wireframe);
+    }
+    let orbit = h
+        .app
+        .automation
+        .perf
+        .last_orbit
+        .clone()
+        .expect("the orbit ended");
+    // THEN the drag turned the camera, and the mode was drawn through
+    // display.global.
+    assert!(
+        (yaw_during - yaw_before).abs() > 1e-3,
+        "the camera never turned"
+    );
+    assert!(wireframe_seen);
+    // Each stage counted 30 intervals after the skipped frames: the floor
+    // (10 skipped + 30 counted + its release), then wireframe.
+    let floor = orbit.floor.as_ref().unwrap();
+    assert_eq!((floor.mode.as_str(), floor.frames), (FLOOR, 30));
+    assert_eq!(orbit.modes.len(), 1);
+    assert_eq!(
+        (orbit.modes[0].mode.as_str(), orbit.modes[0].frames),
+        ("wireframe", 30)
+    );
+    assert!(frames >= 2 * (1 + SKIP_FRAMES + 30), "{frames}");
+    // No wgpu surface here: the present mode was not controllable, so the
+    // run does not pass, and the status bar and Command line say so.
+    assert_eq!(orbit.context.present_mode, None);
+    assert!(orbit.failures()[0].starts_with("present mode not controllable"));
+    assert!(
+        h.status()
+            .starts_with("Perf orbit done: FAIL - present mode not controllable"),
+        "{}",
+        h.status()
+    );
+    // Everything is back: each part's own mode, the Select tool kept.
+    assert_eq!(h.app.automation.state.station.global_mode, None);
+    // The orbit let go of the pointer: a few frames later it is no longer
+    // scripted.
+    h.frames(3);
+    assert!(h.pointer_in_view().is_none());
+    let report = h.run("perf.report").unwrap();
+    assert!(
+        report.rows.iter().any(|r| r.contains("wireframe")),
+        "{:?}",
+        report.rows
+    );
+}
+
+/// Every import is timed (M2-b1): the window's own import records its read
+/// and add phases, and without a renderer it settles as not drawn.
+#[test]
+fn an_import_in_the_window_is_timed_for_perf_report() {
+    let dir = scratch("perf-import");
+    let file = dir.join("small_torus.glb");
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    // GIVEN a small generated torus (n = 24: 1152 triangles, 576 vertices).
+    let model = openstation_app::api::Call::new("perf.model")
+        .with("file", file.display().to_string())
+        .with("triangles", "1000");
+    h.call(&model).unwrap();
+    // WHEN it is opened in the window as File > Import does.
+    h.call(&openstation_app::api::Call::new("open").with("path", file.display().to_string()))
+        .unwrap();
+    assert!(visible(&h, "small_torus"));
+    // THEN the next frame settles the load: read and add timed, no draw
+    // phase and no total without a renderer.
+    h.frames(1);
+    let load = h.app.automation.perf.last_import.clone().expect("timed");
+    assert_eq!(load.what, "small_torus.glb");
+    assert_eq!((load.triangles, load.vertices), (1152, 576));
+    let phases: Vec<&str> = load.phases.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(phases, ["read", "add"]);
+    assert_eq!(load.total_s, None);
+    let report = h.run("perf.report").unwrap();
+    let row = report
+        .rows
+        .iter()
+        .find(|r| r.starts_with("last import: small_torus.glb: not drawn (no renderer) (read "))
+        .unwrap_or_else(|| panic!("{:?}", report.rows));
+    assert!(row.contains(", add "), "{row}");
+    assert!(row.ends_with("; 1152 triangles, 576 vertices"), "{row}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn display_mode_change_reaches_the_frame() {
     let mut h = Headless::new(Startup::default());

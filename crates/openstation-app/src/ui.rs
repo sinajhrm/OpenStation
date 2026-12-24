@@ -50,6 +50,7 @@ mod navigation;
 mod objmenu;
 mod optimizer;
 mod pastewin;
+mod perfrun;
 mod process;
 mod programming;
 mod reachview;
@@ -171,6 +172,11 @@ pub enum SmokeMode {
     /// memory, and there is no autosave, no system clipboard and no local
     /// API; the app never asks to close and takes no screenshot.
     Headless,
+    /// The perf check (`--perf-check`, [`Startup::perf_check`]): like the
+    /// other verification runs, but the import goes through the background
+    /// task as the user's does; writes the generated torus, imports it,
+    /// orbits it in every display mode with vsync off, then closes.
+    PerfCheck,
 }
 
 /// Screenshot request progress for [`SmokeMode::Shot`].
@@ -394,6 +400,21 @@ pub struct OpenStationApp {
     mcp_forced: bool,
     /// The configuration fields for several backup targets (for which).
     multi_conf: Option<(Vec<usize>, [i64; 4])>,
+    /// Where the renderer stamps the last frame that uploaded a mesh
+    /// (`None` without a renderer).
+    resident: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// An import timed until the renderer holds it (`perf.report`).
+    pending_load: Option<perfrun::PendingLoad>,
+    /// A perf orbit in progress (`perf.orbit`).
+    perf_run: Option<perfrun::PerfRun>,
+    /// `--perf-check` in progress.
+    perf_check: Option<perfrun::PerfCheck>,
+    /// The 3D view draws no part (the perf orbit's empty-scene floor).
+    perf_blank: bool,
+    /// The scripted pointer is the perf orbit's (dropped when it is done).
+    perf_pointer: bool,
+    /// The last frame's `ui()` time, ms.
+    last_ui_ms: f32,
 }
 
 /// How the app starts: the command-line flags (`main.rs` documents them).
@@ -463,6 +484,9 @@ pub struct Startup {
     pub mcp: bool,
     /// Preferences opened at AI applications (`--preferences-ai`).
     pub preferences_ai: bool,
+    /// What `--perf-check` runs (with [`SmokeMode::PerfCheck`]; the
+    /// default model when `None`).
+    pub perf_check: Option<crate::perf::CheckSpec>,
 }
 
 /// The `--tab` values: the backup panel's tabs.
@@ -509,6 +533,7 @@ impl OpenStationApp {
             api,
             mcp,
             preferences_ai,
+            perf_check,
         } = startup;
         // Verification runs keep their preferences in memory: they must
         // not change the user's.
@@ -532,16 +557,15 @@ impl OpenStationApp {
             (SmokeMode::Off, Some(store)) => crate::process::ProcessLibrary::load(store),
             _ => crate::process::ProcessLibrary::in_memory(),
         };
-        let renderer_ok = match cc.wgpu_render_state.as_ref() {
-            Some(rs) => {
-                // Sample count 1 matches `NativeOptions::multisampling = 0`
-                // in main.rs; both must change together.
-                let renderer = SceneRenderer::new(&rs.device, rs.target_format, 1);
-                rs.renderer.write().callback_resources.insert(renderer);
-                true
-            }
-            None => false,
-        };
+        let resident = cc.wgpu_render_state.as_ref().map(|rs| {
+            // Sample count 1 matches `NativeOptions::multisampling = 0`
+            // in main.rs; both must change together.
+            let renderer = SceneRenderer::new(&rs.device, rs.target_format, 1);
+            let resident = renderer.resident_frame();
+            rs.renderer.write().callback_resources.insert(renderer);
+            resident
+        });
+        let renderer_ok = resident.is_some();
         let mut state = AppState::demo();
         state.station.global_mode = demo_mode;
         let mut automation = AppAutomation::new(state);
@@ -649,7 +673,17 @@ impl OpenStationApp {
             assist: assistant::AssistUi::default(),
             mcp_forced: mcp,
             multi_conf: None,
+            resident,
+            pending_load: None,
+            perf_run: None,
+            perf_check: None,
+            perf_blank: false,
+            perf_pointer: false,
+            last_ui_ms: 0.0,
         };
+        if app.smoke == SmokeMode::PerfCheck {
+            app.perf_check = Some(perfrun::PerfCheck::new(perf_check.unwrap_or_default()));
+        }
         if app.smoke == SmokeMode::Off
             && let Some(dir) = crate::recovery::default_dir()
         {
@@ -1665,92 +1699,13 @@ impl OpenStationApp {
             self.select_at(pixel, vp, false);
         }
         response.context_menu(|ui| self.viewport_menu(ui));
-        // The scripted right-click (`--demo-menu context`) aims at the
-        // selected part.
-        let subject = match self.focus {
-            Focus::Object(id) => self
-                .automation
-                .state
-                .station
-                .world_bounds(id)
-                .and_then(|b| {
-                    let c = (b.min.as_dvec3() + b.max.as_dvec3()) * 0.5;
-                    self.automation.state.camera.project(c, vp)
-                })
-                .map(|p| rect.min + egui::vec2(p.x as f32, p.y as f32)),
-            _ => None,
+        // The perf orbit's empty-scene floor measures presenting and pacing,
+        // not the scene's per-frame vertex scans: those wait for the modes.
+        if !self.perf_blank {
+            self.viewport_marks(rect, vp);
+            let _t = crate::perf::span("vp.scene_radius");
+            self.state().update_scene_radius();
         }
-        .unwrap_or_else(|| rect.center());
-        self.marks.insert(
-            context::MARK_SUBJECT,
-            egui::Rect::from_center_size(subject, egui::Vec2::splat(2.0)),
-        );
-        // And the scripted hover (`--demo-menu hover`) at the first part or
-        // fixture that is not selected.
-        let state = &self.automation.state;
-        let other = state
-            .station
-            .objects()
-            .iter()
-            .filter(|o| {
-                o.display.visible
-                    && matches!(o.kind, ObjectKind::Part | ObjectKind::Fixture)
-                    && self.focus != Focus::Object(o.id)
-            })
-            .find_map(|o| {
-                let b = state.station.world_bounds(o.id)?;
-                let c = (b.min.as_dvec3() + b.max.as_dvec3()) * 0.5;
-                state.camera.project(c, vp)
-            })
-            .map_or_else(
-                || rect.center(),
-                |p| rect.min + egui::vec2(p.x as f32, p.y as f32),
-            );
-        self.marks.insert(
-            context::MARK_OTHER,
-            egui::Rect::from_center_size(other, egui::Vec2::splat(2.0)),
-        );
-        // The scripted snap hovers (`--demo-menu snap|snaprim`): on the
-        // selected part's top face near a corner, and just outside its
-        // largest top hole rim.
-        if let Focus::Object(id) = self.focus {
-            let state = &self.automation.state;
-            let at = |p: DVec3| {
-                state.camera.project(p, vp).map(|s| {
-                    egui::Rect::from_center_size(
-                        rect.min + egui::vec2(s.x as f32, s.y as f32),
-                        egui::Vec2::splat(2.0),
-                    )
-                })
-            };
-            if let Some((lo, hi)) = state.exact_world_bounds(id)
-                && let Some(r) = at(DVec3::new(
-                    hi.x - 0.04 * (hi.x - lo.x),
-                    hi.y - 0.06 * (hi.y - lo.y),
-                    hi.z,
-                ))
-            {
-                self.marks.insert(context::MARK_NEAR_CORNER, r);
-            }
-            let rim = state
-                .station
-                .world_circles()
-                .into_iter()
-                .filter(|(o, c)| *o == id && c.axis.z.abs() > 0.99)
-                .map(|(_, c)| c)
-                .max_by(|a, b| {
-                    (a.radius, a.centre.z)
-                        .partial_cmp(&(b.radius, b.centre.z))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-            if let Some(c) = rim
-                && let Some(r) = at(c.centre + DVec3::new(0.7, -0.7, 0.0) * (c.radius + 4.0))
-            {
-                self.marks.insert(context::MARK_NEAR_RIM, r);
-            }
-        }
-
-        self.state().update_scene_radius();
         if !self.renderer_ok {
             ui.painter().text(
                 rect.center(),
@@ -1810,6 +1765,100 @@ impl OpenStationApp {
         }
         self.snap_bar(ui, rect);
         self.selection_bar(ui, rect);
+    }
+
+    /// The scripted pointer's marks in the 3D view (`rect`; `vp` its size),
+    /// timed (the perf check's question A-P8: what makes slow frames slow).
+    fn viewport_marks(&mut self, rect: egui::Rect, vp: DVec2) {
+        let _marks_t = crate::perf::span("vp.marks");
+        // The scripted right-click (`--demo-menu context`) aims at the
+        // selected part.
+        let subject = match self.focus {
+            Focus::Object(id) => self
+                .automation
+                .state
+                .station
+                .world_bounds(id)
+                .and_then(|b| {
+                    let c = (b.min.as_dvec3() + b.max.as_dvec3()) * 0.5;
+                    self.automation.state.camera.project(c, vp)
+                })
+                .map(|p| rect.min + egui::vec2(p.x as f32, p.y as f32)),
+            _ => None,
+        }
+        .unwrap_or_else(|| rect.center());
+        self.marks.insert(
+            context::MARK_SUBJECT,
+            egui::Rect::from_center_size(subject, egui::Vec2::splat(2.0)),
+        );
+        // And the scripted hover (`--demo-menu hover`) at the first part or
+        // fixture that is not selected.
+        let state = &self.automation.state;
+        let other = state
+            .station
+            .objects()
+            .iter()
+            .filter(|o| {
+                o.display.visible
+                    && matches!(o.kind, ObjectKind::Part | ObjectKind::Fixture)
+                    && self.focus != Focus::Object(o.id)
+            })
+            .find_map(|o| {
+                let b = state.station.world_bounds(o.id)?;
+                let c = (b.min.as_dvec3() + b.max.as_dvec3()) * 0.5;
+                state.camera.project(c, vp)
+            })
+            .map_or_else(
+                || rect.center(),
+                |p| rect.min + egui::vec2(p.x as f32, p.y as f32),
+            );
+        self.marks.insert(
+            context::MARK_OTHER,
+            egui::Rect::from_center_size(other, egui::Vec2::splat(2.0)),
+        );
+        // The scripted snap hovers (`--demo-menu snap|snaprim`): on the
+        // selected part's top face near a corner, and just outside its
+        // largest top hole rim.
+        if let Focus::Object(id) = self.focus {
+            let state = &self.automation.state;
+            let at = |p: DVec3| {
+                state.camera.project(p, vp).map(|s| {
+                    egui::Rect::from_center_size(
+                        rect.min + egui::vec2(s.x as f32, s.y as f32),
+                        egui::Vec2::splat(2.0),
+                    )
+                })
+            };
+            let exact = {
+                let _t = crate::perf::span("vp.exact_bounds");
+                state.exact_world_bounds(id)
+            };
+            if let Some((lo, hi)) = exact
+                && let Some(r) = at(DVec3::new(
+                    hi.x - 0.04 * (hi.x - lo.x),
+                    hi.y - 0.06 * (hi.y - lo.y),
+                    hi.z,
+                ))
+            {
+                self.marks.insert(context::MARK_NEAR_CORNER, r);
+            }
+            let rim = state
+                .station
+                .world_circles()
+                .into_iter()
+                .filter(|(o, c)| *o == id && c.axis.z.abs() > 0.99)
+                .map(|(_, c)| c)
+                .max_by(|a, b| {
+                    (a.radius, a.centre.z)
+                        .partial_cmp(&(b.radius, b.centre.z))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let Some(c) = rim
+                && let Some(r) = at(c.centre + DVec3::new(0.7, -0.7, 0.0) * (c.radius + 4.0))
+            {
+                self.marks.insert(context::MARK_NEAR_RIM, r);
+            }
+        }
     }
 
     /// Select what is under a viewport pixel, respecting `selection_filter`.
@@ -2246,6 +2295,11 @@ impl OpenStationApp {
             }
         }
         self.sent_meshes = self.sent_meshes.max(mesh_count);
+        // The perf orbit's empty-scene floor: no part drawn (meshes are
+        // still handed over, lines still drawn).
+        if self.perf_blank {
+            items.clear();
+        }
 
         let mut frame = SceneFrame {
             globals,
@@ -2253,6 +2307,7 @@ impl OpenStationApp {
             lines,
             new_meshes,
             reset_meshes,
+            frame_no: self.frames,
         };
         frame.sort();
         frame
@@ -2263,8 +2318,9 @@ impl OpenStationApp {
     fn drive_smoke(&mut self, ctx: &egui::Context) {
         self.frames = self.frames.saturating_add(1);
         match &self.smoke {
-            // The test owns the frames: nothing to close or capture.
-            SmokeMode::Off | SmokeMode::Headless => {}
+            // The test owns the frames: nothing to close or capture. The
+            // perf check closes itself (`perfrun`).
+            SmokeMode::Off | SmokeMode::Headless | SmokeMode::PerfCheck => {}
             SmokeMode::Smoke => {
                 if self.frames >= 2 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2346,9 +2402,12 @@ impl OpenStationApp {
     /// failed at once (the status bar says why); a read started in the
     /// background is true and reports when it is done.
     fn import_file(&mut self, path: &std::path::Path) -> bool {
+        // Timed from here until the part is drawn (`perf.report`).
+        let started = std::time::Instant::now();
         // Read in the background (a large STEP or SAT takes a while);
-        // verification runs read it at once.
-        if self.smoke == SmokeMode::Off {
+        // verification runs read it at once, but the perf check reads as
+        // the user's import does.
+        if matches!(self.smoke, SmokeMode::Off | SmokeMode::PerfCheck) {
             let p = path.to_path_buf();
             let name = path.file_name().map_or_else(
                 || path.display().to_string(),
@@ -2360,8 +2419,14 @@ impl OpenStationApp {
                 move |progress| {
                     progress.set_phase(tr(Text::TaskImportingPhase));
                     let read = crate::state::read_part(&p);
+                    let read_s = started.elapsed().as_secs_f64();
                     Box::new(move |app: &mut OpenStationApp| {
+                        let adding = std::time::Instant::now();
                         let result = read.and_then(|r| app.state().add_read_part(&p, r));
+                        if let Ok(part) = &result {
+                            let add_s = adding.elapsed().as_secs_f64();
+                            app.note_import(&p, started, read_s, add_s, part);
+                        }
                         let ok = result.is_ok();
                         app.report_import(&p.display().to_string(), result);
                         if ok {
@@ -2372,7 +2437,14 @@ impl OpenStationApp {
             );
             return true;
         }
-        let result = self.state().import_path(path);
+        let read = crate::state::read_part(path);
+        let read_s = started.elapsed().as_secs_f64();
+        let adding = std::time::Instant::now();
+        let result = read.and_then(|r| self.state().add_read_part(path, r));
+        if let Ok(part) = &result {
+            let add_s = adding.elapsed().as_secs_f64();
+            self.note_import(path, started, read_s, add_s, part);
+        }
         let ok = result.is_ok();
         self.report_import(&path.display().to_string(), result);
         if ok {
@@ -2594,8 +2666,11 @@ impl eframe::App for OpenStationApp {
         self.demo_pointer_events(raw_input);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // First: the perf check's clock (a load drawn by now, the orbit's
+        // frame interval), before this frame does any work.
+        self.perf_tick(&ctx, frame);
         // Filled again as the panels lay themselves out.
         self.marks.clear();
         self.tree_rows_prev = std::mem::take(&mut self.tree_rows);
@@ -2695,6 +2770,8 @@ impl eframe::App for OpenStationApp {
         }
 
         self.drive_smoke(&ctx);
-        crate::perf::frame_end(self.frames, frame_start.elapsed());
+        let took = frame_start.elapsed();
+        self.last_ui_ms = took.as_secs_f32() * 1000.0;
+        crate::perf::frame_end(self.frames, took);
     }
 }

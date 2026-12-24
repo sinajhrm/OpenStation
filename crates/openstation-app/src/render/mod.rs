@@ -122,6 +122,17 @@ pub struct SceneFrame {
     /// Drop every resident mesh first (set when a new station replaced
     /// the old one, so stale indices cannot show old geometry).
     pub reset_meshes: bool,
+    /// The window's frame number this frame was built in: the renderer
+    /// stamps it when it uploads a mesh ([`SceneRenderer::resident_frame`]).
+    pub frame_no: u64,
+}
+
+/// What the renderer stores in [`SceneRenderer::resident_frame`] after it
+/// uploaded a mesh of the frame built in window frame `frame_no`: one more,
+/// so 0 stays "nothing uploaded yet".
+#[must_use]
+pub fn resident_stamp(frame_no: u64) -> u64 {
+    frame_no.saturating_add(1)
 }
 
 impl SceneFrame {
@@ -166,6 +177,8 @@ pub struct SceneRenderer {
     line_capacity: u64,
     line_count: u32,
     meshes: Vec<Option<MeshGpu>>,
+    /// `frame_no + 1` of the last frame that uploaded a mesh (0: none yet).
+    resident: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn object_bind_group(
@@ -459,7 +472,16 @@ impl SceneRenderer {
             line_capacity,
             line_count: 0,
             meshes: Vec::new(),
+            resident: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Where the renderer stamps the last frame that uploaded a mesh, as
+    /// `frame_no + 1` (0 until one did). The window reads it to know when a
+    /// new part is held by the GPU (the perf check's load time).
+    #[must_use]
+    pub fn resident_frame(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.resident)
     }
 
     /// True when mesh index `id` is resident.
@@ -468,10 +490,10 @@ impl SceneRenderer {
         self.meshes.get(id).is_some_and(Option::is_some)
     }
 
-    /// Upload a mesh (idempotent per index).
-    pub fn upload_mesh(&mut self, device: &wgpu::Device, id: usize, buffers: &MeshBuffers) {
+    /// Upload a mesh (idempotent per index). True when it was uploaded now.
+    pub fn upload_mesh(&mut self, device: &wgpu::Device, id: usize, buffers: &MeshBuffers) -> bool {
         if self.has_mesh(id) {
-            return;
+            return false;
         }
         if self.meshes.len() <= id {
             self.meshes.resize_with(id + 1, || None);
@@ -507,15 +529,24 @@ impl SceneRenderer {
                 edge_count,
                 vertex_count: buffers.positions.len() as u32,
             });
+            return true;
         }
+        false
     }
 
     fn upload_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &SceneFrame) {
         if frame.reset_meshes {
             self.meshes.clear();
         }
+        let mut uploaded = false;
         for (id, buffers) in &frame.new_meshes {
-            self.upload_mesh(device, *id, buffers);
+            uploaded |= self.upload_mesh(device, *id, buffers);
+        }
+        if uploaded {
+            self.resident.store(
+                resident_stamp(frame.frame_no),
+                std::sync::atomic::Ordering::Release,
+            );
         }
 
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&frame.globals));

@@ -309,6 +309,15 @@ impl OpenStationApp {
         self.console.queue.clear();
     }
 
+    /// What a window run found (the perf orbit): a sentence and its rows in
+    /// the Command line, as a command's outcome shows.
+    pub(super) fn console_report(&mut self, said: &str, rows: &[String]) {
+        self.console.push(Line::Said(said.to_owned()));
+        for row in rows {
+            self.console.push(Line::Row(row.clone()));
+        }
+    }
+
     /// `run path=file.oscmd`: every command of a script, stopping at the
     /// first that fails.
     fn run_script_file(&mut self, call: &Call) {

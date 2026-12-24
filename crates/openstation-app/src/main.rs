@@ -67,7 +67,14 @@
 //!   a client's commands (at most 30 s);
 //! - `--perf-log <file>` times every frame's parts and writes the slow
 //!   frames (and long edits) to the file; with `--smoke-shot` the window
-//!   runs 60 frames first.
+//!   runs 60 frames first;
+//! - `--perf-check` writes the generated test torus (`--triangles N`,
+//!   default 1000000; `--unindexed` for three vertices per triangle) to the
+//!   temporary folder, imports it as File ▸ Import does, turns the 3D view
+//!   in every display mode with vsync off, prints the load time and the
+//!   frame intervals per mode with the adapter, writes them as JSON to
+//!   `--perf-out <file>` when given, and exits 0 when every figure is
+//!   within its budget, else 1 (the launcher's `perf`).
 
 use eframe::egui;
 use openstation_app::ui::{OpenStationApp, SmokeMode, Startup, TAB_FLAGS, TOOL_FLAGS};
@@ -200,7 +207,43 @@ fn main() -> eframe::Result {
             }
         }
     }
-    let is_smoke = smoke != SmokeMode::Off;
+    // The perf check: a verification run of its own (the launcher's `perf`).
+    let perf_check = if args.iter().any(|a| a == "--perf-check") {
+        smoke = SmokeMode::PerfCheck;
+        use openstation_app::perf::{TRIANGLES_MAX, TRIANGLES_MIN};
+        let triangles = match args.iter().position(|a| a == "--triangles") {
+            None => 1_000_000,
+            Some(i) => match args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                Some(t) if (TRIANGLES_MIN..=TRIANGLES_MAX).contains(&t) => t,
+                _ => {
+                    eprintln!(
+                        "--triangles needs a whole number from {TRIANGLES_MIN} to \
+                         {TRIANGLES_MAX}, e.g. --triangles 1000000"
+                    );
+                    std::process::exit(2);
+                }
+            },
+        };
+        let out = match args.iter().position(|a| a == "--perf-out") {
+            None => None,
+            Some(i) => match args.get(i + 1) {
+                Some(p) if !p.starts_with("--") => Some(std::path::PathBuf::from(p)),
+                _ => {
+                    eprintln!("--perf-out needs a file path, e.g. --perf-out perf.json");
+                    std::process::exit(2);
+                }
+            },
+        };
+        Some(openstation_app::perf::CheckSpec {
+            triangles,
+            indexed: !args.iter().any(|a| a == "--unindexed"),
+            out,
+        })
+    } else {
+        None
+    };
+    let is_smoke = matches!(smoke, SmokeMode::Smoke | SmokeMode::Shot(_));
+    let is_perf_check = perf_check.is_some();
     // Dev/verification flag: preset the global display override so smoke
     // screenshots can exercise each draw path.
     let mut demo_mode = None;
@@ -409,6 +452,7 @@ fn main() -> eframe::Result {
         api,
         // MCP on for this run (verification), the preference unchanged.
         mcp: args.iter().any(|a| a == "--mcp-window"),
+        perf_check,
     };
     eframe::run_native(
         "OpenStation",
@@ -417,6 +461,20 @@ fn main() -> eframe::Result {
     )?;
     if is_smoke {
         println!("{SMOKE_OK}");
+    }
+    if is_perf_check {
+        match openstation_app::perf::take_check_outcome() {
+            Some(outcome) => {
+                for line in &outcome.lines {
+                    println!("{line}");
+                }
+                std::process::exit(if outcome.passed { 0 } else { 1 });
+            }
+            None => {
+                eprintln!("perf: FAIL - the window closed before the check finished");
+                std::process::exit(1);
+            }
+        }
     }
     Ok(())
 }

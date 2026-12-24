@@ -61,6 +61,12 @@ pub struct AppAutomation {
     /// the `recent.*` commands read. In memory unless the window, run
     /// normally, loads the user's list into it.
     pub recent: crate::recent::RecentFiles,
+    /// A run of the window `perf.orbit` asked for; the window takes it at
+    /// the start of its next frame. Nothing takes it without a window.
+    pub perf_request: Option<crate::perf::PerfRequest>,
+    /// What this run of OpenStation measured (`perf.report`): the last
+    /// import, station load, pick and orbit.
+    pub perf: crate::perf::PerfResults,
 }
 
 impl AppAutomation {
@@ -75,6 +81,8 @@ impl AppAutomation {
             templates: Vec::new(),
             previews: Vec::new(),
             recent: crate::recent::RecentFiles::in_memory(),
+            perf_request: None,
+            perf: crate::perf::PerfResults::default(),
         }
     }
 
@@ -93,7 +101,9 @@ impl AppAutomation {
     ///   must find the change it applies;
     /// - `last_sim`: none: a trial is not a run of the program;
     /// - `recent`: an empty list in memory, so nothing tried on a copy
-    ///   reads or writes the user's Open recent.
+    ///   reads or writes the user's Open recent;
+    /// - `perf_request`, `perf`: none and empty: a trial never turns the
+    ///   window, and has measured nothing.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -103,6 +113,8 @@ impl AppAutomation {
             templates: self.templates.clone(),
             previews: self.previews.clone(),
             recent: crate::recent::RecentFiles::in_memory(),
+            perf_request: None,
+            perf: crate::perf::PerfResults::default(),
         }
     }
 }
@@ -1448,6 +1460,24 @@ mod tests {
         assert_eq!(app.state.journal.undo_len(), undo_before);
         assert_eq!((app.templates.len(), app.previews.len()), (1, 1));
         assert!(app.clip.is_some() && app.last_sim.is_some());
+    }
+
+    #[test]
+    fn trial_copy_never_turns_the_window_and_has_measured_nothing() {
+        let mut app = AppAutomation::new(AppState::demo());
+        app.perf_request = Some(crate::perf::PerfRequest::Orbit {
+            seconds: 3.0,
+            modes: vec!["shaded".to_owned()],
+            out: None,
+        });
+        app.perf.last_pick = Some(crate::perf::PickTime {
+            ms: 1.0,
+            what: "hover",
+        });
+        let copy = app.trial_copy();
+        assert!(copy.perf_request.is_none());
+        assert_eq!(copy.perf, crate::perf::PerfResults::default());
+        assert!(app.perf_request.is_some() && app.perf.last_pick.is_some());
     }
 
     #[test]

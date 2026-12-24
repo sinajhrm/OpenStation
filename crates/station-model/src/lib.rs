@@ -24,11 +24,14 @@
 //! (link lengths, axis ranges and speeds, home position, each with its
 //! source) that `kine` builds its models from, and the approximate link
 //! shapes generated from a description (not the maker's CAD): convex pieces
-//! per link and their merge into one mesh per link.
+//! per link and their merge into one mesh per link. [`gltf_sample`]: a
+//! generated torus as a binary glTF of any size, the test model of the
+//! performance check.
 
 pub mod bvh;
 pub mod curves;
 pub mod export;
+pub mod gltf_sample;
 pub mod import;
 pub mod mesh;
 pub mod robots;

@@ -1304,6 +1304,65 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Edit,
         run: super::measuring::scale,
     },
+    // ---- The perf check (M2-b1): `super::perfcmds`
+    Spec {
+        name: "perf.model",
+        summary: "Write the generated test torus (a .glb of about the triangles asked for)",
+        params: &[
+            req("file", Kind::File, "the .glb to write"),
+            opt(
+                "triangles",
+                Kind::Integer,
+                "at least this many triangles, 8 to 20000000 (default 1000000)",
+            ),
+            opt(
+                "indexed",
+                Kind::Bool,
+                "shared vertices (true, default) or three vertices per triangle (false)",
+            ),
+        ],
+        edits: false,
+        // It writes the file the caller names.
+        kind: CmdKind::File,
+        run: super::perfcmds::model,
+    },
+    Spec {
+        name: "perf.orbit",
+        summary: "Turn the 3D view in each display mode with vsync off and time every frame \
+                  (window only; Esc stops it)",
+        params: &[
+            opt(
+                "seconds",
+                Kind::Number,
+                "seconds counted per mode, 0.1 to 60 (default 3)",
+            ),
+            opt(
+                "modes",
+                Kind::Text,
+                "a comma list of shaded, shaded_edges, wireframe, points, bounding_box \
+                 (default: all)",
+            ),
+            opt(
+                "out",
+                Kind::File,
+                "also write the figures as JSON to this file",
+            ),
+        ],
+        edits: false,
+        // It turns the user's view and switches vsync for a while: never a
+        // plain read.
+        kind: CmdKind::Setting,
+        run: super::perfcmds::orbit,
+    },
+    Spec {
+        name: "perf.report",
+        summary: "List what this run measured: the last import's load time, the last pick, \
+                  the last orbit",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::perfcmds::report,
+    },
     // ---- Describing the station (M8: what an AI client reads first)
     Spec {
         name: "overview",

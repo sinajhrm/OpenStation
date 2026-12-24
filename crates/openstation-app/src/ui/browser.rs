@@ -388,6 +388,9 @@ impl OpenStationApp {
             self.ask_rename(vec![name.clone()]);
             return;
         }
+        // The perf orbit's empty-scene floor leaves out the size row's scan
+        // of every vertex (`ui::perfrun`).
+        let blank = self.perf_blank;
         let state = &mut self.automation.state;
         if !placeable {
             ui.label(
@@ -466,7 +469,8 @@ impl OpenStationApp {
                 }
                 // Size and scale (geometry only).
                 if let Some(mesh_id) = mesh {
-                    if let Some(b) = state.station.mesh(mesh_id).and_then(|m| m.bounds()) {
+                    if !blank && let Some(b) = state.station.mesh(mesh_id).and_then(|m| m.bounds())
+                    {
                         let s = b.size();
                         ui.label(egui::RichText::new(te(E::SectionSize)).small().weak());
                         let circles = state.station.circles(mesh_id).len();

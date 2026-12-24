@@ -1277,3 +1277,167 @@ fn motion_singularities_rejects_a_negative_limit() {
     let said = fails(&mut app, "motion.singularities speed=3");
     assert!(said.contains("has no argument speed="), "{said}");
 }
+
+// ---- The perf check (M2-b1, SC-M2-20's structural half) -------------------
+
+#[test]
+fn perf_model_writes_a_loadable_glb() {
+    let dir = scratch("perf-model");
+    let mut app = AppAutomation::new(AppState::demo());
+    for (indexed, name, in_file) in [(true, "torus", 10_000), (false, "torus_soup", 60_000)] {
+        let path = dir.join(format!("{name}.glb"));
+        // GIVEN perf.model writes a 20 000-triangle torus (n = 100).
+        let out = run(
+            &mut app,
+            &format!(
+                "perf.model file=\"{}\" triangles=20000 indexed={indexed}",
+                path.display()
+            ),
+        );
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            out.rows,
+            [
+                "n: 100 (quads around each way)".to_owned(),
+                "triangles: 20000".to_owned(),
+                format!("vertices: 10000 distinct, {in_file} in the file"),
+                format!("bytes: {bytes}"),
+            ]
+        );
+        // WHEN it is imported as File > Import imports it.
+        let said = run(&mut app, &format!("import path=\"{}\"", path.display())).message;
+        // THEN it has 2n² triangles, and its world bounds are the torus's:
+        // ±(R + r) = ±500 mm in X and Y, ±r = ±100 mm in Z (glTF metres and
+        // +Y up turned into millimetres and +Z up).
+        assert!(said.contains("(20000 triangles"), "{said}");
+        let s = &app.state;
+        let id = s.object_by_name(name).unwrap();
+        let b = s.station.world_bounds(id).unwrap();
+        for (got, want) in [
+            (b.min.x, -500.0),
+            (b.max.x, 500.0),
+            (b.min.y, -500.0),
+            (b.max.y, 500.0),
+            (b.min.z, -100.0),
+            (b.max.z, 100.0),
+        ] {
+            assert!((got - want).abs() <= 1e-3, "{name}: {b:?}");
+        }
+    }
+    // A count outside the range is refused and nothing is written.
+    let none = dir.join("none.glb");
+    let said = fails(
+        &mut app,
+        &format!("perf.model file=\"{}\" triangles=7", none.display()),
+    );
+    assert_eq!(said, "triangles=7 is outside 8..=20000000");
+    assert!(!none.exists());
+    // A folder that is not there is named.
+    let nowhere = dir.join("missing").join("x.glb");
+    let said = fails(
+        &mut app,
+        &format!("perf.model file=\"{}\" triangles=8", nowhere.display()),
+    );
+    assert!(said.starts_with("cannot write "), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn perf_orbit_refuses_without_a_window() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    use openstation_app::perf::{ORBIT_MODES, PerfRequest};
+    let mut app = AppAutomation::new(AppState::demo());
+    // Without a window (a script, the local API, MCP headless): refused.
+    assert_eq!(fails(&mut app, "perf.orbit"), tw(W::PerfOrbitNeedsWindow));
+    assert!(app.perf_request.is_none());
+    // With the window's settings it asks the window for the run.
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    let mut window = |app: &mut AppAutomation, line: &str| {
+        let mut ctx = Ctx {
+            app,
+            settings: Some(&mut settings),
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap())
+    };
+    window(&mut app, "perf.orbit").unwrap();
+    assert_eq!(
+        app.perf_request.take(),
+        Some(PerfRequest::Orbit {
+            seconds: 3.0,
+            modes: ORBIT_MODES.iter().map(|m| (*m).to_owned()).collect(),
+            out: None,
+        })
+    );
+    window(
+        &mut app,
+        "perf.orbit seconds=1.5 modes=points,shaded out=o.json",
+    )
+    .unwrap();
+    assert_eq!(
+        app.perf_request.take(),
+        Some(PerfRequest::Orbit {
+            seconds: 1.5,
+            modes: vec!["points".to_owned(), "shaded".to_owned()],
+            out: Some(PathBuf::from("o.json")),
+        })
+    );
+    // Bad values are refused and nothing is asked.
+    for (line, said) in [
+        ("perf.orbit seconds=0", "seconds=0 is outside 0.1..=60"),
+        ("perf.orbit modes=flat", "modes: flat is not one of"),
+    ] {
+        let e = window(&mut app, line).unwrap_err();
+        assert!(e.message.starts_with(said), "{line}: {}", e.message);
+        assert!(app.perf_request.is_none());
+    }
+}
+
+#[test]
+fn perf_report_says_nothing_measured_yet() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let mut app = AppAutomation::new(AppState::demo());
+    let out = run(&mut app, "perf.report");
+    assert_eq!(out.message, tw(W::PerfNothingYet));
+    assert!(out.rows.is_empty());
+    // What was measured is listed.
+    app.perf.last_pick = Some(openstation_app::perf::PickTime {
+        ms: 1.5,
+        what: "hover",
+    });
+    app.perf.last_import = Some(openstation_app::perf::LoadResult {
+        what: "torus.glb".to_owned(),
+        triangles: 20_000,
+        vertices: 10_000,
+        phases: vec![("read".to_owned(), 0.25), ("add".to_owned(), 0.5)],
+        total_s: None,
+    });
+    let out = run(&mut app, "perf.report");
+    assert_eq!(out.message, tw(W::PerfReportTitle));
+    assert_eq!(
+        out.rows,
+        [
+            "last import: torus.glb: not drawn (no renderer) (read 0.250, add 0.500); 20000 \
+             triangles, 10000 vertices",
+            "last pick (hover): 1.50 ms",
+        ]
+    );
+}
+
+#[test]
+fn perf_commands_have_their_kinds() {
+    use openstation_app::agent::{always_asks, is_reading};
+    use openstation_app::api::CmdKind;
+    let spec = |n: &str| api::find(n).unwrap();
+    // perf.model writes a file the caller names: asked in every mode.
+    assert_eq!(spec("perf.model").kind, CmdKind::File);
+    assert!(always_asks(spec("perf.model")));
+    // perf.orbit turns the user's view with vsync off: never a plain read.
+    assert_eq!(spec("perf.orbit").kind, CmdKind::Setting);
+    assert!(!is_reading(spec("perf.orbit")) && !always_asks(spec("perf.orbit")));
+    // perf.report only reports.
+    assert_eq!(spec("perf.report").kind, CmdKind::Read);
+    assert!(is_reading(spec("perf.report")));
+    for n in ["perf.model", "perf.orbit", "perf.report"] {
+        assert!(!spec(n).edits, "{n}");
+    }
+}

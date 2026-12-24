@@ -102,12 +102,13 @@ while [ "$remaining" -gt 0 ]; do
 done
 
 # Starting the app builds it optimized (several times faster at work)
-# unless --debug asks for the quick-to-compile build; build, test, check
-# and smoke stay in the debug profile unless --release is given.
+# unless --debug asks for the quick-to-compile build; perf measures the
+# build users run, so it is optimized too; build, test, check and smoke
+# stay in the debug profile unless --release is given.
 if [ "$DEBUG" = 1 ]; then
   RELEASE=0
 else
-  case $COMMAND in '' | start | run) RELEASE=1 ;; esac
+  case $COMMAND in '' | start | run | perf) RELEASE=1 ;; esac
 fi
 
 PROFILE_DIR=debug
@@ -618,6 +619,44 @@ run_smoke() {
   say "smoke run passed; screenshot: $shot"
 }
 
+# The perf check of the 3D view: the app writes a generated torus of about
+# one million triangles to the temporary folder, imports it, turns the view
+# in every display mode with vsync off, prints the load time and the frame
+# intervals with the graphics adapter, and exits 1 when a figure misses its
+# budget. Run for the indexed and the unindexed model; both always run.
+# Timing needs a real window on a real GPU: this is not a CI step.
+run_perf() {
+  say 'perf: if OpenStation is open from this build folder, close it first.'
+  build_app
+  do_pack auto
+  RUNNER=
+  if [ "$PLATFORM" = linux ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    have xvfb-run || die 'no display found (DISPLAY / WAYLAND_DISPLAY are unset) and xvfb-run is not installed.'
+    warn 'perf: no display, running under xvfb-run: the figures will not say anything about a GPU.'
+    RUNNER='xvfb-run -a'
+  fi
+  failed=0
+  for kind in indexed unindexed; do
+    say "perf: $kind model"
+    if [ "$kind" = unindexed ]; then
+      run_app --perf-check --unindexed ${1+"$@"}
+    else
+      run_app --perf-check ${1+"$@"}
+    fi
+    if [ "$RC" != 0 ]; then
+      warn "perf: the $kind model did not pass (exit code $RC)."
+      failed=$((failed + 1))
+    fi
+  done
+  if [ "$failed" -gt 0 ]; then
+    err "perf: $failed of 2 runs did not pass (see the lines above)."
+    RC=1
+  else
+    say 'perf: both runs passed.'
+    RC=0
+  fi
+}
+
 run_doctor() {
   add_cargo_bin_to_path
   missing=0
@@ -708,14 +747,17 @@ Commands:
                                            without any: --workspace)
   check    the full gate: cargo fmt --check, clippy -D warnings, all tests
   smoke    start the app, save one screenshot, and exit
+  perf     build (optimized), then time loading and turning a generated
+           1M-triangle model, indexed and unindexed (extra arguments go to
+           the app, e.g. -- --triangles 200000); needs a GPU, not run in CI
   doctor   report what is installed; changes nothing
   pack     put everything into dist/OpenStation-transfer.tar.gz for another computer
            (also done after every successful build of the app)
   help     this text
 
 Options:
-  --release    optimized build for build/test/smoke (starting the app is optimized already)
-  --debug      start the app from the quick-to-compile, slow-to-run debug build
+  --release    optimized build for build/test/smoke (starting the app and perf are optimized already)
+  --debug      start the app (or perf) from the quick-to-compile, slow-to-run debug build
   --offline-sources  with pack: add every Rust library (about 470 MB) so the archive
                builds without internet
   --yes, -y    answer yes to install questions
@@ -732,6 +774,7 @@ Examples:
   ./openstation.sh
   ./openstation.sh run -- --demo-sim 0.75
   ./openstation.sh test -p kine
+  ./openstation.sh perf
   ./openstation.sh setup --dry-run
 EOF
 }
@@ -744,7 +787,7 @@ if [ "$HELP" = 1 ] || [ "$COMMAND" = help ]; then
 fi
 
 case $COMMAND in
-  '' | start | setup | run | build | test | check | smoke | doctor | pack) ;;
+  '' | start | setup | run | build | test | check | smoke | perf | doctor | pack) ;;
   *)
     err "unknown command '$COMMAND'. Run: ./openstation.sh help"
     exit 2
@@ -784,6 +827,10 @@ case $COMMAND in
   smoke)
     ensure_ready
     run_smoke ${1+"$@"}
+    ;;
+  perf)
+    ensure_ready
+    run_perf ${1+"$@"}
     ;;
   *)
     ensure_ready

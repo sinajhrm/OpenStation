@@ -3059,6 +3059,17 @@ work_texts! {
     AssistMetaAnswered => "answered",
     AssistMetaRefused => "declined",
     AssistMetaFailed => "failed",
+    // The perf check (perf.orbit, perf.report, --perf-check; M2-b1).
+    PerfOrbitNeedsWindow => "perf.orbit needs the window: open OpenStation and type it in the Command line (it turns the 3D view for a few seconds in each display mode).",
+    PerfOrbitAsked => "Perf orbit asked for: {}, {} s each, vsync off while it runs; Esc stops it.",
+    PerfNothingYet => "Nothing measured yet: import a part, or run perf.orbit in the window.",
+    PerfReportTitle => "What this run of OpenStation measured:",
+    PerfOrbitBusy => "A perf orbit is already running (Esc stops it).",
+    PerfOrbitRunning => "Perf orbit: {} ({} of {}); Esc stops it.",
+    PerfOrbitDone => "Perf orbit done: {}",
+    PerfOrbitStopped => "Perf orbit stopped; vsync, the display mode and the tool are back as they were.",
+    PerfOutFailed => "Cannot write the perf figures to {}: {}",
+    PerfCheckFailed => "Perf check failed: {}",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

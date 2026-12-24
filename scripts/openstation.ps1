@@ -994,6 +994,38 @@ function Invoke-Smoke {
     Write-Info "smoke run passed; screenshot: $shot"
 }
 
+function Invoke-Perf {
+    # The perf check of the 3D view: the app writes a generated torus of about
+    # one million triangles to the temporary folder, imports it, turns the
+    # view in every display mode with vsync off, prints the load time and the
+    # frame intervals with the graphics adapter, and exits 1 when a figure
+    # misses its budget. Run for the indexed and the unindexed model; both
+    # always run. Timing needs a real window on a real GPU: this is not a CI step.
+    Write-Info 'perf: if OpenStation is open from this build folder, close it first (the link step cannot replace a running program).'
+    Invoke-BuildApp @()
+    Invoke-AutoPack
+    $failed = 0
+    foreach ($kind in @('indexed', 'unindexed')) {
+        $appArgs = @('--perf-check')
+        if ($kind -eq 'unindexed') { $appArgs += '--unindexed' }
+        $appArgs += $Extra.ToArray()
+        $appArgs += $After.ToArray()
+        Write-Info "perf: $kind model"
+        Invoke-RunApp $appArgs
+        if ($script:Rc -ne 0) {
+            $failed++
+            Write-Warn ('perf: the {0} model did not pass (exit code {1}).' -f $kind, $script:Rc)
+        }
+    }
+    if ($failed -gt 0) {
+        Write-Err ('perf: {0} of 2 runs did not pass (see the lines above).' -f $failed)
+        $script:Rc = 1
+    } else {
+        Write-Info 'perf: both runs passed.'
+        $script:Rc = 0
+    }
+}
+
 # --- the transfer archive ---------------------------------------------------
 #
 # After every successful build of the app (and with `pack`), the checkout
@@ -1286,14 +1318,17 @@ Commands:
                                            without any: --workspace)
   check    the full gate: cargo fmt --check, clippy -D warnings, all tests
   smoke    start the app, save one screenshot, and exit
+  perf     build (optimized), then time loading and turning a generated
+           1M-triangle model, indexed and unindexed (extra arguments go to
+           the app, e.g. -- --triangles 200000); needs a GPU, not run in CI
   doctor   report what is installed; changes nothing
   pack     put everything into dist\OpenStation-transfer.zip for another computer
            (also done after every successful build of the app)
   help     this text
 
 Options:
-  --release                    optimized build for build/test/smoke (starting the app is optimized already)
-  --debug                      start the app from the quick-to-compile, slow-to-run debug build
+  --release                    optimized build for build/test/smoke (starting the app and perf are optimized already)
+  --debug                      start the app (or perf) from the quick-to-compile, slow-to-run debug build
   --offline-sources            with pack: add every Rust library (about 470 MB) so the archive
                                builds without internet
   --yes, -y                    answer yes to install questions (never to a license)
@@ -1319,6 +1354,7 @@ Examples:
   openstation.cmd
   openstation.cmd run -- --demo-sim 0.75
   openstation.cmd test -p kine
+  openstation.cmd perf
   openstation.cmd setup --dry-run
 '@
     Write-Host $text
@@ -1334,7 +1370,7 @@ function Invoke-Main {
         $script:Rc = 2
         return
     }
-    $known = @('', 'start', 'setup', 'run', 'build', 'test', 'check', 'smoke', 'doctor', 'pack')
+    $known = @('', 'start', 'setup', 'run', 'build', 'test', 'check', 'smoke', 'perf', 'doctor', 'pack')
     if ($known -notcontains $Opt.Command) {
         Write-Err ("unknown command '{0}'. Run: openstation.cmd help" -f $Opt.Command)
         $script:Rc = 2
@@ -1347,9 +1383,10 @@ function Invoke-Main {
     }
 
     # Starting the app builds it optimized (several times faster at work)
-    # unless --debug asks for the quick-to-compile build; build, test, check
-    # and smoke stay in the debug profile unless --release is given.
-    $starts = @('', 'start', 'run') -contains $Opt.Command
+    # unless --debug asks for the quick-to-compile build; perf measures the
+    # build users run, so it is optimized too; build, test, check and smoke
+    # stay in the debug profile unless --release is given.
+    $starts = @('', 'start', 'run', 'perf') -contains $Opt.Command
     if ($Opt.Debug) { $Opt.Release = $false } elseif ($starts) { $Opt.Release = $true }
 
     # Checks must not trigger a silent toolchain download; setup installs explicitly.
@@ -1368,6 +1405,7 @@ function Invoke-Main {
     elseif ($Opt.Command -eq 'test') { Initialize-Ready; Invoke-Test }
     elseif ($Opt.Command -eq 'check') { Initialize-Ready; Invoke-Check }
     elseif ($Opt.Command -eq 'smoke') { Initialize-Ready; Invoke-Smoke }
+    elseif ($Opt.Command -eq 'perf') { Initialize-Ready; Invoke-Perf }
     else {
         # '', start, run
         Initialize-Ready
