@@ -5,8 +5,9 @@
 //! seeds, on seeded byte and line mutations, on hostile numbers (counts and
 //! lengths `0`, `u32::MAX`, negative, NaN, `1e400`) and on nesting far
 //! deeper than any real file. The oracle: no panic, done within 2 s in a
-//! debug build (fuzzkit's guard), and every error names its format - and,
-//! for OpenStation's own Part 21 parser, the line.
+//! debug build (fuzzkit's guard), and every error is a sentence that names
+//! its format - and, for OpenStation's own Part 21 parser, the line - never
+//! an escaped dump of the file's text (REL-a3d).
 //!
 //! Sizes are small on purpose (at most 16 truncations and 32 mutations per
 //! seed); `examples/import_fuzz.rs` makes the long runs. A failing input is
@@ -64,22 +65,26 @@ fn expect_robust(target: Target, what: &str, input: &[u8]) {
     }
 }
 
-fn truncations(target: Target) {
+/// The truncation set of `target`: each seed cut at up to [`TRUNCATIONS`]
+/// places, with a description.
+fn truncated_inputs(target: Target) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
     for (name, seed) in target.seeds() {
-        // The seed itself is valid and must be read.
-        expect_robust(target, &format!("seed {name}"), &seed);
         for cut in bytes::truncations(&seed, TRUNCATIONS) {
-            expect_robust(
-                target,
-                &format!("seed {name} cut to {} bytes", cut.len()),
-                cut,
-            );
+            out.push((
+                format!("seed {name} cut to {} bytes", cut.len()),
+                cut.to_vec(),
+            ));
         }
     }
+    out
 }
 
-fn mutations(target: Target) {
+/// The mutation set of `target`: [`MUTATIONS`] seeded mutations of each
+/// seed, the same inputs on every run, with a description.
+fn mutated_inputs(target: Target) -> Vec<(String, Vec<u8>)> {
     let mut rng = SplitMix64::new(0x0A3A_0000 + u64::from(target.tag()));
+    let mut out = Vec::new();
     for (name, seed) in target.seeds() {
         let max_len = seed.len() * 2 + 64;
         for k in 0..MUTATIONS {
@@ -90,13 +95,66 @@ fn mutations(target: Target) {
                     applied.push(m.name());
                 }
             }
-            expect_robust(
-                target,
-                &format!("seed {name} mutation {k} ({})", applied.join(", ")),
-                &input,
+            out.push((
+                format!("seed {name} mutation {k} ({})", applied.join(", ")),
+                input,
+            ));
+        }
+    }
+    out
+}
+
+fn truncations(target: Target) {
+    for (name, seed) in target.seeds() {
+        // The seed itself is valid and must be read.
+        expect_robust(target, &format!("seed {name}"), &seed);
+    }
+    for (what, input) in truncated_inputs(target) {
+        expect_robust(target, &what, &input);
+    }
+}
+
+fn mutations(target: Target) {
+    for (what, input) in mutated_inputs(target) {
+        expect_robust(target, &what, &input);
+    }
+}
+
+/// Every refusal of `target` over its truncation and mutation sets passes
+/// the oracle (a sentence naming the format, no escaped dump) and, when
+/// `own_words` is given, holds it: the text OpenStation writes itself, which
+/// no third-party reader's text contains. Returns how many were refused, so
+/// a test can see that the sets reach the error paths at all.
+fn errors_are_sentences(target: Target, own_words: Option<&str>) -> usize {
+    let format = target.format().unwrap();
+    let mut refused = 0;
+    for (what, input) in truncated_inputs(target)
+        .into_iter()
+        .chain(mutated_inputs(target))
+    {
+        let Err(e) = station_model::import::import_bytes(
+            format,
+            &input,
+            None,
+            station_model::import::ImportOptions::defaults_for(format),
+        ) else {
+            continue;
+        };
+        refused += 1;
+        if let Err(why) = malformed_inputs::check_import_error(target, &e) {
+            panic!("{} on {what}: {why}", target.name());
+        }
+        if let (Some(words), station_model::import::ImportError::Parse { message, .. }) =
+            (own_words, &e)
+        {
+            assert!(
+                message.contains(words),
+                "{} on {what}: {words:?} missing from: {message}",
+                target.name()
             );
         }
     }
+    refused
 }
 
 fn hostile_numbers(target: Target) {
@@ -393,6 +451,73 @@ fn stl_errors_say_where() {
     }
 }
 
+/// STL refusals are OpenStation's sentences, worked out from the bytes; the
+/// stl_io crate's text (which printed the file's tokens as a debug list)
+/// never reaches the user. Every one of them says "STL file".
+#[test]
+fn stl_errors_are_sentences() {
+    let refused = errors_are_sentences(Target::Stl, Some("STL file"));
+    assert!(refused >= 20, "only {refused} STL inputs were refused");
+    // Each kind of refusal, as the user reads it.
+    let import = |input: &[u8]| {
+        let format = station_model::import::Format::Stl;
+        station_model::import::import_bytes(
+            format,
+            input,
+            None,
+            station_model::import::ImportOptions::defaults_for(format),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string()
+    };
+    let ascii = String::from_utf8(Target::Stl.seeds()[1].1.clone()).unwrap();
+    assert_eq!(
+        import(ascii.replacen("vertex 10 0 0", "vertex 10 0", 1).as_bytes()),
+        "invalid Stl file: line 5 of the ASCII STL file: expected 'vertex' and three \
+         numbers (vertex 2 of facet 1)"
+    );
+    assert_eq!(
+        import(ascii.replacen("endsolid t\n", "", 1).as_bytes()),
+        "invalid Stl file: the ASCII STL file ends after facet 2 (line 15) without 'endsolid'"
+    );
+    let binary = &Target::Stl.seeds()[0].1;
+    let short = binary.get(..binary.len() - 10).unwrap();
+    assert_eq!(
+        import(short),
+        format!(
+            "invalid Stl file: the binary STL header states 12 triangles, which take 684 \
+             bytes, but the file has {}: it ends inside triangle 12; it is no ASCII STL \
+             file either: it does not start with 'solid '",
+            short.len()
+        )
+    );
+}
+
+/// The nightly fuzz job's input (`tests/corpus/malformed/stl/`): its error
+/// once printed the second line's tokens as a debug list.
+#[test]
+fn stl_nightly_crash_input_is_refused_with_a_sentence() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/corpus/malformed/stl/ascii-facet-header-printed-as-debug-list.stl");
+    let input = std::fs::read(path).unwrap();
+    assert_eq!(input.len(), 106);
+    let format = station_model::import::Format::Stl;
+    let err = station_model::import::import_bytes(
+        format,
+        &input,
+        None,
+        station_model::import::ImportOptions::defaults_for(format),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid Stl file: line 2 of the ASCII STL file: expected 'facet normal' and three \
+         numbers, or 'endsolid'"
+    );
+    malformed_inputs::check_import_error(Target::Stl, &err).unwrap();
+}
+
 // ---- OBJ ------------------------------------------------------------------------
 
 #[test]
@@ -437,6 +562,42 @@ fn obj_errors_say_where() {
             malformed_inputs::check_import_error(Target::Obj, &e).unwrap();
         }
     }
+}
+
+/// OBJ refusals are OpenStation's sentences: tobj's error kind in words,
+/// with the line where OpenStation can find it. Every one says "OBJ file".
+#[test]
+fn obj_errors_are_sentences() {
+    let refused = errors_are_sentences(Target::Obj, Some("OBJ file"));
+    assert!(refused >= 5, "only {refused} OBJ inputs were refused");
+    let import = |text: &str| {
+        let format = station_model::import::Format::Obj;
+        station_model::import::import_bytes(
+            format,
+            text.as_bytes(),
+            None,
+            station_model::import::ImportOptions::defaults_for(format),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string()
+    };
+    assert_eq!(
+        import("v 0 0 0\nv 1 0 0\nv x 1 0\nf 1 2 3\n"),
+        "invalid Obj file: line 3 of the OBJ file: a 'v' statement must start with three \
+         numbers (x y z), and a fourth value (w) must be a number too"
+    );
+    assert_eq!(
+        import("v 0 0 0\nvn 0 0\nf 1 1 1\n"),
+        "invalid Obj file: line 2 of the OBJ file: a 'vn' statement must start with three \
+         numbers"
+    );
+    // A corner that is not plain text is not quoted.
+    let err = import("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99999999999/[\"\n");
+    assert!(
+        err.contains("line 4 of the OBJ file: the index 99999999999 in a corner is larger"),
+        "{err}"
+    );
 }
 
 // ---- glTF -------------------------------------------------------------------------
@@ -564,6 +725,113 @@ fn gltf_errors_say_where() {
     assert!(
         err.contains("total length of 11 bytes") && err.contains("byte 8"),
         "{err}"
+    );
+}
+
+/// glTF refusals are sentences: the gltf crate's error kind in words, with
+/// the JSON line and column, the buffer or the validation path (object keys
+/// from the file only when they are plain words), never its quoted strings.
+#[test]
+fn gltf_errors_are_sentences() {
+    let refused = errors_are_sentences(Target::Gltf, None);
+    assert!(refused >= 20, "only {refused} glTF inputs were refused");
+    let import = |input: &[u8]| {
+        let format = station_model::import::Format::Gltf;
+        station_model::import::import_bytes(
+            format,
+            input,
+            None,
+            station_model::import::ImportOptions::defaults_for(format),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string()
+    };
+    assert_eq!(
+        import(b"{\"asset\": {\"version\": \"2.0\"},\n \"x\": [1, }"),
+        "invalid Gltf file: line 2, column 11: this is not valid JSON"
+    );
+    assert_eq!(
+        import(b"{\"asset\": {\"version\": \"2.0\"}"),
+        "invalid Gltf file: the glTF JSON ends early (line 1, column 28)"
+    );
+    // A string where a number belongs: the file's string is not quoted.
+    let triangle = malformed_inputs::gltf_triangle();
+    let err = import(
+        triangle
+            .replacen("\"count\": 3", "\"count\": \"[\\\"\\u0000\"", 1)
+            .as_bytes(),
+    );
+    assert!(
+        err.starts_with("invalid Gltf file: line 9, column")
+            && err.ends_with("a value does not fit glTF 2.0 (a required field missing, or a value of the wrong kind)"),
+        "{err}"
+    );
+    // A validation problem names its path; a key from the file is shown
+    // only as a plain word.
+    let err = import(
+        triangle
+            .replacen("\"POSITION\": 0", "\"POSITION\": 0, \"NORMAL\": 7", 1)
+            .as_bytes(),
+    );
+    assert_eq!(
+        err,
+        "invalid Gltf file: the glTF document is invalid: an index past the end of its list \
+         at meshes[0].primitives[0].attributes[NORMAL]"
+    );
+    // A buffer file without a folder to look in.
+    let named = triangle.replacen(
+        "\"uri\": \"data:application/octet-stream;base64,",
+        "\"uri\": \"part.bin\", \"x\": \"",
+        1,
+    );
+    assert_eq!(
+        import(named.as_bytes()),
+        "invalid Gltf file: the glTF refers to a separate buffer file, and no folder was \
+         given to look in"
+    );
+    // A binary glTF cut short: the file's length says which header it ends
+    // in (the gltf crate gives one error for all of them).
+    let mut glb = b"glTF".to_vec();
+    glb.extend(2_u32.to_le_bytes());
+    glb.extend(12_u32.to_le_bytes());
+    assert_eq!(
+        import(glb.get(..10).unwrap()),
+        "invalid Gltf file: the binary glTF file is 10 bytes long: it ends inside its \
+         12-byte header"
+    );
+    assert_eq!(
+        import(&glb),
+        "invalid Gltf file: the binary glTF file ends right after its 12-byte header, before \
+         the 8-byte header of its JSON chunk"
+    );
+    glb.extend([0_u8; 5]);
+    assert_eq!(
+        import(&glb),
+        "invalid Gltf file: the binary glTF file is 17 bytes long: it ends inside the 8-byte \
+         header of its JSON chunk"
+    );
+    // A whole JSON chunk, then three stray bytes where a BIN chunk header
+    // would start.
+    let json = b"{\"asset\":{\"version\":\"2.0\"}}    ";
+    let mut glb = b"glTF".to_vec();
+    glb.extend(2_u32.to_le_bytes());
+    glb.extend(
+        u32::try_from(12 + 8 + json.len() + 3)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    glb.extend(u32::try_from(json.len()).unwrap().to_le_bytes());
+    glb.extend(b"JSON");
+    glb.extend(json);
+    glb.extend([0_u8; 3]);
+    assert_eq!(
+        import(&glb),
+        format!(
+            "invalid Gltf file: the binary glTF file is {} bytes long: after its JSON chunk \
+             it ends inside the 8-byte header of a BIN chunk",
+            glb.len()
+        )
     );
 }
 
@@ -785,6 +1053,46 @@ fn the_oracle_can_fail() {
     }
 }
 
+/// The oracle refuses escaped dumps whatever they hold (REL-a3d): the
+/// nightly job's text without its `Str(`, each dump mark on its own, and a
+/// message longer than a few hundred characters.
+#[test]
+fn the_oracle_refuses_escaped_dumps() {
+    use malformed_inputs::{DUMP_MARKS, MESSAGE_MAX, check_not_a_dump};
+    let parse = |format, message: &str| station_model::import::ImportError::Parse {
+        format,
+        message: message.to_owned(),
+    };
+    let stl = station_model::import::Format::Stl;
+    let nightly = parse(
+        stl,
+        "invalid facet header: [\"\\0\\u{2}\\0c\\0\\0\\0S((eE\", \"m)\"]",
+    );
+    assert!(malformed_inputs::check_import_error(Target::Stl, &nightly).is_err());
+    for mark in DUMP_MARKS {
+        let message = format!("the STL file is odd near {mark} here");
+        assert!(check_not_a_dump(&message).is_err(), "{mark:?} not refused");
+        assert!(
+            malformed_inputs::check_import_error(Target::Stl, &parse(stl, &message)).is_err(),
+            "{mark:?} not refused by the import oracle"
+        );
+        // Part 21 messages fall under the same rule.
+        assert!(check_part21_message(&format!("line 3: found {mark}")).is_err());
+    }
+    let longest = format!("line 1 of the STL file: {}", "x".repeat(MESSAGE_MAX - 24));
+    assert_eq!(longest.chars().count(), MESSAGE_MAX);
+    assert!(check_not_a_dump(&longest).is_ok());
+    assert!(check_not_a_dump(&format!("{longest}y")).is_err());
+    // Plain sentences with quotes of plain text pass.
+    for fine in [
+        "line 2 of the ASCII STL file: expected 'facet normal' and three numbers, or 'endsolid'",
+        "line 8: expected ',' or ')', found '#1'",
+        "buffer 0: its file name '%FF%FE.bin' does not decode to UTF-8 text",
+    ] {
+        assert!(check_not_a_dump(fine).is_ok(), "{fine}");
+    }
+}
+
 /// `tests/corpus/malformed/<target>/*`: inputs that once broke a reader,
 /// each kept with a note of what it broke. Each must now be handled.
 #[test]
@@ -813,7 +1121,7 @@ fn corpus_inputs_stay_fixed() {
 }
 
 /// How many inputs `tests/corpus/malformed/` holds.
-const CORPUS_FILES: usize = 8;
+const CORPUS_FILES: usize = 9;
 
 /// Each corpus input is now refused - the whole file, or the faces at
 /// fault with a note - with a message that says where.
@@ -849,11 +1157,13 @@ fn corpus_findings_are_refused_with_where() {
             ],
         ),
         (
+            // Seven reasons: the message lists the first four and counts the
+            // rest (the whole list is checked below).
             station_model::import::Format::Sat,
             "sat/coedge-chain-never-closes.sat",
             &[
-                "the coedges of loop 59 do not close",
-                "coedge 63 comes back",
+                "record 66 is a oedge, not a surface",
+                "; and 3 other reasons",
             ],
         ),
         (
@@ -871,6 +1181,11 @@ fn corpus_findings_are_refused_with_where() {
             "step/cylinder-radius-f64-max.step",
             &["its surface reaches 1.7976931348623157e308 mm"],
         ),
+        (
+            station_model::import::Format::Stl,
+            "stl/ascii-facet-header-printed-as-debug-list.stl",
+            &["line 2 of the ASCII STL file", "'facet normal'"],
+        ),
     ];
     for (format, file, expected) in cases {
         let input = std::fs::read(root.join(file)).unwrap();
@@ -887,6 +1202,19 @@ fn corpus_findings_are_refused_with_where() {
             assert!(text.contains(part), "{file}: {part:?} missing from: {text}");
         }
     }
+    // The reason the message leaves out is still the reader's, with where.
+    let input = std::fs::read(root.join("sat/coedge-chain-never-closes.sat")).unwrap();
+    let Err(station_model::sat::SatError::NoSupportedFaces(why)) = station_model::sat::read(&input)
+    else {
+        panic!("the coedge chain is no longer refused face by face");
+    };
+    assert_eq!(why.len(), 7, "{why:?}");
+    assert!(
+        why.iter()
+            .any(|r| r.contains("the coedges of loop 59 do not close")
+                && r.contains("coedge 63 comes back")),
+        "{why:?}"
+    );
 }
 
 /// SAT messages show what the file holds, never the reader's debug forms

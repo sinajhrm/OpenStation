@@ -27,6 +27,8 @@ use std::fmt;
 use std::io::Cursor;
 use std::path::Path;
 
+mod reasons;
+
 /// A supported mesh file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -248,8 +250,10 @@ fn parse_err(format: Format, e: impl fmt::Display) -> ImportError {
 }
 
 fn read_stl(bytes: &[u8]) -> Result<Mesh, ImportError> {
-    let indexed =
-        stl_io::read_stl(&mut Cursor::new(bytes)).map_err(|e| parse_err(Format::Stl, e))?;
+    // stl_io's own text can hold the file's tokens as a debug list; the
+    // message is worked out from the bytes instead (`reasons::stl`).
+    let indexed = stl_io::read_stl(&mut Cursor::new(bytes))
+        .map_err(|_| parse_err(Format::Stl, reasons::stl(bytes)))?;
     let positions = indexed
         .vertices
         .iter()
@@ -331,9 +335,12 @@ fn check_face_words<'a>(
                 } else {
                     format!("is larger than any {kind} list in a file of {lines} lines")
                 };
+                // The corner is quoted only when it is plain text.
+                let corner = crate::step::shown::quotable(word)
+                    .map_or_else(|| "a corner".to_owned(), |w| format!("'{w}'"));
                 return Err(parse_err(
                     Format::Obj,
-                    format!("line {line}: the index {part} in '{word}' {why}"),
+                    format!("line {line} of the OBJ file: the index {part} in {corner} {why}"),
                 ));
             }
         }
@@ -353,7 +360,7 @@ fn read_obj(bytes: &[u8]) -> Result<Mesh, ImportError> {
     let (models, _materials) = tobj::load_obj_buf(&mut Cursor::new(bytes), &options, |_| {
         Err(tobj::LoadError::OpenFileFailed)
     })
-    .map_err(|e| parse_err(Format::Obj, e))?;
+    .map_err(|e| parse_err(Format::Obj, reasons::obj(e, bytes)))?;
     let mut out = Mesh::default();
     for model in &models {
         let m = &model.mesh;
@@ -378,14 +385,16 @@ fn read_gltf(bytes: &[u8], base_dir: Option<&Path>) -> Result<(Mesh, usize), Imp
     check_glb_header(bytes)?;
     // Read without the crate's validation first: one of its checks indexes
     // the accessor list unchecked (see `check_position_accessors`).
+    // The gltf crate's texts quote the file's strings with escapes; each
+    // refusal is put in OpenStation's words (`reasons::gltf`).
+    let refused = |e: gltf::Error| parse_err(Format::Gltf, reasons::gltf(&e, bytes));
     let gltf::Gltf { document, blob } =
-        gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| parse_err(Format::Gltf, e))?;
+        gltf::Gltf::from_slice_without_validation(bytes).map_err(refused)?;
     let root = document.into_json();
     check_position_accessors(&root)?;
-    let document = gltf::Document::from_json(root).map_err(|e| parse_err(Format::Gltf, e))?;
+    let document = gltf::Document::from_json(root).map_err(refused)?;
     check_gltf_document(&document)?;
-    let buffers =
-        gltf::import_buffers(&document, base_dir, blob).map_err(|e| parse_err(Format::Gltf, e))?;
+    let buffers = gltf::import_buffers(&document, base_dir, blob).map_err(refused)?;
 
     let roots: Vec<gltf::Node<'_>> = match document
         .default_scene()
@@ -524,8 +533,11 @@ fn check_gltf_document(document: &gltf::Document) -> Result<(), ImportError> {
             && !uri.contains(':')
             && !percent_decodes_to_utf8(uri)
         {
+            // The name is quoted only when it is plain text.
+            let name = crate::step::shown::quotable(uri)
+                .map_or_else(|| "file name".to_owned(), |u| format!("file name '{u}'"));
             return err(format!(
-                "buffer {}: its file name '{uri}' does not decode to UTF-8 text",
+                "buffer {}: its {name} does not decode to UTF-8 text",
                 buffer.index()
             ));
         }

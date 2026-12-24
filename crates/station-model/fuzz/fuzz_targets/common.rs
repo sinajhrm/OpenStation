@@ -8,8 +8,10 @@ use crate::malformed_inputs::Target;
 ///
 /// The oracle is the one the malformed-input test and the stable fuzzer
 /// (`examples/import_fuzz.rs`) use: the input is read, or refused with a
-/// message that names the format (and, for OpenStation's own STEP and SAT
-/// readers, where). A message that breaks that rule panics with the oracle's
+/// sentence that names the format (and, for OpenStation's own STEP and SAT
+/// readers, where), never an escaped dump of the file's text or a message
+/// of more than a few hundred characters. A message that breaks that rule
+/// panics with the oracle's
 /// description. libfuzzer-sys's panic hook aborts the process on any panic,
 /// so libFuzzer saves the input as a crash, whether the panic came from the
 /// rule here or from the reader itself.

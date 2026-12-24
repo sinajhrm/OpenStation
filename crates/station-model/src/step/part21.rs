@@ -233,11 +233,18 @@ enum Tok {
 impl fmt::Display for Tok {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Tok::Keyword(k) => write!(f, "'{k}'"),
+            // Words longer than a message quotes are described instead.
+            Tok::Keyword(k) => match super::shown::quotable(k) {
+                Some(k) => write!(f, "'{k}'"),
+                None => f.write_str(&super::shown::quoted(k, "keyword")),
+            },
             Tok::Inst(id) => write!(f, "'#{id}'"),
-            Tok::Num(v) => write!(f, "the number {v}"),
+            Tok::Num(v) => write!(f, "the number {}", super::shown::number(*v)),
             Tok::Str(_) => f.write_str("a string"),
-            Tok::Enum(e) => write!(f, "'.{e}.'"),
+            Tok::Enum(e) => match super::shown::quotable(e) {
+                Some(e) => write!(f, "'.{e}.'"),
+                None => f.write_str(&super::shown::quoted(e, "enumeration")),
+            },
             Tok::Binary(_) => f.write_str("a binary value"),
             Tok::Dollar => f.write_str("'$'"),
             Tok::Star => f.write_str("'*'"),

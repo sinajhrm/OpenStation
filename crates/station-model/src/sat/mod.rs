@@ -47,7 +47,7 @@ pub mod sample;
 use crate::mesh::{CircleFeature, MeshError};
 use crate::step::{
     AssembleError, CadPart, Curve, FaceLoop, FaceMesh, Frame, LoopPoint, Surface, assemble,
-    sample_edge, tessellate,
+    sample_edge, shown, tessellate,
 };
 use glam::{DMat3, DVec3};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -90,7 +90,7 @@ impl fmt::Display for SatError {
             Self::NoSupportedFaces(why) => write!(
                 f,
                 "no face of the SAT file is in the supported subset: {}",
-                why.join("; ")
+                shown::reasons(why)
             ),
             Self::Mesh(e) => write!(f, "the tessellated geometry is invalid: {e}"),
         }
@@ -307,7 +307,11 @@ fn leading_ptrs(d: &[Tok]) -> Vec<i64> {
 fn last_ptrs(r: &Record, k: usize) -> Result<Vec<i64>, String> {
     let p = leading_ptrs(data(r));
     if p.len() < k {
-        return Err(format!("{} has {} pointers, {k} expected", r.kind, p.len()));
+        return Err(format!(
+            "{} has {} pointers, {k} expected",
+            shown::name(&r.kind),
+            p.len()
+        ));
     }
     Ok(p[p.len() - k..].to_vec())
 }
@@ -326,15 +330,24 @@ fn describe(t: Option<&Tok>) -> String {
     match t {
         None => "the end of the record".to_owned(),
         Some(Tok::Ptr(p)) => format!("the pointer ${p}"),
-        Some(Tok::Num(v)) => format!("the number {v}"),
-        Some(Tok::Word(w)) => format!("'{w}'"),
-        Some(Tok::Str(s)) => format!("the string '{s}'"),
+        Some(Tok::Num(v)) => format!("the number {}", shown::number(*v)),
+        Some(Tok::Word(w)) => shown::quoted(w, "word"),
+        Some(Tok::Str(s)) => match shown::quotable(s) {
+            Some(t) => format!("the string '{t}'"),
+            None => shown::quoted(s, "string"),
+        },
     }
 }
 
 /// A sense word as an error message shows it.
 fn describe_sense(word: Option<&str>) -> String {
-    word.map_or_else(|| "no sense".to_owned(), |w| format!("the sense '{w}'"))
+    match word {
+        None => "no sense".to_owned(),
+        Some(w) => match shown::quotable(w) {
+            Some(t) => format!("the sense '{t}'"),
+            None => shown::quoted(w, "sense word"),
+        },
+    }
 }
 
 /// Reads a geometry record's values in order, after its pointers.
@@ -363,7 +376,7 @@ impl<'a> Values<'a> {
             }
             other => Err(format!(
                 "{}: a number expected, found {}",
-                self.kind,
+                shown::name(self.kind),
                 describe(other)
             )),
         }
@@ -381,7 +394,7 @@ impl<'a> Values<'a> {
             }
             other => Err(format!(
                 "{}: a word expected, found {}",
-                self.kind,
+                shown::name(self.kind),
                 describe(other)
             )),
         }
@@ -395,7 +408,13 @@ impl<'a> Values<'a> {
                 "F" => {
                     self.num()?;
                 }
-                other => return Err(format!("{}: a range end, found {other}", self.kind)),
+                other => {
+                    return Err(format!(
+                        "{}: a range end, found {}",
+                        shown::name(self.kind),
+                        shown::quoted(other, "word")
+                    ));
+                }
             }
         }
         Ok(())
@@ -463,7 +482,10 @@ fn placement(recs: &BTreeMap<usize, Record>, p: i64) -> Result<Placement, String
         .get(&i)
         .ok_or_else(|| format!("the body transform (record {i}) is missing"))?;
     if r.kind != "transform" {
-        return Err(format!("record {i} is a {}, not a transform", r.kind));
+        return Err(format!(
+            "record {i} is a {}, not a transform",
+            shown::name(&r.kind)
+        ));
     }
     let nums = Values::of(r).numbers();
     let [a, b, c, d, e, f, g, h, k, tx, ty, tz, scale] = nums.as_slice() else {
@@ -517,7 +539,10 @@ impl<'a> Reader<'a> {
         if subtype {
             Ok((i, r))
         } else {
-            Err(format!("record {i} is a {}, not a {want}", r.kind))
+            Err(format!(
+                "record {i} is a {}, not a {want}",
+                shown::name(&r.kind)
+            ))
         }
     }
 
@@ -571,7 +596,10 @@ impl<'a> Reader<'a> {
                     Ok(Curve::Ellipse { f, a, b: a * ratio })
                 }
             }
-            other => Err(format!("edge curve {other} is not supported")),
+            other => Err(format!(
+                "edge curve {} is not supported",
+                shown::name(other)
+            )),
         }
     }
 
@@ -586,7 +614,12 @@ impl<'a> Reader<'a> {
         let sense = match first_word(r) {
             Some("forward") | None => true,
             Some("reversed") => false,
-            Some(other) => return Err(format!("edge {i} has sense {other}")),
+            Some(other) => {
+                return Err(format!(
+                    "edge {i} has sense {}",
+                    shown::quoted(other, "word")
+                ));
+            }
         };
         let (s, e) = (self.vertex(vs)?, self.vertex(ve)?);
         let points = if curve < 0 {
@@ -728,7 +761,7 @@ impl<'a> Reader<'a> {
                     Some(Surface::Cone(f, radius, -semi)),
                 ))
             }
-            other => Err(format!("surface {other} is not supported")),
+            other => Err(format!("surface {} is not supported", shown::name(other))),
         }
     }
 

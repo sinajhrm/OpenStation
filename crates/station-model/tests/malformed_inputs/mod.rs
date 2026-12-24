@@ -182,8 +182,9 @@ impl Target {
 
     /// Run the entry point on `input` and judge its answer.
     ///
-    /// `Ok` when the input was read, or refused with a message that names
-    /// the format (and, for OpenStation's own Part 21 parser, the line);
+    /// `Ok` when the input was read, or refused with a sentence (no escaped
+    /// dump, [`check_not_a_dump`]) that names the format (and, for
+    /// OpenStation's own Part 21 parser, the line);
     /// `Err` with a description when the message breaks that rule. A panic
     /// is the caller's to catch (the test's guard, the fuzzer's worker).
     pub fn run(self, input: &[u8]) -> Result<(), String> {
@@ -220,8 +221,39 @@ impl Target {
     }
 }
 
-/// A Part 21 error must say which line, as `line N: …`.
+/// The longest error message that still reads as a sentence; a longer one
+/// is a dump of the file or of a list (REL-a3d's "a few hundred characters").
+pub const MESSAGE_MAX: usize = 300;
+
+/// Pieces of text that only an escaped debug print puts in a message: Rust's
+/// escapes of a character code and of a NUL byte, and the brackets and
+/// separators of a printed list of strings. stl_io printed a damaged facet
+/// header that way (found by the nightly fuzz job; docs/decisions.md,
+/// package REL-a3d).
+pub const DUMP_MARKS: [&str; 4] = ["\\u{", "\\0", "[\"", "\", \""];
+
+/// An error a user reads is a sentence, never a raw dump: none of
+/// [`DUMP_MARKS`], and at most [`MESSAGE_MAX`] characters.
+pub fn check_not_a_dump(message: &str) -> Result<(), String> {
+    if let Some(mark) = DUMP_MARKS.iter().find(|m| message.contains(*m)) {
+        return Err(format!(
+            "an escaped dump ({mark:?}) in the error: {message:?}"
+        ));
+    }
+    let chars = message.chars().count();
+    if chars > MESSAGE_MAX {
+        // Only the start is shown: the rest is what the rule refuses.
+        let start: String = message.chars().take(120).collect();
+        return Err(format!(
+            "an error of {chars} characters, more than {MESSAGE_MAX}: {start:?}..."
+        ));
+    }
+    Ok(())
+}
+
+/// A Part 21 error must say which line, as `line N: …`, and be no dump.
 pub fn check_part21_message(message: &str) -> Result<(), String> {
+    check_not_a_dump(message)?;
     let line = message
         .strip_prefix("line ")
         .and_then(|rest| rest.split(':').next())
@@ -232,9 +264,10 @@ pub fn check_part21_message(message: &str) -> Result<(), String> {
     }
 }
 
-/// An import error must name the format; a STEP parse error must also name
-/// the line, and every other STEP or SAT error must say where unless it is a
-/// whole-file fact ([`OWN_READER_ERRORS`]).
+/// An import error must be a sentence, not a dump ([`check_not_a_dump`]),
+/// and name the format; a STEP parse error must also name the line, and
+/// every other STEP or SAT error must say where unless it is a whole-file
+/// fact ([`OWN_READER_ERRORS`]).
 ///
 /// Two errors are about the content after the file was read, not about the
 /// format, and are judged on their own: "no triangle geometry" and invalid
@@ -255,6 +288,7 @@ pub fn check_import_error(target: Target, e: &ImportError) -> Result<(), String>
             ));
         }
     }
+    check_not_a_dump(&message)?;
     match e {
         ImportError::NoTriangles | ImportError::Mesh(_) => Ok(()),
         ImportError::Parse { message: inner, .. } => {

@@ -50,6 +50,7 @@ mod nist;
 mod nurbs;
 pub mod part21;
 pub mod sample;
+pub(crate) mod shown;
 mod triangulate;
 
 use crate::mesh::{CircleFeature, Mesh, MeshError};
@@ -154,7 +155,7 @@ impl fmt::Display for StepError {
             Self::NoSupportedFaces(why) => write!(
                 f,
                 "no face of the STEP file is in the supported subset: {}",
-                why.join("; ")
+                shown::reasons(why)
             ),
             Self::Mesh(e) => write!(f, "the tessellated geometry is invalid: {e}"),
         }

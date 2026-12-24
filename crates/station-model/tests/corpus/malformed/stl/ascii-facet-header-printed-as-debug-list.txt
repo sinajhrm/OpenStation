@@ -1,0 +1,10 @@
+Found by the nightly cargo-fuzz job (target import_stl, its first run of the
+station-model targets; REL-a3d). 106 bytes: the first line is "solid tW",
+so stl_io 0.11.1 reads it as ASCII STL, and the second line is bytes that
+are no facet header. stl_io's error printed that line's tokens as a debug
+list, escapes and brackets included ("invalid facet header: [...]"); the
+oracle caught it because one token held the text Str(.
+
+Fixed in station_model::import: the STL error is worked out from the bytes
+("line 2 of the ASCII STL file: expected 'facet normal' and three numbers,
+or 'endsolid'"); no third-party error text reaches the user.
