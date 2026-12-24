@@ -8,11 +8,13 @@
 //! error constants and their numbers, the mapping from a neutral
 //! [`Fault`] to its constant, the `dionum` constants `high`/`low`/`edge`,
 //! the system procedures the engine runs (`TPWrite`, `Stop`,
-//! `ResetRetryCount`, `BookErrNo`: their names, what they do, their
-//! messages and the number format `TPWrite` prints) and the messages of
-//! the error handler rules that use the keywords `RETRY`, `TRYNEXT` and
-//! `RAISE`. `sysdata.rs` keeps the predefined motion data it had before
-//! (ADR-006 debt).
+//! `ResetRetryCount`, `BookErrNo`, the signal and wait instructions, and
+//! the interrupt instructions `ISignalDI`, `ISignalDO`, `ITimer`,
+//! `IDelete`: their names, what they do, their messages and the number
+//! format `TPWrite` prints), `INTNO`, and the messages of the error handler
+//! and trap routine rules that use the keywords `RETRY`, `TRYNEXT`,
+//! `RAISE`, `CONNECT` and `TRAP`. `sysdata.rs` keeps the predefined motion
+//! data it had before (ADR-006 debt).
 //!
 //! Sources: 3HAC050917-001 rev AC (RAPID instructions, functions and data
 //! types, RobotWare 6.16.04; "Instr" below) and 3HAC050946-001 rev L
@@ -21,12 +23,13 @@
 use program_ir::ir::{ArgIr, Callee, ExprIr, Instr, InstrKind, Name, Place, SlotRef, Span};
 
 use crate::exec::{
-    Engine, ExecMark, Flow, Frame, OptArg, OptValue, Step, TrajSample, fatal, fmt_num, fmt_value,
-    raise, split_call_args, switch_only, unknown_option,
+    Engine, ExecMark, Flow, Frame, OptArg, OptValue, Step, fatal, fmt_num, fmt_value, raise,
+    split_call_args, switch_only, unknown_option,
 };
 use crate::execlog::LogKind;
 use crate::faults::Fault;
-use crate::io::{ArgAt, SigId, SignalKind, WaitOpts, group_holds};
+use crate::interrupts::{Edge, OrderError, Source};
+use crate::io::{ArgAt, EventKind, SigId, SignalKind, WaitOpts, group_holds};
 use crate::machine::{Blocked, TimeoutAction, WaitKind};
 use crate::value::Value;
 
@@ -359,13 +362,14 @@ pub(crate) fn predefined(identity: &str) -> Option<(Value, &'static str)> {
 }
 
 /// Whether a type name (lower-case identity) is one of the predefined
-/// alias types of `num` this module answers: `errnum` and `dionum`, both
-/// listed as alias data types of `num` by rapid-core's checker
-/// (`ALIAS_TYPES` in `check.rs`, from the kernel manual's section on
-/// alias types and the data types' Characteristics blocks). Lowering keeps
-/// them as named types; data of these types defaults to 0 like a `num`.
+/// alias types of `num` this module answers: `errnum`, `dionum` and
+/// `intnum` (the interrupt variables CONNECT writes), all listed as alias
+/// data types of `num` by rapid-core's checker (`ALIAS_TYPES` in
+/// `check.rs`, from the kernel manual's section on alias types and the
+/// data types' Characteristics blocks). Lowering keeps them as named
+/// types; data of these types defaults to 0 like a `num`.
 pub(crate) fn num_alias(type_identity: &str) -> bool {
-    matches!(type_identity, "errnum" | "dionum")
+    matches!(type_identity, "errnum" | "dionum" | "intnum")
 }
 
 /// The RAPID system procedures this module names and the engine runs.
@@ -393,11 +397,25 @@ pub(crate) enum SysProc {
     ErrWrite,
     /// `Break` (Kernel p. 135: "a temporary stop of program execution").
     Break,
+    /// `ISignalDI [\Single] | [\SingleSafe] Signal TriggValue Interrupt`
+    /// (Instr pp. 322-324).
+    ISignalDi,
+    /// `ISignalDO`, the same for a `signaldo` (Instr pp. 325-326).
+    ISignalDo,
+    /// `ITimer [\Single] | [\SingleSafe] Time Interrupt` (Instr
+    /// pp. 336-337).
+    ITimer,
+    /// `IDelete Interrupt` (Instr p. 255).
+    IDelete,
 }
 
 /// The system procedure a lower-case procedure name stands for.
 pub(crate) fn sys_proc(identity: &str) -> Option<SysProc> {
     match identity {
+        "isignaldi" => Some(SysProc::ISignalDi),
+        "isignaldo" => Some(SysProc::ISignalDo),
+        "itimer" => Some(SysProc::ITimer),
+        "idelete" => Some(SysProc::IDelete),
         "tpwrite" => Some(SysProc::TpWrite),
         "stop" => Some(SysProc::Stop),
         "resetretrycount" => Some(SysProc::ResetRetryCount),
@@ -622,6 +640,10 @@ impl Engine {
                 self.record(LogKind::Note, format!("Break (t={:.3} s)", self.clock));
                 Ok(())
             }
+            SysProc::ISignalDi => self.exec_isignal(SignalKind::Di, args, frame, depth, span),
+            SysProc::ISignalDo => self.exec_isignal(SignalKind::Do, args, frame, depth, span),
+            SysProc::ITimer => self.exec_itimer(args, frame, depth, span),
+            SysProc::IDelete => self.exec_idelete(args, frame, depth, span),
         }
     }
 
@@ -973,6 +995,304 @@ impl Engine {
         let n = self.next_booked;
         self.next_booked += 1.0;
         self.write_place(place, frame, Value::Num(n), depth)
+    }
+}
+
+// ---- Interrupts: CONNECT, ISignalDI / ISignalDO, ITimer, IDelete, INTNO, TRAP -
+
+/// The lower-case identity of `INTNO`: "The predefined (readonly) variable
+/// INTNO contains the interrupt number and can be used by a trap routine to
+/// identify the interrupt" (Kernel p. 117).
+pub(crate) const INTNO: &str = "intno";
+
+/// `INTNO` read before any trap routine ran.
+pub(crate) const INTNO_BEFORE_ANY_INTERRUPT: &str = "INTNO is read before any interrupt (it \
+     holds the number of the most recent interrupt a TRAP responded to)";
+
+/// `INTNO` read with a component or an index.
+pub(crate) const INTNO_HAS_NO_COMPONENTS: &str = "INTNO has no components and is not an array";
+
+/// The shortest time of `ITimer \Single` / `\SingleSafe`, and of a cyclic
+/// `ITimer` (Instr pp. 336-337: "If Single or SingleSafe is set this time may
+/// not be less than 0.01 seconds. The corresponding time for cyclical
+/// interrupts is 0.1 seconds.").
+const ITIMER_MIN_SINGLE_S: f64 = 0.01;
+/// See [`ITIMER_MIN_SINGLE_S`].
+const ITIMER_MIN_CYCLIC_S: f64 = 0.1;
+
+/// CONNECT names a routine that is not a trap routine.
+pub(crate) fn connect_not_a_trap(routine: &str) -> String {
+    format!("CONNECT ... WITH {routine}: '{routine}' is not a TRAP routine")
+}
+
+/// CONNECT names a trap routine the program does not have.
+pub(crate) fn connect_trap_not_found(name: &str) -> String {
+    format!("CONNECT ... WITH {name}: there is no TRAP routine named '{name}' in the program")
+}
+
+/// CONNECT's interrupt variable does not hold a number.
+pub(crate) fn connect_target_not_a_number(problem: &str) -> String {
+    format!("CONNECT needs an intnum variable (a num): {problem}")
+}
+
+/// The log line of a trap routine that starts.
+pub(crate) fn trap_started_line(trap: &str, intno: u32, t: f64) -> String {
+    format!("TRAP {trap} for interrupt {intno} (t={t:.3} s)")
+}
+
+/// The log line of a trap routine that returns.
+pub(crate) fn trap_returned_line(trap: &str, t: f64) -> String {
+    format!("TRAP {trap} returned (t={t:.3} s)")
+}
+
+/// The log line of an interrupt that waits in the queue while a trap
+/// routine runs.
+pub(crate) fn interrupt_queued_line(intno: u32, t: f64) -> String {
+    format!("interrupt {intno} queued (t={t:.3} s)")
+}
+
+/// An interrupt generated while the queue holds the most it can (intnum,
+/// Instr p. 1688: "The maximum number of interrupts, in the queue for
+/// execution of trap routine at any one time, is limited to 30.").
+pub(crate) fn interrupt_queue_full(intno: u32, t: f64) -> String {
+    format!(
+        "interrupt queue full ({}): interrupt {intno} at t={t:.3} s found no room (a TRAP runs \
+         too long, or interrupts come too fast)",
+        crate::interrupts::MAX_QUEUED
+    )
+}
+
+/// An error that leaves a trap routine: "Since a trap routine can only be
+/// called by the system (as a response to an interrupt), any propagation of
+/// an error from a trap routine is made to the system error handler"
+/// (Kernel p. 98).
+pub(crate) fn error_from_trap(errno: Option<f64>, trap: &str) -> String {
+    let error = errno.map_or_else(|| "(no number)".to_owned(), error_label_long);
+    format!(
+        "error {error} in TRAP {trap} reached the system error handler (an error is never passed \
+         on from a TRAP)"
+    )
+}
+
+/// A `RAISE` in a trap routine: "If the RAISE instruction is present in a
+/// trap routine, the error is dealt with by the system's error handler"
+/// (Instr p. 581).
+pub(crate) fn raise_in_trap(errno: Option<f64>, trap: &str) -> String {
+    let error = errno.map_or_else(|| "(no number)".to_owned(), error_label_long);
+    format!(
+        "RAISE of error {error} in TRAP {trap} reached the system error handler (a RAISE in a \
+         TRAP is dealt with by the system error handler)"
+    )
+}
+
+/// A move instruction in a trap routine while the robot is still on the
+/// path the trap routine interrupted.
+pub(crate) const MOVE_IN_TRAP_WHILE_MOVING: &str = "a move inside a TRAP while the robot is still \
+     on its path is not supported (StorePath/RestoPath)";
+
+/// The note for `IDelete` of an interrupt that is not connected.
+// ASSUMPTION: A-M4-U17 - no error is listed for IDelete of an interrupt
+// that is not connected (Instr p. 255); OpenStation does nothing and says
+// so once per run (docs/decisions.md, package M4-b1a).
+const IDELETE_UNKNOWN_NOTE: &str = "IDelete of an interrupt that is not connected does nothing \
+     (no error is documented for it)";
+
+impl Engine {
+    /// `\Single` or `\SingleSafe` of ISignalDI / ISignalDO / ITimer:
+    /// whether the interrupt is generated once at the most (Instr pp. 322-324:
+    /// "If the argument Single is set, the interrupt occurs once at the
+    /// most"). `\SingleSafe` is a single interrupt that "cannot be put in
+    /// sleep with instruction ISleep" (pp. 322-324); interrupts cannot be put to
+    /// sleep yet, so here it is a single interrupt.
+    fn interrupt_single(op: &str, optional: &[OptArg<'_>]) -> Result<bool, Flow> {
+        let mut single = None;
+        for opt in optional {
+            match opt.name.identity.as_str() {
+                "single" | "singlesafe" => {
+                    switch_only(op, opt)?;
+                    if single.is_some() {
+                        return Err(fatal(
+                            format!("{op} takes \\Single or \\SingleSafe, not both"),
+                            opt.span,
+                        ));
+                    }
+                    single = Some(true);
+                }
+                _ => return Err(unknown_option(op, "\\Single or \\SingleSafe", opt)),
+            }
+        }
+        Ok(single.unwrap_or(false))
+    }
+
+    /// Order the connected interrupt the variable value `held` names to
+    /// watch `source`.
+    fn order_interrupt(
+        &mut self,
+        op: &str,
+        held: f64,
+        source: Source,
+        single: bool,
+        span: Span,
+    ) -> Result<u32, Flow> {
+        // ASSUMPTION: A-M4-U11 - no error is documented for ordering an
+        // interrupt that is not connected, or one that is ordered already
+        // ("The same variable for interrupt identity cannot be used more
+        // than once without first deleting it", Instr pp. 322-324); the run
+        // stops with the rule (docs/decisions.md, package M4-b1a).
+        self.interrupts.order(held, source, single).map_err(|e| {
+            let message = match e {
+                OrderError::NotConnected => format!(
+                    "{op}: the interrupt variable holds {}, which is no connected interrupt \
+                     (CONNECT it to a TRAP first; after IDelete it must be connected again)",
+                    fmt_num(held)
+                ),
+                OrderError::AlreadyOrdered(id) => format!(
+                    "{op}: interrupt {id} is ordered already (the same interrupt variable cannot \
+                     be used more than once without first deleting it with IDelete)"
+                ),
+            };
+            fatal(message, span)
+        })
+    }
+
+    /// `ISignalDI [\Single] | [\SingleSafe] Signal TriggValue Interrupt`
+    /// (Instr pp. 322-324) and `ISignalDO` (pp. 325-326): the interrupt is
+    /// generated when the signal changes to `TriggValue`: 0 (`low`), 1
+    /// (`high`) or 2 (`edge`, both flanks). "If the signal changes to the
+    /// specified value before the interrupt is ordered no interrupt occurs":
+    /// only changes from now on count.
+    fn exec_isignal(
+        &mut self,
+        kind: SignalKind,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let op = if kind == SignalKind::Do {
+            "ISignalDO"
+        } else {
+            "ISignalDI"
+        };
+        let (positional, optional) = split_call_args(args, frame);
+        let single = Self::interrupt_single(op, &optional)?;
+        let [signal, trigg, interrupt] = positional.as_slice() else {
+            return Err(fatal(
+                format!(
+                    "{op} takes a signal, a trigger value and an interrupt variable, and the \
+                     optional \\Single or \\SingleSafe"
+                ),
+                span,
+            ));
+        };
+        let (sig, _) = self.signal_ref(signal, op, &[kind])?;
+        let trigg_value = self.num_arg(trigg, &format!("{op} TriggValue"), frame, depth)?;
+        // "The signal is edge-triggered upon changeover to 0 or 1.
+        // TriggValue 2 or symbolic value edge can be used for generation of
+        // interrupts on both positive flank (0 -> 1) and negative flank
+        // (1 -> 0)" (pp. 322-324); low = 0, high = 1, edge = 2 (p. 1659).
+        let edge = if trigg_value == 0.0 {
+            Edge::Falling
+        } else if trigg_value == 1.0 {
+            Edge::Rising
+        } else if trigg_value == 2.0 {
+            Edge::Both
+        } else {
+            return Err(fatal(
+                format!(
+                    "{op} TriggValue must be 0 (low), 1 (high) or 2 (edge), not {}",
+                    fmt_num(trigg_value)
+                ),
+                trigg.span(),
+            ));
+        };
+        let held = self.num_arg(interrupt, &format!("{op} Interrupt"), frame, depth)?;
+        self.order_interrupt(
+            op,
+            held,
+            Source::Digital { sig, edge },
+            single,
+            interrupt.span(),
+        )?;
+        Ok(())
+    }
+
+    /// `ITimer [\Single] | [\SingleSafe] Time Interrupt` (Instr
+    /// pp. 336-337): the interrupt is generated `Time` seconds from now,
+    /// and, without `\Single`, again every `Time` seconds from when it
+    /// occurred.
+    fn exec_itimer(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        let single = Self::interrupt_single("ITimer", &optional)?;
+        let [time, interrupt] = positional.as_slice() else {
+            return Err(fatal(
+                "ITimer takes a time and an interrupt variable, and the optional \\Single or \
+                 \\SingleSafe",
+                span,
+            ));
+        };
+        let seconds = self.num_arg(time, "ITimer Time", frame, depth)?;
+        let (least, what) = if single {
+            (ITIMER_MIN_SINGLE_S, "with \\Single or \\SingleSafe")
+        } else {
+            (ITIMER_MIN_CYCLIC_S, "for a cyclic interrupt")
+        };
+        if !(seconds.is_finite() && seconds >= least) {
+            return Err(fatal(
+                format!(
+                    "ITimer Time {what} may not be less than {} s (got {})",
+                    fmt_num(least),
+                    fmt_num(seconds)
+                ),
+                time.span(),
+            ));
+        }
+        let held = self.num_arg(interrupt, "ITimer Interrupt", frame, depth)?;
+        let token = self.interrupts.timer_token();
+        let id = self.order_interrupt(
+            "ITimer",
+            held,
+            Source::Timer {
+                period: seconds,
+                token,
+            },
+            single,
+            interrupt.span(),
+        )?;
+        self.io
+            .schedule(self.clock + seconds, EventKind::Timer { id, token });
+        Ok(())
+    }
+
+    /// `IDelete Interrupt` (Instr p. 255): "The definition of the interrupt
+    /// is completely erased. To define it again it must first be
+    /// re-connected to the trap routine." An occurrence still waiting in
+    /// the queue goes with it.
+    fn exec_idelete(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let (positional, optional) = split_call_args(args, frame);
+        if let Some(opt) = optional.first() {
+            return Err(unknown_option("IDelete", "no optional arguments", opt));
+        }
+        let [interrupt] = positional.as_slice() else {
+            return Err(fatal("IDelete takes one interrupt variable", span));
+        };
+        let held = self.num_arg(interrupt, "IDelete Interrupt", frame, depth)?;
+        if self.interrupts.delete(held).is_none() {
+            self.warn_once(IDELETE_UNKNOWN_NOTE);
+        }
+        Ok(())
     }
 }
 
@@ -1475,10 +1795,7 @@ impl Engine {
     /// A `WaitUntil` whose condition became TRUE: the hold sample, the
     /// mark and the log line.
     pub(crate) fn end_wait_until(&mut self, since: f64, span: Span) {
-        self.trajectory.push(TrajSample {
-            t: self.clock,
-            joints: self.joints,
-        });
+        self.hold_sample();
         self.marks.push(ExecMark {
             t_start: since,
             t_end: self.clock,
@@ -1807,7 +2124,40 @@ mod tests {
         assert_eq!(sys_proc("setgo"), Some(SysProc::SetGo));
         assert_eq!(sys_proc("errwrite"), Some(SysProc::ErrWrite));
         assert_eq!(sys_proc("break"), Some(SysProc::Break));
+        assert_eq!(sys_proc("isignaldi"), Some(SysProc::ISignalDi));
+        assert_eq!(sys_proc("isignaldo"), Some(SysProc::ISignalDo));
+        assert_eq!(sys_proc("itimer"), Some(SysProc::ITimer));
+        assert_eq!(sys_proc("idelete"), Some(SysProc::IDelete));
         assert_eq!(sys_proc("waituntil"), None);
+        // Interrupt control comes in a later step (M4-b1b).
+        assert_eq!(sys_proc("isleep"), None);
+        assert_eq!(sys_proc("isignalai"), None);
+    }
+
+    #[test]
+    fn trap_and_interrupt_lines() {
+        assert_eq!(
+            trap_started_line("trEye", 3, 1.25),
+            "TRAP trEye for interrupt 3 (t=1.250 s)"
+        );
+        assert_eq!(
+            trap_returned_line("trEye", 1.25),
+            "TRAP trEye returned (t=1.250 s)"
+        );
+        assert_eq!(
+            interrupt_queued_line(3, 0.5),
+            "interrupt 3 queued (t=0.500 s)"
+        );
+        assert_eq!(
+            interrupt_queue_full(3, 0.5),
+            "interrupt queue full (30): interrupt 3 at t=0.500 s found no room (a TRAP runs too \
+             long, or interrupts come too fast)"
+        );
+        assert_eq!(
+            error_from_trap(errno_of("ERR_DIVZERO"), "tr"),
+            "error ERR_DIVZERO (division by zero) in TRAP tr reached the system error handler \
+             (an error is never passed on from a TRAP)"
+        );
     }
 
     #[test]
@@ -1834,6 +2184,7 @@ mod tests {
     fn errnum_and_dionum_are_num_aliases() {
         assert!(num_alias("errnum"));
         assert!(num_alias("dionum"));
+        assert!(num_alias("intnum"));
         assert!(!num_alias("num"));
         assert!(!num_alias("robtarget"));
     }

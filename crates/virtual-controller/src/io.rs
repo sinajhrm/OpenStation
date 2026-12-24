@@ -14,7 +14,8 @@
 //! list means ([`UnknownSignals`]) and the automatic answer of A30
 //! ([`IoSetup::auto_answer_s`]). During the run every change that does not
 //! come from an instruction (a scripted input, a delayed output, the end of
-//! a pulse, an automatic answer) is an event in one queue ordered by time
+//! a pulse, an automatic answer), and every interrupt timer that runs out,
+//! is an event in one queue ordered by time
 //! and then by the order it was scheduled in, so the same setup gives the
 //! same run every time.
 
@@ -562,6 +563,9 @@ pub(crate) enum EventKind {
         token: u64,
         name: String,
     },
+    /// The timer of interrupt `id` runs out; it counts only while `token`
+    /// is the timer the interrupt is ordered with (`interrupts.rs`).
+    Timer { id: u32, token: u64 },
 }
 
 /// One event of the queue: at virtual time `t`, the `seq`-th scheduled.
@@ -799,7 +803,9 @@ impl IoState {
                     .sigs
                     .get(*sig)
                     .is_some_and(|s| s.pending_pulse == *token),
-                EventKind::Input { .. } | EventKind::Answer { .. } => false,
+                EventKind::Input { .. } | EventKind::Answer { .. } | EventKind::Timer { .. } => {
+                    false
+                }
             })
             .count()
     }

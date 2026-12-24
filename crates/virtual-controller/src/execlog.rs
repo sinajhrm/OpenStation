@@ -77,6 +77,9 @@ pub enum LogKind {
     Error,
     /// The program's end: its own end instruction, then the closing line.
     End,
+    /// An interrupt: a trap routine starts or returns, or an interrupt
+    /// waits in the queue because a trap routine runs.
+    Interrupt,
 }
 
 impl LogKind {
@@ -94,6 +97,7 @@ impl LogKind {
             Self::Control => "control",
             Self::Error => "error",
             Self::End => "end",
+            Self::Interrupt => "interrupt",
         }
     }
 }

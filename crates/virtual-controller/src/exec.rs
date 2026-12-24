@@ -95,9 +95,12 @@
 //! parameters are copy-in / copy-out; runtime
 //! faults without an `ERR_*` constant (unreachable targets, unsupported
 //! instructions, type errors) end the run; long-jump error recovery
-//! (`LONG_JMP_ALL_ERR`) is not supported; interrupts never fire; the
-//! display options of the waits (`\Visualize` and the others, a message on
-//! the FlexPendant) are noted and not simulated.
+//! (`LONG_JMP_ALL_ERR`) is not supported; interrupt control (`ISleep`,
+//! `IWatch`, `IDisable`, `IEnable`) and the sampled interrupts
+//! (`ISignalAI` and its like) are not available yet, and a trap routine may
+//! not move the robot while it is still on the path the trap routine
+//! interrupted; the display options of the waits (`\Visualize` and the
+//! others, a message on the FlexPendant) are noted and not simulated.
 //!
 //! Simulated I/O ([`crate::io`], M4-a2a): a run starts from the signal
 //! list and the scripted inputs of [`ExecOptions::io`]. Signals are read
@@ -124,6 +127,23 @@
 //! ends at the first poll instant at or after the change; an error in the
 //! condition goes to the error handler. The option names and their rules
 //! are read in `rapid_sys.rs`, the waits in `machine.rs`.
+//!
+//! Interrupts (M4-b1a): `CONNECT` gives an interrupt variable a new
+//! number (1, 2, ... per run; `ERR_ALRDYCNT`, `ERR_INOMAX` at 100),
+//! `ISignalDI` / `ISignalDO` order it on a digital signal's edge (`low`,
+//! `high`, `edge`; `\Single`), `ITimer` on a timer (once or cyclic), and
+//! `IDelete` erases it. A generated interrupt waits in a queue (30 at the
+//! most) and its trap routine starts at the next point the kernel allows:
+//! before the next statement, or at once during a wait or a move. The trap
+//! routine is an activation pushed on top of the one it interrupts
+//! (`machine.rs`), which keeps its program counter and its wait; no other
+//! trap routine starts while it runs; `INTNO` holds its number; an error
+//! that leaves it, and any `RAISE` in it, reaches the system error
+//! handler. The neutral parts are in `interrupts.rs`, the RAPID names in
+//! `rapid_sys.rs`. Records of a trap routine that runs while the robot
+//! moves carry the time of the interrupt, so the execution log's times go
+//! back after the record of the move it interrupted (docs/decisions.md,
+//! package M4-b1a).
 
 use glam::DVec3;
 use kine::model::RobotModel;
@@ -139,6 +159,7 @@ use station_model::scene::Pose;
 
 use crate::execlog::{DEFAULT_MAX_EXEC_RECORDS, ExecLog, LogKind, LogRecord, micros_of};
 use crate::faults::Fault;
+use crate::interrupts::{Interrupts, MAX_CONNECTED};
 use crate::io::{
     Event, EventKind, IoSetup, IoSource, IoState, MAX_EVENTS_AT_ONE_INSTANT, SigId, SignalKind,
     WaitOpts,
@@ -254,6 +275,21 @@ pub struct IoEvent {
     pub simulated: bool,
     /// Where the change came from.
     pub source: IoSource,
+}
+
+/// One run of a trap routine: the response to an interrupt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrapRun {
+    /// The interrupt number it responded to (what `INTNO` read in it).
+    pub intno: u32,
+    /// The trap routine, as the program writes its name.
+    pub trap: String,
+    /// When it started (s): the time the interrupt was generated, or, for
+    /// an interrupt that waited in the queue, the time it left the queue.
+    pub t_start: f64,
+    /// When it returned (s); not a number while it still runs. A trap
+    /// routine whose error ended the run ends at the time of the error.
+    pub t_end: f64,
 }
 
 /// When one instruction with a duration or an effect ran: motions, waits
@@ -390,6 +426,8 @@ pub struct RunReport {
     /// have none: interpolating the axes passes a singular posture
     /// without trouble.
     pub closest: Vec<MoveClosest>,
+    /// Every trap routine that ran, in the order they started.
+    pub traps: Vec<TrapRun>,
     /// The failure that ended the run, if any.
     pub error: Option<RunError>,
 }
@@ -860,6 +898,11 @@ pub(crate) struct Engine {
     /// Empty stacks kept for the functions that expressions call
     /// ([`Engine::call_function`]): each call takes one and gives it back.
     pub(crate) spare_stacks: Vec<Vec<Activation>>,
+    /// The interrupts the program connected and ordered, and the queue of
+    /// interrupts waiting for their trap routine (`interrupts.rs`).
+    pub(crate) interrupts: Interrupts,
+    /// The trap routines that ran, for the report.
+    pub(crate) traps: Vec<TrapRun>,
 }
 
 impl Engine {
@@ -916,6 +959,8 @@ impl Engine {
             retries: 0,
             next_booked: rapid_sys::FIRST_BOOKED_ERRNO,
             spare_stacks: Vec::new(),
+            interrupts: Interrupts::default(),
+            traps: Vec::new(),
         }
     }
 
@@ -936,20 +981,41 @@ impl Engine {
     /// context names), for the routine and source range of the context.
     /// Every line of the report log goes through here.
     ///
-    /// Without a time in the context a record is at the end of what is
-    /// planned: the clock, or, for the records an instruction writes after
-    /// it has played a path (a note about its own target), the end of that
-    /// path, which is where the instruction is done.
+    /// Without a time in the context a record is where the instruction
+    /// that writes it is done ([`instruction_time`](Self::instruction_time)).
     pub(crate) fn record(&mut self, kind: LogKind, text: String) {
         let RecordAt { routine, span, t } = self.at;
         self.exec_log.push(LogRecord {
-            t_us: micros_of(t.unwrap_or_else(|| self.planned_end())),
+            t_us: micros_of(t.unwrap_or_else(|| self.instruction_time())),
             kind,
             routine,
             span,
             text: text.as_str().into(),
         });
         self.log.push(text);
+    }
+
+    /// [`record`](Self::record) at the clock, whatever the context says:
+    /// an event of this instant.
+    pub(crate) fn record_now(&mut self, kind: LogKind, text: String) {
+        let context = self.at;
+        self.at.t = Some(self.clock);
+        self.record(kind, text);
+        self.at = context;
+    }
+
+    /// Where the instruction that runs now is done: the end of what is
+    /// planned, that is the clock or, for an instruction that has played a
+    /// path (a note about its own target), the end of that path. A trap
+    /// routine that runs while the robot is still on a path it did not
+    /// plan is the exception: its instructions are done at the clock, the
+    /// time of the interrupt (the path's end is later).
+    pub(crate) fn instruction_time(&self) -> f64 {
+        if self.interrupts.in_trap > 0 && self.motion_until <= self.interrupts.motion_at_trap {
+            self.clock
+        } else {
+            self.planned_end()
+        }
     }
 
     /// [`record`](Self::record) for an event at `span`: a run's error,
@@ -1273,14 +1339,67 @@ impl Engine {
                 self.record(LogKind::End, "EXIT".to_owned());
                 Err(Flow::Stop)
             }
-            InstrKind::BindInterrupt { .. } => {
-                self.warn_once(
-                    "CONNECT noted, but interrupts never fire in this run (events land \
-                     later in M4)",
-                );
+            InstrKind::BindInterrupt { interrupt, handler } => {
+                self.connect_interrupt(module, interrupt, handler, frame, depth, span)?;
                 Ok(Step::Next)
             }
         }
+    }
+
+    /// Connect a new interrupt number to a trap routine and write it into
+    /// the interrupt variable (the kernel's connect statement,
+    /// 3HAC050946-001 rev L p. 78: it "allocates an interrupt number,
+    /// assigns it to a variable or parameter (connect target) and connects
+    /// it to a trap routine"). A variable that holds a connected number
+    /// already is `ERR_ALRDYCNT`, and a connection past the most numbers
+    /// connected at one time is `ERR_INOMAX` (3HAC050917-001 rev AC
+    /// pp. 163-164, intnum p. 1688: "limited to 100").
+    fn connect_interrupt(
+        &mut self,
+        module: &ModuleIr,
+        interrupt: &Place,
+        handler: &Callee,
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<(), Flow> {
+        let trap = match handler {
+            Callee::Routine(idx) => match module.routines.get(*idx) {
+                Some(r) if matches!(r.kind, RoutineKindIr::EventHandler) => *idx,
+                Some(r) => {
+                    return Err(fatal(rapid_sys::connect_not_a_trap(&r.name.display), span));
+                }
+                None => return Err(fatal("call to a routine that does not exist", span)),
+            },
+            Callee::External(name) => {
+                return Err(fatal(
+                    rapid_sys::connect_trap_not_found(&name.display),
+                    span,
+                ));
+            }
+        };
+        let held = self
+            .read_place(interrupt, frame, depth)?
+            .as_num()
+            .map_err(|e| fatal(rapid_sys::connect_target_not_a_number(&e), interrupt.span))?;
+        if self.interrupts.connected(held).is_some() {
+            return Err(raise(Fault::InterruptAlreadyConnected, span));
+        }
+        if self.interrupts.connected_count() >= MAX_CONNECTED {
+            return Err(raise(Fault::NoMoreInterrupts, span));
+        }
+        // ASSUMPTION: A-M4-U8 - the numbers are 1, 2, 3, ... in the order
+        // of the connections of a run, and a deleted one is not given out
+        // again (the manuals give no scheme; docs/decisions.md, package
+        // M4-b1a).
+        let Some(id) = self.interrupts.connect(trap) else {
+            return Err(raise(Fault::NoMoreInterrupts, span));
+        };
+        if let Err(flow) = self.write_place(interrupt, frame, Value::Num(f64::from(id)), depth) {
+            self.interrupts.delete(f64::from(id));
+            return Err(flow);
+        }
+        Ok(())
     }
 
     // ---- Calls -----------------------------------------------------------
@@ -2773,7 +2892,7 @@ impl Engine {
     }
 
     /// Signal `id` has changed to `v` now: queue the scripted inputs that
-    /// answer the change.
+    /// answer the change, and generate the interrupts ordered on its edge.
     fn react(&mut self, id: SigId, v: f64) {
         for (after, target, value, rule) in self.io.rules_for(id, v) {
             self.io.schedule(
@@ -2784,6 +2903,41 @@ impl Engine {
                     rule,
                 },
             );
+        }
+        if !self.interrupts.is_empty() {
+            // "The signal is edge-triggered upon changeover to 0 or 1"
+            // (3HAC050917-001 rev AC pp. 322-324): only a change generates one.
+            let generated = self.interrupts.on_change(id, v, self.clock);
+            self.note_queued(&generated);
+        }
+    }
+
+    /// Interrupts just generated that wait in the queue because a trap
+    /// routine runs ("Interrupts are always disabled during the evaluation
+    /// of a trap routine", 3HAC050946-001 rev L p. 116) get a log line.
+    fn note_queued(&mut self, generated: &[u32]) {
+        if self.interrupts.in_trap == 0 {
+            return;
+        }
+        for id in generated {
+            self.record_now(
+                LogKind::Interrupt,
+                rapid_sys::interrupt_queued_line(*id, self.clock),
+            );
+        }
+    }
+
+    /// The hold sample at the end of a wait: from the clock on the robot
+    /// stands where its planned moves end. Left out while the robot is
+    /// still on a path (a wait inside a trap routine that interrupted a
+    /// move): the path's own samples are there, and the trajectory's times
+    /// never go back.
+    pub(crate) fn hold_sample(&mut self) {
+        if self.trajectory.last().is_none_or(|s| self.clock >= s.t) {
+            self.trajectory.push(TrajSample {
+                t: self.clock,
+                joints: self.joints,
+            });
         }
     }
 
@@ -2891,16 +3045,25 @@ impl Engine {
                     self.event_change(sig, &name, value, IoSource::Pulse, Some(text));
                 }
             }
+            EventKind::Timer { id, token } => {
+                // A timer of an interrupt deleted (or ordered anew) since it
+                // started does nothing.
+                if let Some(fired) = self.interrupts.on_timer(id, token, event.t) {
+                    if let Some((next, token)) = fired.next {
+                        self.io.schedule(next, EventKind::Timer { id, token });
+                    }
+                    if fired.generated {
+                        self.note_queued(&[id]);
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     /// A timed wait is over: the hold sample and the log line.
     pub(crate) fn end_wait_time(&mut self, seconds: f64) {
-        self.trajectory.push(TrajSample {
-            t: self.clock,
-            joints: self.joints,
-        });
+        self.hold_sample();
         self.record(
             LogKind::Wait,
             format!("WaitTime {} s (t={:.3} s)", fmt_num(seconds), self.clock),
@@ -2919,10 +3082,7 @@ impl Engine {
         since: f64,
         span: Span,
     ) {
-        self.trajectory.push(TrajSample {
-            t: self.clock,
-            joints: self.joints,
-        });
+        self.hold_sample();
         self.marks.push(ExecMark {
             t_start: since,
             t_end: self.clock,
@@ -3132,7 +3292,7 @@ impl Engine {
         depth: usize,
     ) -> Result<Value, Flow> {
         // Externals resolve against predefined system data, in this order:
-        // ERRNO, LONG_JMP_ALL_ERR (not supported), the motion data of
+        // ERRNO, INTNO, LONG_JMP_ALL_ERR (not supported), the motion data of
         // `sysdata`, the error and dionum constants of `rapid_sys`, then
         // the run's signals (predefined data wins: "if other data with the
         // same name is defined then these signals cannot be used",
@@ -3151,6 +3311,17 @@ impl Engine {
                     ));
                 };
                 return Ok(Value::Num(n));
+            }
+            // INTNO: the number of the most recent interrupt (Kernel p. 117,
+            // read only).
+            if name.identity == rapid_sys::INTNO {
+                if !place.projections.is_empty() {
+                    return Err(fatal(rapid_sys::INTNO_HAS_NO_COMPONENTS, place.span));
+                }
+                let Some(n) = self.interrupts.intno else {
+                    return Err(fatal(rapid_sys::INTNO_BEFORE_ANY_INTERRUPT, place.span));
+                };
+                return Ok(Value::Num(f64::from(n)));
             }
             if name.identity == rapid_sys::LONG_JMP_ALL_ERR {
                 return Err(fatal(rapid_sys::LONG_JMP_NOT_YET, place.span));

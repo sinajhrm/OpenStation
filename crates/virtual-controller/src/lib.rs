@@ -28,8 +28,7 @@
 //! [`sysdata`]. Honest v1 boundaries (logged or hard errors, never silent)
 //! are listed in the module comment of [`exec`]: among them, a zone between
 //! a joint move and a linear or circular move runs as a stop point (what is
-//! left of A18), and stationary tools and interrupts are "not yet"
-//! errors.
+//! left of A18), and stationary tools are "not yet" errors.
 //!
 //! Resumable machine (M4-c2): a run is a [`machine::Machine`], which keeps
 //! the routine activations on an explicit stack and runs one instruction
@@ -78,13 +77,20 @@
 //! `WaitUntil` take `\MaxTime` (a time-out raises `ERR_WAIT_MAXTIME` for
 //! the error handler), `\TimeFlag`, `\ErrorNumber`, `\TimeOutSignal` and
 //! `\TimeOutGOSignal` / `\TimeOutGOValue`; `WaitUntil` also `\PollRate`
-//! and `\InPos`, and evaluates its condition at poll instants. Interrupts
-//! come next (M4-b1).
+//! and `\InPos`, and evaluates its condition at poll instants.
+//!
+//! Interrupts (M4-b1a): `CONNECT`, `ISignalDI`, `ISignalDO`, `ITimer`,
+//! `IDelete` and `INTNO`. A trap routine runs at the time of its interrupt,
+//! also during a wait or while the robot moves, as an activation pushed on
+//! top of the one it interrupts; every trap routine that ran is in
+//! [`exec::RunReport::traps`]. Interrupt control (`ISleep`, `IWatch`,
+//! `IDisable`, `IEnable`) comes next (M4-b1b).
 
 pub mod exec;
 pub mod execlog;
 pub mod faults;
 pub mod inspect;
+mod interrupts;
 pub mod io;
 pub mod machine;
 pub mod motion_settings;

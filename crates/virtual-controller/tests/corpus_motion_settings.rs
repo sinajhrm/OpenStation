@@ -141,11 +141,14 @@ fn corpus_19_pick_place_cell_runs_past_its_settings() {
 
 #[test]
 fn corpus_38_whole_cell_demo_runs_past_its_settings() {
-    // configure: ConfL \Off; AccSet 90, 90; CONNECT; ISignalDI (not built
-    // yet, which is where the run stops today).
+    // configure: ConfL \Off; AccSet 90, 90; CONNECT; ISignalDI. Since the
+    // interrupt instructions run (M4-b1a) the run goes on into the cell's
+    // cycle, where today it stops at a wait the program's handlers do not
+    // recover.
     let (source, report) = run_corpus("38-whole-cell-demo.mod");
     assert_logged(&report, NOTE_RAMP);
     assert_ran_past(&source, &report, "AccSet 90, 90;");
+    assert_ran_past(&source, &report, "ISignalDI di_guard, 0, guard_int;");
 }
 
 /// The data and the lines of `04-motion-basic`, with the circle point of

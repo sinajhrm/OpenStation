@@ -38,7 +38,11 @@
 //!
 //! A call into the module pushes an activation (one routine invocation:
 //! its parameters, its own data and where it is in its body); a return
-//! pops it and writes its by-reference parameters back. An error looks
+//! pops it and writes its by-reference parameters back. A trap routine is
+//! an activation the system pushes in response to an interrupt, on top of
+//! the one it interrupts (an instruction about to run, a wait, or the
+//! robot on its path, all left as they are); its return goes back there,
+//! and an error never leaves it for the activation below. An error looks
 //! for a handler activation by activation, the handler's filter evaluated
 //! in that activation's frame. The rules are the kernel's (3HAC050946-001
 //! rev L §7.1) as the module comment of `exec` states them.
@@ -76,7 +80,8 @@ use program_ir::ir::{
 
 use crate::exec::{
     Engine, ExecMark, ExecOptions, Flow, Frame, IoEvent, RecordAt, RunError, RunReport, STOPPED,
-    Step, TrajSample, WriteBack, fatal, flushes_first, is_compound_head, raise, wait_forever,
+    Step, TrajSample, TrapRun, WriteBack, fatal, flushes_first, is_compound_head, raise,
+    wait_forever,
 };
 use crate::execlog::{ExecLog, LogKind};
 use crate::faults::Fault;
@@ -233,6 +238,11 @@ enum OnReturn {
         writebacks: Vec<WriteBack>,
         call_span: Span,
     },
+    /// A trap routine the system started in response to an interrupt, on
+    /// top of the activation it interrupted (which keeps its own program
+    /// counter and its wait). Its return goes back to the point of the
+    /// interrupt; `run` is its entry in the report's trap list.
+    Trap { run: usize },
 }
 
 /// What one step of a stack did.
@@ -258,6 +268,19 @@ fn body_of(routine: &RoutineIr, in_handler: bool) -> &Body {
         (Some(handler), true) => &handler.body,
         _ => &routine.body,
     }
+}
+
+/// Whether the instruction `kind` of `act` returns from a trap routine (a
+/// RETURN in its body or its error handler). The moves the trap routine
+/// queued are played before it, as a step of the trap routine, like any
+/// flushing instruction (A28): the trap routine waits for the robot, and
+/// it returns, with its line and its end time, when the robot has finished.
+/// Played at the return instead, nothing would wait for them: the
+/// interrupted routine waits for the robot only when it was interrupted
+/// between two statements, not in a wait, so its next output would come
+/// while the robot is still on the trap routine's path.
+fn returns_from_trap(act: &Activation, kind: &InstrKind) -> bool {
+    matches!(act.on_return, OnReturn::Trap { .. }) && matches!(kind, InstrKind::Return { .. })
 }
 
 /// The body `act` is in, in `module`.
@@ -297,21 +320,124 @@ fn polls_passed(t0: f64, period: f64, polls: u64, clock: f64) -> u64 {
     k
 }
 
-/// The top activation of `stack` ends with `flow`: it leaves the stack,
-/// and the instruction that called it fails with `flow`. When it was the
-/// stack's first activation, `flow` goes to whoever steps the stack.
-fn pass_up(stack: &mut Vec<Activation>, flow: Flow) -> Result<Progress, Flow> {
-    stack.pop();
-    match stack.last_mut() {
-        Some(caller) => {
-            caller.carried = Some(flow);
-            Ok(Progress::Ran)
-        }
-        None => Err(flow),
-    }
-}
-
 impl Engine {
+    /// The top activation of `stack` ends with `flow`: it leaves the stack,
+    /// and the instruction that called it fails with `flow`. When it was
+    /// the stack's first activation, `flow` goes to whoever steps the
+    /// stack. A trap routine passes nothing on: its error reaches the
+    /// system error handler (Kernel p. 98), which ends the run.
+    fn pass_up(&mut self, stack: &mut Vec<Activation>, flow: Flow) -> Result<Progress, Flow> {
+        if let Some(done) = stack.pop()
+            && let OnReturn::Trap { run } = done.on_return
+        {
+            let trap = self.trap_ended(run);
+            return Err(match flow {
+                Flow::Raised { errno, span } => {
+                    fatal(rapid_sys::error_from_trap(errno, &trap), span)
+                }
+                other => other,
+            });
+        }
+        match stack.last_mut() {
+            Some(caller) => {
+                caller.carried = Some(flow);
+                Ok(Progress::Ran)
+            }
+            None => Err(flow),
+        }
+    }
+
+    /// The trap routine of the report's entry `run` is over (it returned,
+    /// or its error ends the run): its end time, and interrupts may start
+    /// trap routines again. Returns its name.
+    fn trap_ended(&mut self, run: usize) -> String {
+        self.interrupts.in_trap = self.interrupts.in_trap.saturating_sub(1);
+        match self.traps.get_mut(run) {
+            Some(entry) => {
+                entry.t_end = self.clock;
+                entry.trap.clone()
+            }
+            None => String::new(),
+        }
+    }
+
+    /// Whether the trap routine of a waiting interrupt may start now on
+    /// `stack` (or a full queue must end the run): something runs there,
+    /// no trap routine runs ("Interrupts are always disabled during the
+    /// evaluation of a trap routine", Kernel p. 116), and no move waits in
+    /// the look-ahead queue (the moves the routine has queued are played
+    /// first; the trap routine then starts at the same clock).
+    fn can_deliver(&self, stack: &[Activation]) -> bool {
+        self.interrupts.deliverable() && !stack.is_empty() && self.queued_moves() == 0
+    }
+
+    /// Start the trap routine of the next interrupt in the queue, when one
+    /// may start ([`can_deliver`](Self::can_deliver)): its activation is
+    /// pushed on top of the one it interrupts, which keeps its program
+    /// counter and its wait (a timed wait, a wait on a signal, the robot
+    /// on its path) as they are. The trap routine's statements then run
+    /// one step at a time at the clock, the time of the interrupt (Kernel
+    /// p. 115: the response takes place "at the entry of next ...
+    /// statement", "after the last statement of a statement list" and "any
+    /// time during the execution of a waiting routine"). Returns whether
+    /// one started.
+    fn deliver(&mut self, module: &ModuleIr, stack: &mut Vec<Activation>) -> Result<bool, Flow> {
+        if !self.can_deliver(stack) {
+            return Ok(false);
+        }
+        let Some((intno, trap)) = self.interrupts.next_deliverable() else {
+            return Ok(false);
+        };
+        let Some(routine) = module.routines.get(trap) else {
+            return Err(fatal(
+                "internal: an interrupt is connected to a routine that does not exist",
+                module.span,
+            ));
+        };
+        // ASSUMPTION: A-M4-U2 - the trap routine starts at the very time
+        // the interrupt is generated; the kernel's "delay of 2-30 ms
+        // between interrupt recognition and response" (Kernel p. 115) is
+        // not modelled (docs/decisions.md, package M4-b1a).
+        self.interrupts.intno = Some(intno);
+        self.interrupts.in_trap += 1;
+        self.interrupts.motion_at_trap = self.motion_until;
+        let run = self.traps.len();
+        self.traps.push(TrapRun {
+            intno,
+            trap: routine.name.display.clone(),
+            t_start: self.clock,
+            t_end: f64::NAN,
+        });
+        self.at = RecordAt {
+            routine: u32::try_from(trap).ok(),
+            span: routine.span,
+            t: Some(self.clock),
+        };
+        self.record(
+            LogKind::Interrupt,
+            rapid_sys::trap_started_line(&routine.name.display, intno, self.clock),
+        );
+        // The depth limit counts a trap routine like a call.
+        let depth = stack.last().map_or(0, |a| a.depth + 1);
+        match self.enter_routine(module, trap, Vec::new(), depth, OnReturn::Trap { run }) {
+            Ok(act) => {
+                stack.push(act);
+                Ok(true)
+            }
+            // Its own data could not be given its values: an error of the
+            // trap routine.
+            Err(flow) => {
+                let name = self.trap_ended(run);
+                Err(match flow {
+                    Flow::Raised { errno, span } => {
+                        fatal(rapid_sys::error_from_trap(errno, &name), span)
+                    }
+                    other => other,
+                })
+            }
+        }
+    }
+
     /// Start the program: give the module's data its start values (a
     /// fresh load every run), find the entry routine and put its
     /// activation on `stack`. `module` is the engine's program.
@@ -520,6 +646,15 @@ impl Engine {
         while let Some(event) = self.io.pop_due(self.event_horizon()) {
             self.apply_event(event)?;
         }
+        // An interrupt the full queue had no room for ends the run (it is
+        // found here, at the next event or step, whatever generated it;
+        // reported once).
+        if let Some((intno, t)) = self.interrupts.overflow.take() {
+            return Err(fatal(
+                rapid_sys::interrupt_queue_full(intno, t),
+                self.at.span,
+            ));
+        }
         Ok(())
     }
 
@@ -570,14 +705,22 @@ impl Engine {
     }
 
     /// The events due now are applied; then what `stack` needs next: a
-    /// step, or time up to the next instant of its top activation's wait
-    /// (the next event, or the end of the wait, whichever is first).
+    /// step (an instruction, the end of a wait that is over, or the start
+    /// of a trap routine), or time up to the next instant of its top
+    /// activation's wait (the next event, or the end of the wait,
+    /// whichever is first).
     ///
     /// A wait on a signal that no event can end is the honest "would wait
     /// forever" error; one whose next event lies past the run's time limit
     /// ends there.
     pub(crate) fn poll(&mut self, stack: &mut [Activation]) -> Result<Poll, Flow> {
         self.pump()?;
+        // A trap routine that may start starts now, whatever the top
+        // activation waits for (Kernel p. 115: "any time during the
+        // execution of a waiting routine").
+        if self.can_deliver(stack) {
+            return Ok(Poll::Run);
+        }
         let Some(b) = stack.last_mut().and_then(|a| a.blocked.as_mut()) else {
             return Ok(Poll::Run);
         };
@@ -760,6 +903,24 @@ impl Engine {
                 }
                 Ok(Progress::Ran)
             }
+            // Kernel p. 117: "The execution continues at the point of the
+            // interrupt." The interrupted activation is on top again, as
+            // it was: an instruction about to run, or a wait, which the
+            // next step looks at again (a wait on a signal ends at once
+            // when the signal now has the value; a timed wait and the
+            // robot's path keep their end; a wait on a condition looks at
+            // its next poll instant). The moves the trap routine queued
+            // were played, and the robot has finished them, before its
+            // return (`returns_from_trap`): the return is at the clock.
+            OnReturn::Trap { run } => {
+                let trap = self.trap_ended(run);
+                self.at.t = Some(self.clock);
+                self.record(
+                    LogKind::Interrupt,
+                    rapid_sys::trap_returned_line(&trap, self.clock),
+                );
+                Ok(Progress::Ran)
+            }
         }
     }
 
@@ -784,12 +945,18 @@ impl Engine {
         module: &ModuleIr,
         stack: &mut Vec<Activation>,
     ) -> Result<Progress, Flow> {
-        // The common case first: no event due and no wait. Two compares,
-        // so that an instruction of pure logic costs what it did before
-        // waits were states.
-        if self.event_due() || stack.last().is_some_and(|a| a.blocked.is_some()) {
+        // The common case first: no event due, no interrupt waiting and no
+        // wait. Three compares, so that an instruction of pure logic costs
+        // what it did before waits were states and interrupts existed.
+        if self.event_due()
+            || self.interrupts.waiting()
+            || stack.last().is_some_and(|a| a.blocked.is_some())
+        {
             if let Poll::Instant(t) = self.poll(stack)? {
                 self.take_instant(t, stack)?;
+                return Ok(Progress::Ran);
+            }
+            if self.deliver(module, stack)? {
                 return Ok(Progress::Ran);
             }
             if stack.last().is_some_and(|a| a.blocked.is_some()) {
@@ -808,8 +975,13 @@ impl Engine {
         module: &ModuleIr,
         stack: &mut Vec<Activation>,
     ) -> Result<Progress, Flow> {
+        let planned = self.motion_until;
         let result = self.step_instruction(module, stack);
+        // The step played a path: the activation waits for the robot. (A
+        // trap routine that runs while the robot is still on the path it
+        // interrupted has played none, and goes on at the clock.)
         if self.motion_until > self.clock
+            && self.motion_until > planned
             && result.is_ok()
             && let Some(top) = stack.last_mut()
             && top.blocked.is_none()
@@ -973,10 +1145,7 @@ impl Engine {
     /// names the wait in the log. Returns whether the instruction is
     /// complete (the program goes on after it).
     fn wait_timed_out(&mut self, act: &mut Activation, blocked: &Blocked, what: &str) -> bool {
-        self.trajectory.push(TrajSample {
-            t: self.clock,
-            joints: self.joints,
-        });
+        self.hold_sample();
         self.marks.push(ExecMark {
             t_start: blocked.since,
             t_end: self.clock,
@@ -1082,6 +1251,16 @@ impl Engine {
                         routine.span,
                     ));
                 }
+                // The end of a trap routine with moves still queued plays
+                // them first, as a step of the trap routine (see
+                // `returns_from_trap`); the routine returns when the robot
+                // has finished them.
+                if matches!(act.on_return, OnReturn::Trap { .. }) && self.queued_moves() > 0 {
+                    if let Err(flow) = self.flush_motion() {
+                        break 'run Err(flow);
+                    }
+                    return Ok(Progress::Flushed);
+                }
                 // End of the routine's own body: a procedure returns.
                 return self.return_from(stack, None);
             };
@@ -1092,8 +1271,12 @@ impl Engine {
                 // Flush before effect, as a step of its own: the queued
                 // moves are planned and the clock moves to their end; the
                 // instruction itself runs at the next step, which the
-                // observer allows when the robot has arrived.
-                if self.queued_moves() > 0 && flushes_first(&instr.kind) {
+                // observer allows when the robot has arrived. A RETURN
+                // that ends a trap routine flushes too: the moves are the
+                // trap routine's, and nothing below it may wait for them.
+                if self.queued_moves() > 0
+                    && (flushes_first(&instr.kind) || returns_from_trap(act, &instr.kind))
+                {
                     if let Err(flow) = self.flush_motion() {
                         break 'run Err(flow);
                     }
@@ -1106,6 +1289,14 @@ impl Engine {
             // compiler made of the control statements.
             if !matches!(instr.kind, InstrKind::Jump { .. }) {
                 self.record_exec();
+            }
+            // A trap routine that interrupted the robot on its path may not
+            // move it: the path would have to be stored and restored.
+            if self.interrupts.in_trap > 0
+                && self.clock < self.motion_until
+                && matches!(instr.kind, InstrKind::Motion(_))
+            {
+                break 'run Err(fatal(rapid_sys::MOVE_IN_TRAP_WHILE_MOVING, instr.span));
             }
             let result = self.exec_instr(module, instr, &mut act.frame, act.depth);
             // The retried instruction completed: execution moves past
@@ -1237,12 +1428,25 @@ impl Engine {
                 errno: raised,
                 span,
             }) => {
+                // Instr p. 581: "If the RAISE instruction is present in a
+                // trap routine, the error is dealt with by the system's
+                // error handler" (its own error handler is not asked).
+                if let OnReturn::Trap { run } = act.on_return
+                    && !act.in_handler
+                    && matches!(
+                        body.instrs.get(act.pc).map(|i| &i.kind),
+                        Some(InstrKind::RaiseError { .. })
+                    )
+                {
+                    let trap = self.trap_ended(run);
+                    return Err(fatal(rapid_sys::raise_in_trap(raised, &trap), span));
+                }
                 if act.in_handler {
                     let Some(n) = raised else {
                         // A raise without a number passes the handled
                         // error on to the caller (kernel §7.1).
                         let handled = act.errno;
-                        return pass_up(
+                        return self.pass_up(
                             stack,
                             Flow::Raised {
                                 errno: handled,
@@ -1279,7 +1483,7 @@ impl Engine {
                     return Err(fatal(message, span));
                 }
                 let Some(handler) = &routine.error_handler else {
-                    return pass_up(
+                    return self.pass_up(
                         stack,
                         Flow::Raised {
                             errno: raised,
@@ -1293,14 +1497,14 @@ impl Engine {
                     // like an error without a handler here does.
                     let fv = match self.eval(f, &mut act.frame, act.depth) {
                         Ok(v) => v.as_num().map_err(|e| fatal(e, f.span()))?,
-                        Err(flow) => return pass_up(stack, flow),
+                        Err(flow) => return self.pass_up(stack, flow),
                     };
                     if raised == Some(fv) {
                         matches = true;
                     }
                 }
                 if !matches {
-                    return pass_up(
+                    return self.pass_up(
                         stack,
                         Flow::Raised {
                             errno: raised,
@@ -1319,7 +1523,7 @@ impl Engine {
                         routine.name.display,
                         // An instruction that played a path before it
                         // failed is done at the path's end.
-                        self.planned_end()
+                        self.instruction_time()
                     ),
                 );
                 act.failed_pc = act.pc;
@@ -1469,11 +1673,13 @@ impl Machine {
             // so every cut of the time gives the same run.
             if self.ending.is_none()
                 && !self.core.event_due()
+                && !self.core.interrupts.waiting()
                 && !self.stack.last().is_some_and(|a| a.blocked.is_some())
             {
-                // Nothing due and nothing waits: the next instruction.
+                // Nothing due, no interrupt waiting and nothing waits: the
+                // next instruction.
                 match self.core.step_ready(&self.module, &mut self.stack) {
-                    Ok(Progress::Finished { .. }) => self.ending = Some(None),
+                    Ok(Progress::Finished { .. }) => self.program_ended(None),
                     Ok(Progress::Ran | Progress::Flushed) => {}
                     Err(flow) => self.end_with(flow),
                 }
@@ -1526,7 +1732,7 @@ impl Machine {
     fn step(&mut self) {
         if self.ending.is_none() {
             match self.core.step_once(&self.module, &mut self.stack) {
-                Ok(Progress::Finished { .. }) => self.ending = Some(None),
+                Ok(Progress::Finished { .. }) => self.program_ended(None),
                 Ok(Progress::Ran | Progress::Flushed) => {}
                 Err(flow) => self.end_with(flow),
             }
@@ -1544,7 +1750,7 @@ impl Machine {
     /// The program ends with `flow`. The run is over when the robot has
     /// finished what was planned (the next steps see to that).
     fn end_with(&mut self, flow: Flow) {
-        self.ending = Some(match flow {
+        let error = match flow {
             Flow::Stop => {
                 self.stack.clear();
                 None
@@ -1557,7 +1763,24 @@ impl Machine {
                 },
                 span,
             }),
-        });
+        };
+        self.program_ended(error);
+    }
+
+    /// The program has ended (cleanly with `None`): the robot still
+    /// finishes its planned moves, and nothing responds to interrupts any
+    /// more. "Interrupts that come or have not been handled when program
+    /// execution is stopped will be neglected" (Instr pp. 163-164): the
+    /// connections and the queue are dropped.
+    fn program_ended(&mut self, error: Option<RunError>) {
+        self.core.interrupts.drop_all();
+        // A trap routine the end interrupted ends with it.
+        for run in &mut self.core.traps {
+            if run.t_end.is_nan() {
+                run.t_end = self.core.clock;
+            }
+        }
+        self.ending = Some(error);
     }
 
     /// The run is over: the last lines of the log.
@@ -1617,6 +1840,7 @@ impl Machine {
             instructions: self.core.instructions,
             marks,
             closest: self.core.closest.clone(),
+            traps: self.core.traps.clone(),
             error: self.error().cloned(),
         }
     }
@@ -1641,6 +1865,7 @@ impl Machine {
             instructions: self.core.instructions,
             marks,
             closest: self.core.closest,
+            traps: self.core.traps,
             error,
         }
     }
