@@ -49,6 +49,12 @@ const SITES: &[(&str, &str, &str)] = &[
     // the AWS and Azure command-line tools) and the `auth=helper:` token
     // command.
     ("ai-core/src/auth/process.rs", "Command::new", "TokenHelper"),
+    // Its start without a console window (`process::CommandExt`).
+    (
+        "ai-core/src/auth/process.rs",
+        "process::Command",
+        "TokenHelper",
+    ),
     (
         "ai-core/src/secrets/mod.rs",
         "process::Command",

@@ -340,16 +340,20 @@ impl Helpers {
             },
         )
         .map_err(|d| d.to_string())?;
-        let out = if cfg!(windows) {
-            std::process::Command::new("cmd")
-                .args(["/C", command])
-                .output()
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", command]);
+            c
         } else {
-            std::process::Command::new("sh")
-                .args(["-c", command])
-                .output()
-        }
-        .map_err(|e| format!("the token command could not start: {e}"))?;
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", command]);
+            c
+        };
+        // No console window from the optimized Windows program.
+        crate::auth::no_window(&mut cmd);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("the token command could not start: {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             // The message reaches the chat and the Command line: no secret

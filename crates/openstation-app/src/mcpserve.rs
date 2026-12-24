@@ -805,9 +805,12 @@ pub mod setup {
                 },
             )
             .map_err(|d| d.to_string())?;
-            let out = std::process::Command::new(&tool)
-                .args(["mcp", "add"])
-                .arg(&path)
+            let mut cmd = std::process::Command::new(&tool);
+            cmd.args(["mcp", "add"]).arg(&path);
+            // A console program: no console window flashes up from the
+            // window (the optimized program has no console to share).
+            crate::ext::runtime::no_window(&mut cmd);
+            let out = cmd
                 .output()
                 .map_err(|e| format!("{}: {e}", tool.display()))?;
             let said = String::from_utf8_lossy(if out.status.success() {

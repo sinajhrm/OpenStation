@@ -203,8 +203,10 @@ pub fn uv_command(paths: &ExtPaths, uv: &Path, online: bool, managed: bool, env:
     cmd
 }
 
-/// No console window for a console program started from the window.
-fn no_window(cmd: &mut Command) {
+/// No console window for a console program started from the window (the
+/// optimized Windows program has no console to share with it; `mcpserve`
+/// starts the agent registry's program through here too).
+pub(crate) fn no_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

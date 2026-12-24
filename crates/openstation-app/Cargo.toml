@@ -52,9 +52,11 @@ log = "0.4"
 # ADR-012: the Windows clipboard for copy and paste with other programs
 # (`osclip`). Already in the build through winit and wgpu; eframe's own
 # clipboard feature brings BSL-1.0 crates, which conventions.md does not
-# allow.
+# allow. Package REL-b1a adds Win32_System_Console: the optimized program
+# has no console window and attaches to the terminal that started it
+# (`osconsole`: AttachConsole, GetStdHandle).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 
 [dev-dependencies]
 # OpenStation's own fuzz engine (dev-only workspace crate, std only; decision

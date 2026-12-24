@@ -28,6 +28,10 @@ pub mod ini;
 mod process;
 pub mod sigv4;
 
+/// No console window for a program the sign-in starts (the token command
+/// of `secrets` uses it too).
+pub(crate) use process::no_window;
+
 use crate::http::{HttpRequest, Transport};
 use crate::providers::{Auth, AwsSource, Provider};
 use crate::secrets::{Helpers, Redactor, SecretStore, key_name};

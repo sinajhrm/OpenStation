@@ -89,6 +89,18 @@
 //!   crash hook first; `--script`, `--exec` and verification runs write no
 //!   report (`--script` and `--exec` read the settings folder's reports in
 //!   `crash.list` / `crash.show`).
+//!
+//! On Windows the optimized program is built for the GUI subsystem: started
+//! from Explorer or a shortcut it opens no console window. Before it prints
+//! its first line (every line, the window's error and a panic's message
+//! included) it attaches to the console of the terminal that started it
+//! when its output is not already redirected (`osconsole`), so every flag
+//! above prints where it did before; pipes and files (MCP clients, scripts,
+//! CI) are used as they are. The debug build keeps its console. To build the
+//! optimized program with a console again, remove the `windows_subsystem`
+//! attribute below (docs/decisions.md, package REL-b1a).
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use eframe::egui;
 use openstation_app::ui::{OpenStationApp, SmokeMode, Startup, TAB_FLAGS, TOOL_FLAGS};
@@ -97,18 +109,29 @@ use station_model::scene::DisplayMode;
 /// Marker returned by `--smoke` runs for log scraping in CI.
 const SMOKE_OK: &str = "smoke: window opened and closed cleanly";
 
+/// Give this run the terminal that started it, once, before its first
+/// line: the optimized Windows program has no console of its own
+/// (`osconsole`). A window that prints nothing never attaches, so it stays
+/// apart from the terminal (closing that does not close the window). A
+/// panic's message attaches through the hook `main` installs.
+fn terminal() {
+    let _ = openstation_app::osconsole::attach_once();
+}
+
 /// Print a line to standard output, scrubbed of every secret registered
 /// in this run (`ai_core::secrets::Redactor`): every line this program
 /// prints goes through here or [`say_err`], so a key typed in a script or
 /// sent to `--serve` never shows in its output.
 #[allow(clippy::print_stdout)] // the CLI's output
 fn say(line: &str) {
+    terminal();
     println!("{}", ai_core::secrets::Redactor::scrub(line));
 }
 
 /// [`say`] for standard error (errors; the `--mcp` log).
 #[allow(clippy::print_stderr)] // the CLI's output
 fn say_err(line: &str) {
+    terminal();
     eprintln!("{}", ai_core::secrets::Redactor::scrub(line));
 }
 
@@ -219,6 +242,10 @@ fn main() -> eframe::Result {
         crash_folder(),
         openstation_app::diag::crash::CrashInfo::of_this_build(),
     );
+    // Then: a panic's message on standard error reaches the terminal that
+    // started the optimized Windows program (with or without the crash
+    // hook; `osconsole`).
+    openstation_app::osconsole::attach_before_panic_message();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
         say(&openstation_app::diag::version_line());
@@ -257,6 +284,10 @@ fn main() -> eframe::Result {
     // MCP for AI applications (they start this): the open window's
     // station when it takes MCP, else a headless one (`--open` a file).
     if args.iter().any(|a| a == "--mcp") {
+        // Speaks over standard input and output: an AI application gives
+        // pipes (kept as they are); typed into a terminal, it takes that
+        // terminal before reading.
+        terminal();
         let open = args
             .iter()
             .position(|a| a == "--open")
@@ -462,6 +493,9 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OpenStation")
+            // OpenStation's own icon (drawn by `appicon`), for the title
+            // bar, the taskbar and the other windows it opens.
+            .with_icon(openstation_app::appicon::window_icon())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
         renderer: eframe::Renderer::Wgpu,
@@ -600,7 +634,12 @@ fn main() -> eframe::Result {
     );
     // The window closed: what it tried on the network.
     write_net_report();
-    ran?;
+    // Printed here, not by returning it (std would print it without the
+    // terminal attach of the optimized Windows program).
+    if let Err(e) = ran {
+        say_err!("Error: {e}");
+        exit_with(1);
+    }
     if is_smoke {
         say!("{SMOKE_OK}");
     }

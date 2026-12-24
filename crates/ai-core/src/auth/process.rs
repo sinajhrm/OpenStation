@@ -95,6 +95,23 @@ impl Running for std::process::Child {
     }
 }
 
+/// Start `cmd` without a console window of its own. The optimized Windows
+/// program has no console (it is built for the GUI subsystem), so a console
+/// program it starts would otherwise open one for a moment; the pipes work
+/// the same either way. Nothing changes on other systems
+/// (docs/decisions.md, package REL-b1a).
+pub(crate) fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// `CREATE_NO_WINDOW` (Microsoft's "Process Creation Flags").
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// Run `argv` with no input, within `limits`, looking for the program as
 /// `lookup` says.
 ///
@@ -117,12 +134,13 @@ pub fn run(argv: &[String], limits: &RunLimits<'_>, lookup: Lookup) -> Result<Cm
     )
     .map_err(|d| d.to_string())?;
     let start = |name: &str| {
-        Command::new(name)
-            .args(args)
+        let mut cmd = Command::new(name);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        no_window(&mut cmd);
+        cmd.spawn()
     };
     let could_not_start = |e: std::io::Error| format!("{program} could not start: {e}");
     let mut child = match start(program) {

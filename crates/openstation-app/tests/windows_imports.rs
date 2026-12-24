@@ -174,6 +174,19 @@ fn u32_at(pe: &[u8], at: usize, what: &str) -> Result<usize, String> {
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
 }
 
+/// Where the COFF header starts, after the DOS stub's "MZ" and the
+/// "PE\0\0" signature it points to (Microsoft PE format).
+fn coff_at(bytes: &[u8]) -> Result<usize, String> {
+    if bytes_at(bytes, 0, 2, "the DOS header")? != b"MZ" {
+        return Err("not a Windows program: it does not start with MZ".to_owned());
+    }
+    let pe = u32_at(bytes, 0x3C, "the DOS header")?;
+    if bytes_at(bytes, pe, 4, "the PE signature")? != b"PE\0\0" {
+        return Err("not a Windows program: the PE signature is missing".to_owned());
+    }
+    Ok(pe + 4)
+}
+
 /// One section of the file: where its bytes sit in memory and in the file.
 struct Section {
     rva: usize,
@@ -193,14 +206,7 @@ impl<'a> Pe<'a> {
     /// Reads the headers (Microsoft PE format: DOS stub, "PE\0\0", COFF
     /// header, optional header with its data directories, section table).
     fn read(bytes: &'a [u8]) -> Result<Self, String> {
-        if bytes_at(bytes, 0, 2, "the DOS header")? != b"MZ" {
-            return Err("not a Windows program: it does not start with MZ".to_owned());
-        }
-        let pe = u32_at(bytes, 0x3C, "the DOS header")?;
-        if bytes_at(bytes, pe, 4, "the PE signature")? != b"PE\0\0" {
-            return Err("not a Windows program: the PE signature is missing".to_owned());
-        }
-        let coff = pe + 4;
+        let coff = coff_at(bytes)?;
         let section_count = u16_at(bytes, coff + 2, "the COFF header")?;
         let optional_size = u16_at(bytes, coff + 16, "the COFF header")?;
         let optional = coff + 20;
@@ -302,6 +308,25 @@ fn imported_dlls(pe: &[u8]) -> Result<Vec<String>, String> {
     let mut names = pe.table_names(1, 20, 12, "the import table")?;
     names.extend(pe.table_names(13, 32, 4, "the delay-load table")?);
     Ok(names)
+}
+
+/// `IMAGE_SUBSYSTEM_WINDOWS_GUI`: "The Windows graphical user interface
+/// (GUI) subsystem" (Microsoft's PE format page, "Windows Subsystem").
+const SUBSYSTEM_GUI: usize = 2;
+/// `IMAGE_SUBSYSTEM_WINDOWS_CUI`: "The Windows character subsystem".
+const SUBSYSTEM_CONSOLE: usize = 3;
+
+/// The subsystem a program file asks for: the optional header's
+/// `Subsystem` field, "68/68 | 2 | Subsystem" (offset in PE32 / PE32+,
+/// size; Microsoft's PE format page). Read on its own, after the headers
+/// before it, so a file that ends inside the field is an error of its own.
+fn subsystem(bytes: &[u8]) -> Result<usize, String> {
+    let optional = coff_at(bytes)? + 20;
+    u16_at(
+        bytes,
+        optional + 68,
+        "the optional header's Subsystem field",
+    )
 }
 
 /// The position of data directory `index` in a [`tiny_program`] file.
@@ -541,4 +566,68 @@ fn a_damaged_program_file_is_an_error_not_a_pass() {
     lost[import_dir..import_dir + 4].copy_from_slice(&0x9000u32.to_le_bytes());
     let e = imported_dlls(&lost).unwrap_err();
     assert!(e.contains("outside every section"), "{e}");
+}
+
+/// The optimized program opens no console window (the GUI subsystem); the
+/// debug build keeps its console for developers (`windows_subsystem` in
+/// main.rs, docs/decisions.md, package REL-b1a). This test is built with
+/// the same profile as the program it reads, so `cargo test` checks the
+/// debug build and `cargo test --release` the optimized one. CI's test
+/// runs are debug builds, so the optimized half runs only in a release
+/// test run (the release workflow's Windows job, REL-b1b/REL-b3); the
+/// attribute itself is checked in every build by
+/// [`the_optimized_program_asks_for_the_gui_subsystem`].
+#[test]
+fn the_program_has_the_subsystem_of_its_build() {
+    let exe = env!("CARGO_BIN_EXE_openstation-app");
+    let bytes = std::fs::read(exe).unwrap_or_else(|e| panic!("{exe}: {e}"));
+    let found = subsystem(&bytes).unwrap_or_else(|e| panic!("{exe}: {e}"));
+    let (want, what) = if cfg!(debug_assertions) {
+        (SUBSYSTEM_CONSOLE, "the console subsystem (a debug build)")
+    } else {
+        (SUBSYSTEM_GUI, "the GUI subsystem (an optimized build)")
+    };
+    assert_eq!(found, want, "{exe} should ask for {what}");
+}
+
+/// The attribute that makes the optimized Windows program a GUI program is
+/// in main.rs as decided (docs/decisions.md, package REL-b1a), checked in
+/// the debug builds CI tests too: removing it, or giving it to the debug
+/// build, fails here.
+#[test]
+fn the_optimized_program_asks_for_the_gui_subsystem() {
+    let main = include_str!("../src/main.rs");
+    let attribute =
+        "#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = \"windows\")]";
+    assert_eq!(
+        main.lines().filter(|l| l.trim() == attribute).count(),
+        1,
+        "main.rs should carry, once, the line {attribute}"
+    );
+    assert!(
+        !main.lines().any(|l| {
+            let l = l.trim();
+            l.contains("windows_subsystem") && !l.starts_with("//") && l != attribute
+        }),
+        "main.rs names windows_subsystem other than in {attribute}"
+    );
+}
+
+/// The subsystem is read from its place in the optional header, and a file
+/// that ends inside that field is an error naming it (not a panic and not
+/// an error found earlier in the headers).
+#[test]
+fn the_reader_finds_the_subsystem_field() {
+    let mut file = tiny_program(&["KERNEL32.dll"], &[]);
+    let at = 0x44 + 20 + 68;
+    file[at..at + 2].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(subsystem(&file).unwrap(), SUBSYSTEM_GUI);
+    file[at..at + 2].copy_from_slice(&3u16.to_le_bytes());
+    assert_eq!(subsystem(&file).unwrap(), SUBSYSTEM_CONSOLE);
+    // Cut one byte into the field: the headers before it are whole.
+    let e = subsystem(&file[..=at]).unwrap_err();
+    assert!(e.contains("the optional header's Subsystem field"), "{e}");
+    let e = subsystem(&file[..at]).unwrap_err();
+    assert!(e.contains("the optional header's Subsystem field"), "{e}");
+    assert!(subsystem(b"MZ").is_err());
 }

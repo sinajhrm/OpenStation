@@ -1,6 +1,7 @@
 //! The crash hook as `main` installs it (E2E SC-M0-03, the crash-report
-//! half). The hook is global to the process, so it lives in this test
-//! binary of its own: no other test binary has it.
+//! half), with the terminal attach `main` puts around it (REL-b1a). The
+//! hook is global to the process, so it lives in this test binary of its
+//! own: no other test binary has it.
 //!
 //! The reports go to a scratch folder: nothing of this computer's settings
 //! or crash folder is read or written. The tests take turns (one lock), so
@@ -11,6 +12,7 @@
 use openstation_app::diag::crash::{self, CrashInfo, PanicFacts};
 use openstation_app::diag::log::LOGGER;
 use openstation_app::diag::{self, DiagDirs};
+use openstation_app::osconsole::{self, Attach};
 use openstation_app::ui::Startup;
 use openstation_app::ui::testkit::Headless;
 use std::path::{Path, PathBuf};
@@ -23,9 +25,14 @@ use std::time::{Duration, Instant};
 /// process's usual end).
 static PREVIOUS_SAW: AtomicUsize = AtomicUsize::new(0);
 
+/// Of those, the panics whose message came after the terminal attach
+/// (`osconsole::attached` already set when the previous hook ran).
+static PREVIOUS_SAW_ATTACHED: AtomicUsize = AtomicUsize::new(0);
+
 /// The scratch folder of this test binary (its `crashes` folder holds the
 /// hook's reports), with the hook installed into it once, after a counting
-/// hook (which then calls the standard one) that it takes as its previous.
+/// hook (which then calls the standard one) that it takes as its previous,
+/// and the terminal attach around both, as `main` installs them.
 fn root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -39,6 +46,9 @@ fn root() -> &'static Path {
         let standard = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |p| {
             PREVIOUS_SAW.fetch_add(1, Ordering::SeqCst);
+            if osconsole::attached().is_some() {
+                PREVIOUS_SAW_ATTACHED.fetch_add(1, Ordering::SeqCst);
+            }
             standard(p);
         }));
         let installed = crash::install(
@@ -51,6 +61,8 @@ fn root() -> &'static Path {
             Some(dir.join("elsewhere")),
             CrashInfo::of_this_build()
         ));
+        // Right after the crash hook, as in `main` (REL-b1a).
+        osconsole::attach_before_panic_message();
         dir
     })
 }
@@ -168,6 +180,34 @@ fn a_panic_on_another_thread_writes_one_report() {
             .iter()
             .any(|p| &p.file == file)
     );
+}
+
+/// A panic's message (the hook before the crash hook stands for the
+/// standard one that prints it) comes after the terminal attach `main`
+/// puts around the hooks, so it reaches the terminal that started the
+/// optimized Windows program, which has no console of its own (REL-b1a).
+/// Nothing else in this test binary attaches.
+#[test]
+fn a_panic_attaches_the_terminal_before_its_message() {
+    let _turn = turn();
+    let _ = root();
+    let saw_before = PREVIOUS_SAW.load(Ordering::SeqCst);
+    let attached_before = PREVIOUS_SAW_ATTACHED.load(Ordering::SeqCst);
+    panic_on_thread("attach", || panic!("a panic to check the terminal attach"));
+    assert_eq!(PREVIOUS_SAW.load(Ordering::SeqCst), saw_before + 1);
+    assert_eq!(
+        PREVIOUS_SAW_ATTACHED.load(Ordering::SeqCst),
+        attached_before + 1,
+        "the panic's message came before the terminal attach"
+    );
+    // This process has standard output (cargo's pipe or a console), so the
+    // attach left it alone.
+    let want = if cfg!(windows) {
+        Attach::AlreadyHasStdout
+    } else {
+        Attach::NotNeeded
+    };
+    assert_eq!(osconsole::attached(), Some(want));
 }
 
 #[test]

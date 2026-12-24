@@ -44,6 +44,11 @@
 //!   targets, paths and moves, within a station and between stations.
 //! - [`osclip`]: the system clipboard (text in and out of other
 //!   programs, a picture in for the assistant).
+//! - [`osconsole`]: the optimized Windows program, which opens no console
+//!   window, attaches to the terminal that started it before printing.
+//! - [`appicon`]: OpenStation's icon, drawn by code (the window's icon,
+//!   and the files in `packaging/icons/` that `examples/make_icons.rs`
+//!   writes).
 //! - [`imgsize`]: the kind and size of a picture file from its header
 //!   (PNG, JPEG, GIF, WebP), for pictures sent to the assistant.
 //! - [`reach`]: the reach and configuration check run with each
@@ -95,6 +100,7 @@
 pub mod agent;
 pub mod align;
 pub mod api;
+pub mod appicon;
 pub mod archive;
 pub mod assistant;
 pub mod bulk;
@@ -126,6 +132,7 @@ pub mod measure;
 pub mod modeling;
 pub mod optimize;
 pub mod osclip;
+pub mod osconsole;
 pub mod paths;
 pub mod perf;
 pub mod process;

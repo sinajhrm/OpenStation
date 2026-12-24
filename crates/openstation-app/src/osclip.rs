@@ -17,8 +17,9 @@
 //! writes. Other systems have no picture from the clipboard here: drop the
 //! file on the window instead.
 //!
-//! This is the only `unsafe` code of the project: Win32 calls, each with
-//! the reason it is sound beside it, exercised by this module's test.
+//! This and `osconsole` hold the application's `unsafe` code: Win32 calls,
+//! each with the reason it is sound beside it, exercised by the module's
+//! tests.
 
 /// Whether this build reaches the system clipboard.
 pub const AVAILABLE: bool = cfg!(windows);
