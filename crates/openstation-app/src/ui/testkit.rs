@@ -201,7 +201,8 @@ impl Headless {
     /// The id of one of the I/O tab's text fields, for
     /// [`Headless::type_into`]: `add_names`, `add_initial`, `edit_initial`,
     /// `edit_min`, `edit_max`, `edit_bits`, `at_t`, `at_signal`, `at_value`, `react_when`, `react_becomes`,
-    /// `react_after`, `react_signal`, `react_value`, `react_n`, `answer`.
+    /// `react_after`, `react_signal`, `react_value`, `react_n`, `answer`,
+    /// `force_signal`, `force_value`.
     #[must_use]
     pub fn io_field(which: &str) -> egui::Id {
         super::io::field(which)
@@ -291,6 +292,13 @@ impl Headless {
     #[must_use]
     pub fn watch_field() -> egui::Id {
         super::controller::watch_field()
+    }
+
+    /// How the live run of the developer flags (`Startup::run_live`) ended,
+    /// once it has: the lines `main` prints and whether it failed.
+    #[must_use]
+    pub fn live_run_end(&self) -> Option<super::LiveRunEnd> {
+        self.app.live_run_end().cloned()
     }
 
     /// Set the station Run tab's speed override slider to `pct`, as a drag

@@ -83,6 +83,17 @@
 //!   under 1 s), writes everything as JSON to `--perf-out <file>` when
 //!   given, and exits 0 when every glTF figure is within its budget and
 //!   every station could be measured, else 1 (the launcher's `perf`);
+//! - `--run-live` (dev) runs the station opened with `--open` live on the
+//!   window's controller, at the pace of the clock, as the Controller
+//!   tab's Start does (`controller.load`, `controller.start`); `--speed
+//!   <pct>` sets its speed override first, as the tab's slider does
+//!   (`controller.speed pct=`); `--run-log <file>` writes the run's
+//!   execution log when it ends (`controller.execlog.export`); `--pace-log
+//!   <file>` writes one line per frame (wall seconds, virtual seconds since
+//!   the start); `--exit-after-run` closes the window when the run has
+//!   ended and exits with 0, or 1 when the program stopped with an error or
+//!   a file could not be written. Settings stay in memory, as in the other
+//!   verification runs;
 //! - `--crash-test` (support) stops the window on purpose on its first
 //!   frame, to check that a crash report is written into the settings
 //!   folder's `crashes` folder (the next start offers it; `crash.list`
@@ -229,6 +240,7 @@ fn crash_folder() -> Option<std::path::PathBuf> {
         "--smoke",
         "--smoke-shot",
         "--perf-check",
+        "--run-live",
     ];
     if in_memory.iter().any(|f| has(f)) {
         return None;
@@ -411,6 +423,15 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    // Dev/verification: the opened station run live on the window's
+    // controller, as the Controller tab's slider and Start run it.
+    let run_live = live_run_flags(&args);
+    if run_live.is_some() && smoke == SmokeMode::Off {
+        // A verification run: settings in memory, nothing of the user's
+        // changed, no question when it closes.
+        smoke = SmokeMode::Headless;
+    }
+    let exit_after_run = run_live.as_ref().is_some_and(|f| f.exit_after_run);
     let is_smoke = matches!(smoke, SmokeMode::Smoke | SmokeMode::Shot(_));
     let is_perf_check = perf_check.is_some();
     // Verification runs keep their log in memory, as their settings.
@@ -627,6 +648,7 @@ fn main() -> eframe::Result {
         perf_check,
         // Stop on purpose on the first frame, to check the crash report.
         crash_test: args.iter().any(|a| a == "--crash-test"),
+        run_live,
     };
     let ran = eframe::run_native(
         "OpenStation",
@@ -644,6 +666,20 @@ fn main() -> eframe::Result {
     if is_smoke {
         say!("{SMOKE_OK}");
     }
+    if exit_after_run {
+        match openstation_app::ui::take_live_run_end() {
+            Some(end) => {
+                for line in &end.lines {
+                    say!("{line}");
+                }
+                exit_with(i32::from(end.failed));
+            }
+            None => {
+                say_err!("run-live: FAIL - the window closed before the run ended");
+                exit_with(1);
+            }
+        }
+    }
     if is_perf_check {
         match openstation_app::perf::take_check_outcome() {
             Some(outcome) => {
@@ -659,6 +695,57 @@ fn main() -> eframe::Result {
         }
     }
     Ok(())
+}
+
+/// The flags of a live run (`--run-live`, `--speed <pct>`,
+/// `--run-log <file>`, `--pace-log <file>`, `--exit-after-run`); `None`
+/// without `--run-live`. A wrong value, or a companion flag without
+/// `--run-live`, ends the program with 2 and says what is wrong.
+fn live_run_flags(args: &[String]) -> Option<openstation_app::ui::LiveRunFlags> {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let value = |flag: &str| -> Option<String> {
+        let i = args.iter().position(|a| a == flag)?;
+        match args.get(i + 1) {
+            Some(v) if !v.starts_with("--") => Some(v.clone()),
+            _ => {
+                say_err!("{flag} needs a value, e.g. {flag} {}", flag_example(flag));
+                exit_with(2);
+            }
+        }
+    };
+    let speed = value("--speed").map(|v| match v.parse::<u8>() {
+        Ok(p) if (1..=100).contains(&p) => p,
+        _ => {
+            say_err!("--speed takes a whole number of percent from 1 to 100 (got {v:?})");
+            exit_with(2);
+        }
+    });
+    let flags = openstation_app::ui::LiveRunFlags {
+        speed,
+        run_log: value("--run-log").map(std::path::PathBuf::from),
+        pace_log: value("--pace-log").map(std::path::PathBuf::from),
+        exit_after_run: has("--exit-after-run"),
+    };
+    if has("--run-live") {
+        return Some(flags);
+    }
+    if flags != openstation_app::ui::LiveRunFlags::default() {
+        say_err!(
+            "--speed, --run-log, --pace-log and --exit-after-run go with --run-live (and --open \
+             a station)"
+        );
+        exit_with(2);
+    }
+    None
+}
+
+/// An example value of a live-run flag, for its message.
+fn flag_example(flag: &str) -> &'static str {
+    match flag {
+        "--speed" => "50",
+        "--run-log" => "run.log",
+        _ => "pace.txt",
+    }
 }
 
 /// Serve the OpenStation API to programs on this computer without a

@@ -1815,6 +1815,8 @@ work_texts! {
     VcNextMove => "Next move",
     VcNextMoveTip => "Run to the next move instruction (controller.start step=motion)",
     VcRunLabel => "Controller: {}",
+    VcWhere => "{} at {} s, program pointer {}",
+    VcNoProgram => "no program loaded",
     VcLiveEnded => "The controller's run of {} ended at {} s: it is the last run (Simulations).",
     VcWatchTitle => "Watch",
     VcWatchHint => "Program data and their values while the program runs: type a name, or right-click a name in the Code tab and choose Watch.",
@@ -3389,6 +3391,12 @@ work_texts! {
     IoTabTraceEmpty => "The last run changed no signal.",
     IoTabTraceCount => "{} signal change(s) · {} trap routine(s)",
     IoTabInterruptCount => "Interrupts: {} waited in the queue (IDisable, or a trap routine running) · {} ignored while asleep (ISleep)",
+    // The I/O tab during the controller's live run (M4-e1).
+    IoTabLiveHint => "Now: the controller's values at {} s of its run, live (Controller tab).",
+    IoTabForceLabel => "Set by hand now:",
+    IoTabForceButton => "Set",
+    IoTabForceTip => "Set the signal on the controller's loaded program at its virtual time, as a hand on the cell would; a line of its execution log, answered by the scripted inputs (io.force). The values the next run starts with are not changed.",
+    IoTabForceHint => "Load or start the program in the Controller tab to set a signal by hand during its run.",
     IoTabButtonTip => "Simulated I/O: the signals, scripted inputs and the automatic answer, and the signal values during the last run",
     // The collision window (M3-b4b): the highlight's label and colour role,
     // the live highlight, the event log's lines, the matrix editor and the

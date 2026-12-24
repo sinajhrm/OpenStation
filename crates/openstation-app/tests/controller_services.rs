@@ -769,11 +769,14 @@ fn host_run(app: &AppAutomation) -> HostRun {
             started_with_pct: _,
             pace: _,
             starts: _,
+            signals,
         } = core.view();
         if state.exec == ExecState::Running {
             assert!(finished.is_none(), "a report at pump {i}");
         }
         assert!(events.len() <= MAX_KEPT_EVENTS, "{} events", events.len());
+        // One value per signal of the program, however long the run.
+        assert!(signals.len() <= 64, "{} signal values", signals.len());
         assert!(watch.is_empty(), "{} watched values", watch.len());
         published.push((state.virtual_time_s.unwrap(), *joints_rad));
         assert!(i < 1_000_000, "the run does not end");

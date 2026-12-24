@@ -1822,10 +1822,11 @@ impl OpenStationApp {
         // logged where the run is kept).
         crate::diag::log_run_start(&name);
         // The one station run, from the path's routine (of the text the
-        // station runs: its paths' or its code as written).
+        // station runs: its paths' or its code as written), at the Run
+        // tab's speed override, as Simulate main runs.
         let result = program::run_station(
             &self.automation.state,
-            &program::RunConfig::new(&name, 100),
+            &program::RunConfig::new(&name, self.work.run_speed.pct()),
             &program::RunControls::default(),
         );
         match result {

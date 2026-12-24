@@ -628,6 +628,49 @@ pub(super) fn percent(a: &Args<'_>, key: &str) -> Result<u8, ApiError> {
         })
 }
 
+/// The answer of `io.force` with nothing loaded in the controller.
+pub(crate) const FORCE_NEEDS_A_PROGRAM: &str = "a signal is set by hand on the controller's \
+     loaded program: load it first (controller.load), then set the signal while it runs or \
+     stands; for the next run's start value use io.signal.edit initial=";
+
+/// `io.force`: set a signal by hand on the loaded program, at the
+/// controller's virtual time (a line of the execution log; the cell's
+/// scripted inputs answer it, and while the program runs so do its
+/// interrupts). It changes nothing of the station: the next run starts from
+/// the signals' start values again.
+pub(super) fn force(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let name = a.need("signal")?.trim().to_owned();
+    if name.is_empty() || name.contains([',', '*']) {
+        return Err(ApiError::new(format!(
+            "signal= names one signal, not a list or a pattern ({name})"
+        )));
+    }
+    let Some(value) = a.num("value")? else {
+        return Err(ApiError::new(
+            "io.force needs value=: the value to set (0 or 1 for a digital signal)",
+        ));
+    };
+    let handle = controller(ctx)?;
+    if !handle.state().loaded {
+        return Err(ApiError::new(FORCE_NEEDS_A_PROGRAM));
+    }
+    let set = name.clone();
+    handle
+        .call(move |c| c.set_signal(&set, value).map(|()| String::new()))
+        .map_err(|e| refusal(&e))?;
+    // The change is an event of the controller: without a window the view
+    // takes it here (a window's host takes it at its next pump).
+    handle.pump(Duration::ZERO);
+    Ok(done(
+        ctx,
+        &handle,
+        &format!(
+            "signal {name} set to {} by hand",
+            crate::io::fmt_value(value)
+        ),
+    ))
+}
+
 /// `controller.motors`.
 pub(super) fn motors(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let handle = controller(ctx)?;

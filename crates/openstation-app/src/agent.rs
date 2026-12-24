@@ -1118,8 +1118,18 @@ fn names_for(s: &AppState, kind: Kind) -> Vec<String> {
             }
             v
         }
+        Kind::Signals => signal_names(s),
         _ => Vec::new(),
     }
+}
+
+/// The signals of the station or the opened backup, as `io.signals` lists
+/// them (a backup's EIO.cfg rows and the ones added).
+fn signal_names(s: &AppState) -> Vec<String> {
+    s.io.rows(s.cell.as_ref())
+        .into_iter()
+        .map(|r| r.name)
+        .collect()
 }
 
 fn missing_question(s: &AppState, spec: &Spec, p: &Param) -> Question {
@@ -1163,22 +1173,41 @@ fn pick_question(s: &AppState, spec: &Spec, call: &Call, unknown: &str) -> Optio
         .iter()
         .find(|p| p.key.eq_ignore_ascii_case(&param.0))
         .map(|p| p.kind);
-    let filter = match kind {
-        Some(Kind::Targets) => Some("targets"),
-        Some(Kind::Paths) => Some("paths"),
-        Some(Kind::Objects) => Some("parts"),
-        _ => None,
+    // A signal is no thing of the station: the names offered are the
+    // signal list's, ranked the same way.
+    let (names, message): (Vec<String>, String) = if matches!(kind, Some(Kind::Signals)) {
+        let mut found: Vec<(f64, String)> = signal_names(s)
+            .into_iter()
+            .map(|n| (fuzzy::score(unknown, &n), n))
+            .filter(|(score, _)| *score >= fuzzy::MIN_SCORE)
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        (
+            found.into_iter().take(6).map(|(_, n)| n).collect(),
+            format!("There is no signal named \"{unknown}\". Which did you mean?"),
+        )
+    } else {
+        let filter = match kind {
+            Some(Kind::Targets) => Some("targets"),
+            Some(Kind::Paths) => Some("paths"),
+            Some(Kind::Objects) => Some("parts"),
+            _ => None,
+        };
+        (
+            fuzzy::rank(s, unknown, filter)
+                .iter()
+                .take(6)
+                .map(|c| c.name.clone())
+                .collect(),
+            format!("There is nothing named \"{unknown}\" in the station. Which did you mean?"),
+        )
     };
-    let found = fuzzy::rank(s, unknown, filter);
-    if found.is_empty() {
+    if names.is_empty() {
         return None;
     }
-    let names: Vec<String> = found.iter().take(6).map(|c| c.name.clone()).collect();
     Some(Question {
         key: format!("pick:{}:{unknown}", param.0),
-        message: format!(
-            "There is nothing named \"{unknown}\" in the station. Which did you mean?"
-        ),
+        message,
         schema: json!({
             "type": "object",
             "properties": {"choice": {"type": "string", "enum": names, "title": "Meant", "default": names[0]}},
@@ -2487,6 +2516,54 @@ mod tests {
             assert_eq!(Snapshot::take(&app.state), before, "{what}");
         }
         let _ = std::fs::remove_dir_all(cell.parent().unwrap());
+    }
+
+    /// A misspelt signal becomes "which did you mean?" with the signal
+    /// list's close names (the station's things are not offered), and the
+    /// answer fixes the call; a missing signal is asked with the list.
+    #[test]
+    fn a_misspelt_signal_becomes_a_question_with_the_signal_list() {
+        let mut app = app_with(
+            None,
+            &["io.signal.add names=diArcOk,doTorchOn,diPartPresent type=di"],
+        );
+        let auto = Env {
+            mode: PermissionMode::Auto,
+            window: false,
+        };
+        let mut t = tc(
+            &tool_name("io.signal.edit"),
+            json!({"names": "diArkOk", "initial": 1}),
+        );
+        t.can_ask = true;
+        let n = call(&mut app, &auto, &t);
+        let Next::Reply(ToolReply::Ask(q)) = n else {
+            panic!("no question: {n:?}")
+        };
+        assert_eq!(q[0].key, "pick:names:diArkOk");
+        assert!(q[0].message.contains("no signal"), "{}", q[0].message);
+        let offered = &q[0].schema["properties"]["choice"]["enum"];
+        assert_eq!(offered[0], "diArcOk", "{offered}");
+        let offered: Vec<&str> = offered
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!offered.contains(&"Table"), "{offered:?}");
+        t.answers.insert(
+            q[0].key.clone(),
+            json!({"action": "accept", "content": {"choice": "diArcOk"}}),
+        );
+        let n = call(&mut app, &auto, &t);
+        let Next::Run { call: fixed, .. } = n else {
+            panic!("not run after the answer: {n:?}")
+        };
+        assert_eq!(fixed.get("names"), Some("diArcOk"));
+        // A signal missing: the question lists the signals.
+        let names = names_for(&app.state, Kind::Signals);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names.iter().any(|n| n == "doTorchOn"), "{names:?}");
     }
 
     /// The Edit commands whose change a snapshot cannot see on its own, each

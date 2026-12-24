@@ -3122,6 +3122,18 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Read,
         run: super::iocmds::value,
     },
+    Spec {
+        name: "io.force",
+        summary: "Set a signal by hand on the controller's loaded program, now (a line of its \
+                  execution log; the station's start values are not changed)",
+        params: &[
+            req("signal", Kind::Signals, "the signal (one)"),
+            req("value", Kind::Number, "its value"),
+        ],
+        edits: false,
+        kind: CmdKind::Controller,
+        run: super::controlcmds::force,
+    },
     // ---- Controller (M4): `super::controlcmds`. The execution services
     // of the virtual controller, for a station's program and an opened
     // backup's task alike. The names are shared with a real controller's

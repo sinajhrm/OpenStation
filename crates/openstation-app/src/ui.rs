@@ -57,6 +57,9 @@ mod io;
 mod keys;
 mod kit;
 mod linesview;
+// The live run of the developer flags `--run-live` and its companions
+// (M4-e1).
+mod liverun;
 mod markdown;
 mod measurewin;
 mod movewin;
@@ -86,6 +89,7 @@ mod welcome;
 mod work;
 
 pub use context::DEMO_MENUS;
+pub use liverun::{LiveRunEnd, LiveRunFlags, take_live_run_end};
 pub use work::DEMO_WORK;
 
 /// What the user works on: the gizmo's subject and what the Properties tab
@@ -183,10 +187,12 @@ pub enum SmokeMode {
     Smoke,
     /// Like `Smoke`, but save a PNG screenshot first (`--smoke-shot`).
     Shot(PathBuf),
-    /// Driven by a test without a window ([`testkit::Headless`]): like the
-    /// other verification runs, settings, recent files and templates are in
-    /// memory, and there is no autosave, no system clipboard and no local
-    /// API; the app never asks to close and takes no screenshot.
+    /// Driven by a test without a window ([`testkit::Headless`]), or a
+    /// window that runs the live run of `--run-live` ([`Startup::run_live`]):
+    /// like the other verification runs, settings, recent files and
+    /// templates are in memory, and there is no autosave, no system
+    /// clipboard and no local API; the app never asks to close and takes no
+    /// screenshot.
     Headless,
     /// The perf check (`--perf-check`, [`Startup::perf_check`]): like the
     /// other verification runs, but the import goes through the background
@@ -463,6 +469,9 @@ pub struct OpenStationApp {
     hooks_ui: hooks::HooksUi,
     /// The welcome card, the sample's hint strip and title (REL-a5).
     welcome: welcome::WelcomeUi,
+    /// The live run of the developer flags (`--run-live`), from its start
+    /// to its end.
+    live: Option<liverun::LiveRun>,
 }
 
 /// How the app starts: the command-line flags (`main.rs` documents them).
@@ -538,6 +547,10 @@ pub struct Startup {
     /// Stop on purpose on the first frame (`--crash-test`), to check the
     /// crash report.
     pub crash_test: bool,
+    /// Run the opened station live on the window's controller, through the
+    /// Controller tab's speed slider and Start (`--run-live` with `--speed`,
+    /// `--run-log`, `--pace-log`, `--exit-after-run`; dev).
+    pub run_live: Option<LiveRunFlags>,
 }
 
 /// The `--tab` values: the panels' tabs, for a station and a backup alike
@@ -587,6 +600,7 @@ impl OpenStationApp {
             preferences_ai,
             perf_check,
             crash_test,
+            run_live,
         } = startup;
         // Verification runs keep their preferences in memory: they must
         // not change the user's.
@@ -775,6 +789,7 @@ impl OpenStationApp {
             crash_test,
             hooks_ui: hooks::HooksUi::default(),
             welcome: welcome::WelcomeUi::default(),
+            live: None,
         };
         if app.smoke == SmokeMode::PerfCheck {
             app.perf_check = Some(perfrun::PerfCheck::new(perf_check.unwrap_or_default()));
@@ -1094,6 +1109,11 @@ impl OpenStationApp {
         }
         // The journal starts empty: what the flags set up is the start.
         app.automation.state.journal = crate::journal::Journal::default();
+        // Last: the live run, from the opened file's joints (nothing above
+        // moves the robot when only `--open` and `--run-live` are given).
+        if let Some(flags) = run_live {
+            app.start_live_run(flags, tab.is_none() && ribbon.is_none());
+        }
         app
     }
 
@@ -2723,6 +2743,8 @@ impl eframe::App for OpenStationApp {
             // The controller's live run moves the robot (after playback:
             // a running program has the robot).
             self.controller_tick(&ctx);
+            // The developer flags' live run: its pace line, its end.
+            self.live_run_tick(&ctx);
             self.collision_tick(&ctx);
             // Before the shortcuts: Esc while renaming in place ends only that.
             self.inline_rename_tick(&ctx);

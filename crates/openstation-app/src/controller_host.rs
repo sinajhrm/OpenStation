@@ -11,8 +11,9 @@
 //! - **the pump** ([`HostCore::pump`]): the controller is given the wall
 //!   time that passed, and what it shows now is put into the
 //!   [`HostView`];
-//! - **the view**: state and pointers, the robot's joints, the watched
-//!   values, what happened (events), and the report of a run that ended.
+//! - **the view**: state and pointers, the robot's joints, the signals'
+//!   values, the watched values, what happened (events), and the report
+//!   of a run that ended.
 //!
 //! [`HostCore`] is all of that with no thread and no clock of its own, so
 //! tests pump it with any durations they like. Around it are the two ways
@@ -129,6 +130,32 @@ pub struct HostView {
     /// included): two views with the same count and the same log length
     /// show the same execution log.
     pub starts: u64,
+    /// Every signal of the loaded program with its value at the
+    /// controller's virtual time, as the robot is shown: the start values
+    /// until the program has done anything, then each change as its event
+    /// comes ([`ControllerEvent::Signal`]: when the virtual time reaches
+    /// it, never earlier). One entry per signal, so it does not grow with
+    /// the run.
+    pub signals: Vec<(String, f64)>,
+}
+
+/// Set `name` to `value` in `signals` (matched without regard to case; a
+/// name not there yet is added). True when anything changed.
+fn set_signal_value(signals: &mut Vec<(String, f64)>, name: &str, value: f64) -> bool {
+    match signals
+        .iter_mut()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+    {
+        Some((_, v)) if v.to_bits() == value.to_bits() => false,
+        Some((_, v)) => {
+            *v = value;
+            true
+        }
+        None => {
+            signals.push((name.to_owned(), value));
+            true
+        }
+    }
 }
 
 /// A controller with its view: commands are applied to it and it is
@@ -143,6 +170,8 @@ pub struct HostCore {
     /// In a window: the copy of the view the window reads, brought up to
     /// date after every command and every pump.
     mirror: Option<Arc<Mutex<HostView>>>,
+    /// The view's signal values changed since the mirror last took them.
+    signals_changed: bool,
 }
 
 /// A lock that a panic elsewhere has not made useless: the data is plain
@@ -180,10 +209,12 @@ impl HostCore {
                 started_with_pct: None,
                 pace: None,
                 starts: 0,
+                signals: Vec::new(),
             },
             watch: Vec::new(),
             published_for: 0,
             mirror: None,
+            signals_changed: false,
         };
         core.refresh();
         core
@@ -240,7 +271,15 @@ impl HostCore {
     /// events. What a run does never depends on `elapsed`.
     pub fn pump(&mut self, elapsed: Duration) {
         match self.hosted.controller().update(elapsed) {
-            Ok(events) => keep(&mut self.view.events, events),
+            Ok(events) => {
+                for event in &events {
+                    if let ControllerEvent::Signal { name, value, .. } = event {
+                        self.signals_changed |=
+                            set_signal_value(&mut self.view.signals, name, *value);
+                    }
+                }
+                keep(&mut self.view.events, events);
+            }
             Err(e) => keep(
                 &mut self.view.events,
                 [ControllerEvent::Message {
@@ -262,6 +301,22 @@ impl HostCore {
         self.view.started_with_pct = vc.started_with_pct();
         self.view.pace = Some(vc.pace());
         self.view.starts = vc.starts();
+        // Nothing of the loaded program has run (it was loaded, or loaded
+        // again): its signals stand at their start values. From its first
+        // record on, the values follow the signal events (`pump`), which
+        // come only when the virtual time reaches them; what a move of the
+        // program pointer takes back lies after that time, so it was never
+        // shown. The list has one entry per signal.
+        if self.view.log_len == 0 {
+            let start: Vec<(String, f64)> = vc
+                .machine()
+                .map(|m| m.signals().into_iter().map(|s| (s.name, s.value)).collect())
+                .unwrap_or_default();
+            if start != self.view.signals {
+                self.view.signals = start;
+                self.signals_changed = true;
+            }
+        }
         self.view.watch = if self.watch.is_empty() {
             Vec::new()
         } else {
@@ -297,11 +352,15 @@ impl HostCore {
             shown.pace = self.view.pace;
             shown.starts = self.view.starts;
             shown.watch.clone_from(&self.view.watch);
+            if self.signals_changed {
+                shown.signals.clone_from(&self.view.signals);
+            }
             keep(&mut shown.events, self.view.events.drain(..));
             if let Some(report) = self.view.finished.take() {
                 shown.finished = Some(report);
             }
         }
+        self.signals_changed = false;
     }
 }
 
@@ -573,6 +632,13 @@ impl ControllerHandle {
     #[must_use]
     pub fn starts(&self) -> u64 {
         self.with_view(|v| v.starts)
+    }
+
+    /// Every signal of the loaded program with its value at the
+    /// controller's virtual time ([`HostView::signals`]).
+    #[must_use]
+    pub fn signal_values(&self) -> Vec<(String, f64)> {
+        self.with_view(|v| v.signals.clone())
     }
 
     /// What happened since the last call, oldest first.

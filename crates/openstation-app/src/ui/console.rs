@@ -325,6 +325,11 @@ impl OpenStationApp {
                 if !o.message.is_empty() {
                     self.status.clone_from(&o.message);
                 }
+                // Where the controller is, in the Controller tab's words
+                // (the Command line keeps the engine's exact sentence).
+                if let Some(worded) = self.controller_worded(&call.name, &o.message) {
+                    self.status = worded;
+                }
                 // Only a command that may change something reloads the
                 // backup's typed fields: playback, selection and views keep
                 // RAPID typed but not applied (unknown names, the window's

@@ -203,6 +203,57 @@ fn pointer_text(p: Option<&PointerPos>) -> String {
     }
 }
 
+/// Where the controller is, in the Controller tab's words: why it stands
+/// (or that it runs), the virtual time to the millisecond and the program
+/// pointer as `Module:line in Routine`.
+fn window_sentence(state: &ControllerState) -> String {
+    if !state.loaded {
+        return tw(W::VcNoProgram).to_owned();
+    }
+    fill(
+        tw(W::VcWhere),
+        &[
+            &standing(state),
+            &format!("{:.3}", state.virtual_time_s.unwrap_or(0.0)),
+            &pointer_text(state.program_pointer.as_ref()),
+        ],
+    )
+}
+
+/// The commands whose answer ends with where the controller is (the
+/// engine's sentence: `<what> — <state> at <seconds, six decimals> s,
+/// program pointer <Module:line:column in Routine>`).
+const SAYS_WHERE: [&str; 10] = [
+    "controller.load",
+    "controller.restart",
+    "controller.start",
+    "controller.stop",
+    "controller.pp",
+    "controller.speed",
+    "controller.motors",
+    "controller.opmode",
+    "controller.pace",
+    "io.force",
+];
+
+/// The status line of a command that says where the controller is, in the
+/// window's words: what it did as the engine says it, then where the
+/// controller is now as the Controller tab shows it
+/// ([`window_sentence`]). The engine's own sentence, with six decimals and
+/// the column, stays what scripts and AI clients read (and what the
+/// Command line shows). `None` for any other command.
+pub(super) fn worded_status(name: &str, message: &str, state: &ControllerState) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    if name == "controller.state" {
+        return Some(window_sentence(state));
+    }
+    if !SAYS_WHERE.contains(&name.as_str()) {
+        return None;
+    }
+    let (what, _) = message.split_once(" — ")?;
+    Some(format!("{what} — {}", window_sentence(state)))
+}
+
 /// The index in [`PACES`] of `pace` (`u8::MAX` for none of them).
 fn pace_index(pace: Option<Pace>) -> u8 {
     let found = PACES.iter().position(|(rate, _)| match (pace, rate) {
@@ -217,6 +268,13 @@ impl OpenStationApp {
     /// The controller, when a `controller.*` command has made it.
     fn vc_handle(&self) -> Option<crate::controller_host::ControllerHandle> {
         self.automation.controller.handle().cloned()
+    }
+
+    /// The status line of a command that ran in the window, when it says
+    /// where the controller is: in the tab's words ([`worded_status`]).
+    pub(super) fn controller_worded(&self, name: &str, message: &str) -> Option<String> {
+        let handle = self.vc_handle()?;
+        worded_status(name, message, &handle.state())
     }
 
     /// What the ribbon's Controller buttons show.
@@ -396,7 +454,7 @@ impl OpenStationApp {
 
     /// Start, or one step (`step`: the word of `controller.start step=`),
     /// loading the open program first when it has to be.
-    fn vc_start(&mut self, step: Option<&str>) {
+    pub(super) fn vc_start(&mut self, step: Option<&str>) {
         if !self.vc_ensure_loaded() {
             return;
         }
@@ -1163,7 +1221,90 @@ impl OpenStationApp {
 
 #[cfg(test)]
 mod tests {
-    use super::logged_status;
+    use super::{logged_status, worded_status};
+    use crate::i18n::{WorkText as W, tw};
+    use controller_api::{
+        ControllerState, ExecState, OperatingMode, PointerPos, RunMode, StopCause,
+    };
+
+    /// A loaded program running in `Path_10` at about 2.47 s.
+    fn running() -> ControllerState {
+        ControllerState {
+            exec: ExecState::Running,
+            cause: None,
+            run_mode: RunMode::Once,
+            operating_mode: OperatingMode::Auto,
+            motors_on: true,
+            speed_override_pct: 100,
+            loaded: true,
+            program_pointer: Some(PointerPos {
+                module: "MainModule".to_owned(),
+                routine: "Path_10".to_owned(),
+                begin: (15, 5),
+                end: (15, 40),
+            }),
+            motion_pointer: None,
+            joints_deg: None,
+            virtual_time_s: Some(2.468_642_1),
+        }
+    }
+
+    #[test]
+    fn the_window_says_where_the_controller_is_in_the_tabs_words() {
+        let state = running();
+        // What the command did, as the engine says it; where the controller
+        // is, as the Controller tab shows it: to the millisecond, the line
+        // without its column.
+        let engine = "started — running at 2.468642 s, program pointer MainModule:15:5 in Path_10";
+        assert_eq!(
+            worded_status("controller.start", engine, &state).as_deref(),
+            Some(
+                format!(
+                    "started — {} at 2.469 s, program pointer MainModule:15 in Path_10",
+                    tw(W::VcRunning)
+                )
+                .as_str()
+            )
+        );
+        // `controller.state` answers with where it is alone.
+        let stopped = ControllerState {
+            exec: ExecState::Stopped,
+            cause: Some(StopCause::User),
+            ..running()
+        };
+        assert_eq!(
+            worded_status("Controller.State", "stopped at 2.468642 s, …", &stopped),
+            Some(format!(
+                "{} at 2.469 s, program pointer MainModule:15 in Path_10",
+                tw(W::VcStoppedUser)
+            ))
+        );
+        // Without a program: the tab's words for that.
+        let unloaded = ControllerState {
+            loaded: false,
+            program_pointer: None,
+            ..stopped
+        };
+        assert_eq!(
+            worded_status(
+                "controller.speed",
+                "speed override 50 % — no program loaded at 0.000000 s",
+                &unloaded
+            )
+            .as_deref(),
+            Some(format!("speed override 50 % — {}", tw(W::VcNoProgram)).as_str())
+        );
+        // Commands whose answer is no such sentence keep theirs.
+        assert_eq!(
+            worded_status("controller.execlog", "12 records", &state),
+            None
+        );
+        assert_eq!(
+            worded_status("controller.watch", "1 value watched", &state),
+            None
+        );
+        assert_eq!(worded_status("simulate", "ran main — x", &state), None);
+    }
 
     #[test]
     fn a_typed_refusal_stays_out_of_the_log_when_more_is_added_to_it() {

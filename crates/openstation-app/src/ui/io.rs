@@ -3,8 +3,12 @@
 //!
 //! - Signals: the merged list (a station's own signals; a backup's EIO.cfg
 //!   rows and the ones added), with type, start value, where each comes
-//!   from, what uses it, its value at the playback time and its problems;
-//!   add, change and delete act on every ticked signal at once.
+//!   from, what uses it, its value now and its problems; add, change and
+//!   delete act on every ticked signal at once. "Now" is the controller's
+//!   live value while its run goes on (the Controller tab's Start: each
+//!   input a scripted input sets shows when the run's virtual time reaches
+//!   it), else the last run's value at the playback time. Under the table a
+//!   signal is set by hand on the controller's loaded program (`io.force`).
 //! - Scripted inputs: the list with numbers, a one-line editor for a timed
 //!   input and one for a reaction.
 //! - The automatic answer to waits.
@@ -110,6 +114,31 @@ pub(super) struct IoUi {
     now_run: Option<(u64, String)>,
     /// The widest text the signal table's Now column took last frame.
     now_widest: String,
+    /// The hash of the open program's text, by what it was worked out for:
+    /// the controller's live values are shown only for the program it
+    /// loaded from that text.
+    open_hash: Option<(UsesKey, Option<[u8; 32]>)>,
+    /// The signal to set by hand on the controller, and its value.
+    force_signal: String,
+    force_value: String,
+}
+
+/// The controller's live signal values, while the I/O tab shows them.
+pub(super) struct Live {
+    /// The controller's virtual time, s.
+    pub t: f64,
+    /// Every signal of the loaded program with its value then.
+    pub values: Vec<(String, f64)>,
+}
+
+impl Live {
+    /// The live value of `name` (matched without regard to case).
+    fn value(&self, name: &str) -> Option<f64> {
+        self.values
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
 }
 
 /// What to tidy after a command of the tab succeeded.
@@ -128,7 +157,7 @@ enum After {
 /// `edit_initial`, `edit_min`, `edit_max`, `edit_bits`, `at_t`,
 /// `at_signal`, `at_value`, `react_when`,
 /// `react_becomes`, `react_after`, `react_signal`, `react_value`,
-/// `react_n`, `answer`), for window tests.
+/// `react_n`, `answer`, `force_signal`, `force_value`), for window tests.
 pub(super) fn field(which: &str) -> egui::Id {
     egui::Id::unique(("io_tab_field", which))
 }
@@ -263,11 +292,10 @@ impl OpenStationApp {
         self.show_io_tab();
     }
 
-    /// The program's signal instructions, found again only when the
-    /// station or backup changed.
-    fn io_uses(&mut self) -> Vec<Use> {
+    /// What the program's signal instructions and its text depend on.
+    fn io_key(&self) -> UsesKey {
         let state = &self.automation.state;
-        let key = UsesKey {
+        UsesKey {
             uid: state.uid,
             generation: state.journal.generation(),
             cell: state
@@ -282,15 +310,60 @@ impl OpenStationApp {
             }),
             robot: state.robot.is_some(),
             paths: state.program.paths.len(),
-        };
+        }
+    }
+
+    /// The program's signal instructions, found again only when the
+    /// station or backup changed.
+    fn io_uses(&mut self, key: UsesKey) -> Vec<Use> {
         match &self.io_ui.uses {
             Some((k, uses)) if *k == key => uses.clone(),
             _ => {
-                let uses = io::uses(state);
+                let uses = io::uses(&self.automation.state);
                 self.io_ui.uses = Some((key, uses.clone()));
                 uses
             }
         }
+    }
+
+    /// The controller's live signal values, when the Now column shows them:
+    /// while the open program, loaded in the controller, runs or stands
+    /// stopped in the middle of its run (not before its start, nor after
+    /// its end, when the run played back has the values). The open
+    /// program's hash is worked out again only when the program changed;
+    /// a frame reads the host's view and nothing that grows with the run.
+    fn io_live(&mut self, key: UsesKey) -> Option<Live> {
+        let handle = self.automation.controller.handle()?.clone();
+        let state = handle.state();
+        let mid_run = state.exec == controller_api::ExecState::Running
+            || (handle.log_len() > 0
+                && !matches!(
+                    state.cause,
+                    Some(
+                        controller_api::StopCause::ProgramEnd
+                            | controller_api::StopCause::Error(_)
+                            | controller_api::StopCause::Cycle
+                    )
+                ));
+        if !state.loaded || !mid_run {
+            return None;
+        }
+        let source = handle.source()?;
+        if source.backup != self.automation.state.cell.is_some() {
+            return None;
+        }
+        let open = match &self.io_ui.open_hash {
+            Some((k, hash)) if *k == key => *hash,
+            _ => {
+                let hash = crate::vcbuild::open_source_hash(&self.automation.state);
+                self.io_ui.open_hash = Some((key, hash));
+                hash
+            }
+        };
+        (open == Some(source.hash)).then(|| Live {
+            t: state.virtual_time_s.unwrap_or(0.0),
+            values: handle.signal_values(),
+        })
     }
 
     /// The I/O tab's body (see the module comment).
@@ -303,7 +376,14 @@ impl OpenStationApp {
                 ..IoUi::default()
             };
         }
-        let uses = self.io_uses();
+        let key = self.io_key();
+        let uses = self.io_uses(key);
+        let live = self.io_live(key);
+        let loaded = self
+            .automation
+            .controller
+            .handle()
+            .is_some_and(|h| h.state().loaded);
         let lines = io::lines_with(&self.automation.state, &uses);
         let mut acts: Vec<(Call, After)> = Vec::new();
         let mut show: Option<usize> = None;
@@ -322,14 +402,18 @@ impl OpenStationApp {
                 signals_card(
                     ui,
                     state,
-                    sim,
-                    play_t,
+                    Now {
+                        sim,
+                        play_t,
+                        live: live.as_ref(),
+                    },
                     &lines,
                     uses.len(),
                     io_ui,
                     &mut acts,
                     &mut show,
                 );
+                force_line(ui, &lines, loaded, io_ui, &mut acts);
             });
             kit::card(ui, tw(W::IoTabRules), |ui| {
                 rules_card(ui, state, &lines, io_ui, &mut acts);
@@ -399,21 +483,68 @@ impl OpenStationApp {
     }
 }
 
+/// What the Now column shows: the controller's live values while its run
+/// goes on ([`Live`]), else the last run's values at the playback time.
+#[derive(Clone, Copy)]
+struct Now<'a> {
+    sim: Option<&'a Simulation>,
+    play_t: f64,
+    live: Option<&'a Live>,
+}
+
+/// The line under the signal table that sets a signal by hand on the
+/// controller's loaded program (`io.force`): offered while a program is
+/// loaded (the Controller tab's Load or Start), so that what a cell would
+/// do to an input can be done to a run that goes on.
+fn force_line(
+    ui: &mut egui::Ui,
+    lines: &[SignalLine],
+    loaded: bool,
+    iu: &mut IoUi,
+    acts: &mut Vec<(Call, After)>,
+) {
+    let names: Vec<String> = lines
+        .iter()
+        .filter(|l| l.name != io::SETUP_LINE)
+        .map(|l| l.name.clone())
+        .collect();
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(loaded, |ui| {
+            ui.label(tw(W::IoTabForceLabel))
+                .on_hover_text(tw(W::IoTabForceTip));
+            signal_field(ui, &mut iu.force_signal, "force_signal", &names);
+            ui.label(tw(W::IoTabTo));
+            let r = text_field(ui, &mut iu.force_value, "force_value", "1", NUM_W);
+            let go = ui
+                .button(tw(W::IoTabForceButton))
+                .on_hover_text(tw(W::IoTabForceTip))
+                .clicked()
+                || entered(ui, &r);
+            if go {
+                let call = with_typed(Call::new("io.force"), "signal", &iu.force_signal);
+                acts.push((with_typed(call, "value", &iu.force_value), After::Nothing));
+            }
+        });
+    });
+    if !loaded {
+        ui.label(egui::RichText::new(tw(W::IoTabForceHint)).small().weak());
+    }
+}
+
 /// The Signals card: summary, problems, the table, the ticked signals'
 /// changes and the Add line.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn signals_card(
     ui: &mut egui::Ui,
     state: &AppState,
-    sim: Option<&Simulation>,
-    play_t: f64,
+    now: Now<'_>,
     lines: &[SignalLine],
     n_uses: usize,
     iu: &mut IoUi,
     acts: &mut Vec<(Call, After)>,
     show: &mut Option<usize>,
 ) {
-    let report = sim.map(|s| &s.report);
     let cell = state.cell.as_ref();
     let listed = lines.iter().filter(|l| l.row.is_some()).count();
     let with_problems = lines.iter().filter(|l| !l.problems.is_empty()).count();
@@ -475,7 +606,7 @@ fn signals_card(
     if table.is_empty() {
         ui.label(egui::RichText::new(tw(W::IoTabNone)).weak());
     } else {
-        let now_w = now_width(ui, sim, &table, iu);
+        let now_w = now_width(ui, now, &table, iu);
         // Wider than a narrow panel: the table scrolls sideways on its own,
         // with a solid bar under it, so that the cut columns show they are
         // there (a floating bar shows only under the pointer).
@@ -504,13 +635,23 @@ fn signals_card(
                             ui.strong(tw(W::IoTabProblem));
                             ui.end_row();
                             for l in &table {
-                                signal_row(ui, state, report, play_t, l, iu);
+                                signal_row(ui, state, now, l, iu);
                                 ui.end_row();
                             }
                         });
                 });
         });
-        ui.label(egui::RichText::new(tc(C::IoNowHint)).small().weak());
+        match now.live {
+            Some(live) => {
+                ui.label(
+                    egui::RichText::new(fill(tw(W::IoTabLiveHint), &[&format!("{:.3}", live.t)]))
+                        .small(),
+                );
+            }
+            None => {
+                ui.label(egui::RichText::new(tc(C::IoNowHint)).small().weak());
+            }
+        }
     }
 
     // What the ticked signals get, all at once.
@@ -685,19 +826,35 @@ fn kind_combo(ui: &mut egui::Ui, salt: &str, kind: &mut usize) {
 /// ran into the From column for a frame; with one width per run it cannot,
 /// and a frame in which the width changes (a new run, an edited start
 /// value) is laid out again before it is shown.
-fn now_width(ui: &egui::Ui, sim: Option<&Simulation>, table: &[&SignalLine], iu: &mut IoUi) -> f32 {
-    let Some(sim) = sim else {
-        return 0.0;
+///
+/// While the controller's values are shown live, the widest is that of the
+/// values it has now (one per signal), so the column grows when a wider
+/// value comes and that frame is laid out again.
+fn now_width(ui: &egui::Ui, now: Now<'_>, table: &[&SignalLine], iu: &mut IoUi) -> f32 {
+    let mut widest = match (now.live, now.sim) {
+        (Some(live), _) => {
+            let mut w = String::new();
+            for (_, v) in &live.values {
+                keep_wider(&mut w, io::fmt_value(*v));
+            }
+            // Never narrower than the run played back last asked for.
+            if let Some((_, run)) = &iu.now_run {
+                keep_wider(&mut w, run.clone());
+            }
+            w
+        }
+        (None, Some(sim)) => {
+            let key = sim.run_id();
+            if iu.now_run.as_ref().is_none_or(|(k, _)| *k != key) {
+                iu.now_run = Some((key, widest_set_value(&sim.report)));
+            }
+            iu.now_run
+                .as_ref()
+                .map(|(_, w)| w.clone())
+                .unwrap_or_default()
+        }
+        (None, None) => return 0.0,
     };
-    let key = sim.run_id();
-    if iu.now_run.as_ref().is_none_or(|(k, _)| *k != key) {
-        iu.now_run = Some((key, widest_set_value(&sim.report)));
-    }
-    let mut widest = iu
-        .now_run
-        .as_ref()
-        .map(|(_, w)| w.clone())
-        .unwrap_or_default();
     for l in table {
         keep_wider(
             &mut widest,
@@ -744,14 +901,9 @@ fn keep_wider(widest: &mut String, s: String) {
 
 /// One row of the signal table: signal, type, start value, value now,
 /// where from, used by, problem.
-fn signal_row(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    report: Option<&RunReport>,
-    play_t: f64,
-    l: &SignalLine,
-    iu: &mut IoUi,
-) {
+fn signal_row(ui: &mut egui::Ui, state: &AppState, now: Now<'_>, l: &SignalLine, iu: &mut IoUi) {
+    let report = now.sim.map(|s| &s.report);
+    let play_t = now.play_t;
     let cell = state.cell.as_ref();
     let weak_dash = |ui: &mut egui::Ui| {
         ui.label(egui::RichText::new("–").weak());
@@ -792,10 +944,23 @@ fn signal_row(
             weak_dash(ui);
         }
     }
-    // The value at the playback time: the last change at or before it,
-    // else the value it starts with.
-    match report {
-        Some(rep) => {
+    // The controller's value now while its run goes on (a signal it has
+    // not changed has the value it starts with); else the value at the
+    // playback time: the last change at or before it, else the value it
+    // starts with.
+    match (now.live, report) {
+        (Some(live), _) => {
+            let v = live
+                .value(&l.name)
+                .unwrap_or_else(|| l.row.as_ref().map_or(0.0, |r| r.initial));
+            let text = egui::RichText::new(io::fmt_value(v)).monospace();
+            if v != 0.0 {
+                ui.colored_label(COLOR_SIGNAL_ON, text);
+            } else {
+                ui.label(text);
+            }
+        }
+        (None, Some(rep)) => {
             let initial = l.row.as_ref().map_or(0.0, |r| r.initial);
             let (v, by) = io::value_at(rep, &l.name, play_t, initial);
             let text = io::fmt_value(v);
@@ -818,7 +983,7 @@ fn signal_row(
                 }
             }
         }
-        None => weak_dash(ui),
+        (None, None) => weak_dash(ui),
     }
     // Where it comes from.
     match l.row.as_ref().map(|r| r.source) {

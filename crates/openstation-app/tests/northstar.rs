@@ -17,6 +17,22 @@
 //! its golden log and report, repeats byte for byte, and keeps its I/O order
 //! at 25, 50, 75 and 100 % speed.
 //!
+//! Both demos run through the window's controller host too (scenario
+//! SC-M4-05): pumped at real-time pace with irregular frames and a stall,
+//! at 100 % and at 50 %, and with the speed override changed to 50 % in the
+//! middle of the run, their execution logs are the headless runs' byte for
+//! byte (the change replayed headless at the same virtual time); moves take
+//! longer at 50 % while waits and the cell's reactions do not; the joints
+//! the host publishes at every frame are the logged trajectory's at that
+//! time; and the signal values it publishes (the I/O tab's live column)
+//! show each scripted input when the run's virtual time reaches it. In a
+//! window without a display the developer flags' live run goes through the
+//! Controller tab's slider and Start and writes the headless log, a path's
+//! own run takes the Run tab's speed override, the status bar says where
+//! the controller is in the tab's words while the Command line keeps the
+//! engine's sentence, and the I/O tab shows the live values and sets a
+//! signal by hand (`io.force`).
+//!
 //! The golden log and report (`golden/`) are held by the workspace's one
 //! golden helper (`fuzzkit::golden`): exactly on the machine that wrote
 //! them in a debug build, closely everywhere else, since a move's times
@@ -43,17 +59,29 @@
 )]
 
 use automation_api::AutomationHook;
+use controller_api::{
+    ControllerError, ErrorKind, ExecState, RobotController, RunMode, StartMode, StopCause,
+};
 use fuzzkit::golden;
 use glam::DVec3;
 use openstation_app::api::{self, Call, Ctx, Outcome};
 use openstation_app::archive;
+use openstation_app::controller_host::{HostCmd, HostCore};
 use openstation_app::expect::{self, Expectations, IoFact, PierceExpect, RunFacts};
 use openstation_app::hook::AppAutomation;
+use openstation_app::i18n::{WorkText as W, tw};
 use openstation_app::jsonio::{self, Json};
 use openstation_app::program;
 use openstation_app::samples::{self, Variant};
+use openstation_app::ui::testkit::Headless;
+use openstation_app::ui::{LiveRunFlags, Startup};
+use openstation_app::vcbuild;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use virtual_controller::controller::{Pace, VirtualController};
+use virtual_controller::exec::RunReport;
 
 /// The repository's root.
 fn repo() -> PathBuf {
@@ -1826,4 +1854,798 @@ fn pickandplace_io_order_is_the_same_at_25_50_75_100_percent() {
         assert!(facts.cycle_time_s > cycle, "{pct} %");
         cycle = facts.cycle_time_s;
     }
+}
+
+// ---- SC-M4-05: the demos through the window's controller host ---------------
+
+/// The two demos' station files, by name.
+fn demos() -> [(&'static str, PathBuf); 2] {
+    [
+        ("PlasmaCut-01", plasmacut("station.ostation")),
+        ("PickAndPlace-01", pickandplace("station.ostation")),
+    ]
+}
+
+/// An application with `station` opened: the robot at the joints the file
+/// saved, its I/O and its rules as saved.
+fn opened(station: &Path) -> AppAutomation {
+    let mut app = AppAutomation::default();
+    engine(&mut app, &Call::new("open").with("path", station.display()));
+    app
+}
+
+/// The headless run of `station` (after a fresh open) at `pct` %: its
+/// canonical execution log and its report.
+fn headless(station: &Path, pct: u8) -> (String, RunReport) {
+    let mut app = opened(station);
+    engine(
+        &mut app,
+        &Call::new("simulate").with("speed", pct.to_string()),
+    );
+    let log = app.last_exec_log_text().unwrap();
+    let report = app.last_sim.as_ref().unwrap().report.clone();
+    (log, report)
+}
+
+/// A call of the controller services trait on a host, and its answer.
+fn host_call(
+    core: &mut HostCore,
+    f: impl FnOnce(&mut dyn RobotController) -> Result<String, ControllerError> + Send + 'static,
+) -> Result<String, ControllerError> {
+    let (tx, rx) = mpsc::channel();
+    core.apply(HostCmd::Call(Box::new(f), tx));
+    rx.try_recv().unwrap()
+}
+
+/// A call of the virtual controller's own services on a host, and its
+/// answer.
+fn host_virtual(
+    core: &mut HostCore,
+    f: impl FnOnce(&mut VirtualController) -> Result<String, ControllerError> + Send + 'static,
+) -> Result<String, ControllerError> {
+    let (tx, rx) = mpsc::channel();
+    core.apply(HostCmd::Virtual(Box::new(f), tx));
+    rx.try_recv().unwrap()
+}
+
+/// The wall time of frame `i` of a host run, ms: 16.7, 33.4 and 8.3 in
+/// turn, and one stall of 250 ms at the 40th.
+fn frame_ms(i: usize) -> f64 {
+    if i == 40 {
+        250.0
+    } else {
+        [16.7, 33.4, 8.3][i % 3]
+    }
+}
+
+/// What the host published after one frame: the controller's virtual
+/// time, the robot's joints and the signals' values.
+struct Frame {
+    t: f64,
+    joints: [f64; 6],
+    signals: Vec<(String, f64)>,
+}
+
+/// A run through the window's host.
+struct HostRun {
+    /// The canonical execution log.
+    log: String,
+    report: RunReport,
+    /// What the host published after each frame.
+    frames: Vec<Frame>,
+    /// The signals' values the host published before the start.
+    start_signals: Vec<(String, f64)>,
+    /// Where (virtual µs) the speed override was changed, when it was.
+    changed_at_us: Option<u64>,
+}
+
+/// `station` opened, loaded and run through the core of the window's
+/// controller host at real-time pace, pumped with the frames of
+/// [`frame_ms`], at `pct` %. With `change = Some((k, to))` the speed
+/// override goes to `to` % before frame `k`, while the program runs, as the
+/// Controller tab's slider sets it.
+fn host_run(station: &Path, pct: u8, change: Option<(usize, u8)>) -> HostRun {
+    let app = opened(station);
+    let program = vcbuild::open_program(&app.state, "main").unwrap();
+    let mut vc = VirtualController::new(program.robot, program.base, program.start_joints);
+    vc.load_built(program.built).unwrap();
+    let mut core = HostCore::new(vc);
+    core.apply(HostCmd::SetPace(Pace::RealTime(1.0)));
+    let start_signals = core.view().signals.clone();
+    host_call(&mut core, move |c| {
+        c.set_speed_override(pct).map(|()| String::new())
+    })
+    .unwrap();
+    host_call(&mut core, |c| {
+        c.start(StartMode::Continue, RunMode::Once)
+            .map(|()| String::new())
+    })
+    .unwrap();
+    let mut frames = Vec::new();
+    let mut changed_at_us = None;
+    while core.view().state.exec == ExecState::Running {
+        let i = frames.len();
+        if let Some((k, to)) = change
+            && i == k
+        {
+            let at = host_virtual(&mut core, move |vc| {
+                let now = vc.now_us();
+                vc.set_speed_override(to)?;
+                Ok(now.to_string())
+            })
+            .unwrap();
+            changed_at_us = Some(at.parse::<u64>().unwrap());
+            assert_eq!(
+                core.view().state.exec,
+                ExecState::Running,
+                "the change is made while the program runs"
+            );
+        }
+        core.pump(Duration::from_secs_f64(frame_ms(i) / 1000.0));
+        let view = core.view();
+        frames.push(Frame {
+            t: view.state.virtual_time_s.unwrap(),
+            joints: view.joints_rad,
+            signals: view.signals.clone(),
+        });
+        assert!(i < 1_000_000, "the run does not end");
+    }
+    let report = core
+        .view_mut()
+        .finished
+        .take()
+        .expect("the report of the run that ended");
+    let log = host_virtual(&mut core, |vc| {
+        vc.exec_log_text()
+            .ok_or_else(|| ControllerError::new(ErrorKind::NotLoaded, "nothing loaded"))
+    })
+    .unwrap();
+    HostRun {
+        log,
+        report,
+        frames,
+        start_signals,
+        changed_at_us,
+    }
+}
+
+/// Where two logs first differ, for a failure's message.
+fn first_difference(window: &str, headless: &str) -> String {
+    match window
+        .lines()
+        .zip(headless.lines())
+        .enumerate()
+        .find(|(_, (a, b))| a != b)
+    {
+        Some((i, (a, b))) => format!("line {}:\n  window:   {a}\n  headless: {b}", i + 1),
+        None => format!(
+            "the logs differ in length ({} lines against {})",
+            window.lines().count(),
+            headless.lines().count()
+        ),
+    }
+}
+
+/// A virtual time in whole microseconds as the canonical log and
+/// `controller.wait until=` write it.
+fn micros_text(us: u64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
+/// The rule-driven changes of a run's I/O trace, each with its delay from
+/// the change the program made last before it (the change its rule
+/// answers, in both demos).
+fn rule_delays(report: &RunReport) -> Vec<(String, f64)> {
+    use virtual_controller::io::IoSource;
+    let trace = &report.io_trace;
+    trace
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e.source, IoSource::Rule(_)))
+        .map(|(i, e)| {
+            let cause = trace[..i]
+                .iter()
+                .rev()
+                .find(|c| matches!(c.source, IoSource::Program))
+                .expect("a program's change before a rule's");
+            (e.name.clone(), e.t - cause.t)
+        })
+        .collect()
+}
+
+/// A window (no display) with `station` opened and the developer flags'
+/// live run started, tall and wide enough that the panels lay out whole.
+fn live_window(station: &Path, flags: LiveRunFlags) -> Headless {
+    let mut h = Headless::new(Startup {
+        open: vec![station.to_path_buf()],
+        run_live: Some(flags),
+        ..Startup::default()
+    });
+    h.set_size(eframe::egui::vec2(1280.0, 3200.0));
+    h.set_right_dock_width(900.0);
+    h
+}
+
+/// Frames until `done`, at most two minutes of wall time.
+#[track_caller]
+fn frames_until(h: &mut Headless, what: &str, mut done: impl FnMut(&mut Headless) -> bool) {
+    let start = Instant::now();
+    loop {
+        h.frames(1);
+        if done(h) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "{what} did not happen in the window"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// SC-M4-05, first part: each demo through the window's host at 100 % and
+/// at 50 % gives the headless run's execution log byte for byte (and its
+/// final joints and cycle time bit for bit); at 50 % every move takes
+/// longer while the waits and the cell's reactions do not, and the I/O
+/// order is the same. In a window, the developer flags' live run at 50 %
+/// (the Controller tab's slider, then its Start) writes that same log.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sc_m4_05_window_host_log_equals_headless_at_100_and_50() {
+    for (demo, station) in demos() {
+        let mut reports = Vec::new();
+        for pct in [100u8, 50] {
+            let host = host_run(&station, pct, None);
+            let (log, report) = headless(&station, pct);
+            assert!(
+                host.report.error.is_none(),
+                "{demo} at {pct} %: {:?}",
+                host.report.error
+            );
+            // A real-time run cut into many frames, a stall among them.
+            assert!(
+                host.frames.len() > 100,
+                "{demo} at {pct} %: {} frames",
+                host.frames.len()
+            );
+            assert!(
+                host.log == log,
+                "{demo} at {pct} %: {}",
+                first_difference(&host.log, &log)
+            );
+            assert_eq!(host.report.final_joints, report.final_joints, "{demo}");
+            assert_eq!(
+                host.report.cycle_time_s.to_bits(),
+                report.cycle_time_s.to_bits(),
+                "{demo} at {pct} %"
+            );
+            reports.push(host.report);
+        }
+        let (full, half) = (&reports[0], &reports[1]);
+        // The same I/O events in the same order, from the same sources.
+        let shape = |r: &RunReport| {
+            r.io_trace
+                .iter()
+                .map(|e| (e.name.clone(), e.value, format!("{:?}", e.source)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(half), shape(full), "{demo}");
+        // The cell's reactions come as long after their cause at 50 %.
+        let (a, b) = (rule_delays(full), rule_delays(half));
+        assert!(!a.is_empty(), "{demo}: no rule-driven input");
+        assert_eq!(a.len(), b.len(), "{demo}");
+        for ((name, da), (_, db)) in a.iter().zip(&b) {
+            assert!(
+                (da - db).abs() <= 1e-9,
+                "{demo}: {name} {da} s against {db} s"
+            );
+        }
+        // Every move takes longer; every wait and every instant takes as
+        // long as at 100 %.
+        assert_eq!(full.marks.len(), half.marks.len(), "{demo}");
+        let mut moves = 0;
+        for (m, n) in full.marks.iter().zip(&half.marks) {
+            assert_eq!(m.span, n.span, "{demo}");
+            let (dm, dn) = (m.t_end - m.t_start, n.t_end - n.t_start);
+            if m.speed_override.is_some() {
+                moves += 1;
+                assert!(
+                    dn > dm,
+                    "{demo}: a move takes {dn} s at 50 % and {dm} s at 100 %"
+                );
+            } else {
+                assert!(
+                    (dn - dm).abs() <= 1e-9,
+                    "{demo}: a wait or an instant takes {dn} s at 50 % and {dm} s at 100 %"
+                );
+            }
+        }
+        assert!(moves >= 6, "{demo}: {moves} moves");
+        assert!(half.cycle_time_s > full.cycle_time_s, "{demo}");
+    }
+
+    // In a window: the flags press the speed slider, then Start (which
+    // loads the open program first), and the run's log is written when it
+    // ends; it is the headless run's at the same speed.
+    let dir = scratch("window-live");
+    for (demo, station) in demos() {
+        let log_path = dir.join(format!("{demo}.log"));
+        let pace_path = dir.join(format!("{demo}-pace.txt"));
+        let mut h = live_window(
+            &station,
+            LiveRunFlags {
+                speed: Some(50),
+                run_log: Some(log_path.clone()),
+                pace_log: Some(pace_path.clone()),
+                exit_after_run: false,
+            },
+        );
+        assert_eq!(
+            h.console_commands(),
+            [
+                "controller.speed pct=50",
+                "controller.load",
+                "controller.start"
+            ],
+            "{demo}"
+        );
+        h.frames(3);
+        // As fast as it can be computed from here: the pace changes nothing
+        // in what the run does.
+        h.run("controller.pace rate=max").unwrap();
+        frames_until(&mut h, "the end of the live run", |h| {
+            h.live_run_end().is_some()
+        });
+        let end = h.live_run_end().unwrap();
+        assert!(!end.failed, "{demo}: {:#?}", end.lines);
+        assert!(
+            end.lines
+                .iter()
+                .any(|l| l.contains("execution log written")),
+            "{demo}: {:#?}",
+            end.lines
+        );
+        let written = std::fs::read_to_string(&log_path).unwrap();
+        let (log, report) = headless(&station, 50);
+        assert!(
+            written == log,
+            "{demo} in the window: {}",
+            first_difference(&written, &log)
+        );
+        // The run is the window's last run, the robot where it ended.
+        let last = h.app.automation.last_sim.as_ref().expect("the last run");
+        assert_eq!(last.report.final_joints, report.final_joints, "{demo}");
+        assert_eq!(
+            h.app.automation.state.robot.as_ref().unwrap().joints,
+            report.final_joints,
+            "{demo}"
+        );
+        // One line per frame: wall and virtual seconds since the start,
+        // neither going back.
+        let pace = std::fs::read_to_string(&pace_path).unwrap();
+        let mut lines = pace.lines();
+        assert_eq!(lines.next(), Some("# wall_s virtual_s"), "{demo}");
+        let rows: Vec<(f64, f64)> = lines
+            .map(|l| {
+                let (w, v) = l.split_once(' ').unwrap();
+                (w.parse().unwrap(), v.parse().unwrap())
+            })
+            .collect();
+        assert!(rows.len() >= 3, "{demo}: {} lines", rows.len());
+        assert!(
+            rows.windows(2)
+                .all(|p| p[1].0 >= p[0].0 && p[1].1 >= p[0].1),
+            "{demo}: {pace}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-M4-05, second part: the speed override changed to 50 % in the middle
+/// of a run through the window's host is one line of its log, at the
+/// virtual time of the change, and a headless replay of the same command at
+/// that time (`controller.wait until=`, then `controller.speed`) gives the
+/// same log byte for byte; the moves planned before the change keep 100 %,
+/// those planned after it run at 50 %.
+#[test]
+fn sc_m4_05_mid_run_override_change_is_logged_and_replays_headless() {
+    for (demo, station) in demos() {
+        let host = host_run(&station, 100, Some((120, 50)));
+        assert!(host.report.error.is_none(), "{demo}");
+        let at = host.changed_at_us.expect("the change was made");
+        // One record of the change, at its time; the report lists it.
+        let changes: Vec<&str> = host
+            .log
+            .lines()
+            .filter(|l| l.split(' ').nth(2) == Some("control") && l.contains("speed override"))
+            .collect();
+        assert_eq!(changes.len(), 1, "{demo}: {changes:#?}");
+        assert!(
+            changes[0].starts_with(&format!("{} ", micros_text(at))),
+            "{demo}: {} against {}",
+            changes[0],
+            micros_text(at)
+        );
+        assert!(changes[0].contains("speed override 50 %"), "{demo}");
+        assert_eq!(host.report.overrides, vec![(at, 50)], "{demo}");
+        // The same command at the same virtual time, headless.
+        let mut app = opened(&station);
+        for line in [
+            "controller.load".to_owned(),
+            "controller.start".to_owned(),
+            format!("controller.wait until={}", micros_text(at)),
+            "controller.speed pct=50".to_owned(),
+            "controller.start".to_owned(),
+            "controller.wait".to_owned(),
+        ] {
+            engine(&mut app, &Call::parse(&line).unwrap());
+        }
+        let mut replay = engine(&mut app, &Call::new("controller.execlog"))
+            .rows
+            .join("\n");
+        replay.push('\n');
+        assert!(
+            host.log == replay,
+            "{demo}: {}",
+            first_difference(&host.log, &replay)
+        );
+        // The moves planned before the change at 100 %, the later ones at
+        // 50 %; and the run took longer than one at 100 % all the way.
+        let planned: Vec<f64> = host
+            .report
+            .marks
+            .iter()
+            .filter_map(|m| m.speed_override)
+            .collect();
+        assert_eq!(planned.first(), Some(&1.0), "{demo}: {planned:?}");
+        assert_eq!(planned.last(), Some(&0.5), "{demo}: {planned:?}");
+        let (_, full) = headless(&station, 100);
+        assert!(
+            host.report.cycle_time_s > full.cycle_time_s,
+            "{demo}: {} s against {} s",
+            host.report.cycle_time_s,
+            full.cycle_time_s
+        );
+    }
+}
+
+/// SC-M4-05, third part: at every frame of a run through the window's
+/// host, the robot's joints it publishes (what the 3D view draws) are the
+/// logged run's trajectory at the controller's virtual time, bit for bit:
+/// the animation shows the run that was logged; at 100 % and with the
+/// override changed in the middle.
+#[test]
+fn sc_m4_05_published_joints_follow_the_logged_trajectory() {
+    for (demo, station) in demos() {
+        for change in [None, Some((120, 50))] {
+            let host = host_run(&station, 100, change);
+            for f in &host.frames {
+                assert_eq!(
+                    program::joints_at(&host.report.trajectory, f.t),
+                    Some(f.joints),
+                    "{demo} ({change:?}): the joints published at {} s",
+                    f.t
+                );
+            }
+            // The robot moved while the frames went by, and the virtual
+            // time never went back.
+            assert!(
+                host.frames.windows(2).any(|w| w[0].joints != w[1].joints),
+                "{demo}: the robot did not move"
+            );
+            assert!(host.frames.windows(2).all(|w| w[1].t >= w[0].t), "{demo}");
+        }
+    }
+}
+
+/// The value of `name` in a list of signal values.
+fn value_of(signals: &[(String, f64)], name: &str) -> Option<f64> {
+    signals
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
+}
+
+/// The value the I/O tab's Now column shows for signal `name`: the second
+/// number on the name's row (the first is its start value).
+#[track_caller]
+fn now_cell(h: &Headless, name: &str) -> String {
+    let row = h
+        .text_rects(name)
+        .into_iter()
+        .min_by(|a, b| a.center().y.total_cmp(&b.center().y))
+        .unwrap_or_else(|| panic!("no row {name}: {:#?}", h.texts()));
+    let mut cells: Vec<(f32, &str)> = ["0", "1"]
+        .into_iter()
+        .flat_map(|v| {
+            h.text_rects(v)
+                .into_iter()
+                .filter(|r| (r.center().y - row.center().y).abs() < 4.0 && r.min.x > row.max.x)
+                .map(move |r| (r.min.x, v))
+        })
+        .collect();
+    cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(cells.len(), 2, "{name}: {cells:?}");
+    cells[1].1.to_owned()
+}
+
+/// SC-M4-05, fourth part: the signal values the window's host publishes
+/// (the I/O tab's live Now column) are, at every frame, the run's own: the
+/// start values, then each change from the moment the run's virtual time
+/// reaches it, never before; so each input a scripted input sets shows at
+/// its time. A signal is set by hand on the loaded program with `io.force`
+/// (a line of the log; refused without a program). In a window the I/O tab
+/// shows the live values and sets one by hand through its own field.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sc_m4_05_signal_panel_shows_rule_inputs_at_their_times() {
+    for (demo, station) in demos() {
+        let host = host_run(&station, 100, None);
+        let trace = &host.report.io_trace;
+        assert!(!host.start_signals.is_empty(), "{demo}");
+        for f in &host.frames {
+            let mut want = host.start_signals.clone();
+            for e in trace.iter().take_while(|e| e.t <= f.t) {
+                match want
+                    .iter_mut()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&e.name))
+                {
+                    Some((_, v)) => *v = e.value,
+                    None => want.push((e.name.clone(), e.value)),
+                }
+            }
+            for (name, v) in &want {
+                assert_eq!(
+                    value_of(&f.signals, name),
+                    Some(*v),
+                    "{demo}: {name} at {} s",
+                    f.t
+                );
+            }
+            // One value per signal, however long the run.
+            assert_eq!(f.signals.len(), want.len(), "{demo} at {} s", f.t);
+        }
+        // Each rule-driven input shows at the first frame at or after its
+        // time, and not at the frame before it.
+        let mut shown = 0;
+        for e in trace
+            .iter()
+            .filter(|e| matches!(e.source, virtual_controller::io::IoSource::Rule(_)))
+        {
+            let k = host
+                .frames
+                .iter()
+                .position(|f| f.t >= e.t)
+                .expect("a frame after the input");
+            assert_eq!(
+                value_of(&host.frames[k].signals, &e.name),
+                Some(e.value),
+                "{demo}"
+            );
+            if k > 0 {
+                assert_ne!(
+                    value_of(&host.frames[k - 1].signals, &e.name),
+                    Some(e.value),
+                    "{demo}: {} shown before {} s",
+                    e.name,
+                    e.t
+                );
+            }
+            shown += 1;
+        }
+        assert!(shown >= 4, "{demo}: {shown} rule-driven inputs");
+    }
+
+    // A signal set by hand, without a window (the controller in place).
+    let station = plasmacut("station.ostation");
+    let mut app = opened(&station);
+    let mut ctx = Ctx {
+        app: &mut app,
+        settings: None,
+    };
+    let refused = api::run(
+        &mut ctx,
+        &Call::parse("io.force signal=diArcOk value=1").unwrap(),
+    )
+    .unwrap_err()
+    .message;
+    assert!(refused.contains("controller.load"), "{refused}");
+    for line in [
+        "controller.load",
+        "controller.start",
+        "controller.wait until=1",
+    ] {
+        engine(&mut app, &Call::parse(line).unwrap());
+    }
+    let said = engine(
+        &mut app,
+        &Call::parse("io.force signal=diarcok value=1").unwrap(),
+    )
+    .message;
+    assert!(
+        said.starts_with("signal diarcok set to 1 by hand — "),
+        "{said}"
+    );
+    let handle = app.controller.handle().unwrap().clone();
+    assert_eq!(value_of(&handle.signal_values(), "diArcOk"), Some(1.0));
+    let log = engine(&mut app, &Call::new("controller.execlog")).rows;
+    let by_hand: Vec<&String> = log
+        .iter()
+        .filter(|l| l.contains(" control ") && l.contains("set to 1 by hand"))
+        .collect();
+    assert_eq!(by_hand.len(), 1, "{log:#?}");
+    assert!(by_hand[0].starts_with("1.000000 "), "{}", by_hand[0]);
+    let mut ctx = Ctx {
+        app: &mut app,
+        settings: None,
+    };
+    for (line, says) in [
+        ("io.force signal=diNowhere value=1", "no signal named"),
+        ("io.force signal=diArcOk,doTorchOn value=1", "one signal"),
+        ("io.force signal=diArcOk", "value"),
+    ] {
+        let e = api::run(&mut ctx, &Call::parse(line).unwrap()).unwrap_err();
+        assert!(e.message.contains(says), "{line}: {}", e.message);
+    }
+
+    // In a window: the I/O tab's Now column shows the controller's values
+    // while its run goes on (not before it starts), and sets a signal by
+    // hand.
+    let mut h = Headless::new(Startup {
+        open: vec![station.clone()],
+        ..Startup::default()
+    });
+    h.set_size(eframe::egui::vec2(1280.0, 3200.0));
+    h.set_right_dock_width(900.0);
+    h.show_io_tab();
+    h.frames(2);
+    let live_shown = |h: &Headless| {
+        let head = tw(W::IoTabLiveHint).split("{}").next().unwrap_or_default();
+        h.texts().iter().any(|t| t.starts_with(head))
+    };
+    assert!(!live_shown(&h), "live values before anything was loaded");
+    h.run("controller.load").unwrap();
+    h.frames(2);
+    assert!(!live_shown(&h), "live values before the start");
+    h.run("controller.pace rate=2").unwrap();
+    h.run("controller.start").unwrap();
+    let handle = h.app.automation.controller.handle().unwrap().clone();
+    frames_until(&mut h, "the arc", |_| {
+        value_of(&handle.signal_values(), "diArcOk") == Some(1.0)
+    });
+    h.run("controller.stop").unwrap();
+    frames_until(&mut h, "the stop", |_| {
+        handle.state().exec == ExecState::Stopped
+    });
+    h.frames(2);
+    let state = handle.state();
+    assert_eq!(state.cause, Some(StopCause::User));
+    let hint = openstation_app::i18n::fill(
+        tw(W::IoTabLiveHint),
+        &[&format!("{:.3}", state.virtual_time_s.unwrap())],
+    );
+    assert!(h.texts().contains(&hint), "{hint}: {:#?}", h.texts());
+    assert_eq!(now_cell(&h, "diArcOk"), "1");
+    assert_eq!(now_cell(&h, "doTorchOn"), "1");
+    // Set by hand through the tab's own field (Enter in the value runs it).
+    assert!(h.type_into(Headless::io_field("force_signal"), "diArcOk"));
+    assert!(h.type_into(Headless::io_field("force_value"), "0"));
+    assert_eq!(
+        h.console_commands().last().map(String::as_str),
+        Some("io.force signal=diArcOk value=0")
+    );
+    frames_until(&mut h, "the value set by hand", |_| {
+        value_of(&handle.signal_values(), "diArcOk") == Some(0.0)
+    });
+    h.frames(2);
+    assert_eq!(now_cell(&h, "diArcOk"), "0");
+    let log = h.run("controller.execlog").unwrap().rows;
+    assert!(
+        log.iter()
+            .any(|l| l.contains(" control ") && l.contains("diArcOk set to 0 by hand")),
+        "{log:#?}"
+    );
+}
+
+/// A path's own run (Simulation, Simulate path) takes the Run tab's speed
+/// override, as Simulate main does: it is the one station run
+/// (`program::run_station`) of that path at that override, from the same
+/// posture.
+#[test]
+fn a_paths_own_run_takes_the_run_tabs_speed_override() {
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 3200.0));
+    h.set_right_dock_width(560.0);
+    h.show_run_tab();
+    h.frames(2);
+    let path = h.app.automation.state.program.paths[0].name.clone();
+    // The one station run, of that path at 50 %, from the same posture.
+    let want = program::run_station(
+        &h.app.automation.state,
+        &program::RunConfig::new(&path, 50),
+        &program::RunControls::default(),
+    )
+    .unwrap();
+    h.set_station_run_speed(50.0);
+    h.frames(1);
+    assert!(h.click_text(tw(W::SimulatePath)), "{:#?}", h.texts());
+    assert!(h.settle());
+    let sim = h.app.automation.last_sim.as_ref().expect("the path's run");
+    assert!(sim.report.error.is_none());
+    let run = sim.run().expect("the run's settings");
+    assert!(run.entry.eq_ignore_ascii_case(&path), "{}", run.entry);
+    assert_eq!(run.speed_override, 0.5);
+    assert_eq!(sim.report.log, want.report.log);
+    assert_eq!(
+        sim.report.cycle_time_s.to_bits(),
+        want.report.cycle_time_s.to_bits()
+    );
+}
+
+/// The window's status bar says where the controller is in the Controller
+/// tab's words (the virtual time to the millisecond, `Module:line in
+/// Routine`) after a `controller.*` command, while the command's answer and
+/// the Command line keep the engine's sentence (six decimals, the column).
+#[test]
+fn the_status_bar_words_the_controller_as_its_tab_and_the_engine_keeps_its_sentence() {
+    let mut h = Headless::new(Startup {
+        open: vec![plasmacut("station.ostation")],
+        ..Startup::default()
+    });
+    h.show_console();
+    h.frames(2);
+    let said = h.run("controller.load").unwrap().message;
+    let handle = h.app.automation.controller.handle().unwrap().clone();
+    let pp = handle.state().program_pointer.unwrap();
+    assert!(
+        said.ends_with(&format!(
+            " — stopped: not started at 0.000000 s, program pointer {}:{}:{} in {}",
+            pp.module, pp.begin.0, pp.begin.1, pp.routine
+        )),
+        "{said}"
+    );
+    let what = said.split_once(" — ").unwrap().0;
+    assert_eq!(
+        h.status(),
+        format!(
+            "{what} — {} at 0.000 s, program pointer {}:{} in {}",
+            tw(W::VcNotStarted),
+            pp.module,
+            pp.begin.0,
+            pp.routine
+        )
+    );
+    h.frames(1);
+    assert!(
+        h.console_lines().iter().any(|l| l.contains(&said)),
+        "{:#?}",
+        h.console_lines()
+    );
+    // Stopped in the middle of the run.
+    h.run("controller.pace rate=4").unwrap();
+    h.run("controller.start").unwrap();
+    frames_until(&mut h, "half a second of the run", |_| {
+        handle.state().virtual_time_s.unwrap_or(0.0) > 0.5
+    });
+    let said = h.run("controller.stop").unwrap().message;
+    let state = handle.state();
+    let t = state.virtual_time_s.unwrap();
+    let pp = state.program_pointer.unwrap();
+    assert!(
+        said.contains(&format!(
+            "stopped at {t:.6} s, program pointer {}:{}:",
+            pp.module, pp.begin.0
+        )),
+        "{said}"
+    );
+    assert_eq!(
+        h.status(),
+        format!(
+            "stopped — {} at {t:.3} s, program pointer {}:{} in {}",
+            tw(W::VcStoppedUser),
+            pp.module,
+            pp.begin.0,
+            pp.routine
+        )
+    );
 }
