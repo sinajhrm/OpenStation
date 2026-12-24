@@ -47,6 +47,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use codec::http1::{self, Rules};
+
 use crate::http::{self, Broken, Limits, MASK};
 use crate::net::{self, Gate};
 use state::{MockState, Outcome, Reply, Req};
@@ -795,36 +797,27 @@ fn read_request(reader: &mut BufReader<TcpStream>, shared: &Shared) -> Incoming 
         }
         Err(_) => return Incoming::Closed,
     };
-    let mut words = head.start.split(' ');
-    let (Some(method), Some(target), Some(version), None) =
-        (words.next(), words.next(), words.next(), words.next())
+    // A request line whose target is a path; nothing else is asked of a
+    // controller.
+    let Some((method, target)) = head
+        .request_line()
+        .filter(|(_, target)| target.starts_with('/'))
     else {
         return Incoming::Unreadable(400, "the request line is not HTTP (mock)");
     };
-    if !version.starts_with("HTTP/1.") || method.is_empty() || !target.starts_with('/') {
-        return Incoming::Unreadable(400, "the request line is not HTTP (mock)");
-    }
-    let header = |name: &str| {
-        head.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    };
-    if header("Transfer-Encoding").is_some() {
+    if head.header("Transfer-Encoding").is_some() {
         return Incoming::Unreadable(501, "the mock reads no chunked request (mock)");
     }
-    let length = match header("Content-Length").map(|text| text.trim().parse::<u64>()) {
-        None => 0,
-        Some(Ok(length)) if length <= MAX_BODY => length,
-        Some(_) => {
+    // The first Content-Length alone, as the mock has always read it.
+    let length = match head.content_length(Rules::Loose) {
+        Ok(None) => 0,
+        Ok(Some(length)) if length <= MAX_BODY => length,
+        _ => {
             return Incoming::Unreadable(400, "the request body is too large for the mock (mock)");
         }
     };
     let mut body = Vec::new();
-    let complete = Read::take(&mut *reader, length)
-        .read_to_end(&mut body)
-        .is_ok_and(|read| u64::try_from(read).ok() == Some(length));
-    if !complete {
+    if http1::read_exactly(reader, length, &mut body).is_err() {
         return Incoming::Closed;
     }
     Incoming::Request(Req {
@@ -835,48 +828,21 @@ fn read_request(reader: &mut BufReader<TcpStream>, shared: &Shared) -> Incoming 
     })
 }
 
-fn reason(status: u16) -> &'static str {
-    match status {
-        101 => "Switching Protocols",
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        204 => "No Content",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        415 => "Unsupported Media Type",
-        426 => "Upgrade Required",
-        501 => "Not Implemented",
-        503 => "Service Unavailable",
-        _ => "Status",
-    }
-}
-
 /// Writes one answer: the status line, the reply's headers, and the body
 /// as XHTML with its length ("application/xhtml+xml For XML
-/// representation", index page).
+/// representation", index page). 101 and 204 have no body, and no length
+/// either.
 fn write_reply(stream: &mut TcpStream, reply: &Reply, close: bool) -> io::Result<()> {
-    let mut out = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status));
-    for (name, value) in &reply.headers {
-        out.push_str(&format!("{name}: {value}\r\n"));
+    let mut headers: Vec<(&str, &str)> = reply
+        .headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    if !reply.body.is_empty() && !http1::is_bodiless(reply.status) {
+        headers.push(("Content-Type", "application/xhtml+xml"));
     }
-    // 101 and 204 have no body, and no length either.
-    if !matches!(reply.status, 101 | 204) {
-        if !reply.body.is_empty() {
-            out.push_str("Content-Type: application/xhtml+xml\r\n");
-        }
-        out.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
-    }
-    if close {
-        out.push_str("Connection: close\r\n");
-    }
-    out.push_str("\r\n");
-    if !matches!(reply.status, 101 | 204) {
-        out.push_str(&reply.body);
-    }
-    stream.write_all(out.as_bytes())?;
+    let out = http1::response(reply.status, &headers, reply.body.as_bytes(), close);
+    stream.write_all(&out)?;
     stream.flush()
 }
 

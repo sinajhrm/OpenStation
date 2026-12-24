@@ -1,6 +1,6 @@
 [package]
 name = "codec"
-description = "Shared primitives: SHA-256, SHA-1, MD5, HMAC-SHA-256, CRC-32, Adler-32, hex and Base64 (decision D11)"
+description = "Shared primitives: SHA-256, SHA-1, MD5, HMAC-SHA-256, CRC-32, Adler-32, hex, Base64 and an HTTP/1.1 reader (decision D11)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -16,9 +16,20 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use crate::cookies::{is_token, is_token_byte};
+// The scripted server of this file's tests reads request bodies with it.
+#[cfg(test)]
+use codec::http1::read_exactly;
+use codec::http1::{self, Part, Rules, StatusLine};
+
+use crate::cookies::is_token;
 use crate::error::{NotAllowed, RwsError, tidy};
 use crate::net::{self, Gate, io_reason, is_timeout};
+
+// How much of an answer is read before it is refused: 64 KiB of head, 100
+// header lines and 32 MiB of body unless a caller says otherwise.
+pub use codec::http1::Limits;
+// The start line and the header lines of a message.
+pub(crate) use codec::http1::Head;
 
 /// What stands in for a secret wherever a request or an answer is shown.
 pub(crate) const MASK: &str = "••••";
@@ -324,29 +335,12 @@ pub trait Transport: Send {
     }
 }
 
-/// How much of an answer is read before it is refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    /// The status line and the header lines together, in bytes.
-    pub head_bytes: usize,
-    /// The number of header lines.
-    pub headers: usize,
-    /// The body, in bytes.
-    pub body_bytes: usize,
-}
-
-impl Default for Limits {
-    /// 64 KiB of head, 100 header lines, 32 MiB of body.
-    fn default() -> Self {
-        Self {
-            head_bytes: 64 * 1024,
-            headers: 100,
-            body_bytes: 32 * 1024 * 1024,
-        }
-    }
-}
-
 // ---- Reading an answer ------------------------------------------------------
+//
+// The bytes are read by `codec::http1` (the one HTTP/1.1 reader of the
+// workspace), by its strict rules. What is here is this crate's side of
+// it: the sentences a user reads, interim answers, and the answer as a
+// `Response`.
 
 /// Why an answer could not be read.
 #[derive(Debug)]
@@ -363,36 +357,59 @@ fn protocol(what: impl Into<String>) -> Broken {
     Broken::Protocol(what.into())
 }
 
-/// The bytes a part of the answer may still use.
-struct Budget {
-    left: usize,
-    limit: usize,
-    part: &'static str,
-}
-
-impl Budget {
-    fn new(limit: usize, part: &'static str) -> Self {
-        Self {
-            left: limit,
-            limit,
-            part,
-        }
-    }
-
-    fn spend(&mut self, bytes: usize) -> Result<(), Broken> {
-        if bytes > self.left {
-            return Err(protocol(format!(
-                "{} is larger than the {} bytes OpenStation reads.",
-                self.part, self.limit
-            )));
-        }
-        self.left -= bytes;
-        Ok(())
+/// A part of an answer, as the sentences about its limits name it.
+fn part_name(part: Part) -> &'static str {
+    match part {
+        Part::Head => "the head of the answer",
+        Part::ChunkSize => "a chunk-size line of the answer",
+        Part::ChunkEnd => "the end of a chunk of the answer",
+        Part::Trailer => "the trailer of the answer",
     }
 }
 
-/// A chunk-size line, with its extensions, may be this long.
-const MAX_CHUNK_LINE: usize = 1024;
+/// What the reader found wrong, as the sentence this crate's users read.
+impl From<http1::Error> for Broken {
+    fn from(error: http1::Error) -> Self {
+        match error {
+            http1::Error::Closed => Self::Closed,
+            http1::Error::Io(e) => Self::Io(e),
+            http1::Error::TooLong { part, limit } => protocol(format!(
+                "{} is larger than the {limit} bytes OpenStation reads.",
+                part_name(part)
+            )),
+            http1::Error::TooManyFields { part, limit } => protocol(format!(
+                "{} has more than the {limit} header lines OpenStation reads.",
+                part_name(part)
+            )),
+            http1::Error::NoColon => protocol("a header line has no colon."),
+            http1::Error::FieldName => protocol("a header line has a name HTTP does not allow."),
+            http1::Error::FoldedFirst => protocol("its first header line starts with a blank."),
+            http1::Error::ControlCharacter => protocol("a header line has a control character."),
+            http1::Error::LengthNotANumber => {
+                protocol("the answer's Content-Length is not a number.")
+            }
+            http1::Error::TwoLengths => protocol("the answer gives two different lengths."),
+            http1::Error::Coding(codings) => {
+                let shown = tidy(&codings, 60).unwrap_or_default();
+                protocol(format!(
+                    "the answer uses a transfer coding OpenStation does not read ({shown})."
+                ))
+            }
+            http1::Error::BodyTooLarge { limit } => protocol(format!(
+                "the answer's body is larger than the {limit} bytes OpenStation reads."
+            )),
+            http1::Error::ChunkSize => protocol("a chunk of the answer has no valid size."),
+            http1::Error::ChunkOverrun => {
+                protocol("a chunk of the answer is longer than its size says.")
+            }
+            // The reader gives these two under its loose rules alone, and
+            // this crate reads by the strict ones.
+            http1::Error::NotText | http1::Error::NoStartLine => {
+                protocol("the head of the answer is not HTTP.")
+            }
+        }
+    }
+}
 
 /// Interim answers (1xx) skipped before the real one.
 const MAX_INTERIM: usize = 5;
@@ -406,336 +423,23 @@ const ONE_WRITE: usize = 16 * 1024;
 /// inside what the clock can count.
 const LONGEST_WAIT: Duration = Duration::from_secs(60 * 60);
 
-/// One line without its end: CRLF, or a bare LF, which a reader may accept
-/// (RFC 9112 section 2.2). Never holds more than the budget allows.
-fn read_line<R: BufRead>(reader: &mut R, budget: &mut Budget) -> Result<Vec<u8>, Broken> {
-    let mut line = Vec::new();
-    loop {
-        let seen = reader.fill_buf().map_err(Broken::Io)?;
-        if seen.is_empty() {
-            return Err(Broken::Closed);
-        }
-        let (take, ended) = match seen.iter().position(|b| *b == b'\n') {
-            Some(at) => (at + 1, true),
-            None => (seen.len(), false),
-        };
-        budget.spend(take)?;
-        line.extend_from_slice(&seen[..take]);
-        reader.consume(take);
-        if ended {
-            break;
-        }
-    }
-    line.pop();
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    Ok(line)
-}
-
-/// Header bytes as text. HTTP headers are bytes; each is taken as the
-/// character of the same number (ISO Latin-1), so a value goes back out
-/// byte for byte.
-fn latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| char::from(*b)).collect()
-}
-
-fn trim_blanks(mut bytes: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = bytes {
-        bytes = rest;
-    }
-    while let [rest @ .., b' ' | b'\t'] = bytes {
-        bytes = rest;
-    }
-    bytes
-}
-
-/// A header value as text; a control character in it is refused.
-fn field_text(bytes: &[u8]) -> Result<String, Broken> {
-    let bytes = trim_blanks(bytes);
-    if bytes.iter().any(|b| b.is_ascii_control() && *b != b'\t') {
-        return Err(protocol("a header line has a control character."));
-    }
-    Ok(latin1(bytes))
-}
-
-/// The start line and the header lines of an HTTP message.
-pub(crate) struct Head {
-    /// The first line: the status line of an answer.
-    pub start: String,
-    /// The header names and values, in order.
-    pub headers: Vec<(String, String)>,
-}
-
 /// Reads a message head: the start line, then header lines up to the
-/// empty line (RFC 9112 sections 2.1 and 5).
-// Shared-primitive candidate: see docs/completion-plan.md (codec)
+/// empty line (RFC 9112 sections 2.1 and 5), by the reader's strict rules.
+/// The mock controller and the WebSocket handshake read their heads here
+/// too.
 pub(crate) fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Head, Broken> {
-    let mut budget = Budget::new(limits.head_bytes, "the head of the answer");
-    let start = latin1(&read_line(reader, &mut budget)?);
-    let headers = read_fields(reader, &mut budget, limits.headers)?;
-    Ok(Head { start, headers })
+    http1::read_head(reader, limits, Rules::Strict).map_err(Broken::from)
 }
 
-/// Header lines up to the empty line. A line that starts with a blank
-/// continues the value of the line before it (RFC 9112 section 5.2 has a
-/// reader join such a line with a space).
-fn read_fields<R: BufRead>(
-    reader: &mut R,
-    budget: &mut Budget,
-    most: usize,
-) -> Result<Vec<(String, String)>, Broken> {
-    let mut fields: Vec<(String, String)> = Vec::new();
-    loop {
-        let line = read_line(reader, budget)?;
-        if line.is_empty() {
-            return Ok(fields);
-        }
-        if matches!(line[0], b' ' | b'\t') {
-            let Some((_, value)) = fields.last_mut() else {
-                return Err(protocol("its first header line starts with a blank."));
-            };
-            let more = field_text(&line)?;
-            if !more.is_empty() {
-                if !value.is_empty() {
-                    value.push(' ');
-                }
-                value.push_str(&more);
-            }
-            continue;
-        }
-        if fields.len() >= most {
-            return Err(protocol(format!(
-                "{} has more than the {most} header lines OpenStation reads.",
-                budget.part
-            )));
-        }
-        let Some(colon) = line.iter().position(|b| *b == b':') else {
-            return Err(protocol("a header line has no colon."));
-        };
-        let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|b| is_token_byte(*b)) {
-            return Err(protocol("a header line has a name HTTP does not allow."));
-        }
-        fields.push((latin1(name), field_text(&line[colon + 1..])?));
-    }
-}
-
-/// The status of a status line, and whether it is HTTP/1.1
-/// (`HTTP/1.1 200 OK`, RFC 9112 section 4).
-fn status_line(start: &str) -> Result<(u16, bool), Broken> {
-    let parsed = (|| {
-        let rest = start.strip_prefix("HTTP/1.")?;
-        let http11 = match rest.as_bytes().first()? {
-            b'1' => true,
-            b'0' => false,
-            _ => return None,
-        };
-        let rest = rest.get(1..)?.strip_prefix(' ')?;
-        let code = rest.get(..3)?;
-        let after = rest.get(3..)?;
-        if !code.bytes().all(|b| b.is_ascii_digit())
-            || !(after.is_empty() || after.starts_with(' '))
-        {
-            return None;
-        }
-        let status: u16 = code.parse().ok()?;
-        (100..600).contains(&status).then_some((status, http11))
-    })();
-    parsed.ok_or_else(|| {
-        let shown = tidy(start, 40).unwrap_or_default();
+/// The status line of an answer (`HTTP/1.1 200 OK`, RFC 9112 section 4).
+fn status_line(head: &Head) -> Result<StatusLine, Broken> {
+    head.status_line(Rules::Strict).ok_or_else(|| {
+        let shown = tidy(&head.start, 40).unwrap_or_default();
         protocol(format!(
             "the answer is not HTTP (it starts with \"{shown}\"). Check that the address and \
              the port are those of the controller's Robot Web Services."
         ))
     })
-}
-
-/// The comma-separated items of every header called `name`, trimmed.
-fn list_items<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
-    headers
-        .iter()
-        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
-        .flat_map(|(_, value)| value.split(','))
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .collect()
-}
-
-/// How the body of an answer ends (RFC 9112 section 6.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Framing {
-    /// The answer has no body.
-    None,
-    /// `Content-Length` bytes.
-    Length(u64),
-    /// Chunks (RFC 9112 section 7.1).
-    Chunked,
-    /// Everything up to the end of the connection.
-    ToClose,
-}
-
-/// The framing of an answer, and whether the connection can carry another
-/// request after it.
-fn plan(
-    method: &str,
-    status: u16,
-    http11: bool,
-    headers: &[(String, String)],
-) -> Result<(Framing, bool), Broken> {
-    let connection = list_items(headers, "Connection");
-    let says = |word: &str| {
-        connection
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(word))
-    };
-    let mut keep = if http11 {
-        !says("close")
-    } else {
-        says("keep-alive")
-    };
-
-    let codings = list_items(headers, "Transfer-Encoding");
-    let lengths = list_items(headers, "Content-Length");
-    let length = match lengths.split_first() {
-        None => None,
-        Some((first, rest)) => {
-            let digits = first.len() <= 19 && first.bytes().all(|b| b.is_ascii_digit());
-            let Some(value) = first.parse::<u64>().ok().filter(|_| digits) else {
-                return Err(protocol("the answer's Content-Length is not a number."));
-            };
-            if rest.iter().any(|other| other != first) {
-                return Err(protocol("the answer gives two different lengths."));
-            }
-            Some(value)
-        }
-    };
-
-    let no_body = method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&status)
-        || status == 204
-        || status == 304;
-    let framing = if no_body {
-        Framing::None
-    } else if !codings.is_empty() {
-        if !(codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked")) {
-            let shown = tidy(&codings.join(", "), 60).unwrap_or_default();
-            return Err(protocol(format!(
-                "the answer uses a transfer coding OpenStation does not read ({shown})."
-            )));
-        }
-        // Chunks win over a length (RFC 9112 section 6.3, rule 3), and a
-        // message that carries both is not trusted with a second request.
-        if length.is_some() {
-            keep = false;
-        }
-        Framing::Chunked
-    } else if let Some(length) = length {
-        Framing::Length(length)
-    } else {
-        keep = false;
-        Framing::ToClose
-    };
-    Ok((framing, keep))
-}
-
-fn too_large(limits: &Limits) -> Broken {
-    protocol(format!(
-        "the answer's body is larger than the {} bytes OpenStation reads.",
-        limits.body_bytes
-    ))
-}
-
-/// Appends exactly `count` bytes to `body`.
-fn read_exactly<R: BufRead>(reader: &mut R, count: u64, body: &mut Vec<u8>) -> Result<(), Broken> {
-    let before = body.len();
-    Read::take(&mut *reader, count)
-        .read_to_end(body)
-        .map_err(Broken::Io)?;
-    if u64::try_from(body.len() - before).ok() == Some(count) {
-        Ok(())
-    } else {
-        Err(Broken::Closed)
-    }
-}
-
-fn read_body<R: BufRead>(
-    reader: &mut R,
-    framing: Framing,
-    limits: &Limits,
-) -> Result<Vec<u8>, Broken> {
-    let most = u64::try_from(limits.body_bytes).unwrap_or(u64::MAX);
-    let mut body = Vec::new();
-    match framing {
-        Framing::None => {}
-        Framing::Length(length) => {
-            if length > most {
-                return Err(too_large(limits));
-            }
-            read_exactly(reader, length, &mut body)?;
-        }
-        Framing::Chunked => read_chunked(reader, limits, &mut body)?,
-        Framing::ToClose => {
-            Read::take(&mut *reader, most.saturating_add(1))
-                .read_to_end(&mut body)
-                .map_err(Broken::Io)?;
-            if body.len() > limits.body_bytes {
-                return Err(too_large(limits));
-            }
-        }
-    }
-    Ok(body)
-}
-
-/// A chunked body: "chunked-body = *chunk last-chunk trailer-section
-/// CRLF", "chunk-size = 1*HEXDIG" (RFC 9112 section 7.1). Chunk
-/// extensions and trailer lines are read and dropped.
-// Shared-primitive candidate: see docs/completion-plan.md (codec)
-fn read_chunked<R: BufRead>(
-    reader: &mut R,
-    limits: &Limits,
-    body: &mut Vec<u8>,
-) -> Result<(), Broken> {
-    loop {
-        let mut budget = Budget::new(MAX_CHUNK_LINE, "a chunk-size line of the answer");
-        let line = read_line(reader, &mut budget)?;
-        let size = chunk_size(&line)?;
-        if size == 0 {
-            break;
-        }
-        let room = u64::try_from(limits.body_bytes.saturating_sub(body.len())).unwrap_or(u64::MAX);
-        if size > room {
-            return Err(too_large(limits));
-        }
-        read_exactly(reader, size, body)?;
-        let mut budget = Budget::new(MAX_CHUNK_LINE, "the end of a chunk of the answer");
-        if !read_line(reader, &mut budget)?.is_empty() {
-            return Err(protocol(
-                "a chunk of the answer is longer than its size says.",
-            ));
-        }
-    }
-    let mut budget = Budget::new(limits.head_bytes, "the trailer of the answer");
-    read_fields(reader, &mut budget, limits.headers)?;
-    Ok(())
-}
-
-/// The size of a chunk from its size line: hex digits, then an optional
-/// `;extension`.
-fn chunk_size(line: &[u8]) -> Result<u64, Broken> {
-    let digits = line.split(|b| *b == b';').next().unwrap_or(line);
-    let digits = trim_blanks(digits);
-    if digits.is_empty() || digits.len() > 16 {
-        return Err(protocol("a chunk of the answer has no valid size."));
-    }
-    let mut size = 0u64;
-    for digit in digits {
-        let Some(value) = char::from(*digit).to_digit(16) else {
-            return Err(protocol("a chunk of the answer has no valid size."));
-        };
-        size = size * 16 + u64::from(value);
-    }
-    Ok(size)
 }
 
 /// An answer, and whether its connection can carry another request.
@@ -755,11 +459,11 @@ pub(crate) fn read_response<R: BufRead>(
     mut head_done: impl FnMut(&mut R),
 ) -> Result<Answer, Broken> {
     let mut interim = 0;
-    let (status, http11, headers) = loop {
+    let (line, head) = loop {
         let head = read_head(reader, limits)?;
-        let (status, http11) = status_line(&head.start)?;
-        if status >= 200 {
-            break (status, http11, head.headers);
+        let line = status_line(&head)?;
+        if line.status >= 200 {
+            break (line, head);
         }
         // An interim answer (1xx) comes before the real one.
         interim += 1;
@@ -769,16 +473,16 @@ pub(crate) fn read_response<R: BufRead>(
             ));
         }
     };
-    let (framing, reusable) = plan(method, status, http11, &headers)?;
+    let plan = http1::plan(method, line, &head)?;
     head_done(reader);
-    let body = read_body(reader, framing, limits)?;
+    let body = http1::read_body(reader, plan.framing, limits)?;
     Ok(Answer {
         response: Response {
-            status,
-            headers,
+            status: line.status,
+            headers: head.headers,
             body,
         },
-        reusable,
+        reusable: plan.keep_alive,
     })
 }
 

@@ -392,7 +392,7 @@ impl Shared {
             } else {
                 Vec::new()
             },
-            headers: head.headers.clone(),
+            headers: head.headers().to_vec(),
             at: Instant::now(),
         };
         lock(&self.seen).push(seen.clone());
@@ -955,7 +955,7 @@ fn exchange(
     }
     Ok(HttpHead {
         status,
-        headers: answer.headers,
+        headers: answer.into_headers(),
     })
 }
 

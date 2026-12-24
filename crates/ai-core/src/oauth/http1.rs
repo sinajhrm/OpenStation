@@ -1,132 +1,84 @@
-// Shared-primitive candidate: see docs/completion-plan.md (codec)
 //! The few pieces of plain HTTP/1.1 the sign-in code speaks itself, on
 //! this computer only: the loopback listener that receives the browser's
 //! answer, the mock sign-in server and its plain transport.
 //!
-//! RFC 9112: a message starts with a start line and header lines, each
-//! ended by CRLF, and an empty line ends the head (§2.1); a body's length is
-//! given by `Content-Length` (§6.3). Only what these three users need is
-//! here: no chunked bodies, no continuation lines, no pipelining.
+//! The bytes of a head are read by `codec::http1`, the one HTTP/1.1 reader
+//! of the workspace, by its loose rules ([`Rules::Loose`]): what this
+//! module's own reader took before the readers were joined, and nothing
+//! more or less. CRLF ends a line and `\r\n\r\n` the head, the head is
+//! UTF-8, a line without a colon is left out, `Content-Length` is the first
+//! one. No chunked bodies, no continuation lines, no pipelining.
+//!
+//! What stays here is not about the bytes of one message: the waiting
+//! (patience, a stop flag) on sockets that do not wait, the limit counted
+//! between reads, and the pages the browser is shown.
 
+use codec::http1::{self, Rules};
 use std::io::{ErrorKind, Read};
 use std::time::{Duration, Instant};
 
 /// Where the head of a message ends: the index just after its empty line
 /// (`\r\n\r\n`), if it has arrived.
 pub(super) fn head_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    http1::head_end(buf, Rules::Loose)
 }
 
-/// A message head: its start line and its header lines.
+/// A message head, its start line and its header lines, read by the loose
+/// rules. `Debug` shows the header names and no value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Head {
-    /// `GET /x HTTP/1.1` or `HTTP/1.1 200 OK`.
-    pub(super) start: String,
-    /// Names and values as written, values trimmed.
-    pub(super) headers: Vec<(String, String)>,
-}
+pub(super) struct Head(http1::Head);
 
 impl Head {
     /// A header's value (names ignore case).
     pub(super) fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        self.0.header(name)
+    }
+
+    /// Names and values as written, both trimmed.
+    pub(super) fn headers(&self) -> &[(String, String)] {
+        &self.0.headers
+    }
+
+    /// The names and values, for a caller that keeps them.
+    pub(super) fn into_headers(self) -> Vec<(String, String)> {
+        self.0.headers
     }
 
     /// The method and target of a request line (`GET /cb?code=x
     /// HTTP/1.1`); `None` when the start line is not one.
     pub(super) fn request_line(&self) -> Option<(&str, &str)> {
-        let mut parts = self.start.split(' ');
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(method), Some(target), Some(version), None)
-                if !method.is_empty() && !target.is_empty() && version.starts_with("HTTP/1.") =>
-            {
-                Some((method, target))
-            }
-            _ => None,
-        }
+        self.0.request_line()
     }
 
     /// The status of a status line (`HTTP/1.1 302 Found`).
     pub(super) fn status(&self) -> Option<u16> {
-        let mut parts = self.start.splitn(3, ' ');
-        let version = parts.next()?;
-        if !version.starts_with("HTTP/1.") {
-            return None;
-        }
-        let code = parts.next()?;
-        if code.len() != 3 {
-            return None;
-        }
-        code.parse().ok()
+        self.0.status_line(Rules::Loose).map(|line| line.status)
     }
 
     /// The body length the head announces: `Ok(None)` without
     /// `Content-Length`, an error when it cannot be read.
     pub(super) fn content_length(&self) -> Result<Option<usize>, String> {
-        match self.header("Content-Length") {
-            None => Ok(None),
-            Some(v) => v
-                .parse()
+        let not_a_number = || "the Content-Length header is not a number".to_owned();
+        match self.0.content_length(Rules::Loose) {
+            Ok(None) => Ok(None),
+            Ok(Some(length)) => usize::try_from(length)
                 .map(Some)
-                .map_err(|_| "the Content-Length header is not a number".to_owned()),
+                .map_err(|_| not_a_number()),
+            Err(_) => Err(not_a_number()),
         }
     }
 }
 
-/// Read the head bytes (the empty line included) as a [`Head`]. Heads are
-/// ASCII; `None` when the bytes are not text or have no start line.
+/// Read the head bytes (the empty line included) as a [`Head`]. `None`
+/// when the bytes are not text, have no start line or no empty line.
 pub(super) fn parse_head(bytes: &[u8]) -> Option<Head> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut lines = text.split("\r\n");
-    let start = lines.next()?.to_owned();
-    if start.is_empty() {
-        return None;
-    }
-    let headers = lines
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| line.split_once(':'))
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-        .collect();
-    Some(Head { start, headers })
+    http1::parse_head(bytes, Rules::Loose).ok().map(Head)
 }
 
-/// The reason phrase written after a status code (RFC 9110 §15); the
-/// phrase carries no meaning, so anything not listed is written as
-/// `Status`.
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        302 => "Found",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        500 => "Internal Server Error",
-        _ => "Status",
-    }
-}
-
-/// A whole response: the status line, `Content-Length`, `Connection:
-/// close`, the given headers, the body.
+/// A whole response: the status line, the given headers, `Content-Length`,
+/// `Connection: close`, the body.
 pub(super) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-    let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
-    for (k, v) in headers {
-        head.push_str(k);
-        head.push_str(": ");
-        head.push_str(v);
-        head.push_str("\r\n");
-    }
-    head.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    ));
-    let mut out = head.into_bytes();
-    out.extend_from_slice(body);
-    out
+    http1::response(status, headers, body, true)
 }
 
 /// Text made safe inside HTML: `&`, `<`, `>`, `"` and `'` as entities.

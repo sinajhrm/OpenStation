@@ -7,8 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-# Decision D11: MD5, SHA-1, SHA-256, hex and base64 (through `src/hash.rs`);
-# std only, like this crate.
+# Decision D11: MD5, SHA-1, SHA-256, hex and base64 (through `src/hash.rs`)
+# and the HTTP/1.1 reader (through `src/http.rs`); std only, like this crate.
 codec = { path = "../codec" }
 # `controller-api` holds the controller services trait this crate implements
 # for a real controller (decision D1); it has no dependencies of its own.
