@@ -21,6 +21,9 @@
 //! [`CredCache::put`] or [`apply`]: the two places a redactor registers
 //! them (D16).
 
+pub mod aws;
+pub mod ini;
+mod process;
 pub mod sigv4;
 
 use crate::http::{HttpRequest, Transport};
@@ -157,32 +160,8 @@ impl Env for SystemEnv {
     }
 
     fn run(&self, argv: &[String], shell: bool) -> Result<CmdOut, String> {
-        let Some((program, args)) = argv.split_first() else {
-            return Err("no program to run".to_owned());
-        };
-        let mut cmd = if shell && cfg!(windows) {
-            let mut c = std::process::Command::new("cmd");
-            c.arg("/C").args(argv);
-            c
-        } else {
-            let mut c = std::process::Command::new(program);
-            c.args(args);
-            c
-        };
-        let out = cmd
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("{program} could not start: {e}"))?;
-        Ok(CmdOut {
-            status_ok: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr_first_line: String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-        })
+        // Stopped after a minute; at most 64 KiB of output is read.
+        process::run_limited(argv, shell, process::RUN_LIMIT, process::OUTPUT_CAP)
     }
 }
 
@@ -495,48 +474,7 @@ fn aws_credentials(
     {
         return Ok(c);
     }
-    // The environment and the key store are read on every request (cheap,
-    // and a changed key takes effect at once); the sources that run
-    // programs or sign in will cache their answers (`CredCache::put`).
-    match source {
-        AwsSource::Env => aws_from_env(ctx.env).ok_or_else(|| {
-            SignInError::Missing(
-                "the environment variables AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set"
-                    .to_owned(),
-            )
-        }),
-        AwsSource::Default => aws_from_env(ctx.env).ok_or_else(|| {
-            SignInError::Missing(
-                "no AWS credentials were found: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY \
-                 are not set, and OpenStation does not read AWS profiles yet (keep a key pair \
-                 for this provider, or set the two variables)"
-                    .to_owned(),
-            )
-        }),
-        AwsSource::Stored => aws_from_store(p, ctx.secrets),
-        AwsSource::Profile(name) => Err(SignInError::Missing(format!(
-            "the AWS profile {name} cannot be used yet: OpenStation does not read AWS profiles \
-             in this version (keep a key pair for this provider, or set AWS_ACCESS_KEY_ID and \
-             AWS_SECRET_ACCESS_KEY)"
-        ))),
-        AwsSource::Cli(name) => Err(SignInError::Missing(format!(
-            "signing in through the AWS CLI (profile {name}) is not built yet in this version \
-             (keep a key pair for this provider, or set AWS_ACCESS_KEY_ID and \
-             AWS_SECRET_ACCESS_KEY)"
-        ))),
-        // Never the default chain: that could sign with other keys of the
-        // environment (another account) without the user choosing them.
-        AwsSource::Unknown(text) if text.trim().is_empty() => Err(SignInError::Missing(format!(
-            "no AWS source is set for {} (choose where its AWS keys come from in Preferences, AI)",
-            p.id
-        ))),
-        AwsSource::Unknown(text) => Err(SignInError::Missing(format!(
-            "the AWS source {} is not known to this version of OpenStation (choose another \
-             source for {} in Preferences, AI)",
-            text.trim(),
-            p.id
-        ))),
-    }
+    aws::resolve(p, source, ctx)
 }
 
 /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`
@@ -769,17 +707,19 @@ mod tests {
     }
 
     #[test]
-    fn aws_sources_not_built_yet_say_what_to_do() {
+    fn aws_sources_without_credentials_say_what_to_do() {
         let store = MemoryStore::default();
         let helpers = Helpers::default();
         let stop = AtomicBool::new(false);
         let env = MapEnv::empty();
         let cx = ctx(&store, &helpers, &env, &stop);
+        // The environment of a verification run: no variables, no home, so
+        // no AWS files (the AWS CLI source is tested in `aws`).
         for (source, word) in [
             (AwsSource::Default, "AWS_ACCESS_KEY_ID"),
+            (AwsSource::Default, "no AWS profile default was found"),
             (AwsSource::Env, "AWS_ACCESS_KEY_ID"),
-            (AwsSource::Profile("dev".to_owned()), "profile dev"),
-            (AwsSource::Cli("dev".to_owned()), "AWS CLI (profile dev)"),
+            (AwsSource::Profile("dev".to_owned()), "no AWS profile dev"),
             (
                 AwsSource::Unknown("sso:corp".to_owned()),
                 "the AWS source sso:corp is not known",
