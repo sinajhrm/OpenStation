@@ -2338,6 +2338,236 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::extcmds::mode,
     },
+    // ---- Source mode (M8-6a1; never offered to MCP clients or extensions,
+    // offered to the built-in assistant only when it is set up). Reading
+    // commands are Read; every command that writes a file or starts a
+    // program is File.
+    Spec {
+        name: "dev.source.init",
+        summary: "Set source mode up for OpenStation's own sources: a git checkout as it is, a folder without git history copied into a private repository",
+        params: &[opt(
+            "root",
+            Kind::File,
+            "the folder of the sources, with Cargo.toml and crates/openstation-app (default: found around this program)",
+        )],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::devcmds::init,
+    },
+    Spec {
+        name: "dev.source.status",
+        summary: "Source mode: the sources, the official build, what runs now, each branch's uncommitted changes and merge",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::devcmds::status,
+    },
+    Spec {
+        name: "dev.source.branch",
+        summary: "A new branch of your own (my/<name>) in a folder of its own, from the official sources or a branch or commit",
+        params: &[
+            req(
+                "name",
+                Kind::Text,
+                "the branch's name: lower-case letters, digits and - (it becomes my/<name>)",
+            ),
+            opt(
+                "from",
+                Kind::Text,
+                "where it starts: a branch or commit (default: the official sources)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::devcmds::branch,
+    },
+    Spec {
+        name: "dev.source.list",
+        summary: "Your branches (my/*): where each started, its uncommitted changes, its last build",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::devcmds::list,
+    },
+    Spec {
+        name: "dev.source.read",
+        summary: "Read a file of a branch, with line numbers (inside the branch's folder only)",
+        params: &[
+            req(
+                "path",
+                Kind::File,
+                "the file, from the branch's folder (crates/openstation-app/src/i18n.rs)",
+            ),
+            opt(
+                "lines",
+                Kind::Text,
+                "a line range, 10-40 or 10- (default: from the start, at most 2000 lines)",
+            ),
+            opt(
+                "branch",
+                Kind::Text,
+                "the branch (default: the one running now, or the only one)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::devcmds::read,
+    },
+    Spec {
+        name: "dev.source.search",
+        summary: "Find the lines of a branch's files that hold a text (plain text, case as given; target, dist and .git left out)",
+        params: &[
+            req("text", Kind::Text, "the text to find"),
+            opt(
+                "glob",
+                Kind::Text,
+                "only files matching this: *.rs, crates/**/i18n.rs",
+            ),
+            opt(
+                "branch",
+                Kind::Text,
+                "the branch (default: the one running now, or the only one)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::devcmds::search,
+    },
+    Spec {
+        name: "dev.source.write",
+        summary: "Write a whole file of a branch (inside the branch's folder only; a new file and its folders are made)",
+        params: &[
+            req("path", Kind::File, "the file, from the branch's folder"),
+            req("text", Kind::Text, "the file's whole new text"),
+            opt(
+                "branch",
+                Kind::Text,
+                "the branch (default: the one running now, or the only one)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::devcmds::write,
+    },
+    Spec {
+        name: "dev.source.edit",
+        summary: "Replace an exact text in a file of a branch: old= must be found once, or all=true replaces every one",
+        params: &[
+            req("path", Kind::File, "the file, from the branch's folder"),
+            req(
+                "old",
+                Kind::Text,
+                "the exact text to replace (spaces and line ends too)",
+            ),
+            opt(
+                "new",
+                Kind::Text,
+                "the text in its place (default: nothing)",
+            ),
+            opt(
+                "all",
+                Kind::Bool,
+                "replace every place old= is found (default: it must be found once)",
+            ),
+            opt(
+                "branch",
+                Kind::Text,
+                "the branch (default: the one running now, or the only one)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::devcmds::edit,
+    },
+    Spec {
+        name: "dev.source.diff",
+        summary: "A branch's change since it started: the files and line counts, then the unified diff (new files included)",
+        params: &[
+            opt(
+                "branch",
+                Kind::Text,
+                "the branch (default: the one running now, or the only one)",
+            ),
+            opt(
+                "stat",
+                Kind::Bool,
+                "only the files and how many lines changed",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::devcmds::diff,
+    },
+    Spec {
+        name: "dev.source.commit",
+        summary: "Commit every change of a branch with a message (completes a merge in progress); needs your git name and e-mail",
+        params: &[
+            req("message", Kind::Text, "the commit message"),
+            opt(
+                "branch",
+                Kind::Text,
+                "the branch (default: the one running now, or the only one)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::devcmds::commit,
+    },
+    Spec {
+        name: "dev.source.delete",
+        summary: "Delete branches: each one's folder, the branch, its build folder and its builds",
+        params: &[
+            req(
+                "name",
+                Kind::Text,
+                "the branches, comma-separated (my/ may be left out)",
+            ),
+            opt(
+                "force",
+                Kind::Bool,
+                "also when they have uncommitted changes (those are lost)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::devcmds::delete,
+    },
+    Spec {
+        name: "dev.source.abort-merge",
+        summary: "Abort the merge in progress on a branch: its files go back to how they were before it",
+        params: &[opt(
+            "branch",
+            Kind::Text,
+            "the branch (default: the one running now, or the only one)",
+        )],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::devcmds::abort_merge,
+    },
+    Spec {
+        name: "dev.source.exec",
+        summary: "Run another program in a branch's folder, its arguments passed one by one (no shell); stopped after 120 s",
+        params: &[
+            req(
+                "program",
+                Kind::Text,
+                "the program: its full path, or a name found on the PATH",
+            ),
+            opt(
+                "args",
+                Kind::Text,
+                "its arguments, separated by spaces; double quotes keep spaces",
+            ),
+            opt(
+                "branch",
+                Kind::Text,
+                "the branch (default: the one running now, or the only one)",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::File,
+        run: super::devcmds::exec,
+    },
     // ---- Simulated I/O (station and backup alike; `crate::io`). Each
     // change is one undo step on every listed signal, saved with the
     // station, used by the next run.

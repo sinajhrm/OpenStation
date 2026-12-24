@@ -88,6 +88,9 @@
 //! - [`vcbuild`]: the open source (a station's program, an opened backup's
 //!   task) built into what the hosted virtual controller loads, with the
 //!   run options of a plain run of the same source.
+//! - [`source`]: source mode's core (M8 stage 6): OpenStation's own
+//!   sources, a git worktree per branch of the user's, the file tools, the
+//!   diff and the allow-list of programs it starts.
 
 pub mod agent;
 pub mod align;
@@ -139,6 +142,7 @@ pub mod server;
 pub mod settings;
 pub mod shot;
 pub mod singularities;
+pub mod source;
 pub mod state;
 pub mod station_backup;
 pub mod transform;

@@ -715,6 +715,8 @@ fn run_headless(text: &str) -> i32 {
         // `crash.list` / `crash.show` read the settings folder's crash
         // reports (read only: this run installed no hook and writes none).
         crash_reports: openstation_app::diag::DiagDirs::user_default().map(|d| d.crashes()),
+        // Source mode's commands work in the user's source folders.
+        source: openstation_app::source::Place::User,
         ..openstation_app::hook::AppAutomation::default()
     };
     let mut ctx = Ctx {

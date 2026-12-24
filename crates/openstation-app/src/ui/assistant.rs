@@ -389,7 +389,8 @@ impl OpenStationApp {
         let transport = self.assist_transport();
         let wake = self.assist_wake();
         let s = Session::new(&self.settings.ai, p.clone(), transport, wake)
-            .with_helpers(Arc::clone(&self.assist.helpers));
+            .with_helpers(Arc::clone(&self.assist.helpers))
+            .with_source_tools(crate::source::set_up(&self.automation.source));
         self.assist.session = Some(s);
         self.assist.instructions = None;
         self.assist.focus = true;
@@ -826,7 +827,7 @@ impl OpenStationApp {
                 let env = Env { mode, window: true };
                 for (i, tc) in calls {
                     let (tx, rx) = mpsc::channel();
-                    let next = agent::call(&mut self.automation, &env, &tc);
+                    let next = agent::assistant_call(&mut self.automation, &env, &tc);
                     self.mcp_next(next, tx);
                     self.assist.waiting.push((i, rx));
                 }

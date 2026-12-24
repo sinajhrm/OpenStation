@@ -125,6 +125,13 @@ const SITES: &[(&str, &str, &str)] = &[
     // manager; `log.folder` in the window).
     ("openstation-app/src/diag.rs", "process::Command", "Spawn"),
     ("openstation-app/src/diag.rs", "Command::new", "Spawn"),
+    // The application: source mode (M8-6a1). git and the programs
+    // `dev.source.exec` starts, all through one function, on this computer
+    // (no git subcommand that contacts another computer is on its
+    // allow-list); the `process::Command` row is its import of the Windows
+    // flag that keeps a console window from opening.
+    ("openstation-app/src/source.rs", "Command::new", "Spawn"),
+    ("openstation-app/src/source.rs", "process::Command", "Spawn"),
 ];
 
 /// Crates that must not be in the build at all (no exception: decision D8

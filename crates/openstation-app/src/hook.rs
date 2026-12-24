@@ -98,6 +98,11 @@ pub struct AppAutomation {
     /// ([`crate::controller_host`]): made at the first of them, none on a
     /// trial copy (where every one of them is refused).
     pub controller: crate::controller_host::ControllerSlot,
+    /// Where the source-mode commands (`dev.source.*`) look: nowhere by
+    /// default (tests, verification runs), the user's folders for the
+    /// window run normally and `--exec` / `--script`, a folder of a test's
+    /// own ([`crate::source::Place`]).
+    pub source: crate::source::Place,
 }
 
 /// The viewport's playback of the last run: the same for a station's run
@@ -146,6 +151,7 @@ impl AppAutomation {
             diag: None,
             crash_reports: None,
             controller: crate::controller_host::ControllerSlot::NotYet,
+            source: crate::source::Place::Off,
         }
     }
 
@@ -187,6 +193,8 @@ impl AppAutomation {
     /// - `controller`: marked as a trial copy's: the controller is one
     ///   thing, not part of the station, so no `controller.*` command runs
     ///   on a copy.
+    /// - `source`: nowhere: nothing tried on a copy reads or changes the
+    ///   user's sources.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -203,6 +211,7 @@ impl AppAutomation {
             diag: None,
             crash_reports: None,
             controller: crate::controller_host::ControllerSlot::TrialCopy,
+            source: crate::source::Place::Off,
         }
     }
 

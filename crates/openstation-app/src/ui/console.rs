@@ -448,7 +448,13 @@ impl OpenStationApp {
                 return;
             }
             ran = true;
-            match self.run_call(&call) {
+            // The local API's callers are programs: source mode keeps away
+            // from them here as in a `--serve` run (decision 2 of M8-6a1),
+            // with the same sentence (`source::NOT_HERE`).
+            let keep = std::mem::replace(&mut self.automation.source, crate::source::Place::Off);
+            let result = self.run_call(&call);
+            self.automation.source = keep;
+            match result {
                 Ok(o) => last = crate::server::reply_json(true, &o.message, &o.rows),
                 Err(e) => {
                     last = failed(&call, &e);

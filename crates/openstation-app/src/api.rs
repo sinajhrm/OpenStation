@@ -43,6 +43,8 @@ mod renaming;
 mod snapcmds;
 // The Developer section and the managed Python (M8-4a1).
 mod extcmds;
+// Source mode (M8-6a1).
+mod devcmds;
 
 pub(crate) use backupcmds::{
     Ending as BackupEnding, OpenMark, finish as backup_finish, plan as backup_plan,
@@ -52,6 +54,9 @@ pub(crate) use collisioncmds::{
     CheckDone as CollisionCheckDone, CheckJob as CollisionCheckJob,
     check_after_run as collision_check_after_run, finish_check as collision_finish,
     plan_check as collision_plan, runs_in_background as collision_check_in_background,
+};
+pub use devcmds::{
+    SOURCE_DEV_OFF, preview as source_preview, stays_in_branch as source_stays_in_branch,
 };
 pub use extcmds::{DEV_OFF, is_python_setup, python_setup_refusal, python_setup_yes};
 pub(crate) use iocmds::facade_value;

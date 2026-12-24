@@ -15,6 +15,10 @@
 //! - Opening, saving, importing and exporting (files) always ask.
 //! - These rules come from what each command declares it does
 //!   ([`CmdKind`]): [`is_reading`], [`tried_on_copy`] and [`always_asks`].
+//! - Source mode's commands (`dev.source.*`) are offered to the built-in
+//!   assistant only, and only while source mode is set up
+//!   ([`assistant_call`], [`source_tools`]); MCP clients and extensions
+//!   never see them.
 //! - **Questions**: a missing required value, or a name that names
 //!   nothing ("table" when the part is `Table_1`), becomes a question for
 //!   the user — through the client when it can ask, in the window, or as
@@ -344,6 +348,22 @@ pub struct Approval {
     pub client: String,
 }
 
+impl Approval {
+    /// What a file command's card shows below its warning: its rows, but
+    /// for the plain `run <command>` row of a file command (the card shows
+    /// the command already). A source-mode command's rows say what it
+    /// would change: a file's lines, a new branch, a commit's files.
+    #[must_use]
+    pub fn detail_rows(&self) -> Vec<&str> {
+        let plain = format!("run {}", self.call.to_text());
+        self.rows
+            .iter()
+            .map(String::as_str)
+            .filter(|r| *r != plain)
+            .collect()
+    }
+}
+
 /// What to do with a tool call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Next {
@@ -471,6 +491,199 @@ pub fn call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next {
         };
     }
     decide(app, env, tc, call, changes.rows, changes.poses, false)
+}
+
+// ---- Source mode, for the built-in assistant only ----------------------------
+
+/// The engine commands of source mode (M8-6a1).
+const SOURCE_FAMILY: &str = "dev.source.";
+
+/// A source-mode command by its tool name.
+fn source_spec(tool: &str) -> Option<&'static Spec> {
+    api::specs()
+        .iter()
+        .find(|s| s.name.starts_with(SOURCE_FAMILY) && tool_name(s.name) == tool)
+}
+
+/// The source-mode tools, offered to the built-in assistant when source
+/// mode is set up ([`assistant_call`]); never in [`tools`], so no MCP
+/// client or extension sees them.
+#[must_use]
+pub fn source_tools() -> Vec<Value> {
+    api::specs()
+        .iter()
+        .filter(|s| s.name.starts_with(SOURCE_FAMILY))
+        .map(|s| {
+            let mut t = tool_of(s);
+            let rule = if is_source_reading(s) {
+                " Source mode: it only reads, and runs in every mode."
+            } else if api::source_stays_in_branch(s.name) {
+                " Source mode: it works in the branch's own folder only; Plan proposes it, Ask \
+                 shows the user the change first, Auto applies it."
+            } else {
+                " Source mode: the user is always asked first; Plan does not run it."
+            };
+            let desc = format!("{} (OpenStation command `{}`).{rule}", s.summary, s.name);
+            t["description"] = json!(desc);
+            t
+        })
+        .collect()
+}
+
+/// A source-mode command that only reads ([`CmdKind::Read`]).
+fn is_source_reading(spec: &Spec) -> bool {
+    spec.kind == CmdKind::Read
+}
+
+/// The built-in assistant's tool calls: as [`call`], and besides the
+/// source-mode commands while source mode is set up (for this run's
+/// folders, [`crate::source::set_up`]). Their rules come from their kind:
+/// a `Read` command runs in every mode; a `File` command whose every file
+/// stays in the branch's own folder ([`api::source_stays_in_branch`])
+/// follows the mode (Plan proposes, Ask shows its change on a card, Auto
+/// applies it); every other `File` command (`init`, `delete`, `exec`)
+/// keeps the rule of files: asked in every mode, not run in Plan. What a
+/// change would do is worked out without changing anything
+/// ([`api::source_preview`]); a refusal (a path outside the branch's
+/// folder) is answered at once, and nothing is asked.
+///
+/// MCP clients and extensions call [`call`], which never offers these.
+pub fn assistant_call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next {
+    let Some(spec) = source_spec(&tc.name) else {
+        return call(app, env, tc);
+    };
+    if !crate::source::set_up(&app.source) {
+        return Next::Reply(ToolReply::Unknown);
+    }
+    let mut call = match to_call(spec, &tc.arguments) {
+        Ok(c) => c,
+        Err(e) => return reply_error(e),
+    };
+    if let Err(why) = take_answers(&mut call, tc) {
+        return Next::Reply(ToolReply::Done(said(
+            &call,
+            false,
+            &format!("{why}; nothing was done."),
+            &[],
+            &[],
+        )));
+    }
+    let missing: Vec<Question> = spec
+        .params
+        .iter()
+        .filter(|p| p.required && call.get(p.key).is_none_or(|v| v.trim().is_empty()))
+        .map(|p| missing_question(&app.state, spec, p))
+        .collect();
+    if !missing.is_empty() {
+        return deliver(env, tc, missing);
+    }
+    if is_source_reading(spec) {
+        return Next::Run {
+            call,
+            changes: Vec::new(),
+        };
+    }
+    let follows_mode = api::source_stays_in_branch(spec.name);
+    if !follows_mode && env.mode == PermissionMode::Plan {
+        return Next::Reply(ToolReply::Done(said(
+            &call,
+            true,
+            "Plan mode: not run (source mode asks the user first for it).",
+            &[call.masked()],
+            &[],
+        )));
+    }
+    let rows = match api::source_preview(app, &call) {
+        Ok(rows) => rows,
+        Err(e) => {
+            return Next::Reply(ToolReply::Done(said(
+                &call,
+                false,
+                &format!("{}: {}", call.name, e.message),
+                &[],
+                &[],
+            )));
+        }
+    };
+    source_decide(env, tc, call, rows, follows_mode)
+}
+
+/// Plan, Ask or Auto for a source-mode command that changes files: Plan
+/// reports it; Auto applies one that follows the mode; otherwise the user
+/// decides on a card, or through the client's question. With neither, it
+/// is not done (no preview is kept for `apply`: a trial copy has no
+/// source folders).
+fn source_decide(
+    env: &Env,
+    tc: &ToolCall,
+    call: Call,
+    rows: Vec<String>,
+    follows_mode: bool,
+) -> Next {
+    if env.mode == PermissionMode::Plan {
+        return Next::Reply(ToolReply::Done(
+            said(
+                &call,
+                true,
+                "Plan mode: not applied (the user decides). It would:",
+                &[],
+                &rows,
+            )
+            .with_structured(json!({
+                "ok": true,
+                "command": call.masked(),
+                "message": "Plan mode: not applied",
+                "changes": rows,
+                "applied": false
+            })),
+        ));
+    }
+    if env.mode == PermissionMode::Auto && follows_mode {
+        return Next::Run {
+            call,
+            changes: rows,
+        };
+    }
+    if let Some(a) = tc.accepted("approve") {
+        let yes = match a.get("approve") {
+            Some(Value::String(s)) => s.eq_ignore_ascii_case("apply"),
+            Some(Value::Bool(b)) => *b,
+            _ => false,
+        };
+        return if yes {
+            Next::Run {
+                call,
+                changes: rows,
+            }
+        } else {
+            skipped(&call)
+        };
+    }
+    if tc.refused("approve") {
+        return skipped(&call);
+    }
+    if env.window {
+        return Next::Approve(Approval {
+            call,
+            rows,
+            poses: Vec::new(),
+            files: true,
+            client: tc.client.clone(),
+        });
+    }
+    if tc.can_ask {
+        return Next::Reply(ToolReply::Ask(vec![approve_question(tc, &call, &rows)]));
+    }
+    Next::Reply(ToolReply::Done(said(
+        &call,
+        false,
+        &format!(
+            "{} needs the user's approval in the OpenStation window: nothing was done. It would:",
+            call.name
+        ),
+        &[],
+        &rows,
+    )))
 }
 
 /// Plan, Auto or Ask for a change known by its rows.
@@ -1140,7 +1353,7 @@ mod tests {
     /// The commands that asked in every mode when that was a list of names
     /// in this file, before commands declared a kind. A package that adds
     /// a File command adds its name here.
-    const FILE_COMMANDS: [&str; 19] = [
+    const FILE_COMMANDS: [&str; 27] = [
         "open",
         "save",
         "import",
@@ -1160,6 +1373,16 @@ mod tests {
         "backup.restore",
         "diagnostics.save",
         "controller.execlog.export",
+        // Source mode (M8-6a1): hidden from AI clients; the built-in
+        // assistant's rules for them are in `assistant_call`.
+        "dev.source.init",
+        "dev.source.branch",
+        "dev.source.write",
+        "dev.source.edit",
+        "dev.source.commit",
+        "dev.source.delete",
+        "dev.source.abort-merge",
+        "dev.source.exec",
     ];
 
     fn spec(name: &str) -> &'static Spec {
@@ -1191,6 +1414,19 @@ mod tests {
         let before = Snapshot::take(&app.state);
         for name in FILE_COMMANDS {
             let s = spec(name);
+            if hidden(name) {
+                // Not offered: an AI client's call names no tool.
+                let auto = Env {
+                    mode: PermissionMode::Auto,
+                    window: true,
+                };
+                let n = call(&mut app, &auto, &tc(&tool_name(name), json!({})));
+                assert!(
+                    matches!(n, Next::Reply(ToolReply::Unknown)),
+                    "{name}: {n:?}"
+                );
+                continue;
+            }
             let args: Map<String, Value> = s
                 .params
                 .iter()
@@ -1219,6 +1455,27 @@ mod tests {
         }
         assert_eq!(Snapshot::take(&app.state), before);
         assert!(app.previews.is_empty());
+    }
+
+    #[test]
+    fn a_file_card_shows_what_more_its_rows_say() {
+        // A file command's card shows the command; its plain `run …` row
+        // is not shown twice. A source-mode command's rows (a change's
+        // lines) are shown.
+        let call = Call::new("save").with("path", "x.ostation");
+        let plain = Approval {
+            rows: vec![format!("run {}", call.to_text())],
+            call: call.clone(),
+            poses: Vec::new(),
+            files: true,
+            client: "test".to_owned(),
+        };
+        assert!(plain.detail_rows().is_empty());
+        let source = Approval {
+            rows: vec!["write a.rs on my/x".to_owned(), "+ fn a() {}".to_owned()],
+            ..plain
+        };
+        assert_eq!(source.detail_rows(), ["write a.rs on my/x", "+ fn a() {}"]);
     }
 
     #[test]

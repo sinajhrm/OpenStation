@@ -614,6 +614,8 @@ impl OpenStationApp {
         if smoke == SmokeMode::Off {
             automation.diag = crate::diag::DiagDirs::user_default()
                 .map(|d| crate::diag::DiagDirs { window: true, ..d });
+            // Source mode's commands work in the user's source folders.
+            automation.source = crate::source::Place::User;
         }
         let mut app = Self {
             automation,

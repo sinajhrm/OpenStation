@@ -251,6 +251,21 @@ fn called_tool(input: &Value) -> Result<(String, mcp::Map<String, Value>), Strin
     Ok((crate::agent::tool_name(target), arguments))
 }
 
+/// Source mode's tools as a chat offers them (added to a new chat while
+/// source mode is set up: [`Session::with_source_tools`]).
+#[must_use]
+pub fn source_tool_specs() -> Vec<ToolSpec> {
+    crate::agent::source_tools()
+        .iter()
+        .map(|t| ToolSpec {
+            name: t["name"].as_str().unwrap_or_default().to_owned(),
+            description: t["description"].as_str().unwrap_or_default().to_owned(),
+            schema: t["inputSchema"].clone(),
+            deferred: false,
+        })
+        .collect()
+}
+
 /// A tool call as the tool layer takes it: the compact `command` tool is
 /// read into the engine command it names, and `call_tool` into the tool it
 /// names, so that the tool layer checks and runs it exactly as a direct
@@ -2302,7 +2317,8 @@ pub fn ask_headless_with(
     max_turns: usize,
     on_event: &mut dyn FnMut(&ai_core::Event),
 ) -> Result<Chat, String> {
-    let mut s = Session::new(ai, p.clone(), transport, std::sync::Arc::new(|| {}));
+    let mut s = Session::new(ai, p.clone(), transport, std::sync::Arc::new(|| {}))
+        .with_source_tools(crate::source::set_up(&app.source));
     s.max_turns = u32::try_from(max_turns.max(1)).unwrap_or(u32::MAX);
     s.send_with(app, text, images)?;
     loop {

@@ -467,6 +467,22 @@ impl OpenStationApp {
                         ui.add_space(4.0);
                         if approval.files {
                             ui.colored_label(ui.visuals().warn_fg_color, tw(W::McpFiles));
+                            // What a source-mode command would change (a
+                            // file's lines, a branch, a commit's files).
+                            let detail = approval.detail_rows();
+                            if !detail.is_empty() {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("mcp-card-detail")
+                                    .max_height(220.0)
+                                    .show(ui, |ui| {
+                                        for r in detail.iter().take(60) {
+                                            ui.label(egui::RichText::new(*r).monospace());
+                                        }
+                                        if detail.len() > 60 {
+                                            ui.label(fill(tw(W::McpMore), &[&(detail.len() - 60)]));
+                                        }
+                                    });
+                            }
                         } else {
                             ui.label(egui::RichText::new(tw(W::McpChanges)).small());
                             egui::ScrollArea::vertical()
@@ -604,7 +620,16 @@ impl OpenStationApp {
                 if mode == PermissionMode::Ask && self.ai.trusted.contains(&tool.client) {
                     mode = PermissionMode::Auto;
                 }
-                let next = agent::call(&mut self.automation, &Env { mode, window: true }, &tool);
+                let env = Env { mode, window: true };
+                // The built-in assistant's question comes back to its own
+                // rules (source mode's commands are offered to it alone;
+                // another client's call never named one of them, so it
+                // never reached a question).
+                let next = if tool.client == crate::assistant::CLIENT {
+                    agent::assistant_call(&mut self.automation, &env, &tool)
+                } else {
+                    agent::call(&mut self.automation, &env, &tool)
+                };
                 self.mcp_next(next, reply);
             }
         }

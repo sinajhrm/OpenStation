@@ -297,6 +297,24 @@ impl Session {
         self
     }
 
+    /// Offer source mode's tools in this new chat when `on` (source mode is
+    /// set up). A chat with the small tool set reaches them through its
+    /// `command` tool, as every other command. In the deferred tool mode
+    /// they are sent whole like the station tools (not found through
+    /// `tool_search`), so a call of one takes the built-in assistant's own
+    /// path for source mode.
+    #[must_use]
+    pub fn with_source_tools(mut self, on: bool) -> Self {
+        if on && self.chat.tool_mode != super::ToolMode::Compact {
+            for t in super::source_tool_specs() {
+                if !self.chat.tools.iter().any(|x| x.name == t.name) {
+                    self.chat.tools.push(t);
+                }
+            }
+        }
+        self
+    }
+
     /// Sign in from this environment (tests give an `ai_core::auth::MapEnv`
     /// with the files and variables of a scenario).
     #[must_use]
@@ -1257,7 +1275,9 @@ pub fn run_tool_headless(
                 .join("\n"),
         )
     };
-    match crate::agent::call(app, &env, tc) {
+    // The built-in assistant's rules: source mode's commands too, while it
+    // is set up.
+    match crate::agent::assistant_call(app, &env, tc) {
         Next::Reply(mcp::ToolReply::Done(r)) => r,
         Next::Reply(mcp::ToolReply::Unknown) => {
             mcp::ToolResult::error(format!("there is no tool {}", tc.name))
