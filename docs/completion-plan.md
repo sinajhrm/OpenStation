@@ -14,12 +14,13 @@ Written 2026-12-23, when the user asked for a plan to finish every milestone, th
 
 ## Where we stand (2026-12-23)
 
-- Tests on `main` after round 2: 1 387 passed, 0 failed; 1 505 with the three packages integrated right after it (1113 after wave 1, 806 before it). The core loop works end to end for an IRC5 cell with RobotWare 6.10 and an IRB 4600; New station now offers six catalog robots.
+- Tests on `main` after round 3: 1 640 passed, 0 failed; 1 750 with the five packages integrated right after it (1 505 after round 2 and the three packages integrated right after it, 1113 after wave 1, 806 before it). The core loop works end to end for an IRC5 cell with RobotWare 6.10 and an IRB 4600; New station now offers six catalog robots.
 - Wave 1 is integrated (2026-12-23): 16 packages. It ticked two boxes (M1: corpus and caret; M3: the IK proptest); the M1 round-trip box followed when its reading was settled.
-- Round 2 is integrated (2026-12-23): 16 more packages (M3-c3, M3-c4, M2-a3, M2-a6, M2-d3, M8-2a0, M8-2a1, REL-c1, M1-a6, M8-3a1, M8-5b3b, M8-3a2, M1-a5, M5-b1, M1-a2a, M4-c1). It added motion settings and singularity notes to the virtual controller, the robot catalog in the window, two new crates (`controller-api`, `fuzzkit`), the OAuth browser sign-in and MCP over HTTP as libraries, and ticked the M2 hook E2E box (SC-M2-13). 33 packages are `done` in [plan/packages.tsv](plan/packages.tsv).
-- 38 acceptance boxes are open (45 when the plan was written): M0 0, M1 1, M2 2, M3 3, M4 3, M5 2, M6 3, M7 2, M8 18, release 4. M0 is complete: CI closed its last two boxes on 2026-12-23, and the first CI benchmark run closed M1's benchmark box.
+- Round 2 is integrated (2026-12-23): 16 more packages (M3-c3, M3-c4, M2-a3, M2-a6, M2-d3, M8-2a0, M8-2a1, REL-c1, M1-a6, M8-3a1, M8-5b3b, M8-3a2, M1-a5, M5-b1, M1-a2a, M4-c1). It added motion settings and singularity notes to the virtual controller, the robot catalog in the window, two new crates (`controller-api`, `fuzzkit`), the OAuth browser sign-in and MCP over HTTP as libraries, and ticked the M2 hook E2E box (SC-M2-13).
+- Round 3 is integrated (2026-12-23): 13 more packages (M2-c3, M6-b1, M6-a2, M8-3a3, M8-3a6, M1-a2b, M2-a5, M3-c7, M3-c8, M3-a3, M3-b1a, M3-b1b, ENG-2a). It added STEP B-spline faces, a headless window harness with Open recent through the engine, singularity reporting in both Run tabs, the motion scenarios SC-M3-10 to SC-M3-13, the RAPID fuzzer (four crashes fixed), the BVH and GJK core of the collision check, the mock RWS controller and the typed RWS 6 client, sign-in with a code and the RS256 check as libraries, and the crate `codec` (ADR-016). It ticked the M2 display-modes box. Its property test found a planner defect; the new package M3-c10 fixes it and claims the M3 limits box (lead note L24). 46 packages are `done` in [plan/packages.tsv](plan/packages.tsv).
+- 37 acceptance boxes are open (45 when the plan was written): M0 0, M1 1, M2 1, M3 3, M4 3, M5 2, M6 3, M7 2, M8 18, release 4. M0 is complete: CI closed its last two boxes on 2026-12-23, and the first CI benchmark run closed M1's benchmark box.
 - The milestones were built as vertical slices, so most open boxes are the acceptance tests and the parts of scope a slice skipped. M6 had no code when the plan was written; its protocol foundations landed in wave 1.
-- CI has run on GitHub since 2026-12-23. Its third run was the first green one on Windows, Linux and macOS, with the app's window opening on each (Linux under a virtual display). Every run is listed in progress.md, session 2026-12-23 (c).
+- CI has run on GitHub since 2026-12-23. Its third run was the first green one on Windows, Linux and macOS, with the app's window opening on each (Linux under a virtual display). Every run is listed in progress.md, sessions 2026-12-23 (c) and (d).
 
 ## What needs a person
 
@@ -79,7 +80,7 @@ Sizes: S under a day of one agent, M one to two, L several. "App" packages build
 
 | Packages | Brief | What | Closes |
 |---|---|---|---|
-| M3-c1 … M3-c4, M3-c6 … M3-c9 | [m3-tests-motion](plan/m3-tests-motion.md) | Planner limits, reorientation zones, AccSet and the motion arguments, singularity reporting, fly-by on joint moves, and their scenarios (M3-c5, SingArea \Wrist, is optional) | scope |
+| M3-c1 … M3-c4, M3-c6 … M3-c10 | [m3-tests-motion](plan/m3-tests-motion.md) | Planner limits, reorientation zones, AccSet and the motion arguments, singularity reporting, fly-by on joint moves, and their scenarios (M3-c5, SingArea \Wrist, is optional). M3-c10, added 2026-12-23, fixes the planner defect the limits property test found near a reversal and closes the limits box | scope; 1 box (M3-c10) |
 | M3-a1, M3-a2, M3-a3 | same | The IK → FK proptest honouring the configuration; golden trajectories; the speed and acceleration limits property | 3 boxes |
 | M3-b1a … M3-b4b | [m3-collision](plan/m3-collision.md) | A shared BVH, convex shapes and GJK, the collision matrix, contact time, the scripted interference scene, the window's highlight, event log and matrix editor | 1 box |
 

@@ -176,7 +176,9 @@ controller, and keep restorable backups. See `docs/charter.md` for scope.
   pick it. The list is kept in your settings folder (Windows
   `%APPDATA%\OpenStation\recent.txt`, macOS `~/Library/Application
   Support/OpenStation/recent.txt`, Linux `~/.config/openstation/recent.txt`);
-  **Clear the list** empties it.
+  **Clear the list** empties it. The entries are numbered as `recent.list`
+  numbers them; choosing one runs `recent.open n=<number>` (you see it in
+  the Command line).
 
 ### Moving, rotating and scaling things (the gizmo)
 
@@ -581,6 +583,26 @@ Example: `snap.mode mode=edge` then `target.snap at=1550,-40,730
 name=pEdge` puts `pEdge` on the midpoint of the plate edge nearest to
 (1550, -40). In a station, `target.snap` does not take `path=`: place the
 target, then add it with `path.add path=… target=…`.
+
+**Recent files** (file commands, beside `open`, `save` and `import`):
+
+| Command | What it does |
+|---|---|
+| `recent.list` | The files opened or saved last (File ▸ Open recent), newest first, numbered from 1. |
+| `recent.open n=…` | Opens the n-th file of the list, as File ▸ Open recent does: a station or controller backup replaces what is open (as `open`), a part file is imported into the station (as `import`). A file that is no longer there is taken off the list and the command says which. |
+| `recent.clear` | Empties the list (File ▸ Open recent ▸ Clear the list). |
+
+`open`, `save` and `import` put their file on top of the list. The list is
+kept between runs only in the window; scripts (`--script`, `--exec`), the
+local API and MCP without a window keep their own list in memory for that
+run. An AI application's call of any `recent.*` command is always shown to
+you first, in every mode.
+
+**Reading the last run** (simulation commands, beside `simulate`):
+
+| Command | What it does |
+|---|---|
+| `motion.singularities [wrist=…] [shoulder=…] [elbow=…]` | The linear and circular moves of the last run (the station's, or the open backup's) whose closest approach to a singularity is under the limits: `wrist` in degrees (2), `shoulder` in mm (50), `elbow` in degrees (2). One row per move and kind, in time order, with the time and the closest value; the first line counts them. A backup edited since its run is listed as it ran, and the answer says so. Without a run it says to run `simulate` first. |
 
 Wherever a command takes `objects=`, an entry can be a name (`*` for any
 run of characters, capitals ignored), `@sel`, `@all`, or `id:<n>`:
@@ -1367,12 +1389,43 @@ robot, as for every configuration OpenStation writes.
     clicked face, with the tool's Z axis pointing into the hole — the
     way you program pierce, drill and weld-nut points. The part's
     Properties → Size says how many exact circles it has.
-    - Read today: planes, cylinders, cones, spheres and tori bounded by
-      lines, circles, ellipses, B-spline curves and polylines — what
-      plates, brackets and machined parts are made of. Faces of other
-      kinds (B-spline free-form surfaces) are **skipped and listed** in
-      the status line, never approximated; units come from the file (mm,
-      m, inch, …).
+    - **Faces.** OpenStation reads faces on planes, cylinders, cones,
+      spheres, ring tori and B-spline surfaces (free-form surfaces,
+      rational or not), bounded by lines, circles, ellipses, B-spline
+      curves and polylines. Faces on swept or offset surfaces are
+      **skipped and listed** in the status line with the reason, never
+      approximated; units come from the file (mm, m, inch, …).
+    - **How exact a B-spline face must be.** The edge points of a face
+      have to lie on its surface. "On" means within 0.01 mm, or within
+      twice the accuracy the file states for itself if that is more, but
+      never more than 1 mm (for very large parts: a millionth of the
+      part's size if that is more). A face farther off than that is left
+      out and named; OpenStation does not bend a face to make it fit.
+      Inside, a face is refined until its triangles are within 0.05 mm of
+      the surface.
+    - **Reasons a B-spline face can be left out** (each names the face by
+      its number in the file):
+      - "its boundary lies 0.250 mm off its surface": the edges are that
+        far from the surface. Export the part again with a finer
+        tolerance, or with analytic surfaces if your CAD system offers
+        that.
+      - "a boundary point could not be placed on the spline surface (…
+        mm away)": the search for the surface point under an edge point
+        did not finish.
+      - "B-spline #n: …" followed by what is wrong with the surface's
+        data (knots, weights, degree).
+      - "a face wrapping around both directions of its surface is not
+        supported" and "a face wrapping around the second direction of a
+        surface that closes in both is not supported": the surface closes
+        on itself both ways (like a ring) and the face goes all the way
+        round the second way.
+      - "a face bounded by one loop around a closed spline surface that
+        does not close at a pole": the face has only one edge loop round
+        a tube-like surface, and the surface does not end in a point
+        there.
+      - "a boundary loop lies in one point of its surface" and "two poles
+        of its surface follow each other on its boundary": degenerate
+        edge loops.
     - **Edges.** OpenStation reads edges that are lines, circles,
       ellipses, B-spline curves and polylines. Only a real circle in the
       file gives a circle-centre snap point. Some CAD systems write the
@@ -1392,13 +1445,18 @@ robot, as for every configuration OpenStation writes.
       - "B-spline #m: ..." followed by what is wrong with the curve's
         data (knots, weights, degree).
       - "polyline #m has fewer than two points".
+      - "edge #n has a vertex 2.000 mm off its curve #m": an end point of
+        the edge is not on its curve.
+      - "edge #n is closed, but the ends of its curve #m are 1.000 mm
+        apart": the edge has one end point, but its curve does not come
+        back to where it starts.
     - Assemblies are read as one part, without the placement of their
       sub-parts (the status line says so when the file has them).
     - **SAT (ACIS text, as AutoCAD exports it):** SAT version 7 files
       (header `700`; the AutoCAD export tried so far writes this) are
       read: planes, cylinders and cones bounded by lines, circles and
       ellipses, in the file's own unit. Spheres, tori and free-form faces
-      are skipped and listed, as with STEP. Other SAT versions are refused
+      are skipped and listed. Other SAT versions are refused
       with a message: export the part as SAT 7.0 or as STEP. A binary
       `.sab` file is not read. OpenStation never writes SAT; the part is
       moved and scaled in the station like any other.
@@ -1704,10 +1762,21 @@ of its motion task (`T_ROB1`).
    each with a **Go** button that puts the robot at that moment and shows
    the running line: the peak TCP speed overall and in MoveL/MoveC (hold
    the latter against your programmed speeds; in joint moves the TCP
-   speed is whatever the axes make it), how close axis 5 came to 0° in
-   MoveL/MoveC (the wrist singularity), and each axis's smallest distance
-   to its limits. Lines under 5° are highlighted — a display threshold
-   chosen by OpenStation, not an ABB limit. **Slower than their speed
+   speed is whatever the axes make it); in MoveL/MoveC, how close axis 5
+   came to 0° (the wrist singularity), how near the wrist centre came to
+   the axis-1 line (the shoulder singularity) and how near the arm came
+   to stretched straight or folded flat (the elbow singularity); and each
+   axis's smallest distance to its limits. Axis 5 and the axis limits
+   are highlighted under 5°, the shoulder row under 50 mm and the elbow
+   row under 2° — thresholds chosen by OpenStation, not ABB limits. Under
+   them, **Moves near a singularity** lists every MoveL/MoveC whose
+   closest approach is under 2° (wrist), 50 mm (shoulder) or 2° (elbow),
+   with its closest value and Go; joint moves are not listed, because
+   interpolating the axes passes a singular posture without trouble. The
+   run log says the same in one note per move and kind, and the command
+   `motion.singularities` lists the same moves. The station's Run tab
+   shows the same section (see "Checking and recording a run").
+   **Slower than their speed
    data** lists the MoveL/MoveC that took more than twice the time their
    speed data allows (path length over the TCP speed, or reorientation
    over the reorientation speed) and at least 0.5 s longer — where the
@@ -2015,6 +2084,22 @@ not built yet).
     **Cancel**).
   - **Pause all**, **Resume**, **Stop all** (stops every computation and
     puts the run playing back at its start).
+- **Closest approaches** (Simulation ▸ Run, for a station under Last run
+  and for an opened backup in its Run tab; the same section in both):
+  where the last run came closest to trouble, each with **Go**, which puts
+  the robot at that moment of the run. Peak TCP speed, overall and in
+  MoveL/MoveC; in MoveL/MoveC, axis 5 nearest 0° (the wrist singularity),
+  the wrist centre nearest the axis-1 line (the shoulder singularity) and
+  the arm nearest stretched straight or folded flat (the elbow
+  singularity); each axis nearest its limit. Under them, **Moves near a
+  singularity**: every MoveL/MoveC whose closest approach is under 2°
+  (wrist), 50 mm (shoulder) or 2° (elbow), with its closest value. These
+  limits are OpenStation's choice, not ABB's; joint moves are not listed,
+  because interpolating the axes passes a singular posture without
+  trouble. The run log says the same in one note per move and kind, and
+  `motion.singularities` lists the same moves (with limits of your own if
+  you give them). A backup edited since its run shows the run as it ran
+  and says so; a station run is dropped when the station changes.
 - **Where a move slows down.** A linear or circular move runs at its
   programmed speed unless something holds it back on the way: the
   reorientation speed of its speed data, an axis at its speed limit
@@ -2245,7 +2330,7 @@ still run in CI (the `check` job on `ubuntu-latest` and `macos-latest`).
 The launchers get an `xcheck` command for this later.
 
 How to run the project's other checks (parse speed, coverage, the fuzz
-engine) is in `docs/testing.md`, "Running the checks".
+engine, the RAPID fuzzer) is in `docs/testing.md`, "Running the checks".
 
 ## Running the application
 

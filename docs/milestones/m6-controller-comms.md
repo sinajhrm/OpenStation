@@ -1,6 +1,6 @@
 # M6 — Real Controller Communication (ABB RWS)
 
-**Status:** not started (2026-12-21) · **Depends on:** M4 · **Blocks:** M7 (transfer-package export)
+**Status:** library groundwork (2026-12-23): protocol foundations (M6-a1a, M6-a1b), a mock RWS controller with failure injection (M6-b1) and a typed RWS 6 client tested against it (M6-a2); no engine command, no window, nothing has reached a real controller ([UNVERIFIED]); the acceptance boxes are closed through the app (M6-c) · **Depends on:** M4 · **Blocks:** M7 (transfer-package export)
 **Read with:** [../north-star.md](../north-star.md) · [../references.md](../references.md) · [../testing.md](../testing.md) · [../quality.md](../quality.md) (security: credentials)
 
 Goal: the "station → controller" transfer-and-run path, against real ABB hardware, built without hardware.

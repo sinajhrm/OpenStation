@@ -1,11 +1,11 @@
 id	brief	kind	size	layer	status	depends_on	title
 ENG-1	eng-1	app	S	0	done		api::Spec gains CmdKind; is_reading and the ask rules derive from it
-ENG-2a	eng-2	lib	M	4	open	M8-3a6,M8-5b3b,M6-a1b	codec crate: hashes, checksums, hex and Base64 in one home; ai-core, controller-comms and mcp use it
+ENG-2a	eng-2	lib	M	4	done	M8-3a6,M8-5b3b,M6-a1b	codec crate: hashes, checksums, hex and Base64 in one home; ai-core, controller-comms and mcp use it
 ENG-2b	eng-2	lib	M	6	open	ENG-2a,M6-b2,M8-3a3	codec::http1: one HTTP/1.1 head and body reader for the RWS transport, the mocks and the loopback listener
 ENG-2c	eng-2	app	S	5	open	ENG-2a	App and station-model use codec (PNG checksums, Base64 test helper); no private copy is left
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
 M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
-M1-a2b	m1-toolchain	lib	M	1	open	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
+M1-a2b	m1-toolchain	lib	M	1	done	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
 M1-a3	m1-toolchain	lib	S	2	open	M1-a2b	Nightly CI fuzzing: stable-fuzz job and cargo-fuzz targets
 M1-a4	m1-toolchain	lib	M	0	done		Builtin argument checks from RW6 Syntax blocks: single signature table
 M1-a6	m1-toolchain	app	S	1	done	M1-a4	E2E SC-M1-01: builtin argument checks in station and backup
@@ -14,7 +14,7 @@ M2-a1	m2-display-snap	app	S	0	done		Snap face outline for Vertex and Edge-midpoi
 M2-a2	m2-display-snap	app	M	1	done	ENG-1,M2-a1	Display modes: render plan, display.* engine commands, undo, UI wiring
 M2-a3	m2-display-snap	app	M	2	done	M2-a1,M2-a2	Hook display/snap/place-on-ray ops, snap commands, trial_copy, SC-M2-13
 M2-a4	m2-display-snap	app	S	3	open	M2-a3	Target RobotWare editable: station.robotware, Controller card, SC-M2-19
-M2-a5	m2-display-snap	app	M	3	open	M2-a2,M2-a3	Headless window harness, hide/show/hover scenario, Open recent through engine
+M2-a5	m2-display-snap	app	M	3	done	M2-a2,M2-a3	Headless window harness, hide/show/hover scenario, Open recent through engine
 M2-a6	m2-display-snap	app	S	2	done	M2-a2	Mesh import scenario with hand-written STL, OBJ, glTF samples (SC-M2-14)
 M2-a7	m2-display-snap	app	M	4	open	M2-a5	Paths & targets tree menu mappers and path.teach command (SC-M2-17)
 M2-a8	m2-display-snap	app	S	3	open	M2-a3	Viewport playback commands playback.seek|play|pause|rewind (SC-M2-18)
@@ -26,7 +26,7 @@ M2-b5	m2-perf	app	S	7	open	M2-b4	Acceptance run, SC-M2-20 E2E, docs
 M2-b6	m2-perf	app	M	8	open	M2-b5,M2-d3	Station load: measure sample stations and 1M station, fix what misses
 M2-c1	m2-step	lib	M	0	done		Complex-instance accessors and the NURBS core
 M2-c2	m2-step	lib	S	1	done	M2-c1	B-spline, polyline and surface-curve edges
-M2-c3	m2-step	lib	L	2	open	M2-c1,M2-c2	B-spline faces in the tessellator
+M2-c3	m2-step	lib	L	2	done	M2-c1,M2-c2	B-spline faces in the tessellator
 M2-c5	m2-step	lib	L	3	open	M2-c1,M2-c3	Assembly placements read and applied in station-model
 M2-c7	m2-step	lib	S	4	open	M2-c3,M2-c5	Public NIST exporter files as regression evidence
 M2-c4	m2-step	lib	S	5	optional	M2-c3,M2-c7	Optional: surfaces of revolution and linear extrusion
@@ -40,15 +40,15 @@ M3-c3	m3-tests-motion	lib	M	2	done	M3-c2,M3-c1	Motion settings in the VC: AccSet
 M3-c4	m3-tests-motion	lib	S	3	done	M3-c3,M3-c1	Singularity distances, per-move minima and run-log notes in kine and VC
 M3-c6	m3-tests-motion	lib	L	4	open	M3-c4,M3-c3	Fly-by on joint moves: plan_joint_chain and joint queue in the VC
 M3-a1	m3-tests-motion	lib	S	1	done	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
-M3-a3	m3-tests-motion	lib	S	2	open	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
+M3-a3	m3-tests-motion	lib	S	2	done	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
 M3-c10	m3-tests-motion	lib	M	5	open	M3-a3,M3-c6	Reorientation near a reversal keeps the tool's angular acceleration within the planning value; M3-a3's known-open flag goes
 M3-a2	m3-tests-motion	lib	S	6	open	M3-c1,M3-c2,M3-c6,M3-c10	Golden trajectory fixtures blessed with OPENSTATION_BLESS and compare_or_bless
-M3-c7	m3-tests-motion	app	S	3	open	M3-c1,M3-c2,M3-c3	Motion E2E scenarios SC-M3-10, SC-M3-11, SC-M3-12 through the app
-M3-c8	m3-tests-motion	app	M	4	open	M3-c4	Singularity reporting in both Run tabs, motion.singularities, SC-M3-13
+M3-c7	m3-tests-motion	app	S	3	done	M3-c1,M3-c2,M3-c3	Motion E2E scenarios SC-M3-10, SC-M3-11, SC-M3-12 through the app
+M3-c8	m3-tests-motion	app	M	4	done	M3-c4	Singularity reporting in both Run tabs, motion.singularities, SC-M3-13
 M3-c9	m3-tests-motion	app	S	5	open	M3-c6	Joint fly-by E2E scenario SC-M3-15 through the app
 M3-c5	m3-tests-motion	lib	M	13	optional	M4-c4,M3-c3,M3-c4	SingArea \Wrist interpolation (not scheduled; only if later approved)
-M3-b1a	m3-collision	lib	S	0	open		station-model BVH with AABB and nearest queries, cached on Mesh
-M3-b1b	m3-collision	lib	M	1	open	M3-b1a	kine::collide shapes, signed-volumes GJK, TriMesh over the shared BVH
+M3-b1a	m3-collision	lib	S	0	done		station-model BVH with AABB and nearest queries, cached on Mesh
+M3-b1b	m3-collision	lib	M	1	done	M3-b1a	kine::collide shapes, signed-volumes GJK, TriMesh over the shared BVH
 M3-b2	m3-collision	lib	M	2	open	M3-b1b	Scene, collision matrix, conservative-advancement contact time, scripted interference scene, bench
 M3-b3	m3-collision	app	M	4	open	M3-b2,M2-d2,M2-d3,M2-b2	App adapter: collision.rs rewrite, tool pieces, undo step, backup mode
 M3-b4a	m3-collision	app	M	5	open	M3-b3,M2-d3	collision.check/matrix commands, body names, station-file section, E2E SC-M3-02
@@ -86,8 +86,8 @@ M5-c1	m5-visual	app	M	20	open	M5-a3,M1-a1	Corpus round trip with goldens, SC-M5-
 M5-c2	m5-visual	app	M	21	open	M5-b2a,M5-a5,M5-c1,M4-d1a,M4-d1b,M4-d2,M4-c3,M2-d3,M4-d3	North-star built visually and compared as AST, SC-M5-08/09
 M6-a1a	m6-rws	lib	M	0	done		Primitives (private codec candidates), form encoding, XHTML reader, RwsError
 M6-a1b	m6-rws	lib	M	1	done	M6-a1a	HTTP/1.1 transport, digest, cookies, net.rs socket choke point
-M6-b1	m6-rws	lib	M	2	open	M6-a1b	Mock RWS server: digest, state machine, fixtures, failure injection
-M6-a2	m6-rws	lib	L	3	open	M6-a1b,M6-b1	Typed RWS 6 client with one test per endpoint and failure messages
+M6-b1	m6-rws	lib	M	2	done	M6-a1b	Mock RWS server: digest, state machine, fixtures, failure injection
+M6-a2	m6-rws	lib	L	3	done	M6-a1b,M6-b1	Typed RWS 6 client with one test per endpoint and failure messages
 M6-a3	m6-rws	lib	M	4	open	M6-a2,M4-c1	WebSocket streaming, polling fallback, Link worker, stop_now, RwsController trait
 M6-b2	m6-rws	lib	S	5	open	M6-a3,M6-b1,M4-c1	Mock backed by any RobotController, os-vtime span read by client
 M6-a4	m6-rws	lib	M	11	open	M6-a2,M6-a3,M8-3c1,REL-c2	RWS 2.0 dialect, mock routes, ai-core WinHttpSession with pinning (OmniCore, later)
@@ -121,9 +121,9 @@ M8-2a10	m8-s2	app	M	11	open	M8-2a7	Models endpoint, model and effort controls, c
 M8-2a11	m8-s2	app	M	12	open	M8-2a10	Headless view through an offscreen wgpu render matching the window picture
 M8-3a1	m8-s3-oauth	lib	S	1	done	M8-3b-1	OAuth core: random, PKCE, base64url, form/query, token parsing, claim checks
 M8-3a2	m8-s3-oauth	lib	M	2	done	M8-3a1	Loopback listener, browser opener, discovery, auth-code flow, mock authorization server
-M8-3a3	m8-s3-oauth	lib	S	3	open	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
+M8-3a3	m8-s3-oauth	lib	S	3	done	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
 M8-3a4	m8-s3-oauth	lib	M	5	open	M8-3a2,M8-3b-2,M8-2a4a,M8-2a4b	Chunked token store, token cache with cross-process lock, OAuth arm of auth::apply, sign-out
-M8-3a6	m8-s3-oauth	lib	M	3	open	M8-3a2	RS256 ID-token signature check for ChatGPT, own bignum, JWKS fetch
+M8-3a6	m8-s3-oauth	lib	M	3	done	M8-3a2	RS256 ID-token signature check for ChatGPT, own bignum, JWKS fetch
 M8-3a5	m8-s3-oauth	lib	M	7	open	M8-3a3,M8-3a4,M8-3a6,M8-2a5a,M8-2a5b,M8-2a1	Profiles and presets: ChatGPT, OpenRouter key, Entra, OIDC; ChatGPT request shape
 M8-3a7	m8-s3-oauth	app	L	12	open	M8-3a5,M8-3b-2,M8-2a8,M8-2a10	App: signin/signout commands, Preferences cards, demo scene, E2E SC-M8-09
 M8-3b-1	m8-s3-clouds	lib	S	0	done		Primitives: crate-private crypto.rs, public timefmt.rs, http::form_urlencode
