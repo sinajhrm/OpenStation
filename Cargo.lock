@@ -144,6 +144,7 @@ name = "ai-core"
 version = "0.0.1"
 dependencies = [
  "codec",
+ "fuzzkit",
  "netguard",
  "serde_json",
  "windows-sys 0.61.2",
@@ -1852,6 +1853,7 @@ name = "mcp"
 version = "0.0.1"
 dependencies = [
  "codec",
+ "fuzzkit",
  "serde_json",
 ]
 
@@ -2372,6 +2374,7 @@ dependencies = [
  "bytemuck",
  "codec",
  "eframe",
+ "fuzzkit",
  "glam",
  "kine",
  "mcp",

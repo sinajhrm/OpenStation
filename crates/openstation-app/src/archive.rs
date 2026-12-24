@@ -124,7 +124,9 @@ fn robot_from_model(model: Option<&str>) -> Result<&'static RobotDescription, Ar
     let Some(model) = model else {
         return Ok(&robots::IRB4600_40_255);
     };
-    robots::find(model).ok_or_else(|| schema(unknown_robot_model(model)))
+    // The sentence lists every robot this build carries, so the model is
+    // shown by at most its first 40 characters.
+    robots::find(model).ok_or_else(|| schema(unknown_robot_model(&jsonio::clipped_to(model, 40))))
 }
 
 /// The sentence for a robot model this build does not carry, listing the
@@ -568,17 +570,23 @@ pub fn save_file(state: &AppState, path: &Path) -> Result<(), ArchiveError> {
 /// [`ArchiveError`] naming the first schema problem.
 pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
     let doc = jsonio::parse(text).map_err(|e| ArchiveError::Json(e.to_string()))?;
+    // Text and numbers from the file are shown by `jsonio::shown` and
+    // `shown_number`: short, without control characters (the
+    // malformed-input harness found them copied whole; docs/decisions.md,
+    // package REL-a3b).
     let format = doc.get("format").and_then(Json::str).unwrap_or_default();
     if format != FORMAT {
         return Err(schema(format!(
-            "not an OpenStation station file (format {format:?})"
+            "not an OpenStation station file (format {})",
+            jsonio::shown(format)
         )));
     }
     let version = doc.get("version").and_then(Json::num).unwrap_or(0.0);
     if !READABLE_VERSIONS.contains(&version) {
         return Err(schema(format!(
-            "station format version {version} is not supported by this build \
-             (expected {OLDEST_VERSION} to {VERSION})"
+            "station format version {} is not supported by this build \
+             (expected {OLDEST_VERSION} to {VERSION})",
+            shown_number(version)
         )));
     }
 
@@ -638,7 +646,7 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
         };
         let id = station
             .add_object(name, kind, pose, mesh)
-            .map_err(|e| schema(format!("{ctx}: {e:?}")))?;
+            .map_err(|e| schema(format!("{ctx}: {e}")))?;
         object_map.insert(old_id, id);
     }
     // Parents and display, second pass (parents may point forward).
@@ -752,7 +760,7 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
         };
         let desc = robot_from_model(model)?;
         let mut instance = robot::spawn_robot(station, desc, base)
-            .map_err(|e| schema(format!("robot could not be respawned: {e:?}")))?;
+            .map_err(|e| schema(format!("robot could not be respawned: {e}")))?;
         instance.set_joints(station, joints);
         if let Some(t) = r.get("tool").filter(|t| !t.is_null()) {
             let name = t
@@ -902,7 +910,12 @@ pub fn load_text(text: &str) -> Result<AppState, ArchiveError> {
                 let mm_s = v
                     .num()
                     .filter(|x| x.is_finite() && *x > 0.0 && *x < 1e6)
-                    .ok_or_else(|| schema(format!("program.speeds.{name} is not a speed")))?;
+                    .ok_or_else(|| {
+                        schema(format!(
+                            "program.speeds member {} is not a speed",
+                            jsonio::shown(name)
+                        ))
+                    })?;
                 #[allow(
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss,
@@ -1380,7 +1393,10 @@ fn read_rows(
                 MoveKind::Circular { via }
             }
             Some(other) => {
-                return Err(schema(format!("{ctx}.kind is unknown ({other:?})")));
+                return Err(schema(format!(
+                    "{ctx}.kind is unknown ({})",
+                    jsonio::shown(other)
+                )));
             }
             // Files written before MoveC support carry a `linear` bool.
             None => match row.get("linear").and_then(Json::boolean) {
@@ -1412,10 +1428,24 @@ fn read_u64(v: Option<&Json>, ctx: &str) -> Result<u64, ArchiveError> {
         .and_then(Json::num)
         .ok_or_else(|| schema(format!("{ctx} is not a number")))?;
     if n.fract() != 0.0 || n < 0.0 || n > 9e15 {
-        return Err(schema(format!("{ctx} is not a valid id ({n})")));
+        return Err(schema(format!(
+            "{ctx} is not a valid id ({})",
+            shown_number(n)
+        )));
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     Ok(n as u64)
+}
+
+/// A number from the file as an error shows it: as written when it is
+/// short, in exponent form when it is huge or tiny (Rust writes `1e308` out
+/// as 309 digits).
+fn shown_number(n: f64) -> String {
+    if n == 0.0 || (1e-6..1e15).contains(&n.abs()) {
+        format!("{n}")
+    } else {
+        format!("{n:e}")
+    }
 }
 
 fn read_vec3s(v: Option<&Json>, ctx: &str) -> Result<Vec<Vec3>, ArchiveError> {
@@ -1460,7 +1490,10 @@ fn read_u32_tuples<const N: usize>(
                 .num()
                 .ok_or_else(|| schema(format!("{ctx} holds a non-number")))?;
             if n.fract() != 0.0 || n < 0.0 || n > f64::from(u32::MAX) {
-                return Err(schema(format!("{ctx} holds an invalid index ({n})")));
+                return Err(schema(format!(
+                    "{ctx} holds an invalid index ({})",
+                    shown_number(n)
+                )));
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             {

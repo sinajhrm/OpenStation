@@ -364,10 +364,12 @@ pub struct Totals {
 
 impl Totals {
     fn add(&mut self, e: &Entry) {
-        self.tokens += e.usage.total();
+        // The ledger is a file: its counts stop at the top of their range
+        // instead of overflowing (docs/decisions.md, package REL-a3b).
+        self.tokens = self.tokens.saturating_add(e.usage.total());
         match e.cost {
             Some(c) => self.usd += c,
-            None => self.unpriced += 1,
+            None => self.unpriced = self.unpriced.saturating_add(1),
         }
     }
 }
@@ -381,13 +383,16 @@ pub struct Ledger {
 
 impl Ledger {
     /// The ledger kept at `path` (empty when missing; turns older than 400
-    /// days are not read).
+    /// days are not read). A line that cannot be read is skipped; a byte
+    /// that is not UTF-8 spoils only its own line, not the whole ledger
+    /// (docs/decisions.md, package REL-a3b).
     #[must_use]
     pub fn load(path: Option<PathBuf>) -> Self {
         let mut entries = Vec::new();
         if let Some(p) = &path
-            && let Ok(text) = std::fs::read_to_string(p)
+            && let Ok(bytes) = std::fs::read(p)
         {
+            let text = String::from_utf8_lossy(&bytes);
             let since = now().saturating_sub(400 * 86_400);
             entries = text
                 .lines()
@@ -797,7 +802,11 @@ impl Budgets {
 
     /// From the total (`"budget"`) and the per-provider part
     /// (`"budgets"`); either may be missing (older files have no
-    /// `"budgets"`).
+    /// `"budgets"`). Each entry is taken as [`Budgets::set`] takes it (a
+    /// later id that differs only in case replaces an earlier one), through
+    /// an index of the ids in lower case: calling `set` per entry compared
+    /// every id with every kept one, and 10 000 ids took seconds (found by
+    /// the malformed-input harness; docs/decisions.md, package REL-a3b).
     #[must_use]
     pub fn from_json(total: Option<&Value>, per_provider: Option<&Value>) -> Self {
         let mut b = Self {
@@ -805,8 +814,18 @@ impl Budgets {
             per_provider: BTreeMap::new(),
         };
         if let Some(map) = per_provider.and_then(Value::as_object) {
+            let mut kept: std::collections::HashMap<String, &String> =
+                std::collections::HashMap::new();
             for (id, v) in map {
-                b.set(id, Budget::from_json(v));
+                let lower = id.to_ascii_lowercase();
+                if let Some(old) = kept.remove(&lower) {
+                    b.per_provider.remove(old);
+                }
+                let budget = Budget::from_json(v);
+                if !budget.is_empty() {
+                    b.per_provider.insert(id.clone(), budget);
+                    kept.insert(lower, id);
+                }
             }
         }
         b

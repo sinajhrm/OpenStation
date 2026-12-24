@@ -308,7 +308,9 @@ impl TurnMeta {
         let mut s = crate::i18n::fill(
             words.tokens,
             &[
-                &short_tokens(u.input + u.cache_write),
+                // Saved counts can be anything: the sum stops at the top
+                // (docs/decisions.md, package REL-a3b).
+                &short_tokens(u.input.saturating_add(u.cache_write)),
                 &short_tokens(u.cache_read),
                 &short_tokens(u.output),
             ],

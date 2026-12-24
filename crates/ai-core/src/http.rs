@@ -251,13 +251,19 @@ impl Url {
     /// # Errors
     /// Not an `http` or `https` address.
     pub fn parse(url: &str) -> Result<Self, HttpError> {
-        let bad = || HttpError::BadUrl(url.to_owned());
+        // The address as an error shows it, with why it cannot be read: its
+        // secret parameters hidden and a long one shown by its start (the
+        // malformed-input harness found the whole address, keys and control
+        // characters included, copied into the message; docs/decisions.md,
+        // package REL-a3b).
+        let refuse =
+            |why: &str| HttpError::BadUrl(format!("{} ({why})", shown_text(&redact_url(url))));
         let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
             (true, r)
         } else if let Some(r) = url.strip_prefix("http://") {
             (false, r)
         } else {
-            return Err(bad());
+            return Err(refuse("it does not start with http:// or https://"));
         };
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
@@ -267,7 +273,9 @@ impl Url {
             },
         };
         let (host, port) = if let Some(h) = authority.strip_prefix('[') {
-            let (h, p) = h.split_once(']').ok_or_else(bad)?;
+            let (h, p) = h
+                .split_once(']')
+                .ok_or_else(|| refuse("its IPv6 address has no closing ]"))?;
             (h.to_owned(), p.strip_prefix(':'))
         } else {
             match authority.rsplit_once(':') {
@@ -276,10 +284,12 @@ impl Url {
             }
         };
         if host.is_empty() {
-            return Err(bad());
+            return Err(refuse("it names no host"));
         }
         let port = match port {
-            Some(p) => p.parse().map_err(|_| bad())?,
+            Some(p) => p
+                .parse()
+                .map_err(|_| refuse("its port is not a whole number from 0 to 65535"))?,
             None if secure => 443,
             None => 80,
         };
@@ -303,6 +313,33 @@ impl Url {
             || self.host.starts_with("127.")
             || self.host == "::1"
     }
+}
+
+/// How many characters of a piece of input an error message shows.
+const SHOWN_CHARS: usize = 96;
+
+/// A piece of received or typed text as an error message shows it: in
+/// double quotes, each control character as `?` (copied as it is, a NUL or
+/// an escape sequence garbles the line it is shown on) and a double quote
+/// inside as `'` (so the quotes around it stay a pair), and when it is
+/// longer than 96 characters its first 96 followed by `... (<n> bytes
+/// long)` — the rule of the backup crate's `safe_path::shown`, without
+/// Rust's escapes.
+pub(crate) fn shown_text(text: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| match c {
+                '"' => '\'',
+                c if c.is_control() => '?',
+                c => c,
+            })
+            .collect()
+    };
+    if text.chars().count() <= SHOWN_CHARS {
+        return format!("\"{}\"", clean(text));
+    }
+    let start: String = text.chars().take(SHOWN_CHARS).collect();
+    format!("\"{}\"... ({} bytes long)", clean(&start), text.len())
 }
 
 /// Names and values as `application/x-www-form-urlencoded` text

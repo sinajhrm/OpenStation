@@ -203,6 +203,25 @@ impl Parser<'_> {
         self.bytes.get(self.pos).copied()
     }
 
+    /// The character at the read position as an error names it: `'x'`, or
+    /// `U+0001` for a control character or a space (copied as it is, a
+    /// control character garbles the line the message is shown on; found by
+    /// the malformed-input harness, docs/decisions.md, package REL-a3b).
+    fn char_here(&self) -> String {
+        let first = self.peek().unwrap_or_default();
+        let len = utf8_len(first).unwrap_or(1);
+        let c = self
+            .bytes
+            .get(self.pos..self.pos + len)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| s.chars().next());
+        match c {
+            Some(c) if !c.is_control() && !c.is_whitespace() => format!("'{c}'"),
+            Some(c) => format!("U+{:04X}", u32::from(c)),
+            None => format!("byte 0x{first:02X}"),
+        }
+    }
+
     fn skip_ws(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
@@ -230,7 +249,7 @@ impl Parser<'_> {
             Some(b'f') => self.keyword("false", Json::Bool(false)),
             Some(b'n') => self.keyword("null", Json::Null),
             Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
-            Some(c) => Err(self.err(format!("unexpected character '{}'", c as char))),
+            Some(_) => Err(self.err(format!("unexpected character {}", self.char_here()))),
             None => Err(self.err("unexpected end of input")),
         }
     }
@@ -344,8 +363,12 @@ impl Parser<'_> {
                                 None => return Err(self.err("invalid \\u escape")),
                             }
                         }
-                        other => {
-                            return Err(self.err(format!("unknown escape '\\{}'", other as char)));
+                        _ => {
+                            self.pos -= 1;
+                            return Err(self.err(format!(
+                                "unknown escape: a backslash before {}",
+                                self.char_here()
+                            )));
                         }
                     }
                 }
@@ -410,9 +433,55 @@ impl Parser<'_> {
         };
         match text.parse::<f64>() {
             Ok(n) if n.is_finite() => Ok(Json::Num(n)),
-            _ => Err(self.err(format!("invalid number {text:?}"))),
+            _ => Err(self.err(format!("invalid number {}", shown(text)))),
         }
     }
+}
+
+/// How many characters of a piece of input an error message shows.
+const SHOWN_CHARS: usize = 96;
+
+/// A piece of a file or of typed text as an error message shows it: in
+/// double quotes, each control character as `?` and a double quote inside
+/// as `'` (so the quotes around it stay a pair), and when it is longer than
+/// 96 characters its first 96 followed by `... (<n> bytes long)` — the rule
+/// of the backup crate's `safe_path::shown`, without Rust's escapes. The
+/// readers' errors used to copy such text whole or as a debug print (found
+/// by the malformed-input harness; docs/decisions.md, package REL-a3b).
+#[must_use]
+pub fn shown(text: &str) -> String {
+    match text.char_indices().nth(SHOWN_CHARS) {
+        None => format!("\"{}\"", clean(text)),
+        Some((cut, _)) => format!(
+            "\"{}\"... ({} bytes long)",
+            clean(text.get(..cut).unwrap_or_default()),
+            text.len()
+        ),
+    }
+}
+
+/// [`shown`] without the quotes and cut at `chars` characters, for a
+/// message that has its own quotes and whose own words are long.
+#[must_use]
+pub fn clipped_to(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        None => clean(text),
+        Some((cut, _)) => format!(
+            "{}... ({} bytes long)",
+            clean(text.get(..cut).unwrap_or_default()),
+            text.len()
+        ),
+    }
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect()
 }
 
 /// Length of a UTF-8 sequence from its first byte; `None` for a

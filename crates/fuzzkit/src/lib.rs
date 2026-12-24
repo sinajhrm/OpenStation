@@ -21,7 +21,9 @@
 //! - [`ddmin`] shrinks a failing input while it keeps failing;
 //! - [`crash`] writes the failing input and a description next to it;
 //! - [`libfuzzer`] writes the dictionaries and seed folders of the cargo-fuzz
-//!   workspaces that run in nightly CI, and checks the committed ones.
+//!   workspaces that run in nightly CI, and checks the committed ones;
+//! - [`oracle`] holds the format-free rule for error texts: a short
+//!   sentence, never a debug print or a dump of the input.
 //!
 //! This is a blind fuzzer toolkit: nothing here measures code coverage.
 
@@ -31,5 +33,6 @@ pub mod crash;
 pub mod ddmin;
 pub mod guard;
 pub mod libfuzzer;
+pub mod oracle;
 pub mod pool;
 pub mod rng;

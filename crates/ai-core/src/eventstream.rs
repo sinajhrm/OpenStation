@@ -455,11 +455,15 @@ fn read_headers(block: &[u8]) -> Result<Vec<(String, Value)>, String> {
         let name = c.take(usize::from(name_len), "a header name")?;
         let name =
             std::str::from_utf8(name).map_err(|_| "a header name is not UTF-8 text".to_owned())?;
+        // A name from the stream is shown quoted, without control
+        // characters, and by its start when long (docs/decisions.md,
+        // package REL-a3b).
+        let shown = crate::http::shown_text(name);
         if !seen.insert(name) {
-            return Err(format!("the header {name} appears twice"));
+            return Err(format!("the header {shown} appears twice"));
         }
         let name = name.to_owned();
-        let what = format!("the value of header {name}");
+        let what = format!("the value of header {shown}");
         let [kind] = c.array::<1>(&what)?;
         let value = match kind {
             0 => Value::True,
@@ -483,7 +487,7 @@ fn read_headers(block: &[u8]) -> Result<Vec<(String, Value)>, String> {
             }
             8 => Value::Time(i64::from_be_bytes(c.array(&what)?)),
             9 => Value::Uuid(c.array(&what)?),
-            other => return Err(format!("header {name} has the unknown type {other}")),
+            other => return Err(format!("header {shown} has the unknown type {other}")),
         };
         out.push((name, value));
     }
@@ -981,7 +985,7 @@ mod tests {
         let cases: [(&[u8], &str); 7] = [
             (b"\x00", "has no name"),
             (b"\x05:da", "a header name needs 5 bytes"),
-            (b"\x01a", "the value of header a needs 1 bytes"),
+            (b"\x01a", "the value of header \"a\" needs 1 bytes"),
             (b"\x01a\x0a", "unknown type 10"),
             (b"\x01a\x07\x00\x09abc", "needs 9 bytes"),
             (b"\x01a\x07\x00\x02\xff\xfe", "is not UTF-8"),
@@ -1033,7 +1037,7 @@ mod tests {
         block.extend_from_slice(b"\x03000\x00");
         let e = Parser::new().feed(&with_header_block(&block)).unwrap_err();
         assert!(
-            e.to_string().contains("the header 000 appears twice"),
+            e.to_string().contains("the header \"000\" appears twice"),
             "{e}"
         );
         // Generous (a linear check takes well under a second in a debug

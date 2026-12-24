@@ -295,26 +295,31 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Every input token of the request.
+    /// Every input token of the request. The counts come from a provider's
+    /// answer or a saved file, so the sums stop at `u64::MAX` instead of
+    /// overflowing (the malformed-input harness found a panic here;
+    /// docs/decisions.md, package REL-a3b).
     #[must_use]
     pub fn total_input(&self) -> u64 {
-        self.input + self.cache_read + self.cache_write
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
     }
 
     /// Every token.
     #[must_use]
     pub fn total(&self) -> u64 {
-        self.total_input() + self.output
+        self.total_input().saturating_add(self.output)
     }
 
-    /// The sum of two.
+    /// The sum of two (each count stops at `u64::MAX`).
     #[must_use]
     pub fn plus(self, o: Self) -> Self {
         Self {
-            input: self.input + o.input,
-            cache_read: self.cache_read + o.cache_read,
-            cache_write: self.cache_write + o.cache_write,
-            output: self.output + o.output,
+            input: self.input.saturating_add(o.input),
+            cache_read: self.cache_read.saturating_add(o.cache_read),
+            cache_write: self.cache_write.saturating_add(o.cache_write),
+            output: self.output.saturating_add(o.output),
         }
     }
 }

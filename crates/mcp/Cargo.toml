@@ -14,5 +14,10 @@ serde_json = "1"
 # Decision D11: SHA-256 and HMAC-SHA-256 for signed request state.
 codec = { path = "../codec" }
 
+[dev-dependencies]
+# OpenStation's own fuzz engine (dev-only workspace crate, std only; decision
+# D12): the malformed-input test (REL-a3b).
+fuzzkit = { path = "../fuzzkit" }
+
 [lints]
 workspace = true

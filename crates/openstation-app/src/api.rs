@@ -107,15 +107,28 @@ impl Call {
     pub fn parse(line: &str) -> Result<Self, ApiError> {
         let words = split_words(line)?;
         let mut words = words.into_iter();
+        // An empty name (`""`) is no name: it could not be written back
+        // (found by the malformed-input harness; docs/decisions.md, package
+        // REL-a3b).
         let name = words
             .next()
-            .filter(|w| !w.contains('='))
+            .filter(|w| !w.contains('=') && !w.is_empty())
             .ok_or_else(|| ApiError::new("a command starts with its name (try help)"))?;
         let mut call = Self::new(&name);
         for w in words {
             match w.split_once('=') {
                 Some((k, v)) if !k.is_empty() => call.args.push((k.to_owned(), v.to_owned())),
-                Some(_) => return Err(ApiError::new(format!("'{w}' has no name before '='"))),
+                Some(_) => {
+                    return Err(ApiError::new(format!(
+                        "{} has no name before '='",
+                        crate::jsonio::shown(&w)
+                    )));
+                }
+                None if w.is_empty() => {
+                    return Err(ApiError::new(
+                        "an empty word (\"\") is not an argument: give key=value",
+                    ));
+                }
                 None => call.args.push((w, "true".to_owned())),
             }
         }
@@ -125,21 +138,30 @@ impl Call {
     /// The text form ([`Call::parse`] reads it back).
     #[must_use]
     pub fn to_text(&self) -> String {
-        let mut out = self.name.clone();
-        for (k, v) in &self.args {
-            out.push(' ');
-            out.push_str(k);
-            out.push('=');
-            if v.is_empty()
-                || v.chars()
-                    .any(|c| c.is_whitespace() || c == '"' || c == ';' || c == '#')
-            {
+        // A name or key that holds a space or a quote (read from quotes) is
+        // written in quotes too, so the text reads back as the same call
+        // (found by the malformed-input harness; docs/decisions.md, package
+        // REL-a3b).
+        let needs_quotes = |s: &str| {
+            s.chars()
+                .any(|c| c.is_whitespace() || c == '"' || c == ';' || c == '#')
+        };
+        let push = |out: &mut String, s: &str, quoted: bool| {
+            if quoted {
                 out.push('"');
-                out.push_str(&v.replace('"', "\"\""));
+                out.push_str(&s.replace('"', "\"\""));
                 out.push('"');
             } else {
-                out.push_str(v);
+                out.push_str(s);
             }
+        };
+        let mut out = String::new();
+        push(&mut out, &self.name, needs_quotes(&self.name));
+        for (k, v) in &self.args {
+            out.push(' ');
+            push(&mut out, k, needs_quotes(k));
+            out.push('=');
+            push(&mut out, v, v.is_empty() || needs_quotes(v));
         }
         out
     }

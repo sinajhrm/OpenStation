@@ -73,15 +73,27 @@ impl RecentFiles {
     #[must_use]
     pub fn load(store: PathBuf) -> Self {
         let mut paths: Vec<PathBuf> = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(&store) {
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // A byte that is not UTF-8 spoils only its own line (that line
+        // cannot name the file it meant), and reading stops at the
+        // [`MAX`]th path: a damaged or huge file neither empties the list
+        // nor takes minutes (both found by the malformed-input harness;
+        // docs/decisions.md, package REL-a3b).
+        if let Ok(bytes) = std::fs::read(&store) {
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.contains('\u{fffd}'))
+            {
+                if paths.len() == MAX {
+                    break;
+                }
                 let p = PathBuf::from(line);
                 if p.is_absolute() && !paths.iter().any(|q| same(q, &p)) {
                     paths.push(p);
                 }
             }
         }
-        paths.truncate(MAX);
         Self {
             paths,
             store: Some(store),
