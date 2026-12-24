@@ -46,6 +46,15 @@
 //! Output samples are taken on the curve itself, at the path distance a
 //! constant acceleration reaches inside the interval.
 //!
+//! The reorientation rate and its change are read per interval from the
+//! tool's orientation at the interval's two ends. One place needs more:
+//! the reorientation zone of a fly-by point where the path turns by more
+//! than 150° (a near reversal). The zone is then only a millimetre or
+//! two long, its edge falls inside one interval, and the tool's turning
+//! changes fastest right at that edge; there the two are also read from
+//! the zone's own blend formula and the larger reading counts. Paths
+//! without such a point are planned without it, unchanged.
+//!
 //! What is assumed (logged in `docs/decisions.md`):
 //! // ASSUMPTION: A-M3-1 — the total TCP acceleration (along the path
 //! // plus toward the centre of a curve) stays within the planning
@@ -146,6 +155,29 @@ const CORNER_TABLE: usize = 64;
 /// A corner blend whose two ends are closer than this (mm) has no
 /// length: the path turns straight back there (A-M3-13).
 const BLEND_MIN_CHORD: f64 = 1e-9;
+
+/// A fly-by point where the path turns by more than this (rad, 150°;
+/// the angle between the two moves' directions at the point) counts as a
+/// near reversal: in its reorientation zone the tool's turning is read
+/// from the orientation blend's own formula as well as from the planning
+/// grid (details where the planner works out the reorientation per
+/// interval).
+///
+/// Why 150°. The corner blend's chord is `2·r·cos(turn/2)`, so from here
+/// on the zone has under about a quarter of the two zone radii of path
+/// to turn the tool on, and how fast the turning rate changes at the
+/// zone's edges grows with that squeeze. Measured with the grid alone,
+/// on a z5 point between two v50 or v200 moves that turn the tool: the
+/// angular acceleration read at most 1.05 times its planning value at a
+/// turn of 165°, 1.18 at 170°, 1.33 at 173° and 1.58 at 176°; over
+/// 60 000 random paths no reading was over 1.15 on a path whose sharpest
+/// fly-by turn is under 167°. 150° leaves room below that. OpenStation's
+/// choice, not a rule of any manual.
+const NEAR_REVERSAL_TURN: f64 = 2.617_993_877_991_494_3; // 150°
+
+/// How closely [`OriBlend::steepest`] reads a blend: at least once per
+/// this share of the reorientation zone.
+const BLEND_READ_SHARE: f64 = 1.0 / 32.0;
 
 /// A move shorter than this (mm) is "almost no TCP position movement"
 /// (§3.102 p. 1823): the position zone of a fly-by point at either end
@@ -1103,13 +1135,17 @@ struct OriBlend {
     /// Hermite end slopes of the rotation vector, per unit of the zone.
     m0: DVec3,
     m1: DVec3,
+    /// The junction the zone belongs to (= index of the segment before
+    /// it).
+    junction: usize,
 }
 
 impl OriBlend {
     /// A blend over `[s0, s1]` from the orientation `q0` to `q1`, with
     /// the turning rates `w0` and `w1` there (rotation vectors per mm of
-    /// path, each in its own orientation's frame).
-    fn new(s0: f64, s1: f64, q0: DQuat, q1: DQuat, w0: DVec3, w1: DVec3) -> Self {
+    /// path, each in its own orientation's frame), for the zone of
+    /// junction `junction`.
+    fn new(s0: f64, s1: f64, q0: DQuat, q1: DQuat, w0: DVec3, w1: DVec3, junction: usize) -> Self {
         let len = s1 - s0;
         let rel = (q0.inverse() * q1).normalize();
         let short = rotation_vector(rel);
@@ -1135,6 +1171,7 @@ impl OriBlend {
             delta,
             m0: w0 * len,
             m1: rate_to_vector_rate(delta, w1 * len),
+            junction,
         }
     }
 
@@ -1147,6 +1184,82 @@ impl OriBlend {
             + self.delta * (3.0 * x2 - 2.0 * x3)
             + self.m1 * (x3 - x2);
         (self.q0 * DQuat::from_scaled_axis(r)).normalize()
+    }
+
+    /// How the tool turns at path length `s` inside the zone, from the
+    /// blend's own formula: the turning rate (rad per mm of path) and how
+    /// fast that rate changes along the path (rad/mm²), both as sizes.
+    ///
+    /// The orientation is `q0·exp(r(x))` with `r` the cubic above, so the
+    /// turning rate in the tool's frame is `J(r)·r'`, with `J` the right
+    /// Jacobian of the rotation group, `I − a·[r]× + b·[r]×²`,
+    /// `a = (1 − cos θ)/θ²`, `b = (θ − sin θ)/θ³`, `θ = |r|` (the inverse
+    /// of [`rate_to_vector_rate`]). Seen from the base frame the rate
+    /// changes by the tool-frame derivative of that, turned with the
+    /// tool, so the two have the same size.
+    fn turning_at(&self, s: f64) -> (f64, f64) {
+        let len = self.s1 - self.s0;
+        let x = ((s - self.s0) / len).clamp(0.0, 1.0);
+        let x2 = x * x;
+        let x3 = x2 * x;
+        let r = self.m0 * (x3 - 2.0 * x2 + x)
+            + self.delta * (3.0 * x2 - 2.0 * x3)
+            + self.m1 * (x3 - x2);
+        let d1 = self.m0 * (3.0 * x2 - 4.0 * x + 1.0)
+            + self.delta * (6.0 * (x - x2))
+            + self.m1 * (3.0 * x2 - 2.0 * x);
+        let d2 =
+            self.m0 * (6.0 * x - 4.0) + self.delta * (6.0 - 12.0 * x) + self.m1 * (6.0 * x - 2.0);
+        let theta = r.length();
+        let t2 = theta * theta;
+        // a, b and their derivatives by θ divided by θ; power series
+        // where the closed forms would cancel.
+        let (a, b, a_slope, b_slope) = if theta < 0.05 {
+            (
+                0.5 - t2 / 24.0 + t2 * t2 / 720.0,
+                1.0 / 6.0 - t2 / 120.0 + t2 * t2 / 5040.0,
+                -1.0 / 12.0 + t2 / 180.0 - t2 * t2 / 6720.0,
+                -1.0 / 60.0 + t2 / 1260.0 - t2 * t2 / 60480.0,
+            )
+        } else {
+            let (sin, cos) = theta.sin_cos();
+            (
+                (1.0 - cos) / t2,
+                (theta - sin) / (t2 * theta),
+                (theta * sin - 2.0 * (1.0 - cos)) / (t2 * t2),
+                (3.0 * sin - 2.0 * theta - theta * cos) / (t2 * t2 * theta),
+            )
+        };
+        let r_d1 = r.cross(d1);
+        let r_r_d1 = r.cross(r_d1);
+        let rate = d1 - a * r_d1 + b * r_r_d1;
+        let along = r.dot(d1);
+        let r_d2 = r.cross(d2);
+        let change = d2 - (a_slope * along) * r_d1 - a * r_d2
+            + (b_slope * along) * r_r_d1
+            + b * (d1.cross(r_d1) + r.cross(r_d2));
+        (rate.length() / len, change.length() / (len * len))
+    }
+
+    /// The largest turning rate and the largest change of it
+    /// ([`OriBlend::turning_at`]) over the stretch `[from, to]` of the
+    /// zone: read at both ends and in between at least every
+    /// [`BLEND_READ_SHARE`] of the zone. The blend is a cubic in the
+    /// rotation vector, so between two readings that close neither value
+    /// rises much above them (under 1 % in the unit test).
+    fn steepest(&self, from: f64, to: f64) -> (f64, f64) {
+        let step = (self.s1 - self.s0) * BLEND_READ_SHARE;
+        // At most 32 parts by the share above (33 by rounding).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let parts = (((to - from) / step).ceil() as usize).clamp(1, 64);
+        let mut worst = (0.0f64, 0.0f64);
+        for j in 0..=parts {
+            #[allow(clippy::cast_precision_loss)]
+            let s = from + (to - from) * (j as f64 / parts as f64);
+            let (rate, change) = self.turning_at(s);
+            worst = (worst.0.max(rate), worst.1.max(change));
+        }
+        worst
     }
 }
 
@@ -1348,12 +1461,26 @@ fn unreachable_error(
 ///
 /// [`PathError`] — invalid inputs, or an unreachable / out-of-limit
 /// sample, attributed to its segment.
-#[allow(clippy::too_many_lines)]
 pub fn plan_path(
     model: &RobotModel,
     start_joints: [f64; 6],
     segments: &[Segment],
     opts: &PathOptions,
+) -> Result<PathPlan, PathError> {
+    plan_path_with(model, start_joints, segments, opts, NEAR_REVERSAL_TURN)
+}
+
+/// [`plan_path`] with the turn (rad) above which a fly-by point counts
+/// as a near reversal. The planner uses [`NEAR_REVERSAL_TURN`]; the tests
+/// also plan with another value, to show what that rule changes and what
+/// it leaves as it is.
+#[allow(clippy::too_many_lines)]
+fn plan_path_with(
+    model: &RobotModel,
+    start_joints: [f64; 6],
+    segments: &[Segment],
+    opts: &PathOptions,
+    near_reversal_turn: f64,
 ) -> Result<PathPlan, PathError> {
     if segments.is_empty()
         || !start_joints.iter().all(|v| v.is_finite())
@@ -1696,6 +1823,7 @@ pub fn plan_path(
                 after.q_at(u_out),
                 rate_in,
                 rate_out,
+                i,
             ));
         }
     }
@@ -1728,7 +1856,7 @@ pub fn plan_path(
             (quats[k] * local) / ds_k[k]
         })
         .collect();
-    let lambda: Vec<f64> = (0..intervals)
+    let mut lambda: Vec<f64> = (0..intervals)
         .map(|k| {
             let jump = |a: usize, b: usize| -> f64 {
                 (rho_vec[b] - rho_vec[a]).length() / (0.5 * (ds_k[a] + ds_k[b]))
@@ -1746,6 +1874,61 @@ pub fn plan_path(
             after.max(before)
         })
         .collect();
+    let mut rho: Vec<f64> = rho_vec.iter().map(|r| r.length()).collect();
+
+    // Near a reversal those differences are not enough. Where the path
+    // turns nearly straight back at a fly-by point, the corner blend is
+    // short (its chord is `2·r·cos(turn/2)`), and on that short way the
+    // reorientation zone still has to make up the turn of both zone
+    // edges: the turning rate rises and falls steeply, most steeply at
+    // the zone's two edges. An edge lies somewhere inside a grid interval
+    // of the move's body (0.5 mm, against a zone of one or two mm), and
+    // the interval's average rate hides what happens at it. Measured on
+    // the two near-reversal cases of `tests/motion_limits.rs`: in that
+    // interval the differences read 0.043 and 0.060 rad/mm² where the
+    // blend has 0.079 and 0.161 (and the rate itself 0.011 and 0.024
+    // rad/mm where it reaches 0.025 and 0.049), so the speed caps from
+    // them were too high and the tool's angular acceleration reached
+    // 1.31 and 1.94 times its planning value. Inside the corner blend,
+    // with its 16 or more intervals, the differences and the formula
+    // agree to six digits (to a few per cent in its first and last
+    // interval).
+    //
+    // So in the reorientation zone of such a point every interval also
+    // takes, for its part of the zone, the largest turning rate and the
+    // largest change of it from the blend's own formula
+    // ([`OriBlend::steepest`]); the larger of the two readings counts,
+    // so a plan can only get slower by this. Elsewhere nothing is read
+    // from the formula: a path without such a point is planned exactly
+    // as before (`the_near_reversal_rule_leaves_other_paths_as_they_are`).
+    for blend in &ori.blends {
+        let i = blend.junction;
+        let turn = segments[i]
+            .geometry
+            .tangent(1.0)
+            .angle_between(segments[i + 1].geometry.tangent(0.0));
+        let near_reversal = turn > near_reversal_turn;
+        if !near_reversal {
+            continue;
+        }
+        // From the interval that holds the zone's start to the one that
+        // holds its end.
+        let first = nodes
+            .partition_point(|nd| nd.s <= blend.s0)
+            .saturating_sub(1);
+        for k in first..intervals {
+            if nodes[k].s >= blend.s1 {
+                break;
+            }
+            let (from, to) = (nodes[k].s.max(blend.s0), nodes[k + 1].s.min(blend.s1));
+            if to <= from {
+                continue;
+            }
+            let (rate, change) = blend.steepest(from, to);
+            rho[k] = rho[k].max(rate);
+            lambda[k] = lambda[k].max(change);
+        }
+    }
 
     // Joint angles along the path on a check grid: at least every
     // CHECK_SPACING_MM of path and CHECK_ANGLE of reorientation, at
@@ -1902,7 +2085,7 @@ pub fn plan_path(
     let mut grid = Grid {
         ds: ds_k,
         kappa,
-        rho: rho_vec.iter().map(|r| r.length()).collect(),
+        rho,
         lambda,
         a_tcp: Vec::with_capacity(intervals),
         a_ori: Vec::with_capacity(intervals),
@@ -4314,6 +4497,83 @@ mod tests {
     }
 
     #[test]
+    fn blend_turning_formula_matches_its_orientation() {
+        // The turning rate and its change along the path, as the blend's
+        // formula gives them, against differences of the orientation
+        // itself: a moderate turn, a large one (2.5 rad inside the zone,
+        // with end rates that point other ways) and a tiny one (the
+        // power-series branch).
+        let q0 = DQuat::from_axis_angle(DVec3::new(1.0, 2.0, -0.5).normalize(), 0.3);
+        let moderate = OriBlend::new(
+            10.0,
+            90.0,
+            q0,
+            q0 * DQuat::from_scaled_axis(DVec3::new(0.4, -0.2, 0.3)),
+            DVec3::new(0.002, 0.001, -0.003),
+            DVec3::new(-0.001, 0.004, 0.002),
+            0,
+        );
+        let large = OriBlend::new(
+            3.0,
+            5.0,
+            q0,
+            q0 * DQuat::from_scaled_axis(DVec3::new(1.5, -1.6, 1.2)),
+            DVec3::new(0.2, 0.1, -0.3),
+            DVec3::new(-0.1, 0.4, 0.2),
+            0,
+        );
+        let tiny = OriBlend::new(
+            0.0,
+            40.0,
+            q0,
+            q0 * DQuat::from_scaled_axis(DVec3::new(4e-4, -2e-4, 3e-4)),
+            DVec3::new(2e-5, 1e-5, -3e-5),
+            DVec3::new(-1e-5, 4e-5, 2e-5),
+            0,
+        );
+        for (name, blend) in [("moderate", moderate), ("large", large), ("tiny", tiny)] {
+            let len = blend.s1 - blend.s0;
+            let h = 1e-4 * len;
+            // The turn over [s − h/2, s + h/2] per mm, in the base frame.
+            let rate = |s: f64| -> DVec3 {
+                let (a, b) = (blend.q_at(s - 0.5 * h), blend.q_at(s + 0.5 * h));
+                a * rotation_vector((a.inverse() * b).normalize()) / h
+            };
+            let mut largest = (0.0f64, 0.0f64);
+            for share in [0.05, 0.2, 0.37, 0.5, 0.71, 0.9, 0.95] {
+                let s = blend.s0 + share * len;
+                let (by_formula, change_by_formula) = blend.turning_at(s);
+                let stepped = rate(s).length();
+                let change_stepped = ((rate(s + h) - rate(s - h)) / (2.0 * h)).length();
+                assert!(
+                    (by_formula - stepped).abs() <= 1e-6 * stepped.max(largest.0),
+                    "{name}, {share} of the zone: rate {by_formula} by the formula, {stepped} \
+                     by steps"
+                );
+                assert!(
+                    (change_by_formula - change_stepped).abs()
+                        <= 1e-4 * change_stepped.max(largest.1),
+                    "{name}, {share} of the zone: change of the rate {change_by_formula} by \
+                     the formula, {change_stepped} by steps"
+                );
+                largest = (largest.0.max(stepped), largest.1.max(change_stepped));
+            }
+            assert!(largest.0 > 0.0 && largest.1 > 0.0, "{name}: {largest:?}");
+            // The largest over a stretch covers every point of it (within
+            // 1 % between two readings).
+            let (rate_max, change_max) = blend.steepest(blend.s0, blend.s1);
+            for share in [0.0, 0.03, 0.4, 0.77, 1.0] {
+                let (r, c) = blend.turning_at(blend.s0 + share * len);
+                assert!(
+                    rate_max >= r * 0.99 && change_max >= c * 0.99,
+                    "{name}, {share} of the zone: {r} and {c} against the largest {rate_max} \
+                     and {change_max}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn blend_meets_both_moves_with_their_rates() {
         // The blend through a reorientation zone on its own: it starts
         // and ends on the given orientations and turns there at the
@@ -4322,7 +4582,7 @@ mod tests {
         let q1 = q0 * DQuat::from_scaled_axis(DVec3::new(0.4, -0.2, 0.3));
         let w0 = DVec3::new(0.002, 0.001, -0.003);
         let w1 = DVec3::new(-0.001, 0.004, 0.002);
-        let blend = OriBlend::new(10.0, 90.0, q0, q1, w0, w1);
+        let blend = OriBlend::new(10.0, 90.0, q0, q1, w0, w1, 0);
         assert!(turn_between(blend.q_at(10.0), q0) < 1e-12);
         assert!(turn_between(blend.q_at(90.0), q1) < 1e-12);
         let rate = |s: f64, h: f64| -> DVec3 {
@@ -4352,12 +4612,12 @@ mod tests {
         // here), where the shorter way round would be the other way.
         let steady = DVec3::Z * (200f64.to_radians() / 80.0);
         let q1 = q0 * DQuat::from_rotation_z(200f64.to_radians());
-        let blend = OriBlend::new(10.0, 90.0, q0, q1, steady, steady);
+        let blend = OriBlend::new(10.0, 90.0, q0, q1, steady, steady, 0);
         let half = q0 * DQuat::from_rotation_z(100f64.to_radians());
         assert!(turn_between(blend.q_at(50.0), half) < 1e-9);
         // Without rates to say otherwise it is the shorter way: 160°
         // back, so 80° back at the middle.
-        let blend = OriBlend::new(10.0, 90.0, q0, q1, DVec3::ZERO, DVec3::ZERO);
+        let blend = OriBlend::new(10.0, 90.0, q0, q1, DVec3::ZERO, DVec3::ZERO, 0);
         let half = q0 * DQuat::from_rotation_z(-80f64.to_radians());
         assert!(turn_between(blend.q_at(50.0), half) < 1e-9);
         // Almost a full turn inside one zone (359.9°), with an end rate
@@ -4367,7 +4627,7 @@ mod tests {
         let steady = DVec3::Z * (nearly / 80.0);
         let q1 = q0 * DQuat::from_rotation_z(nearly);
         let tilted = steady + DVec3::X * 1e-3;
-        let blend = OriBlend::new(10.0, 90.0, q0, q1, steady, tilted);
+        let blend = OriBlend::new(10.0, 90.0, q0, q1, steady, tilted, 0);
         let middle = blend.q_at(50.0);
         assert!(middle.is_finite() && (middle.length() - 1.0).abs() < 1e-12);
         let half = q0 * DQuat::from_rotation_z(0.5 * nearly);
@@ -4391,6 +4651,202 @@ mod tests {
             plan_path(&m, [0.0; 6], &[seg], &opts),
             Err(PathError::Invalid)
         );
+    }
+
+    /// Largest angular acceleration of the tool read from a plan's
+    /// samples (rad/s²): the change of the turn per step over evenly
+    /// spaced steps, in the base frame.
+    fn peak_angular_acceleration(m: &RobotModel, plan: &PathPlan, dt: f64) -> f64 {
+        let poses = sample_poses(m, plan);
+        let mut peak = 0.0f64;
+        let mut previous: Option<DVec3> = None;
+        for k in 1..poses.len() {
+            let step = plan.samples[k].t - plan.samples[k - 1].t;
+            if (step - dt).abs() > 1e-9 {
+                previous = None; // the last sample closes a shorter step
+                continue;
+            }
+            let local =
+                rotation_vector((poses[k - 1].rotation.inverse() * poses[k].rotation).normalize());
+            let omega = poses[k - 1].rotation * local / dt;
+            if let Some(before) = previous {
+                peak = peak.max((omega - before).length() / dt);
+            }
+            previous = Some(omega);
+        }
+        peak
+    }
+
+    /// Largest reorientation speed of the tool read from a plan's samples
+    /// (rad/s): the turn per step over evenly spaced steps.
+    fn peak_reorientation_speed(m: &RobotModel, plan: &PathPlan, dt: f64) -> f64 {
+        let poses = sample_poses(m, plan);
+        (1..poses.len())
+            .filter(|k| (plan.samples[*k].t - plan.samples[*k - 1].t - dt).abs() <= 1e-9)
+            .map(|k| turn_between(poses[k - 1].rotation, poses[k].rotation) / dt)
+            .fold(0.0, f64::max)
+    }
+
+    /// Out along +y for `out_mm` to a fly-by point and back from it for
+    /// 300 mm, the path turning by `turn_deg` there (in the y-z plane),
+    /// both moves at `v` mm/s. The point has the z5 row (5 mm, 8 mm,
+    /// 0.8°). The tool turns 0.9 rad on the way out and 0.8 rad about
+    /// another axis on the way back, so the reorientation zone is set by
+    /// `zone_ori` and reaches only a little past the position zone.
+    fn out_and_back(turn_deg: f64, v: f64, out_mm: f64) -> ([f64; 6], [Segment; 2]) {
+        let m = model();
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let q2 = q * DQuat::from_rotation_z(0.9);
+        let back = (180.0 - turn_deg).to_radians();
+        let p1 = pose(1300.0, -300.0, 1300.0, q);
+        let p2 = pose(1300.0, -300.0 + out_mm, 1300.0, q2);
+        let p3 = pose(
+            1300.0,
+            -300.0 + out_mm - 300.0 * back.cos(),
+            1300.0 + 300.0 * back.sin(),
+            q2 * DQuat::from_rotation_x(0.8),
+        );
+        let segs = [
+            Segment::line(&p1, &p2, v, 8.7, 5.0).with_reorientation_zone(8.0, 0.8f64.to_radians()),
+            Segment::line(&p2, &p3, v, 8.7, 0.0),
+        ];
+        (ik_seed(&m, &p1), segs)
+    }
+
+    #[test]
+    fn a_near_reversal_keeps_the_angular_acceleration() {
+        // A fly-by point where the path turns 176°: the corner blend's
+        // chord is 0.35 mm, and the reorientation zone reaches about
+        // 1 mm before the blend and 0.2 mm after it; on that short way
+        // the tool makes up the turn of both zone edges. From the grid's
+        // differences alone (planned with the near-reversal rule out of
+        // reach) the tool's angular acceleration reads about 1.5 times
+        // its planning value; with the blend's own formula it stays
+        // inside it. Measured: 1.577 and 1.550 without, 0.956 and 1.000
+        // with.
+        let m = model();
+        let opts = PathOptions::new(&m, 0.004);
+        for (v, out_mm) in [(50.0, 384.1), (200.0, 384.0)] {
+            let (start, segs) = out_and_back(176.0, v, out_mm);
+            let plan = plan_path(&m, start, &segs, &opts).unwrap();
+            let grid_only = plan_path_with(&m, start, &segs, &opts, f64::INFINITY).unwrap();
+            let held = peak_angular_acceleration(&m, &plan, opts.sample_dt) / opts.a_ori;
+            let before = peak_angular_acceleration(&m, &grid_only, opts.sample_dt) / opts.a_ori;
+            assert!(
+                before > 1.3,
+                "v{v}: the grid alone already holds it ({before} of the planning value); \
+                 this case no longer shows the defect"
+            );
+            assert!(held <= 1.02, "v{v}: {held} of the planning value");
+            // The same curve, and slower only by what the zone costs:
+            // 0.022 s here, on 13.6 s and on 3.5 s.
+            assert_eq!(plan.length.to_bits(), grid_only.length.to_bits());
+            let extra = plan.duration - grid_only.duration;
+            assert!(
+                extra > 0.0 && extra < 0.01 * grid_only.duration,
+                "v{v}: {extra} s more on {} s",
+                grid_only.duration
+            );
+        }
+    }
+
+    #[test]
+    fn a_near_reversal_keeps_the_reorientation_speed() {
+        // The same point with a low programmed reorientation speed
+        // (0.2 rad/s), so that it and not the angular acceleration sets
+        // the speed through the zone. The grid's average over the
+        // interval that holds the zone's edge is below the rate the tool
+        // turns at inside the zone, so the cap from it let the tool turn
+        // faster than programmed; the largest rate from the blend's
+        // formula holds it. Measured: 1.038 to 1.039 times the
+        // programmed speed without, 1.000 with.
+        let m = model();
+        let opts = PathOptions::new(&m, 0.004);
+        let mut worst = (0.0f64, 0.0f64);
+        for step in 0..4 {
+            let (start, mut segs) = out_and_back(176.0, 200.0, 384.0 + 0.1 * f64::from(step));
+            for seg in &mut segs {
+                seg.v_ori = 0.2;
+            }
+            let plan = plan_path(&m, start, &segs, &opts).unwrap();
+            let grid_only = plan_path_with(&m, start, &segs, &opts, f64::INFINITY).unwrap();
+            let held = peak_reorientation_speed(&m, &plan, opts.sample_dt) / 0.2;
+            let before = peak_reorientation_speed(&m, &grid_only, opts.sample_dt) / 0.2;
+            assert!(
+                held <= 1.001,
+                "{held} of the programmed reorientation speed"
+            );
+            worst = (worst.0.max(before), worst.1.max(held));
+        }
+        assert!(
+            worst.0 > 1.02,
+            "the grid alone already holds it ({} of the programmed speed); these cases no \
+             longer show the defect",
+            worst.0
+        );
+        // The cap is used, not undercut: the tool does turn at the
+        // programmed speed.
+        assert!(worst.1 > 0.99, "only {} of the programmed speed", worst.1);
+    }
+
+    #[test]
+    fn the_near_reversal_rule_leaves_other_paths_as_they_are() {
+        // Below the near-reversal turn nothing is read from the blend's
+        // formula: the plan is the same, to the last bit and with its
+        // whole speed profile, as one planned with the rule out of reach.
+        let m = model();
+        let mut opts = PathOptions::new(&m, 0.004);
+        opts.keep_profile = true;
+        for turn_deg in [30.0, 90.0, 120.0, 149.0] {
+            let (start, segs) = out_and_back(turn_deg, 200.0, 384.0);
+            let plan = plan_path(&m, start, &segs, &opts).unwrap();
+            let grid_only = plan_path_with(&m, start, &segs, &opts, f64::INFINITY).unwrap();
+            assert!(!plan.stop_after[0], "{turn_deg}°: the point is a fly-by");
+            assert!(
+                plan == grid_only,
+                "a turn of {turn_deg}° is planned differently"
+            );
+        }
+        // The same next to an arc (the turn is the angle between the two
+        // moves' directions at the point; about 68° here).
+        let q = DQuat::from_rotation_y(FRAC_PI_2);
+        let p1 = pose(1300.0, -300.0, 1300.0, q);
+        let p2 = pose(1300.0, 0.0, 1300.0, q * DQuat::from_rotation_z(0.9));
+        let cir = pose(1300.0, 60.0, 1450.0, q * DQuat::from_rotation_z(0.6));
+        let p3 = pose(1300.0, 0.0, 1600.0, q * DQuat::from_rotation_z(0.3));
+        let (arc, flags) = Segment::arc(&p2, &cir, &p3, 200.0, 8.7, 0.0).unwrap();
+        assert!(!flags.collinear);
+        let segs = [
+            Segment::line(&p1, &p2, 200.0, 8.7, 5.0)
+                .with_reorientation_zone(8.0, 0.8f64.to_radians()),
+            arc,
+        ];
+        let turn = segs[0]
+            .geometry
+            .tangent(1.0)
+            .angle_between(segs[1].geometry.tangent(0.0));
+        assert!(turn > 0.5 && turn < NEAR_REVERSAL_TURN, "turn {turn} rad");
+        let start = ik_seed(&m, &p1);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        let grid_only = plan_path_with(&m, start, &segs, &opts, f64::INFINITY).unwrap();
+        assert!(
+            plan == grid_only,
+            "a corner into an arc is planned differently"
+        );
+
+        // Above it the rule does act (so the comparisons above can fail):
+        // the plan differs and is the slower one.
+        let (start, segs) = out_and_back(151.0, 200.0, 384.0);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        let grid_only = plan_path_with(&m, start, &segs, &opts, f64::INFINITY).unwrap();
+        assert!(plan != grid_only, "a turn of 151° is not a near reversal");
+        assert!(plan.duration > grid_only.duration);
+        // And the rule applied to every corner changes the plan of a
+        // right-angle corner too: the first comparison is not vacuous.
+        let (start, segs) = out_and_back(90.0, 200.0, 384.0);
+        let plan = plan_path(&m, start, &segs, &opts).unwrap();
+        let everywhere = plan_path_with(&m, start, &segs, &opts, 0.0).unwrap();
+        assert!(plan != everywhere, "the rule changes nothing at 90°");
     }
 
     /// IK a flange pose to joints for test setup (panics on failure).

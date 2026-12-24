@@ -33,14 +33,21 @@
 //! 7. the path starts at the start joints, ends on the last target, stops
 //!    on every stop point and flies by every fly-by point.
 //!
-//! Two departures from the brief, both recorded in
-//! `docs/decisions.md` (package M3-a3). Assertion 7's "a fly-by point is passed
+//! One departure from the brief: assertion 7's "a fly-by point is passed
 //! no closer than 0.2 of its zone radius" cannot hold for a shallow
 //! corner, which passes close to its point by geometry; the bound tapers
 //! with the corner's turn, and next to an arc it follows the planner's
-//! own corner geometry ([`fly_by_bound`]). And assertion 6 leaves out
-//! one known-open region where the planner exceeds it
-//! ([`KNOWN_OPEN_SHORT_REORIENTATION_ZONE`], with its reproduction).
+//! own corner geometry ([`fly_by_bound`]).
+//!
+//! No region is left out of any assertion. An earlier version of this
+//! test found the planner over assertion 6 at fly-by points where the
+//! path turns nearly straight back, and left the reorientation zones of
+//! such points out until the planner was put right (`kine::path`, where
+//! it reads the reorientation per interval). The two cases found then
+//! are kept as regression tests
+//! (`near_reversal_reproduction_keeps_the_angular_acceleration` and
+//! `near_reversal_worst_seen_keeps_the_angular_acceleration`), and every
+//! run reports the largest angular acceleration met in those zones.
 //!
 //! The same assertions run on 96 fixed cases from a seeded generator
 //! (`fixed_seed_paths_respect_programmed_limits`, the generator M3-c1 and
@@ -194,35 +201,25 @@ const FLY_BY_TAPER: f64 = 2.0 * FLY_BY_SHARE;
 /// ([`fly_by_bound`]).
 const FLY_BY_GEOMETRY_SHARE: f64 = 0.8;
 
-/// KNOWN OPEN, a planner matter found by this test (M3-a3), not fixed
-/// here: at a fly-by point where the path turns nearly straight back,
-/// the tool's angular acceleration can exceed assertion 6's bound. The
-/// corner blend of such a point is short (its chord is
-/// `2 · radius · cos(turn / 2)`), so the reorientation zone, measured
-/// along the moves from the point, spans only a few 0.5 mm steps of the
-/// planning grid while the tool still has to make up the turn of both
-/// zone edges. The grid's estimate of how fast the turning rate changes
-/// is then too low and the speed cap from it too high: the smallest
-/// reproduction ([`known_open_near_reversal_reproduction`]) reads 1.31
-/// times the planning value at about 19 mm/s, where about 15 mm/s would
-/// hold it, and the largest value seen
-/// ([`known_open_near_reversal_worst_seen`]) is 1.94 times. Measured over
-/// eight release runs of 5 000 random paths (`PROPTEST_RNG_SEED` 1 to 8):
-/// 14 of the 40 000 paths (about 1 in 2 900) had samples over the bound
-/// there, in six of the eight runs, the largest per run 1.18 to 1.94
-/// times, all at fly-by points that turn by 169.3° to 178.9°.
+/// A fly-by point whose two moves turn by more than this (degrees) is a
+/// near reversal in a run's report, which names the largest angular
+/// acceleration met in the reorientation zones of such points. Nothing
+/// is left out there: assertion 6 holds in those zones as everywhere.
 ///
-/// While this is `true`, assertion 6 leaves out the samples within the
-/// reorientation zone of a fly-by point whose two moves turn by more than
-/// [`KNOWN_OPEN_MIN_TURN_DEG`]; they are counted in the run's report.
-/// Set it to `false` when the planner resolves short reorientation zones:
-/// `known_open_near_reversal_reproduction` fails as long as this flag
-/// does not match the planner.
-const KNOWN_OPEN_SHORT_REORIENTATION_ZONE: bool = true;
-/// Smallest turn (degrees) of a fly-by point whose reorientation zone is
-/// left out of assertion 6 while [`KNOWN_OPEN_SHORT_REORIENTATION_ZONE`]
-/// holds; below the 169.3° of the smallest turn seen, with room to spare.
-const KNOWN_OPEN_MIN_TURN_DEG: f64 = 150.0;
+/// Why they are reported apart. The corner blend of such a point is
+/// short (its chord is `2 · radius · cos(turn / 2)`), and its
+/// reorientation zone, measured along the moves from the point, is then
+/// only a millimetre or two long while the tool still has to make up the
+/// turn of both zone edges. The planner once read how fast the turning
+/// rate changes there from its 0.5 mm grid alone, too low, and the tool's
+/// angular acceleration reached 1.31 times the planning value in
+/// [`near_reversal_reproduction_keeps_the_angular_acceleration`] and 1.94
+/// times in [`near_reversal_worst_seen_keeps_the_angular_acceleration`];
+/// over eight runs of 5 000 random paths, 14 paths had samples over the
+/// bound, all at fly-by points that turn by 169.3° to 178.9°. The value
+/// is the planner's own (`NEAR_REVERSAL_TURN` in `kine::path`): above it
+/// the planner reads the turning from the orientation blend's formula.
+const NEAR_REVERSAL_MIN_TURN_DEG: f64 = 150.0;
 
 /// A last sample step shorter than this (s) is left out of the difference
 /// checks: the plan's last sample sits at the end time itself, which can
@@ -621,18 +618,14 @@ struct Met {
     /// … and the smallest distance as a share of how close their planned
     /// geometry comes ([`Run::geometric_clearance`]).
     arc_corner_of_geometry: f64,
-    /// Samples left out of assertion 6 as known open
-    /// ([`KNOWN_OPEN_SHORT_REORIENTATION_ZONE`]) that are over its bound,
-    /// the paths they are on, the largest angular acceleration in the
-    /// region as a share of the planning value, the smallest and the
-    /// largest turn of the fly-by points of the samples over the bound
-    /// (degrees), and the case with the largest value over the bound.
-    known_open_samples: u32,
-    known_open_paths: u32,
-    known_open_angular: f64,
-    known_open_turn_min: f64,
-    known_open_turn_max: f64,
-    known_open_worst_case: Option<String>,
+    /// Fly-by points where the path turns by more than
+    /// [`NEAR_REVERSAL_MIN_TURN_DEG`], the largest turn among them
+    /// (degrees), and the largest angular acceleration met in their
+    /// reorientation zones as a share of the planning value (part of
+    /// assertion 6 like every other sample).
+    near_reversals: u32,
+    near_reversal_turn_max: f64,
+    near_reversal_angular: f64,
     /// Zones the planner ran as a stop.
     zones_as_stops: u32,
     /// Plans slowed as a whole by an axis limit, and the largest factor.
@@ -646,7 +639,6 @@ impl Met {
             line_corner_clearance: f64::INFINITY,
             arc_corner_clearance: f64::INFINITY,
             arc_corner_of_geometry: f64::INFINITY,
-            known_open_turn_min: f64::INFINITY,
             time_scale: 1.0,
             ..Self::default()
         }
@@ -686,27 +678,17 @@ impl Met {
             self.arc_corner_of_geometry,
             self.zones_as_stops
         );
-        let turns = if self.known_open_samples > 0 {
-            format!(
-                "; at turns of {:.1}° to {:.1}°",
-                self.known_open_turn_min, self.known_open_turn_max
-            )
-        } else {
-            String::new()
-        };
         println!(
             "  slowed as a whole by an axis limit: {} (largest factor {:.3}); \
-             known open, left out of 6: {} samples over the bound on {} paths (largest in the \
-             region {:.3} of the planning value{turns})",
+             near reversals: {} fly-by points turning more than {NEAR_REVERSAL_MIN_TURN_DEG}° \
+             (up to {:.1}°), angular acceleration in their reorientation zones at most {:.6} \
+             of the planning value",
             self.slowed_as_a_whole,
             self.time_scale,
-            self.known_open_samples,
-            self.known_open_paths,
-            self.known_open_angular
+            self.near_reversals,
+            self.near_reversal_turn_max,
+            self.near_reversal_angular
         );
-        if let Some(case) = &self.known_open_worst_case {
-            println!("  known open, the case with the largest value: {case}");
-        }
     }
 }
 
@@ -852,24 +834,30 @@ impl Run {
             .angle_between(self.segments[i + 1].geometry.tangent(0.0))
     }
 
+    /// The fly-by points where the path turns by more than
+    /// [`NEAR_REVERSAL_MIN_TURN_DEG`] (the point after move `i`, for each
+    /// `i` returned): blended points only, not stop points or zones run
+    /// as stops.
+    fn near_reversals(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.moves() - 1).filter(|&i| {
+            self.zones[i].tcp_mm > 0.0
+                && !self.plan.stop_after[i]
+                && self.turn_at(i) > NEAR_REVERSAL_MIN_TURN_DEG.to_radians()
+        })
+    }
+
     /// `Some(turn)` when sample `j` lies within the reorientation zone of
-    /// a fly-by point where the path turns by more than
-    /// [`KNOWN_OPEN_MIN_TURN_DEG`] (the region
-    /// [`KNOWN_OPEN_SHORT_REORIENTATION_ZONE`] leaves out of assertion 6),
-    /// with that point's turn in degrees (the largest, should two hold
-    /// it). The zone reaches at most `pzone_ori` (and at least the
-    /// position zone) along each move from the point, and a straight
-    /// distance is never longer than the way along a move.
+    /// a near reversal ([`Run::near_reversals`]), with that point's turn
+    /// in degrees (the largest, should two hold it). The zone reaches at
+    /// most `pzone_ori` (and at least the position zone) along each move
+    /// from the point, and a straight distance is never longer than the
+    /// way along a move.
     fn reversal_turn_near(&self, j: usize) -> Option<f64> {
         let p = self.tcp[j].translation;
-        (0..self.moves() - 1)
+        self.near_reversals()
             .filter(|&i| {
-                let zone = self.zones[i];
-                zone.tcp_mm > 0.0
-                    && !self.plan.stop_after[i]
-                    && self.turn_at(i) > KNOWN_OPEN_MIN_TURN_DEG.to_radians()
-                    && (p - self.poses[i + 1].translation).length()
-                        <= zone.ori_mm.max(self.zone_radius(i))
+                (p - self.poses[i + 1].translation).length()
+                    <= self.zones[i].ori_mm.max(self.zone_radius(i))
             })
             .map(|i| self.turn_at(i).to_degrees())
             .reduce(f64::max)
@@ -1209,7 +1197,18 @@ impl Run {
             turning.push(w);
         }
 
-        // 5 and 6: accelerations from two steps next to each other.
+        // 5 and 6: accelerations from two steps next to each other. What
+        // 6 reads in the reorientation zone of a near reversal is also
+        // kept apart for the report.
+        let mut has_near_reversal = false;
+        for i in self.near_reversals() {
+            has_near_reversal = true;
+            met.near_reversals += 1;
+            raise(
+                &mut met.near_reversal_turn_max,
+                self.turn_at(i).to_degrees(),
+            );
+        }
         for j in 1..n - 1 {
             let mean_step = 0.5 * (step_s[j - 1] + step_s[j]);
             let at = || {
@@ -1237,17 +1236,8 @@ impl Run {
                 model.max_tcp_accel
             );
             let angular = ((turning[j] - turning[j - 1]) / mean_step).length();
-            if let Some(turn) = KNOWN_OPEN_SHORT_REORIENTATION_ZONE
-                .then(|| self.reversal_turn_near(j))
-                .flatten()
-            {
-                raise(&mut met.known_open_angular, angular / a_ori);
-                if angular > a_ori * ANGULAR_ACCEL_TOL {
-                    met.known_open_samples += 1;
-                    lower(&mut met.known_open_turn_min, turn);
-                    raise(&mut met.known_open_turn_max, turn);
-                }
-                continue;
+            if has_near_reversal && self.reversal_turn_near(j).is_some() {
+                raise(&mut met.near_reversal_angular, angular / a_ori);
             }
             raise(&mut met.angular_accel, angular / a_ori);
             prop_assert!(
@@ -1431,14 +1421,7 @@ fn check_blended_path(case: &Case, met: &RefCell<Met>) -> Result<Checked, TestCa
         met.slowed_as_a_whole += 1;
     }
     run.check_profile(&mut met)?;
-    let (samples_before, worst_before) = (met.known_open_samples, met.known_open_angular);
     run.check_samples(&mut met)?;
-    if met.known_open_samples > samples_before {
-        met.known_open_paths += 1;
-        if met.known_open_angular > worst_before {
-            met.known_open_worst_case = Some(format!("{case:?}"));
-        }
-    }
     run.check_endpoints(&mut met)?;
     Ok(Checked {
         time_scale: run.plan.time_scale,
@@ -1570,16 +1553,17 @@ fn fixed_seed_paths_respect_programmed_limits() {
     );
 }
 
-/// The smallest case found for [`KNOWN_OPEN_SHORT_REORIENTATION_ZONE`]:
-/// the shrunk failure of a 3 000-case run of
-/// `blended_paths_respect_programmed_limits`
-/// (`PROPTEST_RNG_SEED=17236560706213122840 PROPTEST_CASES=3000`, before
-/// the region was left out). A 384 mm `MoveL` at v50 into a z5 point,
-/// then a 308 mm `MoveC` at v50 to a stop point; the path turns about
-/// 173° at the z5 point. Fails as long as the flag does not match what
-/// the planner does.
+/// The smallest case found of the planner exceeding assertion 6 at a
+/// near reversal ([`NEAR_REVERSAL_MIN_TURN_DEG`]): the shrunk failure of
+/// a 3 000-case run of `blended_paths_respect_programmed_limits`
+/// (`PROPTEST_RNG_SEED=17236560706213122840 PROPTEST_CASES=3000`) on the
+/// planner as it was then. A 384 mm `MoveL` at v50 into a z5 point, then
+/// a 308 mm `MoveC` at v50 to a stop point; the path turns about 173° at
+/// the z5 point. The tool's angular acceleration read 1.310 times the
+/// planning value there; it now has to stay within assertion 6's bound,
+/// with the other six assertions.
 #[test]
-fn known_open_near_reversal_reproduction() {
+fn near_reversal_reproduction_keeps_the_angular_acceleration() {
     let start = Target {
         x: 1_627.150_426_791_983_4,
         y: 421.960_777_585_537_36,
@@ -1624,18 +1608,18 @@ fn known_open_near_reversal_reproduction() {
             },
         ],
     };
-    check_known_open_case("known-open reproduction", &case);
+    check_near_reversal_case("near reversal, smallest case", &case, 0);
 }
 
-/// The case with the largest value of [`KNOWN_OPEN_SHORT_REORIENTATION_ZONE`]
-/// seen: from a 5 000-case release run of
-/// `blended_paths_respect_programmed_limits` (`PROPTEST_RNG_SEED=8
-/// PROPTEST_CASES=5000`), not shrunk. Five moves; the tool's angular
-/// acceleration reaches about 1.9 times the planning value next to the
-/// z10 point after the first move (a `MoveC` at v1500), where the path
-/// turns about 175°.
+/// The case with the largest excess seen at a near reversal: from a
+/// 5 000-case release run of `blended_paths_respect_programmed_limits`
+/// (`PROPTEST_RNG_SEED=8 PROPTEST_CASES=5000`) on the planner as it was
+/// then, not shrunk. Five moves; the tool's angular acceleration read
+/// 1.935 times the planning value next to the z10 point after the first
+/// move (a `MoveC` at v1500), where the path turns about 175°. It now has
+/// to stay within assertion 6's bound, with the other six assertions.
 #[test]
-fn known_open_near_reversal_worst_seen() {
+fn near_reversal_worst_seen_keeps_the_angular_acceleration() {
     let target = |x, y, z, tilt_dir, tilt, spin| Target {
         x,
         y,
@@ -1730,14 +1714,14 @@ fn known_open_near_reversal_worst_seen() {
             ),
         ],
     };
-    check_known_open_case("known-open, worst seen", &case);
+    check_near_reversal_case("near reversal, worst seen", &case, 0);
 }
 
-/// Plans a case of [`KNOWN_OPEN_SHORT_REORIENTATION_ZONE`] and checks
-/// that its largest angular acceleration lies in the region left out of
-/// assertion 6 and over the bound while the flag is set, and within the
-/// bound once it is cleared.
-fn check_known_open_case(what: &str, case: &Case) {
+/// Plans a case whose fly-by point after move `after_move` (0-based) is
+/// a near reversal and checks that the tool's angular acceleration stays
+/// within assertion 6's bound, over the whole path and in that point's
+/// reorientation zone, and that the case passes all seven assertions.
+fn check_near_reversal_case(what: &str, case: &Case, after_move: usize) {
     assert!(case.moves_are_long_enough());
     let run = match plan_case(case) {
         Ok(run) => run,
@@ -1745,50 +1729,63 @@ fn check_known_open_case(what: &str, case: &Case) {
             panic!("{what}: the case no longer plans: {why}")
         }
     };
+    // The case is still what it is kept for: a blended fly-by point (not
+    // one run as a stop) where the path turns nearly straight back.
+    assert!(
+        run.near_reversals().any(|i| i == after_move),
+        "{what}: the point after move {} is no longer a blended near reversal (turn {:.1}°, \
+         run as a stop: {})",
+        after_move + 1,
+        run.turn_at(after_move).to_degrees(),
+        run.plan.stop_after[after_move]
+    );
 
-    // The largest angular acceleration over the whole path, and whether
-    // the known-open region holds it.
+    // The largest angular acceleration over the whole path and in the
+    // reorientation zones of its near reversals.
     let n = run.usable;
     let turning: Vec<DVec3> = (0..n - 1)
         .map(|j| {
             turn_between(run.tcp[j].rotation, run.tcp[j + 1].rotation) / (run.t[j + 1] - run.t[j])
         })
         .collect();
-    let (worst, at) = (1..n - 1)
-        .map(|j| {
-            let mean_step = 0.5 * (run.t[j + 1] - run.t[j - 1]);
-            (((turning[j] - turning[j - 1]) / mean_step).length(), j)
-        })
-        .fold(
-            (0.0, 0),
-            |best, next| if next.0 > best.0 { next } else { best },
-        );
-    let share = worst / run.opts.a_ori;
-    let turn = run.reversal_turn_near(at);
+    let (mut worst, mut worst_at, mut in_zone, mut zone_samples) = (0.0f64, 0, 0.0f64, 0u32);
+    for j in 1..n - 1 {
+        let mean_step = 0.5 * (run.t[j + 1] - run.t[j - 1]);
+        let angular = ((turning[j] - turning[j - 1]) / mean_step).length();
+        if angular > worst {
+            (worst, worst_at) = (angular, j);
+        }
+        if run.reversal_turn_near(j).is_some() {
+            in_zone = in_zone.max(angular);
+            zone_samples += 1;
+        }
+    }
+    let a_ori = run.opts.a_ori;
     println!(
-        "{what}: angular acceleration {worst:.3} rad/s² ({share:.3} of the planning value) at \
-         t = {:.4} s, the path turning {} at the fly-by point",
-        run.t[at],
-        turn.map_or_else(|| "-".to_owned(), |t| format!("{t:.1}°"))
+        "{what}: the path turns {:.1}° at the fly-by point; angular acceleration at most {:.3} \
+         of the planning value in its reorientation zone ({zone_samples} samples) and {:.3} \
+         over the whole path (at t = {:.4} s)",
+        run.turn_at(after_move).to_degrees(),
+        in_zone / a_ori,
+        worst / a_ori,
+        run.t[worst_at]
     );
-    if KNOWN_OPEN_SHORT_REORIENTATION_ZONE {
-        assert!(
-            share > ANGULAR_ACCEL_TOL,
-            "{what}: the planner now keeps this case within assertion 6 ({share} of the \
-             planning value): set KNOWN_OPEN_SHORT_REORIENTATION_ZONE to false"
-        );
-        assert!(
-            turn.is_some(),
-            "{what}: the worst sample (t = {} s) lies outside the region left out of \
-             assertion 6",
-            run.t[at]
-        );
-    } else {
-        assert!(
-            share <= ANGULAR_ACCEL_TOL,
-            "{what}: angular acceleration {share} of the planning value is over \
-             {ANGULAR_ACCEL_TOL}"
-        );
+    assert!(
+        zone_samples >= 3,
+        "{what}: only {zone_samples} samples in the reorientation zone"
+    );
+    assert!(
+        worst <= a_ori * ANGULAR_ACCEL_TOL,
+        "{what}: angular acceleration {} of the planning value at t = {} s is over \
+         {ANGULAR_ACCEL_TOL}",
+        worst / a_ori,
+        run.t[worst_at]
+    );
+
+    // And every assertion, as for any other path.
+    let met = RefCell::new(Met::new());
+    if let Err(why) = check_blended_path(case, &met) {
+        panic!("{what}: {why}");
     }
 }
 
