@@ -1,0 +1,49 @@
+# cargo-fuzz targets for the backup crate's readers (REL-a3c).
+#
+# Built and run only in nightly CI (.github/workflows/nightly.yml, job
+# `fuzz`): cargo-fuzz needs the nightly compiler and libfuzzer-sys compiles
+# libFuzzer's C++ sources. libfuzzer-sys is licensed
+# "(MIT OR Apache-2.0) AND NCSA"; the user accepted it for fuzz targets that
+# run only in CI (docs/decisions.md, "User decisions on the plan", item 4).
+# This package is never shipped. How to run it: README.md beside this file.
+[package]
+name = "backup-fuzz"
+version = "0.0.0"
+publish = false
+# The edition of backup: the targets include tests/malformed_inputs/mod.rs,
+# which is written for it.
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+backup = { path = ".." }
+
+# Its own workspace: the root workspace (members = ["crates/*"]) does not
+# reach this folder, so `cargo build/test/clippy --workspace` and
+# `cargo fmt --all` at the root never touch it, and libfuzzer-sys stays out
+# of the root Cargo.lock. This folder has its own Cargo.lock.
+[workspace]
+members = ["."]
+
+# Line tables in the fuzz build, so a crash's stack trace names files and
+# lines.
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "irc5_from_tar"
+path = "fuzz_targets/irc5_from_tar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cfg_parse"
+path = "fuzz_targets/cfg_parse.rs"
+test = false
+doc = false
+bench = false

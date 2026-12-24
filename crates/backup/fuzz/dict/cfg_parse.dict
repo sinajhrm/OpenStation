@@ -1,0 +1,19 @@
+# libFuzzer dictionary of the cargo-fuzz target cfg_parse (backup).
+# Generated from tests/malformed_inputs/mod.rs; do not edit by hand.
+# Regenerate: OPENSTATION_BLESS=1 cargo test -p backup --test fuzz_files
+"EIO:CFG_1.0:6:1::"
+"EIO_SIGNAL:"
+"INDUSTRIAL_NETWORK:"
+"-Name"
+"-SignalType"
+"\"DO\""
+"\""
+"\\"
+"\\\x0D\x0A"
+"\x0D\x0A"
+"\x0D\x0A\x0D\x0A"
+"#"
+"-"
+"-10"
+":"
+"      "

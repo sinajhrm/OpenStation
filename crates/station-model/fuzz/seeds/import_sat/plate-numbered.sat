@@ -1,0 +1,107 @@
+700 0 1 0
+@18 OpenStation sample @12 ACIS 7.00 NT @24 Thu Jan 01 00:00:00 2026
+1.0 9.9999999999999995e-007 1e-010
+-0 body $-1 -1 $1 $-1 $-1 #
+-1 lump $-1 -1 $-1 $2 $0 #
+-2 shell $-1 -1 $-1 $-1 $51 $-1 $1 #
+-3 vertex $-1 -1 $23 $4 #
+-4 point $-1 -1 0.0 0.0 0.0 #
+-5 vertex $-1 -1 $23 $6 #
+-6 point $-1 -1 40.0 0.0 0.0 #
+-7 vertex $-1 -1 $29 $8 #
+-8 point $-1 -1 40.0 30.0 0.0 #
+-9 vertex $-1 -1 $35 $10 #
+-10 point $-1 -1 0.0 30.0 0.0 #
+-11 vertex $-1 -1 $25 $12 #
+-12 point $-1 -1 0.0 0.0 5.0 #
+-13 vertex $-1 -1 $25 $14 #
+-14 point $-1 -1 40.0 0.0 5.0 #
+-15 vertex $-1 -1 $31 $16 #
+-16 point $-1 -1 40.0 30.0 5.0 #
+-17 vertex $-1 -1 $37 $18 #
+-18 point $-1 -1 0.0 30.0 5.0 #
+-19 vertex $-1 -1 $47 $20 #
+-20 point $-1 -1 25.0 15.0 0.0 #
+-21 vertex $-1 -1 $49 $22 #
+-22 point $-1 -1 25.0 15.0 5.0 #
+-23 edge $-1 -1 $3 $5 $72 $24 forward #
+-24 straight-curve $-1 -1 0.0 0.0 0.0 1.0 0.0 0.0 I I #
+-25 edge $-1 -1 $11 $13 $61 $26 forward #
+-26 straight-curve $-1 -1 0.0 0.0 5.0 1.0 0.0 0.0 I I #
+-27 edge $-1 -1 $3 $11 $79 $28 forward #
+-28 straight-curve $-1 -1 0.0 0.0 0.0 0.0 0.0 1.0 I I #
+-29 edge $-1 -1 $5 $7 $71 $30 forward #
+-30 straight-curve $-1 -1 40.0 0.0 0.0 0.0 1.0 0.0 I I #
+-31 edge $-1 -1 $13 $15 $62 $32 forward #
+-32 straight-curve $-1 -1 40.0 0.0 5.0 0.0 1.0 0.0 I I #
+-33 edge $-1 -1 $5 $13 $77 $34 forward #
+-34 straight-curve $-1 -1 40.0 0.0 0.0 0.0 0.0 1.0 I I #
+-35 edge $-1 -1 $7 $9 $70 $36 forward #
+-36 straight-curve $-1 -1 40.0 30.0 0.0 -1.0 0.0 0.0 I I #
+-37 edge $-1 -1 $15 $17 $63 $38 forward #
+-38 straight-curve $-1 -1 40.0 30.0 5.0 -1.0 0.0 0.0 I I #
+-39 edge $-1 -1 $7 $15 $83 $40 forward #
+-40 straight-curve $-1 -1 40.0 30.0 0.0 0.0 0.0 1.0 I I #
+-41 edge $-1 -1 $9 $3 $69 $42 forward #
+-42 straight-curve $-1 -1 0.0 30.0 0.0 0.0 -1.0 0.0 I I #
+-43 edge $-1 -1 $17 $11 $64 $44 forward #
+-44 straight-curve $-1 -1 0.0 30.0 5.0 0.0 -1.0 0.0 I I #
+-45 edge $-1 -1 $9 $17 $89 $46 forward #
+-46 straight-curve $-1 -1 0.0 30.0 0.0 0.0 0.0 1.0 I I #
+-47 edge $-1 -1 $19 $19 $73 $48 forward #
+-48 ellipse-curve $-1 -1 20.0 15.0 0.0 0 0 1 5.0 0.0 0.0 1 I I #
+-49 edge $-1 -1 $21 $21 $65 $50 forward #
+-50 ellipse-curve $-1 -1 20.0 15.0 5.0 0 0 1 5.0 0.0 0.0 1 I I #
+-51 face $-1 -1 $52 $59 $2 $-1 $58 forward single #
+-52 face $-1 -1 $53 $67 $2 $-1 $66 reversed single #
+-53 face $-1 -1 $54 $75 $2 $-1 $74 forward single #
+-54 face $-1 -1 $55 $81 $2 $-1 $80 forward single #
+-55 face $-1 -1 $56 $87 $2 $-1 $86 forward single #
+-56 face $-1 -1 $57 $93 $2 $-1 $92 forward single #
+-57 face $-1 -1 $-1 $99 $2 $-1 $98 reversed single #
+-58 plane-surface $-1 -1 0.0 0.0 5.0 0.0 0.0 1.0 1.0 0.0 0.0 forward_v I I I I #
+-59 loop $-1 -1 $60 $61 $51 #
+-60 loop $-1 -1 $-1 $65 $51 #
+-61 coedge $-1 -1 $62 $64 $78 $25 forward $59 $-1 #
+-62 coedge $-1 -1 $63 $61 $84 $31 forward $59 $-1 #
+-63 coedge $-1 -1 $64 $62 $90 $37 forward $59 $-1 #
+-64 coedge $-1 -1 $61 $63 $96 $43 forward $59 $-1 #
+-65 coedge $-1 -1 $65 $65 $101 $49 reversed $60 $-1 #
+-66 plane-surface $-1 -1 0.0 0.0 0.0 0.0 0.0 1.0 1.0 0.0 0.0 forward_v I I I I #
+-67 loop $-1 -1 $68 $69 $52 #
+-68 loop $-1 -1 $-1 $73 $52 #
+-69 coedge $-1 -1 $70 $72 $94 $41 reversed $67 $-1 #
+-70 coedge $-1 -1 $71 $69 $88 $35 reversed $67 $-1 #
+-71 coedge $-1 -1 $72 $70 $82 $29 reversed $67 $-1 #
+-72 coedge $-1 -1 $69 $71 $76 $23 reversed $67 $-1 #
+-73 coedge $-1 -1 $73 $73 $102 $47 forward $68 $-1 #
+-74 plane-surface $-1 -1 0.0 0.0 0.0 0.0 -1.0 0.0 1.0 0.0 0.0 forward_v I I I I #
+-75 loop $-1 -1 $-1 $76 $53 #
+-76 coedge $-1 -1 $77 $79 $72 $23 forward $75 $-1 #
+-77 coedge $-1 -1 $78 $76 $85 $33 forward $75 $-1 #
+-78 coedge $-1 -1 $79 $77 $61 $25 reversed $75 $-1 #
+-79 coedge $-1 -1 $76 $78 $95 $27 reversed $75 $-1 #
+-80 plane-surface $-1 -1 40.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 forward_v I I I I #
+-81 loop $-1 -1 $-1 $82 $54 #
+-82 coedge $-1 -1 $83 $85 $71 $29 forward $81 $-1 #
+-83 coedge $-1 -1 $84 $82 $91 $39 forward $81 $-1 #
+-84 coedge $-1 -1 $85 $83 $62 $31 reversed $81 $-1 #
+-85 coedge $-1 -1 $82 $84 $77 $33 reversed $81 $-1 #
+-86 plane-surface $-1 -1 40.0 30.0 0.0 0.0 1.0 0.0 -1.0 0.0 0.0 forward_v I I I I #
+-87 loop $-1 -1 $-1 $88 $55 #
+-88 coedge $-1 -1 $89 $91 $70 $35 forward $87 $-1 #
+-89 coedge $-1 -1 $90 $88 $97 $45 forward $87 $-1 #
+-90 coedge $-1 -1 $91 $89 $63 $37 reversed $87 $-1 #
+-91 coedge $-1 -1 $88 $90 $83 $39 reversed $87 $-1 #
+-92 plane-surface $-1 -1 0.0 30.0 0.0 -1.0 0.0 0.0 0.0 -1.0 0.0 forward_v I I I I #
+-93 loop $-1 -1 $-1 $94 $56 #
+-94 coedge $-1 -1 $95 $97 $69 $41 forward $93 $-1 #
+-95 coedge $-1 -1 $96 $94 $79 $27 forward $93 $-1 #
+-96 coedge $-1 -1 $97 $95 $64 $43 reversed $93 $-1 #
+-97 coedge $-1 -1 $94 $96 $89 $45 reversed $93 $-1 #
+-98 cone-surface $-1 -1 20.0 15.0 0.0 0 0 1 5.0 0.0 0.0 1 I I 0 1 5.0 forward I I I I #
+-99 loop $-1 -1 $100 $101 $57 #
+-100 loop $-1 -1 $-1 $102 $57 #
+-101 coedge $-1 -1 $101 $101 $65 $49 forward $99 $-1 #
+-102 coedge $-1 -1 $102 $102 $73 $47 reversed $100 $-1 #
+End-of-ACIS-data

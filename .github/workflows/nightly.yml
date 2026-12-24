@@ -1,12 +1,14 @@
 name: Nightly
 
 # Long-running checks that do not belong on every push: the fuzzers.
-#   stable-fuzz  OpenStation's own RAPID fuzzer on stable Rust (M1-a2b),
-#                60 s, on Linux and Windows.
-#   fuzz         the cargo-fuzz targets of rapid-core (lex, parse,
-#                roundtrip), 60 s each, on Linux.
-# Later packages add rows here (REL-a3c: the other crates' fuzzers; REL-b3:
-# the release-mode test run); they extend this file, they do not recreate it.
+#   stable-fuzz  OpenStation's own fuzzers on stable Rust, 60 s each: the
+#                RAPID fuzzer (M1-a2b) on Linux and Windows, the part
+#                readers' and the backup readers' (REL-a3a) on Linux.
+#   fuzz         the cargo-fuzz targets, 60 s each, on Linux: rapid-core
+#                (lex, parse, roundtrip; M1-a3), station-model (one per part
+#                format) and backup (irc5_from_tar, cfg_parse; REL-a3c).
+# Later packages add rows here (REL-b3: the release-mode test run); they
+# extend this file, they do not recreate it.
 #
 # GitHub's documentation on scheduled runs: they run on the latest commit of
 # the default branch, can be delayed when Actions is busy, and in a public
@@ -43,24 +45,45 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  # OpenStation's own fuzzer (crates/rapid-core/examples/rapid_fuzz.rs): two
-  # worker processes for 60 s, the seed from the clock and printed in the
-  # first and the last line. A crash or hang fails the job; its saved inputs
-  # are printed into the log (no artifact upload: the workflows use only the
+  # OpenStation's own fuzzers, one matrix row per (crate, example, system):
+  # crates/rapid-core/examples/rapid_fuzz.rs, and REL-a3a's
+  # crates/station-model/examples/import_fuzz.rs (STEP, Part 21, SAT, STL,
+  # OBJ, glTF in one run) and crates/backup/examples/backup_fuzz.rs (tar,
+  # backup, cfg, backup index in one run). Each runs two worker processes
+  # for 60 s, the seed from the clock and printed in its last line (fuzzkit's
+  # common summary). A crash or hang fails the job; its saved inputs are
+  # printed into the log (no artifact upload: the workflows use only the
   # three actions below, docs/plan/README.md L21), so a crash can be
-  # replayed from the log with `--replay`.
+  # replayed from the log with the example's `--replay`. The readers' rows
+  # run on Linux only: CI time is a monthly allowance while the repository
+  # is private.
   stable-fuzz:
-    name: stable-fuzz rapid-core (${{ matrix.os }})
+    name: stable-fuzz ${{ matrix.crate }} (${{ matrix.os }})
     if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'stable-fuzz'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - crate: rapid-core
+            example: rapid_fuzz
+            os: ubuntu-latest
+          - crate: rapid-core
+            example: rapid_fuzz
+            os: windows-latest
+          - crate: station-model
+            example: import_fuzz
+            os: ubuntu-latest
+          - crate: backup
+            example: backup_fuzz
+            os: ubuntu-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
+    env:
+      CRATE: ${{ matrix.crate }}
+      EXAMPLE: ${{ matrix.example }}
     steps:
       - uses: actions/checkout@v7
 
@@ -81,48 +104,57 @@ jobs:
           restore-keys: cargo-downloads-${{ runner.os }}-
 
       - name: Build the fuzzer
-        run: cargo build --release --locked -p rapid-core --example rapid_fuzz
+        run: cargo build --release --locked -p "$CRATE" --example "$EXAMPLE"
 
-      - name: Fuzz rapid-core for 60 s
+      - name: Fuzz for 60 s
         run: |
           # With pipefail the pipeline fails when the fuzzer does, not only
           # when tee does.
           set -o pipefail
           status=0
-          cargo run --release --locked -p rapid-core --example rapid_fuzz -- \
-            --secs 60 --jobs 2 --out target/rapid_fuzz | tee rapid_fuzz.log || status=$?
+          cargo run --release --locked -p "$CRATE" --example "$EXAMPLE" -- \
+            --secs 60 --jobs 2 --out "target/$EXAMPLE" | tee "$EXAMPLE.log" || status=$?
           {
+            echo "$EXAMPLE ($CRATE, $RUNNER_OS): exit $status"
             echo '```'
-            grep -E '^rapid_fuzz: (seed=|found )' rapid_fuzz.log || echo "rapid_fuzz printed no summary line"
+            grep -E "^$EXAMPLE: (seed=|found )" "$EXAMPLE.log" || echo "$EXAMPLE printed no summary line"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+      # A crash is two files (fuzzkit::crash): the input, whose ending names
+      # the reader (.mod, .step, .p21, .sat, .stl, .obj, .gltf, .tar,
+      # .irc5.tar, .cfg, .backinfo), and its description in .txt.
       - name: Print the saved crash inputs
         if: failure()
         run: |
           shopt -s nullglob
-          for f in target/rapid_fuzz/*.txt; do
+          for f in "target/$EXAMPLE"/*.txt; do
             echo "::group::$f"
             cat "$f"
             echo "::endgroup::"
           done
-          for f in target/rapid_fuzz/*.mod; do
-            echo "::group::$f (base64; decode with: base64 -d > crash.mod)"
+          for f in "target/$EXAMPLE"/*; do
+            [ -f "$f" ] || continue
+            case "$f" in *.txt) continue ;; esac
+            echo "::group::$f (base64; decode with: base64 -d > $(basename "$f"))"
             base64 -w 0 "$f" || base64 "$f"
             echo
             echo "::endgroup::"
           done
 
-  # The cargo-fuzz targets (crates/rapid-core/fuzz/, its own workspace, see
-  # its README). libFuzzer needs the nightly compiler and a C++ compiler,
-  # which the Linux runner has. One job runs the three targets one after the
-  # other, so the toolchain, cargo-fuzz and the instrumented build are paid
-  # once; a failing target does not stop the next one, and the job fails at
-  # the end if any target failed. The corpus is a scratch copy of the test
-  # corpus, so libFuzzer's write-back never lands in a tracked folder.
-  # REL-a3c adds one matrix row per crate (crate, targets, seeds, dict,
-  # timeout) without editing the steps.
+  # The cargo-fuzz targets (crates/<crate>/fuzz/, each its own workspace,
+  # see its README). libFuzzer needs the nightly compiler and a C++
+  # compiler, which the Linux runner has. One job per crate runs its targets
+  # one after the other, so the toolchain, cargo-fuzz and the instrumented
+  # build are paid once; a failing target does not stop the next one, and
+  # the job fails at the end if any target failed. The corpus is a scratch
+  # copy of the seed folders, so libFuzzer's write-back never lands in a
+  # tracked folder. One matrix row per crate: crate, targets, seeds, dict,
+  # timeout, and seed_files (which files of the seed folders to copy; the
+  # default is '*.mod'). In `seeds` and `dict`, {target} stands for the
+  # target being run, for crates whose targets each have their own seed
+  # folder and dictionary.
   fuzz:
     name: cargo-fuzz ${{ matrix.crate }} (ubuntu-latest)
     if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'fuzz'
@@ -139,6 +171,27 @@ jobs:
             # libFuzzer's -timeout in seconds: one input running longer
             # counts as a failure. Each row sets its own.
             timeout: 1
+          # One target per part reader: STEP (with its Part 21 parser), SAT,
+          # STL, OBJ, glTF. Seeds and dictionaries are the malformed-input
+          # harness's (tests/malformed_inputs/mod.rs), kept equal to it by
+          # tests/fuzz_files.rs.
+          - crate: station-model
+            targets: import_step import_sat import_stl import_obj import_gltf
+            seeds: fuzz/seeds/{target}
+            seed_files: '*'
+            dict: fuzz/dict/{target}.dict
+            timeout: 2
+          # irc5_from_tar also covers the tar reader and the backup index
+          # (it parses every input as an archive first; its dictionary has
+          # the index's tokens too); cfg_parse the lenient *.cfg reader.
+          # Seeds and dictionaries as above. Both crates' tests/fuzz_files.rs
+          # also check that `targets:` here lists their fuzz/Cargo.toml bins.
+          - crate: backup
+            targets: irc5_from_tar cfg_parse
+            seeds: fuzz/seeds/{target}
+            seed_files: '*'
+            dict: fuzz/dict/{target}.dict
+            timeout: 2
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
@@ -195,6 +248,7 @@ jobs:
         env:
           TARGETS: ${{ matrix.targets }}
           SEEDS: ${{ matrix.seeds }}
+          SEED_FILES: ${{ matrix.seed_files || '*.mod' }}
           DICT: ${{ matrix.dict }}
           INPUT_TIMEOUT: ${{ matrix.timeout }}
         run: |
@@ -206,12 +260,14 @@ jobs:
             corpus="$RUNNER_TEMP/fuzz-corpus/$t"
             mkdir -p "$corpus"
             for dir in $SEEDS; do
-              find "$dir" -maxdepth 1 -name '*.mod' -exec cp {} "$corpus/" \;
+              dir="${dir//\{target\}/$t}"
+              find "$dir" -maxdepth 1 -type f -name "$SEED_FILES" -exec cp {} "$corpus/" \;
             done
-            echo "::group::cargo fuzz run $t ($(ls "$corpus" | wc -l) seed files)"
+            dict="${DICT//\{target\}/$t}"
+            echo "::group::cargo fuzz run $t ($(ls "$corpus" | wc -l) seed files, $dict)"
             status=0
             cargo +nightly fuzz run --fuzz-dir "$PWD/fuzz" "$t" "$corpus" -- \
-              -max_total_time=60 -timeout="$INPUT_TIMEOUT" -dict="$PWD/$DICT" 2>&1 | tee "$RUNNER_TEMP/fuzz-$t.log" || status=$?
+              -max_total_time=60 -timeout="$INPUT_TIMEOUT" -dict="$PWD/$dict" 2>&1 | tee "$RUNNER_TEMP/fuzz-$t.log" || status=$?
             echo "::endgroup::"
             {
               echo "$t: exit $status"

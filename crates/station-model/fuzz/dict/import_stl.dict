@@ -1,0 +1,17 @@
+# libFuzzer dictionary of the cargo-fuzz target import_stl (station-model).
+# Generated from tests/malformed_inputs/mod.rs; do not edit by hand.
+# Regenerate: OPENSTATION_BLESS=1 cargo test -p station-model --test fuzz_files
+"solid"
+"endsolid"
+"facet"
+"normal"
+"outer"
+"loop"
+"vertex"
+"endloop"
+"endfacet"
+"nan"
+"inf"
+"-0"
+"1e39"
+"\x0A"

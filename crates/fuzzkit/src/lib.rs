@@ -19,7 +19,9 @@
 //!   abort, a stack overflow or an endless loop is reported instead of ending
 //!   the run;
 //! - [`ddmin`] shrinks a failing input while it keeps failing;
-//! - [`crash`] writes the failing input and a description next to it.
+//! - [`crash`] writes the failing input and a description next to it;
+//! - [`libfuzzer`] writes the dictionaries and seed folders of the cargo-fuzz
+//!   workspaces that run in nightly CI, and checks the committed ones.
 //!
 //! This is a blind fuzzer toolkit: nothing here measures code coverage.
 
@@ -28,5 +30,6 @@ pub mod cli;
 pub mod crash;
 pub mod ddmin;
 pub mod guard;
+pub mod libfuzzer;
 pub mod pool;
 pub mod rng;
