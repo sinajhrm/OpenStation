@@ -147,8 +147,9 @@
 //! handler. The neutral parts are in `interrupts.rs`, the RAPID names in
 //! `rapid_sys.rs`. Records of a trap routine that runs while the robot
 //! moves carry the time of the interrupt, so the execution log's times go
-//! back after the record of the move it interrupted (docs/decisions.md,
-//! package M4-b1a).
+//! back after the record of the move it interrupted (the order of the
+//! log's records, and what a reader may rely on, is in the module comment
+//! of `execlog.rs`).
 //!
 //! Interrupt control (M4-b1b): `ISleep` puts one interrupt to sleep (what
 //! it generates is discarded, `ERR_INOISSAFE` for a `\SingleSafe` one) and
@@ -440,10 +441,50 @@ pub struct RunReport {
     /// have none: interpolating the axes passes a singular posture
     /// without trouble.
     pub closest: Vec<MoveClosest>,
-    /// Every trap routine that ran, in the order they started.
+    /// Every trap routine that ran, in the order they started. One that a
+    /// move of the program pointer abandoned stays in the list and ends at
+    /// the time of that move.
     pub traps: Vec<TrapRun>,
+    /// Every change of the speed override during the run, in order: the
+    /// observer's time of the change (µs) and the new value in percent.
+    /// Before the first one, the override the run started with holds:
+    /// [`ExecOptions::speed_override`], or the value set on the machine
+    /// before its first start, which is not listed. A move keeps the
+    /// override in force when its instruction was executed. Empty for a
+    /// run nobody acted on. On a machine whose program is started again
+    /// after its end, a change made between the two runs is listed at the
+    /// time of that end.
+    pub overrides: Vec<(u64, u8)>,
     /// The failure that ended the run, if any.
     pub error: Option<RunError>,
+}
+
+/// The joints at virtual time `t` (s) of a sampled trajectory: between two
+/// samples in proportion, at or outside its ends the first or the last
+/// sample. `None` for an empty trajectory.
+#[must_use]
+pub fn joints_at(trajectory: &[TrajSample], t: f64) -> Option<[f64; 6]> {
+    let first = trajectory.first()?;
+    let last = trajectory.last()?;
+    if t <= first.t {
+        return Some(first.joints);
+    }
+    if t >= last.t {
+        return Some(last.joints);
+    }
+    let idx = trajectory.partition_point(|s| s.t <= t);
+    let b = trajectory.get(idx)?;
+    let a = trajectory.get(idx.checked_sub(1)?)?;
+    let span = b.t - a.t;
+    if span <= f64::EPSILON {
+        return Some(b.joints);
+    }
+    let s = (t - a.t) / span;
+    let mut joints = a.joints;
+    for (j, bj) in joints.iter_mut().zip(&b.joints) {
+        *j += s * (bj - *j);
+    }
+    Some(joints)
 }
 
 /// Run `module` on `robot` from start to end. Never panics; every failure
@@ -903,6 +944,10 @@ pub(crate) struct Engine {
     pub(crate) motion_marks: Vec<ExecMark>,
     /// Singularity minima of the executed cartesian moves.
     pub(crate) closest: Vec<MoveClosest>,
+    /// When each move of `closest` begins (s), entry for entry: a move of
+    /// the program pointer keeps the moves the robot had begun
+    /// (`machine.rs`).
+    pub(crate) closest_from: Vec<f64>,
     /// The system retry counter: RETRYs since it was last reset. One per
     /// run, not one per handler ("an internal system counter",
     /// 3HAC050917-001 rev AC p. 620).
@@ -930,6 +975,12 @@ pub(crate) struct Engine {
     pub(crate) interrupts: Interrupts,
     /// The trap routines that ran, for the report.
     pub(crate) traps: Vec<TrapRun>,
+    /// Every move runs as a stop point: the run is being stepped
+    /// (`machine.rs`).
+    pub(crate) stop_points: bool,
+    /// An UNDO handler runs (the program pointer is being moved): no trap
+    /// routine starts, and a motion instruction is refused (`machine.rs`).
+    pub(crate) undoing: bool,
 }
 
 impl Engine {
@@ -983,6 +1034,7 @@ impl Engine {
             marks: Vec::new(),
             motion_marks: Vec::new(),
             closest: Vec::new(),
+            closest_from: Vec::new(),
             retries: 0,
             next_booked: rapid_sys::FIRST_BOOKED_ERRNO,
             spare_stacks: Vec::new(),
@@ -993,12 +1045,21 @@ impl Engine {
             nest_threads: 0,
             interrupts: Interrupts::default(),
             traps: Vec::new(),
+            stop_points: false,
+            undoing: false,
         }
     }
 
     /// How many moves wait in the look-ahead queues.
     pub(crate) fn queued_moves(&self) -> usize {
         self.pending.len() + self.pending_joints.len()
+    }
+
+    /// Forget the moves that wait in the look-ahead queues: the program
+    /// pointer is moved, and the robot never starts them.
+    pub(crate) fn drop_queued_moves(&mut self) {
+        self.pending.clear();
+        self.pending_joints.clear();
     }
 
     pub(crate) fn warn_once(&mut self, note: &str) {
@@ -2162,8 +2223,12 @@ impl Engine {
                 });
                 // A stop point plays the queue. A fly-by point waits for
                 // the next instruction: only another joint move can be
-                // blended into it (A-M3-12).
-                if zone_mm <= 0.0 || self.pending_joints.len() >= Self::LOOKAHEAD {
+                // blended into it (A-M3-12). While the run is stepped,
+                // every move is played at once, as a stop point.
+                if zone_mm <= 0.0
+                    || self.pending_joints.len() >= Self::LOOKAHEAD
+                    || self.stop_points
+                {
                     self.flush_joints()?;
                 }
             }
@@ -2258,7 +2323,15 @@ impl Engine {
                     sing,
                     routine: self.at.routine,
                 });
-                if zone.fine || zero_len || self.pending.len() >= Self::LOOKAHEAD {
+                // ASSUMPTION: S5 (plan brief m4-services) - while the run
+                // is stepped, every move runs as a stop point; how fly-by
+                // points behave in step mode is not stated in the manuals
+                // read (docs/decisions.md, package M4-c4).
+                if zone.fine
+                    || zero_len
+                    || self.pending.len() >= Self::LOOKAHEAD
+                    || self.stop_points
+                {
                     self.flush_motion()?;
                 }
             }
@@ -2585,6 +2658,7 @@ impl Engine {
             self.record(LogKind::Move, line);
             if let Some(c) = plan.closest.get(i) {
                 self.report_closest(q, c, &plan.samples, start);
+                self.closest_from.push(mark.t_start);
             }
             if let Some(flags) = &q.flags {
                 if flags.collinear {
@@ -3098,6 +3172,18 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// A pulse on signal `id` (`name` as the program wrote it) that was
+    /// running when the program pointer was moved ends now, with the
+    /// value `v` its end would have given it.
+    pub(crate) fn end_pulse_now(&mut self, id: SigId, v: f64, name: &str) {
+        let text = format!(
+            "Set {name} := {} (pulse ended by the program pointer move, t={:.3} s)",
+            fmt_num(v),
+            self.clock
+        );
+        self.event_change(id, name, v, IoSource::Pulse, Some(text));
     }
 
     /// A timed wait is over: the hold sample and the log line.
@@ -4089,8 +4175,10 @@ mod tests {
     }
 
     /// The report log is the text of the execution log's records that are
-    /// not executed statements, in order; and the records' times never go
-    /// back.
+    /// not executed statements, in order; and in the runs of these tests
+    /// the records' times never go back (nothing happens in them while the
+    /// robot is on a path; where something does, the times go back after
+    /// the lines of that path's moves: the module comment of `execlog.rs`).
     #[track_caller]
     fn assert_log_is_the_event_records(report: &RunReport) {
         let events: Vec<&str> = report

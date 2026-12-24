@@ -71,6 +71,47 @@
 //! robot has also finished the moves that were planned before that: until
 //! the observer's clock is there, the machine is still running.
 //!
+//! # Services
+//!
+//! Somebody can act on a run between two advances: stop it and start it
+//! again ([`Machine::stop`], [`Machine::start`]), run it one step at a
+//! time ([`StepMode`]), move the program pointer
+//! ([`Machine::pp_to_main`], [`Machine::pp_to_routine`],
+//! [`Machine::pp_to_cursor`]), change the speed override
+//! ([`Machine::set_speed_override`]), and read the program pointer, the
+//! motion pointer and the robot's joints at the observer's time, one by
+//! one or together ([`Machine::snapshot`]). A program that has ended
+//! cleanly is started again from its entry routine ([`Machine::start`]).
+//! What a run does is given out as events when the observer has got to
+//! its time ([`Machine::take_events`]): signal changes, the lines of the
+//! log, and what the machine shows when that has changed.
+//!
+//! Virtual time passes only while the machine runs: a stopped machine
+//! ([`MachineState::Stopped`]) keeps its observer's time, and the robot
+//! stands where its planned path has it at that time. Nothing is planned
+//! again when it starts, so a stop and a start change nothing in what the
+//! run does or logs. What does change a run is written into the log as a
+//! `Control` record at the observer's time (integer microseconds): a move
+//! of the program pointer and a change of the speed override. A run that
+//! is given the same actions at the same microseconds is the same run,
+//! however its time is cut into advances.
+//!
+//! A request is looked at between two steps of the interpreter, never
+//! inside an instruction. A function called inside an expression runs to
+//! its return inside its instruction, on a thread of its own when the
+//! nest is deep, so for a request that instruction has either not begun
+//! or is done: the interpreter's clock is then at its end, ahead of the
+//! observer, who is still inside the time it takes. A stop there freezes
+//! the observer; a step that runs the instruction is done when the
+//! observer has got to its end; a move of the program pointer takes back
+//! what the function did later than the observer's time (what it logged,
+//! planned and did to signals), while the data it wrote keeps its values,
+//! as all module data does.
+//!
+//! A run nobody acts on pays for none of this: one flag is looked at
+//! between two steps, and the simulated I/O keeps what it would have to
+//! take back only while the interpreter is ahead of an observer.
+//!
 // ASSUMPTION: S10 (plan brief m4-services) - a function called inside an
 // expression runs to completion on a stack of its own, without a point
 // where the run can pause: motion inside it advances the interpreter's
@@ -80,6 +121,7 @@
 
 use std::sync::Arc;
 
+use kine::ik;
 use kine::model::RobotModel;
 use program_ir::ir::{
     ArgIr, Body, InstrKind, ModuleIr, Optionality, Place, RoutineIr, RoutineKindIr, Span,
@@ -87,10 +129,10 @@ use program_ir::ir::{
 
 use crate::exec::{
     Engine, ExecMark, ExecOptions, Flow, Frame, IoEvent, RecordAt, RunError, RunReport, STOPPED,
-    Step, TrajSample, TrapRun, WriteBack, fatal, flushes_first, is_compound_head, raise,
-    wait_forever,
+    Step, TcpSample, TrajSample, TrapRun, WriteBack, fatal, flushes_first, is_compound_head,
+    joints_at, raise, wait_forever,
 };
-use crate::execlog::{ExecLog, LogKind};
+use crate::execlog::{ExecLog, LogKind, LogRecord, SourceMap};
 use crate::faults::Fault;
 use crate::io::{IoState, SigId, WaitOpts, signal_names};
 use crate::rapid_sys;
@@ -268,6 +310,9 @@ pub(crate) struct Activation {
     flushed: bool,
     /// Call depth: 0 for the program's entry routine.
     depth: usize,
+    /// The routine was aborted by a move of the program pointer and its
+    /// UNDO handler runs (in the routine's own frame).
+    in_undo: bool,
     /// What its return completes.
     on_return: OnReturn,
     /// What the activation waits for, while it waits (boxed: waits are
@@ -312,12 +357,68 @@ pub(crate) enum Progress {
 }
 
 /// The body an activation is in: the error handler's while it handles an
-/// error, the routine's own otherwise.
-fn body_of(routine: &RoutineIr, in_handler: bool) -> &Body {
+/// error, the UNDO handler's while that runs for an aborted routine, the
+/// routine's own otherwise.
+fn body_of(routine: &RoutineIr, in_handler: bool, in_undo: bool) -> &Body {
     match (&routine.error_handler, in_handler) {
         (Some(handler), true) => &handler.body,
-        _ => &routine.body,
+        _ => match (&routine.undo, in_undo) {
+            (Some(undo), true) => undo,
+            _ => &routine.body,
+        },
     }
+}
+
+/// Why a routine cannot be where a program starts.
+pub(crate) struct NotStartable {
+    /// No routine has the name (else: the routine is of the wrong kind).
+    pub(crate) unknown: bool,
+    pub(crate) message: String,
+    pub(crate) span: Span,
+}
+
+/// The routine named `name` (without regard to case), when a program can
+/// start there: a procedure without required parameters.
+pub(crate) fn startable(module: &ModuleIr, name: &str) -> Result<usize, NotStartable> {
+    let identity = name.to_lowercase();
+    let Some(idx) = module
+        .routines
+        .iter()
+        .position(|r| r.name.identity == identity)
+    else {
+        return Err(NotStartable {
+            unknown: true,
+            message: format!("no routine named '{name}' in the module"),
+            span: module.span,
+        });
+    };
+    startable_routine(&module.routines[idx]).map(|()| idx)
+}
+
+/// Whether a program can start at `routine` ([`startable`]).
+fn startable_routine(routine: &RoutineIr) -> Result<(), NotStartable> {
+    if !matches!(routine.kind, RoutineKindIr::Procedure) {
+        return Err(NotStartable {
+            unknown: false,
+            message: format!("'{}' is not a procedure", routine.name.display),
+            span: routine.span,
+        });
+    }
+    if routine
+        .params
+        .iter()
+        .any(|p| matches!(p.optionality, Optionality::Required))
+    {
+        return Err(NotStartable {
+            unknown: false,
+            message: format!(
+                "'{}' takes required parameters and cannot be an entry point",
+                routine.name.display
+            ),
+            span: routine.span,
+        });
+    }
+    Ok(())
 }
 
 /// Whether the instruction `kind` of `act` returns from a trap routine (a
@@ -338,7 +439,7 @@ fn body_of_activation<'m>(module: &'m ModuleIr, act: &Activation) -> Option<&'m 
     module
         .routines
         .get(act.frame.routine)
-        .map(|routine| body_of(routine, act.in_handler))
+        .map(|routine| body_of(routine, act.in_handler, act.in_undo))
 }
 
 /// How many poll instants of a wait on a condition (begun at `t0`, every
@@ -418,7 +519,15 @@ impl Engine {
     /// the look-ahead queue (the moves the routine has queued are played
     /// first; the trap routine then starts at the same clock).
     fn can_deliver(&self, stack: &[Activation]) -> bool {
-        self.interrupts.deliverable() && !stack.is_empty() && self.queued_moves() == 0
+        self.interrupts.deliverable()
+            && !stack.is_empty()
+            && self.queued_moves() == 0
+            // ASSUMPTION: S12 addition (package M4-c4) - no trap routine
+            // starts while UNDO handlers run: the program they belong to
+            // is being abandoned, and its interrupts are deleted right
+            // after (S16). Not stated in the manuals read
+            // (docs/decisions.md, package M4-c4).
+            && !self.undoing
     }
 
     /// Start the trap routine of the next interrupt in the queue, when one
@@ -490,12 +599,62 @@ impl Engine {
 
     /// Start the program: give the module's data its start values (a
     /// fresh load every run), find the entry routine and put its
-    /// activation on `stack`. `module` is the engine's program.
+    /// activation on `stack`. `module` is the engine's program. These are
+    /// the steps of `Machine::begin` in one, for the tests that drive a
+    /// bare engine.
+    #[cfg(test)]
     pub(crate) fn begin(
         &mut self,
         module: &ModuleIr,
         stack: &mut Vec<Activation>,
     ) -> Result<(), Flow> {
+        self.load(module)?;
+        let entry = startable(module, &self.opts.entry)
+            .map_err(|refusal| fatal(refusal.message, refusal.span))?;
+        self.record_start(module, entry);
+        self.enter_first(module, entry, stack)
+    }
+
+    /// A loaded program starts at routine `entry`, from its beginning:
+    /// the motion settings are at their defaults and the routine's
+    /// activation goes on `stack`.
+    pub(crate) fn enter_first(
+        &mut self,
+        module: &ModuleIr,
+        entry: usize,
+        stack: &mut Vec<Activation>,
+    ) -> Result<(), Flow> {
+        // The motion settings are at their defaults when "starting program
+        // execution from the beginning" (3HAC050917-001 rev AC, AccSet
+        // p. 28; the same list for SingArea, p. 734).
+        self.settings.reset();
+        let params = vec![None; module.routines.get(entry).map_or(0, |r| r.params.len())];
+        let first = self.enter_routine(module, entry, params, 0, OnReturn::Entry)?;
+        stack.push(first);
+        Ok(())
+    }
+
+    /// The first line of the log: the program starts at routine `entry`.
+    fn record_start(&mut self, module: &ModuleIr, entry: usize) {
+        let Some(routine) = module.routines.get(entry) else {
+            return;
+        };
+        self.at = RecordAt {
+            routine: u32::try_from(entry).ok(),
+            span: routine.span,
+            t: None,
+        };
+        self.record(
+            LogKind::Start,
+            format!("program started: {}", routine.name.display),
+        );
+        self.note_signal_names();
+    }
+
+    /// Load the program: the simulated I/O gets its start values and the
+    /// module's data theirs. Nothing runs. A load that fails leaves both
+    /// half done: the program is not loaded, and nothing may run on it.
+    pub(crate) fn load(&mut self, module: &ModuleIr) -> Result<(), Flow> {
         // The simulated I/O: the setup is checked, and every name the
         // program uses as a signal is known before the first instruction
         // (a signal may be read before anything writes it).
@@ -522,55 +681,6 @@ impl Engine {
             };
             self.module_data[i] = v;
         }
-        // Find the entry routine.
-        let entry_identity = self.opts.entry.to_lowercase();
-        let Some(entry) = module
-            .routines
-            .iter()
-            .position(|r| r.name.identity == entry_identity)
-        else {
-            return Err(fatal(
-                format!("no routine named '{}' in the module", self.opts.entry),
-                module.span,
-            ));
-        };
-        let routine = &module.routines[entry];
-        if !matches!(routine.kind, RoutineKindIr::Procedure) {
-            return Err(fatal(
-                format!("'{}' is not a procedure", routine.name.display),
-                routine.span,
-            ));
-        }
-        if routine
-            .params
-            .iter()
-            .any(|p| matches!(p.optionality, Optionality::Required))
-        {
-            return Err(fatal(
-                format!(
-                    "'{}' takes required parameters and cannot be an entry point",
-                    routine.name.display
-                ),
-                routine.span,
-            ));
-        }
-        self.at = RecordAt {
-            routine: u32::try_from(entry).ok(),
-            span: routine.span,
-            t: None,
-        };
-        self.record(
-            LogKind::Start,
-            format!("program started: {}", routine.name.display),
-        );
-        self.note_signal_names();
-        // The motion settings are at their defaults when "starting program
-        // execution from the beginning" (3HAC050917-001 rev AC, AccSet
-        // p. 28; the same list for SingArea, p. 734).
-        self.settings.reset();
-        let params = vec![None; routine.params.len()];
-        let first = self.enter_routine(module, entry, params, 0, OnReturn::Entry)?;
-        stack.push(first);
         Ok(())
     }
 
@@ -636,6 +746,7 @@ impl Engine {
             carried: None,
             flushed: false,
             depth,
+            in_undo: false,
             on_return,
             blocked: None,
         })
@@ -968,6 +1079,8 @@ impl Engine {
     ) -> Result<(), Flow> {
         if instant > self.clock {
             self.clock = instant;
+            // The simulated I/O keeps the time of its changes.
+            self.io.now = instant;
         }
         self.pump()?;
         if let Some(b) = stack.last().and_then(|a| a.blocked.as_ref())
@@ -1382,7 +1495,7 @@ impl Engine {
         let Some(routine) = module.routines.get(act.frame.routine) else {
             return Err(fatal("call to a routine that does not exist", module.span));
         };
-        let body = body_of(routine, act.in_handler);
+        let body = body_of(routine, act.in_handler, act.in_undo);
         // What this step writes into the log belongs to this instruction
         // (to the routine, past the end of its body).
         self.at = RecordAt {
@@ -1446,12 +1559,18 @@ impl Engine {
                 self.record_exec();
             }
             // A trap routine that interrupted the robot on its path may not
-            // move it: the path would have to be stored and restored.
-            if self.interrupts.in_trap > 0
-                && self.clock < self.motion_until
-                && matches!(instr.kind, InstrKind::Motion(_))
+            // move it: the path would have to be stored and restored. An
+            // UNDO handler may not move it either: the program pointer is
+            // being moved, and the robot stands.
+            if matches!(instr.kind, InstrKind::Motion(_))
+                && (self.undoing || (self.interrupts.in_trap > 0 && self.clock < self.motion_until))
             {
-                break 'run Err(fatal(rapid_sys::MOVE_IN_TRAP_WHILE_MOVING, instr.span));
+                let why = if self.undoing {
+                    rapid_sys::MOVE_IN_UNDO
+                } else {
+                    rapid_sys::MOVE_IN_TRAP_WHILE_MOVING
+                };
+                break 'run Err(fatal(why, instr.span));
             }
             let result = self.exec_instr(module, instr, &mut act.frame, act.depth);
             // The retried instruction completed: execution moves past
@@ -1637,7 +1756,12 @@ impl Engine {
                     };
                     return Err(fatal(message, span));
                 }
-                let Some(handler) = &routine.error_handler else {
+                // ASSUMPTION: S12 (plan brief m4-services) - an error in an
+                // UNDO handler is not offered to the error handler of its
+                // routine (that routine has been aborted): it ends the
+                // UNDO handler. The manual does not say
+                // (docs/decisions.md, package M4-c4).
+                let Some(handler) = routine.error_handler.as_ref().filter(|_| !act.in_undo) else {
                     return self.pass_up(
                         stack,
                         Flow::Raised {
@@ -1701,12 +1825,224 @@ pub enum MachineState {
     /// The program runs, or it has ended and the robot still finishes the
     /// moves planned for it.
     Running,
+    /// The run is stopped and can go on: virtual time stands still, the
+    /// robot stands where it was, and [`Machine::start`] continues from
+    /// the very same state.
+    Stopped(StopReason),
     /// The run is over and the robot stands still. `error` is the failure
     /// that ended it, `None` after a clean end.
     Ended {
         /// The failure that ended the run, if any.
         error: Option<RunError>,
     },
+}
+
+/// Why a stopped machine stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopReason {
+    /// A stop was asked for ([`Machine::stop`]).
+    User,
+    /// The step that was asked for is done.
+    StepDone,
+    /// A stop after the current instruction was asked for
+    /// ([`StopMode::Instruction`]), and the instruction is done.
+    Instruction,
+    /// The program pointer was moved, and nothing has run since.
+    PpMoved,
+}
+
+/// How far one step goes ([`Machine::start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StepMode {
+    /// To the next statement, also inside a routine the statement calls.
+    Into,
+    /// To the next statement of this routine: a called routine runs as
+    /// part of the step.
+    Over,
+    /// To the statement after the call of this routine.
+    Out,
+    /// To the next move instruction: the run stops before it, and, when
+    /// the program pointer is on one, after the robot has made that move.
+    Motion,
+}
+
+/// How a run is stopped ([`Machine::stop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopMode {
+    /// At once.
+    Stop,
+    /// At once too: a controller's quick stop. The virtual robot stands at
+    /// once either way, so the two do the same here.
+    Quick,
+    /// When the instruction that runs now is done: the robot finishes the
+    /// path it is on, a wait ends.
+    Instruction,
+}
+
+/// What kind of refusal a [`ServiceError`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServiceErrorKind {
+    /// The machine is not in a state for the service (start while it
+    /// runs, a program pointer move while it runs).
+    InvalidState,
+    /// No such routine or statement.
+    NotFound,
+    /// The request cannot be met (a speed override of 0 %, a step out of
+    /// the main routine, a program pointer in a function).
+    Refused,
+    /// The program failed while the service was carried out; the run has
+    /// ended with this error.
+    Program,
+}
+
+/// A service of the [`Machine`] that was not carried out, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceError {
+    /// What kind of refusal.
+    pub kind: ServiceErrorKind,
+    /// What is wrong and what to do, as a sentence.
+    pub message: String,
+}
+
+impl ServiceError {
+    fn new(kind: ServiceErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+/// Where a pointer stands in the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerAt {
+    /// The routine, as an index into [`ModuleIr::routines`].
+    pub routine: usize,
+    /// The source range of the instruction; of the whole routine when
+    /// `at_end`.
+    pub span: Span,
+    /// The routine has run its last instruction and returns when the
+    /// robot has finished: the pointer is on the routine's last line.
+    pub at_end: bool,
+}
+
+/// What a machine shows at the observer's time ([`Machine::snapshot`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineSnapshot {
+    /// Where the run is.
+    pub state: MachineState,
+    /// The observer's time (µs).
+    pub now_us: u64,
+    /// The program pointer ([`Machine::program_pointer`]).
+    pub program_pointer: Option<PointerAt>,
+    /// The motion pointer ([`Machine::motion_pointer`]).
+    pub motion_pointer: Option<ExecMark>,
+    /// The robot's joints (rad).
+    pub joints: [f64; 6],
+    /// The speed override in force (percent).
+    pub speed_override_pct: u8,
+    /// How many routine activations are on the stack.
+    pub call_depth: usize,
+}
+
+/// Something a run did or that happened to it, given out when the
+/// observer has got to its time ([`Machine::take_events`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum MachineEvent {
+    /// A signal changed: an entry of the I/O trace.
+    Signal(IoEvent),
+    /// A record of the execution log that is not an executed statement:
+    /// a line of the report log, with its kind, time and place (the
+    /// program's start and end, a move, a wait, `TPWrite`, a note, an
+    /// error, a user's action).
+    Record(LogRecord),
+    /// The state, a pointer or the speed override is not what the last
+    /// such event said: what the machine shows now.
+    State(MachineSnapshot),
+}
+
+/// Which entries of a list that grows have been given out as events. The
+/// list is not in the order of its times (something is written ahead of
+/// the observer, something else at an earlier time after it), and a move
+/// of the program pointer takes entries out of its middle.
+#[derive(Debug, Default)]
+struct Given {
+    /// How many entries from the front have been looked at.
+    seen: usize,
+    /// The entries among them that were later than the observer's time
+    /// when they were looked at, by index, ascending.
+    held: Vec<usize>,
+}
+
+impl Given {
+    /// The indices of the entries of a list of `len` that are due now and
+    /// were not given out before, in the order of the list. `due` says of
+    /// an entry whether it is at or before the observer's time; `None`
+    /// for an entry that is never given out.
+    fn take(&mut self, len: usize, due: impl Fn(usize) -> Option<bool>) -> Vec<usize> {
+        let held = std::mem::take(&mut self.held);
+        let mut out = Vec::new();
+        for i in held.into_iter().chain(self.seen..len) {
+            match due(i) {
+                Some(true) => out.push(i),
+                Some(false) => self.held.push(i),
+                None => {}
+            }
+        }
+        self.seen = self.seen.max(len);
+        out
+    }
+
+    /// The list is about to lose every entry `stays` is false for: the
+    /// indices kept here follow the entries that stay. (An entry that
+    /// goes was later than the observer's time and so never given out.)
+    fn filter(&mut self, stays: impl Fn(usize) -> bool) {
+        let mut held = self.held.iter().copied().peekable();
+        let mut kept = Vec::new();
+        let mut at = 0;
+        for i in 0..self.seen {
+            let stays = stays(i);
+            if held.next_if_eq(&i).is_some() && stays {
+                kept.push(at);
+            }
+            if stays {
+                at += 1;
+            }
+        }
+        self.seen = at;
+        self.held = kept;
+    }
+}
+
+/// A step in progress: where it began, and so where it ends.
+#[derive(Clone, Copy, Debug)]
+struct StepGoal {
+    mode: StepMode,
+    /// How many activations were on the stack (1 also when nothing had
+    /// started: the entry routine comes first).
+    depth: usize,
+    /// The line and the program counter of the statement the program
+    /// pointer was on; `None` when it was on none (nothing had started,
+    /// or the routine was past its last statement).
+    from: Option<((usize, u64), usize)>,
+    /// How many instructions had been executed.
+    executed: u64,
+    /// The program pointer was on a move instruction: a step to the next
+    /// move ends when the robot has made this one.
+    after_move: bool,
 }
 
 /// A program being run: the resumable form of [`exec::execute`].
@@ -1732,7 +2068,47 @@ pub struct Machine {
     ending: Option<Option<RunError>>,
     /// The observer's time (µs).
     now_us: u64,
+    /// The program is loaded: the simulated I/O and the module's data have
+    /// their start values. Not set by a load that failed.
+    loaded: bool,
+    /// The first line of the log of the run in progress (the program's
+    /// start) is written.
+    started: bool,
+    /// How many instructions had been executed when the stack was set up
+    /// (at the start, by a move of the program pointer). While the count
+    /// is the same, the routine on the stack has not run a statement.
+    fresh_at: u64,
+    /// The interpreter's clock (s) when the run in progress began: 0 for
+    /// the first, the time of the start after a clean end or of the move
+    /// of the program pointer for a later one. The last line of the log
+    /// gives the run's own time.
+    run_t0: f64,
+    /// The step in progress.
+    goal: Option<StepGoal>,
+    /// A stop was asked for when the instruction that runs is done.
+    stop_at_instruction: bool,
+    /// A step is in progress or a stop is waiting for its instruction to
+    /// be done: looked at before every step. A run nobody acts on never
+    /// sets it.
+    watching: bool,
+    /// Every change of the speed override: the observer's time (µs) and
+    /// the new value in percent.
+    overrides: Vec<(u64, u8)>,
+    /// Turns source ranges into lines, for steps and the cursor.
+    map: Option<SourceMap>,
+    /// Which entries of the I/O trace [`take_events`](Self::take_events)
+    /// has given out. Nothing is kept for a machine whose events nobody
+    /// takes.
+    given_io: Given,
+    /// The same for the records of the execution log.
+    given_log: Given,
+    /// What the last [`MachineEvent::State`] said of the state, the two
+    /// pointers and the speed override.
+    shown: Option<Shown>,
 }
+
+/// What a [`MachineEvent::State`] is compared by.
+type Shown = (MachineState, Option<PointerAt>, Option<ExecMark>, u8);
 
 impl Machine {
     /// A machine for `module` on `robot`, ready to start at the entry
@@ -1746,7 +2122,27 @@ impl Machine {
             state: MachineState::Ready,
             ending: None,
             now_us: 0,
+            loaded: false,
+            started: false,
+            fresh_at: 0,
+            run_t0: 0.0,
+            goal: None,
+            stop_at_instruction: false,
+            watching: false,
+            overrides: Vec::new(),
+            map: None,
+            given_io: Given::default(),
+            given_log: Given::default(),
+            shown: None,
         }
+    }
+
+    /// Give the machine the lines of the program's text. A step then goes
+    /// from one source line to the next, and the cursor of
+    /// [`pp_to_cursor`](Self::pp_to_cursor) names a line. Without it every
+    /// instruction counts as a line of its own.
+    pub fn set_source_map(&mut self, map: SourceMap) {
+        self.map = Some(map);
     }
 
     /// Where the run is.
@@ -1812,16 +2208,33 @@ impl Machine {
     /// `u64::MAX` is no time to wait for: it stands for "to the end"
     /// ([`advance_to_end`](Self::advance_to_end)), also of a run whose
     /// virtual time is past what this clock can count.
+    ///
+    /// A stopped machine ([`MachineState::Stopped`]) does not advance:
+    /// virtual time stands still until [`start`](Self::start). A step or
+    /// a stop after the current instruction ends the advance where it
+    /// stops the run, and the observer's time is then the time of that
+    /// stop, not `t_us`.
     pub fn advance_to_us(&mut self, t_us: u64) {
+        if matches!(self.state, MachineState::Stopped(_)) {
+            return;
+        }
         let t_us = t_us.max(self.now_us);
         let t = horizon_s(t_us);
         if matches!(self.state, MachineState::Ready) {
             self.state = MachineState::Running;
-            if let Err(flow) = self.core.begin(&self.module, &mut self.stack) {
-                self.end_with(flow);
-            }
         }
+        if matches!(self.state, MachineState::Running) && !self.loaded && self.ending.is_none() {
+            self.begin();
+        }
+        // What the run does later than this is kept, so that a move of the
+        // program pointer can take it back.
+        self.core.io.observed_to = Some(t);
         while matches!(self.state, MachineState::Running) && may_run(self.core.clock, t) {
+            // A step that is done, or a stop that waited for its
+            // instruction, ends the advance between two steps.
+            if self.watching && self.service_stop() {
+                break;
+            }
             // Time moves only here: to the next instant of a wait (or of
             // the robot finishing after the program's end), when the
             // observer has got there. The instant never depends on `t`,
@@ -1864,22 +2277,1023 @@ impl Machine {
             }
         }
         self.now_us = match self.state {
-            // The end of the run, as the first microsecond at which all of
-            // it has happened: never past where the observer was sent, and
-            // never before where it was.
-            MachineState::Ended { .. } => {
+            // The end of the run (or the stop of a step), as the first
+            // microsecond at which all of it has happened: never past
+            // where the observer was sent, and never before where it was.
+            MachineState::Ended { .. } | MachineState::Stopped(_) => {
                 first_micro_at_or_after(self.core.clock).clamp(self.now_us, t_us)
             }
             _ => t_us,
         };
+        // The observer is here now: nothing at or before this time can be
+        // taken back any more.
+        let seen = seconds_at(self.now_us);
+        self.core.io.observed_to = Some(seen);
+        self.core.io.forget_up_to(seen);
+    }
+
+    /// The first advance of a machine that has not run: load the program
+    /// and start it at its entry routine. A failure ends the run; the
+    /// program counts as loaded only when the load went through, so that
+    /// nothing can run later on a load that failed.
+    fn begin(&mut self) {
+        if let Err(flow) = self.core.load(&self.module) {
+            self.end_with(flow);
+            return;
+        }
+        self.loaded = true;
+        let entry = match startable(&self.module, &self.core.opts.entry) {
+            Ok(entry) => entry,
+            Err(refusal) => {
+                self.end_with(fatal(refusal.message, refusal.span));
+                return;
+            }
+        };
+        self.started = true;
+        self.core.record_start(&self.module, entry);
+        if let Err(flow) = self.core.enter_first(&self.module, entry, &mut self.stack) {
+            self.end_with(flow);
+        }
+        self.fresh_at = self.core.instructions;
     }
 
     /// Run to the end, however long the program takes in virtual time:
     /// what a headless run does. The run is over afterwards
     /// ([`MachineState::Ended`]): the limits on instructions and on
-    /// virtual time end a program that does not end itself.
+    /// virtual time end a program that does not end itself. (A machine
+    /// that is being stepped, or that was asked to stop after its
+    /// instruction, stops there instead: [`MachineState::Stopped`].)
     pub fn advance_to_end(&mut self) {
         self.advance_to_us(u64::MAX);
+    }
+
+    // ---- Services: start, stop and steps -----------------------------------
+
+    /// Let the program run from where it is: from the start for a machine
+    /// that has not run yet, from the very same state after a stop
+    /// (nothing is planned again, so a stop and a start between them
+    /// change nothing in what the run does or logs). With `step`, the run
+    /// stops again when that step is done ([`StopReason::StepDone`]).
+    /// Time passes only through [`advance_to_us`](Self::advance_to_us).
+    ///
+    /// After a clean end the program runs again from the first statement
+    /// of its entry routine, where the program pointer stands then: the
+    /// log goes on with a new "program started" line, at the time the run
+    /// before ended (virtual time stood still in between). Module data
+    /// and signals keep their values, and what the ended run had ordered
+    /// for later (a delayed output, the end of a pulse) still comes at its
+    /// time; interrupts and the motion settings start anew. Nothing is
+    /// aborted, so no UNDO handler runs.
+    ///
+    /// # Steps
+    ///
+    /// A step ends between two statements, when the robot has finished
+    /// what the statements of the step sent it on. The first step of a
+    /// machine that has not run yet starts the program and stops before
+    /// its first statement. Statements on one line are one step; the
+    /// statement a step began at counts as reached when a loop comes back
+    /// to it. A step from the middle of a move lets the robot finish that
+    /// move first. A function called inside an expression, and a trap
+    /// routine that starts during the step, run as part of it. While the
+    /// run is stepped every move is a stop point.
+    ///
+    /// # Errors
+    /// [`ServiceErrorKind::InvalidState`] when the program runs already or
+    /// has ended with an error (the program pointer must be moved first);
+    /// [`ServiceErrorKind::Refused`] for a step out of the entry routine;
+    /// [`ServiceErrorKind::Program`] when the entry routine's own data
+    /// cannot be given its values at a start after a clean end (the run
+    /// has then ended with that error).
+    // ASSUMPTION: S4 (plan brief m4-services) - a step goes to the next
+    // executed instruction on another source line (or in another routine
+    // activation); the pendant steps instruction by instruction
+    // (3HAC050941-001 rev G p. 86), and the IR has no statement boundary
+    // finer than its lines. S17 - a step never stops inside a trap
+    // routine. S6 - after a clean end the program pointer is on the first
+    // statement of the entry routine and a start runs the program again;
+    // after an error the program pointer stays on the failing instruction
+    // and a start is refused until it is moved. None of the three is
+    // stated in the manuals read (docs/decisions.md, package M4-c4).
+    pub fn start(&mut self, step: Option<StepMode>) -> Result<(), ServiceError> {
+        let again = match &self.state {
+            MachineState::Ready | MachineState::Stopped(_) => false,
+            MachineState::Running => {
+                return Err(ServiceError::new(
+                    ServiceErrorKind::InvalidState,
+                    "the program is running already",
+                ));
+            }
+            MachineState::Ended { error: Some(e) } => {
+                return Err(ServiceError::new(
+                    ServiceErrorKind::InvalidState,
+                    format!(
+                        "the program stopped with an error ({}); move the program pointer (to \
+                         main, to a routine or to the cursor) before starting again",
+                        e.message
+                    ),
+                ));
+            }
+            // After a clean end the program pointer is on the entry
+            // routine's first statement (S6): the program runs again.
+            MachineState::Ended { error: None } => true,
+        };
+        if again {
+            // A step that cannot be taken is refused before anything
+            // changes (a step out: the entry routine has no caller).
+            if let Some(mode) = step {
+                self.step_goal(mode)?;
+            }
+            self.begin_again()?;
+        }
+        let goal = match step {
+            Some(mode) => Some(self.step_goal(mode)?),
+            None => None,
+        };
+        self.goal = goal;
+        self.stop_at_instruction = false;
+        self.watching = goal.is_some();
+        self.core.stop_points = goal.is_some();
+        if self.loaded && !self.started {
+            // The program pointer was moved before the program ever ran:
+            // the program starts where it stands.
+            self.started = true;
+            if let Some(first) = self.stack.first() {
+                self.core.record_start(&self.module, first.frame.routine);
+            }
+        }
+        self.state = MachineState::Running;
+        Ok(())
+    }
+
+    /// A start after a clean end: the program begins again at its entry
+    /// routine, on the data and the signals as they are. The stack is one
+    /// new activation of the routine, the retry counter, the interrupts
+    /// and the motion settings are those of a start from the beginning,
+    /// and the log goes on with the new run's first line.
+    // ASSUMPTION: S6 (plan brief m4-services) - a start after a clean end
+    // runs the program again from the entry routine. Added here: nothing
+    // was aborted, so nothing is taken back and no UNDO handler runs;
+    // output changes the ended run ordered for later stay ordered (virtual
+    // time stood still since the end) and module data keeps its values
+    // (S3). Interrupts are erased and permitted, and the motion settings
+    // are at their defaults, as the manual says of a start "from the
+    // beginning" (3HAC050917-001 rev AC, IDelete p. 255, IDisable p. 256,
+    // AccSet p. 28). The rest is not stated in the manuals read
+    // (docs/decisions.md, package M4-c4).
+    fn begin_again(&mut self) -> Result<(), ServiceError> {
+        let module = Arc::clone(&self.module);
+        let entry = startable(&module, &self.core.opts.entry).map_err(not_startable)?;
+        self.end_services();
+        self.ending = None;
+        self.stack.clear();
+        self.core.retries = 0;
+        self.core.interrupts.reset();
+        // The start is at the observer's time, the first whole microsecond
+        // at or after the end of the run before: what the new run writes
+        // is not stamped before a user's action recorded since that end.
+        let now = seconds_at(self.now_us);
+        if self.core.clock < now {
+            self.core.clock = now;
+            self.core.io.now = now;
+        }
+        self.started = true;
+        self.run_t0 = self.core.clock;
+        self.core.record_start(&module, entry);
+        if let Err(flow) = self.core.enter_first(&module, entry, &mut self.stack) {
+            return Err(self.fail(flow));
+        }
+        self.fresh_at = self.core.instructions;
+        Ok(())
+    }
+
+    /// Stop the run so that it can go on later ([`start`](Self::start)).
+    /// [`StopMode::Stop`] and [`StopMode::Quick`] stop it where it is now,
+    /// also in the middle of a move or a wait: virtual time stands still,
+    /// and the robot stands where its path has it at this time.
+    /// [`StopMode::Instruction`] lets the instruction that runs finish
+    /// first (the robot its path, a wait its time) and stops before the
+    /// next one ([`StopReason::Instruction`]). A stop is not written into
+    /// the log: it changes nothing in what the run does.
+    ///
+    /// A stop always falls between two steps of the interpreter: an
+    /// instruction is never left half run. An instruction whose expression
+    /// calls a function has run to the function's return by then, whatever
+    /// the function waits for or moves (the observer's time is then still
+    /// inside that instruction's time).
+    ///
+    /// # Errors
+    /// [`ServiceErrorKind::InvalidState`] when the program is not running.
+    // ASSUMPTION: S11 (plan brief m4-services) - a stop freezes the virtual
+    // robot at once; a real controller brakes over some time and distance
+    // (docs/decisions.md, package M4-c4).
+    pub fn stop(&mut self, mode: StopMode) -> Result<(), ServiceError> {
+        if !matches!(self.state, MachineState::Running) {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidState,
+                "the program is not running",
+            ));
+        }
+        match mode {
+            StopMode::Stop | StopMode::Quick => {
+                self.end_services();
+                self.state = MachineState::Stopped(StopReason::User);
+            }
+            StopMode::Instruction => {
+                self.stop_at_instruction = true;
+                self.watching = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// No step is in progress and no stop is waited for any more.
+    fn end_services(&mut self) {
+        self.goal = None;
+        self.stop_at_instruction = false;
+        self.watching = false;
+    }
+
+    /// The goal of a step of `mode` from where the program pointer is.
+    fn step_goal(&self, mode: StepMode) -> Result<StepGoal, ServiceError> {
+        let depth = self.stack.len();
+        // "Not possible to use in the Main routine" (3HAC050941-001 rev G
+        // p. 86, Step Out).
+        if mode == StepMode::Out && depth <= 1 {
+            return Err(ServiceError::new(
+                ServiceErrorKind::Refused,
+                "a step out is not possible in the main routine: no routine called it",
+            ));
+        }
+        let next = self.stack.last().and_then(|top| {
+            let body = body_of_activation(&self.module, top)?;
+            Some((body.instrs.get(top.pc)?, top.pc))
+        });
+        // The robot is still on a path: the move it is making ends first,
+        // and a step to the next move stops before the one that follows.
+        let on_a_path = self.stack.last().is_some_and(|top| {
+            top.blocked
+                .as_ref()
+                .is_some_and(|b| matches!(b.kind, WaitKind::Motion))
+        });
+        Ok(StepGoal {
+            mode,
+            // Before anything has started, the step begins where the entry
+            // routine will be: its first statement ends it.
+            depth: depth.max(1),
+            from: next.map(|(instr, pc)| (self.line_of(instr.span.start), pc)),
+            executed: self.core.instructions,
+            after_move: !on_a_path
+                && next.is_some_and(|(instr, _)| matches!(instr.kind, InstrKind::Motion(_))),
+        })
+    }
+
+    /// The line byte `offset` of the program's text is on: its module and
+    /// line through the source map, or, without one, the offset itself
+    /// (every instruction then counts as a line of its own).
+    fn line_of(&self, offset: usize) -> (usize, u64) {
+        match self.map.as_ref().and_then(|map| map.locate(offset)) {
+            Some((module, line, _)) => (module, u64::from(line)),
+            None => (usize::MAX, offset as u64),
+        }
+    }
+
+    /// Between two steps of a run somebody acts on: stop it when the step
+    /// that was asked for is done, or the instruction a stop waited for.
+    /// Returns whether the run stopped.
+    fn service_stop(&mut self) -> bool {
+        let Some(reason) = self.due_stop() else {
+            return false;
+        };
+        self.end_services();
+        self.state = MachineState::Stopped(reason);
+        true
+    }
+
+    /// Why the run stops now, if it does: only between two statements of
+    /// the program, when nothing else comes first.
+    fn due_stop(&self) -> Option<StopReason> {
+        if self.ending.is_some() {
+            return None;
+        }
+        let top = self.stack.last()?;
+        // A wait that goes on, an instruction that has played the motion
+        // queue and still has to run, an error on its way to a handler:
+        // the statement is not done.
+        if top.blocked.is_some() || top.flushed || top.carried.is_some() {
+            return None;
+        }
+        // An event due at this instant and a trap routine about to start
+        // come before the next statement, as part of what runs now.
+        if self.core.event_due() || self.core.interrupts.waiting() {
+            return None;
+        }
+        if self.stop_at_instruction && self.core.clock >= self.core.motion_until {
+            return Some(StopReason::Instruction);
+        }
+        let goal = self.goal.as_ref()?;
+        if self.core.interrupts.in_trap > 0 {
+            return None;
+        }
+        let instr = body_of_activation(&self.module, top)?.instrs.get(top.pc)?;
+        // The jumps the compiler made of the control statements are no
+        // statements of the program.
+        if matches!(instr.kind, InstrKind::Jump { .. }) {
+            return None;
+        }
+        let depth = self.stack.len();
+        let ran = self.core.instructions > goal.executed;
+        // On another line, or on the very statement the step began at,
+        // which a loop has come back to.
+        let moved_on = || match goal.from {
+            None => true,
+            Some((line, pc)) => self.line_of(instr.span.start) != line || (ran && top.pc == pc),
+        };
+        let done = match goal.mode {
+            StepMode::Into => depth != goal.depth || moved_on(),
+            StepMode::Over => depth < goal.depth || (depth == goal.depth && moved_on()),
+            StepMode::Out => depth < goal.depth,
+            // "Stops before and after movement instructions"
+            // (3HAC050941-001 rev G p. 86, Next Move).
+            StepMode::Motion => {
+                if goal.after_move {
+                    ran
+                } else {
+                    matches!(instr.kind, InstrKind::Motion(_))
+                }
+            }
+        };
+        done.then_some(StopReason::StepDone)
+    }
+
+    // ---- Services: the program pointer -------------------------------------
+
+    /// Move the program pointer to the first statement of the entry
+    /// routine ([`ExecOptions::entry`]); see
+    /// [`pp_to_routine`](Self::pp_to_routine).
+    ///
+    /// # Errors
+    /// As [`pp_to_routine`](Self::pp_to_routine).
+    pub fn pp_to_main(&mut self) -> Result<(), ServiceError> {
+        let entry = self.core.opts.entry.clone();
+        self.pp_to_routine(&entry)
+    }
+
+    /// Move the program pointer to the first statement of the procedure
+    /// `name` (matched without regard to case), which must take no
+    /// required parameters. The program then starts there
+    /// ([`StopReason::PpMoved`]).
+    ///
+    /// What a move of the program pointer does, in this order: (1) what
+    /// was planned or done later than the observer's time is taken back:
+    /// queued moves, the rest of the path the robot is on (the robot
+    /// stands where it is now), marks, the I/O trace and signal values,
+    /// trap routine runs, and every record of the logs later than now,
+    /// wherever it stands; output changes the program had delayed are
+    /// dropped and a pulse that is running ends; (2) the interpreter's
+    /// clock is the observer's time; (3) the UNDO handler of every routine
+    /// that is aborted runs, the innermost first; (4) interrupts are
+    /// disconnected; (5) the stack is one new activation of the routine;
+    /// the retry counter and the motion settings start again; (6) module
+    /// data and signals keep their values, and the speed override stays;
+    /// (7) one `Control` record says where the pointer went.
+    ///
+    /// # Errors
+    /// [`ServiceErrorKind::InvalidState`] while the program runs,
+    /// [`ServiceErrorKind::NotFound`] for an unknown name,
+    /// [`ServiceErrorKind::Refused`] for a function, a trap routine or a
+    /// routine with required parameters, and
+    /// [`ServiceErrorKind::Program`] when the program's data cannot be
+    /// given its values (the run has then ended with that error).
+    pub fn pp_to_routine(&mut self, name: &str) -> Result<(), ServiceError> {
+        self.may_move_pp()?;
+        let routine = startable(&self.module, name).map_err(not_startable)?;
+        self.move_pp(routine, 0)
+    }
+
+    /// Move the program pointer to the statement at byte `offset` of the
+    /// program's text: the first instruction of a routine's own body that
+    /// starts at or after `offset` on the same line (without a source map:
+    /// the first that starts at or after it). The routine must be a
+    /// procedure without required parameters; its own data gets its start
+    /// values. Otherwise as [`pp_to_routine`](Self::pp_to_routine).
+    ///
+    /// # Errors
+    /// As [`pp_to_routine`](Self::pp_to_routine);
+    /// [`ServiceErrorKind::NotFound`] when the position is in no routine
+    /// or no statement starts there, [`ServiceErrorKind::Refused`] when it
+    /// is in an error, UNDO or BACKWARD handler.
+    pub fn pp_to_cursor(&mut self, offset: usize) -> Result<(), ServiceError> {
+        self.may_move_pp()?;
+        let (routine, pc) = self.statement_at(offset)?;
+        self.move_pp(routine, pc)
+    }
+
+    /// The program pointer moves only while the program does not run.
+    fn may_move_pp(&self) -> Result<(), ServiceError> {
+        if matches!(self.state, MachineState::Running) {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidState,
+                "the program is running; stop it before moving the program pointer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The routine and the program counter of the statement at `offset`
+    /// ([`pp_to_cursor`](Self::pp_to_cursor)).
+    fn statement_at(&self, offset: usize) -> Result<(usize, usize), ServiceError> {
+        let Some(idx) = self
+            .module
+            .routines
+            .iter()
+            .position(|r| r.span.start <= offset && offset < r.span.end)
+        else {
+            return Err(ServiceError::new(
+                ServiceErrorKind::NotFound,
+                "that position is in no routine: the program pointer goes to a statement of a \
+                 procedure",
+            ));
+        };
+        let routine = &self.module.routines[idx];
+        startable_routine(routine).map_err(not_startable)?;
+        let line = self.line_of(offset);
+        let here = |instr: &program_ir::ir::Instr| {
+            instr.span.start >= offset
+                && (self.map.is_none() || self.line_of(instr.span.start) == line)
+        };
+        if let Some(pc) = routine.body.instrs.iter().position(here) {
+            return Ok((idx, pc));
+        }
+        let in_handler = routine
+            .error_handler
+            .iter()
+            .map(|h| &h.body)
+            .chain(&routine.undo)
+            .chain(&routine.backward)
+            .any(|body| body.instrs.iter().any(here));
+        Err(if in_handler {
+            ServiceError::new(
+                ServiceErrorKind::Refused,
+                format!(
+                    "that position is in a handler of {} (error, UNDO or BACKWARD): the program \
+                     pointer goes to a statement of the routine's own body",
+                    routine.name.display
+                ),
+            )
+        } else {
+            ServiceError::new(
+                ServiceErrorKind::NotFound,
+                format!(
+                    "no statement of {} starts at or after that position on its line",
+                    routine.name.display
+                ),
+            )
+        })
+    }
+
+    /// The service ends the run with the program's failure `flow`.
+    fn fail(&mut self, flow: Flow) -> ServiceError {
+        self.end_services();
+        self.end_with(flow);
+        let error = self.ending.take().flatten();
+        let message = error
+            .as_ref()
+            .map_or_else(|| "the program stopped".to_owned(), |e| e.message.clone());
+        self.finish(error);
+        ServiceError::new(ServiceErrorKind::Program, message)
+    }
+
+    /// The load a move of the program pointer needed failed with `flow`:
+    /// the run ends with that error and nothing runs on the half-loaded
+    /// program. A load that failed before fails the same way again (the
+    /// program and its I/O setup do not change): the run that ended with
+    /// the error stays as it is, and the error is not written twice.
+    fn load_failed(&mut self, flow: Flow) -> ServiceError {
+        if let MachineState::Ended { error: Some(e) } = &self.state {
+            return ServiceError::new(ServiceErrorKind::Program, e.message.clone());
+        }
+        self.fail(flow)
+    }
+
+    /// Move the program pointer to instruction `pc` of routine `routine`
+    /// (see [`pp_to_routine`](Self::pp_to_routine) for the steps).
+    fn move_pp(&mut self, routine: usize, pc: usize) -> Result<(), ServiceError> {
+        let module = Arc::clone(&self.module);
+        if !self.loaded {
+            // Also after a load that failed: the program is loaded again,
+            // and nothing runs on it unless the load goes through.
+            if let Err(flow) = self.core.load(&module) {
+                return Err(self.load_failed(flow));
+            }
+            self.loaded = true;
+        }
+        // Whether a statement ran since the stack was set up (at the
+        // start, or by the last move of the pointer): a routine that never
+        // ran a statement is not aborted, whatever was started, stopped or
+        // stepped in between.
+        let ran = self.core.instructions != self.fresh_at;
+        self.end_services();
+        self.core.stop_points = false;
+        let now = seconds_at(self.now_us);
+        self.core.at = RecordAt {
+            routine: None,
+            span: module.span,
+            t: Some(now),
+        };
+        // A program that failed and was stopped before the robot had
+        // finished has not written its error yet: it does now.
+        if let Some(Some(e)) = self.ending.take() {
+            self.core
+                .record_at_span(LogKind::Error, e.span, format!("error: {}", e.message));
+        }
+        // (1), (2)
+        let abandoned = self.roll_back();
+        // (3)
+        let undone = if ran {
+            self.run_undo_handlers(&module)
+        } else {
+            self.stack.clear();
+            Vec::new()
+        };
+        // (4)
+        let dropped = self.core.interrupts.reset();
+        // (5)
+        self.ending = None;
+        self.core.retries = 0;
+        // ASSUMPTION: A-M4-c4-1 - every move of the program pointer puts
+        // the motion settings (AccSet, ConfJ, SingArea and the recorded
+        // ones) back to their defaults, as a start from the beginning does
+        // (3HAC050917-001 rev AC, AccSet p. 28); the manual says so of
+        // VelSet for a move to main, to a routine and any move that loses
+        // the execution order (pp. 1022-1023), which is taken to hold for
+        // the others (docs/decisions.md, package M4-c4).
+        self.core.settings.reset();
+        let params = vec![None; module.routines.get(routine).map_or(0, |r| r.params.len())];
+        match self
+            .core
+            .enter_routine(&module, routine, params, 0, OnReturn::Entry)
+        {
+            Ok(mut first) => {
+                first.pc = pc;
+                self.stack.push(first);
+            }
+            Err(flow) => return Err(self.fail(flow)),
+        }
+        self.fresh_at = self.core.instructions;
+        // The run that starts here counts its time from now.
+        self.run_t0 = now;
+        // (7)
+        let name = module
+            .routines
+            .get(routine)
+            .map_or("", |r| r.name.display.as_str());
+        let mut text =
+            format!("pp moved to {name} (t={now:.3} s, {abandoned} record(s) after it abandoned");
+        if !undone.is_empty() {
+            text.push_str(", UNDO handlers run: ");
+            text.push_str(&undone.join(", "));
+        }
+        if dropped > 0 {
+            text.push_str(&format!(", {dropped} waiting interrupt(s) dropped"));
+        }
+        text.push(')');
+        self.control(text);
+        // What is written next carries its own time again.
+        self.core.at.t = None;
+        self.state = MachineState::Stopped(StopReason::PpMoved);
+        Ok(())
+    }
+
+    /// Steps (1) and (2) of a move of the program pointer: everything
+    /// planned or done later than the observer's time is taken back, and
+    /// the interpreter's clock is the observer's time. Returns how many
+    /// records of the execution log were removed.
+    // ASSUMPTION: S13 (plan brief m4-services) - signals keep their values
+    // as of the move (they are the cell's state, not the program's data);
+    // S3 - module data keeps its values, only a load gives it its start
+    // values again (kernel 3HAC050946-001 rev L p. 40 names the load as
+    // the point of re-initialization). Neither is stated for a move of the
+    // program pointer in the manuals read (docs/decisions.md, package
+    // M4-c4).
+    fn roll_back(&mut self) -> usize {
+        let t_us = self.now_us;
+        let t = seconds_at(t_us);
+        let core = &mut self.core;
+        core.drop_queued_moves();
+        // The robot stands where its path has it now.
+        let joints = joints_at(&core.trajectory, t).unwrap_or(core.joints);
+        let tcp = tcp_at(&core.tcp_trace, t);
+        core.trajectory.retain(|s| s.t <= t);
+        if core.trajectory.last().is_none_or(|s| s.t < t) {
+            core.trajectory.push(TrajSample { t, joints });
+        }
+        core.tcp_trace.retain(|s| s.t <= t);
+        if let Some(pos) = tcp
+            && core.tcp_trace.last().is_none_or(|s| s.t < t)
+        {
+            core.tcp_trace.push(TcpSample { t, pos });
+        }
+        // An instruction that was cut short ends now.
+        for marks in [&mut core.marks, &mut core.motion_marks] {
+            marks.retain(|m| m.t_start <= t);
+            for mark in marks.iter_mut() {
+                if mark.t_end > t {
+                    mark.t_end = t;
+                }
+            }
+        }
+        // A move the robot never began has no closest approach. One that
+        // was cut short keeps what it came to on the part of its path the
+        // robot made: a minimum planned for later than now is read again
+        // from the joints up to now (the trajectory ends at now already).
+        let mut begun = core.closest_from.iter().map(|&from| from <= t);
+        core.closest.retain(|_| begun.next().unwrap_or(false));
+        core.closest_from.retain(|&from| from <= t);
+        for (entry, &from) in core.closest.iter_mut().zip(&core.closest_from) {
+            for kind in ik::SingularityKind::ALL {
+                let slot = match kind {
+                    ik::SingularityKind::Wrist => &mut entry.wrist,
+                    ik::SingularityKind::Shoulder => &mut entry.shoulder,
+                    ik::SingularityKind::Elbow => &mut entry.elbow,
+                };
+                if slot.1 > t
+                    && let Some(made) = closest_made(&core.robot, &core.trajectory, kind, from)
+                {
+                    *slot = made;
+                }
+            }
+        }
+        // The events not given out yet follow the entries that stay.
+        self.given_io
+            .filter(|i| core.io_trace.get(i).is_some_and(|e| e.t <= t));
+        self.given_log.filter(|i| {
+            let records = core.exec_log.records();
+            records.get(i).is_some_and(|r| r.t_us <= t_us)
+        });
+        core.io_trace.retain(|e| e.t <= t);
+        // A trap routine that was running (or, inside a function called
+        // in an expression, ran later than now) is abandoned: its entry
+        // stays and ends now. One that began later than now never ran.
+        core.traps.retain(|run| run.t_start <= t);
+        for run in &mut core.traps {
+            if run.t_end.is_nan() || run.t_end > t {
+                run.t_end = t;
+            }
+        }
+        let removed = core.exec_log.remove_after(t_us, &mut core.log);
+        let io = core.io.rollback_to(t);
+        core.joints = joints;
+        core.clock = t;
+        core.io.now = t;
+        core.motion_until = t;
+        core.interrupts.motion_at_trap = t;
+        for (sig, value, name) in io.pulses {
+            core.end_pulse_now(sig, value, &name);
+        }
+        removed
+    }
+
+    /// Step (3) of a move of the program pointer: the routines on the
+    /// stack are aborted, the innermost first. Each one's UNDO handler,
+    /// when it has one, runs in the routine's own frame, to its end
+    /// without a point to stop at (a wait in it takes its time); then the
+    /// routine's by-reference parameters are written back, so that data
+    /// it changed through them keeps the change. Returns the names of the
+    /// routines whose UNDO handler ran.
+    ///
+    /// "A routine can be aborted at any point by moving the program
+    /// pointer out of the routine. ... The UNDO handler is executed
+    /// automatically if the routine is aborted" (kernel 3HAC050946-001
+    /// rev L p. 14).
+    // ASSUMPTION: S12 (plan brief m4-services) - the handlers run the
+    // innermost first, at the time of the move, and may not move the
+    // robot; an error in one ends that handler with a line in the log and
+    // the others still run. The kernel states that the handler runs, not
+    // the order or these rules (docs/decisions.md, package M4-c4).
+    fn run_undo_handlers(&mut self, module: &Arc<ModuleIr>) -> Vec<String> {
+        let mut ran = Vec::new();
+        self.core.undoing = true;
+        while let Some(mut act) = self.stack.pop() {
+            let on_return = std::mem::replace(&mut act.on_return, OnReturn::Entry);
+            let routine = module
+                .routines
+                .get(act.frame.routine)
+                .filter(|r| r.undo.is_some());
+            // The routine's parameters when it is gone.
+            let params = if let Some(routine) = routine {
+                ran.push(routine.name.display.clone());
+                act.in_undo = true;
+                act.in_handler = false;
+                act.pc = 0;
+                act.blocked = None;
+                act.carried = None;
+                act.flushed = false;
+                act.retried_pc = None;
+                let mut stack = vec![act];
+                let outcome = loop {
+                    match self.core.step_once(module, &mut stack) {
+                        Ok(Progress::Finished { params, .. }) => break Ok(params),
+                        Ok(Progress::Ran | Progress::Flushed) => {}
+                        Err(flow) => break Err(flow),
+                    }
+                };
+                // What the handler queued is not the new program's.
+                self.core.drop_queued_moves();
+                match outcome {
+                    Ok(params) => Some(params),
+                    Err(flow) => {
+                        let problem = match flow {
+                            Flow::Fatal(e) => Some((e.message, e.span)),
+                            Flow::Raised { errno, span } => Some((
+                                match errno {
+                                    Some(n) => {
+                                        format!(
+                                            "unhandled error {}",
+                                            rapid_sys::error_label_long(n)
+                                        )
+                                    }
+                                    None => "unhandled error".to_owned(),
+                                },
+                                span,
+                            )),
+                            // The handler stopped the program itself: the
+                            // program pointer is being moved anyway.
+                            Flow::Stop => None,
+                        };
+                        if let Some((message, span)) = problem {
+                            self.core.record_at_span(
+                                LogKind::Error,
+                                span,
+                                rapid_sys::undo_handler_failed(&routine.name.display, &message),
+                            );
+                        }
+                        stack.into_iter().next().map(|a| a.frame.params)
+                    }
+                }
+            } else {
+                Some(act.frame.params)
+            };
+            // ASSUMPTION: A22 consequence (package M4-c4) - by-reference
+            // parameters are copies written back at the return (A22); a
+            // routine that a move of the program pointer aborts gives them
+            // back too, after its UNDO handler, so that data it changed
+            // through them keeps the change as it would through a real
+            // reference. OpenStation's choice, not stated in the manuals
+            // read (docs/decisions.md, package M4-c4).
+            if let OnReturn::Procedure {
+                writebacks,
+                call_span,
+            } = on_return
+                && let Some(params) = params
+                && let Some(caller) = self.stack.last_mut()
+            {
+                // A value that cannot be written back is lost with the
+                // routine.
+                let _ = self
+                    .core
+                    .write_back(&writebacks, &params, &mut caller.frame, call_span);
+            }
+        }
+        self.core.undoing = false;
+        ran
+    }
+
+    /// Write a record of a user's action, at the observer's time.
+    fn control(&mut self, text: String) {
+        self.core.exec_log.push(LogRecord {
+            t_us: self.now_us,
+            kind: LogKind::Control,
+            routine: None,
+            span: self.module.span,
+            text: text.as_str().into(),
+        });
+        self.core.log.push(text);
+    }
+
+    // ---- Services: speed override, pointers ---------------------------------
+
+    /// Set the speed override to `pct` percent of the programmed speeds
+    /// (1 to 100). It holds for every move instruction executed from now
+    /// on; a move that is planned already, or that waits in the look-ahead
+    /// queue, keeps the override it was executed with. Speeds are scaled
+    /// (TCP, reorientation and joint speeds, and a move's `\T` time),
+    /// accelerations and waits are not. A change is written into the log
+    /// as a `Control` record and kept in [`overrides`](Self::overrides).
+    ///
+    /// Before the program has started for the first time the value is the
+    /// override the run starts with, as [`ExecOptions::speed_override`]
+    /// is: it is stored, and neither written into the log nor listed (the
+    /// run is then the run of a machine made with that option, line for
+    /// line). After a run has ended
+    /// the change is written and listed like any other, at the time of
+    /// that end: the log goes on when the program is started again, and
+    /// the moves of that run are slower or faster because of it.
+    ///
+    /// # Errors
+    /// [`ServiceErrorKind::Refused`] for 0 (virtual time would never get
+    /// past a move) and for more than 100.
+    // ASSUMPTION: S1 (plan brief m4-services) - a change applies to the
+    // moves executed after it; what a controller does to the move it is
+    // on is not stated for the pendant's override (SpeedRefresh's own
+    // value lags 0.3 - 0.5 s, 3HAC050917-001 rev AC p. 785). S2 - only
+    // speeds are scaled: the pendant's value multiplies "the programmed
+    // speed" (pp. 785, 1239); accelerations and waits are not mentioned
+    // (docs/decisions.md, package M4-c4).
+    pub fn set_speed_override(&mut self, pct: u8) -> Result<(), ServiceError> {
+        if pct == 0 || pct > 100 {
+            return Err(ServiceError::new(
+                ServiceErrorKind::Refused,
+                format!(
+                    "a speed override of {pct} % cannot be used: give 1 to 100 (at 0 % the \
+                     robot would never finish a move, and virtual time would stand still)"
+                ),
+            ));
+        }
+        if self.speed_override_pct() == pct {
+            return Ok(());
+        }
+        if !self.started {
+            // Nothing has run and nothing is logged yet: the override the
+            // run starts with.
+            self.core.opts.speed_override = f64::from(pct) / 100.0;
+            return Ok(());
+        }
+        // The action is at the observer's time. A program about to run
+        // its next statement goes on from there (the observer's time is
+        // the first whole microsecond at or after the interpreter's clock,
+        // so this moves the clock by less than one).
+        let now = seconds_at(self.now_us);
+        if self.core.clock < now
+            && self.ending.is_none()
+            && self.stack.last().is_some_and(|top| top.blocked.is_none())
+        {
+            self.core.clock = now;
+            self.core.io.now = now;
+        }
+        self.core.opts.speed_override = f64::from(pct) / 100.0;
+        self.overrides.push((self.now_us, pct));
+        self.control(format!("speed override {pct} % (t={now:.3} s)"));
+        Ok(())
+    }
+
+    /// The speed override in force, in percent (rounded; at least 1).
+    #[must_use]
+    pub fn speed_override_pct(&self) -> u8 {
+        let pct = (self.core.opts.speed_override.clamp(1e-3, 1.0) * 100.0).round();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "between 0.1 and 100"
+        )]
+        let pct = pct as u8;
+        pct.max(1)
+    }
+
+    /// Every change of the speed override so far: the observer's time of
+    /// the change (µs) and the new value in percent
+    /// ([`RunReport::overrides`]).
+    #[must_use]
+    pub fn overrides(&self) -> &[(u64, u8)] {
+        &self.overrides
+    }
+
+    /// The program pointer: the instruction the program runs next. While
+    /// a wait goes on it is on the wait; while the robot is on a path it
+    /// is on the instruction after the moves of that path (the interpreter
+    /// is ahead of the robot); past a routine's last instruction it is at
+    /// the routine's end. Before the program has run and after a clean end
+    /// it is on the first instruction of the entry routine; after an error
+    /// it stays on the failing instruction.
+    #[must_use]
+    pub fn program_pointer(&self) -> Option<PointerAt> {
+        let at = |routine: usize, pc: usize, in_handler: bool, in_undo: bool| {
+            let r = self.module.routines.get(routine)?;
+            Some(match body_of(r, in_handler, in_undo).instrs.get(pc) {
+                Some(instr) => PointerAt {
+                    routine,
+                    span: instr.span,
+                    at_end: false,
+                },
+                None => PointerAt {
+                    routine,
+                    span: r.span,
+                    at_end: true,
+                },
+            })
+        };
+        if let Some(top) = self.stack.last() {
+            return at(top.frame.routine, top.pc, top.in_handler, top.in_undo);
+        }
+        if let MachineState::Ended { error: Some(e) } = &self.state {
+            let routine = self
+                .module
+                .routines
+                .iter()
+                .position(|r| r.span.start <= e.span.start && e.span.end <= r.span.end)?;
+            return Some(PointerAt {
+                routine,
+                span: e.span,
+                at_end: false,
+            });
+        }
+        let entry = startable(&self.module, &self.core.opts.entry).ok()?;
+        at(entry, 0, false, false)
+    }
+
+    /// The motion pointer: the move instruction the robot is executing,
+    /// with its start and end times. It is the last move that started at
+    /// or before the observer's time, and stays on it while the robot
+    /// stands (during a wait that follows); `None` before the first move.
+    // ASSUMPTION: S14 (plan brief m4-services) - between two moves the
+    // motion pointer stays on the last one; the operating manual defines
+    // it only while the robot executes an instruction (3HAC050941-001
+    // rev G p. 167) (docs/decisions.md, package M4-c4).
+    #[must_use]
+    pub fn motion_pointer(&self) -> Option<ExecMark> {
+        let now = seconds_at(self.now_us);
+        let started = self.core.motion_marks.partition_point(|m| m.t_start <= now);
+        self.core.motion_marks.get(started.checked_sub(1)?).copied()
+    }
+
+    /// The robot's joints at the observer's time (rad): on its planned
+    /// path while it moves, where it stands otherwise.
+    #[must_use]
+    pub fn joints_now(&self) -> [f64; 6] {
+        joints_at(&self.core.trajectory, seconds_at(self.now_us)).unwrap_or(self.core.joints)
+    }
+
+    /// The value of signal `name` (matched without regard to case) as the
+    /// interpreter has it; `None` for a name the run does not know, and
+    /// before the program is loaded.
+    #[must_use]
+    pub fn signal(&self, name: &str) -> Option<f64> {
+        let id = self.core.io.lookup(&name.to_lowercase())?;
+        Some(self.core.io.value(id))
+    }
+
+    /// What the machine shows now: its state, the observer's time, the
+    /// two pointers, the robot's joints, the speed override and the depth
+    /// of the call stack, read together.
+    #[must_use]
+    pub fn snapshot(&self) -> MachineSnapshot {
+        MachineSnapshot {
+            state: self.state.clone(),
+            now_us: self.now_us,
+            program_pointer: self.program_pointer(),
+            motion_pointer: self.motion_pointer(),
+            joints: self.joints_now(),
+            speed_override_pct: self.speed_override_pct(),
+            call_depth: self.stack.len(),
+        }
+    }
+
+    /// What happened up to the observer's time and was not given out
+    /// before: the signal changes ([`MachineEvent::Signal`], in the order
+    /// of the I/O trace), then the records of the execution log that are
+    /// not executed statements ([`MachineEvent::Record`], in the order of
+    /// the log), then one [`MachineEvent::State`] when the state, a
+    /// pointer or the speed override changed since the last one (the
+    /// first call always gives one).
+    ///
+    /// An event is given out once, when the observer has got to its time:
+    /// the line of a move when the robot has made the move, not when the
+    /// path was planned. What a move of the program pointer takes back was
+    /// later than the observer's time and so was never given out; nothing
+    /// given out is ever taken back. Events are counted from the first
+    /// call: a machine whose events nobody takes keeps nothing for them.
+    pub fn take_events(&mut self) -> Vec<MachineEvent> {
+        let now = seconds_at(self.now_us);
+        let now_us = self.now_us;
+        let trace = &self.core.io_trace;
+        let records = self.core.exec_log.records();
+        let signals = self
+            .given_io
+            .take(trace.len(), |i| trace.get(i).map(|e| e.t <= now));
+        let lines = self.given_log.take(records.len(), |i| {
+            let record = records.get(i)?;
+            (record.kind != LogKind::Exec).then_some(record.t_us <= now_us)
+        });
+        let mut events: Vec<MachineEvent> = signals
+            .into_iter()
+            .filter_map(|i| trace.get(i).cloned().map(MachineEvent::Signal))
+            .chain(
+                lines
+                    .into_iter()
+                    .filter_map(|i| records.get(i).cloned().map(MachineEvent::Record)),
+            )
+            .collect();
+        let snapshot = self.snapshot();
+        let shown: Shown = (
+            snapshot.state.clone(),
+            snapshot.program_pointer,
+            snapshot.motion_pointer,
+            snapshot.speed_override_pct,
+        );
+        if self.shown.as_ref() != Some(&shown) {
+            self.shown = Some(shown);
+            events.push(MachineEvent::State(snapshot));
+        }
+        events
     }
 
     /// One step of the run. The caller has checked that the interpreter's
@@ -1972,9 +3386,15 @@ impl Machine {
             self.core
                 .record_at_span(LogKind::Error, e.span, format!("error: {}", e.message));
         } else {
-            let text = format!("program ended: cycle time {:.3} s", self.core.clock);
+            // The run's own time: for the first run of a machine (and for
+            // every run nobody acts on) the clock itself, to the last bit.
+            let text = format!(
+                "program ended: cycle time {:.3} s",
+                self.core.clock - self.run_t0
+            );
             self.core.record(LogKind::End, text);
         }
+        self.end_services();
         self.state = MachineState::Ended { error };
     }
 
@@ -2003,6 +3423,7 @@ impl Machine {
             marks,
             closest: self.core.closest.clone(),
             traps: self.core.traps.clone(),
+            overrides: self.overrides.clone(),
             error: self.error().cloned(),
         }
     }
@@ -2028,6 +3449,7 @@ impl Machine {
             marks,
             closest: self.core.closest,
             traps: self.core.traps,
+            overrides: self.overrides,
             error,
         }
     }
@@ -2082,6 +3504,64 @@ impl Machine {
     pub fn motion_marks(&self) -> &[ExecMark] {
         &self.core.motion_marks
     }
+}
+
+/// The refusal of a service for a routine a program cannot start at.
+fn not_startable(refusal: NotStartable) -> ServiceError {
+    let kind = if refusal.unknown {
+        ServiceErrorKind::NotFound
+    } else {
+        ServiceErrorKind::Refused
+    };
+    ServiceError::new(kind, refusal.message)
+}
+
+/// The TCP position at virtual time `t` (s) of a sampled TCP trace:
+/// between two samples in proportion, at or outside its ends the first or
+/// the last sample. `None` for an empty trace.
+fn tcp_at(trace: &[TcpSample], t: f64) -> Option<glam::DVec3> {
+    let first = trace.first()?;
+    let last = trace.last()?;
+    if t <= first.t {
+        return Some(first.pos);
+    }
+    if t >= last.t {
+        return Some(last.pos);
+    }
+    let idx = trace.partition_point(|s| s.t <= t);
+    let b = trace.get(idx)?;
+    let a = trace.get(idx.checked_sub(1)?)?;
+    let span = b.t - a.t;
+    if span <= f64::EPSILON {
+        return Some(b.pos);
+    }
+    Some(a.pos + (b.pos - a.pos) * ((t - a.t) / span))
+}
+
+/// How close the robot came to the singularity `kind` from the time
+/// `from` (s) to the end of `trajectory`, read from the trajectory's
+/// samples (and the joints at `from`): the smallest distance and the time
+/// of its first sample. `None` for a robot the distances are not defined
+/// for, and for an empty trajectory.
+fn closest_made(
+    robot: &RobotModel,
+    trajectory: &[TrajSample],
+    kind: ik::SingularityKind,
+    from: f64,
+) -> Option<(f64, f64)> {
+    let first = TrajSample {
+        t: from,
+        joints: joints_at(trajectory, from)?,
+    };
+    let later = trajectory.iter().filter(|s| s.t > from).copied();
+    let mut best: Option<(f64, f64)> = None;
+    for sample in std::iter::once(first).chain(later) {
+        let distance = ik::singularity_distance(robot, &sample.joints)?.of(kind);
+        if best.is_none_or(|(low, _)| distance < low) {
+            best = Some((distance, sample.t));
+        }
+    }
+    best
 }
 
 /// Put the marks in the order of their start times and the I/O trace in
@@ -2156,8 +3636,8 @@ fn first_micro_at_or_after(seconds: f64) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        Machine, MachineState, NEST_ON_CALLER, WaitKind, first_micro_at_or_after, horizon_s,
-        may_run, poll_instant, polls_passed, seconds_at,
+        Machine, MachineState, NEST_ON_CALLER, StepMode, StopMode, StopReason, WaitKind,
+        first_micro_at_or_after, horizon_s, may_run, poll_instant, polls_passed, seconds_at,
     };
     use crate::exec::ExecOptions;
     use crate::io::{IoRule, IoSetup, Trigger};
@@ -2300,8 +3780,10 @@ mod tests {
     /// `Down(k - 1) + 1` above zero and `0` at zero, so each assignment
     /// runs `n + 1` functions inside one another. With `branches` 2,
     /// `Down(k)` is `Down(k - 1) + Down(k - 1) + 1` (`x` ends at
-    /// `2^n - 1`, after `2^(n + 1) - 1` calls).
-    fn returning_recursion(ns: &[f64], branches: usize) -> ModuleIr {
+    /// `2^n - 1`, after `2^(n + 1) - 1` calls). With `wait`, `Down(0)`
+    /// waits that many seconds before it returns, so the assignment takes
+    /// virtual time.
+    fn returning_recursion(ns: &[f64], branches: usize, wait: Option<f64>) -> ModuleIr {
         let span = Span::default();
         let k = || ExprIr::Load {
             place: Place {
@@ -2348,12 +3830,38 @@ mod tests {
             undo: None,
             span,
         };
+        // Each statement of main has a place of its own in the text (a
+        // step goes from one to the next).
         let main = routine(
             "main",
             RoutineKindIr::Procedure,
             Vec::new(),
-            ns.iter().map(|&n| assign(n)).collect(),
+            ns.iter()
+                .enumerate()
+                .map(|(i, &n)| Instr {
+                    span: Span::new(10 + 10 * i, 15 + 10 * i),
+                    ..assign(n)
+                })
+                .collect(),
         );
+        let mut down_body = vec![
+            instr(InstrKind::JumpIfNot {
+                cond: bin(BinOpIr::Gt, k(), lit(0.0)),
+                to: 2,
+            }),
+            instr(InstrKind::Return {
+                value: Some(bin(BinOpIr::Add, value, lit(1.0))),
+            }),
+        ];
+        if let Some(seconds) = wait {
+            down_body.push(instr(InstrKind::WaitTime {
+                seconds: lit(seconds),
+                extras: Vec::new(),
+            }));
+        }
+        down_body.push(instr(InstrKind::Return {
+            value: Some(lit(0.0)),
+        }));
         let down_fn = routine(
             "Down",
             RoutineKindIr::Function(TypeRef::Num),
@@ -2365,18 +3873,7 @@ mod tests {
                 dims: None,
                 span,
             }],
-            vec![
-                instr(InstrKind::JumpIfNot {
-                    cond: bin(BinOpIr::Gt, k(), lit(0.0)),
-                    to: 2,
-                }),
-                instr(InstrKind::Return {
-                    value: Some(bin(BinOpIr::Add, value, lit(1.0))),
-                }),
-                instr(InstrKind::Return {
-                    value: Some(lit(0.0)),
-                }),
-            ],
+            down_body,
         );
         ModuleIr {
             name: Name::new("m", "M"),
@@ -2405,7 +3902,7 @@ mod tests {
         let run_with = |ns: &[usize], branches: usize| {
             #[allow(clippy::cast_precision_loss)]
             let ns: Vec<f64> = ns.iter().map(|&n| n as f64).collect();
-            let module = returning_recursion(&ns, branches);
+            let module = returning_recursion(&ns, branches, None);
             let mut machine = Machine::new(
                 Arc::new(module),
                 Arc::new(RobotModel::irb4600_40_255()),
@@ -2472,6 +3969,105 @@ mod tests {
         // the flag are back where they were.
         let depth = Some("call depth exceeded 128 — unbounded recursion?".to_owned());
         assert_eq!(run(128, 1), (1, 0, false, -1.0, depth));
+    }
+
+    #[test]
+    fn a_stop_during_a_deep_function_nest_finds_the_instruction_done_and_no_thread() {
+        // main: x := Down(deep); x := Down(3). Down(0) waits a second, so
+        // each assignment takes one second of virtual time inside a nest
+        // of functions; the first nest is deep enough to move to a thread
+        // of its own in every build.
+        let deep = NEST_ON_CALLER + 30;
+        #[allow(clippy::cast_precision_loss)]
+        let deep_value = deep as f64;
+        let module = Arc::new(returning_recursion(&[deep_value, 3.0], 1, Some(1.0)));
+        let robot = Arc::new(RobotModel::irb4600_40_255());
+        let new = || {
+            Machine::new(
+                Arc::clone(&module),
+                Arc::clone(&robot),
+                ExecOptions::default(),
+            )
+        };
+        let x = |m: &Machine| m.core.module_data.first().cloned().flatten();
+        let mut plain = new();
+        plain.advance_to_end();
+        assert_eq!(*plain.state(), MachineState::Ended { error: None });
+        assert_eq!(plain.clock_s(), 2.0);
+        let plain_text = plain.exec_log().canonical_text(&module, None);
+
+        // A stop while the observer is inside the first assignment's
+        // second. A request is only ever looked at between two advances,
+        // and an advance returns between two steps: the instruction has
+        // run whole (the function has returned and its value is assigned),
+        // the interpreter stands at the instruction's end, and the thread
+        // the nest moved to is over.
+        let mut machine = new();
+        machine.advance_to_us(300_000);
+        machine
+            .stop(StopMode::Stop)
+            .expect("a running program stops");
+        assert_eq!(*machine.state(), MachineState::Stopped(StopReason::User));
+        assert_eq!(x(&machine), Some(Value::Num(deep_value)));
+        assert_eq!(machine.core.clock, 1.0);
+        assert_eq!(machine.now_us(), 300_000);
+        assert_eq!(machine.stack.len(), 1, "only main is on the stack");
+        assert_eq!(machine.stack[0].pc, 1, "main is at its second statement");
+        assert_eq!(
+            (
+                machine.core.nest_threads,
+                machine.core.fn_nest,
+                machine.core.on_nest_stack,
+                machine.core.nest_moved.len()
+            ),
+            (1, 0, false, 0)
+        );
+        // Stopped, nothing runs; started again, the run is the same run.
+        let instructions = machine.instructions();
+        machine.advance_to_end();
+        assert_eq!(machine.instructions(), instructions);
+        assert_eq!(machine.now_us(), 300_000);
+        machine.start(None).expect("it goes on");
+        machine.advance_to_end();
+        assert_eq!(*machine.state(), MachineState::Ended { error: None });
+        assert_eq!(machine.exec_log().canonical_text(&module, None), plain_text);
+        assert_eq!(machine.core.nest_threads, 1, "the shallow nest starts none");
+
+        // A step over the instruction is done when the observer has got
+        // to the instruction's end.
+        let mut stepped = new();
+        stepped.start(Some(StepMode::Into)).expect("a step");
+        stepped.advance_to_end();
+        assert_eq!(stepped.instructions(), 0, "before the first statement");
+        stepped.start(Some(StepMode::Into)).expect("a step");
+        stepped.advance_to_us(300_000);
+        assert_eq!(*stepped.state(), MachineState::Running);
+        assert_eq!(x(&stepped), Some(Value::Num(deep_value)));
+        stepped.advance_to_end();
+        assert_eq!(
+            *stepped.state(),
+            MachineState::Stopped(StopReason::StepDone)
+        );
+        assert_eq!(stepped.now_us(), 1_000_000);
+        assert_eq!(stepped.stack[0].pc, 1);
+
+        // A move of the program pointer inside the instruction's second:
+        // what the function did later than now leaves the log (its wait
+        // ended at 1 s), the clock is the observer's time, and the value
+        // the instruction assigned stays (module data is kept).
+        let mut moved = new();
+        moved.advance_to_us(300_000);
+        moved.stop(StopMode::Stop).expect("a running program stops");
+        let records = moved.exec_log().len();
+        moved.pp_to_main().expect("the pointer moves");
+        assert!(moved.exec_log().records().iter().all(|r| r.t_us <= 300_000));
+        assert!(moved.exec_log().len() < records);
+        assert_eq!(moved.core.clock, seconds_at(300_000));
+        assert_eq!(x(&moved), Some(Value::Num(deep_value)));
+        assert_eq!(
+            moved.log().last().map(String::as_str),
+            Some("pp moved to main (t=0.300 s, 2 record(s) after it abandoned)")
+        );
     }
 
     #[test]

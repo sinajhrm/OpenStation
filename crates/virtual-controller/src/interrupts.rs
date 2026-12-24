@@ -384,6 +384,26 @@ impl Interrupts {
         self.in_trap = 0;
         waiting
     }
+
+    /// The program pointer was moved: nothing is connected any more, the
+    /// interrupts still waiting are dropped, no trap routine runs and
+    /// interrupts are permitted again; the program connects and orders its
+    /// interrupts anew when it runs those instructions again. Returns how
+    /// many were waiting. Numbers given out before are not given out
+    /// again, so a variable that still holds one names no interrupt.
+    // ASSUMPTION: S16 (plan brief m4-services) - every move of the program
+    // pointer does this. The manual is read for a start from the beginning
+    // only: interrupts are erased automatically when "the program is
+    // restarted from the beginning" (3HAC050917-001 rev AC, IDelete
+    // p. 255) and are permitted "when starting program execution from the
+    // beginning" (IDisable p. 256), as the brief m4-signals-interrupts
+    // quotes them; a move to a routine or to the cursor is not covered
+    // (docs/decisions.md, package M4-c4).
+    pub(crate) fn reset(&mut self) -> usize {
+        let waiting = self.drop_all();
+        self.enabled = true;
+        waiting
+    }
 }
 
 #[cfg(test)]

@@ -9,6 +9,52 @@
 //! end. The report log stays what it was: it is the texts of the records
 //! that are not `Exec` records, in order.
 //!
+//! # Order and times
+//!
+//! The records are in the order the interpreter wrote them: the order of
+//! execution. A record's time is the virtual time of what it says, which is
+//! not always the time it was written at:
+//!
+//! - an `Exec` record carries the interpreter's clock when its statement
+//!   starts, and every event of an instant (a signal change, a wait's end,
+//!   a trap routine's lines, `TPWrite`) the clock of that instant;
+//! - the line of a move and its notes are written when its path is planned,
+//!   before the robot has moved, and carry the time the move ends; whatever
+//!   else the statement that planned the path writes carries the end of
+//!   the path;
+//! - a `Control` record carries the observer's time of the user's action.
+//!
+//! So the times are not sorted. They go back once for each planned path
+//! during which something happens: after the lines of its moves come the
+//! records of what happens while the robot is on it (an input, a delayed
+//! output, the statements of a trap routine), each with its own, earlier
+//! time; then the times go forward again. They also go back at a `Control`
+//! record that follows what was written ahead of the observer: the lines
+//! of moves the robot is still on, and what a function called in an
+//! expression has done already (such a function runs to its return in one
+//! step).
+//!
+//! What a reader may rely on:
+//!
+//! 1. Position is the order of execution, and a canonical line's `seq` is
+//!    the position. To read the log by time, sort it by time and keep the
+//!    order of equal times.
+//! 2. The `Exec` records never go back in time (the interpreter's clock
+//!    never does), and no record the program wrote is earlier than the
+//!    `Exec` record before it.
+//! 3. A record of the program that is later than the record of the program
+//!    after it was written ahead: it is a move's line or note, or a record
+//!    of the statement that planned the path.
+//! 4. When the program pointer is moved at a time T, every record later
+//!    than T is removed, wherever it stands (it tells of what will not
+//!    happen any more: the moves of an abandoned path), and the rest keep
+//!    their order. Positions, and so `seq`, are those of the log as it is
+//!    now. Every record written after the move is at T or later.
+//! 5. A program that is started again after its end goes on in the same
+//!    log: its `Start` record follows the `End` record of the run before,
+//!    at the first whole microsecond at or after that end, and the rules
+//!    above hold across the runs.
+//!
 //! # Canonical text
 //!
 //! [`ExecLog::canonical_text`] prints one line per record:
@@ -70,7 +116,8 @@ pub enum LogKind {
     /// approach to a singularity.
     Note,
     /// An action of the user that changes the run (a program pointer
-    /// move, a speed override change). No run writes one yet.
+    /// move, a speed override change), at the observer's time of the
+    /// action. A run nobody acts on has none.
     Control,
     /// An error: handled by an error handler, or the one that ended the
     /// run.
@@ -135,6 +182,9 @@ pub struct ExecLog {
     exec_kept: u64,
     /// How many it has left out past the cap.
     exec_dropped: u64,
+    /// Where the note stands that says the cap was reached: the one record
+    /// that is not in the report log.
+    cap_note: Option<usize>,
 }
 
 impl Default for ExecLog {
@@ -170,6 +220,7 @@ impl ExecLog {
             exec_cap,
             exec_kept: 0,
             exec_dropped: 0,
+            cap_note: None,
         }
     }
 
@@ -219,6 +270,7 @@ impl ExecLog {
         }
         self.exec_dropped += 1;
         if self.exec_dropped == 1 {
+            self.cap_note = Some(self.records.len());
             self.records.push(LogRecord {
                 t_us,
                 kind: LogKind::Note,
@@ -232,6 +284,58 @@ impl ExecLog {
                 .into_boxed_str(),
             });
         }
+    }
+
+    /// Remove every record later than `t_us`, wherever it stands, and the
+    /// lines of those records from `report_log` (the report log that goes
+    /// with this log: the texts of its records that are not `Exec` records,
+    /// in order). The records that stay keep their order. Returns how many
+    /// were removed.
+    ///
+    /// This is a filter over all records, not a cut at the first later
+    /// one: the times of a log are not sorted (see the module comment), so
+    /// records at or before `t_us` stand after later ones and stay.
+    ///
+    /// The room the removed `Exec` records took counts again towards the
+    /// cap, unless the note that says the cap was reached stays: after
+    /// that note the log keeps no `Exec` record.
+    pub(crate) fn remove_after(&mut self, t_us: u64, report_log: &mut Vec<String>) -> usize {
+        if self.records.iter().all(|r| r.t_us <= t_us) {
+            return 0;
+        }
+        let before = self.records.len();
+        let records = std::mem::take(&mut self.records);
+        let lines = std::mem::take(report_log);
+        let mut lines = lines.into_iter();
+        let cap_note = self.cap_note.take();
+        let mut removed_exec = 0_u64;
+        for (i, record) in records.into_iter().enumerate() {
+            let is_cap_note = cap_note == Some(i);
+            // The line of the report log that goes with this record.
+            let line = if record.kind == LogKind::Exec || is_cap_note {
+                None
+            } else {
+                lines.next()
+            };
+            if record.t_us > t_us {
+                if record.kind == LogKind::Exec {
+                    removed_exec += 1;
+                }
+                continue;
+            }
+            if is_cap_note {
+                self.cap_note = Some(self.records.len());
+            }
+            self.records.push(record);
+            report_log.extend(line);
+        }
+        // Lines without a record (there are none) stay at the end.
+        report_log.extend(lines);
+        if self.cap_note.is_none() {
+            self.exec_kept = self.exec_kept.saturating_sub(removed_exec);
+            self.exec_dropped = 0;
+        }
+        before - self.records.len()
     }
 
     /// The canonical lines of the log (see the module comment), one per
@@ -468,6 +572,108 @@ mod tests {
     fn a_record_takes_56_bytes() {
         // The figure the cap's documentation gives.
         assert_eq!(std::mem::size_of::<LogRecord>(), 56);
+    }
+
+    fn event(t_us: u64, kind: LogKind, text: &str) -> LogRecord {
+        LogRecord {
+            t_us,
+            kind,
+            routine: None,
+            span: Span::default(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn removing_later_records_is_a_filter_that_keeps_the_report_log_in_step() {
+        // A log whose times are not sorted: the line of a move (written
+        // ahead, at the move's end) stands before an input that came while
+        // the robot moved.
+        let mut log = ExecLog::new(10);
+        let mut report: Vec<String> = Vec::new();
+        let mut push = |log: &mut ExecLog, t_us, kind, text: &str| {
+            log.push(event(t_us, kind, text));
+            report.push(text.to_owned());
+        };
+        push(&mut log, 0, LogKind::Start, "started");
+        log.push_exec(0, None, Span::default());
+        push(&mut log, 900, LogKind::Move, "move");
+        push(&mut log, 300, LogKind::Io, "input");
+        log.push_exec(900, None, Span::default());
+        push(&mut log, 900, LogKind::Print, "print");
+        // Nothing is later than the last time: nothing changes.
+        let before = log.clone();
+        assert_eq!(log.remove_after(900, &mut report), 0);
+        assert_eq!(log, before);
+        // Later than 500: the move's line and the two records at 900, on
+        // both sides of the input, which stays.
+        assert_eq!(log.remove_after(500, &mut report), 3);
+        let left: Vec<(u64, LogKind)> = log.records().iter().map(|r| (r.t_us, r.kind)).collect();
+        assert_eq!(
+            left,
+            [(0, LogKind::Start), (0, LogKind::Exec), (300, LogKind::Io)]
+        );
+        assert_eq!(report, ["started", "input"]);
+    }
+
+    #[test]
+    fn removed_statements_count_again_towards_the_cap_unless_its_note_stays() {
+        let exec = |log: &mut ExecLog, t_us| log.push_exec(t_us, None, Span::default());
+        let kinds = |log: &ExecLog| -> Vec<(u64, LogKind)> {
+            log.records().iter().map(|r| (r.t_us, r.kind)).collect()
+        };
+        // The cap of two is reached at 30: the note stands there.
+        let mut log = ExecLog::new(2);
+        let mut report: Vec<String> = Vec::new();
+        for t_us in [10, 20, 30, 40] {
+            exec(&mut log, t_us);
+        }
+        assert_eq!(
+            kinds(&log),
+            [
+                (10, LogKind::Exec),
+                (20, LogKind::Exec),
+                (30, LogKind::Note)
+            ]
+        );
+        assert_eq!(log.exec_dropped(), 2);
+        // The note is not a line of the report log, and stays out of step
+        // with nothing.
+        log.push(event(50, LogKind::Print, "late"));
+        report.push("late".to_owned());
+        // Cut after the note: it stays, and the log keeps no statement
+        // after it.
+        let mut kept = log.clone();
+        let mut kept_report = report.clone();
+        assert_eq!(kept.remove_after(35, &mut kept_report), 1);
+        assert!(kept_report.is_empty());
+        exec(&mut kept, 60);
+        assert_eq!(
+            kinds(&kept),
+            [
+                (10, LogKind::Exec),
+                (20, LogKind::Exec),
+                (30, LogKind::Note)
+            ]
+        );
+        // Cut before the note: one statement and the note go, so there is
+        // room for one statement again, and the note is written anew when
+        // the cap is reached again.
+        assert_eq!(log.remove_after(15, &mut report), 3);
+        assert!(report.is_empty());
+        assert_eq!(log.exec_dropped(), 0);
+        for t_us in [70, 80, 90] {
+            exec(&mut log, t_us);
+        }
+        assert_eq!(
+            kinds(&log),
+            [
+                (10, LogKind::Exec),
+                (70, LogKind::Exec),
+                (80, LogKind::Note)
+            ]
+        );
+        assert_eq!(log.exec_dropped(), 2);
     }
 
     #[test]

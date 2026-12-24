@@ -37,10 +37,24 @@
 //! waits until the robot has finished the moves planned before it; what
 //! a run does never depends on how the observer's time is cut into
 //! steps. [`exec::execute`] runs a machine to the end, with the reports
-//! it gave before (golden files in `tests/golden` pin them). The services
-//! on top of it (stop and resume, steps, moving the program pointer, the
-//! motion pointer, speed override, variable watch) are not built yet: the
-//! machine today only advances.
+//! it gave before (golden files in `tests/golden` pin them).
+//!
+//! Machine services (M4-c4): a run can be stopped and started again
+//! (at once, or when its instruction is done), run step by step (into,
+//! over, out, to the next move), and its program pointer moved to main, to
+//! a routine or to a cursor position, which takes back everything planned
+//! or done later than the observer's time, runs the UNDO handlers of the
+//! aborted routines and disconnects the interrupts; the speed override can
+//! be changed while it runs; the program pointer, the motion pointer and
+//! the robot's joints can be read at the observer's time
+//! ([`machine::Machine::start`] and its neighbours). A program that has
+//! ended cleanly is started again from its entry routine, on the data as
+//! it is. What the machine shows is read in one piece
+//! ([`machine::Machine::snapshot`]), and what happens is given out as
+//! events when the observer has got to it
+//! ([`machine::Machine::take_events`]). What changes a run is a `Control`
+//! record of the execution log; a stop is not. Not built yet: variable
+//! watch, running a program in cycles, and a signal set by hand.
 //!
 //! Execution log (M4-c3): every run also writes an [`execlog::ExecLog`]
 //! ([`exec::RunReport::exec_log`]): one record per executed statement and

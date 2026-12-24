@@ -1160,6 +1160,17 @@ pub(crate) fn raise_in_trap(errno: Option<f64>, trap: &str) -> String {
 pub(crate) const MOVE_IN_TRAP_WHILE_MOVING: &str = "a move inside a TRAP while the robot is still \
      on its path is not supported (StorePath/RestoPath)";
 
+/// A move instruction in an UNDO handler (it runs because the program
+/// pointer is being moved, and the robot stands).
+pub(crate) const MOVE_IN_UNDO: &str = "a move inside an UNDO handler is not run: the handler runs \
+     while the program pointer is moved, and the robot stands";
+
+/// The log line of an UNDO handler of routine `name` that failed with
+/// `problem`.
+pub(crate) fn undo_handler_failed(name: &str, problem: &str) -> String {
+    format!("error in the UNDO handler of {name}: {problem}")
+}
+
 /// The note for `IDelete` of an interrupt that is not connected.
 // ASSUMPTION: A-M4-U17 - no error is listed for IDelete of an interrupt
 // that is not connected (Instr p. 255); OpenStation does nothing and says

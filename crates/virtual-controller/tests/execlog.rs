@@ -337,8 +337,11 @@ fn report_log_is_the_non_exec_records_in_order() {
             let report = execute(&program.module, &robot, &program.opts);
             assert!(!report.log.is_empty(), "{}", program.name);
             assert_eq!(event_texts(&report), report.log, "{}", program.name);
-            // Every program here runs statements, and a record's time
-            // never goes back.
+            // Every program here runs statements. In these programs
+            // nothing happens while the robot is on a path, so no record's
+            // time goes back (where something does, the times go back
+            // after the lines of that path's moves: the module comment of
+            // `execlog.rs` has the rule).
             assert!(exec_count(&report) > 0, "{}", program.name);
             let times: Vec<u64> = report.exec_log.records().iter().map(|r| r.t_us).collect();
             assert!(times.is_sorted(), "{}: times go back", program.name);

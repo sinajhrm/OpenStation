@@ -616,6 +616,39 @@ struct WhenRule {
 /// scripted inputs.
 pub(crate) const MAX_EVENTS_AT_ONE_INSTANT: u32 = 10_000;
 
+/// One change the run made ahead of its observer, with what is needed to
+/// take it back ([`IoState::rollback_to`]).
+#[derive(Clone, Debug)]
+enum Ahead {
+    /// Signal `id` as it was before a change.
+    Signal {
+        id: SigId,
+        value: f64,
+        last_source: Option<IoSource>,
+        pending_delay: u64,
+        pending_pulse: u64,
+        pending_answer: u64,
+    },
+    /// The rule at this place of the `When` rules counted one occurrence.
+    Counted { rule: usize },
+    /// The event with this sequence number joined the queue.
+    Scheduled { seq: u64 },
+    /// This event left the queue to be applied.
+    Applied(Event),
+}
+
+/// What moving the program pointer does to the simulated I/O
+/// ([`IoState::rollback_to`]).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct IoRollback {
+    /// How many changes made later than the cut were taken back.
+    pub(crate) undone: usize,
+    /// The pulses that were running at the cut: signal, the value each
+    /// ends with, and its name as the program wrote it. The caller sets
+    /// and logs them.
+    pub(crate) pulses: Vec<(SigId, f64, String)>,
+}
+
 /// The simulated I/O while a program runs: the signals, the rules and the
 /// queue of events.
 #[derive(Debug, Default)]
@@ -636,6 +669,18 @@ pub(crate) struct IoState {
     /// The instant of the last event applied, and how many were applied
     /// at it.
     instant: Option<(f64, u32)>,
+    /// The interpreter's clock (s), kept in step with it by the time step
+    /// (`machine.rs`): the time of every change made here.
+    pub(crate) now: f64,
+    /// How far the run's observer has been sent (s); `None` when nobody
+    /// observes the run. What changes later than this is kept in `ahead`.
+    pub(crate) observed_to: Option<f64>,
+    /// The changes made later than `observed_to`, in order, each with its
+    /// time. A run can only be ahead of its observer inside a function
+    /// called in an expression, which runs to its return in one step, so
+    /// this list is empty nearly always; a run nobody observes keeps
+    /// none.
+    ahead: Vec<(f64, Ahead)>,
 }
 
 impl IoState {
@@ -743,9 +788,35 @@ impl IoState {
         self.sigs.get(id)
     }
 
-    /// A signal by id, to change.
+    /// A signal by id, to change. (Ahead of the observer, the signal is
+    /// remembered as it was first.)
     pub(crate) fn sig_mut(&mut self, id: SigId) -> Option<&mut Sig> {
+        if self.is_ahead() {
+            self.remember_signal(id);
+        }
         self.sigs.get_mut(id)
+    }
+
+    /// Whether the run is ahead of its observer now: what changes is kept
+    /// so that it can be taken back ([`rollback_to`](Self::rollback_to)).
+    #[inline]
+    fn is_ahead(&self) -> bool {
+        self.observed_to.is_some_and(|seen| self.now > seen)
+    }
+
+    /// Keep signal `id` as it is, before a change ahead of the observer.
+    fn remember_signal(&mut self, id: SigId) {
+        if let Some(sig) = self.sigs.get(id) {
+            let before = Ahead::Signal {
+                id,
+                value: sig.value,
+                last_source: sig.last_source,
+                pending_delay: sig.pending_delay,
+                pending_pulse: sig.pending_pulse,
+                pending_answer: sig.pending_answer,
+            };
+            self.ahead.push((self.now, before));
+        }
     }
 
     /// The value of a signal now (0 for an id the run does not have).
@@ -763,6 +834,10 @@ impl IoState {
     /// Queue an event at virtual time `t`.
     pub(crate) fn schedule(&mut self, t: f64, kind: EventKind) {
         self.seq += 1;
+        if self.is_ahead() {
+            self.ahead
+                .push((self.now, Ahead::Scheduled { seq: self.seq }));
+        }
         self.heap.push(Reverse(Event {
             t,
             seq: self.seq,
@@ -783,7 +858,11 @@ impl IoState {
     /// The next event due at `clock`, out of the queue.
     pub(crate) fn pop_due(&mut self, clock: f64) -> Option<Event> {
         if self.has_due(clock) {
-            self.heap.pop().map(|Reverse(e)| e)
+            let event = self.heap.pop().map(|Reverse(e)| e)?;
+            if self.is_ahead() {
+                self.ahead.push((self.now, Ahead::Applied(event.clone())));
+            }
+            Some(event)
         } else {
             None
         }
@@ -823,6 +902,9 @@ impl IoState {
 
     /// Set a signal's value. Returns whether the value changed.
     pub(crate) fn set(&mut self, id: SigId, value: f64, source: IoSource) -> bool {
+        if self.is_ahead() {
+            self.remember_signal(id);
+        }
         let Some(sig) = self.sigs.get_mut(id) else {
             return false;
         };
@@ -836,14 +918,122 @@ impl IoState {
     /// for it, and return the scripted inputs to queue, as (delay, signal,
     /// value, rule number), in rule order.
     pub(crate) fn rules_for(&mut self, id: SigId, value: f64) -> Vec<(f64, SigId, f64, u32)> {
+        let ahead = self.is_ahead();
         let mut out = Vec::new();
-        for rule in &mut self.when {
+        for (at, rule) in self.when.iter_mut().enumerate() {
             if rule.watch == id && rule.becomes == value {
                 rule.count = rule.count.saturating_add(1);
+                if ahead {
+                    self.ahead.push((self.now, Ahead::Counted { rule: at }));
+                }
                 if rule.occurrence.answers(rule.count) {
                     out.push((rule.after_s, rule.target, rule.value, rule.id));
                 }
             }
+        }
+        out
+    }
+
+    /// The observer has reached `t`: what the run did up to then can no
+    /// longer be taken back, and is forgotten.
+    pub(crate) fn forget_up_to(&mut self, t: f64) {
+        if !self.ahead.is_empty() {
+            self.ahead.retain(|(at, _)| *at > t);
+        }
+    }
+
+    /// The program pointer is moved at time `cut`: the simulated I/O goes
+    /// back to what it was then, and what the abandoned program had
+    /// ordered for later is cancelled.
+    ///
+    /// First every change made later than `cut` is taken back, the last
+    /// one first: signal values (with where they came from and what was
+    /// pending on them), the occurrence counts of the scripted inputs, the
+    /// events queued since (they leave the queue) and the events applied
+    /// since (they are queued again). A scripted input with a time of its
+    /// own that was applied after the cut is thereby still to come.
+    ///
+    /// Then, of what is queued: output changes the program delayed and
+    /// automatic answers to its waits are dropped, the timers of its
+    /// interrupts are dropped, and a pulse that is running ends now (it
+    /// is returned for the caller to set and log). Scripted inputs stay
+    /// queued, those with a time of their own and those that answer a
+    /// change made at or before the cut: they belong to the cell, not to
+    /// the program.
+    // ASSUMPTION: S15 (plan brief m4-services) - what a controller does to
+    // delayed outputs, running pulses and the cell's pending reactions
+    // when the program pointer is moved is not stated in the manuals read
+    // (docs/decisions.md, package M4-c4).
+    pub(crate) fn rollback_to(&mut self, cut: f64) -> IoRollback {
+        let mut out = IoRollback::default();
+        while self.ahead.last().is_some_and(|(at, _)| *at > cut) {
+            let Some((_, change)) = self.ahead.pop() else {
+                break;
+            };
+            match change {
+                Ahead::Signal {
+                    id,
+                    value,
+                    last_source,
+                    pending_delay,
+                    pending_pulse,
+                    pending_answer,
+                } => {
+                    if let Some(sig) = self.sigs.get_mut(id) {
+                        sig.value = value;
+                        sig.last_source = last_source;
+                        sig.pending_delay = pending_delay;
+                        sig.pending_pulse = pending_pulse;
+                        sig.pending_answer = pending_answer;
+                        out.undone += 1;
+                    }
+                }
+                Ahead::Counted { rule } => {
+                    if let Some(rule) = self.when.get_mut(rule) {
+                        rule.count = rule.count.saturating_sub(1);
+                    }
+                }
+                Ahead::Scheduled { seq } => {
+                    let mut events = std::mem::take(&mut self.heap).into_vec();
+                    events.retain(|Reverse(e)| e.seq != seq);
+                    self.heap = BinaryHeap::from(events);
+                }
+                Ahead::Applied(event) => self.heap.push(Reverse(event)),
+            }
+        }
+        self.instant = None;
+        // What the abandoned program ordered for later.
+        let mut kept = Vec::with_capacity(self.heap.len());
+        let mut queued = std::mem::take(&mut self.heap).into_sorted_vec();
+        // `into_sorted_vec` of reversed events is latest first.
+        queued.reverse();
+        for Reverse(event) in queued {
+            match &event.kind {
+                EventKind::Input { .. } => kept.push(Reverse(event)),
+                EventKind::PulseEnd {
+                    sig,
+                    value,
+                    token,
+                    name,
+                } => {
+                    if self
+                        .sigs
+                        .get(*sig)
+                        .is_some_and(|s| s.pending_pulse == *token)
+                    {
+                        out.pulses.push((*sig, *value, name.clone()));
+                    }
+                }
+                EventKind::DelayedSet { .. }
+                | EventKind::Answer { .. }
+                | EventKind::Timer { .. } => {}
+            }
+        }
+        self.heap = BinaryHeap::from(kept);
+        for sig in &mut self.sigs {
+            sig.pending_delay = 0;
+            sig.pending_pulse = 0;
+            sig.pending_answer = 0;
         }
         out
     }
@@ -1205,6 +1395,187 @@ mod tests {
             }
         }
         assert_eq!(order, [(1.0, 2.0), (1.0, 4.0), (2.0, 1.0), (2.0, 3.0)]);
+    }
+
+    /// An I/O state with the signals `doTorch`, `diArc` and `diGo`, an
+    /// input `diGo := 1` at 1.5 s and the answer `diArc := 1` 0.2 s after
+    /// `doTorch` becomes 1.
+    fn observed_io() -> (IoState, SigId, SigId, SigId) {
+        let s = setup(
+            vec![
+                SignalDef::new("doTorch", SignalKind::Do),
+                di("diArc"),
+                di("diGo"),
+            ],
+            vec![
+                rule(1, Trigger::At { t: 1.5 }, "diGo", 1.0),
+                rule(
+                    2,
+                    Trigger::When {
+                        signal: "doTorch".to_owned(),
+                        becomes: 1.0,
+                        after_s: 0.2,
+                        occurrence: Occurrence::Every,
+                    },
+                    "diArc",
+                    1.0,
+                ),
+            ],
+        );
+        let io = IoState::new(&s, &BTreeMap::new());
+        let id = |name: &str| io.lookup(name).expect("a listed signal");
+        let ids = (id("dotorch"), id("diarc"), id("digo"));
+        (io, ids.0, ids.1, ids.2)
+    }
+
+    /// The queue's events as (time, signal), in order.
+    fn queued(io: &IoState) -> Vec<(f64, SigId)> {
+        let mut events: Vec<&Event> = io.heap.iter().map(|Reverse(e)| e).collect();
+        events.sort();
+        events
+            .iter()
+            .map(|e| match &e.kind {
+                EventKind::Input { sig, .. }
+                | EventKind::Answer { sig, .. }
+                | EventKind::DelayedSet { sig, .. }
+                | EventKind::PulseEnd { sig, .. } => (e.t, *sig),
+                EventKind::Timer { .. } => (e.t, usize::MAX),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rollback_takes_back_what_was_done_ahead_of_the_observer() {
+        let (mut io, torch, arc, go) = observed_io();
+        // The observer is at 1 s. What the run does up to there is not
+        // kept: it cannot be taken back.
+        io.observed_to = Some(1.0);
+        io.now = 0.5;
+        assert!(io.set(torch, 1.0, IoSource::Program));
+        for (after, target, value, id) in io.rules_for(torch, 1.0) {
+            io.schedule(
+                0.5 + after,
+                EventKind::Input {
+                    sig: target,
+                    value,
+                    rule: id,
+                },
+            );
+        }
+        assert_eq!(queued(&io), [(0.7, arc), (1.5, go)]);
+        io.now = 0.7;
+        let answer = io.pop_due(0.7).expect("the answer is due");
+        assert!(matches!(answer.kind, EventKind::Input { sig, .. } if sig == arc));
+        assert!(io.set(arc, 1.0, IoSource::Rule(2)));
+        assert!(io.ahead.is_empty());
+
+        // Ahead of the observer, at 2 s: the input at 1.5 s is applied, the
+        // torch goes off and on again (the rule counts once more and its
+        // answer is queued), and a pulse end is ordered.
+        io.now = 2.0;
+        let input = io.pop_due(2.0).expect("the input is due");
+        assert_eq!(input.t, 1.5);
+        assert!(io.set(go, 1.0, IoSource::Rule(1)));
+        assert!(io.set(torch, 0.0, IoSource::Program));
+        assert!(io.set(torch, 1.0, IoSource::Program));
+        for (after, target, value, id) in io.rules_for(torch, 1.0) {
+            io.schedule(
+                2.0 + after,
+                EventKind::Input {
+                    sig: target,
+                    value,
+                    rule: id,
+                },
+            );
+        }
+        let token = io.token();
+        io.sig_mut(arc).expect("a signal").pending_pulse = token;
+        assert_eq!(io.when[0].count, 2);
+        assert_eq!(queued(&io), [(2.2, arc)]);
+
+        // The pointer is moved at 1 s: everything done at 2 s is undone.
+        let back = io.rollback_to(1.0);
+        assert_eq!(back.undone, 4, "three values and one pending token");
+        assert!(back.pulses.is_empty());
+        assert_eq!(
+            (io.value(torch), io.value(arc), io.value(go)),
+            (1.0, 1.0, 0.0)
+        );
+        assert_eq!(io.sig(go).and_then(|s| s.last_source), None);
+        assert_eq!(io.sig(arc).map(|s| s.pending_pulse), Some(0));
+        assert_eq!(io.when[0].count, 1);
+        // The input with a time of its own is to come again; the answer
+        // queued after the cut is gone.
+        assert_eq!(queued(&io), [(1.5, go)]);
+        assert!(io.ahead.is_empty());
+    }
+
+    #[test]
+    fn a_rollback_cancels_what_the_program_ordered_for_later() {
+        let (mut io, torch, arc, go) = observed_io();
+        io.observed_to = Some(5.0);
+        io.now = 1.0;
+        // A delayed output, a pulse that runs, an automatic answer, a
+        // pulse end that a later write made stale, and an interrupt timer.
+        let delay = io.token();
+        io.sig_mut(torch).expect("a signal").pending_delay = delay;
+        io.schedule(
+            4.0,
+            EventKind::DelayedSet {
+                sig: torch,
+                value: 1.0,
+                token: delay,
+                name: "doTorch".to_owned(),
+            },
+        );
+        let pulse = io.token();
+        io.sig_mut(arc).expect("a signal").pending_pulse = pulse;
+        io.schedule(
+            3.0,
+            EventKind::PulseEnd {
+                sig: arc,
+                value: 0.0,
+                token: pulse,
+                name: "diArc".to_owned(),
+            },
+        );
+        io.schedule(
+            3.5,
+            EventKind::PulseEnd {
+                sig: torch,
+                value: 0.0,
+                token: pulse + 100,
+                name: "doTorch".to_owned(),
+            },
+        );
+        let answer = io.token();
+        io.sig_mut(go).expect("a signal").pending_answer = answer;
+        io.schedule(
+            2.0,
+            EventKind::Answer {
+                sig: go,
+                value: 1.0,
+                token: answer,
+                name: "diGo".to_owned(),
+            },
+        );
+        io.schedule(2.5, EventKind::Timer { id: 1, token: 1 });
+        assert_eq!(io.pending_outputs(), 2);
+
+        let back = io.rollback_to(1.0);
+        // Nothing was ahead of the observer; the running pulse ends now.
+        assert_eq!(back.undone, 0);
+        assert_eq!(back.pulses, [(arc, 0.0, "diArc".to_owned())]);
+        // Only the cell's input stays queued.
+        assert_eq!(queued(&io), [(1.5, go)]);
+        assert_eq!(io.pending_outputs(), 0);
+        for id in [torch, arc, go] {
+            let sig = io.sig(id).expect("a signal");
+            assert_eq!(
+                (sig.pending_delay, sig.pending_pulse, sig.pending_answer),
+                (0, 0, 0)
+            );
+        }
     }
 
     #[test]
