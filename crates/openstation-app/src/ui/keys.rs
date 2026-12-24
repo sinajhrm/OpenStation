@@ -13,6 +13,7 @@
 
 use super::shell::{Command, command_label, fill};
 use super::{OpenStationApp, Tool};
+use crate::api::Call;
 use crate::i18n::{EditText as E, WorkText as W, te, tw};
 use crate::settings::{Accent, SCALE_RANGE, Settings, Theme};
 use eframe::egui;
@@ -689,6 +690,8 @@ impl OpenStationApp {
             self.status = fill(tw(W::SettingsNotSaved), &[&e]);
         }
         apply(ctx, &self.settings);
+        // The network guard follows every change of the switches.
+        netguard::set_policy(self.settings.net_policy());
     }
 
     /// View ▸ Theme: the next theme.
@@ -747,7 +750,7 @@ impl OpenStationApp {
         if self.show_preferences {
             let mut open = true;
             let mut keys = false;
-            let mut api_toggle: Option<bool> = None;
+            let mut api_calls: Vec<Call> = Vec::new();
             egui::Window::new(tw(W::PreferencesTitle))
                 .open(&mut open)
                 .collapsible(false)
@@ -830,7 +833,9 @@ impl OpenStationApp {
                             ui.separator();
                             self.measure_prefs(ui);
                             ui.separator();
-                            // Other programs on this computer may drive the window.
+                            // Other programs on this computer may drive the
+                            // window: through the engine (`api.serve`), which
+                            // the network guard follows.
                             ui.strong(tw(W::ApiPrefLabel));
                             let mut on = self.settings.api_server();
                             if ui
@@ -838,8 +843,7 @@ impl OpenStationApp {
                                 .on_hover_text(tw(W::ApiPrefTip))
                                 .changed()
                             {
-                                self.change_settings(ctx, |s| s.set_api_server(on));
-                                api_toggle = Some(on);
+                                api_calls.push(Call::new("api.serve").with("on", on));
                             }
                             ui.horizontal(|ui| {
                                 ui.label(tw(W::ApiPrefPort));
@@ -850,8 +854,7 @@ impl OpenStationApp {
                                     && let Ok(p) = u16::try_from(port)
                                     && p != self.settings.api_port()
                                 {
-                                    self.change_settings(ctx, |s| s.set_api_port(p));
-                                    api_toggle = Some(self.settings.api_server());
+                                    api_calls.push(Call::new("api.serve").with("port", p));
                                 }
                             });
                             match (&self.api, &self.api_error) {
@@ -896,14 +899,10 @@ impl OpenStationApp {
                         });
                 });
             self.show_preferences = open;
-            match api_toggle {
-                Some(true) => self.start_api(),
-                Some(false) if !self.settings.mcp_server() => {
-                    self.api = None;
-                    self.api_error = None;
-                    self.status = tw(W::ApiStopped).to_owned();
-                }
-                _ => {}
+            if !api_calls.is_empty() {
+                // The window starts or stops the listener after each
+                // (`restart_api`).
+                self.run_calls(api_calls);
             }
             if keys {
                 self.show_shortcuts = true;

@@ -1,0 +1,16 @@
+[package]
+name = "netguard"
+description = "The one place that decides whether OpenStation may open a connection, a listener or a network tool, and the record of every attempt (decision D6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# A workspace-internal building block, never published on its own.
+publish = false
+
+# Standard library only, on purpose (decision D6): every crate that may touch
+# the network depends on this one, so it may depend on nothing.
+[dependencies]
+
+[lints]
+workspace = true

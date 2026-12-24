@@ -282,6 +282,11 @@ pub struct Settings {
     api_port: u16,
     /// AI applications on this computer may connect over MCP (M8).
     mcp_server: bool,
+    /// "Use the assistant": the network is used for the assistant (its
+    /// providers, sign-ins, credential commands) only while this is on.
+    /// Off by default; see [`Settings::load`] for users who already had
+    /// providers set up.
+    ai_enabled: bool,
     /// What AI clients may do without asking.
     ai_mode: PermissionMode,
     /// The assistant's providers, default and budget (`ai.json` beside
@@ -311,6 +316,7 @@ impl Default for Settings {
             api_server: false,
             api_port: crate::server::DEFAULT_PORT,
             mcp_server: false,
+            ai_enabled: false,
             ai_mode: PermissionMode::Ask,
             ai: crate::assistant::AiSettings::in_memory(),
             strokes: crate::look::Strokes::default(),
@@ -345,21 +351,48 @@ impl Settings {
 
     /// The settings stored at `store` (defaults where the file is missing,
     /// unreadable or says nothing); later changes are saved there.
+    ///
+    /// A file without an `ai_enabled` line, beside an `ai.json` with at
+    /// least one provider, loads with the assistant on: whoever set up a
+    /// provider before the switch existed keeps using it (decision D6).
+    /// Without a provider it loads off. Either way the decision is written
+    /// into the file at once (when the file could be read, or is not there
+    /// yet), so a provider added later while the switch is off does not
+    /// turn it on at the next start.
     #[must_use]
     pub fn load(store: PathBuf) -> Self {
-        let mut out = std::fs::read_to_string(&store)
-            .map(|text| Self::parse(&text))
+        let read = std::fs::read_to_string(&store);
+        let writable = match &read {
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        let (mut out, ai_line) = read
+            .map(|text| Self::parse_lines(&text))
             .unwrap_or_default();
         out.ai =
             crate::assistant::AiSettings::load(store.parent().map(std::path::Path::to_path_buf));
         out.store = Some(store);
+        if !ai_line {
+            out.ai_enabled = !out.ai.providers.is_empty();
+            if writable {
+                // A failed write leaves the settings in memory; the next
+                // start decides again.
+                let _ = out.save();
+            }
+        }
         out
     }
 
     /// Read `name = value` lines; anything else is skipped.
     #[must_use]
     pub fn parse(text: &str) -> Self {
+        Self::parse_lines(text).0
+    }
+
+    /// [`Settings::parse`], and whether the text has an `ai_enabled` line.
+    fn parse_lines(text: &str) -> (Self, bool) {
         let mut out = Self::default();
+        let mut ai_line = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -397,6 +430,10 @@ impl Settings {
                 }
                 "api_server" => out.api_server = value == "on",
                 "mcp_server" => out.mcp_server = value == "on",
+                "ai_enabled" => {
+                    ai_line = true;
+                    out.ai_enabled = value == "on";
+                }
                 "ai_mode" => {
                     if let Some(m) = PermissionMode::from_id(value) {
                         out.ai_mode = m;
@@ -436,7 +473,7 @@ impl Settings {
                 }
             }
         }
-        out
+        (out, ai_line)
     }
 
     /// The file's text for these settings.
@@ -461,6 +498,8 @@ impl Settings {
         text.push_str(&format!("api_port = {}\n", self.api_port));
         let mcp = if self.mcp_server { "on" } else { "off" };
         text.push_str(&format!("mcp_server = {mcp}\n"));
+        let assistant = if self.ai_enabled { "on" } else { "off" };
+        text.push_str(&format!("ai_enabled = {assistant}\n"));
         text.push_str(&format!("ai_mode = {}\n", self.ai_mode.id()));
         text.push_str(&self.strokes.to_lines());
         text.push_str(&self.measure_units.to_lines());
@@ -589,6 +628,36 @@ impl Settings {
     pub fn set_mcp_server(&mut self, on: bool) -> Result<(), String> {
         self.mcp_server = on;
         self.save()
+    }
+
+    /// "Use the assistant": whether the assistant may use the network.
+    #[must_use]
+    pub fn ai_enabled(&self) -> bool {
+        self.ai_enabled
+    }
+
+    /// Switch the assistant on or off. The caller passes
+    /// [`Settings::net_policy`] to the network guard afterwards
+    /// (`netguard::set_policy`).
+    ///
+    /// # Errors
+    /// As [`Settings::set_theme`].
+    pub fn set_ai_enabled(&mut self, on: bool) -> Result<(), String> {
+        self.ai_enabled = on;
+        self.save()
+    }
+
+    /// The network guard's switches as these settings set them: the one
+    /// mapping every entry point uses (the window, `--script`/`--exec`,
+    /// `--serve`, `--mcp`).
+    #[must_use]
+    pub fn net_policy(&self) -> netguard::Policy {
+        netguard::Policy {
+            assistant: self.ai_enabled,
+            mcp: self.mcp_server,
+            local_api: self.api_server,
+            ..netguard::Policy::default()
+        }
     }
 
     /// What AI clients may do without asking.
@@ -862,6 +931,109 @@ mod tests {
         memory.set_theme(Theme::Light).unwrap();
         assert_eq!(memory.theme(), Theme::Light);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_enable_round_trips_in_settings() {
+        let dir = scratch("assistant");
+        let store = dir.join("settings.txt");
+        let mut s = Settings::load(store.clone());
+        assert!(!s.ai_enabled(), "off by default");
+        assert!(s.to_text().lines().any(|l| l == "ai_enabled = off"));
+        s.set_ai_enabled(true).unwrap();
+        let text = std::fs::read_to_string(&store).unwrap();
+        assert!(text.lines().any(|l| l == "ai_enabled = on"), "{text}");
+        assert!(Settings::load(store.clone()).ai_enabled());
+        s.set_ai_enabled(false).unwrap();
+        assert!(!Settings::load(store.clone()).ai_enabled());
+        // Only "on" is on.
+        assert!(Settings::parse("ai_enabled = on").ai_enabled());
+        assert!(!Settings::parse("ai_enabled = sometimes").ai_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_with_providers_and_no_ai_line_load_as_on() {
+        let dir = scratch("migrate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("settings.txt");
+        let old = "theme = light\napi_server = off\n";
+        let lines = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        // A settings file written before the switch existed, beside a
+        // provider set up then (ai.json; keys in memory): on, and the
+        // decision is written into the file at once.
+        std::fs::write(&store, old).unwrap();
+        let mut ai = crate::assistant::AiSettings::with_store(
+            Some(dir.clone()),
+            std::sync::Arc::new(ai_core::secrets::MemoryStore::default()),
+        );
+        ai.providers
+            .push(ai_core::providers::presets().remove(0).provider);
+        ai.save().unwrap();
+        let s = Settings::load(store.clone());
+        assert!(s.ai_enabled());
+        assert_eq!(s.theme(), Theme::Light, "the rest of the file is kept");
+        let text = lines(&store);
+        assert!(text.lines().any(|l| l == "ai_enabled = on"), "{text}");
+        // Once the line is there, it decides, providers or not.
+        std::fs::write(&store, "theme = light\nai_enabled = off\n").unwrap();
+        assert!(!Settings::load(store.clone()).ai_enabled());
+
+        // Without a provider: off, written at once, so a provider added
+        // later (with the switch still off) does not turn it on.
+        let fresh = scratch("migrate-fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        let store = fresh.join("settings.txt");
+        std::fs::write(&store, old).unwrap();
+        assert!(!Settings::load(store.clone()).ai_enabled());
+        let text = lines(&store);
+        assert!(text.lines().any(|l| l == "ai_enabled = off"), "{text}");
+        let mut later = crate::assistant::AiSettings::with_store(
+            Some(fresh.clone()),
+            std::sync::Arc::new(ai_core::secrets::MemoryStore::default()),
+        );
+        later.providers.clone_from(&ai.providers);
+        later.save().unwrap();
+        assert!(!Settings::load(store).ai_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fresh);
+    }
+
+    #[test]
+    fn net_policy_maps_every_switch() {
+        let mut s = Settings::in_memory();
+        assert_eq!(s.net_policy(), netguard::Policy::default());
+        s.set_ai_enabled(true).unwrap();
+        assert_eq!(
+            s.net_policy(),
+            netguard::Policy {
+                assistant: true,
+                ..netguard::Policy::default()
+            }
+        );
+        s.set_api_server(true).unwrap();
+        s.set_mcp_server(true).unwrap();
+        // The settings never stand for `--mcp` (a process, not a switch)
+        // or the Developer switch (not built yet).
+        assert_eq!(
+            s.net_policy(),
+            netguard::Policy {
+                assistant: true,
+                mcp: true,
+                local_api: true,
+                mcp_process: false,
+                extensions: false,
+            }
+        );
+        s.set_ai_enabled(false).unwrap();
+        s.set_mcp_server(false).unwrap();
+        assert_eq!(
+            s.net_policy(),
+            netguard::Policy {
+                local_api: true,
+                ..netguard::Policy::default()
+            }
+        );
     }
 
     #[test]

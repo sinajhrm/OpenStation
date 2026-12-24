@@ -305,8 +305,14 @@ impl MockAuth {
     /// # Errors
     /// No port could be opened.
     pub fn start(config: MockConfig) -> Result<Self, String> {
-        // netguard: Mock (Reach::Listen { port: 0 }; allowed only while the
-        // policy's mock flag is set).
+        // The mock stands in for a sign-in server, so it is a sign-in for
+        // the network guard: allowed only while the assistant is on (tests
+        // switch it on with `netguard::allow`).
+        netguard::check(
+            netguard::Purpose::SignIn,
+            netguard::Reach::Listen { port: 0 },
+        )
+        .map_err(|d| d.to_string())?;
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|e| format!("the mock sign-in server could not open a port ({e})"))?;
         let addr = listener
@@ -1135,15 +1141,16 @@ fn exchange(
 pub struct PlainHttp;
 
 impl Transport for PlainHttp {
-    // netguard: <request purpose> (Reach::Connect { host, port } of
-    // `req.url`; the network guard checks the purpose `req` carries here,
-    // before the connection, as the real transports do).
+    /// The network guard is asked about the purpose `req` carries before
+    /// the connection, as the real transports do.
     fn send(
         &self,
         req: &crate::http::HttpRequest,
         sink: &mut dyn FnMut(&[u8]) -> bool,
         cancel: &AtomicBool,
     ) -> Result<HttpHead, HttpError> {
+        let url = Url::parse(&req.url)?;
+        netguard::check(req.purpose, crate::http::reach(&url))?;
         exchange(&req.method, &req.url, &req.headers, &req.body, sink, cancel)
     }
 }
@@ -1344,6 +1351,7 @@ mod tests {
 
     #[test]
     fn the_mock_serves_its_settings_and_counts_requests() {
+        crate::assistant_on();
         let mock = MockAuth::start(MockConfig {
             issuer_path: "/realm".to_owned(),
             ..MockConfig::default()

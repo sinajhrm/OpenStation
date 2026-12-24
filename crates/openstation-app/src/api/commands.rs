@@ -1665,7 +1665,45 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::aicmds::mcp_setup,
     },
+    // ---- The network (M8-3c1): the local API's switch (never offered to
+    // AI clients: one must never open a listener) and what the network
+    // guard saw (offered: it reads only).
+    Spec {
+        name: "api.serve",
+        summary: "Let programs on this computer control OpenStation through the local API (or not), on a port",
+        params: &[
+            opt(
+                "on",
+                Kind::Bool,
+                "true serves (default), false stops; a port alone keeps it as it is",
+            ),
+            opt("port", Kind::Integer, "the port, 1024 to 65535"),
+        ],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::netcmds::api_serve,
+    },
+    Spec {
+        name: "net.report",
+        summary: "Every connection, listener and program start OpenStation tried in this session, allowed or refused",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::netcmds::net_report,
+    },
     // ---- The assistant (M8 stage 2; never offered to AI clients)
+    Spec {
+        name: "ai.enable",
+        summary: "Use the assistant (or not): it reaches its AI providers over the network only while on",
+        params: &[opt(
+            "on",
+            Kind::Bool,
+            "true switches it on (default), false off",
+        )],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::netcmds::ai_enable,
+    },
     Spec {
         name: "ai.provider.add",
         summary: "Set up an AI provider: a preset (ai.provider.list shows them) or kind/url/model",

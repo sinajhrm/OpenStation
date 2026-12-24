@@ -57,3 +57,12 @@ pub use chat::{
 };
 pub use client::{Client, TurnError};
 pub use providers::{Auth, AwsSource, KeyPlace, Kind, Preset, Provider};
+
+/// For the tests of this crate that reach a site the network guard checks
+/// (a listener on this computer, a credential command, the mock sign-in
+/// server): "Use the assistant" on for the rest of the test process. The
+/// refusals are tested in `tests/net_denied.rs`, a process of its own.
+#[cfg(test)]
+pub(crate) fn assistant_on() {
+    netguard::allow(|p| p.assistant = true);
+}

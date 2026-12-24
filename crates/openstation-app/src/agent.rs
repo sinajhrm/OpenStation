@@ -64,10 +64,11 @@ pub fn tool_name(command: &str) -> String {
 }
 
 /// Commands no AI client may run: they decide what AI clients may do
-/// (`mcp.*`) or what the assistant costs and where it goes (`ai.*`).
+/// (`mcp.*`), what the assistant costs and where it goes (`ai.*`), or
+/// open a listener for other programs (`api.*`).
 // Still a rule on the name; a candidate for a flag the command declares.
 fn hidden(command: &str) -> bool {
-    command.starts_with("mcp.") || command.starts_with("ai.")
+    command.starts_with("mcp.") || command.starts_with("ai.") || command.starts_with("api.")
 }
 
 /// A command that reads or writes files or replaces the station

@@ -72,6 +72,7 @@ fn parse_request(text: &str) -> HttpRequest {
         url: format!("https://{host}{path}"),
         headers,
         body: body.as_bytes().to_vec(),
+        ..HttpRequest::default()
     }
 }
 

@@ -74,9 +74,16 @@ pub struct Loopback {
     path: String,
 }
 
-/// Listen on `addr`: the one place a sign-in opens a port.
-// netguard: SignIn (Reach::Listen; the network guard checks here, before the bind).
+/// Listen on `addr`: the one place a sign-in opens a port. The network
+/// guard is asked first (a sign-in: allowed only while the assistant is
+/// on); its refusal is an error of kind `PermissionDenied` with its
+/// sentence.
 fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    netguard::check(
+        netguard::Purpose::SignIn,
+        netguard::Reach::Listen { port: addr.port() },
+    )
+    .map_err(|d| std::io::Error::new(std::io::ErrorKind::PermissionDenied, d.why))?;
     TcpListener::bind(addr)
 }
 
@@ -462,6 +469,7 @@ mod tests {
 
     #[test]
     fn redirect_addresses_name_the_host_port_and_path() {
+        crate::assistant_on();
         let l = Loopback::bind(LoopHost::Ip4, 0, "/callback").unwrap();
         assert_ne!(l.port(), 0);
         assert_eq!(
@@ -497,6 +505,7 @@ mod tests {
 
     #[test]
     fn a_code_with_the_right_state_is_returned_and_others_are_answered() {
+        crate::assistant_on();
         let l = Loopback::bind(LoopHost::Ip4, 0, "/cb").unwrap();
         let port = l.port();
         let other_path = get(port, "/favicon.ico");
@@ -529,6 +538,7 @@ mod tests {
 
     #[test]
     fn issuer_rules_of_rfc9207() {
+        crate::assistant_on();
         // A wrong `iss` fails, also when it is not required.
         let l = Loopback::bind(LoopHost::Ip4, 0, "/cb").unwrap();
         let h = get(
@@ -554,6 +564,7 @@ mod tests {
 
     #[test]
     fn errors_from_the_sign_in_page_are_reported() {
+        crate::assistant_on();
         let l = Loopback::bind(LoopHost::Ip4, 0, "/cb").unwrap();
         let h = get(
             l.port(),
@@ -588,6 +599,7 @@ mod tests {
 
     #[test]
     fn a_silent_connection_does_not_hold_up_the_answer_or_stop() {
+        crate::assistant_on();
         let l = Loopback::bind(LoopHost::Ip4, 0, "/cb").unwrap();
         // A browser's spare connection that never sends anything.
         let _silent = TcpStream::connect(("127.0.0.1", l.port())).unwrap();
@@ -616,6 +628,7 @@ mod tests {
 
     #[test]
     fn the_deadline_gives_timed_out_and_ticks_count_down() {
+        crate::assistant_on();
         let l = Loopback::bind(LoopHost::Ip4, 0, "/cb").unwrap();
         let mut ticks = Vec::new();
         let r = l.wait_with(

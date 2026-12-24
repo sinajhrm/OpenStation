@@ -126,6 +126,15 @@ pub fn run_stdio(
     api_file: Option<&std::path::Path>,
     log: &dyn Fn(&str),
 ) -> Result<Served, String> {
+    // This process is the MCP server an AI application started: the bridge
+    // to the window is its purpose. The rest follows the settings, as in
+    // every headless run.
+    netguard::set_policy(
+        crate::settings::default_store()
+            .map(crate::settings::Settings::load)
+            .map_or_else(netguard::Policy::default, |s| s.net_policy()),
+    );
+    netguard::allow(|p| p.mcp_process = true);
     if !headless_only {
         match bridge(api_file, log) {
             Ok(true) => return Ok(Served::Window),
@@ -185,6 +194,14 @@ fn bridge(file: Option<&std::path::Path>, log: &dyn Fn(&str)) -> std::io::Result
     let Some((port, token)) = window_api(file) else {
         return Ok(false);
     };
+    netguard::check(
+        netguard::Purpose::McpBridge,
+        netguard::Reach::Connect {
+            host: "127.0.0.1".to_owned(),
+            port,
+        },
+    )
+    .map_err(|d| std::io::Error::new(std::io::ErrorKind::PermissionDenied, d.why))?;
     let Ok(stream) = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(800),
@@ -772,6 +789,15 @@ pub mod setup {
                     path.display()
                 ));
             };
+            // A program on this computer (the agent registry): recorded by
+            // the network guard, which always allows such a start.
+            netguard::check(
+                netguard::Purpose::Spawn,
+                netguard::Reach::Spawn {
+                    program: "odr.exe".to_owned(),
+                },
+            )
+            .map_err(|d| d.to_string())?;
             let out = std::process::Command::new(&tool)
                 .args(["mcp", "add"])
                 .arg(&path)

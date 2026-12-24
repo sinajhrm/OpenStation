@@ -136,6 +136,42 @@ fn share_bar(ui: &mut egui::Ui, share: f64, width: f32) -> egui::Response {
     resp
 }
 
+/// How many network attempts Preferences list (newest first; `net.report`
+/// lists all).
+const NET_ROWS: usize = 12;
+
+/// Preferences, "Network activity this session": what the network guard
+/// saw, newest first, the same rows as `net.report`.
+fn network_activity(ui: &mut egui::Ui) {
+    let list = netguard::attempts();
+    egui::CollapsingHeader::new(tw(W::NetActivity))
+        .id_salt("net_activity")
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(tw(W::NetActivityTip)).small().weak());
+            if list.is_empty() {
+                ui.label(egui::RichText::new(tw(W::NetActivityNone)).small());
+            }
+            for a in list.iter().rev().take(NET_ROWS) {
+                let text = egui::RichText::new(a.row()).small().monospace();
+                if a.allowed {
+                    ui.label(text);
+                } else {
+                    ui.label(text.color(ui.visuals().warn_fg_color));
+                }
+            }
+            if list.len() > NET_ROWS {
+                ui.label(
+                    egui::RichText::new(fill(
+                        tw(W::NetActivityMore),
+                        &[&(list.len() - NET_ROWS).to_string()],
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        });
+}
+
 impl OpenStationApp {
     fn assist_transport(&mut self) -> Arc<dyn Transport> {
         Arc::clone(
@@ -188,6 +224,15 @@ impl OpenStationApp {
     /// The window's `ai.*` commands that need the open chat.
     pub(super) fn assistant_call(&mut self, call: &Call) -> Result<Outcome, ApiError> {
         let name = call.name.to_ascii_lowercase();
+        // What would reach a provider waits for "Use the assistant" (the
+        // network guard refuses it too, as a backstop).
+        if matches!(
+            name.as_str(),
+            "ai.ask" | "ai.test" | "ai.compact" | "ai.continue"
+        ) && !self.settings.ai_enabled()
+        {
+            return Err(ApiError::new(tw(W::AiOff)));
+        }
         match name.as_str() {
             "ai.ask" => {
                 let text = call
@@ -571,6 +616,19 @@ impl OpenStationApp {
     /// The panel.
     #[allow(clippy::too_many_lines)]
     pub(super) fn assistant_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.settings.ai_enabled() {
+            ui.add_space(6.0);
+            ui.strong(tw(W::AssistOff));
+            ui.add(egui::Label::new(egui::RichText::new(tw(W::AssistOffHint)).small()).wrap());
+            ui.add_space(6.0);
+            if super::kit::primary(ui, tw(W::AssistTurnOn), true)
+                .on_hover_text(tw(W::AiEnableTip))
+                .clicked()
+            {
+                self.assist_run(Call::new("ai.enable").with("on", true));
+            }
+            return;
+        }
         if self.settings.ai.providers.is_empty() {
             ui.add_space(6.0);
             ui.strong(tw(W::AssistNoProvider));
@@ -1621,6 +1679,15 @@ impl OpenStationApp {
             );
         }
         let mut calls: Vec<Call> = Vec::new();
+        // First: whether the assistant may use the network at all.
+        let mut enabled = self.settings.ai_enabled();
+        if ui
+            .checkbox(&mut enabled, tw(W::AiEnable))
+            .on_hover_text(tw(W::AiEnableTip))
+            .changed()
+        {
+            calls.push(Call::new("ai.enable").with("on", enabled));
+        }
         let presets = ai_core::providers::presets();
         let store = self.settings.ai.secrets();
         let default = self.settings.ai.default.clone();
@@ -1773,6 +1840,7 @@ impl OpenStationApp {
         if ui.small_button(tw(W::AiPrefUsage)).clicked() {
             calls.push(Call::new("ai.usage"));
         }
+        network_activity(ui);
         // The budget fields change on every drag step: one command each
         // would fill the Command line, so they apply quietly.
         let (quiet, shown): (Vec<Call>, Vec<Call>) =
@@ -1800,6 +1868,10 @@ impl OpenStationApp {
         if !self.settings.ai.in_memory_only() {
             return;
         }
+        // The assistant on, in memory (the provider is scripted: nothing
+        // reaches the network).
+        let _ = self.settings.set_ai_enabled(true);
+        netguard::set_policy(self.settings.net_policy());
         let mut p = ai_core::providers::presets().remove(0).provider;
         p.id = "demo".to_owned();
         p.auth = ai_core::providers::Auth::None;
@@ -1831,6 +1903,7 @@ impl OpenStationApp {
             .iter()
             .filter_map(|id| presets.iter().position(|p| p.provider.id == *id))
             .map(|i| Call::new("ai.provider.add").with("preset", (i + 1).to_string()))
+            .chain(std::iter::once(Call::new("ai.enable").with("on", true)))
             .collect();
         self.run_calls(calls);
         if let Some(p) = self.settings.ai.providers.first().map(|p| p.id.clone()) {

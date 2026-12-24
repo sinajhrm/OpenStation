@@ -540,6 +540,16 @@ impl OpenStationApp {
             let _ = settings.set_theme(t);
         }
         keys::apply(&cc.egui_ctx, &settings);
+        // The network guard follows the preferences from the first frame
+        // (and on every change: `change_settings` and the engine's
+        // switches); `--api` and `--mcp-window` add theirs for this run.
+        netguard::set_policy(settings.net_policy());
+        if api.is_some() {
+            netguard::allow(|p| p.local_api = true);
+        }
+        if mcp {
+            netguard::allow(|p| p.mcp = true);
+        }
         // Verification runs keep their list in memory: they must not change
         // the user's Open recent.
         let recent = match (&smoke, crate::recent::default_store()) {
@@ -925,6 +935,7 @@ impl OpenStationApp {
                 port,
                 file.or_else(crate::server::default_file),
                 wake,
+                netguard::Purpose::LocalApi,
             ) {
                 Ok(s) => {
                     s.set_mcp(app.mcp_forced || app.settings.mcp_server());

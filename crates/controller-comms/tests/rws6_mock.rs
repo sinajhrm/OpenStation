@@ -77,14 +77,31 @@ fn start_fields(cycle: &str) -> [(&str, &str); 6] {
     ]
 }
 
+/// The network guard lets a controller be reached only while a Controller
+/// permit is held (as `controller.connect` holds one): this test process
+/// holds one for its whole life, taken before the first mock starts. Every
+/// test talks to the mock on this computer only.
+fn controller_permit() {
+    static HELD: std::sync::OnceLock<Result<netguard::Permit, netguard::Denied>> =
+        std::sync::OnceLock::new();
+    let held = HELD.get_or_init(|| netguard::permit(netguard::Purpose::Controller));
+    assert!(held.is_ok(), "{held:?}");
+}
+
+/// Start a mock controller (after taking the process's permit).
+fn start_mock(options: MockOptions) -> std::io::Result<MockController> {
+    controller_permit();
+    MockController::start(options)
+}
+
 fn mock() -> MockController {
-    MockController::start(MockOptions::default()).unwrap()
+    start_mock(MockOptions::default()).unwrap()
 }
 
 fn mock_with(change: impl FnOnce(&mut MockOptions)) -> MockController {
     let mut options = MockOptions::default();
     change(&mut options);
-    MockController::start(options).unwrap()
+    start_mock(options).unwrap()
 }
 
 fn connection(mock: &MockController) -> TcpTransport {
@@ -2205,7 +2222,7 @@ fn mock_log_has_no_secret() {
     assert!(shown.contains("password: \"••••\""), "{shown}");
     assert!(!shown.contains(PLANTED), "{shown}");
 
-    let mock = MockController::start(options).unwrap();
+    let mock = start_mock(options).unwrap();
     let mut client = Client::with(&mock, USER, PLANTED);
     assert_eq!(client.get("/rw/system").status, 200);
     let user = [
@@ -2246,7 +2263,7 @@ fn mock_is_loopback_only_and_ends_when_dropped() {
         gate: Some(refuse),
         ..MockOptions::default()
     };
-    let error = MockController::start(options).unwrap_err();
+    let error = start_mock(options).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     assert_eq!(error.to_string(), "Not allowed to listen on 127.0.0.1:0.");
 

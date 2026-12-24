@@ -30,9 +30,21 @@ const STOP: &str = "/rw/rapid/execution?action=stop";
 const STATION: &str = "MODULE Station\n  PROC main()\n    MoveJ p10, v1000, z50, tool0;\n    \
     MoveL p20, v1000, z50, tool0;\n    MoveL p30, v1000, fine, tool0;\n  ENDPROC\nENDMODULE\n";
 
+/// The network guard lets a controller be reached only while a Controller
+/// permit is held (as `controller.connect` holds one): this test process
+/// holds one for its whole life, taken before the first mock starts. Every
+/// test talks to the mock on this computer only.
+fn controller_permit() {
+    static HELD: std::sync::OnceLock<Result<netguard::Permit, netguard::Denied>> =
+        std::sync::OnceLock::new();
+    let held = HELD.get_or_init(|| netguard::permit(netguard::Purpose::Controller));
+    assert!(held.is_ok(), "{held:?}");
+}
+
 fn mock_with(change: impl FnOnce(&mut MockOptions)) -> MockController {
     let mut options = MockOptions::default();
     change(&mut options);
+    controller_permit();
     MockController::start(options).unwrap()
 }
 

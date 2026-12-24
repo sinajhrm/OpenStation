@@ -9,6 +9,9 @@ license.workspace = true
 [dependencies]
 # Decision D11: hashes, CRC-32, hex and base64 (through `src/crypto.rs`).
 codec = { path = "../codec" }
+# Decision D6: every request, listener and credential command of this crate
+# asks the network guard first (std only, no dependencies of its own).
+netguard = { path = "../netguard" }
 # ADR-013: provider requests and responses are deep, varied JSON; already in
 # the build (gltf, mcp), MIT OR Apache-2.0.
 serde_json = "1"

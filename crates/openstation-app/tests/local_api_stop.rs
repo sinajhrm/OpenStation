@@ -23,6 +23,18 @@ fn scratch(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// The local API on a free port of this computer, its connection file at
+/// `file` when given. The local API and MCP are allowed in this test
+/// process (the network guard; the refusal is tested in a process of its
+/// own).
+fn start_server(file: Option<std::path::PathBuf>) -> Server {
+    netguard::allow(|p| {
+        p.local_api = true;
+        p.mcp = true;
+    });
+    Server::start(0, file, Arc::new(|| {}), netguard::Purpose::LocalApi).unwrap()
+}
+
 /// What a client reads from the connection file.
 fn read_api_file(path: &std::path::Path) -> (u16, String) {
     let text = std::fs::read_to_string(path).unwrap();
@@ -39,7 +51,7 @@ fn read_api_file(path: &std::path::Path) -> (u16, String) {
 fn a_program_finds_the_api_through_its_file_and_builds_a_path() {
     let dir = scratch("api");
     let file = dir.join("api.txt");
-    let server = Server::start(0, Some(file.clone()), Arc::new(|| {})).unwrap();
+    let server = start_server(Some(file.clone()));
     let (port, token) = read_api_file(&file);
     assert_eq!(port, server.port());
 
@@ -97,7 +109,7 @@ fn a_program_finds_the_api_through_its_file_and_builds_a_path() {
 
 #[test]
 fn a_wrong_key_gets_nothing_done() {
-    let server = Server::start(0, None, Arc::new(|| {})).unwrap();
+    let server = start_server(None);
     let s = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut r = BufReader::new(s.try_clone().unwrap());

@@ -1,9 +1,16 @@
 //! The one place in this crate that looks up a name or opens a socket.
 //!
 //! Every connection to a controller and every listener of the mock
-//! controller starts here, so that one check (the [`Gate`]) stands in front
-//! of all of them and a test can prove that no other file reaches the
-//! network (`only_net_rs_opens_sockets`).
+//! controller starts here, so that the checks stand in front of all of
+//! them and a test can prove that no other file reaches the network
+//! (`only_net_rs_opens_sockets`). Two checks, in this order:
+//!
+//! 1. OpenStation's network guard ([`netguard::check`] with purpose
+//!    [`netguard::Purpose::Controller`]): a controller is reached only while
+//!    a connection the user asked for holds its permit
+//!    ([`netguard::permit`]); refused, nothing is looked up or sent.
+//! 2. The caller's own [`Gate`], when one is given (a rule of its own about
+//!    which hosts it may reach).
 //!
 //! Robot Web Services answers over IPv4 only (Application manual - Robot
 //! Web Services, 3HAC050973-001 rev M, index: "RobotWare doesn't support
@@ -27,13 +34,33 @@ use crate::error::{RwsError, tidy};
 /// name resolved to in its place.
 ///
 /// The application hands the gate in (see `TcpTransport::with_gate`); with
-/// none, every reach is allowed. For a listener the host is `127.0.0.1`.
+/// none, the network guard alone decides. For a listener the host is
+/// `127.0.0.1`.
 pub type Gate = Arc<dyn Fn(&str, u16) -> Result<(), String> + Send + Sync>;
 
 /// How many of a name's addresses are tried before giving up.
 const MAX_ADDRESSES: usize = 4;
 
-fn check(gate: Option<&Gate>, host: &str, port: u16) -> Result<(), RwsError> {
+/// The network guard, then the gate, about reaching `host` on `port`
+/// (`listen`: a listener on this computer). Either refusal is
+/// [`RwsError::Denied`] with its sentence.
+fn check(gate: Option<&Gate>, host: &str, port: u16, listen: bool) -> Result<(), RwsError> {
+    // The crate's own unit tests all talk to servers on this computer: they
+    // hold one Controller permit for the whole test process. The refusal is
+    // proved by `tests/net_denied.rs`, a process of its own.
+    #[cfg(test)]
+    tests::hold_test_permit();
+    let reach = if listen {
+        netguard::Reach::Listen { port }
+    } else {
+        netguard::Reach::Connect {
+            host: host.to_string(),
+            port,
+        }
+    };
+    netguard::check(netguard::Purpose::Controller, reach).map_err(|d| RwsError::Denied {
+        why: d.why.to_string(),
+    })?;
     match gate {
         Some(gate) => gate(host, port).map_err(|why| RwsError::Denied { why }),
         None => Ok(()),
@@ -49,8 +76,8 @@ fn refused(addr: &str, detail: impl Into<String>) -> RwsError {
 
 /// A TCP connection to `host:port`, made within `timeout`.
 ///
-/// The order is: the gate, the name lookup, then the IPv4 addresses one
-/// after another. A name with only IPv6 addresses is
+/// The order is: the network guard and the gate, the name lookup, then the
+/// IPv4 addresses one after another. A name with only IPv6 addresses is
 /// [`RwsError::Ipv6Only`]. The lookup itself has no time limit of its own:
 /// the standard library offers none. A connection that replaces an earlier
 /// one goes through [`reconnect`].
@@ -60,7 +87,7 @@ pub(crate) fn connect(
     timeout: Duration,
     gate: Option<&Gate>,
 ) -> Result<TcpStream, RwsError> {
-    check(gate, host, port)?;
+    check(gate, host, port, false)?;
     let addr = format!("{host}:{port}");
     if host.trim().is_empty() {
         return Err(refused(&addr, "no address was given"));
@@ -97,9 +124,9 @@ pub(crate) fn connect(
 /// address `reached` that the earlier connection got, made within
 /// `timeout`.
 ///
-/// The gate is asked first, about `host` as it was given, exactly as in
-/// [`connect`]; only the name lookup is left out, so a session stays with
-/// the machine it began on.
+/// The network guard and the gate are asked first, about `host` as it was
+/// given, exactly as in [`connect`]; only the name lookup is left out, so a
+/// session stays with the machine it began on.
 pub(crate) fn reconnect(
     host: &str,
     port: u16,
@@ -107,7 +134,7 @@ pub(crate) fn reconnect(
     timeout: Duration,
     gate: Option<&Gate>,
 ) -> Result<TcpStream, RwsError> {
-    check(gate, host, port)?;
+    check(gate, host, port, false)?;
     try_addresses(
         format!("{host}:{port}"),
         &[SocketAddrV4::new(reached, port)],
@@ -117,7 +144,7 @@ pub(crate) fn reconnect(
 
 /// The first of `targets` (at most [`MAX_ADDRESSES`]) that takes a
 /// connection within `timeout`. `addr` is `host:port` for the message.
-/// The callers have asked the gate.
+/// The callers have asked the network guard and the gate.
 fn try_addresses(
     addr: String,
     targets: &[SocketAddrV4],
@@ -153,10 +180,11 @@ fn try_addresses(
 
 /// A listener on the loopback address only (`127.0.0.1`), for the mock
 /// controller; port 0 lets the system pick a free one. A refusal by the
-/// gate is an error of kind `PermissionDenied` with the gate's sentence.
+/// network guard or the gate is an error of kind `PermissionDenied` with
+/// its sentence.
 pub(crate) fn listen_loopback(port: u16, gate: Option<&Gate>) -> io::Result<TcpListener> {
     let loopback = Ipv4Addr::LOCALHOST;
-    check(gate, &loopback.to_string(), port)
+    check(gate, &loopback.to_string(), port, true)
         .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
     TcpListener::bind(SocketAddrV4::new(loopback, port))
 }
@@ -206,8 +234,16 @@ pub(crate) fn io_reason(error: &io::Error) -> String {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    /// One Controller permit for the whole unit-test process (see
+    /// [`check`]): taken once, never dropped.
+    pub(super) fn hold_test_permit() {
+        static HELD: OnceLock<Result<netguard::Permit, netguard::Denied>> = OnceLock::new();
+        let held = HELD.get_or_init(|| netguard::permit(netguard::Purpose::Controller));
+        assert!(held.is_ok(), "{held:?}");
+    }
 
     /// The names that open a socket or look a name up.
     const SOCKET_NAMES: [&str; 4] = [

@@ -28,6 +28,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RESOURCE: &str = "https://api.example.invalid/v1";
 
+/// Start the mock sign-in server. Sign-ins are allowed in this test process
+/// (for the network guard, "Use the assistant" is on), so every test that
+/// talks to the mock starts it through here first; nothing goes beyond this
+/// computer.
+fn start_mock(config: MockConfig) -> Result<MockAuth, String> {
+    netguard::allow(|p| p.assistant = true);
+    MockAuth::start(config)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -120,7 +129,7 @@ fn requests_to(mock: &MockAuth, path: &str) -> Vec<Seen> {
 
 #[test]
 fn auth_code_pkce_round_trip() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let browser = MockBrowser::new();
     let o = oidc(&mock);
     let run = sign_in(&o, &browser);
@@ -227,7 +236,7 @@ fn code_for(mock: &MockAuth, challenge: &str, redirect: &str) -> String {
 
 #[test]
 fn mock_refuses_a_wrong_verifier_redirect_or_a_client_secret() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let pkce = ai_core::oauth::Pkce::new().unwrap();
     let redirect = "http://127.0.0.1:4000/callback";
     let exchange = |code: &str, verifier: &str, redirect: &str, secret: Option<&str>| {
@@ -323,7 +332,7 @@ fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
 fn mock_echoes_an_issued_client_id() {
     let pkce = ai_core::oauth::Pkce::new().unwrap();
     // No client id issued: the answer carries none.
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let (status, back) = authorize_answer(&mock, "openstation-test", &pkce.challenge);
     assert_eq!(status, 302);
     assert!(param(&back, "code").is_some());
@@ -335,7 +344,7 @@ fn mock_echoes_an_issued_client_id() {
         issued_client_id: Some("mock-issued-7".to_owned()),
         ..MockConfig::default()
     };
-    let mock = MockAuth::start(issued.clone()).unwrap();
+    let mock = start_mock(issued.clone()).unwrap();
     let (_, back) = authorize_answer(&mock, "openstation-test", &pkce.challenge);
     assert_eq!(param(&back, "client_id"), Some("mock-issued-7"));
     let exchange = |client_id: &str, code: &str| {
@@ -375,7 +384,7 @@ fn mock_echoes_an_issued_client_id() {
         (MockFail::DropClientId, None),
         (MockFail::OtherClientId, Some(OTHER_CLIENT_ID)),
     ] {
-        let mock = MockAuth::start(MockConfig {
+        let mock = start_mock(MockConfig {
             fail: Some(fail),
             ..issued.clone()
         })
@@ -385,7 +394,7 @@ fn mock_echoes_an_issued_client_id() {
         assert_eq!(param(&back, "client_id"), want, "{fail:?}");
     }
     // A refusal carries no client id.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::DenyConsent),
         ..issued
     })
@@ -397,7 +406,7 @@ fn mock_echoes_an_issued_client_id() {
 
 #[test]
 fn a_huge_deadline_does_not_overflow() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let browser = MockBrowser::new();
     let run = sign_in_with(
         &PlainHttp,
@@ -414,7 +423,7 @@ fn a_huge_deadline_does_not_overflow() {
 fn discovery_oidc_then_rfc8414_fallback() {
     let idle = AtomicBool::new(false);
     // The OpenID Connect address answers: it alone is asked.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         issuer_path: "/realm".to_owned(),
         ..MockConfig::default()
     })
@@ -427,7 +436,7 @@ fn discovery_oidc_then_rfc8414_fallback() {
 
     // It answers 404: the RFC 8414 address, with the issuer's path after
     // the well-known part, is asked next; a whole sign-in works that way.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         issuer_path: "/realm".to_owned(),
         oidc_discovery: false,
         ..MockConfig::default()
@@ -450,7 +459,7 @@ fn discovery_oidc_then_rfc8414_fallback() {
 
 #[test]
 fn discovery_issuer_mismatch_refused() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::IssuerMismatch),
         ..MockConfig::default()
     })
@@ -472,7 +481,7 @@ fn discovery_issuer_mismatch_refused() {
 
 #[test]
 fn no_s256_refused_absent_list_allowed() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::NoS256),
         ..MockConfig::default()
     })
@@ -486,7 +495,7 @@ fn no_s256_refused_absent_list_allowed() {
     assert!(browser.visits().is_empty());
 
     // No list at all: S256 is sent anyway, and the sign-in works.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         list_pkce_methods: false,
         ..MockConfig::default()
     })
@@ -502,7 +511,7 @@ fn no_s256_refused_absent_list_allowed() {
 #[test]
 fn iss_param_checked_when_present_and_required_when_advertised() {
     for fail in [MockFail::WrongIss, MockFail::DropIss] {
-        let mock = MockAuth::start(MockConfig {
+        let mock = start_mock(MockConfig {
             iss_param: true,
             fail: Some(fail),
             ..MockConfig::default()
@@ -521,7 +530,7 @@ fn iss_param_checked_when_present_and_required_when_advertised() {
         assert!(last.body.contains("The sign-in did not work."), "{fail:?}");
     }
     // The server names itself correctly: accepted.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         iss_param: true,
         ..MockConfig::default()
     })
@@ -532,7 +541,7 @@ fn iss_param_checked_when_present_and_required_when_advertised() {
             .is_some()
     );
     // A server that does not say it sends `iss`: no `iss`, accepted.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         iss_param: false,
         ..MockConfig::default()
     })
@@ -544,7 +553,7 @@ fn iss_param_checked_when_present_and_required_when_advertised() {
 
 #[test]
 fn wrong_state_is_ignored_until_timeout() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::WrongState),
         ..MockConfig::default()
     })
@@ -574,7 +583,7 @@ fn wrong_state_is_ignored_until_timeout() {
 
 #[test]
 fn access_denied_reports_denied() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::DenyConsent),
         ..MockConfig::default()
     })
@@ -597,7 +606,7 @@ fn access_denied_reports_denied() {
 
 #[test]
 fn invalid_grant_on_exchange() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::InvalidGrantExchange),
         ..MockConfig::default()
     })
@@ -609,7 +618,7 @@ fn invalid_grant_on_exchange() {
     );
     assert_eq!(requests_to(&mock, "/token").len(), 1);
     // A server that fails outright: its status, no body text kept.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::Server500),
         ..MockConfig::default()
     })
@@ -625,7 +634,7 @@ fn invalid_grant_on_exchange() {
 fn cancel_stops_waiting_within_200ms() {
     // The sign-in page takes 5 s, so the sign-in is still waiting when
     // Stop comes.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::SlowCallback(Duration::from_secs(5))),
         ..MockConfig::default()
     })
@@ -656,7 +665,7 @@ fn cancel_stops_waiting_within_200ms() {
 
 #[test]
 fn preferred_port_taken_falls_back() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     // Another program holds the preferred port.
     let holder = TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = holder.local_addr().unwrap().port();
@@ -681,7 +690,7 @@ fn preferred_port_taken_falls_back() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let mut o = oidc(&mock);
     o.redirect.preferred_port = free;
     assert!(record(&sign_in(&o, &MockBrowser::new())).tokens.is_some());
@@ -693,7 +702,7 @@ fn preferred_port_taken_falls_back() {
 
 #[test]
 fn favicon_request_gets_404_and_flow_continues() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let browser = MockBrowser::new().fetching_first("/favicon.ico");
     let rec = record(&sign_in(&oidc(&mock), &browser));
     assert!(rec.tokens.is_some());
@@ -710,7 +719,7 @@ fn favicon_request_gets_404_and_flow_continues() {
 fn empty_path_accepts_root() {
     // Endpoints given one by one, a `localhost` redirect without a path
     // (the form Microsoft Entra ID's desktop registrations use).
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = OAuth {
         endpoints: Endpoints::Fixed {
             authorize: format!("{}/authorize", mock.base),
@@ -771,7 +780,7 @@ fn opener_refuses_non_http_urls() {
     }
     // A browser that does not open: the step carries the address to open
     // by hand, and the sign-in keeps waiting (here until its deadline).
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let run = sign_in_with(
         &PlainHttp,
         &oidc(&mock),
@@ -800,7 +809,7 @@ fn opener_refuses_non_http_urls() {
 #[cfg(windows)]
 #[test]
 fn auth_code_through_system_transport() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let browser = MockBrowser::new();
     let system = http::system();
     let run = sign_in_with(
@@ -867,7 +876,7 @@ fn polls(mock: &MockAuth) -> Vec<Seen> {
 
 #[test]
 fn device_pending_then_tokens() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_pending: 2,
         ..MockConfig::default()
     })
@@ -952,7 +961,7 @@ fn device_slow_down_adds_step() {
     // the step ("increased by 5 seconds for this and all subsequent
     // requests"), not the step alone.
     let start = Duration::from_millis(60);
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_pending: 3,
         device_slow_down_on: vec![1],
         ..MockConfig::default()
@@ -974,7 +983,7 @@ fn device_slow_down_adds_step() {
     }
 
     // Two `slow_down` answers add up: from no wait to one step, then two.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_pending: 3,
         device_slow_down_on: vec![0, 1],
         ..MockConfig::default()
@@ -1010,7 +1019,7 @@ fn device_default_interval_is_5s_when_absent() {
 #[test]
 fn device_expired() {
     // The server says the code ran out: stop at the first poll.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_pending: 5,
         fail: Some(MockFail::DeviceExpired),
         ..MockConfig::default()
@@ -1026,7 +1035,7 @@ fn device_expired() {
 
     // The code's lifetime is over before the first poll (`expires_in`
     // 0): expired, without a poll.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_expires_in: 0,
         ..MockConfig::default()
     })
@@ -1053,7 +1062,7 @@ fn device_denied_and_entra_declined() {
         (MockFail::DeviceDenied, false),
         (MockFail::DeviceDeclined, true),
     ] {
-        let mock = MockAuth::start(MockConfig {
+        let mock = start_mock(MockConfig {
             device_pending: 5,
             fail: Some(fail),
             ..MockConfig::default()
@@ -1078,7 +1087,7 @@ fn device_denied_and_entra_declined() {
 fn device_cancel() {
     // A long wait between polls: Stop ends it within one 50 ms step, and
     // no poll was sent.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_pending: u32::MAX,
         ..MockConfig::default()
     })
@@ -1122,7 +1131,7 @@ fn device_cancel() {
 fn device_unknown_error_stops() {
     // Microsoft Entra ID's `bad_verification_code`: any other code stops
     // polling (RFC 8628 §3.5), with the server's words.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_pending: 5,
         fail: Some(MockFail::DeviceBadCode),
         ..MockConfig::default()
@@ -1144,7 +1153,7 @@ fn device_unknown_error_stops() {
     );
     assert_eq!(polls(&mock).len(), 1);
     // A token endpoint that fails outright stops too, after one poll.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_pending: 5,
         fail: Some(MockFail::Server500),
         ..MockConfig::default()
@@ -1165,7 +1174,7 @@ fn device_unknown_error_stops() {
 #[test]
 fn device_answers_without_a_complete_address_and_refusals_of_the_client() {
     // Microsoft Entra ID sends no `verification_uri_complete`.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         device_complete: false,
         ..MockConfig::default()
     })
@@ -1183,7 +1192,7 @@ fn device_answers_without_a_complete_address_and_refusals_of_the_client() {
     );
     // An application the server does not know is refused at the device
     // endpoint, before any code is shown.
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = OAuth {
         client_id: "unknown-app".to_owned(),
         ..entra_device(&mock)
@@ -1228,7 +1237,7 @@ fn mock_signed_token_verifies() {
 
     // The mock signs its identity tokens with RS256 and names its key; its
     // settings say where the keys are.
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let id_token = id_token_from(&mock);
     let header: serde_json::Value = serde_json::from_str(&header_of(&id_token)).unwrap();
     assert_eq!(header["alg"], "RS256");
@@ -1273,7 +1282,7 @@ fn mock_signed_token_verifies() {
     // checks (a provider that does not ask for the signature signs in as
     // the intruder), and the signature check is what refuses it. One
     // request: a signature that is not valid is not asked about twice.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::BadSignature),
         ..MockConfig::default()
     })
@@ -1298,7 +1307,7 @@ fn mock_signed_token_verifies() {
 
     // A mock told not to sign: the token says so, and is refused before
     // any key is asked for.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         sign_id_token: false,
         ..MockConfig::default()
     })
@@ -1341,7 +1350,7 @@ fn wrong_kid_refetches_once() {
     // The server changed its keys: the first answer still names the key
     // the old way. The keys are asked for once more, past the caches, and
     // the token passes.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::StaleKeys),
         ..MockConfig::default()
     })
@@ -1356,7 +1365,7 @@ fn wrong_kid_refetches_once() {
     // A token that names a key the server never publishes (here: the token
     // of a server whose key has another name): asked twice, never a third
     // time, and the refusal names the key.
-    let elsewhere = MockAuth::start(MockConfig {
+    let elsewhere = start_mock(MockConfig {
         key_id: "another-name".to_owned(),
         ..MockConfig::default()
     })
@@ -1383,7 +1392,7 @@ fn wrong_kid_refetches_once() {
 
     // A key the keys do hold costs one request (the mock without the
     // stale first answer).
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     jwt::verify_signature(&PlainHttp, &mock.jwks_uri(), &id_token, &idle).unwrap();
     assert_eq!(requests_to(&mock, "/jwks.json").len(), 1);
 

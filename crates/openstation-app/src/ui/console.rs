@@ -195,8 +195,11 @@ impl OpenStationApp {
                 if call.name.eq_ignore_ascii_case("object.hide") {
                     self.after_hide();
                 }
-                // MCP switched on or off: the local API follows.
-                if call.name.starts_with("mcp.") {
+                // The local API switched or moved: it starts again on its
+                // port, or stops. MCP switched on or off: it follows.
+                if call.name.eq_ignore_ascii_case("api.serve") {
+                    self.restart_api();
+                } else if call.name.starts_with("mcp.") {
                     self.sync_api();
                 }
                 // What a paste made is selected; a copy also goes to the
@@ -281,10 +284,18 @@ impl OpenStationApp {
         let wake: std::sync::Arc<dyn Fn() + Send + Sync> =
             std::sync::Arc::new(move || ctx.request_repaint());
         self.api = None;
+        // For the network guard: the local API, or MCP alone when only
+        // that is on (they share the listener).
+        let why = if self.settings.api_server() {
+            netguard::Purpose::LocalApi
+        } else {
+            netguard::Purpose::McpHttp
+        };
         match crate::server::Server::start(
             self.settings.api_port(),
             crate::server::default_file(),
             wake,
+            why,
         ) {
             Ok(s) => {
                 self.status = fill(tw(W::ApiStarted), &[&s.port()]);

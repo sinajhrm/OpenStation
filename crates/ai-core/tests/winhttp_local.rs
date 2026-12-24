@@ -12,6 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Provider requests are allowed in this test process (for the network
+/// guard, "Use the assistant" is on). Nothing here reaches beyond this
+/// computer unless OPENSTATION_TEST_NETWORK=1.
+fn assistant_on() {
+    netguard::allow(|p| p.assistant = true);
+}
+
 /// Serve one request: check it, then answer with `status` and `chunks`
 /// (each written after `gap`).
 fn serve(
@@ -60,6 +67,7 @@ fn serve(
 
 #[test]
 fn a_stream_arrives_in_pieces_and_errors_carry_their_body() {
+    assistant_on();
     let (port, h) = serve(
         200,
         vec!["data: one\n\n", "data: two\n\n", "data: three\n\n"],
@@ -125,6 +133,7 @@ fn a_stream_arrives_in_pieces_and_errors_carry_their_body() {
 
 #[test]
 fn stop_ends_a_stream() {
+    assistant_on();
     let (port, h) = serve(
         200,
         vec!["data: a\n\n", "data: b\n\n", "data: c\n\n", "data: d\n\n"],
@@ -212,6 +221,7 @@ fn https_reaches_a_provider_when_asked() {
     if std::env::var("OPENSTATION_TEST_NETWORK").as_deref() != Ok("1") {
         return;
     }
+    assistant_on();
     let req = HttpRequest {
         method: "GET".into(),
         url: "https://api.anthropic.com/v1/models".into(),
@@ -219,7 +229,7 @@ fn https_reaches_a_provider_when_asked() {
             "anthropic-version".into(),
             ai_core::providers::anthropic::VERSION.into(),
         )],
-        body: Vec::new(),
+        ..HttpRequest::default()
     };
     let mut body = Vec::new();
     let head = ai_core::http::system()

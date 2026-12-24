@@ -3154,6 +3154,20 @@ work_texts! {
     AiPrefFallbackOnTip => "Which provider: this one (another of its models) or another provider set up",
     AiPrefFallbackModel => "model",
     AiPrefFallbackAdd => "Add fallback",
+    // The assistant switch and the network guard (M8-3c1): Preferences >
+    // AI providers' first row, the Assistant panel while it is off, the
+    // refusal of the commands that would reach a provider, and the list of
+    // network attempts.
+    AiOff => "The assistant is off (Preferences, AI, Use the assistant).",
+    AiEnable => "Use the assistant",
+    AiEnableTip => "The assistant reaches its AI providers (and their sign-in) over the network only while this is on. With it, the local API and MCP off, OpenStation opens no network connection.",
+    AssistOff => "The assistant is off.",
+    AssistOffHint => "It reaches the network only once you turn it on: until then nothing leaves this computer for it.",
+    AssistTurnOn => "Turn the assistant on",
+    NetActivity => "Network activity this session",
+    NetActivityNone => "None: OpenStation has not tried to reach the network in this session.",
+    NetActivityTip => "Every connection, listener and program start OpenStation tried in this session, allowed or refused (net.report).",
+    NetActivityMore => "… and {} earlier (net.report lists all)",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

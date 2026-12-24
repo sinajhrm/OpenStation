@@ -18,6 +18,9 @@ mcp = { version = "0.0.1", path = "../mcp" }
 # Decision D11: the shared primitives (the PNG writer's CRC-32 and
 # Adler-32). Workspace crate, standard library only.
 codec = { version = "0.0.1", path = "../codec" }
+# Decision D6: the network guard every listener, connection and program
+# start of the application asks first (std only).
+netguard = { version = "0.0.1", path = "../netguard" }
 # M5 slice: the Program panel generates RAPID, checks it with the real
 # toolchain (rapid-core -> program-ir) and runs it on the virtual
 # controller; all workspace crates, no new external dependency.

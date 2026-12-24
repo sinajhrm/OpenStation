@@ -143,6 +143,20 @@ pub struct Server {
     mcp: Arc<McpShared>,
     stop: Arc<AtomicBool>,
     file: Option<PathBuf>,
+    /// The thread that owns the listener: joined when the server is
+    /// dropped, so the port is free again before `drop` returns.
+    accept: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Whether the window's running server must start again for the port the
+/// preferences now name: when none runs, or it listens on another port
+/// (`want` 0 means any free port, so a running one serves).
+#[must_use]
+pub fn needs_restart(running: Option<u16>, want: u16) -> bool {
+    match running {
+        None => true,
+        Some(port) => want != 0 && port != want,
+    }
 }
 
 impl std::fmt::Debug for Server {
@@ -157,15 +171,21 @@ impl std::fmt::Debug for Server {
 impl Server {
     /// Listen on `127.0.0.1:port` (0: any free port), writing the port and
     /// a new key to `file` when given. `wake` is called when a command
-    /// arrives (the window asks for a frame).
+    /// arrives (the window asks for a frame). `why` is what the network
+    /// guard is asked about: [`netguard::Purpose::LocalApi`], or
+    /// [`netguard::Purpose::McpHttp`] when it runs for MCP alone.
     ///
     /// # Errors
-    /// The port is taken, or the connection file cannot be written.
+    /// The network guard refuses (kind `PermissionDenied`, its sentence),
+    /// the port is taken, or the connection file cannot be written.
     pub fn start(
         port: u16,
         file: Option<PathBuf>,
         wake: Arc<dyn Fn() + Send + Sync>,
+        why: netguard::Purpose,
     ) -> std::io::Result<Self> {
+        netguard::check(why, netguard::Reach::Listen { port })
+            .map_err(|d| std::io::Error::new(std::io::ErrorKind::PermissionDenied, d.why))?;
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -195,15 +215,15 @@ impl Server {
             clients: Arc::new(Clients::default()),
         });
         let stop = Arc::new(AtomicBool::new(false));
-        {
+        let accept = {
             let stop = Arc::clone(&stop);
             let token = token.clone();
             let tx = Mutex::new(tx);
             let mcp = Arc::clone(&mcp);
             std::thread::Builder::new()
                 .name("openstation-api".to_owned())
-                .spawn(move || accept_loop(&listener, &stop, &token, &tx, &wake, &mcp))?;
-        }
+                .spawn(move || accept_loop(&listener, &stop, &token, &tx, &wake, &mcp))?
+        };
         Ok(Self {
             port,
             token,
@@ -212,6 +232,7 @@ impl Server {
             mcp,
             stop,
             file,
+            accept: Some(accept),
         })
     }
 
@@ -278,6 +299,13 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // The accept thread sees the flag within one poll and drops the
+        // listener; waiting for it frees the port, so a server started
+        // right after on the same port binds (a restart after
+        // `api.serve`).
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
         if let Some(f) = &self.file {
             let _ = std::fs::remove_file(f);
         }
@@ -527,9 +555,17 @@ mod tests {
         s
     }
 
+    /// A server on a free port of this computer. The local API is allowed
+    /// in this test process (the network guard; the refusal is tested in a
+    /// process of its own).
+    fn start() -> Server {
+        netguard::allow(|p| p.local_api = true);
+        Server::start(0, None, Arc::new(|| {}), netguard::Purpose::LocalApi).unwrap()
+    }
+
     #[test]
     fn a_client_with_the_key_runs_commands_and_one_without_is_turned_away() {
-        let server = Server::start(0, None, Arc::new(|| {})).unwrap();
+        let server = start();
         let port = server.port();
         // The window's side: answer whatever comes, through the engine.
         let token = server.token().to_owned();
@@ -571,13 +607,42 @@ mod tests {
 
     #[test]
     fn the_api_key_is_registered_with_the_redactor_when_the_server_starts() {
-        let server = Server::start(0, None, Arc::new(|| {})).unwrap();
+        let server = start();
         let token = server.token().to_owned();
         drop(server);
         assert_eq!(
             ai_core::secrets::Redactor::scrub(&format!("token {token}")),
             "token ••••"
         );
+    }
+
+    /// `api.serve` stops the running server and starts one on the same
+    /// port straight away: the port must be free once the old one is
+    /// dropped (it was not while the accept thread still held the
+    /// listener).
+    #[test]
+    fn a_server_started_right_after_one_is_dropped_binds_the_same_port() {
+        let on = |port| Server::start(port, None, Arc::new(|| {}), netguard::Purpose::LocalApi);
+        let mut server = start();
+        let port = server.port();
+        // While one runs the port is taken (so this test cannot pass by
+        // the port simply being free).
+        assert!(on(port).is_err(), "a second server bound a taken port");
+        for round in 0..5 {
+            drop(server);
+            server =
+                on(port).unwrap_or_else(|e| panic!("round {round}: port {port} still taken: {e}"));
+            assert_eq!(server.port(), port);
+        }
+    }
+
+    #[test]
+    fn a_running_server_on_the_wanted_port_is_kept() {
+        assert!(needs_restart(None, DEFAULT_PORT));
+        assert!(needs_restart(None, 0));
+        assert!(!needs_restart(Some(DEFAULT_PORT), DEFAULT_PORT));
+        assert!(!needs_restart(Some(50_123), 0));
+        assert!(needs_restart(Some(DEFAULT_PORT), DEFAULT_PORT + 1));
     }
 
     #[test]

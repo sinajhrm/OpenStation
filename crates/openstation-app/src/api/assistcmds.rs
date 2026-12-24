@@ -364,6 +364,7 @@ pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
 
 /// `ai.test`: one tiny request.
 pub(super) fn test(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    super::netcmds::need_assistant(ctx)?;
     let id = a.text("provider").map(str::to_owned);
     let (p, secrets_store, env) = with_ai(ctx, false, |ai| {
         Ok((
@@ -418,6 +419,7 @@ pub(super) fn test(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError>
 /// `ai.ask` without a window: a whole exchange, tools and all (Plan or
 /// Auto; Ask works as Plan here, since nobody is there to approve).
 pub(super) fn ask(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    super::netcmds::need_assistant(ctx)?;
     let text = a.need("text")?.to_owned();
     let id = a.text("provider").map(str::to_owned);
     let turns = a.count_or("max_turns", 12)?;

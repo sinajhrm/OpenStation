@@ -106,6 +106,16 @@ pub fn run(argv: &[String], limits: &RunLimits<'_>, lookup: Lookup) -> Result<Cm
     let Some((program, args)) = argv.split_first() else {
         return Err("no program to run".to_owned());
     };
+    // A credential command may go online itself: the network guard allows
+    // it only while the assistant is on. Its name is recorded, never its
+    // arguments.
+    netguard::check(
+        netguard::Purpose::TokenHelper,
+        netguard::Reach::Spawn {
+            program: program.clone(),
+        },
+    )
+    .map_err(|d| d.to_string())?;
     let start = |name: &str| {
         Command::new(name)
             .args(args)
@@ -581,6 +591,7 @@ mod tests {
 
     #[test]
     fn a_program_that_is_not_there_could_not_start_through_both_doors() {
+        crate::assistant_on();
         use crate::auth::{Env, SystemEnv};
         // Nothing of this name exists, so nothing is run.
         let name = "openstation-no-such-sign-in-program-for-this-test";
@@ -609,6 +620,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_cmd_program_named_without_its_extension_starts_only_through_the_cmd_door() {
+        crate::assistant_on();
         use crate::auth::{Env, SystemEnv};
         let dir =
             std::env::temp_dir().join(format!("openstation-auth-cmd-door-{}", std::process::id()));
@@ -675,6 +687,7 @@ mod tests {
     /// name filter, which matches no test).
     #[test]
     fn a_real_program_is_answered_stopped_or_capped() {
+        crate::assistant_on();
         let exe = std::env::current_exe().unwrap();
         let argv = |what: &str| {
             vec![

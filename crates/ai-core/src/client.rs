@@ -1330,6 +1330,7 @@ mod tests {
 
     #[test]
     fn refused_cached_credentials_are_forgotten_and_tried_once_more() {
+        crate::assistant_on();
         let p = aws_provider();
         let helpers = Helpers::default();
         let store = MemoryStore::default();

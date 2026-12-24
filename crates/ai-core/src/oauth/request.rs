@@ -13,8 +13,9 @@ use crate::http::HttpRequest;
 use serde_json::Value;
 
 /// A request of a sign-in: `method` to `url`, with no header and no body
-/// yet.
-// netguard: SignIn (the network guard marks the request here).
+/// yet. It carries [`netguard::Purpose::SignIn`], so every transport asks
+/// the network guard about a sign-in (allowed only while the assistant is
+/// on).
 #[must_use]
 pub fn request(method: &str, url: &str) -> HttpRequest {
     HttpRequest {
@@ -22,6 +23,7 @@ pub fn request(method: &str, url: &str) -> HttpRequest {
         url: url.to_owned(),
         headers: Vec::new(),
         body: Vec::new(),
+        purpose: netguard::Purpose::SignIn,
     }
 }
 
@@ -182,5 +184,17 @@ mod tests {
         let mut headers = posted.headers;
         headers.push(accept);
         assert_eq!(r.headers, headers);
+
+        // Every one is a sign-in for the network guard, also when its body
+        // came from a provider-call constructor.
+        assert_eq!(posted.purpose, netguard::Purpose::AiProvider);
+        for r in [
+            request("GET", "https://auth.example/x"),
+            get("https://auth.example/keys"),
+            form("https://auth.example/token", &pairs),
+            json("https://keys.example/keys", &body),
+        ] {
+            assert_eq!(r.purpose, netguard::Purpose::SignIn, "{}", r.url);
+        }
     }
 }

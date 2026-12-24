@@ -11,7 +11,7 @@
 use std::sync::atomic::AtomicBool;
 
 /// A request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HttpRequest {
     /// `POST`, `GET` …
     pub method: String,
@@ -21,6 +21,11 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Vec<u8>,
+    /// Why it is sent: the network guard ([`netguard::check`]) is asked
+    /// about this purpose by the transport, immediately before it connects.
+    /// A provider call by default; sign-in requests say
+    /// [`netguard::Purpose::SignIn`].
+    pub purpose: netguard::Purpose,
 }
 
 impl HttpRequest {
@@ -32,6 +37,7 @@ impl HttpRequest {
             url: url.into(),
             headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
             body: serde_json::to_vec(body).unwrap_or_default(),
+            purpose: netguard::Purpose::AiProvider,
         }
     }
 
@@ -45,6 +51,7 @@ impl HttpRequest {
             url: url.into(),
             headers: vec![("Content-Type".to_owned(), FORM_TYPE.to_owned())],
             body: form_urlencode(pairs).into_bytes(),
+            purpose: netguard::Purpose::AiProvider,
         }
     }
 
@@ -178,6 +185,9 @@ pub enum HttpError {
     Cancelled,
     /// No HTTPS on this system yet.
     Unsupported(String),
+    /// The network guard refused the request before anything was sent
+    /// (the assistant is off, say); the text is its sentence.
+    Denied(String),
 }
 
 impl std::fmt::Display for HttpError {
@@ -186,8 +196,24 @@ impl std::fmt::Display for HttpError {
             Self::BadUrl(u) => write!(f, "cannot read the address {u}"),
             Self::Io(e) => f.write_str(e),
             Self::Cancelled => f.write_str("stopped"),
-            Self::Unsupported(e) => f.write_str(e),
+            Self::Unsupported(e) | Self::Denied(e) => f.write_str(e),
         }
+    }
+}
+
+impl From<netguard::Denied> for HttpError {
+    fn from(d: netguard::Denied) -> Self {
+        Self::Denied(d.why.to_owned())
+    }
+}
+
+/// What a transport tells the network guard it is about to do for a
+/// request to `url`: connect to its host and port.
+#[must_use]
+pub fn reach(url: &Url) -> netguard::Reach {
+    netguard::Reach::Connect {
+        host: url.host.clone(),
+        port: url.port,
     }
 }
 
@@ -688,8 +714,7 @@ mod tests {
                   &id_token_hint=HINT.JWT.TEXT&login_hint=user%40example.invalid\
                   &scope=openid+profile"
                 .to_owned(),
-            headers: Vec::new(),
-            body: Vec::new(),
+            ..HttpRequest::default()
         }
         .redacted();
         assert_eq!(
@@ -745,8 +770,7 @@ mod tests {
             let r = HttpRequest {
                 method: "GET".to_owned(),
                 url: url.to_owned(),
-                headers: Vec::new(),
-                body: Vec::new(),
+                ..HttpRequest::default()
             }
             .redacted();
             assert_eq!(r.url, want);
@@ -826,8 +850,7 @@ mod tests {
         let get = |url: &str| HttpRequest {
             method: "GET".to_owned(),
             url: url.to_owned(),
-            headers: Vec::new(),
-            body: Vec::new(),
+            ..HttpRequest::default()
         };
         let idle = AtomicBool::new(false);
         // Chunks are joined in order; an error status is an answer like

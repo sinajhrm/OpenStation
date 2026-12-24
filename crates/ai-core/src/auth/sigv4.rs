@@ -423,8 +423,7 @@ mod tests {
         HttpRequest {
             method: "GET".to_owned(),
             url: url.to_owned(),
-            headers: Vec::new(),
-            body: Vec::new(),
+            ..HttpRequest::default()
         }
     }
 

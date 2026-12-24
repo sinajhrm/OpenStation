@@ -541,6 +541,29 @@ impl OpenStationApp {
         }
     }
 
+    /// After `api.serve`: when it or MCP is on, a server already listening
+    /// on the port now set keeps running (only its MCP switch is set), else
+    /// it starts (again) on that port; when both are off it stops. Never in
+    /// verification runs.
+    pub(super) fn restart_api(&mut self) {
+        if self.smoke != super::SmokeMode::Off {
+            return;
+        }
+        if self.settings.api_server() || self.settings.mcp_server() {
+            let running = self.api.as_ref().map(crate::server::Server::port);
+            if crate::server::needs_restart(running, self.settings.api_port()) {
+                self.start_api();
+            } else if let Some(s) = self.api.as_ref() {
+                s.set_mcp(self.settings.mcp_server() || self.mcp_forced);
+                self.status = fill(tw(W::ApiStarted), &[&s.port()]);
+            }
+        } else if self.api.is_some() {
+            self.api = None;
+            self.api_error = None;
+            self.status = tw(W::ApiStopped).to_owned();
+        }
+    }
+
     /// Preferences, AI applications.
     pub(super) fn mcp_prefs(&mut self, ui: &mut egui::Ui) {
         let head = ui.strong(tw(W::McpPrefLabel));

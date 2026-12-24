@@ -13,6 +13,10 @@ codec = { path = "../codec" }
 # `controller-api` holds the controller services trait this crate implements
 # for a real controller (decision D1); it has no dependencies of its own.
 controller-api = { path = "../controller-api" }
+# Decision D6: every connection and listener of this crate asks the network
+# guard first (purpose Controller: allowed only while a connection the user
+# asked for holds its permit). Std only, no dependencies of its own.
+netguard = { path = "../netguard" }
 
 [lints]
 workspace = true

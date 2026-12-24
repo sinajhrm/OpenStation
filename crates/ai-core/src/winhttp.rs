@@ -57,6 +57,9 @@ impl Transport for WinHttp {
         cancel: &AtomicBool,
     ) -> Result<HttpHead, HttpError> {
         let url = Url::parse(&req.url)?;
+        // The network guard, before WinHTTP is even opened: refused, the
+        // request sends nothing and looks no name up.
+        netguard::check(req.purpose, crate::http::reach(&url))?;
         let agent = wide(concat!("OpenStation/", env!("CARGO_PKG_VERSION")));
         let access = if url.is_local() {
             WINHTTP_ACCESS_TYPE_NO_PROXY

@@ -106,6 +106,96 @@ fn script_output_never_shows_a_key() {
     let _ = std::fs::remove_dir_all(&profile);
 }
 
+/// `--exec` in a temporary profile (as above), with the network report
+/// written to `report`: (exit code, stdout, stderr).
+fn exec_in(profile: &Path, commands: &str, report: &Path) -> (Option<i32>, String, String) {
+    let home = profile.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_openstation-app"))
+        .args(["--exec", commands])
+        .env("APPDATA", profile)
+        .env("LOCALAPPDATA", profile.join("local"))
+        .env("XDG_CONFIG_HOME", profile)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("OPENSTATION_SECRET_STORE", "memory")
+        .env("OPENSTATION_NET_REPORT", report)
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// "Use the assistant" without a window: off by default, so `ai.test` is
+/// refused before any transport; `ai.enable` switches it on in the same
+/// run (and keeps it in the profile's settings); `net.report` shows the
+/// switches; the report file of every run lists no network attempt.
+#[test]
+fn the_assistant_switch_works_without_a_window_and_net_report_shows_it() {
+    let profile = scratch("switch");
+    let report = profile.join("net.json");
+    let off = netguard::ASSISTANT_OFF;
+
+    // Off: the provider is set up, the test is refused (the last line, as
+    // the run stops at the first failure).
+    let (code, stdout, stderr) = exec_in(
+        &profile,
+        "net.report; ai.provider.add id=x kind=anthropic url=http://127.0.0.1:9 model=m \
+         auth=none; ai.test",
+        &report,
+    );
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("switches: assistant off, local API off, MCP off"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("no network attempt in this session"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!("ai.test: {off}")),
+        "stderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&report).unwrap(),
+        "{\"attempts\":[]}"
+    );
+
+    // On, in the same run; then off again, and the test is refused again.
+    std::fs::remove_file(&report).unwrap();
+    let (code, stdout, stderr) = exec_in(
+        &profile,
+        "ai.enable; net.report; ai.enable on=false; ai.test",
+        &report,
+    );
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("the assistant is on"), "{stdout}");
+    assert!(
+        stdout.contains("switches: assistant on, local API off, MCP off"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stderr.contains(&format!("ai.test: {off}")), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&report).unwrap(),
+        "{\"attempts\":[]}"
+    );
+
+    // Kept in the profile: a later run starts with it on.
+    let (code, stdout, stderr) = exec_in(&profile, "ai.enable; ai.provider.list", &report);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let (code, stdout, _) = exec_in(&profile, "net.report", &report);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains("switches: assistant on, local API off, MCP off"),
+        "stdout:\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
 /// The `--serve` child this test started; ended when the test ends, also
 /// when it fails.
 struct Served(std::process::Child);

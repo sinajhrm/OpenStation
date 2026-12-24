@@ -66,7 +66,9 @@
 //!   `controller_api::RobotController` can stand behind it
 //!   ([`MockBackend::Controller`]), so that the client carries that
 //!   controller's run over the wire;
-//! - the one place that opens a socket, behind a [`Gate`] (private);
+//! - the one place that opens a socket, behind the network guard
+//!   (`netguard`, purpose Controller: only while a Controller permit is
+//!   held) and an optional [`Gate`] (private);
 //! - the WebSocket client of RFC 6455 (private);
 //! - hashes and base64 for sign-in and the WebSocket handshake (private).
 

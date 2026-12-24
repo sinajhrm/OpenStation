@@ -28,6 +28,7 @@ mod displaycmds;
 mod importcmds;
 mod inspect;
 mod measuring;
+mod netcmds;
 mod pathcmds;
 mod perfcmds;
 mod playbackcmds;

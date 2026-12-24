@@ -91,12 +91,18 @@ fn is_port(text: &str) -> bool {
 }
 
 impl Opener for SystemBrowser {
-    /// Open `url` in the default browser, after [`check_url`].
-    // netguard: SignIn (Reach::Spawn { program: "browser" }; the browser is
-    // started to reach the sign-in server, so it is refused while the
-    // assistant is off).
+    /// Open `url` in the default browser, after [`check_url`]. The browser
+    /// is started to reach the sign-in server, so the network guard is
+    /// asked first (a sign-in: refused while the assistant is off).
     fn open(&self, url: &str) -> Result<(), String> {
         check_url(url)?;
+        netguard::check(
+            netguard::Purpose::SignIn,
+            netguard::Reach::Spawn {
+                program: "browser".to_owned(),
+            },
+        )
+        .map_err(|d| d.to_string())?;
         open_os(url)
     }
 }

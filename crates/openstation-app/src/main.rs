@@ -112,6 +112,41 @@ macro_rules! say_err {
     };
 }
 
+/// A test hook: with this variable naming a file, the network guard's
+/// record of this run (every connection, listener and program start,
+/// allowed or refused) is written there as JSON at every exit, and by
+/// `--serve` after every request (it is ended by Ctrl+C, which runs no
+/// code). It writes only that list, so it is harmless in production.
+const NET_REPORT_VAR: &str = "OPENSTATION_NET_REPORT";
+
+/// Write the network report when [`NET_REPORT_VAR`] asks for it.
+fn write_net_report() {
+    if let Some(path) = std::env::var_os(NET_REPORT_VAR)
+        && let Err(e) = std::fs::write(&path, netguard::report_json())
+    {
+        say_err!(
+            "{NET_REPORT_VAR}: cannot write {}: {e}",
+            std::path::Path::new(&path).display()
+        );
+    }
+}
+
+/// End the program with `code`, after the network report.
+fn exit_with(code: i32) -> ! {
+    write_net_report();
+    std::process::exit(code)
+}
+
+/// The network guard's switches as the settings on disk set them (all off
+/// when there are none): the start of every run without a window.
+fn policy_from_settings() {
+    netguard::set_policy(
+        openstation_app::settings::default_store()
+            .map(openstation_app::settings::Settings::load)
+            .map_or_else(netguard::Policy::default, |s| s.net_policy()),
+    );
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
@@ -133,7 +168,7 @@ fn main() -> eframe::Result {
                 Ok(t) => t,
                 Err(e) => {
                     say_err!("{path}: {e}");
-                    std::process::exit(2);
+                    exit_with(2);
                 }
             },
             (_, Some(Some(commands))) => commands,
@@ -142,10 +177,10 @@ fn main() -> eframe::Result {
                     "--script needs a file of commands, --exec the commands (\"help\" lists \
                      them)"
                 );
-                std::process::exit(2);
+                exit_with(2);
             }
         };
-        std::process::exit(run_headless(&text));
+        exit_with(run_headless(&text));
     }
     // MCP for AI applications (they start this): the open window's
     // station when it takes MCP, else a headless one (`--open` a file).
@@ -167,10 +202,10 @@ fn main() -> eframe::Result {
             api_file.as_deref(),
             &log,
         ) {
-            Ok(_) => std::process::exit(0),
+            Ok(_) => exit_with(0),
             Err(e) => {
                 say_err!("OpenStation MCP: {e}");
-                std::process::exit(1);
+                exit_with(1);
             }
         }
     }
@@ -184,7 +219,7 @@ fn main() -> eframe::Result {
                         "--serve takes a port number (default {})",
                         openstation_app::server::DEFAULT_PORT
                     );
-                    std::process::exit(2);
+                    exit_with(2);
                 }
             },
             None => openstation_app::server::DEFAULT_PORT,
@@ -195,7 +230,7 @@ fn main() -> eframe::Result {
             .and_then(|k| args.get(k + 1))
             .map(std::path::PathBuf::from)
             .or_else(openstation_app::server::default_file);
-        std::process::exit(run_server(port, file));
+        exit_with(run_server(port, file));
     }
     // Timing of every frame's parts, slow frames written to the file.
     if let Some(i) = args.iter().position(|a| a == "--perf-log") {
@@ -204,7 +239,7 @@ fn main() -> eframe::Result {
             .map(|p| openstation_app::perf::start(std::path::Path::new(p)));
         if !matches!(started, Some(Ok(()))) {
             say_err!("--perf-log needs a file it can write, e.g. --perf-log frames.txt");
-            std::process::exit(2);
+            exit_with(2);
         }
     }
     // Dev/verification: serve the local API for this run (`--api PORT`,
@@ -231,7 +266,7 @@ fn main() -> eframe::Result {
             Some(path) => smoke = SmokeMode::Shot(path.into()),
             None => {
                 say_err!("--smoke-shot needs a file path, e.g. --smoke-shot shot.png");
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     }
@@ -248,7 +283,7 @@ fn main() -> eframe::Result {
                         "--triangles needs a whole number from {TRIANGLES_MIN} to \
                          {TRIANGLES_MAX}, e.g. --triangles 1000000"
                     );
-                    std::process::exit(2);
+                    exit_with(2);
                 }
             },
         };
@@ -258,7 +293,7 @@ fn main() -> eframe::Result {
                 Some(p) if !p.starts_with("--") => Some(std::path::PathBuf::from(p)),
                 _ => {
                     say_err!("--perf-out needs a file path, e.g. --perf-out perf.json");
-                    std::process::exit(2);
+                    exit_with(2);
                 }
             },
         };
@@ -287,7 +322,7 @@ fn main() -> eframe::Result {
                     "--demo-mode needs one of: shaded, shaded-edges, wireframe, points, bbox \
                      (got {other:?})"
                 );
-                std::process::exit(2);
+                exit_with(2);
             }
         };
     }
@@ -300,7 +335,7 @@ fn main() -> eframe::Result {
                 Ok(f) if (0.0..=1.0).contains(&f) => f,
                 _ => {
                     say_err!("--demo-sim takes an optional playback fraction in 0..=1 (got {s:?})");
-                    std::process::exit(2);
+                    exit_with(2);
                 }
             },
             _ => 0.6,
@@ -317,7 +352,7 @@ fn main() -> eframe::Result {
                     "--open needs a backup folder, .tar, .ostation, or a part file \
                      (.step, .stp, .sat, .stl, .obj, .gltf, .glb)"
                 );
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     }
@@ -335,7 +370,7 @@ fn main() -> eframe::Result {
             }
             _ => {
                 say_err!("--place needs x,y,z in millimetres, e.g. --place 1340.8,-205.3,490");
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     }
@@ -371,7 +406,7 @@ fn main() -> eframe::Result {
                     "--tab needs one of: {} (got {other:?})",
                     TAB_FLAGS.join(", ")
                 );
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     }
@@ -386,7 +421,7 @@ fn main() -> eframe::Result {
                     "--tool needs one of: {} (got {other:?})",
                     TOOL_FLAGS.join(", ")
                 );
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     }
@@ -401,7 +436,7 @@ fn main() -> eframe::Result {
             }
             other => {
                 say_err!("--theme needs one of: dark, light, contrast (got {other:?})");
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     }
@@ -416,7 +451,7 @@ fn main() -> eframe::Result {
                     "--demo-work needs one of: {} (got {other:?})",
                     openstation_app::ui::DEMO_WORK.join(", ")
                 );
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     }
@@ -433,7 +468,7 @@ fn main() -> eframe::Result {
                     "--demo-menu needs one of: {} (got {other:?})",
                     openstation_app::ui::DEMO_MENUS.join(", ")
                 );
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     }
@@ -480,11 +515,14 @@ fn main() -> eframe::Result {
         mcp: args.iter().any(|a| a == "--mcp-window"),
         perf_check,
     };
-    eframe::run_native(
+    let ran = eframe::run_native(
         "OpenStation",
         options,
         Box::new(move |cc| Ok(Box::new(OpenStationApp::new(cc, startup)))),
-    )?;
+    );
+    // The window closed: what it tried on the network.
+    write_net_report();
+    ran?;
     if is_smoke {
         say!("{SMOKE_OK}");
     }
@@ -494,11 +532,11 @@ fn main() -> eframe::Result {
                 for line in &outcome.lines {
                     say!("{line}");
                 }
-                std::process::exit(if outcome.passed { 0 } else { 1 });
+                exit_with(if outcome.passed { 0 } else { 1 });
             }
             None => {
                 say_err!("perf: FAIL - the window closed before the check finished");
-                std::process::exit(1);
+                exit_with(1);
             }
         }
     }
@@ -509,7 +547,19 @@ fn main() -> eframe::Result {
 /// window, on an empty station, until the process is stopped (Ctrl+C).
 fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
     use openstation_app::server::{self, Server};
-    let srv = match Server::start(port, file, std::sync::Arc::new(|| {})) {
+    // The settings' switches, and this run's purpose: the local API and
+    // MCP for as long as it runs.
+    policy_from_settings();
+    netguard::allow(|p| {
+        p.local_api = true;
+        p.mcp = true;
+    });
+    let srv = match Server::start(
+        port,
+        file,
+        std::sync::Arc::new(|| {}),
+        netguard::Purpose::LocalApi,
+    ) {
         Ok(s) => s,
         Err(e) => {
             say_err!("cannot serve on 127.0.0.1:{port}: {e}");
@@ -534,7 +584,11 @@ fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
         app: openstation_app::hook::AppAutomation::default(),
         mode,
     };
+    // Ctrl+C ends this loop without running any code: the report is kept
+    // up to date as it goes.
+    write_net_report();
     loop {
+        let mut served = false;
         if let Some(request) = srv.next_timeout(std::time::Duration::from_millis(50)) {
             // Secret arguments masked, as the Command line shows them.
             say!("> {}", openstation_app::api::masked_line(&request.text));
@@ -543,9 +597,14 @@ fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
                 settings: None,
             };
             server::answer_with(&mut ctx, request);
+            served = true;
         }
         while let Some(job) = srv.try_next_job() {
             openstation_app::mcpserve::answer_job(&mut headless, job);
+            served = true;
+        }
+        if served {
+            write_net_report();
         }
     }
 }
@@ -562,6 +621,9 @@ fn run_headless(text: &str) -> i32 {
             return 2;
         }
     };
+    // The network guard follows the settings on disk from the first
+    // command (`ai.enable` changes both).
+    policy_from_settings();
     let mut app = openstation_app::hook::AppAutomation::default();
     let mut ctx = Ctx {
         app: &mut app,

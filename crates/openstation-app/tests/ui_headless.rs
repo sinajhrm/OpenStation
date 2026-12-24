@@ -1115,6 +1115,13 @@ fn sc_m8_03_fallback_header_and_preferences_for_every_source() {
             .unwrap();
         h.run("ai.fallback provider=anthropic models=openai:gpt-6.2-sol")
             .unwrap();
+        // The assistant is off until the user turns it on (verification
+        // runs keep the settings in memory, with the defaults): asking is
+        // refused and reaches no provider.
+        let off = h.run("ai.ask text=\"Where is the table?\"").unwrap_err();
+        assert_eq!(off.message, tw(W::AiOff));
+        assert!(t.urls.lock().unwrap().is_empty());
+        h.run("ai.enable").unwrap();
         // WHEN the user asks and Anthropic declines.
         h.run("ai.ask text=\"Where is the table?\"").unwrap();
         let mut frames = 0;
@@ -1165,6 +1172,83 @@ fn sc_m8_03_fallback_header_and_preferences_for_every_source() {
             "1. gpt-6.2-sol (openai)",
             tw(W::AiPrefFallbackAdd),
         ] {
+            assert!(
+                texts.iter().any(|t| t == want),
+                "backup open: {with_backup}; {want:?} not in {texts:#?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Use the assistant" in the window, with the demo station and with an
+/// opened backup: the Assistant panel says the assistant is off and offers
+/// to turn it on, asking is refused, `net.report` runs from the Command
+/// line, the panel's button runs `ai.enable`, and Preferences' AI section
+/// starts with the switch and lists the network activity of the session.
+#[test]
+fn the_assistant_switch_and_network_activity_for_every_source() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let dir = scratch("assistant-switch");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        // GIVEN the window (defaults in memory: the assistant off) with
+        // the demo station or the synthetic backup, the Assistant panel
+        // shown.
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 6000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.type_line("view.assistant");
+        h.frames(3);
+        let texts = h.texts();
+        for want in [tw(W::AssistOff), tw(W::AssistTurnOn)] {
+            assert!(
+                texts.iter().any(|t| t == want),
+                "backup open: {with_backup}; {want:?} not in {texts:#?}"
+            );
+        }
+        // WHEN the user asks, THEN it is refused with where to switch it on.
+        let e = h.run("ai.ask text=hello").unwrap_err();
+        assert_eq!(e.message, tw(W::AiOff));
+        // `net.report` from the Command line.
+        h.type_line("net.report");
+        assert!(
+            h.console_commands().iter().any(|c| c == "net.report"),
+            "{:?}",
+            h.console_commands()
+        );
+        assert!(h.status().contains("in this session"), "{}", h.status());
+        // WHEN the user presses the panel's button, THEN the switch is on
+        // (through the engine) and the panel goes on to the provider setup.
+        assert!(
+            h.click_text(tw(W::AssistTurnOn)),
+            "backup open: {with_backup}"
+        );
+        h.frames(3);
+        assert!(
+            h.console_commands()
+                .iter()
+                .any(|c| c == "ai.enable on=true"),
+            "{:?}",
+            h.console_commands()
+        );
+        let texts = h.texts();
+        assert!(
+            texts.iter().any(|t| t == tw(W::AssistNoProvider)),
+            "backup open: {with_backup}; {texts:#?}"
+        );
+        // AND Preferences' AI section starts with the switch and lists the
+        // network activity.
+        h.show_ai_preferences(None);
+        h.frames(4);
+        let texts = h.texts();
+        for want in [tw(W::AiEnable), tw(W::NetActivity)] {
             assert!(
                 texts.iter().any(|t| t == want),
                 "backup open: {with_backup}; {want:?} not in {texts:#?}"

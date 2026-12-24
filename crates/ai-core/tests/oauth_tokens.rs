@@ -35,6 +35,15 @@ const ID: &str = "work";
 /// years), for the tests whose chat client reads the clock itself.
 const CENTURIES: u64 = 10_000_000_000;
 
+/// Start the mock sign-in server. Sign-ins and chats are allowed in this
+/// test process (for the network guard, "Use the assistant" is on), so
+/// every test that talks to the mock starts it through here first; nothing
+/// goes beyond this computer.
+fn start_mock(config: MockConfig) -> Result<MockAuth, String> {
+    netguard::allow(|p| p.assistant = true);
+    MockAuth::start(config)
+}
+
 /// A provider of the mock: its endpoints given one by one, a code sign-in,
 /// no `openid` (so no identity token, and no clock in its checks).
 fn oauth(mock: &MockAuth) -> OAuth {
@@ -179,7 +188,7 @@ impl Drop for TempFolder {
 
 #[test]
 fn refresh_before_expiry_inside_apply() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         access_ttl: 3600,
         ..MockConfig::default()
     })
@@ -230,7 +239,7 @@ fn refresh_before_expiry_inside_apply() {
 
 #[test]
 fn rotated_refresh_token_replaces_old() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = oauth(&mock);
     let (s, rec) = signed_in(&o, NOW);
     let p = provider(&mock, o.clone());
@@ -256,7 +265,7 @@ fn rotated_refresh_token_replaces_old() {
 
     // A server that keeps its refresh tokens sends none back: the kept one
     // stays.
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         rotate_refresh: false,
         ..MockConfig::default()
     })
@@ -276,7 +285,7 @@ fn rotated_refresh_token_replaces_old() {
 
 #[test]
 fn reused_refresh_token_ends_sign_in() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = oauth(&mock);
     let mut rec = sign_in(&o, NOW);
     rec.client_id = Some("openstation-test".to_owned());
@@ -317,7 +326,7 @@ fn reused_refresh_token_ends_sign_in() {
 
 #[test]
 fn not_signed_in_says_how_to_sign_in() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let p = provider(&mock, oauth(&mock));
     let e = bearer(&p, &MemoryStore::default(), &Helpers::default(), NOW).unwrap_err();
     assert_eq!(
@@ -333,7 +342,7 @@ fn not_signed_in_says_how_to_sign_in() {
 
 #[test]
 fn renewal_failure_uses_a_token_still_valid() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = oauth(&mock);
     let (s, rec) = signed_in(&o, NOW);
     let p = provider(&mock, o);
@@ -374,7 +383,7 @@ fn renewal_failure_uses_a_token_still_valid() {
 
 #[test]
 fn concurrent_turns_refresh_once() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = oauth(&mock);
     let (s, _) = signed_in(&o, NOW);
     let p = provider(&mock, o);
@@ -402,7 +411,7 @@ fn concurrent_turns_refresh_once() {
 /// sign-in when it falls due at the same moment: the tokens each got, and
 /// each one's error.
 fn two_programs(lock_dir: Option<&TempFolder>) -> (MockAuth, Vec<Result<String, SignInError>>) {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = oauth(&mock);
     let (s, rec) = signed_in(&o, NOW);
     let p = provider(&mock, o);
@@ -459,7 +468,7 @@ fn two_caches_one_lock_dir_refresh_once() {
 #[test]
 fn stale_lock_file_is_taken_over() {
     let dir = TempFolder::new("stale-lock");
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = oauth(&mock);
     let (s, _) = signed_in(&o, NOW);
     let p = provider(&mock, o);
@@ -554,7 +563,7 @@ fn bearer_of(seen: &Seen) -> String {
 
 #[test]
 fn unauthorized_forces_one_refresh_then_retries() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         access_ttl: CENTURIES,
         ..MockConfig::default()
     })
@@ -595,7 +604,7 @@ fn unauthorized_forces_one_refresh_then_retries() {
 
 #[test]
 fn second_401_is_reported() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         access_ttl: CENTURIES,
         fail: Some(MockFail::ApiRefuses),
         ..MockConfig::default()
@@ -620,7 +629,7 @@ fn second_401_is_reported() {
 
 #[test]
 fn openrouter_key_is_not_retried_after_401() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = OAuth {
         profile: Profile::OpenRouterKey,
         client_id: String::new(),
@@ -667,7 +676,7 @@ fn sign_out(
 
 #[test]
 fn signout_revokes_and_clears_keeps_client_id() {
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = oauth(&mock);
     let mut rec = sign_in(&o, NOW);
     rec.client_id = Some("openstation-test".to_owned());
@@ -772,7 +781,7 @@ fn signout_revokes_and_clears_keeps_client_id() {
 
 #[test]
 fn revoke_failure_still_clears_with_notice() {
-    let mock = MockAuth::start(MockConfig {
+    let mock = start_mock(MockConfig {
         fail: Some(MockFail::RevokeFails),
         ..MockConfig::default()
     })
@@ -891,7 +900,7 @@ impl SecretStore for PausingStore {
 #[test]
 fn signout_is_kept_before_another_chat_can_read_the_old_tokens() {
     // A server without a revocation endpoint: the sign-out is local only.
-    let mock = MockAuth::start(MockConfig::default()).unwrap();
+    let mock = start_mock(MockConfig::default()).unwrap();
     let o = OAuth {
         endpoints: Endpoints::Fixed {
             authorize: format!("{}/authorize", mock.base),

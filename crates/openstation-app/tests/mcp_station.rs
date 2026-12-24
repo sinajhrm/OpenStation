@@ -487,6 +487,31 @@ fn window(server: openstation_app::server::Server, jobs: usize) -> std::thread::
     })
 }
 
+/// AI clients may read what the network guard saw (`net_report`, in Plan
+/// mode too: it reads only), but never get the switches: no tool opens a
+/// listener or turns the assistant on.
+#[test]
+fn net_report_is_a_tool_and_the_network_switches_are_not() {
+    let mut h = headless(PermissionMode::Plan);
+    let list = Session::new()
+        .request("tools/list", &modern(json!({}), false), &mut h, &mut NoPeer)
+        .unwrap();
+    let names: Vec<&str> = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"net_report"), "{names:?}");
+    for hidden in ["api_serve", "ai_enable"] {
+        assert!(!names.contains(&hidden), "{hidden} offered");
+    }
+    let r = call(&mut h, "net_report", json!({}), false);
+    let said = text(&r);
+    assert!(said.contains("in this session"), "{said}");
+    assert!(said.contains("switches: assistant "), "{said}");
+}
+
 fn http(port: u16, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
@@ -515,8 +540,19 @@ fn http(port: u16, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
 
 #[test]
 fn the_window_takes_mcp_over_its_local_api_port() {
-    let server =
-        openstation_app::server::Server::start(0, None, std::sync::Arc::new(|| {})).unwrap();
+    // The local API and MCP are allowed in this test process (the network
+    // guard; the refusal is tested in a process of its own).
+    netguard::allow(|p| {
+        p.local_api = true;
+        p.mcp = true;
+    });
+    let server = openstation_app::server::Server::start(
+        0,
+        None,
+        std::sync::Arc::new(|| {}),
+        netguard::Purpose::LocalApi,
+    )
+    .unwrap();
     let (port, token) = (server.port(), server.token().to_owned());
     let bearer = format!("Bearer {token}");
     // Off: refused.
@@ -594,8 +630,23 @@ fn the_window_takes_mcp_over_its_local_api_port() {
 /// (`openstation-app --mcp`), headless: lines in, lines out.
 #[test]
 fn the_program_serves_mcp_on_its_standard_input_and_output() {
+    // A temporary profile (settings, home and local folders of every
+    // system), so the child reads and writes none of this computer's
+    // settings.
+    let profile = std::env::temp_dir().join(format!(
+        "openstation-mcp-stdio-{}-{}",
+        std::process::id(),
+        mcp::random_hex()
+    ));
+    let home = profile.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_openstation-app"))
         .args(["--mcp", "--headless"])
+        .env("APPDATA", &profile)
+        .env("LOCALAPPDATA", profile.join("local"))
+        .env("XDG_CONFIG_HOME", &profile)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -639,6 +690,7 @@ fn the_program_serves_mcp_on_its_standard_input_and_output() {
         lines[3]
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("headless"));
+    let _ = std::fs::remove_dir_all(&profile);
 }
 
 #[test]

@@ -63,7 +63,7 @@ pub(super) fn apply(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
     })
 }
 
-fn settings<'a>(
+pub(super) fn settings<'a>(
     ctx: &'a mut Ctx<'_>,
     what: &str,
 ) -> Result<&'a mut crate::settings::Settings, ApiError> {
@@ -79,6 +79,7 @@ pub(super) fn mcp_serve(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiE
     let on = a.flag_or("on", true)?;
     let s = settings(ctx, "mcp.serve")?;
     s.set_mcp_server(on).map_err(ApiError::new)?;
+    netguard::set_policy(s.net_policy());
     Ok(Outcome::say(if on {
         format!(
             "AI applications on this computer may connect (MCP, port {}; changes: {} mode)",

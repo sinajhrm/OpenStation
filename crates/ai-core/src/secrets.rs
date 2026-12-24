@@ -380,6 +380,16 @@ impl Helpers {
         {
             return Ok(t.clone());
         }
+        // The token command may go online itself: the network guard allows
+        // it only while the assistant is on (the shell is recorded, not the
+        // command line).
+        netguard::check(
+            netguard::Purpose::TokenHelper,
+            netguard::Reach::Spawn {
+                program: if cfg!(windows) { "cmd" } else { "sh" }.to_owned(),
+            },
+        )
+        .map_err(|d| d.to_string())?;
         let out = if cfg!(windows) {
             std::process::Command::new("cmd")
                 .args(["/C", command])

@@ -494,6 +494,9 @@ pub fn token_request(
         url: url.to_owned(),
         headers,
         body,
+        // A sign-in, for the network guard: allowed only while the
+        // assistant is on.
+        purpose: netguard::Purpose::SignIn,
     }
 }
 
@@ -753,6 +756,7 @@ mod tests {
     /// The tests of the former `secrets::headers`, moved here with it.
     #[test]
     fn keys_come_from_where_the_provider_says() {
+        crate::assistant_on();
         let store = MemoryStore::default();
         let helpers = Helpers::default();
         let env = MapEnv::empty();
@@ -795,6 +799,7 @@ mod tests {
     /// value is masked.
     #[test]
     fn apply_registers_every_secret_it_hands_out() {
+        crate::assistant_on();
         let stored = "osk-auth-stored-7d6c5b4a3f2e";
         let from_env = "osk-auth-env-1a2b3c4d5e6f";
         let from_helper = "osk-auth-helper-9f8e7d6c5b4a";

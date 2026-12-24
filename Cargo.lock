@@ -144,6 +144,7 @@ name = "ai-core"
 version = "0.0.1"
 dependencies = [
  "codec",
+ "netguard",
  "serde_json",
  "windows-sys 0.61.2",
 ]
@@ -749,6 +750,7 @@ version = "0.0.1"
 dependencies = [
  "codec",
  "controller-api",
+ "netguard",
 ]
 
 [[package]]
@@ -1976,6 +1978,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "netguard"
+version = "0.0.1"
+
+[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2369,6 +2375,7 @@ dependencies = [
  "glam",
  "kine",
  "mcp",
+ "netguard",
  "program-ir",
  "rapid-core",
  "rfd",

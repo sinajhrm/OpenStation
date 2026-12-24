@@ -29,6 +29,7 @@ All domain logic lives in UI-agnostic library crates with **zero** rendering or 
 | `automation-api` | Test-automation hook trait (`AutomationHook`) + op/probe vocabulary; zero-dependency; implemented by the UI crate, driven by the E2E harness (ADR-002) |
 | `fuzzkit` | Development-only fuzz engine (RNG, byte and line mutators, ddmin, guarded runs, worker-process pool, crash files, common CLI); standard library only; used only as a dev-dependency, never in the shipped program (D12, ADR-014) |
 | `codec` | Shared primitives: SHA-256, HMAC-SHA-256, SHA-1, MD5 (protocols that name them only), CRC-32, Adler-32, hex, Base64 standard and URL-safe, and an HTTP/1.1 reader (`http1`: message heads by strict or loose rules, body framing, chunked bodies, an answer writer for local servers); zero-dependency, standard library only, opens no socket; used by ai-core, controller-comms and mcp through their door modules (`mcp::b64` and `mcp::sign`), by backup (the station backup format, M7-a2; the manifest hashes through its door module `backup::sha256`, ENG-2c) and by openstation-app (the PNG checksums of `shot.rs`, ENG-2c); no private copy of these primitives is left in another crate (D11, ADR-016) |
+| `netguard` | The network guard: the one place that decides whether OpenStation may connect, listen or start a program (purposes, the switches of the settings, permits for user actions such as connecting to a controller) and the record of every attempt (`net.report`); zero-dependency, standard library only; asked by ai-core, controller-comms and the app immediately before each system call, every site listed in the app's `tests/network_sites.rs` (D6, package M8-3c1) |
 | `openstation-app` | The UI crate (ADR-001, approved): eframe/egui + wgpu application shell; thin layer over the crates above; implements `AutomationHook` |
 
 Dependency direction: **UI → domain crates, never the reverse.** If you feel the need for the reverse, stop and ask the user.
@@ -52,7 +53,7 @@ RAPID compiles into `program-ir`; the interpreter, the 3D path visualization, an
 
 ## Offline-first
 
-Full functionality with no internet. Network is used only for real-controller communication (M6) and, when the user switches the assistant on, for AI providers (M8, ADR-013). With the assistant and the MCP server off, OpenStation opens no network connection (tested). The MCP server and the local API listen on the loopback address only.
+Full functionality with no internet. Network is used only for real-controller communication (M6) and, when the user switches the assistant on, for AI providers (M8, ADR-013). With the assistant and the MCP server off, OpenStation opens no network connection (tested). The MCP server and the local API listen on the loopback address only. Every connection, listener and program start passes the `netguard` crate first ("Use the assistant", the local API and MCP switches, a controller permit while connected).
 
 ## UI / 3D stack — decided by ADR-001 only
 
