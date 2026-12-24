@@ -18,7 +18,7 @@
 //! queues the message, and the client's time limit and stop flag go on
 //! working while it waits for the answer.
 
-use super::ClientError;
+use super::{ClientError, ServerTool};
 use crate::rpc::{self, Incoming};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -78,6 +78,24 @@ pub trait Conn: Send {
     /// itself.
     fn output_tail(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// The session a 2025 Streamable HTTP server gave, while there is
+    /// one. stdio has none.
+    fn session(&self) -> Option<String> {
+        None
+    }
+
+    /// Look at a tool of the server's list before the client keeps it:
+    /// what this transport needs to know of it, and whether it can be
+    /// called this way at all. Streamable HTTP checks the tool's
+    /// `x-mcp-header` marks here; stdio ignores them, as 2026-07-28
+    /// allows, and keeps every tool.
+    ///
+    /// # Errors
+    /// Why the tool is left out, for the user.
+    fn check_tool(&mut self, _tool: &ServerTool) -> Result<(), String> {
+        Ok(())
     }
 }
 

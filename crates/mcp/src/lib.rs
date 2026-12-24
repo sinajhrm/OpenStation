@@ -7,7 +7,9 @@
 //!   generation a server speaks, lists and calls its tools, passes the
 //!   server's questions to the user, and gives a call up when it takes
 //!   too long or the user stops it. It talks over a connection the
-//!   application hands it; it never starts a program itself.
+//!   application hands it (a server process's pipes, or an HTTP sender
+//!   for Streamable HTTP); it never starts a program or opens a network
+//!   connection itself.
 //!
 //! UI-agnostic. It holds:
 //!
@@ -36,7 +38,8 @@ pub mod sign;
 pub mod stdio;
 
 pub use client::{
-    AskUser, Client, ClientError, ClientInfo, Conn, Era, ServerAsk, ServerTool, StdioConn,
+    AskUser, Client, ClientError, ClientInfo, Conn, Era, HttpConn, Poster, ServerAsk, ServerTool,
+    StdioConn,
 };
 pub use serde_json::{Map, Value, json};
 pub use session::{

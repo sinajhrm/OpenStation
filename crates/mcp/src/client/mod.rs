@@ -2,9 +2,10 @@
 //! servers (M8 stage 5).
 //!
 //! A [`Client`] talks to one server over a [`Conn`]. This module holds
-//! what is the same for every transport, and the stdio transport
-//! ([`StdioConn`]); it never starts a program and opens no connection of
-//! its own.
+//! what is the same for every transport, the stdio transport
+//! ([`StdioConn`]) and the Streamable HTTP transport ([`HttpConn`]); it
+//! never starts a program and opens no connection of its own (HTTP goes
+//! through the application's [`Poster`]).
 //!
 //! - **Which generation the server speaks** is found by asking
 //!   `server/discover` first (2026-07-28 stdio rules). A description of
@@ -26,14 +27,22 @@
 //! - A call that takes too long, or that the user stops, is given up
 //!   with `notifications/cancelled` naming its request.
 //!
-//! Left for later: Streamable HTTP (its own package), and listening for
-//! 2026-07-28 change notifications (`subscriptions/listen`); a caller
-//! lists the tools again when the list's `ttlMs` has run out
-//! ([`Client::tools_ttl_ms`]).
+//! - Over **Streamable HTTP** the transport adds what HTTP needs (see
+//!   [`HttpConn`]): the protocol headers, the 2025 session, reading event
+//!   streams, asking a 2025 server for the rest of a broken stream, and
+//!   mirroring `x-mcp-header` parameters. Which generation an HTTP server
+//!   speaks is read from the HTTP answer to `server/discover`.
+//!
+//! Left for later: listening for 2026-07-28 change notifications
+//! (`subscriptions/listen`); a caller lists the tools again when the
+//! list's `ttlMs` has run out ([`Client::tools_ttl_ms`]).
 
 mod conn;
+mod http;
+mod sse;
 
 pub use conn::{Conn, StdioConn, TAIL_LINES};
+pub use http::{HttpConn, Poster};
 
 use crate::rpc::{self, Incoming};
 use crate::session::ToolResult;
@@ -194,6 +203,21 @@ pub enum ClientError {
     /// The server did something the protocol, or what this client
     /// offers, does not allow. The text says what.
     Protocol(String),
+    /// A Streamable HTTP server answered with an HTTP status and no
+    /// JSON-RPC answer to the request.
+    Http {
+        /// The status code.
+        status: u16,
+        /// What the body said (short, on one line; empty when nothing).
+        said: String,
+    },
+    /// The server dropped the answer: a Streamable HTTP stream ended
+    /// before it, and it could not be had another way. The request may
+    /// or may not have been carried out.
+    Lost {
+        /// The method whose answer was lost.
+        method: String,
+    },
 }
 
 impl std::fmt::Display for ClientError {
@@ -236,6 +260,18 @@ impl std::fmt::Display for ClientError {
                 ..
             } => write!(f, "the server refused {method}: {message} (code {code})"),
             Self::Protocol(why) => f.write_str(why),
+            Self::Http { status, said } => {
+                write!(f, "the server answered HTTP {status}")?;
+                if said.is_empty() {
+                    Ok(())
+                } else {
+                    write!(f, ": {said}")
+                }
+            }
+            Self::Lost { method } => write!(
+                f,
+                "the server dropped the answer to {method}; it may or may not have run"
+            ),
         }
     }
 }
@@ -278,7 +314,13 @@ struct Turn<'a> {
     timeout: Duration,
     /// Set when the server says its tool list changed.
     changed: &'a mut bool,
+    /// Where the request's progress goes; when there is one the request
+    /// asks for progress.
+    progress: Option<ProgressRef<'a>>,
 }
+
+/// A borrowed [`Progress`].
+type ProgressRef<'a> = &'a mut (dyn FnMut(&Value) + Send);
 
 impl Turn<'_> {
     fn stopped(&self) -> bool {
@@ -307,6 +349,18 @@ impl Link {
         }
         let id = json!(self.next_id);
         self.next_id += 1;
+        let mut params = params;
+        if turn.progress.is_some()
+            && let Some(obj) = params.as_object_mut()
+        {
+            // Progress is asked for with a token in `_meta`, unique among
+            // the requests in flight (2025-11-25 and 2026-07-28, Progress):
+            // the request's own id, never used twice on a connection.
+            let meta = obj.entry("_meta").or_insert_with(|| json!({}));
+            if let Some(meta) = meta.as_object_mut() {
+                meta.insert("progressToken".to_owned(), id.clone());
+            }
+        }
         self.conn.send(&rpc::request(&id, method, params))?;
         let started = Instant::now();
         // A wait too long to be added to the clock is, in practice, no
@@ -343,11 +397,17 @@ impl Link {
                     }
                     // The late answer to a request given up on earlier.
                 }
-                Some(Incoming::Notification { method: m, .. }) => {
+                Some(Incoming::Notification { method: m, params }) => {
                     if m == "notifications/tools/list_changed" {
                         *turn.changed = true;
+                    } else if m == "notifications/progress"
+                        && params.get("progressToken") == Some(&id)
+                        && let Some(progress) = turn.progress.as_deref_mut()
+                    {
+                        progress(&params);
                     }
-                    // Progress, log lines and the like: nothing to do.
+                    // Log lines, progress of other requests and the
+                    // like: nothing to do.
                 }
                 Some(Incoming::Request {
                     id: rid,
@@ -532,6 +592,7 @@ fn handshake(
             cancel: None,
             timeout,
             changed: &mut changed,
+            progress: None,
         },
     )
 }
@@ -589,8 +650,14 @@ fn discover(
                     None => return Err(no_common_version(&speaks)),
                 }
             }
-            // Any other error, whatever its code, or no answer: 2025.
-            Err(e @ (ClientError::Rpc { .. } | ClientError::Timeout { .. })) => {
+            // Any other error, whatever its code, or no answer: 2025. Over
+            // HTTP the transport turns every answer that is not a 2026
+            // server's into an HTTP error.
+            Err(
+                e @ (ClientError::Rpc { .. }
+                | ClientError::Timeout { .. }
+                | ClientError::Http { .. }),
+            ) => {
                 return Ok(Probed::Legacy(Some(e.to_string())));
             }
             Err(e) => return Err(e),
@@ -631,13 +698,28 @@ fn initialize(
         "capabilities": {"elicitation": {}},
         "clientInfo": {"name": info.name, "version": info.version},
     });
-    let result = handshake(link, "initialize", params, timeout).map_err(|e| match (&e, probe) {
-        (ClientError::Rpc { .. } | ClientError::Timeout { .. }, Some(probe)) => {
-            ClientError::Protocol(format!(
-                "this does not answer as an MCP server OpenStation can use. As a 2026-07-28 server: {probe}. As a 2025 server: {e}."
-            ))
+    let result = handshake(link, "initialize", params, timeout).map_err(|e| {
+        // ASSUMPTION: a server of the deprecated HTTP+SSE transport
+        // (2024-11-05) refuses a POSTed initialize with a 4xx status (the
+        // 2025 specifications' backwards-compatibility notes). OpenStation
+        // does not speak that transport, and says so.
+        let old_transport = if matches!(e, ClientError::Http { status: 400..=499, .. }) {
+            " If this is a server of the older HTTP+SSE transport (2024-11-05), OpenStation does not support that deprecated transport."
+        } else {
+            ""
+        };
+        match (&e, probe) {
+            (
+                ClientError::Rpc { .. } | ClientError::Timeout { .. } | ClientError::Http { .. },
+                Some(probe),
+            ) => ClientError::Protocol(format!(
+                "this does not answer as an MCP server OpenStation can use. As a 2026-07-28 server: {probe}. As a 2025 server: {e}.{old_transport}"
+            )),
+            (ClientError::Http { .. }, None) if !old_transport.is_empty() => {
+                ClientError::Protocol(format!("{e}.{old_transport}"))
+            }
+            _ => e,
         }
-        _ => e,
     })?;
     let version = result
         .get("protocolVersion")
@@ -666,7 +748,7 @@ fn initialize(
         Era::Legacy {
             version: version.to_owned(),
             caps,
-            session: None,
+            session: link.conn.session(),
         },
         result.get("serverInfo"),
         &result,
@@ -780,6 +862,10 @@ fn answer_inputs(
     Ok(answers)
 }
 
+/// Where the progress of tool calls goes: each `notifications/progress`
+/// for the call in flight, as its `params` ([`Client::set_progress`]).
+pub type Progress = Box<dyn FnMut(&Value) + Send>;
+
 /// A connection to one MCP server, past the handshake.
 pub struct Client {
     link: Link,
@@ -796,6 +882,8 @@ pub struct Client {
     /// The server said its tool list changed since [`Client::list_tools`]
     /// was last called (2025 servers; see the module text for 2026).
     pub tools_changed: bool,
+    /// Where the progress of tool calls goes ([`Client::set_progress`]).
+    progress: Option<Progress>,
 }
 
 impl std::fmt::Debug for Client {
@@ -804,6 +892,7 @@ impl std::fmt::Debug for Client {
             .field("name", &self.name)
             .field("era", &self.era)
             .field("tools_changed", &self.tools_changed)
+            .field("progress", &self.progress.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -871,7 +960,18 @@ impl Client {
             warnings: Vec::new(),
             tools_ttl_ms: None,
             tools_changed: false,
+            progress: None,
         })
+    }
+
+    /// Where the progress of tool calls goes from here on (`None`: no
+    /// longer asked for). While there is one, every `tools/call` asks the
+    /// server for progress (a `progressToken` in its `_meta`), and each
+    /// `notifications/progress` for the call in flight is handed over as
+    /// its `params` (`progressToken`, `progress`, and `total` and
+    /// `message` when the server gives them). A server may send none.
+    pub fn set_progress(&mut self, progress: Option<Progress>) {
+        self.progress = progress;
     }
 
     /// The generation the server speaks. It holds for as long as the
@@ -959,7 +1059,12 @@ impl Client {
             }
             Era::Legacy { .. } => Rules::Legacy,
         };
-        self.link.exchange(
+        let progress = if method == "tools/call" {
+            self.progress.as_deref_mut().map(|p| p as ProgressRef<'_>)
+        } else {
+            None
+        };
+        let answer = self.link.exchange(
             method,
             Value::Object(params),
             &mut Turn {
@@ -969,8 +1074,14 @@ impl Client {
                 cancel,
                 timeout,
                 changed: &mut self.tools_changed,
+                progress,
             },
-        )
+        );
+        // A Streamable HTTP server that forgot its session got a new one.
+        if let Era::Legacy { session, .. } = &mut self.era {
+            *session = self.link.conn.session();
+        }
+        answer
     }
 
     /// Every tool the server offers, following its pages. Tools this
@@ -978,7 +1089,10 @@ impl Client {
     /// [`Client::take_warnings`]. Clears [`Client::tools_changed`].
     ///
     /// On stdio an `x-mcp-header` annotation in a tool's schema means
-    /// nothing and is left as it is.
+    /// nothing and is left as it is. Over Streamable HTTP a tool whose
+    /// annotations break the rules is left out (2026-07-28: clients must
+    /// reject such tools), and the others' marked parameters travel as
+    /// headers too.
     ///
     /// # Errors
     /// The server is gone, refused, took too long, or its pages never
@@ -1001,7 +1115,10 @@ impl Client {
                 ));
             };
             for raw in page {
-                match tool_of(raw) {
+                match tool_of(raw).and_then(|tool| {
+                    self.link.conn.check_tool(&tool)?;
+                    Ok(tool)
+                }) {
                     Ok(tool) => tools.push(tool),
                     Err(why) => self.warnings.push(why),
                 }
@@ -1034,6 +1151,24 @@ impl Client {
         )))
     }
 
+    /// Tell this connection about tools listed on an earlier one (a list
+    /// kept with a chat), without asking the server again. Over
+    /// Streamable HTTP the parameters marked with `x-mcp-header` travel
+    /// as headers only for tools the connection knows, from
+    /// [`Client::list_tools`] or from here. Returns the tools that may be
+    /// called; one whose marks break the rules is left out, with a line
+    /// in [`Client::take_warnings`], as `list_tools` does.
+    pub fn know_tools(&mut self, tools: &[ServerTool]) -> Vec<ServerTool> {
+        let mut kept = Vec::new();
+        for tool in tools {
+            match self.link.conn.check_tool(tool) {
+                Ok(()) => kept.push(tool.clone()),
+                Err(why) => self.warnings.push(why),
+            }
+        }
+        kept
+    }
+
     /// Call a tool. A 2026-07-28 server's questions (`input_required`)
     /// and a 2025 server's (`elicitation/create`) go to `ask`. `cancel`
     /// is the user's Stop; `timeout` is how long the server may take
@@ -1042,6 +1177,12 @@ impl Client {
     ///
     /// A tool that fails comes back as a result with
     /// [`ToolResult::is_error`], not as an error.
+    ///
+    /// Over Streamable HTTP, call [`Client::list_tools`] (or
+    /// [`Client::know_tools`] with a kept list) on this connection first:
+    /// a tool the connection was not told about is called without its
+    /// `Mcp-Param-*` headers, and a 2026-07-28 server that checks them may
+    /// refuse the call.
     ///
     /// # Errors
     /// The server is gone, refused the call, took too long (the call is
