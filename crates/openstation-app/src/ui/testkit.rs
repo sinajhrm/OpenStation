@@ -800,6 +800,26 @@ impl Headless {
         self.app.show_preferences = true;
     }
 
+    /// Close the Preferences window, as its close button does (from the
+    /// next frame).
+    pub fn close_preferences(&mut self) {
+        self.app.show_preferences = false;
+    }
+
+    /// Keep the window's keys in `store` (a test's own: a counting or a
+    /// slow one) in place of memory. The assistant's settings start again,
+    /// in memory with that store, so call it before setting providers up.
+    pub fn use_key_store(&mut self, store: std::sync::Arc<dyn ai_core::secrets::SecretStore>) {
+        self.app.settings.ai = crate::assistant::AiSettings::with_store(None, store);
+    }
+
+    /// Read the kept keys on a thread of their own, as the window does at
+    /// start with "Use the assistant" on (call it after
+    /// [`Headless::use_key_store`] and setting providers up).
+    pub fn prime_keys(&mut self) {
+        self.app.assistant_prime_keys_now();
+    }
+
     /// End a background Python install as its task does, with this result
     /// (the real install downloads, so tests give its end instead).
     ///

@@ -942,6 +942,8 @@ impl OpenStationApp {
             if keys {
                 self.show_shortcuts = true;
             }
+        } else {
+            self.assistant_prefs_closed();
         }
         if self.show_shortcuts {
             self.shortcuts_window(ctx);

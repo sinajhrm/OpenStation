@@ -132,6 +132,125 @@ pub(super) struct AssistUi {
     /// chat they belong to.
     open_tools: std::collections::BTreeSet<usize>,
     tools_chat: String,
+    /// Preferences: what is known about the kept keys, read off the
+    /// window's thread.
+    keys: KeyRows,
+}
+
+/// Preferences' rows of kept keys ("key kept", "no key yet"). The window
+/// never asks the key store on its own thread: on macOS and Linux each read
+/// starts a program (`security`, `secret-tool`) that may wait for the key
+/// ring's unlock dialog, and Windows takes the same path with Credential
+/// Manager. A row shows what the store remembers
+/// ([`ai_core::secrets::SecretStore::peek`]) or what a check on a thread of
+/// its own found ([`assistant::KeyCheck`]), and "checking the key store"
+/// until then.
+///
+/// When the store is asked: when Preferences opens (for every provider
+/// whose key the store does not already remember: a read that failed is
+/// asked again then), after a key is kept or forgotten through the engine
+/// ([`assistant::AiSettings::key_writes`]), and for a provider set up while
+/// Preferences is open; never again on a frame by itself, so a failed read
+/// is tried again only on one of those occasions (docs/decisions.md,
+/// package REL-c3).
+///
+/// One check at a time, the start's ([`assistant::AiSettings::prime_secrets`])
+/// included: while one still runs, no other starts. A check still running
+/// when Preferences opens again is that opening's check; one still running
+/// when a key changed is waited for, its answers not looked at, and the
+/// store asked again after it.
+#[derive(Default)]
+pub(super) struct KeyRows {
+    /// Preferences has been drawn since it last opened.
+    open: bool,
+    /// The key changes ([`assistant::AiSettings::key_writes`]) the checks
+    /// below follow.
+    writes: u64,
+    /// The checks since then, oldest first.
+    checks: Vec<assistant::KeyCheck>,
+    /// A check started before the last key change and still running: no
+    /// other starts until it ends, and its answers are not looked at.
+    stale: Option<assistant::KeyCheck>,
+}
+
+/// What a row says about a kept key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyShown {
+    Kept,
+    NoKey,
+    /// The store could not be read (with its reason when known).
+    Unread(Option<String>),
+    Checking,
+}
+
+impl KeyRows {
+    /// Each frame Preferences is drawn: start a check when one is due (see
+    /// the type's text). Never waits.
+    fn frame(
+        &mut self,
+        ai: &assistant::AiSettings,
+        store: &dyn ai_core::secrets::SecretStore,
+        wake: assistant::Wake,
+    ) {
+        let writes = ai.key_writes();
+        let changed = self.writes != writes;
+        if !self.open || changed {
+            self.open = true;
+            self.writes = writes;
+            // Only the newest check can still be running (no check starts
+            // while one runs): it is kept, as this opening's check or, after
+            // a key change, as one to wait for.
+            let running = self.checks.pop().filter(|c| !c.done());
+            self.checks.clear();
+            if let Some(c) = running {
+                if changed {
+                    self.stale = Some(c);
+                } else {
+                    self.checks.push(c);
+                }
+            }
+        }
+        if self.stale.as_ref().is_some_and(|c| !c.done()) {
+            return;
+        }
+        self.stale = None;
+        if self.checks.last().is_some_and(|c| !c.done()) {
+            return;
+        }
+        let due: Vec<String> = ai
+            .stored_key_names()
+            .into_iter()
+            .filter(|n| {
+                !matches!(store.peek(n), Some(Some(_))) && !self.checks.iter().any(|c| c.covers(n))
+            })
+            .collect();
+        if !due.is_empty() {
+            self.checks.push(ai.check_keys(due, Some(wake)));
+        }
+    }
+
+    /// What the row of the key kept under `name` says. Never waits.
+    fn shown(&self, store: &dyn ai_core::secrets::SecretStore, name: &str) -> KeyShown {
+        let peeked = store.peek(name);
+        match peeked {
+            Some(Some(true)) => return KeyShown::Kept,
+            Some(Some(false)) => return KeyShown::NoKey,
+            _ => {}
+        }
+        if let Some(check) = self.checks.iter().rev().find(|c| c.covers(name)) {
+            return match check.answer(name) {
+                Some(Ok(true)) => KeyShown::Kept,
+                Some(Ok(false)) => KeyShown::NoKey,
+                Some(Err(why)) => KeyShown::Unread(Some(why)),
+                None => KeyShown::Checking,
+            };
+        }
+        if peeked == Some(None) {
+            KeyShown::Unread(None)
+        } else {
+            KeyShown::Checking
+        }
+    }
 }
 
 /// How often Preferences read the spending again from disk while no chat
@@ -219,6 +338,38 @@ impl OpenStationApp {
     /// a scripted provider: no network).
     pub(super) fn set_assistant_transport(&mut self, t: Arc<dyn Transport>) {
         self.assist.transport = Some(t);
+    }
+
+    /// Preferences is not shown this frame: its next showing is an opening,
+    /// which asks the key store again ([`KeyRows`]).
+    pub(super) fn assistant_prefs_closed(&mut self) {
+        self.assist.keys.open = false;
+    }
+
+    /// At start, with "Use the assistant" on: the kept keys are read on a
+    /// thread of their own, so that a store that remembers its answers
+    /// (macOS, Linux) has them before Preferences or a chat asks.
+    pub(super) fn assistant_prime_keys(&mut self) {
+        if self.settings.ai_enabled() {
+            self.assistant_prime_keys_now();
+        }
+    }
+
+    /// Read the kept keys on a thread of their own now. Preferences takes
+    /// this check as its own while it runs, so opening Preferences before it
+    /// ended starts no second read of the store ([`KeyRows`]).
+    pub(super) fn assistant_prime_keys_now(&mut self) {
+        let wake = self.assist_wake();
+        let keys = &mut self.assist.keys;
+        // No check starts while one runs: one still running stays.
+        if keys.stale.as_ref().is_some_and(|c| !c.done())
+            || keys.checks.last().is_some_and(|c| !c.done())
+        {
+            return;
+        }
+        // The window is drawn again when it ends (Preferences may show its
+        // rows by then).
+        keys.checks.push(self.settings.ai.prime_secrets(Some(wake)));
     }
 
     fn assist_wake(&self) -> assistant::Wake {
@@ -2045,6 +2196,10 @@ impl OpenStationApp {
         }
         let presets = ai_core::providers::presets();
         let store = self.settings.ai.secrets();
+        let wake = self.assist_wake();
+        self.assist
+            .keys
+            .frame(&self.settings.ai, store.as_ref(), wake);
         let default = self.settings.ai.default.clone();
         if self.settings.ai.providers.is_empty() {
             ui.label(egui::RichText::new(tw(W::AiPrefNone)).small().weak());
@@ -2067,18 +2222,20 @@ impl OpenStationApp {
                 }
             });
             ui.indent(("ai_provider", p.id.as_str()), |ui| {
+                // Why the key store could not be read, on hover.
+                let mut unread_why: Option<String> = None;
                 let sign_in = match &p.auth {
                     ai_core::providers::Auth::None => tw(W::AiPrefNoSignIn).to_owned(),
                     ai_core::providers::Auth::StoredKey(_) => {
-                        if store
-                            .get(&ai_core::secrets::key_name(&p.id))
-                            .ok()
-                            .flatten()
-                            .is_some()
-                        {
-                            tw(W::AiPrefKeyKept).to_owned()
-                        } else {
-                            tw(W::AiPrefNoKey).to_owned()
+                        let name = ai_core::secrets::key_name(&p.id);
+                        match self.assist.keys.shown(store.as_ref(), &name) {
+                            KeyShown::Kept => tw(W::AiPrefKeyKept).to_owned(),
+                            KeyShown::NoKey => tw(W::AiPrefNoKey).to_owned(),
+                            KeyShown::Checking => tw(W::AiPrefKeyChecking).to_owned(),
+                            KeyShown::Unread(why) => {
+                                unread_why = why;
+                                tw(W::AiPrefKeyUnread).to_owned()
+                            }
                         }
                     }
                     ai_core::providers::Auth::EnvKey(_, v) => fill(tw(W::AiPrefKeyEnv), &[v]),
@@ -2099,7 +2256,10 @@ impl OpenStationApp {
                     }
                     ai_core::providers::Auth::OAuth(_) => tw(W::AiPrefOAuth).to_owned(),
                 };
-                ui.label(egui::RichText::new(sign_in).small());
+                let said = ui.label(egui::RichText::new(sign_in).small());
+                if let Some(why) = unread_why {
+                    said.on_hover_text(why);
+                }
                 if matches!(p.auth, ai_core::providers::Auth::StoredKey(_)) {
                     ui.horizontal(|ui| {
                         if self.assist.key_for != p.id {

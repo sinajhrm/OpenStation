@@ -1447,6 +1447,9 @@ pub struct AiSettings {
     /// The key store given to these settings ([`AiSettings::with_store`]),
     /// in place of the system's.
     store: Option<InjectedStore>,
+    /// Keys kept or forgotten through these settings
+    /// ([`AiSettings::key_writes`]).
+    key_writes: KeyWrites,
 }
 
 /// A key store given to [`AiSettings`] (tests, verification runs). Two
@@ -1569,6 +1572,7 @@ impl AiSettings {
                 .unwrap_or_default(),
             where_: None,
             store: None,
+            key_writes: KeyWrites::default(),
         }
     }
 
@@ -1733,6 +1737,176 @@ impl AiSettings {
     pub fn compact_share(&self) -> f64 {
         self.compact_at.unwrap_or(0.8)
     }
+
+    /// The key-store names (`OpenStation/ai/<id>`) of the providers that
+    /// sign in with a kept key, in the providers' order.
+    #[must_use]
+    pub fn stored_key_names(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .filter(|p| matches!(p.auth, ai_core::providers::Auth::StoredKey(_)))
+            .map(|p| ai_core::secrets::key_name(&p.id))
+            .collect()
+    }
+
+    /// Ask the key store once for every kept key of the providers, on a
+    /// thread of its own, and return at once. A store that remembers its
+    /// answers ([`ai_core::secrets::Cached`], the store of macOS and Linux)
+    /// then answers [`ai_core::secrets::SecretStore::peek`] for them, so a
+    /// window never waits for it: on those systems each read starts a
+    /// program that may wait for the key ring's unlock dialog. The check
+    /// itself says what it found for any store ([`KeyCheck::answer`]);
+    /// `wake` is called when it has every answer.
+    #[must_use]
+    pub fn prime_secrets(&self, wake: Option<Wake>) -> KeyCheck {
+        self.check_keys(self.stored_key_names(), wake)
+    }
+
+    /// Ask the key store for these names on a thread of its own (the store
+    /// [`AiSettings::secrets`] gives) and return at once; `wake` is called
+    /// when every name has its answer.
+    #[must_use]
+    pub fn check_keys(&self, names: Vec<String>, wake: Option<Wake>) -> KeyCheck {
+        KeyCheck::start(self.secrets(), names, wake)
+    }
+
+    /// How many keys were kept or forgotten through these settings so far
+    /// (`ai.key`, `ai.provider.remove`): Preferences asks the key store
+    /// again when this changes, and otherwise only when it opens
+    /// (docs/decisions.md, package REL-c3).
+    #[must_use]
+    pub fn key_writes(&self) -> u64 {
+        self.key_writes.0
+    }
+
+    /// A key was kept or forgotten (or its store was asked to): see
+    /// [`AiSettings::key_writes`]. Counted whether or not the store
+    /// succeeded, since a failed write may still have changed what it
+    /// holds.
+    pub(crate) fn note_key_write(&mut self) {
+        self.key_writes.0 = self.key_writes.0.wrapping_add(1);
+    }
+}
+
+/// How many keys were kept or forgotten through one [`AiSettings`]. Not
+/// part of what two settings are equal by: it counts events, it is no
+/// setting.
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyWrites(u64);
+
+impl PartialEq for KeyWrites {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// A read of the key store on a thread of its own
+/// ([`AiSettings::prime_secrets`], [`AiSettings::check_keys`]): for each
+/// name it was given, whether a key is kept, or why the store could not
+/// say. Never the key itself: a key read is registered with
+/// [`ai_core::secrets::Redactor`] (scrubbed from every text from then on)
+/// and dropped. Preferences shows its rows from this and from
+/// [`ai_core::secrets::SecretStore::peek`], so the window never waits for
+/// a key store on its own thread, on any system.
+#[derive(Debug, Clone)]
+pub struct KeyCheck {
+    names: Vec<String>,
+    state: std::sync::Arc<std::sync::Mutex<KeyCheckState>>,
+}
+
+/// What a [`KeyCheck`] has found so far.
+#[derive(Debug, Default)]
+struct KeyCheckState {
+    /// Per name answered: `Ok(kept)`, or the store's error.
+    answers: std::collections::HashMap<String, Result<bool, String>>,
+    /// Every name has its answer.
+    done: bool,
+}
+
+impl KeyCheck {
+    fn start(
+        store: std::sync::Arc<dyn ai_core::secrets::SecretStore>,
+        names: Vec<String>,
+        wake: Option<Wake>,
+    ) -> Self {
+        let check = Self {
+            names,
+            state: std::sync::Arc::default(),
+        };
+        if check.names.is_empty() {
+            check.lock().done = true;
+            return check;
+        }
+        let (names, state) = (check.names.clone(), std::sync::Arc::clone(&check.state));
+        let spawned = std::thread::Builder::new()
+            .name("openstation-key-check".to_owned())
+            .spawn(move || {
+                for name in names {
+                    let answer = match store.get(&name) {
+                        Ok(Some(key)) => {
+                            ai_core::secrets::Redactor::register(&key);
+                            Ok(true)
+                        }
+                        Ok(None) => Ok(false),
+                        Err(e) => Err(ai_core::secrets::Redactor::scrub(&e).into_owned()),
+                    };
+                    lock_state(&state).answers.insert(name, answer);
+                }
+                lock_state(&state).done = true;
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if let Err(e) = spawned {
+            // No thread: every name reads as failed now, and is asked again
+            // at the next occasion (Preferences opening, a key change).
+            let why = format!("no thread could be started to read the key store: {e}");
+            let mut s = check.lock();
+            for name in &check.names {
+                s.answers.insert(name.clone(), Err(why.clone()));
+            }
+            s.done = true;
+        }
+        check
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, KeyCheckState> {
+        lock_state(&self.state)
+    }
+
+    /// The names this check asks for.
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// This check asks for `name`.
+    #[must_use]
+    pub fn covers(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// What the store answered for `name`: `None` while it has not
+    /// answered yet (or the name is not this check's), `Some(Ok(kept))`, or
+    /// `Some(Err(why))` when the store could not be read.
+    #[must_use]
+    pub fn answer(&self, name: &str) -> Option<Result<bool, String>> {
+        self.lock().answers.get(name).cloned()
+    }
+
+    /// Every name has its answer.
+    #[must_use]
+    pub fn done(&self) -> bool {
+        self.lock().done
+    }
+}
+
+fn lock_state(state: &std::sync::Mutex<KeyCheckState>) -> std::sync::MutexGuard<'_, KeyCheckState> {
+    // The answers are only ever inserted one by one: a holder that
+    // panicked left them whole.
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The context window of a provider's model (tokens).
@@ -2408,6 +2582,176 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.get(&name).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key store that counts its reads, notes which thread asked, and
+    /// answers only once it is let go (each wait bounded at 5 s, after
+    /// which the read fails), or fails when broken.
+    #[derive(Default)]
+    struct Gate {
+        store: ai_core::secrets::MemoryStore,
+        gets: std::sync::atomic::AtomicUsize,
+        askers: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+        open: std::sync::atomic::AtomicBool,
+        broken: std::sync::atomic::AtomicBool,
+    }
+
+    impl SecretStore for Gate {
+        fn get(&self, name: &str) -> Result<Option<String>, String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.askers
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+            self.gets.fetch_add(1, SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self.open.load(SeqCst) {
+                if std::time::Instant::now() > deadline {
+                    return Err("never let go".to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if self.broken.load(SeqCst) {
+                return Err("the key ring is locked".to_owned());
+            }
+            self.store.get(name)
+        }
+        fn set(&self, name: &str, value: &str) -> Result<(), String> {
+            self.store.set(name, value)
+        }
+        fn delete(&self, name: &str) -> Result<(), String> {
+            self.store.delete(name)
+        }
+    }
+
+    /// Waits until `done` holds, for at most `limit`; whether it did.
+    fn within(limit: std::time::Duration, done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while !done() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[test]
+    fn prime_secrets_fills_the_cache_off_thread() {
+        use ai_core::secrets::{Cached, key_name};
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::Duration;
+        // A made-up key, never a real one.
+        let key = "osk-prime-7e6d5c4b3a29-made-up";
+        let gate = Arc::new(Cached::new(Gate::default()));
+        let dir = scratch("prime-secrets");
+        let mut ai = AiSettings::with_store(Some(dir.clone()), gate.clone());
+        let preset = ai_core::providers::presets().remove(0).provider;
+        assert!(matches!(
+            preset.auth,
+            ai_core::providers::Auth::StoredKey(_)
+        ));
+        let with_id = |id: &str| {
+            let mut p = preset.clone();
+            p.id = id.to_owned();
+            p
+        };
+        let mut signs_in_with_nothing = with_id("none");
+        signs_in_with_nothing.auth = ai_core::providers::Auth::None;
+        ai.providers = vec![with_id("kept"), signs_in_with_nothing, with_id("empty")];
+        let (kept, empty) = (key_name("kept"), key_name("empty"));
+        gate.inner().store.set(&kept, key).unwrap();
+        // (Keys are compared, never printed by a failing assertion.)
+        assert!(Redactor::scrub(key) == key, "registered before priming");
+
+        // GIVEN a store that does not answer yet. WHEN the keys are primed,
+        // THEN the call returns at once, and the store is asked on another
+        // thread, for the providers with a kept key only.
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: Wake = {
+            let woken = Arc::clone(&woken);
+            Arc::new(move || {
+                woken.fetch_add(1, SeqCst);
+            })
+        };
+        let started = std::time::Instant::now();
+        let check = ai.prime_secrets(Some(wake));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "prime_secrets waited for the store: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(check.names(), [kept.clone(), empty.clone()]);
+        assert!(within(Duration::from_secs(5), || gate
+            .inner()
+            .gets
+            .load(SeqCst)
+            >= 1));
+        assert!(!check.done());
+        assert_eq!(woken.load(SeqCst), 0, "woken before the store answered");
+        assert_eq!(
+            gate.peek(&kept),
+            None,
+            "nothing known before the store answered"
+        );
+        let me = std::thread::current().id();
+        assert!(!gate.inner().askers.lock().unwrap().contains(&me));
+        // WHEN the store answers, THEN the cache knows within a second.
+        gate.inner().open.store(true, SeqCst);
+        assert!(within(Duration::from_secs(1), || {
+            gate.peek(&kept).is_some() && gate.peek(&empty).is_some()
+        }));
+        assert_eq!(gate.peek(&kept), Some(Some(true)));
+        assert_eq!(gate.peek(&empty), Some(Some(false)));
+        assert!(within(Duration::from_secs(1), || check.done()));
+        // The window that waits for it is woken once, when it is done.
+        assert!(within(Duration::from_secs(1), || woken.load(SeqCst) == 1));
+        assert_eq!(check.answer(&kept), Some(Ok(true)));
+        assert_eq!(check.answer(&empty), Some(Ok(false)));
+        assert_eq!(check.answer(&key_name("none")), None);
+        // The key read is scrubbed from every text from now on; the check
+        // shows whether it is kept, never what it is.
+        assert!(
+            Redactor::scrub(&format!("[{key}]")) == "[••••]",
+            "the key read is not registered"
+        );
+        assert!(
+            !format!("{check:?}").contains(key),
+            "the check shows the key"
+        );
+        // Later reads come from the cache: the store was asked twice.
+        for _ in 0..10 {
+            assert!(ai.secrets().get(&kept).unwrap().as_deref() == Some(key));
+        }
+        assert_eq!(gate.inner().gets.load(SeqCst), 2);
+        assert!(!gate.inner().askers.lock().unwrap().contains(&me));
+
+        // GIVEN a locked key ring. WHEN the keys are primed, THEN the failed
+        // reads are known as failed, with the store's reason ...
+        gate.forget_all();
+        gate.inner().broken.store(true, SeqCst);
+        let failed = ai.prime_secrets(None);
+        assert!(within(Duration::from_secs(1), || failed.done()));
+        assert_eq!(gate.peek(&kept), Some(None));
+        assert_eq!(
+            failed.answer(&kept),
+            Some(Err("the key ring is locked".to_owned()))
+        );
+        assert_eq!(gate.inner().gets.load(SeqCst), 4);
+        // ... and nothing asks the store again by itself: only the next
+        // priming does, once per key.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(gate.inner().gets.load(SeqCst), 4);
+        gate.inner().broken.store(false, SeqCst);
+        let again = ai.prime_secrets(None);
+        assert!(within(Duration::from_secs(1), || again.done()));
+        assert_eq!(gate.inner().gets.load(SeqCst), 6);
+        assert_eq!(gate.peek(&kept), Some(Some(true)));
+        // No provider with a kept key: nothing is asked, and it is done.
+        let none = AiSettings::with_store(None, gate.clone()).prime_secrets(None);
+        assert!(none.done() && none.names().is_empty());
+        assert_eq!(gate.inner().gets.load(SeqCst), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

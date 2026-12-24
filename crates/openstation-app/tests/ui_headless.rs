@@ -3540,3 +3540,220 @@ fn sc_m0_03_the_next_start_card_for_a_station_and_a_backup() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A key store for the window that counts its reads, notes which threads
+/// asked, and answers only once it is let go (each wait bounded at 10 s,
+/// after which the read fails), or fails while broken: a key ring whose
+/// unlock dialog nobody answers yet, then a locked one. Its clones share
+/// one state, so a test keeps a handle on a store it wrapped in
+/// [`ai_core::secrets::Cached`].
+#[derive(Default, Clone)]
+struct SlowKeys(std::sync::Arc<SlowState>);
+
+#[derive(Default)]
+struct SlowState {
+    store: ai_core::secrets::MemoryStore,
+    gets: std::sync::atomic::AtomicUsize,
+    askers: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    open: std::sync::atomic::AtomicBool,
+    broken: std::sync::atomic::AtomicBool,
+}
+
+impl ai_core::secrets::SecretStore for SlowKeys {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let s = &self.0;
+        s.askers.lock().unwrap().push(std::thread::current().id());
+        s.gets.fetch_add(1, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !s.open.load(SeqCst) {
+            if std::time::Instant::now() > deadline {
+                return Err("never let go".to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if s.broken.load(SeqCst) {
+            return Err("the key ring is locked".to_owned());
+        }
+        s.store.get(name)
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        self.0.store.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.0.store.delete(name)
+    }
+}
+
+/// Frames until the window shows `text` (at most 10 s); whether it did.
+fn frames_until(h: &mut Headless, text: &str) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.texts().iter().any(|t| t == text) {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.frames(1);
+    }
+    true
+}
+
+/// REL-c3, with the demo station and with an opened backup, with a store
+/// asked each time (Windows' Credential Manager) and one that remembers its
+/// answers ([`ai_core::secrets::Cached`], macOS and Linux): Preferences, AI
+/// providers never ask the key store on the window's thread (on macOS and
+/// Linux each read starts a program that may wait for the key ring's unlock
+/// dialog; Windows takes the same path). The row says "checking the key
+/// store" until a read on another thread answers. A read that failed is not
+/// started again on any frame: only when Preferences opens again, or after
+/// a key is kept or forgotten through the engine. One read at a time: the
+/// start's read is Preferences' first, a reopening waits for the read still
+/// running, and so does a key change. A remembering store is not asked
+/// again for what it knows.
+#[test]
+fn preferences_read_the_key_store_off_the_window_thread_for_every_source() {
+    use ai_core::secrets::{Cached, SecretStore, key_name};
+    use openstation_app::i18n::{WorkText as W, tw};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::{Duration, Instant};
+    let dir = scratch("key-rows");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let window = std::thread::current().id();
+    for (cached, with_backup) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("remembering store: {cached}, backup open: {with_backup}");
+        // GIVEN the window with a provider whose key is kept in a store that
+        // does not answer yet.
+        let slow = SlowKeys::default();
+        let cache = cached.then(|| Arc::new(Cached::new(slow.clone())));
+        let store: Arc<dyn SecretStore> = match &cache {
+            Some(c) => c.clone(),
+            None => Arc::new(slow.clone()),
+        };
+        let keys = &slow.0;
+        let gets = || keys.gets.load(SeqCst);
+        let wait_gets = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while gets() < n && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let shows = |h: &Headless, word: W| h.texts().iter().any(|t| t == tw(word));
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 6000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.use_key_store(store);
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9")
+            .unwrap();
+        // A made-up key, put straight into the store.
+        keys.store
+            .set(&key_name("anthropic"), "osk-keyrows-1a2b3c4d5e6f-made-up")
+            .unwrap();
+        // The start's read ("Use the assistant" on) is running.
+        h.prime_keys();
+        wait_gets(1);
+        assert_eq!(gets(), 1, "{what}");
+        // WHEN Preferences opens, THEN the frames go on while the store is
+        // silent, the row says it is checking, and the start's read is the
+        // only one.
+        h.show_ai_preferences(None);
+        let started = Instant::now();
+        h.frames(20);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{what}: the window waited for the key store"
+        );
+        assert!(shows(&h, W::AiPrefKeyChecking), "{what}: {:#?}", h.texts());
+        assert_eq!(gets(), 1, "{what}: a second read beside the start's");
+        // WHEN Preferences closes and opens again while that read runs, THEN
+        // no second read starts.
+        h.close_preferences();
+        h.frames(2);
+        h.show_ai_preferences(None);
+        h.frames(20);
+        assert!(shows(&h, W::AiPrefKeyChecking), "{what}");
+        assert_eq!(gets(), 1, "{what}: a reopening started a second read");
+        // WHEN the store answers that the key ring is locked, THEN the row
+        // says the store could not be read ...
+        keys.broken.store(true, SeqCst);
+        keys.open.store(true, SeqCst);
+        assert!(frames_until(&mut h, tw(W::AiPrefKeyUnread)), "{what}");
+        // ... and no frame asks again.
+        h.frames(60);
+        assert_eq!(
+            gets(),
+            1,
+            "{what}: a failed read was tried again on a frame"
+        );
+        // WHEN Preferences closes and opens again (the unlock dialog not
+        // answered yet), THEN it is asked once more, and the row says it is
+        // checking while that read runs (also where the store remembers the
+        // failure).
+        h.close_preferences();
+        h.frames(2);
+        keys.open.store(false, SeqCst);
+        keys.broken.store(false, SeqCst);
+        h.show_ai_preferences(None);
+        h.frames(2);
+        wait_gets(2);
+        h.frames(10);
+        assert!(shows(&h, W::AiPrefKeyChecking), "{what}: {:#?}", h.texts());
+        assert_eq!(gets(), 2, "{what}");
+        // WHEN the key ring is unlocked, THEN the row says the key is kept.
+        keys.open.store(true, SeqCst);
+        assert!(frames_until(&mut h, tw(W::AiPrefKeyKept)), "{what}");
+        h.frames(30);
+        assert_eq!(gets(), 2, "{what}");
+        // WHEN Preferences opens again, THEN a store that remembers is not
+        // asked; one that does not is asked once.
+        h.close_preferences();
+        h.frames(2);
+        h.show_ai_preferences(None);
+        let after_reopen = if cached { 2 } else { 3 };
+        wait_gets(after_reopen);
+        assert!(frames_until(&mut h, tw(W::AiPrefKeyKept)), "{what}");
+        h.frames(30);
+        assert_eq!(gets(), after_reopen, "{what}");
+        // GIVEN a read running when Preferences opens (the remembering store
+        // made to forget, as after keys changed outside OpenStation) ...
+        keys.open.store(false, SeqCst);
+        if let Some(c) = &cache {
+            c.forget_all();
+        }
+        h.close_preferences();
+        h.frames(2);
+        h.show_ai_preferences(None);
+        h.frames(2);
+        wait_gets(after_reopen + 1);
+        h.frames(10);
+        assert_eq!(gets(), after_reopen + 1, "{what}");
+        // WHEN the key is forgotten through the engine (the Command line)
+        // meanwhile, THEN no second read starts while the first runs ...
+        h.run("ai.key provider=anthropic key=").unwrap();
+        h.frames(30);
+        assert_eq!(
+            gets(),
+            after_reopen + 1,
+            "{what}: a key change started a second read beside the running one"
+        );
+        // ... and once it ends, the row follows the change: a store that
+        // remembers knows it, one that does not is asked once more.
+        keys.open.store(true, SeqCst);
+        assert!(frames_until(&mut h, tw(W::AiPrefNoKey)), "{what}");
+        h.frames(30);
+        let at_end = after_reopen + if cached { 1 } else { 2 };
+        assert_eq!(gets(), at_end, "{what}");
+        // The window's own thread never asked the store.
+        assert!(
+            !keys.askers.lock().unwrap().contains(&window),
+            "{what}: the window asked the key store on its own thread"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

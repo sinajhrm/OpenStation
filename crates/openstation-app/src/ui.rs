@@ -743,6 +743,7 @@ impl OpenStationApp {
         if app.smoke == SmokeMode::Off {
             app.offer_crash_reports();
         }
+        app.assistant_prime_keys();
         if sample_cell {
             app.open_sample_cell();
         }

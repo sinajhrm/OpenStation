@@ -262,6 +262,7 @@ pub(super) fn provider_remove(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome
             return Err(ApiError::new(format!("there is no provider {id}")));
         }
         let _ = ai.secrets().delete(&secrets::key_name(&id));
+        ai.note_key_write();
         let had_budget = ai.budgets.of(&id).is_some();
         ai.budgets.set(&id, ai_core::usage::Budget::default());
         ai.tool_modes.retain(|k, _| !k.eq_ignore_ascii_case(&id));
@@ -307,21 +308,29 @@ pub(super) fn key(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> 
     let id = a.need("provider")?.to_owned();
     let key = a.text("key").unwrap_or("").to_owned();
     with_ai(ctx, false, |ai| {
-        let p = ai
+        let pid = ai
             .provider(Some(&id))
-            .ok_or_else(|| ApiError::new(format!("there is no provider {id}")))?;
-        let name = secrets::key_name(&p.id);
+            .ok_or_else(|| ApiError::new(format!("there is no provider {id}")))?
+            .id
+            .clone();
+        let name = secrets::key_name(&pid);
+        // Preferences asks the key store again after each write, whatever
+        // the store answered.
         if key.is_empty() {
-            ai.secrets().delete(&name).map_err(ApiError::new)?;
-            return Ok(Outcome::say(format!("the key of {} is forgotten", p.id)));
+            let r = ai.secrets().delete(&name);
+            ai.note_key_write();
+            r.map_err(ApiError::new)?;
+            return Ok(Outcome::say(format!("the key of {pid} is forgotten")));
         }
         // Scrubbed from every text from now on, even a key set and never
         // used in this run.
         secrets::Redactor::register(&key);
-        ai.secrets().set(&name, &key).map_err(ApiError::new)?;
+        let r = ai.secrets().set(&name, &key);
+        ai.note_key_write();
+        r.map_err(ApiError::new)?;
         Ok(Outcome::say(format!(
             "the key of {} is kept in {}",
-            p.id,
+            pid,
             if ai.keys_in_memory() {
                 "memory (this run only)"
             } else {
