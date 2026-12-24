@@ -4,7 +4,7 @@
 //!
 //! The encoders agree with every copy this crate replaced. The decoders
 //! differ in what they forgive, because the copies did and their callers
-//! rely on it (docs/plan/notes/ENG-2a.md, "Difference list"):
+//! rely on it (docs/decisions.md, package ENG-2a, the difference list):
 //!
 //! | Input | [`decode`] | [`decode_lenient`] | [`decode_url`] |
 //! |---|---|---|---|

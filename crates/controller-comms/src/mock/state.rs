@@ -1691,8 +1691,8 @@ impl MockState {
         let program = program_source(task, &modules);
         if let Some(held) = &mut self.backend {
             // The controller behind the mock gets every module of the task
-            // now loaded, the new one in its place. Known risk (M6-c2, see
-            // docs/plan/notes/M6-b2.md): the client loads a program one
+            // now loaded, the new one in its place. Known risk (M6-c2;
+            // docs/decisions.md, package M6-b2): the client loads a program one
             // module at a time, so a controller that builds and links on
             // load sees an incomplete program first and may refuse it (a
             // call into a module not sent yet), which ends the whole load.

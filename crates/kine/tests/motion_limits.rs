@@ -34,7 +34,7 @@
 //!    on every stop point and flies by every fly-by point.
 //!
 //! Two departures from the brief, both recorded in
-//! `docs/plan/notes/M3-a3.md`. Assertion 7's "a fly-by point is passed
+//! `docs/decisions.md` (package M3-a3). Assertion 7's "a fly-by point is passed
 //! no closer than 0.2 of its zone radius" cannot hold for a shallow
 //! corner, which passes close to its point by geometry; the bound tapers
 //! with the corner's turn, and next to an arc it follows the planner's

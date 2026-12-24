@@ -154,7 +154,7 @@ pub fn object_draw(
 // ASSUMPTION: colours typed as sRGB (`rrggbb`) become the stored linear
 // values with a plain 2.2 power, the approximation the line pens already
 // use; it is not the piecewise sRGB transfer curve. An OpenStation choice
-// (docs/plan/notes/M2-a2.md), good enough for display.
+// (docs/decisions.md, package M2-a2), good enough for display.
 const GAMMA: f32 = 2.2;
 
 /// An sRGB colour (0 to 255 a channel) as the stored, linear colour.
