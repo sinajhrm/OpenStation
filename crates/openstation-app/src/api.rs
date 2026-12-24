@@ -1659,4 +1659,58 @@ mod tests {
         assert_eq!(cell.state.journal.undo_len(), steps);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- sim.expect (M4-d1b)
+
+    #[test]
+    fn sim_expect_without_a_run_fails() {
+        let dir = scratch("sim-expect");
+        let file = dir.join("expected.json");
+        std::fs::write(
+            &file,
+            r#"{"format": "openstation-expect", "version": 1, "error": null,
+                "io": [["doA", 1, "program"]], "cycle": {"lower_bound_s": 0.5}}"#,
+        )
+        .unwrap();
+        let call = Call::new("sim.expect").with("path", file.display().to_string());
+        // A station program that sets a signal and waits half a second.
+        let mut app = AppAutomation::default();
+        for line in [
+            "station.new name=s",
+            "rapid.write text=\"MODULE M PROC main() Set doA; WaitTime 0.5; ENDPROC ENDMODULE\"",
+            "program.runs from=code",
+        ] {
+            engine(&mut app, &Call::parse(line).unwrap()).unwrap();
+        }
+        // No run yet: it says to simulate first, and reads nothing.
+        let err = engine(&mut app, &call).unwrap_err();
+        assert!(err.message.contains("simulate first"), "{}", err.message);
+        // After a run that meets the file: it says which checks ran.
+        engine(&mut app, &Call::parse("simulate").unwrap()).unwrap();
+        let said = engine(&mut app, &call).unwrap();
+        assert!(
+            said.message.contains("meets") && said.message.contains("error, io, cycle"),
+            "{}",
+            said.message
+        );
+        // A file the run does not meet: every finding, one per line.
+        std::fs::write(
+            &file,
+            r#"{"format": "openstation-expect", "version": 1,
+                "io": [["doA", 0, "program"]], "cycle": {"lower_bound_s": 9}}"#,
+        )
+        .unwrap();
+        let err = engine(&mut app, &call).unwrap_err();
+        assert!(err.message.contains("2 finding(s)"), "{}", err.message);
+        assert_eq!(err.message.lines().count(), 3, "{}", err.message);
+        // A file that is not an expectations file is named in the refusal.
+        std::fs::write(&file, "{}").unwrap();
+        let err = engine(&mut app, &call).unwrap_err();
+        assert!(err.message.contains("expected.json"), "{}", err.message);
+        // It reads a file the caller names and never edits the station.
+        let spec = find("sim.expect").unwrap();
+        assert_eq!(spec.kind, CmdKind::File);
+        assert!(!spec.edits);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

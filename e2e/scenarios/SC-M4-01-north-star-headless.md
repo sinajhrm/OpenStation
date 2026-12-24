@@ -1,0 +1,47 @@
+# SC-M4-01 — The north-star demos run headless and meet their expectations
+
+**Milestone:** M4 (acceptance: "The north-star demo ([../../docs/north-star.md](../../docs/north-star.md)) runs headless in CI, asserting final joint state, complete I/O trace, and cycle time within tolerance.")
+**Automation:** `crates/openstation-app/tests/northstar.rs`:
+- `northstar_station_files_match_their_builders`, `northstar_builders_report_what_code_to_station_took`, `northstar_programs_check_clean_for_6_10_01`, `plasmacut_pierce_targets_are_cad_hole_centres_bit_for_bit`, `plasmacut_confs_equal_the_reach_check_walk`, `plasmacut_run_meets_its_expected_json` (package M4-d1b);
+- the checker itself: the unit tests `expect::tests::*` and `api::tests::sim_expect_without_a_run_fails` in `crates/openstation-app/src/`.
+- Still to come: `sc_m4_01_plasmacut_runs_headless_with_every_assertion` with the golden log and the runs repeated after fresh opens and in a separate process, and the two failure variants (package M4-d2); `sc_m4_04_pickandplace_runs_headless_with_every_assertion` (package M4-d3, scenario SC-M4-04).
+**Tags:** M4 north-star headless
+
+## User goal
+Open the demo station, run it without a window (in a test, or `openstation-app --script e2e/northstar/plasmacut-01/run.oscmd` from the repository root) and have every expectation of the north-star demo checked, with exit code 0 only when all of them hold.
+
+## Scenario
+```
+SCENARIO SC-M4-01: PlasmaCut-01 runs headless and meets its expectations
+  GIVEN  e2e/northstar/plasmacut-01/station.ostation (IRB 4600-40/2.55 at the
+         world origin, RobotWare 6.10.01, start joints 0, 0, 0, 0, 30, 0 deg,
+         cutting table, the STEP plate PlasmaPlate with four 30 mm holes, the
+         program PlasmaCut01.mod run as written, signals doTorchOn and diArcOk,
+         scripted inputs: the arc answers 0.3 s after doTorchOn becomes 1 and
+         drops 0.05 s after it becomes 0)
+  WHEN   it is opened and simulate runs headless, then
+         sim.expect path=e2e/northstar/plasmacut-01/expected.json
+  THEN   the program builds clean for 6.10.01; the run ends without an error;
+         the 16 I/O events come in order (per hole: doTorchOn 1 by the program,
+         diArcOk 1 by a rule 0.3 s later, doTorchOn 0, diArcOk 0 0.05 s later);
+         the tool's centre point ends on pH4App within 0.001 mm and 0.001 deg in
+         the configuration [0, 0, 2, 0] it is written with; the cycle time is at
+         least 14.0047 s; the log holds the four cuts in order and no error
+         line; each cut's tool centre point, computed from the joints, lies on
+         its CAD hole edge within 0.01 mm (a fitted circle at the hole's centre
+         and radius, a sweep of at least 359.9 deg, starting and ending on the
+         lead-in target); each pierce target equals its CAD hole centre bit for
+         bit, tool axis straight down
+  TAGS:  M4 north-star headless
+```
+
+## Status of each part
+- **PlasmaCut-01, files and checks: built (M4-d1b).** The station files are what `samples::plasmacut_01()` and `plasmacut_01_bare()` save, through the engine commands a user types; `sim.expect` checks every key above, and the committed run meets them in-process (`plasmacut_run_meets_its_expected_json`) and from the command line (`run.oscmd`, checked by hand in the package; the test of the separate process is M4-d2's).
+- **PlasmaCut-01, golden log, nominal cycle time, repeat after fresh opens, separate process, variants arc-retry and arc-fails: not yet (M4-d2).** `expected.json` has no `nominal_s` until a verified run sets it there with its commit.
+- **PickAndPlace-01: program only.** `PickPlace01.mod` checks clean for 6.10.01 on an IRB 1200 station and Code to Station takes 3 paths, 6 moves, 4 targets and 2 work objects from it; its station, configurations, expectations and run are package M4-d3 (scenario SC-M4-04).
+- **In CI:** every test above runs in the `check` job on Windows, Linux and macOS. The station files hold the plate's tessellated mesh; on a system whose sine and cosine round differently the test passes with a printed note when only mesh coordinates differ (within 1e-4 mm). The first CI run of this scenario settles whether that happens.
+
+## What this scenario proves, and what it does not
+- It proves the headless path a user or a script takes: open a station file, run it, check the run against hand-written expectations, with every check able to fail (each has a unit test with data that breaks it).
+- The cell's behaviour is invented: the arc's 0.3 s and 0.05 s, the tool data and the layout are simulation choices (docs/decisions.md, package M4-d1b), not a measured cell. The torch cuts on the CAD edge with no kerf offset, so "on the hole edge" is literal.
+- It does not check the window (M4-e1), the mock RWS server (M6-c2, SC-M6-03) or a backup round trip (M7-a6, SC-M7-19).

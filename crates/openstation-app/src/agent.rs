@@ -1364,7 +1364,7 @@ mod tests {
     /// The commands that asked in every mode when that was a list of names
     /// in this file, before commands declared a kind. A package that adds
     /// a File command adds its name here.
-    const FILE_COMMANDS: [&str; 27] = [
+    const FILE_COMMANDS: [&str; 28] = [
         "open",
         "save",
         "import",
@@ -1384,6 +1384,8 @@ mod tests {
         "backup.restore",
         "diagnostics.save",
         "controller.execlog.export",
+        // It reads the expectations file the caller names (M4-d1b).
+        "sim.expect",
         // Source mode (M8-6a1): hidden from AI clients; the built-in
         // assistant's rules for them are in `assistant_call`.
         "dev.source.init",

@@ -96,6 +96,10 @@
 //! - [`source`]: source mode's core (M8 stage 6): OpenStation's own
 //!   sources, a git worktree per branch of the user's, the file tools, the
 //!   diff and the allow-list of programs it starts.
+//! - [`samples`]: the north-star demo stations, built by engine commands
+//!   (the files under `e2e/northstar/` are what they save).
+//! - [`expect`]: expectations of a run (`expected.json`) and the check of
+//!   a run against them (`sim.expect`).
 
 pub mod agent;
 pub mod align;
@@ -156,3 +160,8 @@ pub mod transform;
 pub mod ui;
 pub mod vcbuild;
 pub mod workflow;
+
+// The north-star demos (M4-d1b): their builders and the check of a run
+// against an expectations file.
+pub mod expect;
+pub mod samples;

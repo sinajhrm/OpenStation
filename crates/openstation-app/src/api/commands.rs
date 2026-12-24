@@ -2970,7 +2970,31 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Controller,
         run: super::controlcmds::wait,
     },
+    // ---- Checks of a run (M4-d1b): `crate::expect`
+    Spec {
+        name: "sim.expect",
+        summary: "Check the last run against an expectations file (expected.json): build, error, final pose, I/O trace, cycle time, log, cuts on hole edges, pierce targets",
+        params: &[req(
+            "path",
+            Kind::File,
+            "the expectations file (format openstation-expect)",
+        )],
+        edits: false,
+        // It reads a file the caller names (an AI client asks first); it
+        // never changes the station.
+        kind: CmdKind::File,
+        run: sim_expect,
+    },
 ];
+
+/// `sim.expect path=`: the last run against an expectations file; fails
+/// with every finding, one per line, so a script stops there.
+fn sim_expect(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let path = Path::new(a.need("path")?);
+    crate::expect::run_command(ctx.app, path)
+        .map(Outcome::say)
+        .map_err(ApiError::new)
+}
 
 // ---------------------------------------------------------------------------
 
