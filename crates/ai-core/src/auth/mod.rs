@@ -48,7 +48,8 @@ pub struct AuthCtx<'a> {
     pub secrets: &'a dyn SecretStore,
     /// Command tokens and cached cloud credentials.
     pub helpers: &'a Helpers,
-    /// For the token calls of sign-in sources (none in this version).
+    /// For the token calls of sign-in sources (IAM Identity Center's token
+    /// refresh and role credentials).
     pub transport: &'a dyn Transport,
     /// Environment variables, the home folder, files, other programs.
     pub env: &'a dyn Env,
@@ -142,27 +143,72 @@ impl Env for SystemEnv {
     }
 
     fn write_atomic(&self, path: &Path, text: &str) -> Result<(), String> {
-        // The same algorithm as the app's atomic write; ai-core cannot use
-        // the app's copy (brief S16).
-        let name = path
-            .file_name()
-            .ok_or_else(|| format!("{} is not a file name", path.display()))?;
-        let mut temp_name = std::ffi::OsString::from(".");
-        temp_name.push(name);
-        temp_name.push(format!(".openstation-{}.tmp", std::process::id()));
-        let temp = path.with_file_name(temp_name);
-        std::fs::write(&temp, text)
-            .map_err(|e| format!("{} cannot be written: {e}", path.display()))?;
-        std::fs::rename(&temp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&temp);
-            format!("{} cannot be replaced: {e}", path.display())
-        })
+        write_atomic_file(path, text.as_bytes())
     }
 
     fn run(&self, argv: &[String], shell: bool) -> Result<CmdOut, String> {
         // Stopped after a minute; at most 64 KiB of output is read.
         process::run_limited(argv, shell, process::RUN_LIMIT, process::OUTPUT_CAP)
     }
+}
+
+/// Replace the file at `path` with `bytes` at once, the way botocore
+/// replaces a file of the AWS tools' caches (`utils.py` `JSONFileCache`: a
+/// temporary file in the same folder made by Python's `tempfile.mkstemp`,
+/// written, flushed to disk, then moved over the file with `os.replace`):
+///
+/// - the temporary file is a sibling (`.<name>.openstation-<pid>-<n>.tmp`),
+///   so the rename stays on one volume and replaces the file in one step
+///   (`std::fs::rename`, brief fact 50); a reader sees the old file or the
+///   new one, never half of one;
+/// - it is created new (never an existing file or link of that name), and
+///   on Unix with mode 0600: `mkstemp`'s file "is readable and writable only
+///   by the creating user ID" (Python documentation), and the rename gives
+///   the file the temporary file's mode, so a token file never becomes
+///   readable by others. On Windows the new file takes the folder's
+///   inherited permissions, as any file created there;
+/// - it is flushed to disk before the rename; on any failure it is removed
+///   and the old file stays as it was.
+///
+/// The error names the file and the system's reason, never the content.
+/// The same algorithm as the app's atomic write; ai-core cannot use the
+/// app's copy (brief S16).
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let shown = path.display();
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{shown} is not a file name"))?;
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(
+        ".openstation-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = path.with_file_name(temp_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temp)
+        .map_err(|e| format!("{shown} cannot be written: {e}"))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("{shown} cannot be written: {e}"));
+    }
+    std::fs::rename(&temp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        format!("{shown} cannot be replaced: {e}")
+    })
 }
 
 /// The home folder from these variables (brief fact 12): `HOME` on every
@@ -890,6 +936,99 @@ mod tests {
                 false
             ),
             None
+        );
+    }
+
+    /// A folder of its own under the system's temporary folder, removed at
+    /// the end.
+    struct TempFolder(PathBuf);
+
+    impl TempFolder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("openstation-auth-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn write_atomic_replaces_the_file_in_a_temporary_folder() {
+        let dir = TempFolder::new("write-atomic");
+        let file = dir.0.join("token.json");
+        std::fs::write(&file, "{\"old\":true}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        SystemEnv.write_atomic(&file, "{\"new\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"new\":true}");
+        // No temporary file is left beside it.
+        assert_eq!(dir.names(), vec!["token.json".to_owned()]);
+        // The replaced file is readable by its owner only (Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        }
+        // A new file is written the same way.
+        let fresh = dir.0.join("fresh.json");
+        SystemEnv.write_atomic(&fresh, "x").unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "x");
+        assert_eq!(
+            dir.names(),
+            vec!["fresh.json".to_owned(), "token.json".to_owned()]
+        );
+    }
+
+    #[test]
+    fn write_atomic_failures_leave_nothing_and_name_no_content() {
+        let dir = TempFolder::new("write-atomic-fail");
+        // The folder does not exist: nothing is created anywhere.
+        let gone = dir.0.join("missing").join("token.json");
+        let e = SystemEnv.write_atomic(&gone, "SECRET-CONTENT").unwrap_err();
+        assert!(e.contains("cannot be written"), "{e}");
+        assert!(!e.contains("SECRET-CONTENT"), "{e}");
+        assert!(dir.names().is_empty());
+        // The place is taken by a folder: the rename fails, the folder
+        // stays, and the temporary file is removed again.
+        let taken = dir.0.join("taken.json");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("inside"), "keep").unwrap();
+        let e = SystemEnv
+            .write_atomic(&taken, "SECRET-CONTENT")
+            .unwrap_err();
+        assert!(e.contains("cannot be replaced"), "{e}");
+        assert!(!e.contains("SECRET-CONTENT"), "{e}");
+        assert_eq!(dir.names(), vec!["taken.json".to_owned()]);
+        assert_eq!(
+            std::fs::read_to_string(taken.join("inside")).unwrap(),
+            "keep"
+        );
+        // No file name at all.
+        assert!(
+            SystemEnv
+                .write_atomic(Path::new(".."), "x")
+                .unwrap_err()
+                .contains("is not a file name")
         );
     }
 

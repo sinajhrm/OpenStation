@@ -1,7 +1,8 @@
 //! Where AWS access keys come from (brief `docs/plan/m8-s3-clouds.md` §5):
 //! the environment, the profiles of the shared `config` and `credentials`
-//! files (static keys, `credential_process`), the AWS CLI for everything
-//! else it resolves, and a key pair kept in the OS store.
+//! files (static keys, `credential_process`, IAM Identity Center in
+//! [`sso`]), the AWS CLI for everything else it resolves, and a key pair
+//! kept in the OS store.
 //!
 //! Sources of the facts (AWS SDKs and Tools Reference Guide):
 //! - file locations and the variables that move them: "Location of the
@@ -20,6 +21,8 @@
 //! Nothing a program prints reaches an error message or a log: errors name
 //! the program, the profile and what to do.
 
+mod sso;
+
 use super::ini::{self, Section, SectionKind};
 use super::sigv4::AwsCredentials;
 use super::{AuthCtx, Cached, Cred, Env, SignInError};
@@ -34,27 +37,35 @@ pub enum ProfileHow {
     Keys,
     /// A `credential_process` program.
     Process,
+    /// IAM Identity Center through the `[sso-session name]` section the
+    /// profile names (`sso_session`).
+    SsoSession(String),
+    /// IAM Identity Center in the legacy form (`sso_start_url` in the
+    /// profile; not refreshed automatically).
+    SsoLegacy,
     /// A role (`role_arn`, `credential_source`, `web_identity_token_file`):
     /// used through the AWS CLI.
     Role,
     /// `aws login` (`login_session`): used through the AWS CLI.
     Login,
-    /// Nothing OpenStation reads itself (IAM Identity Center profiles are
-    /// listed this way until OpenStation reads them).
+    /// Nothing OpenStation reads itself.
     Unknown,
 }
 
 impl ProfileHow {
-    /// Its words in a list (`keys`, `process`, `role (through AWS CLI)`,
+    /// Its words in a list (`keys`, `process`, `sso-session corp`,
+    /// `sso (legacy)`, `role (through AWS CLI)`,
     /// `aws login (through AWS CLI)`, `unknown`).
     #[must_use]
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::Keys => "keys",
-            Self::Process => "process",
-            Self::Role => "role (through AWS CLI)",
-            Self::Login => "aws login (through AWS CLI)",
-            Self::Unknown => "unknown",
+            Self::Keys => "keys".to_owned(),
+            Self::Process => "process".to_owned(),
+            Self::SsoSession(name) => format!("sso-session {name}"),
+            Self::SsoLegacy => "sso (legacy)".to_owned(),
+            Self::Role => "role (through AWS CLI)".to_owned(),
+            Self::Login => "aws login (through AWS CLI)".to_owned(),
+            Self::Unknown => "unknown".to_owned(),
         }
     }
 }
@@ -92,9 +103,11 @@ pub fn profiles(env: &dyn Env) -> Vec<ProfileInfo> {
             let how = match files.profile(&name).map(|p| p.plan()) {
                 Some(Plan::Keys | Plan::PartialKeys(_)) => ProfileHow::Keys,
                 Some(Plan::Process(_)) => ProfileHow::Process,
+                Some(Plan::SsoSession(session)) => ProfileHow::SsoSession(session),
+                Some(Plan::SsoLegacy) => ProfileHow::SsoLegacy,
                 Some(Plan::Role) => ProfileHow::Role,
                 Some(Plan::Login) => ProfileHow::Login,
-                Some(Plan::IdentityCenter | Plan::Nothing) | None => ProfileHow::Unknown,
+                Some(Plan::Nothing) | None => ProfileHow::Unknown,
             };
             let region = files.config_region(&name);
             ProfileInfo { name, how, region }
@@ -241,11 +254,14 @@ fn from_profile(
              the AWS files, or remove the other key"
         ))),
         Plan::Process(line) => from_process(p, source, name, &line, ctx),
-        Plan::IdentityCenter => Err(SignInError::Missing(format!(
-            "AWS profile {name} signs in with IAM Identity Center (single sign-on), which this \
-             version of OpenStation does not read itself yet; choose \"through the AWS CLI\" \
-             (aws-cli:{name}) for now"
-        ))),
+        Plan::SsoSession(session) => {
+            let settings = sso::Settings::read(name, &profile, &files, Some(&session))?;
+            sso::credentials(p, source, &settings, ctx)
+        }
+        Plan::SsoLegacy => {
+            let settings = sso::Settings::read(name, &profile, &files, None)?;
+            sso::credentials(p, source, &settings, ctx)
+        }
         Plan::Role | Plan::Login => Err(SignInError::Missing(format!(
             "AWS profile {name} assumes a role or uses `aws login`; choose \"through the AWS \
              CLI\" (aws-cli:{name})"
@@ -490,6 +506,21 @@ impl Files {
         found.then_some(Profile { entries })
     }
 
+    /// The settings of the `config` file's `[sso-session name]` section
+    /// (merged when it is given twice, later settings winning); `None`
+    /// when there is none.
+    fn sso_session(&self, name: &str) -> Option<Profile> {
+        let mut sections = self
+            .config
+            .iter()
+            .filter(|s| s.kind == SectionKind::SsoSession && s.name == name)
+            .peekable();
+        sections.peek()?;
+        Some(Profile {
+            entries: sections.flat_map(|s| s.entries.iter().cloned()).collect(),
+        })
+    }
+
     /// A profile's `region` in the `config` file.
     fn config_region(&self, name: &str) -> Option<String> {
         self.config
@@ -533,8 +564,11 @@ enum Plan {
     PartialKeys(&'static str),
     /// A `credential_process` line.
     Process(String),
-    /// IAM Identity Center (`sso_session` or the legacy `sso_start_url`).
-    IdentityCenter,
+    /// IAM Identity Center through an `[sso-session name]` section (the
+    /// name).
+    SsoSession(String),
+    /// IAM Identity Center in the legacy form (`sso_start_url`).
+    SsoLegacy,
     /// A role.
     Role,
     /// `aws login`.
@@ -574,8 +608,14 @@ impl Profile {
         if let Some(line) = self.get("credential_process") {
             return Plan::Process(line);
         }
-        if self.has("sso_session") || self.has("sso-session") || self.has("sso_start_url") {
-            return Plan::IdentityCenter;
+        // ASSUMPTION: a profile naming an sso-session uses that section even
+        // when it also has a legacy `sso_start_url` of its own (AWS's page
+        // shows the two forms apart and says nothing about both at once).
+        if let Some(session) = self.get("sso_session").or_else(|| self.get("sso-session")) {
+            return Plan::SsoSession(session);
+        }
+        if self.has("sso_start_url") {
+            return Plan::SsoLegacy;
         }
         if ["role_arn", "credential_source", "web_identity_token_file"]
             .iter()
@@ -1128,9 +1168,7 @@ mod tests {
              [profile ci]\nweb_identity_token_file = /tmp/t\nrole_arn = arn:aws:iam::1:role/Ci\n\
              [profile ec2]\ncredential_source = Ec2InstanceMetadata\n\
              [profile console]\nlogin_session = arn:aws:sts::1:assumed-role/x\n\
-             [profile empty]\nregion = us-east-1\n\
-             [profile corp]\nsso_session = corp\nsso_account_id = 1\nsso_role_name = Dev\n\
-             [profile old]\nsso_start_url = https://example.awsapps.com/start\n",
+             [profile empty]\nregion = us-east-1\n",
         );
         let cx = w.ctx(&env, NOW);
         for name in ["admin", "ci", "ec2", "console"] {
@@ -1145,14 +1183,6 @@ mod tests {
                      the AWS CLI\" (aws-cli:{name})"
                 )
             );
-        }
-        for name in ["corp", "old"] {
-            let m = missing(signed_with(
-                &provider(AwsSource::Profile(name.to_owned())),
-                &cx,
-            ));
-            assert!(m.contains("IAM Identity Center"), "{m}");
-            assert!(m.contains(&format!("(aws-cli:{name})")), "{m}");
         }
         let m = missing(signed_with(
             &provider(AwsSource::Profile("empty".to_owned())),
@@ -1307,6 +1337,7 @@ mod tests {
                  [profile console]\nlogin_session = arn:aws:sts::1:x\n\
                  [profile corp]\nsso_session = corp\n\
                  [sso-session corp]\nsso_region = us-east-1\n\
+                 [profile old]\nsso_start_url = https://example.awsapps.com/start\n\
                  [services s]\n",
             )
             .with_file(
@@ -1321,17 +1352,16 @@ mod tests {
             .iter()
             .map(|p| (p.name.as_str(), p.how.label(), p.region.as_deref()))
             .collect();
-        assert_eq!(
-            rows,
-            vec![
-                ("default", "keys", Some("us-east-1")),
-                ("dev", "process", Some("eu-west-1")),
-                ("admin", "role (through AWS CLI)", None),
-                ("console", "aws login (through AWS CLI)", None),
-                ("corp", "unknown", None),
-                ("ops", "keys", None),
-            ]
-        );
+        let want: Vec<(&str, String, Option<&str>)> = vec![
+            ("default", "keys".into(), Some("us-east-1")),
+            ("dev", "process".into(), Some("eu-west-1")),
+            ("admin", "role (through AWS CLI)".into(), None),
+            ("console", "aws login (through AWS CLI)".into(), None),
+            ("corp", "sso-session corp".into(), None),
+            ("old", "sso (legacy)".into(), None),
+            ("ops", "keys".into(), None),
+        ];
+        assert_eq!(rows, want);
         let text = format!("{list:?}");
         for secret in [
             "SECRET",
