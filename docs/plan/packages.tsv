@@ -27,6 +27,7 @@ M2-b2	m2-perf	app	M	3	done	M2-b1,M3-b1a,M3-b1b	Mesh caches, sort-based edges, ra
 M2-b3	m2-perf	app	S	4	done	M2-b2	Import path: one transform, exact weld, timing, background prewarm, CSR adjacency
 M2-b4	m2-perf	app	M	6	done	M2-b3,M2-c6	App per-frame work, lazy edge upload, background autosave through fsutil::write_atomic
 M2-b5	m2-perf	app	S	7	open	M2-b4	Acceptance run, SC-M2-20 E2E, docs
+M2-b5a	m2-perf	app	S	8	open	M2-b5	The per-frame CPU work budget as a test on Windows, Linux and macOS: the second half of the 1M-triangle reading (L16)
 M2-b6	m2-perf	app	M	8	open	M2-b5,M2-d3	Station load: measure sample stations and 1M station, fix what misses
 M2-c1	m2-step	lib	M	0	done		Complex-instance accessors and the NURBS core
 M2-c2	m2-step	lib	S	1	done	M2-c1	B-spline, polyline and surface-curve edges
