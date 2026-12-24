@@ -199,6 +199,9 @@ impl OpenStationApp {
                     .reach
                     .as_ref()
                     .and_then(|r| self.automation.state.program.path_index(&r.entry));
+                // The check's own sentence, as Check reach gives it: never
+                // added to whatever the status bar said before.
+                self.status.clear();
                 self.station_reach(entry);
             }
         }

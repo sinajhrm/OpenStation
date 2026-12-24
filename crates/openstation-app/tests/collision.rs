@@ -1279,3 +1279,99 @@ fn live_scene_is_rebuilt_only_when_the_station_changes() {
     settle(&mut live);
     assert_eq!(live.scene_builds(), 5);
 }
+
+/// After the turn into the wall, the path Turn stops on a program error: a
+/// division by zero, which no ERROR handler takes.
+fn stop_after_the_turn(state: &mut AppState) {
+    let turn = state
+        .program
+        .paths
+        .iter_mut()
+        .find(|p| p.name == "Turn")
+        .unwrap();
+    turn.instructions
+        .push(openstation_app::program::PathInstruction {
+            at: turn.rows.len(),
+            text: "TPWrite \"stop\"\\Num:=1/0".to_owned(),
+        });
+}
+
+/// The tool-against-wall pairs a report found.
+fn pairs_of(report: &openstation_app::collision::CollisionReport) -> Vec<(String, String)> {
+    report
+        .events
+        .iter()
+        .map(|e| (e.a.clone(), e.b.clone()))
+        .collect()
+}
+
+/// A station run that stops on a program error is checked for collisions
+/// like any other (the robot moved until the error), by the engine, in the
+/// window and for an AI client alike: the report is kept with that run and
+/// finds the tool in the wall.
+#[test]
+fn a_run_stopped_by_a_program_error_is_checked_everywhere() {
+    use openstation_app::ui::Startup;
+    use openstation_app::ui::testkit::Headless;
+    // The engine: the error, with what the check found.
+    let mut app = AppAutomation::default();
+    scenario_station(&mut app);
+    stop_after_the_turn(&mut app.state);
+    let e = try_run(&mut app, "simulate").unwrap_err();
+    let sim = app.last_sim.as_ref().unwrap();
+    assert!(sim.report.error.is_some(), "the run stops on the error");
+    assert!(e.message.contains("; 1 collision in "), "{e}");
+    let report = app.collisions.clone().unwrap();
+    assert_eq!(report.run, Some(sim.run_id()));
+    let pairs = pairs_of(&report);
+    assert_eq!(pairs, [("tTool".to_owned(), "Wall".to_owned())]);
+
+    // The window: its own run, then its check in the background.
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.run("station.new").unwrap();
+    let made = h
+        .run("shape kind=box size=3000,200,2500 at=0,1000,0")
+        .unwrap();
+    let wall = made.message.strip_prefix("created ").unwrap().to_owned();
+    h.run(&format!("rename name=\"{wall}\" to=Wall")).unwrap();
+    for line in [
+        "path.new name=Turn",
+        START,
+        "path.teach path=Turn kind=j name=pTurnFrom zone=fine",
+        TURNED,
+        "path.teach path=Turn kind=j name=pTurnTo zone=fine",
+        START,
+    ] {
+        h.run(line).unwrap();
+    }
+    stop_after_the_turn(&mut h.app.automation.state);
+    h.run("simulate").unwrap();
+    assert!(h.settle());
+    let kept = |h: &Headless| {
+        let shown = h.app.automation.last_sim.as_ref().map(|s| s.run_id());
+        let r = h.app.automation.collisions.as_ref().unwrap();
+        assert!(shown.is_some());
+        assert_eq!(r.run, shown, "the report is the run's shown");
+        pairs_of(r)
+    };
+    assert!(
+        h.app
+            .automation
+            .last_sim
+            .as_ref()
+            .is_some_and(|s| s.report.error.is_some())
+    );
+    assert_eq!(kept(&h), pairs, "the window");
+
+    // An AI client: the error with the check's sentence, the report kept.
+    let rx = h.tool_call("simulate", mcp::Map::new());
+    assert!(h.settle());
+    let Ok(mcp::ToolReply::Done(result)) = rx.try_recv() else {
+        panic!("no reply");
+    };
+    let text = format!("{:?}", result.content);
+    assert!(result.is_error, "{text}");
+    assert!(text.contains("; 1 collision in "), "{text}");
+    assert_eq!(kept(&h), pairs, "an AI client");
+}

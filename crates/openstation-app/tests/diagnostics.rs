@@ -512,6 +512,250 @@ fn the_window_logs_its_own_paths_and_keeps_typed_words_out_for_every_source() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// How many lines of `lines` end with `want`.
+fn count_ending(lines: &[String], want: &str) -> usize {
+    lines.iter().filter(|l| l.ends_with(want)).count()
+}
+
+/// The window's own branches of a command (open, a run of main, the
+/// assistant's commands) give the engine's refusals first and write the
+/// engine's log lines, each call once, with a station and with a backup
+/// open; so does a menu's command refused while a backup edit runs.
+#[test]
+fn the_windows_own_branches_refuse_and_log_as_the_engine_does() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    use openstation_app::ui::testkit::PathEntry;
+    let _turn = turn();
+    diag::log::init(None, log::LevelFilter::Debug).unwrap();
+    let dir = scratch("own-branches");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let what = if with_backup { "backup" } else { "station" };
+        let mut h = Headless::new(Startup::default());
+        h.frames(3);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            h.frames(2);
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        let start = mark(&format!("own {what}"));
+        // WHEN a run is typed with a misspelt argument: the engine's
+        // sentence, and nothing runs.
+        h.type_line_without_waiting("simulate colisions=false");
+        assert!(
+            h.status()
+                .starts_with("simulate has no argument colisions= (it takes "),
+            "{what}: {}",
+            h.status()
+        );
+        assert!(h.app.automation.last_sim.is_none(), "{what}: it ran");
+        h.frames(2);
+        // A value that is not true or false: refused, and logged.
+        h.type_line_without_waiting("simulate collisions=maybe");
+        assert!(h.status().contains("collisions=maybe"), "{what}");
+        h.frames(2);
+        // `open` with a misspelt argument: the engine's sentence.
+        h.type_line_without_waiting("open pth=x");
+        assert_eq!(
+            h.status(),
+            "open has no argument pth= (it takes path)",
+            "{what}"
+        );
+        h.frames(2);
+        // The assistant's question to a misspelt provider argument.
+        h.type_line_without_waiting("ai.ask text=hello providr=B");
+        assert!(
+            h.status()
+                .starts_with("ai.ask has no argument providr= (it takes "),
+            "{what}: {}",
+            h.status()
+        );
+        assert_ne!(h.status(), tw(W::AiOff), "{what}");
+        h.frames(2);
+        let since = lines_since(&start);
+        for (want, n) in [
+            ("DEBUG api: simulate (?)", 1),
+            ("WARN  api: simulate (?) failed", 1),
+            ("DEBUG api: simulate (collisions)", 1),
+            ("WARN  api: simulate (collisions) failed", 1),
+            ("DEBUG api: open (?)", 1),
+            ("WARN  api: open (?) failed", 1),
+            ("DEBUG api: ai.ask (text, ?)", 1),
+            ("WARN  api: ai.ask (text, ?) failed", 1),
+        ] {
+            assert_eq!(
+                count_ending(&since, want),
+                n,
+                "{what}: {want:?} in\n{}",
+                since.join("\n")
+            );
+        }
+        assert!(
+            !since.iter().any(|l| l.contains(" task: ")),
+            "{what}: a task was started:\n{}",
+            since.join("\n")
+        );
+
+        // WHEN a menu's command comes while a backup edit runs, THEN it is
+        // refused, and logged as the engine logs a refusal: once each.
+        if with_backup {
+            let start = mark("busy");
+            h.type_line_without_waiting("path.reverse paths=Seam_1");
+            assert!(
+                h.task_running("path.reverse paths=Seam_1"),
+                "{}",
+                h.status()
+            );
+            h.choose_path_entry(&["Seam_1"], PathEntry::Reverse)
+                .unwrap();
+            let since = lines_since(&start);
+            // The edit running and the menu's call: two calls, one refused.
+            assert_eq!(
+                count_ending(&since, "DEBUG api: path.reverse (paths)"),
+                2,
+                "{}",
+                since.join("\n")
+            );
+            assert_eq!(
+                count_ending(&since, "WARN  api: path.reverse (paths) failed"),
+                1,
+                "{}",
+                since.join("\n")
+            );
+            // WHEN the backup changes on the window's thread while an edit
+            // runs on its copy, THEN the edit's result is dropped, and that
+            // is logged as a failure: once.
+            assert!(h.settle());
+            let start = mark("stale");
+            h.type_line_without_waiting("path.reverse paths=Seam_1");
+            assert!(
+                h.task_running("path.reverse paths=Seam_1"),
+                "{}",
+                h.status()
+            );
+            // The revision moves (no frame runs between, so the edit cannot
+            // have ended yet).
+            h.app.automation.state.cell.as_mut().unwrap().revert_all();
+            assert!(h.settle());
+            let since = lines_since(&start);
+            for want in [
+                "DEBUG api: path.reverse (paths)",
+                "WARN  api: path.reverse (paths) failed",
+            ] {
+                assert_eq!(
+                    count_ending(&since, want),
+                    1,
+                    "{want:?} in\n{}",
+                    since.join("\n")
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key typed alone, then the reach card's Recheck: the status bar no
+/// longer starts with the refusal, and no log line holds the key (the key
+/// was never stored, so nothing has registered it with the redactor).
+#[test]
+fn the_reach_cards_recheck_keeps_a_typed_key_out_of_the_log() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let _turn = turn();
+    diag::log::init(None, log::LevelFilter::Debug).unwrap();
+    let pasted = "sk-recheck-5e4d3c2b1a0f9e8d7c6b";
+    let mut h = Headless::new(Startup::default());
+    // A tall window: the Run tab's cards whole.
+    h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+    h.frames(3);
+    // GIVEN the demo station with a target out of reach in its path, run:
+    // the reach card shows and is not clean.
+    h.run("target.create name=Far_Away at=9000,0,500").unwrap();
+    h.run("path.add path=Path_10 target=Far_Away").unwrap();
+    h.run("simulate").unwrap();
+    assert!(h.settle());
+    // WHEN the key is typed alone (refused, the status bar quotes it).
+    h.type_line_without_waiting(pasted);
+    assert!(h.status().contains(pasted), "{}", h.status());
+    h.frames(2);
+    // AND Recheck is clicked on the reach card.
+    h.show_run_tab();
+    h.frames(3);
+    assert!(h.click_text(tw(W::ReachRecheck)), "{:#?}", h.texts());
+    h.frames(2);
+    // THEN the status line is the check's own ...
+    assert!(!h.status().contains(pasted), "{}", h.status());
+    // ... AND no log line holds the key.
+    let lines = log_lines();
+    assert!(
+        !lines.iter().any(|l| l.contains(pasted)),
+        "the typed key in the log:\n{}",
+        lines.join("\n")
+    );
+}
+
+/// `diagnostics.save` logs the file's name between the name marks: a
+/// bundle made without names leaves it out, one with names shows it.
+#[test]
+fn the_saved_files_name_is_in_a_bundle_only_with_names() {
+    let _turn = turn();
+    diag::log::init(None, log::LevelFilter::Debug).unwrap();
+    let dir = scratch("saved-name");
+    let mut app = AppAutomation::new(AppState::demo());
+    app.diag = Some(DiagDirs::new(dir.clone()));
+    let mut settings = Settings::in_memory();
+    settings.ai = AiSettings::with_store(None, Arc::new(MemoryStore::default()));
+    // (Not a word the other tests of this file look for in their bundles:
+    // they share the log.)
+    let planted = "Planted_Filename_Q9";
+    let file = dir.join(format!("{planted}.txt"));
+    run(
+        &mut app,
+        &mut settings,
+        &format!("diagnostics.save path=\"{}\"", file.display()),
+    )
+    .unwrap();
+    let without = run(&mut app, &mut settings, "diagnostics")
+        .unwrap()
+        .rows
+        .join("\n");
+    assert!(!without.contains(planted), "{without}");
+    assert!(without.contains("diagnostics saved (‹…›)"), "{without}");
+    let with = run(&mut app, &mut settings, "diagnostics names=true")
+        .unwrap()
+        .rows
+        .join("\n");
+    assert!(with.contains(planted), "{with}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Simulate path in the window logs the run's start before its end, as
+/// every other run of the window does.
+#[test]
+fn simulate_path_logs_its_start_before_its_end() {
+    let _turn = turn();
+    diag::log::init(None, log::LevelFilter::Debug).unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    let start = mark("simulate path");
+    h.type_line("sim.run_path");
+    let since = lines_since(&start);
+    let at = |word: &str| {
+        since
+            .iter()
+            .position(|l| l.contains(" sim: run of ‹") && l.contains(word))
+    };
+    let started = at("› started");
+    let ended = at("› ended: ");
+    assert!(ended.is_some(), "no end:\n{}", since.join("\n"));
+    assert!(
+        started.is_some_and(|s| ended.is_some_and(|e| s < e)),
+        "the start before the end:\n{}",
+        since.join("\n")
+    );
+}
+
 /// What a command shows: its message and rows.
 fn shown(app: &mut AppAutomation, line: &str) -> (String, Vec<String>) {
     let mut ctx = Ctx {

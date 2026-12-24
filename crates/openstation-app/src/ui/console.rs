@@ -122,7 +122,30 @@ impl OpenStationApp {
         // An opacity or colour drag still waiting to be written comes
         // first, so the Command line keeps the order things happened in.
         self.finish_display_drag();
-        let result = match call.name.to_ascii_lowercase().as_str() {
+        // The window's own run of a program: `simulate` of main at 100 %.
+        let window_run = |c: &Call| {
+            c.get("speed").is_none()
+                && c.get("entry")
+                    .is_none_or(|e| e.eq_ignore_ascii_case("main"))
+        };
+        let name = call.name.to_ascii_lowercase();
+        // The branches that run a command's parts here and not through the
+        // engine's `run`: the engine's refusals come first (an unknown
+        // argument, a missing value) and its log lines are written here,
+        // each call once.
+        let own = matches!(name.as_str(), "open" | "recent.open")
+            || super::assistant::WINDOW_COMMANDS.contains(&name.as_str())
+            || (name == "simulate" && window_run(call));
+        if own {
+            api::log_call(call);
+            if let Err(e) = api::check_call(call) {
+                api::log_failure(call, &e);
+                let result = Err(e);
+                self.after_call(call, &result);
+                return result;
+            }
+        }
+        let result = match name.as_str() {
             "open" => match call.get("path") {
                 Some(p) => self.open_in_window(std::path::Path::new(p)),
                 None => Err(ApiError::new("open needs path=…")),
@@ -144,12 +167,7 @@ impl OpenStationApp {
             },
             // (A run at a speed override of its own goes through the
             // engine: the window's Simulate runs at 100 %.)
-            "simulate"
-                if call.get("speed").is_none()
-                    && call
-                        .get("entry")
-                        .is_none_or(|e| e.eq_ignore_ascii_case("main")) =>
-            {
+            "simulate" if window_run(call) => {
                 // The window's own run; a station's run is then checked for
                 // collisions in the background unless `collisions=false`
                 // (an opened backup's runs are not checked by themselves).
@@ -166,6 +184,17 @@ impl OpenStationApp {
                     Err(e) => Err(e),
                 }
             }
+            // Any other run of a station (a speed of its own): the engine's
+            // run without its collision check, which follows in the
+            // background as after the window's own runs, never on the
+            // window's thread inside the call.
+            "simulate" if self.automation.state.cell.is_none() => {
+                let (result, check) = self.engine_station_run(call);
+                if check {
+                    self.check_after_station_run(true);
+                }
+                result
+            }
             _ => {
                 let mut ctx = Ctx {
                     app: &mut self.automation,
@@ -174,6 +203,9 @@ impl OpenStationApp {
                 api::run(&mut ctx, call)
             }
         };
+        if own && let Err(e) = &result {
+            api::log_failure(call, e);
+        }
         self.after_call(call, &result);
         result
     }
@@ -447,7 +479,11 @@ impl OpenStationApp {
                 );
                 return;
             }
-            ran = true;
+            // Only a command that may change something makes the window
+            // catch up (`after_change` puts the station's last run and its
+            // collision report aside): a read keeps them, as `after_call`
+            // has it (unknown names count as changes).
+            ran = ran || api::find(&call.name).is_none_or(|s| s.edits);
             // The local API's callers are programs: source mode keeps away
             // from them here as in a `--serve` run (decision 2 of M8-6a1),
             // with the same sentence (`source::NOT_HERE`).

@@ -692,6 +692,26 @@ mod tests {
     }
 
     #[test]
+    fn a_close_mark_inside_a_name_does_not_end_its_span() {
+        // A task's label that holds the close mark, then a word the user
+        // typed: without names the whole label is left out.
+        let label = format!("Cell {} Planted_Q7 folder", super::super::NAME_MARKS.1);
+        let line = format!(
+            "2026-12-21 09:05:07.042 INFO  task: started: {}",
+            super::super::named(&label)
+        );
+        let without = shown_log_line(&line, false);
+        assert_eq!(
+            without, "2026-12-21 09:05:07.042 INFO  task: started: ‹…›",
+            "{line}"
+        );
+        assert!(!without.contains("Planted_Q7"), "{without}");
+        // With names: the label, its marks shown as plain angle brackets.
+        let with = shown_log_line(&line, true);
+        assert!(with.contains("‹Cell > Planted_Q7 folder›"), "{with}");
+    }
+
+    #[test]
     fn names_only_when_asked() {
         let app = AppAutomation::new(AppState::demo());
         let settings = Settings::in_memory();

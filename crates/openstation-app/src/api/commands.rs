@@ -4627,10 +4627,33 @@ fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         None => 100,
         Some(_) => super::controlcmds::percent(a, "speed")?,
     };
-    let report = ctx
+    let before = ctx
         .app
-        .simulate_with(&request, speed)
-        .map_err(|e| ApiError::new(e.to_string()))?;
+        .last_sim
+        .as_ref()
+        .map(crate::program::Simulation::run_id);
+    let report = match ctx.app.simulate_with(&request, speed) {
+        Ok(report) => report,
+        Err(e) => {
+            // A run that stopped on a program error is kept, and checked
+            // like any other (the robot moved until the error): the error
+            // says what the check found (docs/decisions.md, package ENG-3).
+            let kept = ctx
+                .app
+                .last_sim
+                .as_ref()
+                .map(crate::program::Simulation::run_id);
+            let mut message = e.to_string();
+            if kept.is_some() && kept != before {
+                message.push_str(&super::collisioncmds::after_station_run(
+                    ctx.app,
+                    collisions,
+                    a.text("collisions").is_some(),
+                ));
+            }
+            return Err(ApiError::new(message));
+        }
+    };
     // A station's run is checked for collisions at once (D24).
     let checked = super::collisioncmds::after_station_run(
         ctx.app,

@@ -18,6 +18,23 @@ use std::path::PathBuf;
 /// window's thread): answer the local API's client or an AI client.
 pub(super) type CheckThen = Box<dyn FnOnce(&mut OpenStationApp, Result<Outcome, ApiError>) + Send>;
 
+/// The check of an AI client's station run, waiting for the check running
+/// now ([`OpenStationApp::check_station_run_when_free`]).
+pub(super) struct WaitingCheck {
+    /// The run it checks (the one shown when it was asked for).
+    run: Option<u64>,
+    /// Its answer.
+    then: CheckThen,
+}
+
+impl std::fmt::Debug for WaitingCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitingCheck")
+            .field("run", &self.run)
+            .finish_non_exhaustive()
+    }
+}
+
 impl OpenStationApp {
     /// The Simulation tab without a backup: run, playback, checks.
     pub(super) fn simulation_panel(&mut self, ui: &mut egui::Ui) {
@@ -318,10 +335,9 @@ impl OpenStationApp {
     /// collisions=false`). An opened backup's runs are checked with the
     /// card's button (`collision.check`).
     pub(super) fn check_after_station_run(&mut self, check: bool) {
-        if !check || self.automation.state.cell.is_some() {
-            return;
-        }
-        self.coll.auto_pending = true;
+        // Set from this run's choice: a run without the check also drops a
+        // check still waiting for an earlier run (that run is gone).
+        self.coll.auto_pending = check && self.automation.state.cell.is_none();
     }
 
     /// A station's `simulate` that the window leaves to the engine (an AI
@@ -332,21 +348,38 @@ impl OpenStationApp {
     /// starts it in the background. (A station has one entry, main: the
     /// engine refuses another before it runs anything.)
     pub(super) fn engine_station_run(&mut self, call: &Call) -> (Result<Outcome, ApiError>, bool) {
-        let check = match crate::api::collision_check_after_run(call) {
+        // The call is logged as it was asked for (not as the quiet call
+        // run below), once; the engine's refusals come first.
+        crate::api::log_call(call);
+        let check = match crate::api::check_call(call)
+            .and_then(|_| crate::api::collision_check_after_run(call))
+        {
             Ok(check) => check,
-            Err(e) => return (Err(e), false),
+            Err(e) => {
+                crate::api::log_failure(call, &e);
+                return (Err(e), false);
+            }
         };
+        let before = self.automation.last_sim.as_ref().map(Simulation::run_id);
         // The last value of an argument wins.
         let quiet = call.clone().with("collisions", "false");
         let mut ctx = crate::api::Ctx {
             app: &mut self.automation,
             settings: Some(&mut self.settings),
         };
-        let result = crate::api::run(&mut ctx, &quiet);
-        let check = check
-            && result.is_ok()
-            && self.automation.state.cell.is_none()
-            && self.automation.last_sim.is_some();
+        let result = crate::api::run_unlogged(&mut ctx, &quiet);
+        if let Err(e) = &result {
+            crate::api::log_failure(call, e);
+        }
+        // A run was kept (one that stopped on a program error too: the
+        // robot moved until then): it is checked, and a check still waiting
+        // for an earlier run is not.
+        let kept = self.automation.last_sim.as_ref().map(Simulation::run_id);
+        let ran = kept.is_some() && kept != before;
+        if ran {
+            self.coll.auto_pending = false;
+        }
+        let check = check && ran && self.automation.state.cell.is_none();
         (result, check)
     }
 
@@ -358,6 +391,47 @@ impl OpenStationApp {
         }
         let _ =
             self.start_collision_check(&Call::new("collision.check"), Box::new(|_, _| {}), true);
+    }
+
+    /// The check of the station's run just made for an AI client (its
+    /// answer waits in `then`): at once, or, while a check runs, when that
+    /// one has ended, as the window's own runs wait (`auto_pending`). A
+    /// check still waiting for an earlier run is answered as stale: that
+    /// run is gone.
+    pub(super) fn check_station_run_when_free(&mut self, then: CheckThen) {
+        if let Some(earlier) = self.coll.waiting.take() {
+            self.answer_stale(earlier.then);
+        }
+        let run = self.automation.last_sim.as_ref().map(Simulation::run_id);
+        self.coll.waiting = Some(WaitingCheck { run, then });
+        self.start_waiting_check();
+    }
+
+    /// Once no check runs: the waiting check starts when its run is still
+    /// the one shown, else it is answered as stale.
+    pub(super) fn start_waiting_check(&mut self) {
+        if self.tasks.running(tw(W::CollisionTask)) {
+            return;
+        }
+        let Some(w) = self.coll.waiting.take() else {
+            return;
+        };
+        let shown = self.automation.last_sim.as_ref().map(Simulation::run_id);
+        if shown.is_some() && shown == w.run {
+            let _ = self.collision_check_then(&Call::new("collision.check"), w.then);
+        } else {
+            self.answer_stale(w.then);
+        }
+    }
+
+    /// A waiting check whose run is no longer shown: answered as a stale
+    /// check, with the engine's log lines for the call.
+    fn answer_stale(&mut self, then: CheckThen) {
+        let call = Call::new("collision.check");
+        let e = ApiError::new(tw(W::CollisionStale));
+        crate::api::log_call(&call);
+        crate::api::log_failure(&call, &e);
+        then(self, Err(e));
     }
 
     /// The verification scene `--demo-menu collisions`: the default tool

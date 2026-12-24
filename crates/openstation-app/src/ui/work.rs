@@ -1793,6 +1793,9 @@ impl OpenStationApp {
             .get(index)
             .map(|p| p.name.clone())
             .unwrap_or_default();
+        // The run's start, as every other window run logs it (its end is
+        // logged where the run is kept).
+        crate::diag::log_run_start(&name);
         let result = {
             let state = &self.automation.state;
             match state.robot.as_ref() {

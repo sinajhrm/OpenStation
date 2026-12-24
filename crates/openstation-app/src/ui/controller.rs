@@ -99,6 +99,15 @@ pub(super) fn robotware_field() -> egui::Id {
     egui::Id::unique("vc_robotware")
 }
 
+/// The status line as the run's log keeps it when it holds `typed` (the
+/// refusal of a line with a typed word where a name belongs): that text
+/// replaced by a fixed sentence. `None` when it does not hold it.
+fn logged_status(status: &str, typed: Option<&str>) -> Option<String> {
+    let typed = typed.filter(|t| !t.is_empty() && status.contains(t))?;
+    let fixed = format!("a typed line {}", crate::api::REFUSED_WORD);
+    Some(status.replace(typed, &fixed))
+}
+
 fn clock(at_s: f64) -> String {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let s = at_s.max(0.0) as u64;
@@ -111,18 +120,20 @@ impl OpenStationApp {
         if self.status != self.vc.last_status {
             self.vc.last_status.clone_from(&self.status);
             // The refusal of a line with a typed word where a name belongs
-            // (`after_call` marked it): shown, never written.
-            let typed = self
-                .vc
-                .typed_status
-                .take()
-                .is_some_and(|t| t == self.status);
+            // (`after_call` marked it): shown, never written. It stays
+            // marked while the status line still holds it (something added
+            // to the line keeps it there), and the log gets the line with a
+            // fixed sentence in its place.
+            let typed = logged_status(&self.status, self.vc.typed_status.as_deref());
+            if typed.is_none() {
+                self.vc.typed_status = None;
+            }
             if !self.status.trim().is_empty() {
                 let at_s = ctx.input(|i| i.time);
                 let warn = is_warning(&self.status);
                 // The run's log keeps every status line too (redacted).
-                if typed {
-                    log::warn!(target: "status", "a typed line {}", crate::api::REFUSED_WORD);
+                if let Some(line) = typed {
+                    log::warn!(target: "status", "{line}");
                 } else if warn {
                     log::warn!(target: "status", "{}", self.status);
                 } else {
@@ -515,5 +526,27 @@ impl OpenStationApp {
                     }
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::logged_status;
+
+    #[test]
+    fn a_typed_refusal_stays_out_of_the_log_when_more_is_added_to_it() {
+        let typed = "there is no command 'sk-made-up-4f3e2d1c' (help lists them)";
+        let fixed = format!("a typed line {}", crate::api::REFUSED_WORD);
+        // Alone, and with a sentence added after it (the reach card's
+        // Recheck did that): the typed text is replaced, the rest kept.
+        assert_eq!(logged_status(typed, Some(typed)), Some(fixed.clone()));
+        let more = format!("{typed} · 1 target out of reach");
+        let line = logged_status(&more, Some(typed)).unwrap_or_default();
+        assert_eq!(line, format!("{fixed} · 1 target out of reach"));
+        assert!(!line.contains("sk-made-up"), "{line}");
+        // A status line that no longer holds it, or nothing marked.
+        assert_eq!(logged_status("Ready.", Some(typed)), None);
+        assert_eq!(logged_status(typed, None), None);
+        assert_eq!(logged_status(typed, Some("")), None);
     }
 }

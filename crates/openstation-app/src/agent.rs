@@ -2031,4 +2031,292 @@ mod tests {
         assert!(get_prompt("align_program_to_fixture", &Map::new()).is_err());
         assert_eq!(prompts().len(), 4);
     }
+
+    /// A scratch folder with the synthetic sample backup in it.
+    fn sample_backup(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openstation_agent_{tag}_{}_{}",
+            std::process::id(),
+            mcp::random_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cell = dir.join("Cell");
+        crate::imported::write_sample_backup(&cell).unwrap();
+        cell
+    }
+
+    /// The demo station, or the sample backup opened, with `setup` run.
+    fn app_with(backup: Option<&std::path::Path>, setup: &[&str]) -> AppAutomation {
+        let mut app = AppAutomation::new(AppState::demo());
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(b) = backup {
+            lines.push(format!("open path=\"{}\"", b.display()));
+        }
+        lines.extend(setup.iter().map(|s| (*s).to_owned()));
+        for line in lines {
+            let mut ctx = Ctx {
+                app: &mut app,
+                settings: None,
+            };
+            api::run(&mut ctx, &Call::parse(&line).unwrap())
+                .unwrap_or_else(|e| panic!("setup {line}: {e}"));
+        }
+        app
+    }
+
+    /// An AI client's change to the simulated I/O is a change like any
+    /// other: refused in Plan mode with nothing changed, asked in Ask mode
+    /// in the window (before, the snapshot held no I/O, the change looked
+    /// like nothing and ran at once in every mode).
+    #[test]
+    fn simulated_io_changes_are_asked_in_ask_mode_and_refused_in_plan() {
+        let cell = sample_backup("io_plan");
+        let cases: [(bool, &[&str], &str, Value); 4] = [
+            (
+                false,
+                &[],
+                "io.signal.add",
+                json!({"names": "doLamp", "type": "do"}),
+            ),
+            (
+                false,
+                &["io.signal.add names=diStart type=di"],
+                "io.at",
+                json!({"t": 0.5, "signal": "diStart", "value": 1}),
+            ),
+            (false, &[], "io.answer", json!({"s": 2})),
+            (true, &[], "io.answer", json!({"s": 2})),
+        ];
+        for (backup, setup, command, args) in cases {
+            let what = format!("{command} (backup {backup})");
+            let mut app = app_with(backup.then_some(cell.as_path()), setup);
+            let before = Snapshot::take(&app.state);
+            let tool = tc(&tool_name(command), args);
+            // Plan: not applied, nothing changed.
+            let plan = Env {
+                mode: PermissionMode::Plan,
+                window: true,
+            };
+            let n = call(&mut app, &plan, &tool);
+            let Next::Reply(ToolReply::Done(r)) = n else {
+                panic!("{what} in Plan: {n:?}")
+            };
+            let text = serde_json::to_string(&r.content).unwrap();
+            assert!(text.contains("Plan mode: not applied"), "{what}: {text}");
+            assert_eq!(Snapshot::take(&app.state), before, "{what}");
+            // Ask, in the window: a change card with what it changes.
+            let ask = Env {
+                mode: PermissionMode::Ask,
+                window: true,
+            };
+            let n = call(&mut app, &ask, &tool);
+            let Next::Approve(a) = n else {
+                panic!("{what} in Ask: {n:?}")
+            };
+            assert!(!a.rows.is_empty(), "{what}");
+            assert_eq!(Snapshot::take(&app.state), before, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(cell.parent().unwrap());
+    }
+
+    /// The Edit commands whose change a snapshot cannot see on its own, each
+    /// with the reason. Every other Edit command has sample arguments below
+    /// whose change the snapshot must see: a command or a model field added
+    /// later that the snapshot misses fails here instead of running unasked.
+    const UNSEEN_EDITS: [(&str, &str); 1] = [(
+        "autoconf",
+        "without apply=true it only lists; the sample backup's routines have no \
+             configuration to change",
+    )];
+
+    #[test]
+    fn every_edit_command_changes_something_the_snapshot_sees() {
+        let cell = sample_backup("edits");
+        let backup_target = {
+            let app = app_with(Some(&cell), &[]);
+            app.state.cell.as_ref().unwrap().build.targets[0]
+                .name
+                .clone()
+        };
+        let conf = format!("target.conf targets={backup_target} conf=0,-1,0,1");
+        // (on the backup, setup, the command)
+        let cases: Vec<(bool, Vec<&str>, &str)> = vec![
+            (false, vec!["move targets=Target_10 d=0,0,10"], "undo"),
+            (
+                false,
+                vec!["move targets=Target_10 d=0,0,10", "undo"],
+                "redo",
+            ),
+            (false, vec![], "station.robotware version=7.10"),
+            (false, vec![], "move targets=Target_10 d=0,0,10"),
+            (false, vec![], "place targets=Target_10 at=100,200,300"),
+            (
+                false,
+                vec![],
+                "align targets=Target_10 to=wobj_plate offset=50",
+            ),
+            (false, vec![], "target.create at=100,0,0"),
+            (false, vec![], "target.snap at=0,0,3000 mode=free"),
+            (false, vec![], "target.flip targets=Target_10"),
+            (false, vec![], "target.spin targets=Target_10 deg=30"),
+            (false, vec![], "target.standoff targets=Target_10 mm=5"),
+            (false, vec![], "target.delete targets=Target_10 moves=true"),
+            (true, vec![], conf.as_str()),
+            (false, vec![], "path.new name=P2"),
+            (false, vec![], "path.add path=Path_10 target=Target_10"),
+            (false, vec![], "path.teach path=Path_10"),
+            (false, vec![], "path.repeat path=Path_10 count_a=2"),
+            (false, vec![], "path.duplicate path=Path_10 targets=same"),
+            (false, vec![], "path.reverse paths=Path_10"),
+            (false, vec![], "path.delete paths=Path_10"),
+            (false, vec![], "path.uncall paths=Path_10"),
+            (false, vec![], "plate.program part=Plate"),
+            (
+                false,
+                vec!["path.new name=P2"],
+                "steps.move path=Path_10 steps=1 to=P2",
+            ),
+            (
+                false,
+                vec!["path.new name=P2"],
+                "moves.move moves=Path_10:1 to=P2",
+            ),
+            (false, vec![], "rename name=Target_10 to=T_new"),
+            (false, vec!["copy targets=Target_10"], "paste"),
+            (false, vec![], "path.rename path=Path_10 name=P_new"),
+            (false, vec![], "path.main paths=Path_10 on=false"),
+            (
+                false,
+                vec!["path.new name=P2", "path.main paths=P2 on=true"],
+                "path.order paths=P2 up=true",
+            ),
+            (
+                false,
+                vec!["path.new name=P2"],
+                "path.call from=Path_10 to=P2",
+            ),
+            (false, vec![], "path.orient paths=Path_10"),
+            (
+                false,
+                vec![],
+                "path.from-targets targets=Target_10,Target_20",
+            ),
+            (false, vec![], "moves.set moves=Path_10:1 speed=v123"),
+            (false, vec![], "moves.delete moves=Path_10:1"),
+            (false, vec![], "shape kind=box size=10,10,10"),
+            (false, vec![], "workobject.create at=0,0,0"),
+            (false, vec![], "object.hide objects=Plate"),
+            (false, vec!["object.hide objects=Plate"], "object.show"),
+            (false, vec![], "display.set objects=Plate mode=wireframe"),
+            (false, vec![], "display.show-only objects=Plate"),
+            (false, vec![], "object.delete objects=Plate"),
+            (false, vec![], "program.sync"),
+            (false, vec![], "scale objects=Plate factor=2"),
+            (
+                false,
+                vec![],
+                "rapid.write text=\"MODULE Probe PROC main() ENDPROC ENDMODULE\"",
+            ),
+            (false, vec![], "collision.matrix clearance=5"),
+            (false, vec![], "io.signal.add names=doLamp type=do"),
+            (
+                false,
+                vec!["io.signal.add names=doLamp type=do"],
+                "io.signal.edit names=doLamp initial=1",
+            ),
+            (
+                false,
+                vec!["io.signal.add names=doLamp type=do"],
+                "io.signal.delete names=doLamp",
+            ),
+            (
+                false,
+                vec!["io.signal.add names=diStart type=di"],
+                "io.at t=0.5 signal=diStart value=1",
+            ),
+            (
+                false,
+                vec![
+                    "io.signal.add names=doLamp type=do",
+                    "io.signal.add names=diStart type=di",
+                ],
+                "io.react when=doLamp becomes=1 signal=diStart value=1",
+            ),
+            (
+                false,
+                vec![
+                    "io.signal.add names=diStart type=di",
+                    "io.at t=0.5 signal=diStart value=1",
+                ],
+                "io.rule.delete ids=1",
+            ),
+            (false, vec![], "io.answer s=2"),
+            (true, vec![], "io.answer s=2"),
+        ];
+        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (backup, setup, line) in &cases {
+            let app = app_with(backup.then_some(cell.as_path()), setup);
+            let call = Call::parse(line).unwrap();
+            let before = Snapshot::take(&app.state);
+            let changes = try_on_copy(&app, &call)
+                .unwrap_or_else(|e| panic!("{line} (backup {backup}): {}", e.message));
+            assert!(
+                !changes.is_empty(),
+                "{line} (backup {backup}): the snapshot sees no change"
+            );
+            assert_eq!(Snapshot::take(&app.state), before, "{line}");
+            seen.insert(spec(&call.name).name);
+        }
+        // `apply` makes a previewed change: the preview's change is seen.
+        let mut app = app_with(None, &[]);
+        let id = store_preview(
+            &mut app,
+            Call::parse("move targets=Target_10 d=0,0,5").unwrap(),
+            Vec::new(),
+        );
+        let changes = try_on_copy(&app, &Call::new("apply").with("id", &id)).unwrap();
+        assert!(!changes.is_empty(), "apply");
+        seen.insert("apply");
+        // `reach.check apply=true` rewrites the configurations pinned to
+        // station targets: a pin on Target_10 the reach walk corrects (the
+        // first of the other selectors it gives a suggestion for).
+        let mut app = app_with(None, &[]);
+        let t10 = app.state.target_by_name("Target_10").unwrap();
+        let wrong = (0..8).find_map(|cfx| {
+            let mut s = app.state.scratch();
+            let pin = kine::ik::ConfData {
+                cfx,
+                ..kine::ik::ConfData::default()
+            };
+            s.program.confs.insert(t10, pin);
+            let report = crate::reach::check_station(&s, None).ok()?;
+            (!report.suggestions().is_empty()).then_some(pin)
+        });
+        let wrong = wrong.expect("a pin on Target_10 the reach check corrects");
+        app.state.program.confs.insert(t10, wrong);
+        let line = "reach.check apply=true";
+        let before = Snapshot::take(&app.state);
+        let changes = try_on_copy(&app, &Call::parse(line).unwrap()).unwrap();
+        assert!(
+            changes
+                .rows
+                .iter()
+                .any(|r| r.starts_with("target Target_10: configuration ")),
+            "{line}: {:?}",
+            changes.rows
+        );
+        assert_eq!(Snapshot::take(&app.state), before, "{line}");
+        seen.insert("reach.check");
+        // Every Edit command is covered, or listed with its reason.
+        for s in api::specs().iter().filter(|s| s.kind == CmdKind::Edit) {
+            let listed = UNSEEN_EDITS.iter().any(|(n, _)| *n == s.name);
+            assert!(
+                seen.contains(s.name) != listed,
+                "{}: give it sample arguments whose change the snapshot sees, or list it in \
+                 UNSEEN_EDITS with the reason (not both)",
+                s.name
+            );
+        }
+        let _ = std::fs::remove_dir_all(cell.parent().unwrap());
+    }
 }

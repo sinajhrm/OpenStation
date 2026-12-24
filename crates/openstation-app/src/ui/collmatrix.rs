@@ -106,6 +106,8 @@ pub(super) struct CollisionUi {
     pub live: LiveCheck,
     /// A check of the station's last run waits for the check running now.
     pub auto_pending: bool,
+    /// The check of an AI client's station run, waiting likewise.
+    pub waiting: Option<super::simview::WaitingCheck>,
     /// The contacts shown this frame.
     pub contacts: Vec<Contact>,
     /// The verification scene: show the first contact once the check ends.
@@ -160,6 +162,7 @@ impl OpenStationApp {
     /// worker).
     pub(super) fn collision_tick(&mut self, ctx: &egui::Context) {
         let _t = crate::perf::span("collision");
+        self.start_waiting_check();
         if self.coll.auto_pending && !self.tasks.running(tw(W::CollisionTask)) {
             self.coll.auto_pending = false;
             self.start_auto_check();

@@ -584,7 +584,8 @@ impl OpenStationApp {
                             app: &mut self.automation,
                             settings: Some(&mut self.settings),
                         };
-                        crate::api::run(&mut ctx, call)
+                        // `run_call` writes this call's log lines.
+                        crate::api::run_unlogged(&mut ctx, call)
                     }
                 }
             }
@@ -617,7 +618,8 @@ impl OpenStationApp {
                         app: &mut self.automation,
                         settings: Some(&mut self.settings),
                     };
-                    crate::api::run(&mut ctx, call)
+                    // `run_call` writes this call's log lines.
+                    crate::api::run_unlogged(&mut ctx, call)
                 };
                 if let Some(s) = self.assist.session.as_mut() {
                     s.retune(&self.settings.ai);

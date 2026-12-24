@@ -298,26 +298,26 @@ impl OpenStationApp {
     fn mcp_station_run(&mut self, call: &Call, changes: &[String], reply: Sender<ToolReply>) {
         let (result, check) = self.engine_station_run(call);
         self.after_call(call, &result);
-        let ran = match result {
-            Ok(ran) if check => ran,
-            r => {
-                let _ = reply.send(ToolReply::Done(agent::result_of(call, &r, changes)));
-                return;
-            }
-        };
+        if !check {
+            let _ = reply.send(ToolReply::Done(agent::result_of(call, &result, changes)));
+            return;
+        }
         let asked = call.clone();
         let changes = changes.to_vec();
-        let _ = self.collision_check_then(
-            &Call::new("collision.check"),
-            Box::new(move |_: &mut OpenStationApp, checked| {
-                let message = match checked {
-                    Ok(c) => format!("{}; {}", ran.message, c.message),
-                    Err(e) => format!("{}; no collision check: {}", ran.message, e.message),
-                };
-                let r = Ok(api::Outcome::say(message));
-                let _ = reply.send(ToolReply::Done(agent::result_of(&asked, &r, &changes)));
-            }),
-        );
+        // A run that stopped on a program error is checked too (the robot
+        // moved until then); its error says what the check found. When a
+        // check is running, this one waits for it.
+        self.check_station_run_when_free(Box::new(move |_: &mut OpenStationApp, checked| {
+            let found = match checked {
+                Ok(c) => format!("; {}", c.message),
+                Err(e) => format!("; no collision check: {}", e.message),
+            };
+            let r = match result {
+                Ok(ran) => Ok(api::Outcome::say(format!("{}{found}", ran.message))),
+                Err(e) => Err(api::ApiError::new(format!("{}{found}", e.message))),
+            };
+            let _ = reply.send(ToolReply::Done(agent::result_of(&asked, &r, &changes)));
+        }));
     }
 
     /// Run an AI client's command as typed ones run (shown in the Command
@@ -337,7 +337,12 @@ impl OpenStationApp {
         } else {
             self.run_call(call)
         };
-        self.after_change();
+        // Only a command that may change something makes the window catch
+        // up (`after_change` puts the station's last run and its collision
+        // report aside): a read keeps them, as `after_call` has it.
+        if api::find(&call.name).is_none_or(|s| s.edits) {
+            self.after_change();
+        }
         agent::result_of(call, &r, changes)
     }
 

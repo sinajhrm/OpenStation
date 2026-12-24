@@ -50,6 +50,23 @@ Automation: `crates/openstation-app/tests/collision.rs::sc_m3_02_collision_check
 Collisions button and a typed `collision.check` run the same command in the
 background: `tests/ui_headless.rs::collision_check_runs_in_the_background_for_every_source`.
 
+The check that follows a station run by itself (decision D24), as package
+ENG-3 left it:
+- a run that stops on a program error is checked too (the robot moved
+  until the error), by the engine (the error's message ends with what the
+  check found), in the window and for an AI client alike:
+  `tests/collision.rs::a_run_stopped_by_a_program_error_is_checked_everywhere`
+  (the scenario's station, its path Turn ending in a division by zero);
+- an AI client's run made while a check runs waits for that check and is
+  then checked; the reply holds the check's sentence:
+  `tests/ui_headless.rs::an_ai_clients_run_waits_for_the_running_check_and_is_then_checked`;
+- a run asked for with `collisions=false` drops a check still waiting for an
+  earlier run:
+  `tests/ui_headless.rs::a_run_without_the_check_drops_the_check_waiting_for_an_earlier_run`;
+- `simulate speed=50` typed in the window runs at 50 % and is checked in the
+  background, never inside the call:
+  `tests/ui_headless.rs::a_typed_run_at_a_speed_of_its_own_is_checked_in_the_background`.
+
 Why the wrist is bent by 10 degrees: at the all-zero pose the wrist is
 singular (axes 4 and 6 in line), and the virtual controller's inverse
 kinematics reaches the turned target with axes 4 and 6 at -90 and +90

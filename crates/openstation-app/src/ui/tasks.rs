@@ -96,14 +96,17 @@ const ON_THE_WINDOW: [&str; 17] = [
 /// backup's automatic answer with their own undo step, none of which a
 /// copy of the backup would carry back.
 fn in_background(name: &str) -> bool {
-    api::find(name).is_some_and(|s| s.edits)
-        && !ON_THE_WINDOW.iter().any(|n| n.eq_ignore_ascii_case(name))
+    // Names ignore case (`api::find`): the prefixes are compared on the
+    // name in lower case, so `Collision.Matrix` stays on the window too.
+    let name = name.to_ascii_lowercase();
+    api::find(&name).is_some_and(|s| s.edits)
+        && !ON_THE_WINDOW.iter().any(|n| n.eq_ignore_ascii_case(&name))
         && !name.starts_with("object.")
         && !name.starts_with("select")
         // The collision settings belong to the station, not to the backup's
         // RAPID: a copy of the backup would not carry the change back.
         && !name.starts_with("collision.")
-        && !name.to_ascii_lowercase().starts_with("io.")
+        && !name.starts_with("io.")
 }
 impl OpenStationApp {
     /// Start work on another thread. `work` gets the progress to report
@@ -188,8 +191,18 @@ impl OpenStationApp {
             return Some(self.collision_check_call(call));
         }
         if crate::api::backup_in_background(call) {
+            // Started from the Command line or a menu: a failure at its end
+            // drops the commands queued after it (an AI client's or the
+            // local API's does not).
             return self
-                .start_backup_call(call, Box::new(|_, _| {}))
+                .start_backup_call(
+                    call,
+                    Box::new(|app: &mut OpenStationApp, r| {
+                        if r.is_err() {
+                            app.console_failed();
+                        }
+                    }),
+                )
                 .err()
                 .map(Err);
         }
@@ -204,6 +217,10 @@ impl OpenStationApp {
         }
         if let Some(busy) = self.tasks.backup_busy() {
             let e = ApiError::new(fill(tw(W::TaskBusy), &[&busy]));
+            // Refused here and not by the engine's `run`: its log lines
+            // are written here, as `run` writes them.
+            api::log_call(call);
+            api::log_failure(call, &e);
             self.status.clone_from(&e.message);
             return Some(Err(e));
         }
@@ -317,7 +334,6 @@ impl OpenStationApp {
                 let result = crate::api::backup_finish(&mut app.automation, done, ending);
                 if let Err(e) = &result {
                     api::log_failure(&call, e);
-                    app.console_failed();
                 }
                 app.after_call(&call, &result);
                 if result.as_ref().is_ok_and(|o| o.reloaded) {
@@ -356,13 +372,26 @@ impl OpenStationApp {
             .as_ref()
             .is_some_and(|c| c.revision() == revision);
         let result = match (result, edited) {
-            (Ok(outcome), Some(cell)) if unchanged => {
+            (Ok(outcome), Some(mut cell)) if unchanged => {
+                // The automatic answer to the program's waits is set on the
+                // window's thread (`io.answer`, which does not move the
+                // revision) and no command run on the copy changes it: the
+                // window's value is the one that stays.
+                if let Some(now) = self.automation.state.cell.as_ref() {
+                    cell.response_s = now.response_s;
+                }
                 self.automation.state.cell = Some(cell);
                 let state = &mut self.automation.state;
                 state.journal.sync_cell(state.cell.as_ref());
                 Ok(outcome)
             }
-            (Ok(_), _) => Err(ApiError::new(fill(tw(W::TaskStale), &[&call.name]))),
+            (Ok(_), _) => {
+                // The worker's `run` logged the call and its success; that
+                // it was dropped is logged here, as `run` logs a failure.
+                let e = ApiError::new(fill(tw(W::TaskStale), &[&call.name]));
+                api::log_failure(call, &e);
+                Err(e)
+            }
             (Err(e), _) => Err(e),
         };
         if result.is_err() {
@@ -424,5 +453,14 @@ mod tests {
         }
         // A backup's program edits still go to the background.
         assert!(in_background("path.reverse"));
+    }
+
+    #[test]
+    fn a_name_in_other_letters_is_routed_as_in_lower_case() {
+        assert!(!in_background("Collision.Matrix"));
+        assert!(!in_background("IO.ANSWER"));
+        assert!(!in_background("Object.Hide"));
+        assert!(!in_background("SELECT"));
+        assert!(in_background("Path.Reverse"));
     }
 }

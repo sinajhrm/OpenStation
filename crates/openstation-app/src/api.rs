@@ -785,6 +785,16 @@ fn run_checked(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
     (spec.run)(ctx, &Args { call })
 }
 
+/// [`run`] without its log lines: for a path of the window that writes them
+/// itself ([`log_call`], [`log_failure`]) around more than the engine's part
+/// of a command, so that each call is logged once.
+///
+/// # Errors
+/// As [`run`].
+pub fn run_unlogged(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
+    run_checked(ctx, call)
+}
+
 /// The command of a call, its arguments checked against its [`Param`]s:
 /// the refusals [`run`] gives before the command runs (unknown command,
 /// unknown argument, missing value).

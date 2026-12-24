@@ -74,7 +74,9 @@ pub(super) fn diagnostics_save(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcom
             "the diagnostics could not be written to {name}: {e} (choose a folder you can write to)"
         ))
     })?;
-    log::info!(target: "openstation", "diagnostics saved ({name})");
+    // The file's name is the user's: between the name marks, so a bundle
+    // made without names leaves it out.
+    log::info!(target: "openstation", "diagnostics saved ({})", diag::named(&name));
     Ok(Outcome::say(format!(
         "diagnostics saved to {name} ({} lines): read it before you send it to anyone",
         text.lines().count()

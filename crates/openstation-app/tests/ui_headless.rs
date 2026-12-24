@@ -2294,6 +2294,225 @@ fn engine_station_runs_in_the_window_are_checked_in_the_background() {
     assert!(wall_found(&h));
 }
 
+/// The window's station run with its report, `h`'s last run checked: the
+/// report kept belongs to the run shown and finds the wall.
+fn wall_found_for_the_run_shown(h: &Headless) -> bool {
+    let sim = h.app.automation.last_sim.as_ref().map(|s| s.run_id());
+    h.app.automation.collisions.as_ref().is_some_and(|r| {
+        r.run.is_some() && r.run == sim && r.events.iter().any(|e| e.a == "tTool" && e.b == "Wall")
+    })
+}
+
+/// An AI client's station run made while a check runs waits for that check
+/// and is then checked itself, as the window's own runs are: the reply
+/// comes when its check has ended, holds the check's sentence, and the
+/// report kept is its run's (docs/decisions.md, package ENG-3).
+#[test]
+fn an_ai_clients_run_waits_for_the_running_check_and_is_then_checked() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    use std::sync::mpsc::TryRecvError;
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    scenario_in_window(&mut h);
+    h.run("simulate").unwrap();
+    assert!(h.settle());
+    // GIVEN a typed check of that run, still running.
+    h.type_line_without_waiting("collision.check");
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    // WHEN an AI client runs the program.
+    let rx = h.tool_call("simulate", mcp::Map::new());
+    // THEN no reply yet: its check waits for the one running.
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    assert!(h.settle());
+    let Ok(mcp::ToolReply::Done(result)) = rx.try_recv() else {
+        panic!("no reply after the checks");
+    };
+    assert!(!result.is_error, "{result:?}");
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("ran main: "), "{text}");
+    assert!(text.contains("; 1 collision in "), "{text}");
+    // AND the report kept is the run's shown.
+    assert!(
+        wall_found_for_the_run_shown(&h),
+        "{:?}",
+        h.app.automation.collisions
+    );
+}
+
+/// A run asked for without the check drops a check still waiting for an
+/// earlier run: with a check running, `simulate` then `simulate
+/// collisions=false` leave no report for the run shown.
+#[test]
+fn a_run_without_the_check_drops_the_check_waiting_for_an_earlier_run() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    scenario_in_window(&mut h);
+    // GIVEN a check of the robot's pose, running.
+    h.type_line_without_waiting("collision.check what=pose");
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    // WHEN the window runs with its check (it waits), then without.
+    h.run("simulate").unwrap();
+    h.run("simulate collisions=false").unwrap();
+    assert!(h.settle());
+    // THEN no report is kept for the run shown.
+    let shown = h.app.automation.last_sim.as_ref().map(|s| s.run_id());
+    assert!(shown.is_some());
+    assert!(
+        h.app
+            .automation
+            .collisions
+            .as_ref()
+            .is_none_or(|r| r.run != shown),
+        "{:?}",
+        h.app.automation.collisions
+    );
+}
+
+/// A run with a speed of its own typed in the window runs at that speed and
+/// is checked in the background: the call returns before the check, which
+/// starts as a task (the window never checks on its own thread).
+#[test]
+fn a_typed_run_at_a_speed_of_its_own_is_checked_in_the_background() {
+    use openstation_app::i18n::{WorkText as W, tw};
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    scenario_in_window(&mut h);
+    let out = h.run("simulate speed=50").unwrap();
+    assert!(
+        out.message.starts_with("ran main at 50 % speed: "),
+        "{}",
+        out.message
+    );
+    // THEN the call ran no check: the run is there, no report yet.
+    assert!(h.app.automation.last_sim.is_some());
+    assert!(
+        h.app.automation.collisions.is_none(),
+        "checked inside the call"
+    );
+    h.frames(1);
+    assert!(h.task_running(tw(W::CollisionTask)), "{}", h.status());
+    assert!(h.settle());
+    assert!(
+        wall_found_for_the_run_shown(&h),
+        "{:?}",
+        h.app.automation.collisions
+    );
+}
+
+/// A read by an AI client or the local API keeps the station's last run and
+/// its report: `simulate`, then `io.trace`, then `io.value` all answer, and
+/// the run stays.
+#[test]
+fn reads_by_ai_clients_and_the_local_api_keep_the_last_run() {
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.run("io.signal.add names=doLamp type=do").unwrap();
+    // An AI client.
+    let rx = h.tool_call("simulate", mcp::Map::new());
+    assert!(h.settle());
+    let Ok(mcp::ToolReply::Done(ran)) = rx.try_recv() else {
+        panic!("no reply to simulate");
+    };
+    assert!(!ran.is_error, "{ran:?}");
+    let run = h.app.automation.last_sim.as_ref().map(|s| s.run_id());
+    assert!(run.is_some());
+    assert!(h.app.automation.collisions.is_some());
+    let mut value = mcp::Map::new();
+    value.insert("signal".to_owned(), mcp::Value::from("doLamp"));
+    for (tool, args) in [("io_trace", mcp::Map::new()), ("io_value", value)] {
+        let rx = h.tool_call(tool, args);
+        let Ok(mcp::ToolReply::Done(r)) = rx.try_recv() else {
+            panic!("no reply to {tool}");
+        };
+        assert!(!r.is_error, "{tool}: {r:?}");
+        h.frames(1);
+    }
+    assert_eq!(h.app.automation.last_sim.as_ref().map(|s| s.run_id()), run);
+    assert!(h.app.automation.collisions.is_some(), "the report stays");
+    // The local API: a run, then two reads.
+    let rx = h.api_request("simulate collisions=false");
+    assert!(h.settle());
+    assert!(rx.try_recv().unwrap().contains("\"ok\":true"));
+    let run = h.app.automation.last_sim.as_ref().map(|s| s.run_id());
+    assert!(run.is_some());
+    for line in ["io.trace", "io.value signal=doLamp"] {
+        let json = h.api_request(line).try_recv().unwrap();
+        assert!(json.contains("\"ok\":true"), "{line}: {json}");
+        h.frames(1);
+    }
+    assert_eq!(h.app.automation.last_sim.as_ref().map(|s| s.run_id()), run);
+}
+
+/// The automatic answer set while a background edit of the backup runs
+/// (here through the local API) stays when the edit's copy takes the
+/// backup's place.
+#[test]
+fn the_automatic_answer_set_during_a_background_edit_stays() {
+    let dir = scratch("answer-during-edit");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    h.type_line_without_waiting("path.reverse paths=Seam_1");
+    assert!(
+        h.task_running("path.reverse paths=Seam_1"),
+        "{}",
+        h.status()
+    );
+    let json = h.api_request("io.answer s=2").try_recv().unwrap();
+    assert!(json.contains("\"ok\":true"), "{json}");
+    assert!(h.settle());
+    let cell = h.app.automation.state.cell.as_ref().unwrap();
+    assert_eq!(cell.response_s, Some(2.0));
+    // AND the edit itself was kept.
+    assert!(
+        h.console_commands()
+            .iter()
+            .any(|c| c == "path.reverse paths=Seam_1")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A station backup command of the local API that fails leaves the
+/// Command line's queue alone: a line typed while it ran still runs.
+#[test]
+fn a_failing_local_api_backup_command_keeps_the_typed_lines() {
+    let dir = scratch("api-backup-queue");
+    let damaged = dir.join("damaged.osbackup");
+    std::fs::write(&damaged, b"not a station backup").unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(2);
+    let rx = h.api_request(&format!("backup.verify path=\"{}\"", damaged.display()));
+    // A line typed while it runs waits for it.
+    h.type_line_without_waiting("path.new name=Typed_After");
+    assert!(
+        h.app
+            .automation
+            .state
+            .program
+            .path_index("Typed_After")
+            .is_none()
+    );
+    assert!(h.settle());
+    let json = rx.try_recv().unwrap();
+    assert!(json.contains("\"ok\":false"), "{json}");
+    // THEN the typed line ran when the backup command ended.
+    assert!(
+        h.app
+            .automation
+            .state
+            .program
+            .path_index("Typed_After")
+            .is_some(),
+        "{:?}",
+        h.console_commands()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The verification scene `--demo-menu collisions` (the lead's screenshot)
 /// shows a contact: the demo's run with the default tool and a block in
 /// its way, checked by itself, playback paused inside the first contact,
@@ -2820,9 +3039,12 @@ fn io_tab_shows_the_same_sections_in_station_and_backup_mode() {
             h.run("io.signal.add names=diStart type=di").unwrap();
             h.run("io.at t=0.25 signal=diStart value=1").unwrap();
         }
-        // AND a run made as the window makes it.
+        // AND a run made as the window makes it, with the work it starts in
+        // the background (a station run's collision check) ended: a check
+        // that ends after the click below would bring its card forward.
         h.run("simulate").unwrap();
         wait_for_run(&mut h);
+        assert!(h.settle());
 
         // WHEN the Controller's I/O button is pressed.
         h.show_controller_tab();

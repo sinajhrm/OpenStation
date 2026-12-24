@@ -247,10 +247,14 @@ pub fn run_summary(report: &virtual_controller::exec::RunReport) -> String {
 /// unless names are asked for ([`bundle::shown_log_line`]).
 pub const NAME_MARKS: (char, char) = ('‹', '›');
 
-/// `text` between [`NAME_MARKS`].
+/// `text` between [`NAME_MARKS`]. A mark inside `text` (a name or a typed
+/// value that holds one) becomes `<` or `>` first: a close mark there would
+/// end the span early, and what follows it would reach a bundle made
+/// without names (docs/decisions.md, package ENG-3).
 #[must_use]
 pub fn named(text: &str) -> String {
-    format!("{}{text}{}", NAME_MARKS.0, NAME_MARKS.1)
+    let inner = text.replace(NAME_MARKS.0, "<").replace(NAME_MARKS.1, ">");
+    format!("{}{inner}{}", NAME_MARKS.0, NAME_MARKS.1)
 }
 
 /// The log targets whose whole message may name the user's things or hold

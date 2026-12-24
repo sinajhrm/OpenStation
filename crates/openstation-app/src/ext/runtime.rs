@@ -709,7 +709,7 @@ impl Runtime {
         // GitHub answers a release address with a redirect to another host,
         // and no transport follows one: each hop is its own request through
         // the network guard (docs/decisions.md, package M8-3c5).
-        let head = ai_core::http::send_following(
+        let sent = ai_core::http::send_following(
             http,
             &req,
             5,
@@ -722,8 +722,17 @@ impl Runtime {
                 true
             },
             p.cancel_flag(),
-        )
-        .map_err(|e| match e {
+        );
+        // A refused chunk ends the transfer as stopped in every transport:
+        // too big is decided first, so it is not reported as a Cancel.
+        if too_big {
+            return Err(ExtError::Download(format!(
+                "{} is larger than {} MB: it is not uv, and was not kept",
+                req.url,
+                MAX_DOWNLOAD / (1024 * 1024)
+            )));
+        }
+        let head = sent.map_err(|e| match e {
             ai_core::http::HttpError::Cancelled => ExtError::Cancelled,
             ai_core::http::HttpError::Denied(s) => ExtError::Denied(s),
             other => ExtError::Download(format!("downloading {} failed: {other}", req.url)),
@@ -735,13 +744,6 @@ impl Runtime {
             return Err(ExtError::Download(format!(
                 "downloading {} failed: the server answered HTTP {}",
                 req.url, head.status
-            )));
-        }
-        if too_big {
-            return Err(ExtError::Download(format!(
-                "{} is larger than {} MB: it is not uv, and was not kept",
-                req.url,
-                MAX_DOWNLOAD / (1024 * 1024)
             )));
         }
         let got = codec::hex::encode(&codec::hash::sha256(&body));
@@ -1068,12 +1070,77 @@ mod tests {
         ) -> Result<ai_core::http::HttpHead, ai_core::http::HttpError> {
             self.got.lock().unwrap().push(req.clone());
             for chunk in self.body.chunks(1000) {
+                // A sink that refuses more ends the transfer as stopped,
+                // as WinHTTP and curl both answer then.
                 if !sink(chunk) {
-                    break;
+                    return Err(ai_core::http::HttpError::Cancelled);
                 }
             }
             Ok(ai_core::http::HttpHead {
                 status: self.status,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    /// A transport whose answer never ends: 1 MiB at a time until the sink
+    /// refuses (then stopped, as the real transports answer).
+    struct Endless;
+
+    impl ai_core::http::Transport for Endless {
+        fn send(
+            &self,
+            _: &ai_core::http::HttpRequest,
+            sink: &mut dyn FnMut(&[u8]) -> bool,
+            _: &AtomicBool,
+        ) -> Result<ai_core::http::HttpHead, ai_core::http::HttpError> {
+            let chunk = vec![0u8; 1024 * 1024];
+            // Far more than any limit; the sink stops it long before.
+            for _ in 0..1024 {
+                if !sink(&chunk) {
+                    return Err(ai_core::http::HttpError::Cancelled);
+                }
+            }
+            Ok(ai_core::http::HttpHead {
+                status: 200,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    /// GitHub's answer to a release address: a redirect to another host,
+    /// whose answer is the file.
+    struct Redirecting {
+        body: Vec<u8>,
+        got: Mutex<Vec<String>>,
+    }
+
+    impl ai_core::http::Transport for Redirecting {
+        fn send(
+            &self,
+            req: &ai_core::http::HttpRequest,
+            sink: &mut dyn FnMut(&[u8]) -> bool,
+            _: &AtomicBool,
+        ) -> Result<ai_core::http::HttpHead, ai_core::http::HttpError> {
+            let first = {
+                let mut got = self.got.lock().unwrap();
+                got.push(req.url.clone());
+                got.len() == 1
+            };
+            if first {
+                return Ok(ai_core::http::HttpHead {
+                    status: 302,
+                    headers: vec![(
+                        "Location".to_owned(),
+                        "https://objects.example.invalid/uv/release.zip".to_owned(),
+                    )],
+                });
+            }
+            if !sink(&self.body) {
+                return Err(ai_core::http::HttpError::Cancelled);
+            }
+            Ok(ai_core::http::HttpHead {
+                status: 200,
                 headers: Vec::new(),
             })
         }
@@ -1272,6 +1339,55 @@ mod tests {
         };
         let e = rt.install(&serve, &Progress::new()).unwrap_err();
         assert!(e.to_string().contains("HTTP 404"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A download over the size limit says so, although the transport ends
+    /// it as stopped (the sink refused more); nothing is kept.
+    #[test]
+    fn a_download_over_the_limit_is_too_big_not_stopped() {
+        let dir = scratch("toobig");
+        let rt = Runtime::new(
+            ExtPaths::temp(&dir),
+            env(&[("SystemRoot", "C:\\Windows")]),
+            Script::new(|_| ok("")),
+        )
+        .on("windows", "x86_64");
+        let e = rt.install(&Endless, &Progress::new()).unwrap_err();
+        assert!(
+            e.to_string().contains("is larger than 128 MB"),
+            "{e} ({e:?})"
+        );
+        assert_ne!(e, ExtError::Cancelled);
+        assert!(!rt.uv().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GitHub redirects a release address to another host: the download
+    /// follows it hop by hop (two requests) and keeps the pinned bytes.
+    #[test]
+    fn a_redirected_download_is_followed_to_the_pinned_bytes() {
+        let dir = scratch("redirect");
+        let bytes = b"the pinned uv archive".to_vec();
+        let hash = codec::hex::encode(&codec::hash::sha256(&bytes));
+        let asset = UvAsset {
+            os: "windows",
+            arch: "x86_64",
+            file: "uv-x86_64-pc-windows-msvc.zip",
+            sha256: Box::leak(hash.into_boxed_str()),
+        };
+        let rt = Runtime::new(ExtPaths::temp(&dir), env(&[]), Script::new(|_| ok("")))
+            .on("windows", "x86_64");
+        let transport = Redirecting {
+            body: bytes.clone(),
+            got: Mutex::new(Vec::new()),
+        };
+        let file = rt.download(&asset, &transport, &Progress::new()).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        let got = transport.got.lock().unwrap().clone();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], uv_url(&asset));
+        assert_eq!(got[1], "https://objects.example.invalid/uv/release.zip");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -38,6 +38,21 @@ pub struct Snapshot {
         Vec<(kine::collide::BodyKey, kine::collide::BodyKey, bool)>,
         u64,
     ),
+    /// The simulated I/O as the station file writes it (signals, timed
+    /// inputs and reactions, start values, and a backup's automatic answer
+    /// to the program's waits); `None` when nothing is set up.
+    io: Option<crate::jsonio::Json>,
+    /// The RobotWare the station's program is checked for.
+    robotware: String,
+    /// The station paths `main` calls, in order.
+    main: Vec<String>,
+    /// Each station path's calls and inline instructions, with where they
+    /// stand among its moves.
+    steps: BTreeMap<String, Vec<String>>,
+    /// The configurations pinned to station targets (`[cf1, cf4, cf6,
+    /// cfx]`), by target name: `reach.check apply=true` writes them and the
+    /// station file keeps them. A backup's are in its module text.
+    confs: BTreeMap<String, [i32; 4]>,
 }
 
 /// How an object is displayed, in a form that compares and hashes exactly.
@@ -110,6 +125,8 @@ impl Snapshot {
                 s.collision.overrides.clone(),
                 s.collision.clearance_mm.to_bits(),
             ),
+            io: crate::io::to_json(s),
+            robotware: s.program.robotware.clone(),
             ..Self::default()
         };
         for o in s.station.objects() {
@@ -156,6 +173,10 @@ impl Snapshot {
                 if let Some(p) = s.station.target_world_pose(t.id) {
                     out.targets.insert(t.name.clone(), p);
                 }
+                if let Some(c) = s.program.confs.get(&t.id) {
+                    out.confs
+                        .insert(t.name.clone(), [c.cf1, c.cf4, c.cf6, c.cfx]);
+                }
             }
             for p in &s.program.paths {
                 let moves = p
@@ -172,6 +193,20 @@ impl Snapshot {
                     })
                     .collect();
                 out.paths.insert(p.name.clone(), moves);
+                if p.in_main {
+                    out.main.push(p.name.clone());
+                }
+                let steps = p
+                    .calls
+                    .iter()
+                    .map(|c| format!("call {} at {}", c.path, c.at))
+                    .chain(
+                        p.instructions
+                            .iter()
+                            .map(|i| format!("{} at {}", i.text, i.at)),
+                    )
+                    .collect();
+                out.steps.insert(p.name.clone(), steps);
             }
             if let Some(code) = &s.rapid {
                 out.modules.insert(
@@ -212,6 +247,13 @@ impl Snapshot {
         }
         self.display.hash(&mut h);
         self.collision.hash(&mut h);
+        // Its numbers written in full (`{:?}` of an `f64` reads back as the
+        // same value).
+        format!("{:?}", self.io).hash(&mut h);
+        self.robotware.hash(&mut h);
+        self.main.hash(&mut h);
+        self.steps.hash(&mut h);
+        self.confs.hash(&mut h);
         h.finish()
     }
 
@@ -278,7 +320,120 @@ impl Snapshot {
                 f64::from_bits(after.collision.1)
             ));
         }
+        io_rows(&mut c, self.io.as_ref(), after.io.as_ref());
+        if self.robotware != after.robotware {
+            c.rows.push(format!(
+                "the RobotWare the program is checked for changes ({}, now {})",
+                self.robotware, after.robotware
+            ));
+        }
+        if self.main != after.main {
+            let list = |m: &[String]| {
+                if m.is_empty() {
+                    "nothing".to_owned()
+                } else {
+                    m.join(", ")
+                }
+            };
+            c.rows.push(format!(
+                "main calls {} (was {})",
+                list(&after.main),
+                list(&self.main)
+            ));
+        }
+        for (name, steps) in &after.steps {
+            if self.steps.get(name).is_some_and(|old| old != steps) {
+                c.rows
+                    .push(format!("path {name}: its calls or instructions change"));
+            }
+        }
+        let conf = |c: Option<&[i32; 4]>| {
+            c.map_or("none pinned".to_owned(), |c| {
+                format!("[{}, {}, {}, {}]", c[0], c[1], c[2], c[3])
+            })
+        };
+        let named: std::collections::BTreeSet<&String> =
+            self.confs.keys().chain(after.confs.keys()).collect();
+        for name in named {
+            let (was, now) = (self.confs.get(name), after.confs.get(name));
+            // A target that appears or goes is told by its pose.
+            let both = self.targets.contains_key(name) && after.targets.contains_key(name);
+            if was != now && both {
+                c.rows.push(format!(
+                    "target {name}: configuration {} (was {})",
+                    conf(now),
+                    conf(was)
+                ));
+            }
+        }
         c
+    }
+}
+
+/// How the simulated I/O changes: signals added, deleted or changed, the
+/// timed inputs and reactions, the start values, the automatic answer.
+fn io_rows(
+    c: &mut Changes,
+    before: Option<&crate::jsonio::Json>,
+    after: Option<&crate::jsonio::Json>,
+) {
+    use crate::jsonio::Json;
+    if before == after {
+        return;
+    }
+    let part = |j: Option<&Json>, key: &str| j.and_then(|j| j.get(key)).cloned();
+    let signals = |j: Option<&Json>| -> Vec<(String, Json)> {
+        part(j, "signals")
+            .and_then(|s| s.arr().map(<[Json]>::to_vec))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                (
+                    s.get("name").and_then(Json::str).unwrap_or("?").to_owned(),
+                    s,
+                )
+            })
+            .collect()
+    };
+    let rows_before = c.rows.len();
+    let (was, now) = (signals(before), signals(after));
+    for (name, s) in &now {
+        match was.iter().find(|(n, _)| n == name) {
+            None => c.rows.push(format!("new signal {name}")),
+            Some((_, old)) if old != s => c.rows.push(format!("signal {name} changes")),
+            Some(_) => {}
+        }
+    }
+    for (name, _) in &was {
+        if !now.iter().any(|(n, _)| n == name) {
+            c.rows.push(format!("signal {name} deleted"));
+        }
+    }
+    let count = |j: Option<&Json>| part(j, "rules").and_then(|r| r.arr().map(<[Json]>::len));
+    if part(before, "rules") != part(after, "rules") {
+        c.rows.push(format!(
+            "the timed inputs and reactions change ({} rules, now {})",
+            count(before).unwrap_or(0),
+            count(after).unwrap_or(0)
+        ));
+    }
+    if part(before, "initial") != part(after, "initial") {
+        c.rows.push("the signals' start values change".to_owned());
+    }
+    let answer = |j: Option<&Json>| match part(j, "answer") {
+        Some(Json::Num(s)) => format!("{s} s"),
+        Some(Json::Str(s)) => s,
+        _ => "the default".to_owned(),
+    };
+    if part(before, "answer") != part(after, "answer") {
+        c.rows.push(format!(
+            "the automatic answer to the program's waits changes ({}, now {})",
+            answer(before),
+            answer(after)
+        ));
+    }
+    if c.rows.len() == rows_before {
+        c.rows.push("the simulated I/O changes".to_owned());
     }
 }
 
