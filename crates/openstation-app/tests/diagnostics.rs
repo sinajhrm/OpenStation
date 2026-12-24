@@ -666,6 +666,25 @@ impl ai_core::secrets::SecretStore for LockedKeys {
     }
 }
 
+/// A provider whose models endpoint is not there (404): a reading of its
+/// models list that fails at its end (M8-2a10). No network.
+struct NoModels;
+
+impl ai_core::http::Transport for NoModels {
+    fn send(
+        &self,
+        _: &ai_core::http::HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<ai_core::http::HttpHead, ai_core::http::HttpError> {
+        sink(br#"{"type":"error","error":{"type":"not_found_error","message":"not here"}}"#);
+        Ok(ai_core::http::HttpHead {
+            status: 404,
+            headers: Vec::new(),
+        })
+    }
+}
+
 /// How many lines of `lines` end with `want`.
 fn count_ending(lines: &[String], want: &str) -> usize {
     lines.iter().filter(|l| l.ends_with(want)).count()
@@ -739,6 +758,28 @@ fn the_windows_own_branches_refuse_and_log_as_the_engine_does() {
         h.type_line_without_waiting("ai.result id=nochat handle=r1 path=result.txt");
         assert!(h.status().contains("chat"), "{what}: {}", h.status());
         h.frames(2);
+        // A models list read in the background (M8-2a10): a misspelt
+        // argument gets the engine's refusal first; a reading the provider
+        // refuses at its end writes the engine's failure line, once.
+        h.use_assistant_transport(Arc::new(NoModels));
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9 auth=none")
+            .unwrap();
+        h.run("ai.enable").unwrap();
+        h.type_line_without_waiting("ai.models refrsh=true");
+        assert!(
+            h.status()
+                .starts_with("ai.models has no argument refrsh= (it takes "),
+            "{what}: {}",
+            h.status()
+        );
+        h.frames(2);
+        h.type_line_without_waiting("ai.models refresh=true");
+        let mut frames = 0;
+        while !h.status().starts_with("anthropic: ") && frames < 2000 {
+            h.frames(1);
+            frames += 1;
+        }
+        assert_eq!(h.status(), "anthropic: not here (HTTP 404)", "{what}");
         let since = lines_since(&start);
         for (want, n) in [
             ("DEBUG api: simulate (?)", 1),
@@ -753,6 +794,10 @@ fn the_windows_own_branches_refuse_and_log_as_the_engine_does() {
             ("WARN  api: ai.ask (text, ?) failed", 1),
             ("DEBUG api: ai.result (id, handle, path)", 1),
             ("WARN  api: ai.result (id, handle, path) failed", 1),
+            ("DEBUG api: ai.models (?)", 1),
+            ("WARN  api: ai.models (?) failed", 1),
+            ("DEBUG api: ai.models (refresh)", 1),
+            ("WARN  api: ai.models (refresh) failed", 1),
         ] {
             assert_eq!(
                 count_ending(&since, want),

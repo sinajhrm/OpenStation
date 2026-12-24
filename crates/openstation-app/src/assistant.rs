@@ -45,6 +45,8 @@ pub mod skills;
 // Subagents: read-only helpers on trial copies, the shared ledger (M8-5b1).
 pub mod agents;
 pub use agents::{Helper, SharedLedger, run_helper};
+// Models lists, the model and effort of a chat, cheaper summaries (M8-2a10).
+pub mod models;
 pub use reach::Unreachable;
 pub use session::{CLIENT, Live, MAX_TURNS, Phase, Session, Step, Wake, run_tool_headless};
 
@@ -1564,6 +1566,13 @@ pub struct AiSettings {
     /// What the user chose about skills: other assistants' too, the ones
     /// switched off ([`skills::SkillPrefs`]).
     pub skills: skills::SkillPrefs,
+    /// The model a chat's summary goes to (`ai.budget summary=`; saved as
+    /// `"summary"`); none: the model that serves the chat
+    /// ([`models::summary_provider`]).
+    pub summary: Option<ai_core::providers::FallbackTarget>,
+    /// The providers' models lists as last read (`ai-models.json` beside
+    /// `ai.json`, never inside it; [`AiSettings::keep_models`]).
+    pub models: std::sync::Arc<models::ModelLists>,
     where_: Option<PathBuf>,
     /// The key store given to these settings ([`AiSettings::with_store`]),
     /// in place of the system's.
@@ -1619,8 +1628,16 @@ impl AiSettings {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_else(|| json!({}));
+        // The models lists live in a file of their own (M8-2a10).
+        let models = std::sync::Arc::new(models::ModelLists::load(
+            path.as_ref()
+                .and_then(|p| p.parent())
+                .map(|d| d.join(models::MODELS_FILE))
+                .as_deref(),
+        ));
         Self {
             where_: path,
+            models,
             ..Self::from_json(&v)
         }
     }
@@ -1662,6 +1679,10 @@ impl AiSettings {
             v["allow"] = json!(self.allow);
         }
         self.skills.write_into(&mut v);
+        // Only when set: settings without a summary model save as before.
+        if let Some(t) = &self.summary {
+            v["summary"] = t.to_json();
+        }
         v
     }
 
@@ -1712,6 +1733,11 @@ impl AiSettings {
                 .unwrap_or_default(),
             // Files written before skills have no choices about them.
             skills: skills::SkillPrefs::from_json(v),
+            // Files written before summary models have none.
+            summary: v
+                .get("summary")
+                .and_then(ai_core::providers::FallbackTarget::from_json),
+            models: std::sync::Arc::default(),
             where_: None,
             store: None,
             key_writes: KeyWrites::default(),
@@ -2118,12 +2144,13 @@ fn lock_state(state: &std::sync::Mutex<KeyCheckState>) -> std::sync::MutexGuard<
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The context window of a provider's model (tokens).
+/// The context window of a provider's model (tokens) when no models list
+/// is at hand: [`models::window`] with no list read (the provider's setting,
+/// then the price table). Chats and `ai.context` call [`models::window`]
+/// with the settings' lists; call that one wherever the lists are known.
 #[must_use]
 pub fn window(p: &Provider, prices: &PriceTable) -> u64 {
-    p.context_window
-        .or_else(|| prices.lookup(&p.model).map(|m| m.context))
-        .unwrap_or(128_000)
+    models::window(p, &models::ModelLists::default(), prices)
 }
 
 /// What a request of this chat is estimated at (tokens).

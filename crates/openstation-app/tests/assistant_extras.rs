@@ -1134,6 +1134,9 @@ fn a_subagent_row_stays_inside_a_narrow_assistant_panel() {
     // `aiagents` scene once drew the panel's content past its left edge).
     use openstation_app::ui::{Startup, testkit::Headless};
     let mut h = Headless::new(Startup::default());
+    // Tall enough that the whole transcript is on screen (a row scrolled
+    // out of view is not drawn at all).
+    h.set_size(eframe::egui::vec2(1280.0, 2400.0));
     h.set_right_dock_width(320.0);
     h.frames(3);
     h.start_agents_demo();

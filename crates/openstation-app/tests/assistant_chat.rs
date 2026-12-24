@@ -4932,3 +4932,499 @@ fn module_mention_attaches_the_module_text() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- SC-M8-02: models lists, the model and effort of a chat, cheaper
+// summaries (M8-2a10) ------------------------------------------------------
+
+/// A provider at a local address with a models endpoint: a `GET` of
+/// `/v1/models` is answered with the next page of `pages` (status 200),
+/// every other request with the next of `turns`; each request is kept
+/// (method, address, headers, body).
+struct ModelsEndpoint {
+    pages: Mutex<Vec<String>>,
+    turns: Mutex<Vec<String>>,
+    seen: Mutex<Vec<HttpRequest>>,
+}
+
+impl ModelsEndpoint {
+    fn new(pages: Vec<String>, turns: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            pages: Mutex::new(pages),
+            turns: Mutex::new(turns),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn gets(&self) -> Vec<HttpRequest> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "GET")
+            .cloned()
+            .collect()
+    }
+
+    fn posts(&self) -> Vec<Value> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+}
+
+impl Transport for ModelsEndpoint {
+    fn send(
+        &self,
+        req: &HttpRequest,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+        _: &AtomicBool,
+    ) -> Result<HttpHead, HttpError> {
+        self.seen.lock().unwrap().push(req.clone());
+        let body = if req.method == "GET" && req.url.contains("/v1/models") {
+            self.pages.lock().unwrap().remove(0)
+        } else {
+            self.turns.lock().unwrap().remove(0)
+        };
+        for c in body.as_bytes().chunks(11) {
+            sink(c);
+        }
+        Ok(HttpHead {
+            status: 200,
+            headers: Vec::new(),
+        })
+    }
+}
+
+/// SC-M8-02, the models of a provider in the window: `ai.models
+/// refresh=true` reads Anthropic's models endpoint page by page off the
+/// window's thread (refused, and nothing sent, while the assistant is off);
+/// `ai.models` lists what it said; the model picked (`ai.model`) and its
+/// effort take over in the open chat from the next request on, and the
+/// chat's context window is the one the provider reported, before the
+/// price table's.
+#[test]
+fn models_refresh_from_a_scripted_endpoint() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    // Two pages in the documented shape (fact 19 of the M8 stage 2 brief;
+    // constructed, not captured): the first says there is more after its
+    // last id. The window given for claude-opus-5-5 differs from the price
+    // table's on purpose, so that the test sees which one counts.
+    let page1 = json!({
+        "data": [
+            {"type": "model", "id": "claude-opus-5-5", "max_input_tokens": 400_000,
+             "max_tokens": 128_000,
+             "capabilities": {"image_input": {"supported": true},
+                "effort": {"supported": true, "low": {"supported": true},
+                    "medium": {"supported": true}, "high": {"supported": true},
+                    "xhigh": {"supported": false}, "max": {"supported": false}}}},
+            {"type": "model", "id": "claude-test-b", "max_input_tokens": 200_000,
+             "max_tokens": 64_000}
+        ],
+        "has_more": true, "first_id": "claude-opus-5-5", "last_id": "claude-test-b"
+    })
+    .to_string();
+    let page2 = json!({"data": [{"type": "model", "id": "claude-test-c"}],
+        "has_more": false, "last_id": "claude-test-c"})
+    .to_string();
+    let t = ModelsEndpoint::new(
+        vec![page1, page2],
+        vec![turn("Hello.", None), turn("Again.", None)],
+    );
+    let mut h =
+        openstation_app::ui::testkit::Headless::new(openstation_app::ui::Startup::default());
+    h.use_assistant_transport(t.clone());
+    h.frames(2);
+    h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9 auth=none")
+        .unwrap();
+    // GIVEN no list read yet: said so.
+    let r = h.run("ai.models").unwrap();
+    assert!(
+        r.message.starts_with("no list of anthropic's models"),
+        "{}",
+        r.message
+    );
+    // WHEN the assistant is off: refused, nothing sent.
+    assert_eq!(
+        h.run("ai.models refresh=true").unwrap_err().message,
+        tw(W::AiOff)
+    );
+    assert!(t.seen.lock().unwrap().is_empty());
+    // WHEN it is on and the list is read: the window answers at once and
+    // the list comes in the background.
+    h.run("ai.enable").unwrap();
+    let r = h.run("ai.models refresh=true").unwrap();
+    assert_eq!(r.message, fill(tw(W::AiModelsReading), &["anthropic"]));
+    let done = fill(tw(W::AiModelsRead), &["anthropic", "3"]);
+    let mut frames = 0;
+    while h.status() != done && frames < 2000 {
+        h.frames(1);
+        frames += 1;
+    }
+    assert_eq!(h.status(), done);
+    // THEN both pages were asked for, as Anthropic documents it.
+    let gets = t.gets();
+    assert_eq!(gets.len(), 2);
+    assert_eq!(gets[0].url, "http://127.0.0.1:9/v1/models?limit=1000");
+    assert_eq!(
+        gets[1].url,
+        "http://127.0.0.1:9/v1/models?limit=1000&after_id=claude-test-b"
+    );
+    for g in &gets {
+        assert!(g.body.is_empty());
+        assert!(
+            g.headers
+                .iter()
+                .any(|(k, v)| k == "anthropic-version"
+                    && v == ai_core::providers::anthropic::VERSION)
+        );
+    }
+    // AND `ai.models` lists what the provider said.
+    let r = h.run("ai.models").unwrap();
+    assert!(
+        r.message.starts_with("anthropic: 3 models, read "),
+        "{}",
+        r.message
+    );
+    assert_eq!(
+        r.rows[0],
+        "claude-opus-5-5 (in use): context 400000, output 128000, effort low medium high, pictures yes"
+    );
+    assert_eq!(r.rows[1], "claude-test-b: context 200000, output 64000");
+    assert_eq!(r.rows[2], "claude-test-c");
+    // WHEN an effort is picked and the user asks: the chat's request takes
+    // it, and its context window is the reported one.
+    h.run("ai.model effort=high").unwrap();
+    h.run("ai.ask text=hello").unwrap();
+    settle(&mut h);
+    let posts = t.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["model"], "claude-opus-5-5");
+    assert_eq!(posts[0]["output_config"]["effort"], "high");
+    let context = h.run("ai.context").unwrap();
+    assert!(
+        context
+            .rows
+            .iter()
+            .any(|r| r == "window: 400000 tokens (claude-opus-5-5)"),
+        "{:?}",
+        context.rows
+    );
+    // The header shows the model row and the effort control.
+    let texts = h.texts();
+    assert!(texts.iter().any(|x| x == tw(W::AssistModel)), "{texts:#?}");
+    assert!(texts.iter().any(|x| x == tw(W::AssistEffort)), "{texts:#?}");
+    // WHEN the effort and the model change while the chat is open: the
+    // next request of the same chat goes with them.
+    h.run("ai.model model=claude-test-b effort=low").unwrap();
+    h.run("ai.ask text=again").unwrap();
+    settle(&mut h);
+    let posts = t.posts();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[1]["model"], "claude-test-b");
+    assert_eq!(
+        posts[1]["messages"].as_array().unwrap().len(),
+        3,
+        "the same chat"
+    );
+    let context = h.run("ai.context").unwrap();
+    assert!(
+        context
+            .rows
+            .iter()
+            .any(|r| r == "window: 200000 tokens (claude-test-b)"),
+        "{:?}",
+        context.rows
+    );
+    // AND effort=default takes the model's own back.
+    let r = h.run("ai.model effort=default").unwrap();
+    assert!(!r.message.contains("effort"), "{}", r.message);
+}
+
+/// A summary goes to the cheaper model set with `ai.budget summary=`: a
+/// model of the chat's provider, or a model of another provider (its own
+/// wire format and address), billed at that model; when the summary's
+/// provider is gone, the chat's own model summarizes and the transcript
+/// says why.
+#[test]
+fn summary_uses_the_cheaper_model() {
+    let (mut ai, p, openai) = with_fallback();
+    let mut p = p;
+    p.fallbacks = Vec::new();
+    ai.providers[0] = p.clone();
+    // The summary model's answer names it (Anthropic's `message_start`).
+    let summary_turn = |text: &str| {
+        let mut s = stream_start("claude-haiku-5-5");
+        s.push_str(&text_block(0, text));
+        s.push_str(&stream_end(&json!({"stop_reason": "end_turn"})));
+        s
+    };
+    let t = Scripted::ok(vec![
+        turn("The station has a robot.", None),
+        summary_turn("Goal: look at the station."),
+        turn("Fine.", None),
+        turn_responses("Goal: still the station.", &[]),
+        turn("Fine again.", None),
+        turn("Goal: the station, once more.", None),
+    ]);
+    // GIVEN `ai.budget summary=claude-haiku-5-5` (a model of the chat's
+    // provider).
+    ai.summary = assistant::models::parse_summary("claude-haiku-5-5", &ai.providers);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &p, &t);
+    s.send(&mut app, "What is in this station?").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    // WHEN the chat is summarized.
+    s.compact(None).unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    {
+        let seen = t.seen.lock().unwrap();
+        // THEN the chat's request named its own model, the summary the
+        // cheaper one, at a low effort, on the same provider.
+        assert_eq!(seen[0]["model"], p.model.as_str());
+        assert_eq!(seen[1]["model"], "claude-haiku-5-5");
+        assert_eq!(seen[1]["output_config"]["effort"], "low");
+        assert!(seen[1].get("tools").is_none());
+    }
+    assert!(urls(&t)[1].ends_with("/v1/messages"));
+    // AND the summary is billed at the model that wrote it.
+    assert_eq!(
+        s.ledger().entries().last().map(|e| e.model.as_str()),
+        Some("claude-haiku-5-5")
+    );
+    // GIVEN a model of another provider (`openai:gpt-mini`).
+    ai.summary = assistant::models::parse_summary("openai:gpt-mini", &ai.providers);
+    s.retune(&ai);
+    s.send(&mut app, "And now?").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    s.compact(None).unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    {
+        let seen = t.seen.lock().unwrap();
+        // THEN it goes to that provider's address in its own format.
+        assert_eq!(seen[2]["model"], p.model.as_str());
+        assert_eq!(seen[3]["model"], "gpt-mini");
+    }
+    let u = urls(&t);
+    assert!(u[3].ends_with("/responses"), "{u:?}");
+    assert!(
+        u[3].starts_with(openai.base_url.trim_end_matches('/')),
+        "{u:?}"
+    );
+    // GIVEN a summary model whose provider is gone.
+    ai.summary = Some(ai_core::providers::FallbackTarget {
+        provider: Some("removed".into()),
+        model: "m".into(),
+    });
+    s.retune(&ai);
+    s.send(&mut app, "Once more.").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    s.compact(None).unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    // THEN the chat's own model summarizes, and the transcript says why.
+    assert_eq!(t.seen.lock().unwrap()[5]["model"], p.model.as_str());
+    assert!(
+        notices(&s)
+            .iter()
+            .any(|n| n.contains("summary model m (removed) is not used")),
+        "{:?}",
+        notices(&s)
+    );
+    // AND the setting round-trips through ai.json's text.
+    let mut set = ai.clone();
+    set.summary = assistant::models::parse_summary("openai:gpt-mini", &set.providers);
+    let back = AiSettings::from_json(&set.to_json());
+    assert_eq!(back.summary, set.summary);
+    let mut none = ai.clone();
+    none.summary = None;
+    assert!(none.to_json().get("summary").is_none());
+    assert_eq!(AiSettings::from_json(&none.to_json()).summary, None);
+}
+
+/// A summary model the provider's list names with no effort levels is
+/// asked with none; when the provider refuses the summary model's request,
+/// the chat's own model writes the summary (once, at a low effort) and the
+/// transcript says why. A summary model named without a provider goes to
+/// the chat's own provider.
+#[test]
+fn a_refused_summary_model_hands_the_summary_to_the_chats_model() {
+    use ai_core::providers::ReportedModel;
+    let (mut ai, p) = setup();
+    // GIVEN a list that reports effort levels for the chat's model and
+    // none for the summary model.
+    ai.keep_models(
+        &p.id,
+        assistant::models::ModelList {
+            read_at: 1,
+            models: vec![
+                ReportedModel {
+                    id: p.model.clone(),
+                    effort: vec!["low".into(), "high".into()],
+                    ..ReportedModel::default()
+                },
+                ReportedModel {
+                    id: "claude-haiku-5-5".into(),
+                    ..ReportedModel::default()
+                },
+            ],
+        },
+    )
+    .unwrap();
+    ai.summary = assistant::models::parse_summary("claude-haiku-5-5", &ai.providers);
+    let refused = (
+        400,
+        Vec::new(),
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"not taken"}}"#
+            .to_owned(),
+    );
+    let t = Scripted::new(vec![
+        answer(turn("The station has a robot.", None)),
+        refused,
+        answer(turn("Goal: look at the station.", None)),
+    ]);
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut s = session(&ai, &p, &t);
+    s.send(&mut app, "What is in this station?").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    // WHEN the chat is summarized.
+    s.compact(None).unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    let seen = t.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "{seen:#?}");
+    // THEN the summary model was asked with no effort.
+    assert_eq!(seen[1]["model"], "claude-haiku-5-5");
+    assert!(seen[1].get("output_config").is_none(), "{:#?}", seen[1]);
+    // AND after its refusal the chat's own model, at a low effort.
+    assert_eq!(seen[2]["model"], p.model.as_str());
+    assert_eq!(seen[2]["output_config"]["effort"], "low");
+    assert!(
+        urls(&t)
+            .iter()
+            .all(|u| u.starts_with("http://127.0.0.1:9/"))
+    );
+    assert!(
+        notices(&s).iter().any(|n| n.starts_with(
+            "the summary model claude-haiku-5-5 (the chat's provider) could not write the summary"
+        )),
+        "{:?}",
+        notices(&s)
+    );
+    // AND the summary took the history's place, as any summary does.
+    assert!(
+        s.chat.history.iter().any(|m| m
+            .parts
+            .iter()
+            .any(|x| matches!(x, Part::Text(t) if t.contains("Goal: look at the station.")))),
+        "{:#?}",
+        s.chat.history
+    );
+}
+
+/// The `--demo-menu aiproviders` scene: Preferences shows the first
+/// provider's Models section open, with its list read (the scene's
+/// endpoint answers with the Claude rows of the price table), the model in
+/// use marked, the summary model's field and the price table.
+#[test]
+fn the_providers_scene_shows_the_models_section() {
+    use openstation_app::i18n::{WorkText as W, fill, tw};
+    let mut h = openstation_app::ui::testkit::Headless::new(openstation_app::ui::Startup {
+        demo_menu: Some("aiproviders".to_owned()),
+        ..openstation_app::ui::Startup::default()
+    });
+    // Tall enough for Preferences to show the whole AI section.
+    h.set_size(eframe::egui::vec2(1400.0, 4000.0));
+    h.frames(6);
+    let texts = h.texts();
+    let claude = ai_core::usage::PriceTable::default()
+        .entries()
+        .iter()
+        .filter(|m| m.id.starts_with("claude-"))
+        .count();
+    let head = fill(tw(W::AiPrefModelsRead), &[&claude.to_string(), ""]);
+    let opened = fill(tw(W::AiPrefModels), &[&head]);
+    let prefix = opened.trim_end_matches(')');
+    assert!(
+        texts.iter().any(|t| t.starts_with(prefix)),
+        "{prefix:?} not in {texts:#?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "claude-opus-5-5 (in use): context 1000000, output 128000"),
+        "{texts:#?}"
+    );
+    for want in [
+        tw(W::AiPrefModelsRefresh),
+        tw(W::AiPrefSummary),
+        tw(W::AiPrefCatalogue),
+    ] {
+        assert!(texts.iter().any(|t| t == want), "{want:?} not drawn");
+    }
+}
+
+/// `ai.budget summary=` and `ai.models` without a window: the summary model
+/// is kept (and cleared again), `ai.models` lists from the kept file, and a
+/// reading is refused while the assistant is off.
+#[test]
+fn summary_and_models_commands_without_a_window() {
+    use openstation_app::api::{self, Call, Ctx};
+    let mut app = AppAutomation::new(AppState::demo());
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    let mut run = |line: &str| {
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: Some(&mut settings),
+        };
+        api::run(&mut ctx, &Call::parse(line).unwrap())
+    };
+    run("ai.provider.add preset=anthropic url=http://127.0.0.1:9 auth=none").unwrap();
+    run("ai.provider.add preset=openai url=http://127.0.0.1:9/v1 auth=none").unwrap();
+    let r = run("ai.budget summary=openai:gpt-mini").unwrap();
+    assert_eq!(r.message, "summaries by gpt-mini (openai)");
+    assert!(
+        r.rows.iter().any(|x| x == "summaries by gpt-mini (openai)"),
+        "{:?}",
+        r.rows
+    );
+    let r = run("ai.budget summary=claude-haiku-5-5").unwrap();
+    assert!(
+        r.rows
+            .iter()
+            .any(|x| x == "summaries by claude-haiku-5-5 (the chat's provider)"),
+        "{:?}",
+        r.rows
+    );
+    assert!(
+        !r.message.contains("not a provider set up"),
+        "{}",
+        r.message
+    );
+    // A misspelt provider is a model name of the chat's provider, and the
+    // answer says so.
+    let r = run("ai.budget summary=opnai:gpt-mini").unwrap();
+    let note = "opnai is not a provider set up: opnai:gpt-mini goes to anthropic as a model name (provider:model names another provider)";
+    assert!(r.rows.iter().any(|x| x == note), "{:?}", r.rows);
+    assert!(r.message.ends_with(note), "{}", r.message);
+    let r = run("ai.budget summary=none").unwrap();
+    assert!(
+        r.rows
+            .iter()
+            .any(|x| x == "summaries by the chat's own model"),
+        "{:?}",
+        r.rows
+    );
+    let r = run("ai.models provider=openai").unwrap();
+    assert!(
+        r.message.starts_with("no list of openai's models"),
+        "{}",
+        r.message
+    );
+    assert!(run("ai.models provider=nobody").is_err());
+    assert_eq!(
+        run("ai.models refresh=true").unwrap_err().message,
+        openstation_app::i18n::tw(openstation_app::i18n::WorkText::AiOff)
+    );
+}

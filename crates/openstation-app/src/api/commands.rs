@@ -2024,8 +2024,8 @@ pub(super) static SPECS: &[Spec] = &[
             opt("model", Kind::Text, "the model"),
             opt(
                 "effort",
-                Kind::Choice(&["low", "medium", "high", "xhigh", "max"]),
-                "how hard it thinks",
+                Kind::Choice(&["low", "medium", "high", "xhigh", "max", "default"]),
+                "how hard it thinks (default: the model's own; a change restarts the provider's cache)",
             ),
             opt(
                 "tools",
@@ -2258,6 +2258,12 @@ pub(super) static SPECS: &[Spec] = &[
                 "compact_at",
                 Kind::Number,
                 "compact when the context is this full (% or 0–1)",
+            ),
+            // M8-2a10.
+            opt(
+                "summary",
+                Kind::Text,
+                "the model summaries go to: provider:model, or a model of the chat's provider; none (or empty) for the chat's own model",
             ),
         ],
         edits: false,
@@ -3245,6 +3251,24 @@ pub(super) static SPECS: &[Spec] = &[
         // never changes the station.
         kind: CmdKind::File,
         run: sim_expect,
+    },
+    // ---- The providers' models lists (M8-2a10): `super::modelcmds`
+    Spec {
+        name: "ai.models",
+        summary: "A provider's models as it last reported them (context, output, effort levels, pictures) and the date read; refresh=true reads them again from its models endpoint",
+        params: &[
+            AI_PROVIDER,
+            opt(
+                "refresh",
+                Kind::Bool,
+                "read the list again from the provider (it reaches the provider: the assistant must be on)",
+            ),
+        ],
+        edits: false,
+        // It reaches the provider (refresh=true) and keeps the list beside
+        // the settings, like `ai.provider.test`.
+        kind: CmdKind::Setting,
+        run: super::modelcmds::models,
     },
 ];
 

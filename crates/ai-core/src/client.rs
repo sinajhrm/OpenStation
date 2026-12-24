@@ -361,7 +361,7 @@ pub fn fallback_words(from: &(String, String), to: &(String, String), reason: &s
 /// 302)"): the host the redirect points to, never its path or query (they
 /// can hold a key), and what to do. `from` is the address asked, against
 /// which a relative `Location` is read.
-fn redirect_words(from: &str, location: Option<&str>) -> String {
+pub(crate) fn redirect_words(from: &str, location: Option<&str>) -> String {
     let fix = "correct the provider's address in Preferences";
     let Some(to) = location.and_then(|l| crate::http::resolve_location(from, l)) else {
         return format!(
@@ -623,7 +623,7 @@ fn scrub_turn(mut t: Turn) -> Turn {
     t
 }
 
-fn scrub_error(e: TurnError) -> TurnError {
+pub(crate) fn scrub_error(e: TurnError) -> TurnError {
     match e {
         TurnError::SignIn(mut m) => {
             scrub_string(&mut m);
@@ -665,7 +665,7 @@ pub struct Client<'a> {
 
 impl Client<'_> {
     /// What the sign-in step may use, at this moment.
-    fn auth_ctx<'s>(&'s self, cancel: &'s AtomicBool) -> AuthCtx<'s> {
+    pub(crate) fn auth_ctx<'s>(&'s self, cancel: &'s AtomicBool) -> AuthCtx<'s> {
         AuthCtx {
             secrets: self.secrets,
             helpers: self.helpers,

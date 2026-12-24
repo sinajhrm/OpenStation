@@ -58,6 +58,9 @@ pub use agentcmds::row as agent_row;
 mod hookcmds;
 // The bundled samples and the welcome card (REL-a5).
 mod samplecmds;
+// The providers' models lists (M8-2a10).
+mod modelcmds;
+pub(crate) use modelcmds::{provider_of as models_provider, read_words as models_read_words};
 
 pub(crate) use backupcmds::{
     Ending as BackupEnding, OpenMark, finish as backup_finish, plan as backup_plan,

@@ -313,11 +313,17 @@ pub(super) fn key(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> 
 pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let id = a.text("provider").map(str::to_owned);
     let model = a.text("model").map(str::to_owned);
+    // `effort=default` takes the provider's own effort back (M8-2a10):
+    // `Some(None)`.
     let effort = a
         .text("effort")
         .map(|e| {
+            if e.eq_ignore_ascii_case("default") {
+                return Ok(None);
+            }
             Effort::from_id(e)
-                .ok_or_else(|| ApiError::new("effort= is low, medium, high, xhigh or max"))
+                .map(Some)
+                .ok_or_else(|| ApiError::new("effort= is low, medium, high, xhigh, max or default"))
         })
         .transpose()?;
     let tools = a
@@ -337,8 +343,8 @@ pub(super) fn model(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError
         if let Some(m) = &model {
             m.clone_into(&mut p.model);
         }
-        if effort.is_some() {
-            p.effort = effort;
+        if let Some(e) = effort {
+            p.effort = e;
         }
         let pid = p.id.clone();
         if let Some(mode) = tools {
@@ -688,7 +694,12 @@ pub(super) fn budget(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiErro
     let at = a.num("compact_at")?;
     let provider = a.text("provider").map(str::to_owned);
     let clear = a.flag_or("clear", false)?;
+    // M8-2a10: the summary model (empty or none: the chat's own model).
+    let summary = a.call().get("summary").map(str::to_owned);
     with_ai(ctx, true, |ai| {
+        if let Some(s) = &summary {
+            ai.summary = assistant::models::parse_summary(s, &ai.providers);
+        }
         // Which limits: a provider's own (by its id as set up), else the
         // total for all providers together.
         let scope = match &provider {
@@ -773,8 +784,34 @@ pub(super) fn budget(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiErro
             "compact at {:.0} % of the context",
             ai.compact_at.unwrap_or(0.8) * 100.0
         ));
+        let summary_row = match &ai.summary {
+            Some(t) => format!("summaries by {}", assistant::models::summary_text(t)),
+            None => "summaries by the chat's own model".to_owned(),
+        };
+        rows.push(summary_row.clone());
+        // M8-2a10: `x:model` with no provider `x` set up is a model name of
+        // the chat's provider; said, as it may be a misspelt provider.
+        let note = match (&summary, &ai.summary, ai.provider(None)) {
+            (Some(_), Some(t), Some(own)) => assistant::models::summary_note(t, own, &ai.models),
+            _ => None,
+        };
+        let summary_row = match note {
+            Some(n) => {
+                rows.push(n.clone());
+                format!("{summary_row}; {n}")
+            }
+            None => summary_row,
+        };
+        // Only the summary model given: that is what is said.
+        let only_summary = summary.is_some()
+            && provider.is_none()
+            && !clear
+            && at.is_none()
+            && [cu, du, mu, ct, dt, mt].iter().all(Option::is_none);
         Ok(Outcome {
-            message: if b.is_empty() {
+            message: if only_summary {
+                summary_row
+            } else if b.is_empty() {
                 format!("no spending limits for {whose}")
             } else {
                 format!("budget for {whose} set (warn at 80 %, ask at 100 %)")
@@ -1043,7 +1080,7 @@ pub(super) fn context(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiErr
                 let native =
                     assistant::chain_defers(&assistant::chain_in(&ai.providers, p, &|_| true).0).0;
                 (
-                    assistant::window(p, &ai.prices()),
+                    assistant::models::window(p, &ai.models, &ai.prices()),
                     p.model.clone(),
                     assistant::request_tools(&chat.tools, &chat.history, native),
                 )

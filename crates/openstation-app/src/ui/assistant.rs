@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 /// Commands the window runs itself (an open chat is here). A documented
 /// name stands beside its older one ([`crate::api::DOCUMENTED_NAMES`]).
-pub(super) const WINDOW_COMMANDS: [&str; 19] = [
+pub(super) const WINDOW_COMMANDS: [&str; 20] = [
     "ai.ask",
     "ai.chat.new",
     "ai.new",
@@ -53,6 +53,8 @@ pub(super) const WINDOW_COMMANDS: [&str; 19] = [
     "ai.skill.use",
     // M8-5b1: a subagent in the open chat.
     "ai.agent.run",
+    // M8-2a10: a models list read on a thread of its own.
+    "ai.models",
 ];
 
 /// The window's commands that would reach a provider: refused while "Use
@@ -79,6 +81,8 @@ pub(super) enum AiAct {
     Usage,
     Mcp(bool),
     Apps,
+    /// Preferences at the providers' Models sections (M8-2a10).
+    Models,
 }
 
 /// The id of the input box.
@@ -149,6 +153,9 @@ pub(super) struct AssistUi {
     sent_chats: Option<Vec<(String, String, String, u64)>>,
     /// Preferences, AI, Skills ([`super::aiskills`]).
     pub(super) skills: super::aiskills::SkillsUi,
+    /// The models lists being read, the summary model typed
+    /// ([`super::aimodels`]; M8-2a10).
+    pub(super) models: super::aimodels::ModelsUi,
 }
 
 /// Preferences' rows of kept keys ("key kept", "no key yet"). The window
@@ -790,6 +797,8 @@ impl OpenStationApp {
             // The open chat's sent-data log and context from memory; another
             // chat's from the kept files, by the engine.
             "ai.sent" | "ai.context" => self.assistant_sent_or_context(call),
+            // M8-2a10: refresh=true reads the list in the background.
+            "ai.models" => self.assistant_models_call(call),
             _ => Err(ApiError::new(format!("there is no command {name}"))),
         }
     }
@@ -879,6 +888,10 @@ impl OpenStationApp {
                 self.show_preferences = true;
                 self.ai.scroll_here = true;
             }
+            AiAct::Models => {
+                self.show_preferences = true;
+                self.assist.models.scroll = true;
+            }
         }
     }
 
@@ -930,6 +943,8 @@ impl OpenStationApp {
             self.assist.tested.push((id, said, ok));
             self.assist.test = None;
         }
+        // A models list that came in (M8-2a10).
+        self.assistant_models_tick();
         self.assist_view_tick();
         let (step, declined, pictures) = match self.assist.session.as_mut() {
             Some(s) => {
@@ -1185,6 +1200,8 @@ impl OpenStationApp {
         let empty = s.chat.history.is_empty();
         let busy = s.busy();
         let instructions = s.chat.instructions.clone();
+        // The chat's model and effort, under the provider (M8-2a10).
+        let chat_provider = s.provider.clone();
         let mut calls: Vec<Call> = Vec::new();
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("assistant_provider")
@@ -1229,6 +1246,7 @@ impl OpenStationApp {
                 }
             });
         });
+        self.assist_model_row(ui, &chat_provider, &mut calls);
         // The chat's own instructions: the editor while it is open, else a
         // line with them when there are some.
         let mut keep: Option<String> = None;
@@ -2576,6 +2594,7 @@ impl OpenStationApp {
                 }
                 self.tool_mode_prefs(ui, &p, &mut calls);
                 self.fallback_prefs(ui, &p, &mut calls);
+                self.models_prefs(ui, &p, &mut calls);
             });
         }
         ui.horizontal(|ui| {
@@ -2610,6 +2629,8 @@ impl OpenStationApp {
                 calls.push(Call::new("ai.budget").with("compact_at", format!("{at}")));
             }
         });
+        // The summary model and the price table (M8-2a10).
+        self.summary_prefs(ui);
         if ui.small_button(tw(W::AiPrefUsage)).clicked() {
             calls.push(Call::new("ai.usage"));
         }
@@ -2849,6 +2870,8 @@ impl OpenStationApp {
             ]);
             self.set_budget_scope(Some(&p));
         }
+        // M8-2a10: the first provider's models list, its section open.
+        self.models_prefs_demo();
         self.assist.scroll_prefs = true;
     }
 }
@@ -3556,6 +3579,28 @@ Every target of **Path_10** is reachable with the tool `tool0`:\n\n\
 2. Open the RAPID below in the Code tab to check it.\n\n\
 ```rapid\nMODULE Path10Check\n  PROC Path_10()\n    MoveJ Target_10, v200, z5, tool0\\WObj:=wobj_plate;\n    \
 MoveL Target_20, v200, z5, tool0\\WObj:=wobj_plate;\n  ENDPROC\nENDMODULE\n```\n";
+
+// ---- What the models lists need of the panel (M8-2a10) --------------------
+
+impl OpenStationApp {
+    /// The transport the chats use (made once).
+    pub(super) fn assistant_transport_now(&mut self) -> Arc<dyn Transport> {
+        self.assist_transport()
+    }
+
+    /// The token commands' cache the chats share.
+    pub(super) fn assistant_helpers(&self) -> Arc<ai_core::secrets::Helpers> {
+        Arc::clone(&self.assist.helpers)
+    }
+
+    /// The open chat takes the settings as they are now (a model list or a
+    /// model that came in while the panel was hidden).
+    pub(super) fn assist_retune(&mut self) {
+        if let Some(s) = self.assist.session.as_mut() {
+            s.retune(&self.settings.ai);
+        }
+    }
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

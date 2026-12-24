@@ -23,7 +23,7 @@
 
 use super::{
     Chat, Shown, Sticky, TurnMeta, apply_summary, attempt_costs, record_turn, should_compact,
-    summary_request, window,
+    summary_request,
 };
 use crate::settings::PermissionMode;
 use ai_core::auth::Env;
@@ -236,6 +236,16 @@ pub struct Session {
     agents: Arc<agents::Catalog>,
     /// The chat's subagents.
     jobs: agents::Jobs,
+    /// The providers' models lists as the settings had them at the last
+    /// [`Session::retune`]: the context window of the chat's model
+    /// ([`super::models::window`]; M8-2a10).
+    models: Arc<super::models::ModelLists>,
+    /// The model summaries go to (none: the one that serves the chat).
+    summary: Option<ai_core::providers::FallbackTarget>,
+    /// The summary running went to the summary model: its focus and
+    /// whether a turn follows, to ask the serving model once when that
+    /// request fails.
+    summary_retry: Option<(Option<String>, bool)>,
 }
 
 /// What a session is made of besides its chat (M8-5b1: a helper session is
@@ -253,6 +263,9 @@ struct Parts {
     providers: Vec<Provider>,
     skills: Arc<super::skills::Catalog>,
     agents: Arc<agents::Catalog>,
+    /// The providers' models lists and the summary model (M8-2a10).
+    models: Arc<super::models::ModelLists>,
+    summary: Option<ai_core::providers::FallbackTarget>,
 }
 
 /// The run's log: how a turn of the assistant ended, never what it said
@@ -321,6 +334,8 @@ impl Session {
             providers: ai.providers.clone(),
             skills: Arc::new(ai.skill_catalog()),
             agents: Arc::new(ai.agent_catalog()),
+            models: Arc::clone(&ai.models),
+            summary: ai.summary.clone(),
         };
         Self::from_parts(parts, chat, provider, transport, wake)
     }
@@ -352,6 +367,9 @@ impl Session {
             providers: env.providers.clone(),
             skills: Arc::new(super::skills::Catalog::default()),
             agents: Arc::new(agents::Catalog::default()),
+            // The parent's models lists; summaries to the serving model.
+            models: Arc::clone(&env.models),
+            summary: None,
         };
         let mut s = Self::from_parts(parts, chat, provider, Arc::clone(&env.transport), wake);
         s.bill_to = Some(h.bill_to.to_owned());
@@ -415,6 +433,9 @@ impl Session {
             helper: false,
             agents: p.agents,
             jobs: agents::Jobs::default(),
+            models: p.models,
+            summary: p.summary,
+            summary_retry: None,
         }
     }
 
@@ -474,6 +495,7 @@ impl Session {
             ledger: Arc::clone(&self.ledger),
             sent: self.sent.clone(),
             bill_to: self.billed().to_owned(),
+            models: Arc::clone(&self.models),
         }
     }
 
@@ -875,8 +897,8 @@ impl Session {
 
     /// The budgets and the settings changed (Preferences, `ai.budget`,
     /// `ai.fallback`): the next request measures against the new limits
-    /// and runs over the provider's fallback models as set now (its model
-    /// and the rest stay as the chat began).
+    /// and runs over the provider's fallback models, with its model and
+    /// effort, as set now (the rest stays as the chat began).
     pub fn retune(&mut self, ai: &super::AiSettings) {
         if self.budgets != ai.budgets {
             self.budgets.clone_from(&ai.budgets);
@@ -889,6 +911,24 @@ impl Session {
             && p.fallbacks != self.provider.fallbacks
         {
             self.provider.fallbacks.clone_from(&p.fallbacks);
+        }
+        // M8-2a10: a model or an effort chosen for the chat's provider while
+        // the chat is open (the panel's header, `ai.model`) takes over from
+        // the next request on; the models lists and the summary model as
+        // set now.
+        if let Some(p) = ai.provider(Some(&self.provider.id)) {
+            if p.model != self.provider.model {
+                self.provider.model.clone_from(&p.model);
+            }
+            if p.effort != self.provider.effort {
+                self.provider.effort = p.effort;
+            }
+        }
+        if !Arc::ptr_eq(&self.models, &ai.models) {
+            self.models = Arc::clone(&ai.models);
+        }
+        if self.summary != ai.summary {
+            self.summary.clone_from(&ai.summary);
         }
     }
 
@@ -930,7 +970,9 @@ impl Session {
         let b = ai_core::context::breakdown(&self.chat.system, &tools, &self.chat.history);
         (
             self.meter.tokens(b.total()),
-            window(&self.provider, &self.prices),
+            // What the provider reported counts before the price table
+            // (M8-2a10).
+            super::models::window(&self.provider, &self.models, &self.prices),
             b,
         )
     }
@@ -1506,12 +1548,29 @@ impl Session {
     }
 
     fn start_summary(&mut self, focus: Option<&str>, then_turn: bool) {
+        self.start_summary_on(focus, then_turn, true);
+    }
+
+    /// A summary request; `with_target` false asks the serving model even
+    /// when a summary model is set (its request failed, M8-2a10).
+    fn start_summary_on(&mut self, focus: Option<&str>, then_turn: bool, with_target: bool) {
         // A request still waiting for its first answer is not summarized:
         // it follows the summary word for word (see `done`), so that it can
         // still be lifted out if that answer is declined.
         let req = self.without_asked(|chat| summary_request(chat, focus));
         // The summary goes to the model that serves the chat now, alone.
         let serving: Vec<Provider> = self.chain().into_iter().take(1).collect();
+        let (serving, targeted) = if with_target {
+            self.summary_chain(serving)
+        } else {
+            (serving, false)
+        };
+        self.summary_retry = targeted.then(|| (focus.map(str::to_owned), then_turn));
+        // Low effort, unless the model's list says it takes none or not
+        // that level (M8-2a10).
+        let effort = serving
+            .first()
+            .and_then(|p| super::models::summary_effort(p, &self.models));
         self.spawn(
             Job::Summary(then_turn),
             serving,
@@ -1519,12 +1578,64 @@ impl Session {
             req,
             Vec::new(),
             8_000,
-            Some(ai_core::Effort::Low),
+            effort,
         );
+    }
+
+    /// M8-2a10: the summary's provider: the summary model of the settings
+    /// (`ai.budget summary=`) when it is set and usable (and `true`), else
+    /// `serving` (the transcript says why the summary model was not used).
+    fn summary_chain(&mut self, serving: Vec<Provider>) -> (Vec<Provider>, bool) {
+        let (Some(target), Some(first)) = (self.summary.clone(), serving.first()) else {
+            return (serving, false);
+        };
+        let now = ai_core::usage::now();
+        // The shared ledger (M8-5b1), held only while the budgets are read;
+        // the spending is billed as the session's other requests are.
+        let picked = {
+            let ledger = ledger_of(&self.ledger);
+            let (chat, budgets) = (self.billed(), &self.budgets);
+            let allowed =
+                |id: &str| !matches!(budgets.check(&ledger, chat, id, now), BudgetState::Over(_));
+            super::models::summary_provider(
+                &target,
+                &self.provider,
+                first,
+                &self.providers,
+                &allowed,
+            )
+        };
+        match picked {
+            Ok(p) => (vec![p], true),
+            Err(why) => {
+                self.chat.transcript.push(Shown::Notice(why));
+                (serving, false)
+            }
+        }
     }
 
     fn done(&mut self, work: Work, r: Result<Turn, TurnError>) -> Step {
         let switches = std::mem::take(&mut self.switches);
+        // M8-2a10: a summary the summary model could not write is asked of
+        // the serving model once (a model id no provider has, an effort the
+        // model does not take); the transcript says why.
+        let retry = self.summary_retry.take();
+        if let (Err(e), Job::Summary(_), Some((focus, then_turn))) = (&r, work.job, retry)
+            && !matches!(e, TurnError::Cancelled)
+        {
+            let target = self.summary.as_ref();
+            let asked = target
+                .and_then(|t| t.provider.clone())
+                .unwrap_or_else(|| self.provider.id.clone());
+            let words = super::reach::failure_words(&asked, e);
+            let model = target.map(super::models::summary_text).unwrap_or_default();
+            self.chat.transcript.push(Shown::Notice(format!(
+                "the summary model {model} could not write the summary ({words}); the chat's own model summarizes"
+            )));
+            self.live = Live::default();
+            self.start_summary_on(focus.as_deref(), then_turn, false);
+            return Step::Progress;
+        }
         let turn = match r {
             Ok(t) => t,
             Err(TurnError::Cancelled) => {

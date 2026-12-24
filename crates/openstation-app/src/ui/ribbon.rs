@@ -1338,6 +1338,17 @@ impl OpenStationApp {
                                     ) {
                                         go(Act::Ai(AiAct::Usage));
                                     }
+                                    // M8-2a10: the providers' models.
+                                    if small(
+                                        ui,
+                                        Icon::Gear,
+                                        tw(W::BtnModels),
+                                        tw(W::BtnModelsTip),
+                                        true,
+                                        false,
+                                    ) {
+                                        go(Act::Ai(AiAct::Models));
+                                    }
                                 });
                             });
                             group(ui, tw(W::GroupAiApps), |ui| {

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use viewport::gizmo::{Handle, Mode, Steps};
 use viewport::snap::SnapMode;
 
+mod aimodels;
 mod aiskills;
 // The assistant's subagents' rows and their scene (M8-5b1).
 mod aiagents;

@@ -14,6 +14,9 @@ pub mod bedrock;
 pub mod gemini;
 pub mod openai_chat;
 pub mod openai_responses;
+// A provider's models endpoint (M8-2a10).
+pub mod models;
+pub use models::{ReportedModel, models_request, parse_models};
 
 use crate::chat::{ChatRequest, Effort, Event, Turn};
 use crate::http::HttpRequest;

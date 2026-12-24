@@ -558,6 +558,8 @@ pub struct HelperEnv {
     pub sent: SentLog,
     /// Whom its spending is billed to: the chat that asked.
     pub bill_to: String,
+    /// The providers' models lists (a model's context window; M8-2a10).
+    pub models: Arc<super::models::ModelLists>,
 }
 
 impl HelperEnv {
@@ -583,6 +585,7 @@ impl HelperEnv {
             ledger,
             sent,
             bill_to: bill_to.to_owned(),
+            models: Arc::clone(&ai.models),
         }
     }
 }
