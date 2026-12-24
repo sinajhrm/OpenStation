@@ -34,6 +34,7 @@ mod collmatrix;
 mod console;
 mod context;
 mod controller;
+mod crashcard;
 mod delete;
 mod displayview;
 mod dock;
@@ -423,6 +424,10 @@ pub struct OpenStationApp {
     /// The collision check in the window: the matrix editor, the contact
     /// highlight, the live highlight, the check after each station run.
     coll: collmatrix::CollisionUi,
+    /// The card about a stop of an earlier run, and a crash report shown.
+    crash: crashcard::CrashUi,
+    /// `--crash-test`: stop on purpose on the first frame.
+    crash_test: bool,
 }
 
 /// How the app starts: the command-line flags (`main.rs` documents them).
@@ -495,6 +500,9 @@ pub struct Startup {
     /// What `--perf-check` runs (with [`SmokeMode::PerfCheck`]; the
     /// default model when `None`).
     pub perf_check: Option<crate::perf::CheckSpec>,
+    /// Stop on purpose on the first frame (`--crash-test`), to check the
+    /// crash report.
+    pub crash_test: bool,
 }
 
 /// The `--tab` values: the backup panel's tabs.
@@ -542,6 +550,7 @@ impl OpenStationApp {
             mcp,
             preferences_ai,
             perf_check,
+            crash_test,
         } = startup;
         // Verification runs keep their preferences in memory: they must
         // not change the user's.
@@ -714,6 +723,8 @@ impl OpenStationApp {
             last_ui_ms: 0.0,
             ext: ext::ExtUi::default(),
             coll: collmatrix::CollisionUi::default(),
+            crash: crashcard::CrashUi::default(),
+            crash_test,
         };
         if app.smoke == SmokeMode::PerfCheck {
             app.perf_check = Some(perfrun::PerfCheck::new(perf_check.unwrap_or_default()));
@@ -724,6 +735,12 @@ impl OpenStationApp {
             let r = crate::recovery::Recovery::start(dir, &std::process::id().to_string());
             app.recover_offer = r.left_behind().into_iter().next();
             app.recovery = Some(Arc::new(r));
+        }
+        // An earlier run that stopped on an error: its card (shown with the
+        // recovery offer when both apply). Verification runs have no
+        // diagnostics folder.
+        if app.smoke == SmokeMode::Off {
+            app.offer_crash_reports();
         }
         if sample_cell {
             app.open_sample_cell();
@@ -2788,6 +2805,9 @@ impl eframe::App for OpenStationApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.crash_test {
+            crate::diag::crash::crash_test("--crash-test, the first frame");
+        }
         // First: the perf check's clock (a load drawn by now, the orbit's
         // frame interval), before this frame does any work.
         self.perf_tick(&ctx, frame);
@@ -2884,6 +2904,7 @@ impl eframe::App for OpenStationApp {
             self.plate_window(&ctx);
             self.sync_ask_window(&ctx);
             self.guard_windows(&ctx);
+            self.crash_windows(&ctx);
             self.mcp_cards(&ctx);
         }
         self.mcp_capture_tick(&ctx);

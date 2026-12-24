@@ -1,0 +1,91 @@
+# REL-a2 - crash reports: panic hook, next-start card, crash.list / crash.show
+
+## Changelog
+
+- Crash reports. When OpenStation panics (the window, `--serve` or `--mcp`), it writes a report `crash-<seconds>-<process>.txt` into the settings folder's `crashes` folder before it ends as before: the message, where it happened, the thread, the version and build, a backtrace and the log's last 100 lines, with keys, tokens, secret arguments and folders left out as in the log. The ten newest are kept. A report is a file on this computer and is never sent anywhere. `--script`, `--exec` and verification runs write none; `--script` and `--exec` read the settings folder's reports in `crash.list` and `crash.show`.
+- The next start after OpenStation stopped shows a card: "OpenStation stopped because of an error on <date> UTC. A report was saved…", with Save diagnostics…, Show the report and OK (the card is not shown again for that report).
+- `crash.list` (`pending=true`: only the stops not seen yet) and `crash.show name=` list and show the reports; both only read, also for AI clients over MCP and from `--exec` / `--script`.
+- A background task that stops on an internal error now says in the status bar that a crash report was saved.
+- The diagnostics bundle's crash section names the newest report's time, thread, first line (numbers as `#`) and place, and how many reports stopped OpenStation.
+- `--crash-test` stops the window on purpose on its first frame, to check that a report is written (for support).
+
+## User guide
+
+Add to the section "Getting help: diagnostics" (after its paragraph "What it never holds"), ready to paste:
+
+> **Crash reports**
+>
+> If OpenStation stops because of an internal error, it first writes a crash report into the `crashes` folder beside your settings (`crash-<time>-<process>.txt`; the ten newest are kept). It holds the error's message, where in the program it happened, the version, a backtrace and the log's last lines, with keys, tokens and your folders left out as in the log. Like the log, it stays on your computer: OpenStation never sends it anywhere.
+>
+> The next time you start OpenStation, a card says when it stopped. **Show the report** shows the text, **Save diagnostics…** writes the diagnostics bundle (which names the newest report), and **OK** closes the card: it is not shown again for that report. When OpenStation also kept a copy of unsaved work, the recovery offer is shown below the card.
+>
+> When only a background task stops on an error (an edit, an import), OpenStation goes on, the status bar says so, and a report is written too; such reports are listed but never shown as a card.
+>
+> In the Command line, `crash.list` lists the reports, newest first (with `pending=true`, only the stops not seen yet), and `crash.show name=<file>` shows one (the file name as `crash.list` shows it). The same two commands work in `openstation-app --exec "crash.list"` (and in `--script` files), which read the reports beside your settings without changing them; such runs write no crash report of their own. A stack overflow or running out of memory ends the program without a report.
+>
+> For support, `openstation-app --crash-test` stops the window on purpose on its first frame, to check that a report is written.
+
+Command table rows (section "The Command line and the OpenStation API"):
+
+> | `crash.list pending=` | The crash reports kept on this computer, newest first (reads only) |
+> | `crash.show name=` | One crash report's text (reads only) |
+
+## Decisions and assumptions
+
+Entry for docs/decisions.md, "REL-a2: crash reports (2026-12-24)":
+
+1. **The hook** (`openstation_app::diag::crash::install`, the first statement of `main`; Rust's `std::panic::set_hook`, "invoked when a thread panics, but before the panic runtime is invoked", Fact 33 of the release brief). It writes `crash-<unix seconds>-<pid>.txt` (a second report of one process in one second gets `-<n>`; a report is created with `create_new`, never overwritten) into the run's crash folder, keeps the ten newest (reports are ordered by their seconds, then their number in that second, then the process, all compared as numbers: the first report of a second has no number and comes before `-1`, `-2` before `-10`), then calls the hook that was there before (`take_hook`; the default prints the message to standard error), so the process ends as before. The hook calls no `log::` macro, starts no program, opens no connection and has no indexing or `unwrap`; every write error is ignored. It reads the log's tail with `Logger::try_tail` (never waits: the panicking thread may hold the log's lock; the report then says "(no lines: the log was busy or empty)"). The backtrace is `Backtrace::force_capture()` (Fact 34). Every line passes `diag::redact::line` (the Redactor first, then the folders, base names, secret arguments, bearer tokens), as the log does; the redaction's folders and the Redactor's list are made when the hook is installed, not during a panic.
+   **Residual lock:** `Redactor::scrub` takes the Redactor's list lock. The panicking thread can hold it only inside `Redactor::register` or `scrub`, whose only possible failure is an allocation failure, which aborts without a hook; another thread holding it is waited for only as long as one scrub takes.
+2. **Which runs write reports:** the window run normally, `--serve` and `--mcp` (their crash folder is `DiagDirs::user_default().crashes()`, beside `logs/`); `--version`, `--script`, `--exec`, `--smoke`, `--smoke-shot` and `--perf-check` install no hook (they keep their diagnostics in memory, as REL-a1 decided for the log). `--script` and `--exec` still read the settings folder's crash reports (`AppAutomation::crash_reports`, set by `run_headless`; `AppAutomation::crash_folder` is `diag`'s crash folder, else that one): the lead note asks for both commands to work from `--exec`, and a support script runs after the window stopped. They only read: no folder is made, no report or `seen` mark written. `diag` stays `None` there, so the log stays in memory as REL-a1 decided; the bundle's crash section reads the same folder as the commands. The flags are read with `env::args_os` before anything else, because `env::args` panics on a flag that is not Unicode.
+3. **Stops and survivals:** a report of the thread `main` is a stop of OpenStation (eframe runs the window on the main thread; `--serve` and `--mcp` run on it too). Background tasks (`ui/tasks.rs`) and `jobs::par_map` chunks survive their panics, so their reports (thread `<unnamed>` or the thread's name) are listed but never offered. The next start offers the stops newer than the folder's `seen` file (`pending_stops`); the card's OK writes into it the time of the newest stop the card offered, not the current time, so a stop written while the card was up (another OpenStation, an `--mcp` bridge) is offered at the next start (`mark_seen`, written atomically; the mark never moves back, so a window that offered older stops cannot undo another's later mark).
+4. **Commands:** `crash.list pending=` and `crash.show name=`, both `CmdKind::Read`, `edits: false`, reading only `AppAutomation::crash_folder()` (the diagnostics folder's crash folder; in `--script` / `--exec` the settings folder's, read only; in verification runs, tests and a trial copy none: they say that the run has no crash folder). `crash.show` reads only a report's own file name (`crash-<s>-<pid>[-<n>].txt`); a name with `/`, `\`, `:` or `..` is refused as a path.
+5. **The card** (`ui/crashcard.rs`): at the window's start (not in verification runs) it runs `crash.list pending=true` through the engine; Show the report runs `crash.show name=` as the Command line does (it shows in the Command line), in a read-only text window; Save diagnostics… is the File menu's command; OK marks the offered stops seen (until the newest offered one's time). Anchored above the recovery offer when both are up.
+6. **The bundle's crash section** shows the count, the newest report's time, thread, first line with its numbers written `#` (a panic message can carry a value; the bundle promises no coordinates) and place, and how many stopped OpenStation.
+7. **`--crash-test`** (hidden from the flag errors, documented in `main.rs` and the user guide): `diag::crash::crash_test` panics on purpose, on the window's first frame. It carries `#[allow(clippy::panic)]`, the one panic on a path a user can reach on purpose, because a release build must be able to show that its crash report works. Tests use the same function for a background task that panics (`testkit::Headless::spawn_panicking_task`).
+8. **Not covered:** a stack overflow and a failed allocation end the process without a panic (Rust aborts), so no report is written for them; the recovery offer still appears for unsaved work.
+
+No `// ASSUMPTION:` was added: the sizes (ten reports, 100 log lines, 200 message lines, 400 backtrace lines) are design choices of the brief or of this package, not domain facts.
+
+Deviations from the brief, each the smallest that keeps its intent:
+- **Re-entry guard:** a thread-local flag (`try_with`), not one static `AtomicBool`: two threads that panic at the same time each get their report; a thread whose own storage is gone writes none. A static `AtomicBool` makes `install` happen once per process (a second call is a no-op, so no report is written twice).
+- **`CrashInfo`** holds two texts (`version`: `diag::version_line()`, `build`: build kind and target) made by `CrashInfo::of_this_build()`, in place of three `&'static str`: the version line already carries the commit (REL-b4 fills it).
+- **`install(dir, info)`** takes the crash folder itself and returns whether it installed; `None` leaves the standard hook alone (the same as "only the previous hook").
+- **`crash.list` has a parameter `pending=`** so that the card gets its list through the engine (the house rule); `pending_stops` and `mark_seen` stay library functions (OK is the card's own action, no command).
+- **The test `sc_m0_03_task_panics_are_reported_not_offered_as_stops` is in `tests/crash_hook.rs`**, not in `tests/diagnostics.rs`: it needs the global hook, which the brief keeps out of every other test binary. `tests/diagnostics.rs` gains `sc_m0_03_crash_reports_read_the_same_for_a_station_and_a_backup` (the readers, the MCP tool layer and the bundle, station and backup), `tests/ui_headless.rs` gains the card test and `tests/script_output.rs` the `--exec` test; `tests/crash_hook.rs` is the one new test file.
+- **Extra unit test** `a_report_holds_what_happened_and_reads_back` (the format, a second report in one second, redaction of a registered key and a folder) and `crash_commands_read_this_runs_folder_only` in `api::diagcmds`.
+- **The task text** says "File, Save diagnostics" (there is no Help menu; REL-a1 put the entry in the File menu).
+- **Test helpers:** `Logger::hold_lines` (`#[doc(hidden)]`, for the locked-log test from another crate) and `testkit::Headless::{offer_crash_reports, crash_card_open, spawn_panicking_task}`.
+
+## Progress
+
+Done:
+- `src/diag/crash.rs` (`install`, `CrashInfo`, `PanicFacts`, `write_report`, `CrashReport`, `list`, `pending_stops`, `mark_seen`, `read_report`, `when_of`, `when_text`, `crash_test`); `main.rs` installs it first (`crash_folder()`) and passes `--crash-test`; `ui/crashcard.rs` (the card and the report window), `ui.rs` (fields, start, drawing, the test flag), `ui/tasks.rs` (the task text), `ui/testkit.rs` (helpers), `api/diagcmds.rs` and two `SPECS` entries (`crash.list`, `crash.show`), `diag/bundle.rs` (crash section), `diag/log.rs` (`hold_lines`), `i18n.rs` (nine texts), scenario `e2e/scenarios/SC-M0-03-diagnostics-and-crash-report.md` (crash half added).
+
+Tests (run on the development PC, Windows, 2026-12-24):
+- `cargo test -p openstation-app --offline --target x86_64-pc-windows-msvc --no-fail-fast` (after the review's fixes): lib `test result: ok. 486 passed; 0 failed`; `api_engine` 48, `assistant_chat` 25, `batch_rename` 5, `collision` 12, `crash_hook` 3, `delete_paste_plate` 5, `diagnostics` 2, `e2e_scenarios` 46, `licence_rule` 16, `lines_measure` 7, `local_api_stop` 3, `malformed_files` 39, `mcp_station` 8, `multi_rename_pattern` 4, `network_off` 1, `network_sites` 3, `script_output` 4, `ui_headless` 25, `windows_imports` 6, doc 1 passed, 0 failed (exit 0).
+- New: `diag::crash::tests::{a_report_holds_what_happened_and_reads_back, only_ten_reports_are_kept, reports_of_one_second_keep_their_order, only_main_thread_reports_are_pending_stops, pending_until_marked_seen, crash_show_refuses_paths}`, `api::diagcmds::tests::crash_commands_read_this_runs_folder_only`, `diagnostics_commands_have_their_kinds` and `diagnostics_save_always_asks` with the two commands; `tests/crash_hook.rs::{a_panic_on_another_thread_writes_one_report, hook_survives_a_locked_log, sc_m0_03_task_panics_are_reported_not_offered_as_stops}`; `tests/diagnostics.rs::sc_m0_03_crash_reports_read_the_same_for_a_station_and_a_backup`; `tests/ui_headless.rs::sc_m0_03_the_next_start_card_for_a_station_and_a_backup`; `tests/script_output.rs::crash_commands_answer_from_exec`; `diag::bundle::tests::headless_bundle_reads_settings_and_logs_of_its_folder_only` extended.
+- Shown able to fail (each defect put back afterwards):
+  - With the hook reading the log through `tail` (waiting on the lock): `test hook_survives_a_locked_log ... FAILED`, "the hook waited for the log's lock" (the test lets go of the lock after 20 s, so it fails instead of hanging).
+  - With `pending_stops` not asking for the thread `main`: `test diag::crash::tests::only_main_thread_reports_are_pending_stops ... FAILED` (`left: 3`, `right: 1`), `test a_panic_on_another_thread_writes_one_report ... FAILED` (`assertion failed: !crash::pending_stops(&crashes()).iter().any(|p| &p.file == file)`), `test sc_m0_03_task_panics_are_reported_not_offered_as_stops ... FAILED`.
+  - With the card's OK not marking the reports seen: `test sc_m0_03_the_next_start_card_for_a_station_and_a_backup ... FAILED`.
+  - Review fixes, each test shown failing on the old behaviour first: with reports ordered by their file name as text, `a_report_holds_what_happened_and_reads_back ... FAILED` (`left: "crash-1798000000-42.txt"`, `right: "crash-1798000000-42-1.txt"`) and `reports_of_one_second_keep_their_order ... FAILED` (`left: "crash-1798000000-9.txt"`, `right: "crash-1798000000-9-10.txt"`); with the card's OK marking the reports seen until now, `sc_m0_03_the_next_start_card_for_a_station_and_a_backup ... FAILED` (`station: []`, `left: 0`, `right: 1`: the stop written while the card was up was marked seen); with the hook not calling the previous hook, `a_panic_on_another_thread_writes_one_report ... FAILED` (and its panic message was missing from standard error, as the finding said); with `--exec` given no crash folder, `crash_commands_answer_from_exec ... FAILED`.
+  - In the first run, before the test installed the hook itself: `test a_panic_on_another_thread_writes_one_report ... FAILED` (`left: 0`, `right: 1`: no report without the hook).
+- `cargo clippy -p openstation-app --all-targets --offline --target x86_64-pc-windows-msvc -- -D warnings`: clean (`Finished`, after the review's fixes too). `cargo fmt --all --check`: clean.
+
+Release check (the brief's): `cargo build --release -p openstation-app --offline --target x86_64-pc-windows-msvc` (`Finished release profile [optimized] target(s) in 3m 58s`), then the optimized program started with `--crash-test` and a temporary profile (`APPDATA`, `LOCALAPPDATA`, `USERPROFILE` in a scratch folder): the window opened, stopped on its first frame with exit code 101, standard error showed the usual `thread 'main' (…) panicked at crates\openstation-app\src\diag\crash.rs:497:5: crash test (--crash-test, the first frame): …`, and the profile's `OpenStation\crashes` held one report `crash-<seconds>-<pid>.txt` (72 lines) with `build: release, x86_64-windows-msvc`, `thread: main`, the message, the place, the log's start lines, and a backtrace that **names functions in the optimized build** (`openstation_app::diag::crash::crash_test`, `<openstation_app::ui::OpenStationApp as eframe::epi::App>::ui`, `openstation_app::main`, egui's and eframe's frames); OpenStation's own frames carry no file and line there (the release profile has no debug information), and one frame of the standard library's panic path was shown under an unrelated serde_json name (identical code folding in the optimized build). So the brief's question on release backtraces is answered: names are there, no `debug = "line-tables-only"` is needed for them; file and line in release would need it (for the user to decide, as the brief says).
+
+Stubbed (honest): none of the brief's steps. A stack overflow and an allocation failure write no report (not a stub: Rust ends the process without a panic).
+
+[UNVERIFIED]: the tests on Linux and macOS (they run in CI; the hook, the readers and the window harness are plain Rust); the nightly `full` job running `crash_hook.rs` in release on three systems (REL-b3 owns that job); a real window started normally showing the card after a real stop under the user's settings folder (the lane must not touch it); the launcher's `smoke` and `doctor` (integration runs them).
+
+How to run: `cargo test -p openstation-app --lib diag::crash`; `cargo test -p openstation-app --test crash_hook`; `cargo test -p openstation-app --test diagnostics`; `cargo test -p openstation-app --test ui_headless sc_m0_03`; `cargo test -p openstation-app --test script_output crash`. By hand: `openstation-app --crash-test` stops the window and leaves a report in the settings folder's `crashes`; the next start shows the card; `crash.list` and `crash.show name=…` in the Command line.
+
+## Boxes
+
+none (the charter's "No known crash-level bugs; all error paths produce actionable messages." also needs REL-a3 and REL-a4; this package gives crashes a report and a next-start card, covered by SC-M0-03's crash half).
+
+## Roadmap rows
+
+| Feature | Scenario ID | Status |
+|---|---|---|
+| Crash reports (panic hook, `crash.list`, `crash.show`, next-start card, task panics reported, the bundle's crash section) | SC-M0-03 | engine, window (headless clicks), MCP tool layer and `--exec` covered; the hook in its own test binary |

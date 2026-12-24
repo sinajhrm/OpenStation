@@ -156,7 +156,14 @@ impl OpenStationApp {
                         "stopped on an internal error after {secs:.1} s: {}",
                         crate::diag::named(&task.label)
                     );
-                    self.status = fill(tw(W::TaskPanicked), &[&task.label]);
+                    // The crash hook wrote a report when this run keeps
+                    // them (the window run normally).
+                    let text = if self.automation.diag.is_some() {
+                        W::TaskPanickedReported
+                    } else {
+                        W::TaskPanicked
+                    };
+                    self.status = fill(tw(text), &[&task.label]);
                     self.console_failed();
                 }
             }

@@ -691,4 +691,27 @@ impl Headless {
     pub fn ext_status_known(&self) -> bool {
         self.app.ext_status_known()
     }
+
+    /// Give the window a diagnostics folder of the test's own (its crash
+    /// reports and logs below it) and offer its stops as the window does at
+    /// its start (a verification window has none of its own).
+    pub fn offer_crash_reports(&mut self, root: std::path::PathBuf) {
+        self.app.automation.diag = Some(crate::diag::DiagDirs::new(root));
+        self.app.offer_crash_reports();
+    }
+
+    /// The card about an earlier stop is up.
+    #[must_use]
+    pub fn crash_card_open(&self) -> bool {
+        self.app.crash_card_open()
+    }
+
+    /// Start a background task that panics on purpose, as a task with a
+    /// defect would: the status bar shows that it stopped, the window goes
+    /// on.
+    pub fn spawn_panicking_task(&mut self, label: &str) {
+        self.app.spawn_task(label.to_owned(), false, |_| {
+            crate::diag::crash::crash_test("a background task")
+        });
+    }
 }

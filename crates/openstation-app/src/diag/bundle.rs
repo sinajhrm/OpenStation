@@ -269,30 +269,39 @@ fn open_lines(input: &BundleInput<'_>) -> Vec<String> {
     rows
 }
 
-/// The crash reports section: how many, and when the newest was written
-/// (from its file name, `crash-<unix seconds>-<pid>.txt`).
+/// The crash reports section: how many, and the newest one's time, thread,
+/// first line (its numbers written `#`, as named text is: a message can
+/// carry a value) and place. `crash.list` and `crash.show` show them
+/// whole.
 fn crash_lines(input: &BundleInput<'_>) -> Vec<String> {
-    let Some(dirs) = &input.app.diag else {
+    let Some(folder) = input.app.crash_folder() else {
         return vec!["not looked for: this run has no diagnostics folder".to_owned()];
     };
-    let mut seconds: Vec<u64> = std::fs::read_dir(dirs.crashes())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let stem = name.strip_prefix("crash-")?.strip_suffix(".txt")?;
-            stem.split('-').next()?.parse::<u64>().ok()
-        })
-        .collect();
-    seconds.sort_unstable();
-    match seconds.last() {
+    let reports = super::crash::list(&folder);
+    match reports.first() {
         None => vec!["none".to_owned()],
-        Some(newest) => vec![format!(
-            "{} report(s), the newest written {} UTC",
-            seconds.len(),
-            utc_text(newest.saturating_mul(1000))
-        )],
+        Some(newest) => vec![
+            format!(
+                "{} report(s), the newest written {} UTC",
+                reports.len(),
+                utc_text(newest.when_s.saturating_mul(1000))
+            ),
+            format!(
+                "newest: thread {}, {} (at {}){}",
+                newest.thread,
+                mask_numbers(&newest.first_line),
+                newest.location,
+                if newest.stopped_openstation() {
+                    "; it stopped OpenStation"
+                } else {
+                    "; OpenStation went on"
+                }
+            ),
+            format!(
+                "{} of them stopped OpenStation (crash.list lists them, crash.show name= shows one)",
+                reports.iter().filter(|r| r.stopped_openstation()).count()
+            ),
+        ],
     }
 }
 
@@ -909,6 +918,32 @@ mod tests {
             text.contains("1 report(s), the newest written 2026-12-23 04:26:40.000 UTC"),
             "{text}"
         );
+        // A report as the hook writes it: its thread, first line (numbers
+        // as `#`) and place.
+        let tail: Vec<String> = Vec::new();
+        crate::diag::crash::write_report(
+            &dir.join("crashes"),
+            &crate::diag::crash::PanicFacts {
+                message: "index out of bounds: the len is 3 but the index is 7\nmore",
+                location: "crates/openstation-app/src/ui.rs:12:5",
+                thread: "main",
+                backtrace: "",
+                tail: &tail,
+            },
+            &crate::diag::crash::CrashInfo::of_this_build(),
+            1_798_000_060,
+            9,
+        )
+        .unwrap();
+        let text = bundle_text(&input(&app, None, false), &logger);
+        for want in [
+            "\n2 report(s), the newest written 2026-12-23 04:27:40.000 UTC\n",
+            "\nnewest: thread main, index out of bounds: the len is # but the index is # (at \
+             crates/openstation-app/src/ui.rs:12:5); it stopped OpenStation\n",
+            "\n1 of them stopped OpenStation (crash.list lists them",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
         // Without a folder nothing is read at all.
         let bare = AppAutomation::new(AppState::demo());
         let text = bundle_text(&input(&bare, None, false), &logger);

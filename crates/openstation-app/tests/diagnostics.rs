@@ -1,4 +1,7 @@
-//! E2E SC-M0-03 (diagnostics and crash report): the diagnostics half.
+//! E2E SC-M0-03 (diagnostics and crash report): the diagnostics bundle,
+//! and the crash reports as `crash.list`, `crash.show`, the MCP tool layer
+//! and the bundle read them (the hook itself is in `crash_hook.rs`, its
+//! own test binary).
 //!
 //! This is the one test binary that installs the process's logger (in
 //! memory: no log file), so the bundle's tail holds what the run logged.
@@ -506,5 +509,167 @@ fn the_window_logs_its_own_paths_and_keeps_typed_words_out_for_every_source() {
             );
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a command shows: its message and rows.
+fn shown(app: &mut AppAutomation, line: &str) -> (String, Vec<String>) {
+    let mut ctx = Ctx {
+        app,
+        settings: None,
+    };
+    let o =
+        api::run(&mut ctx, &Call::parse(line).unwrap()).unwrap_or_else(|e| panic!("{line}: {e}"));
+    (o.message, o.rows)
+}
+
+/// The text an MCP client gets for a reading tool.
+fn mcp_text(app: &mut AppAutomation, command: &str, args: serde_json::Value) -> String {
+    use openstation_app::agent::{self, Env, Next};
+    use openstation_app::settings::PermissionMode;
+    let tc = mcp::session::ToolCall {
+        name: agent::tool_name(command),
+        arguments: args.as_object().cloned().unwrap_or_default(),
+        answers: serde_json::Map::new(),
+        can_ask: false,
+        client: "test".to_owned(),
+    };
+    let env = Env {
+        mode: PermissionMode::Ask,
+        window: false,
+    };
+    // A read runs at once, without a question.
+    let Next::Run { call, changes } = agent::call(app, &env, &tc) else {
+        panic!("{command} is not run at once");
+    };
+    let result = agent::run_live(app, &call, &changes);
+    assert!(!result.is_error, "{command}: {result:?}");
+    serde_json::to_string(&result.content).unwrap()
+}
+
+#[test]
+fn sc_m0_03_crash_reports_read_the_same_for_a_station_and_a_backup() {
+    use openstation_app::diag::crash::{self, CrashInfo, PanicFacts};
+    // GIVEN a diagnostics folder with a stop of the window (its message
+    // holding a planted key and a folder of the home) and a task's panic.
+    let _turn = turn();
+    let dir = scratch("crash");
+    let crashes = DiagDirs::new(dir.clone()).crashes();
+    let planted = format!("osk-{}-crash-planted", mcp::random_hex());
+    ai_core::secrets::Redactor::register(&planted);
+    let home = home().unwrap_or_else(|| "/srv/people/someone".to_owned());
+    let message = format!(
+        "index out of bounds: the len is 3 but the index is 7 in {home}/Documents/cell.ostation \
+         key={planted}"
+    );
+    let tail = vec![format!(
+        "2026-12-23 04:26:39.000 WARN  status: opened {home}/x.ostation"
+    )];
+    let stop = PanicFacts {
+        message: &message,
+        location: "crates/openstation-app/src/ui.rs:12:5",
+        thread: "main",
+        backtrace: "   0: openstation_app::ui::frame",
+        tail: &tail,
+    };
+    let task = PanicFacts {
+        message: "a task stopped",
+        thread: "<unnamed>",
+        ..stop
+    };
+    let info = CrashInfo::of_this_build();
+    crash::write_report(&crashes, &stop, &info, 1_798_000_000, 11).unwrap();
+    crash::write_report(&crashes, &task, &info, 1_798_000_100, 11).unwrap();
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+
+    let mut seen: Vec<(String, Vec<String>, String, Vec<String>)> = Vec::new();
+    for with_backup in [false, true] {
+        let mut app = AppAutomation::new(AppState::demo());
+        app.diag = Some(DiagDirs::new(dir.clone()));
+        if with_backup {
+            shown(&mut app, &format!("open path=\"{}\"", backup.display()));
+            assert!(app.state.cell.is_some());
+        }
+        // WHEN crash.list, crash.show and the bundle read them ...
+        let (message, rows) = shown(&mut app, "crash.list");
+        assert_eq!(rows.len(), 2, "{rows:#?}");
+        assert!(
+            rows[0].starts_with("crash-1798000100-11.txt  "),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[1].starts_with("crash-1798000000-11.txt  2026-12-23 04:26:40 UTC  thread main  "),
+            "{rows:#?}"
+        );
+        let (_, report) = shown(&mut app, "crash.show name=crash-1798000000-11.txt");
+        let (_, bundle) = shown(&mut app, "diagnostics");
+        let text = report.join("\n");
+        // ... THEN the report holds what happened,
+        for want in [
+            "thread: main",
+            "place: crates/openstation-app/src/ui.rs:12:5",
+            "   0: openstation_app::ui::frame",
+        ] {
+            assert!(
+                report.iter().any(|l| l == want),
+                "missing {want:?} in\n{text}"
+            );
+        }
+        // AND no key, no folder of the home: base names only.
+        assert!(!text.contains(&planted), "{text}");
+        assert!(!text.contains(&home), "{text}");
+        assert!(text.contains("cell.ostation key=••••"), "{text}");
+        // The home folder is `~` (one name below it stays), any other
+        // folder is cut to the base name.
+        assert!(
+            text.contains("status: opened ~/x.ostation")
+                || text.contains("status: opened x.ostation"),
+            "{text}"
+        );
+        // The bundle names the newest report's thread, first line and
+        // place (numbers as #) and how many stopped OpenStation.
+        let b = bundle.join("\n");
+        assert!(
+            b.contains("\n2 report(s), the newest written 2026-12-23 04:28:20.000 UTC\n"),
+            "{b}"
+        );
+        assert!(
+            b.contains("\nnewest: thread <unnamed>, a task stopped (at crates/openstation-app/src/ui.rs:12:5); OpenStation went on\n"),
+            "{b}"
+        );
+        assert!(b.contains("\n1 of them stopped OpenStation"), "{b}");
+        assert!(!b.contains(&planted), "{b}");
+        // An AI client reads the same through the MCP tool layer.
+        let listed = mcp_text(&mut app, "crash.list", serde_json::json!({}));
+        assert!(listed.contains("crash-1798000000-11.txt"), "{listed}");
+        let via_mcp = mcp_text(
+            &mut app,
+            "crash.show",
+            serde_json::json!({"name": "crash-1798000000-11.txt"}),
+        );
+        assert!(via_mcp.contains("thread: main"), "{via_mcp}");
+        assert!(!via_mcp.contains(&planted), "{via_mcp}");
+        // A path is refused.
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: None,
+        };
+        let e = api::run(
+            &mut ctx,
+            &Call::parse("crash.show name=../settings.txt").unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("not a path"), "{}", e.message);
+        let crash_section: Vec<String> = bundle
+            .iter()
+            .skip_while(|l| *l != "[crash reports]")
+            .take_while(|l| !l.is_empty())
+            .cloned()
+            .collect();
+        seen.push((message, rows, text, crash_section));
+    }
+    // The same with a station and with an opened backup.
+    assert_eq!(seen[0], seen[1]);
     let _ = std::fs::remove_dir_all(&dir);
 }

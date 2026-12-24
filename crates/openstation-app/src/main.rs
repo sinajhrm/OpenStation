@@ -74,7 +74,14 @@
 //!   in every display mode with vsync off, prints the load time and the
 //!   frame intervals per mode with the adapter, writes them as JSON to
 //!   `--perf-out <file>` when given, and exits 0 when every figure is
-//!   within its budget, else 1 (the launcher's `perf`).
+//!   within its budget, else 1 (the launcher's `perf`);
+//! - `--crash-test` (support) stops the window on purpose on its first
+//!   frame, to check that a crash report is written into the settings
+//!   folder's `crashes` folder (the next start offers it; `crash.list`
+//!   lists it). Every run of the window, `--serve` and `--mcp` installs the
+//!   crash hook first; `--script`, `--exec` and verification runs write no
+//!   report (`--script` and `--exec` read the settings folder's reports in
+//!   `crash.list` / `crash.show`).
 
 use eframe::egui;
 use openstation_app::ui::{OpenStationApp, SmokeMode, Startup, TAB_FLAGS, TOOL_FLAGS};
@@ -174,7 +181,37 @@ fn policy_from_settings() {
     );
 }
 
+/// The crash folder of this run, from its flags: the settings folder's
+/// `crashes` for the window run normally, `--serve` and `--mcp`; none for
+/// `--version`, `--script`, `--exec` and verification runs (they keep
+/// their diagnostics in memory, as their log). Read without `env::args`,
+/// which would panic on a flag that is not Unicode before the hook exists.
+fn crash_folder() -> Option<std::path::PathBuf> {
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let in_memory = [
+        "--version",
+        "--script",
+        "--exec",
+        "--smoke",
+        "--smoke-shot",
+        "--perf-check",
+    ];
+    if in_memory.iter().any(|f| has(f)) {
+        return None;
+    }
+    openstation_app::diag::DiagDirs::user_default().map(|d| d.crashes())
+}
+
 fn main() -> eframe::Result {
+    // First of all: a panic from here on leaves a crash report (a file on
+    // this computer, never sent), then ends the program as before.
+    openstation_app::diag::crash::install(
+        crash_folder(),
+        openstation_app::diag::crash::CrashInfo::of_this_build(),
+    );
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
         say!("openstation {}", env!("CARGO_PKG_VERSION"));
@@ -546,6 +583,8 @@ fn main() -> eframe::Result {
         // MCP on for this run (verification), the preference unchanged.
         mcp: args.iter().any(|a| a == "--mcp-window"),
         perf_check,
+        // Stop on purpose on the first frame, to check the crash report.
+        crash_test: args.iter().any(|a| a == "--crash-test"),
     };
     let ran = eframe::run_native(
         "OpenStation",
@@ -665,7 +704,12 @@ fn run_headless(text: &str) -> i32 {
     // The network guard follows the settings on disk from the first
     // command (`ai.enable` changes both).
     policy_from_settings();
-    let mut app = openstation_app::hook::AppAutomation::default();
+    let mut app = openstation_app::hook::AppAutomation {
+        // `crash.list` / `crash.show` read the settings folder's crash
+        // reports (read only: this run installed no hook and writes none).
+        crash_reports: openstation_app::diag::DiagDirs::user_default().map(|d| d.crashes()),
+        ..openstation_app::hook::AppAutomation::default()
+    };
     let mut ctx = Ctx {
         app: &mut app,
         settings: None,

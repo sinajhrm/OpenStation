@@ -169,6 +169,15 @@ impl Logger {
         }
     }
 
+    /// Hold the lock of the lines in memory until the returned guard is
+    /// dropped, as a thread inside [`Logger::write_at`] does: the crash
+    /// hook's test shows that a report is still written then.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_lines(&self) -> impl Sized + '_ {
+        held(&self.ring)
+    }
+
     /// The run's file, when it has one.
     #[must_use]
     pub fn file_path(&self) -> Option<PathBuf> {

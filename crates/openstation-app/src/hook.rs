@@ -88,6 +88,12 @@ pub struct AppAutomation {
     /// (memory only) everywhere else. The `diagnostics` and `log.*`
     /// commands read only from here, never from the user's folder directly.
     pub diag: Option<crate::diag::DiagDirs>,
+    /// The crash folder `crash.list`, `crash.show` and the bundle read in a
+    /// run that keeps no diagnostics folder (`diag` is `None`): `--script`
+    /// and `--exec` set it to the settings folder's `crashes`, so a support
+    /// script can list the reports after the window stopped. Only read:
+    /// such a run installs no crash hook and writes no report there.
+    pub crash_reports: Option<std::path::PathBuf>,
 }
 
 /// The viewport's playback of the last run: the same for a station's run
@@ -134,7 +140,19 @@ impl AppAutomation {
             playback: Playback::default(),
             collisions: None,
             diag: None,
+            crash_reports: None,
         }
+    }
+
+    /// The crash folder the crash commands and the bundle read: the run's
+    /// diagnostics folder's, else [`AppAutomation::crash_reports`]; `None`
+    /// when the run has neither.
+    #[must_use]
+    pub fn crash_folder(&self) -> Option<std::path::PathBuf> {
+        self.diag
+            .as_ref()
+            .map(crate::diag::DiagDirs::crashes)
+            .or_else(|| self.crash_reports.clone())
     }
 
     /// A copy to try a command on: nothing done to it reaches the station,
@@ -160,6 +178,7 @@ impl AppAutomation {
     /// - `collisions`: none: a collision check belongs to a run.
     /// - `diag`: none: nothing tried on a copy reads the user's logs or
     ///   crash reports or opens their folder.
+    /// - `crash_reports`: none, for the same reason.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -174,6 +193,7 @@ impl AppAutomation {
             playback: Playback::default(),
             collisions: None,
             diag: None,
+            crash_reports: None,
         }
     }
 

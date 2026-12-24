@@ -3365,6 +3365,17 @@ work_texts! {
     MenuCollisionsCheck => "Collisions: check between these",
     MenuCollisionsTip => "Turn the collision check off or on for every pair among the selected bodies (collision.matrix, one undo step)",
     MenuForBodies => "{} selected bodies",
+    // Crash reports (REL-a2): the next start's card, the report window and
+    // a background task's panic.
+    CrashCardTitle => "OpenStation stopped",
+    CrashCardText => "OpenStation stopped because of an error on {} UTC. A report was saved on this computer; it is never sent anywhere.",
+    CrashCardMore => "It stopped {} times since you last looked (crash.list lists every report).",
+    CrashCardShow => "Show the report",
+    CrashCardOk => "OK",
+    CrashReportTitle => "Crash report {}",
+    CrashReportClose => "Close",
+    CrashCardSeenFailed => "The card will show again next time: {}",
+    TaskPanickedReported => "{} stopped on an internal error; nothing was changed. A crash report was saved (crash.list; File, Save diagnostics includes it).",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

@@ -215,6 +215,79 @@ fn the_assistant_switch_works_without_a_window_and_net_report_shows_it() {
     let _ = std::fs::remove_dir_all(&profile);
 }
 
+/// The crash commands from `--exec` (REL-a2): a run without a window keeps
+/// its log in memory and writes no crash report, but `crash.list` and
+/// `crash.show` read the reports of the profile's settings folder (a
+/// support script after the window stopped), and only read: no crash
+/// folder is made where there was none, and no report is added.
+#[test]
+fn crash_commands_answer_from_exec() {
+    use openstation_app::diag::crash::{CrashInfo, PanicFacts, write_report};
+    let profile = scratch("crash");
+    let home = profile.join("home");
+    let crashes = settings_folder(&profile, &home).join("crashes");
+    let report = profile.join("net.json");
+    // No reports yet: the answer says so, and nothing is made.
+    let (code, stdout, stderr) = exec_in(&profile, "crash.list", &report);
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("> crash.list"), "{stdout}");
+    assert!(stdout.contains("  no crash reports"), "{stdout}");
+    let (code, stdout, stderr) = exec_in(&profile, "crash.show name=crash-1-2.txt", &report);
+    assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("crash.show: there is no crash report crash-1-2.txt"),
+        "{stderr}"
+    );
+    assert!(!crashes.exists());
+    // A stop of the window in the profile: listed, pending, shown.
+    let tail: Vec<String> = Vec::new();
+    let facts = PanicFacts {
+        message: "the window stopped",
+        location: "src/ui.rs:1:2",
+        thread: "main",
+        backtrace: "",
+        tail: &tail,
+    };
+    write_report(
+        &crashes,
+        &facts,
+        &CrashInfo::of_this_build(),
+        1_798_000_000,
+        5,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = exec_in(
+        &profile,
+        "crash.list; crash.list pending=true; crash.show name=crash-1798000000-5.txt",
+        &report,
+    );
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("1 crash report(s), newest first; 1 stopped OpenStation"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("    crash-1798000000-5.txt  2026-12-23 04:26:40 UTC  thread main"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("OpenStation stopped 1 time(s) since the reports were last seen"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("    message: the window stopped"),
+        "{stdout}"
+    );
+    // Only read: the one report, no `seen` mark.
+    let names: Vec<String> = std::fs::read_dir(&crashes)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["crash-1798000000-5.txt"]);
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
 /// The `--serve` child this test started; ended when the test ends, also
 /// when it fails.
 struct Served(std::process::Child);

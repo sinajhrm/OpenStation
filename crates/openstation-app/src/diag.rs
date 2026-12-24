@@ -13,13 +13,20 @@
 //!   versions, system, settings, network counts, what is open (counts, names
 //!   only when asked), crash reports, the log's tail. A plain text file the
 //!   user can read before sending it anywhere; OpenStation never sends it.
+//! - [`crash`]: the panic hook that writes a crash report (a file on this
+//!   computer, redacted as the log is), and the readers behind
+//!   `crash.list`, `crash.show` and the next start's card.
 //!
-//! The window, `--serve` and `--mcp` write their log into the settings
-//! folder ([`DiagDirs::user_default`]); smoke runs, `--script` / `--exec`
-//! and tests keep it in memory, as they keep their settings. The full
-//! story: docs/decisions.md, package REL-a1.
+//! The window, `--serve` and `--mcp` write their log and their crash
+//! reports into the settings folder ([`DiagDirs::user_default`]); smoke
+//! runs, `--script` / `--exec` and tests keep their log in memory and
+//! write no crash report, as they keep their settings (`--script` and
+//! `--exec` only read the settings folder's crash reports, for
+//! `crash.list` and `crash.show`). The full story:
+//! docs/decisions.md, packages REL-a1 and REL-a2.
 
 pub mod bundle;
+pub mod crash;
 pub mod log;
 pub mod redact;
 

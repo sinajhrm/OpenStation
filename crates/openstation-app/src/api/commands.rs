@@ -1818,6 +1818,30 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::diagcmds::log_folder,
     },
+    Spec {
+        name: "crash.list",
+        summary: "The crash reports kept on this computer, newest first: when, the thread, the first line, the place (never sent anywhere)",
+        params: &[opt(
+            "pending",
+            Kind::Bool,
+            "only the stops of OpenStation not seen yet, as the next start offers them (default false)",
+        )],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::diagcmds::crash_list,
+    },
+    Spec {
+        name: "crash.show",
+        summary: "One crash report's text: the message, the place, the backtrace and the log's last lines (keys and folders left out)",
+        params: &[req(
+            "name",
+            Kind::Text,
+            "the report's file name as crash.list shows it (crash-<time>-<process>.txt)",
+        )],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::diagcmds::crash_show,
+    },
     // ---- The assistant (M8 stage 2; never offered to AI clients)
     Spec {
         name: "ai.enable",

@@ -8,10 +8,18 @@
 //! - `log.level level=`: how much the log keeps, live, and in the
 //!   preferences when there is a window;
 //! - `log.folder`: the window shows the log folder in the system's file
-//!   manager; everywhere else it names the folder (`<config>/logs`).
+//!   manager; everywhere else it names the folder (`<config>/logs`);
+//! - `crash.list pending=`: the crash reports of this run's diagnostics
+//!   folder (in `--script` / `--exec`, the settings folder's, read only:
+//!   `AppAutomation::crash_folder`), newest first (docs/decisions.md,
+//!   package REL-a2); with
+//!   `pending=true` only those the next start offers (OpenStation stopped,
+//!   not seen yet);
+//! - `crash.show name=`: one report's text (a report's file name only,
+//!   never a path).
 
 use super::{ApiError, Args, Ctx, Outcome};
-use crate::diag::{self, bundle, log as dlog};
+use crate::diag::{self, bundle, crash, log as dlog};
 
 /// The most log lines a bundle shows.
 const MOST_LINES: usize = 2_000;
@@ -115,6 +123,78 @@ pub(super) fn log_folder(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, Api
     }
 }
 
+/// What the crash commands say in a run with no crash folder to read
+/// (verification runs and tests; `--script` and `--exec` read the settings
+/// folder's).
+const NO_CRASH_FOLDER: &str = "this run has no crash folder: verification runs keep their \
+                               diagnostics in memory (the window, --serve and --mcp keep crash \
+                               reports in the settings folder; --script and --exec read them \
+                               there)";
+
+/// One report as a row of `crash.list`: its file, when, the thread, the
+/// first line and the place.
+fn crash_row(r: &crash::CrashReport) -> String {
+    format!(
+        "{}  {} UTC  thread {}  {}  (at {})",
+        r.file,
+        r.when_text(),
+        r.thread,
+        r.first_line,
+        r.location
+    )
+}
+
+/// `crash.list`.
+pub(super) fn crash_list(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let pending = a.flag_or("pending", false)?;
+    let Some(folder) = ctx.app.crash_folder() else {
+        return Ok(Outcome::say(NO_CRASH_FOLDER));
+    };
+    let reports = if pending {
+        crash::pending_stops(&folder)
+    } else {
+        crash::list(&folder)
+    };
+    let rows: Vec<String> = reports.iter().map(crash_row).collect();
+    let message = match (rows.len(), pending) {
+        (0, false) => "no crash reports".to_owned(),
+        (0, true) => "no stop of OpenStation since the reports were last seen".to_owned(),
+        (n, false) => format!(
+            "{n} crash report(s), newest first; {} stopped OpenStation (crash.show name= shows \
+             one; they stay on this computer)",
+            reports.iter().filter(|r| r.stopped_openstation()).count()
+        ),
+        (n, true) => format!(
+            "OpenStation stopped {n} time(s) since the reports were last seen, newest first \
+             (crash.show name= shows one)"
+        ),
+    };
+    Ok(Outcome {
+        message,
+        rows,
+        reloaded: false,
+    })
+}
+
+/// `crash.show`.
+pub(super) fn crash_show(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let name = a.need("name")?;
+    let Some(folder) = ctx.app.crash_folder() else {
+        return Err(ApiError::new(NO_CRASH_FOLDER));
+    };
+    let text = crash::read_report(&folder, name).map_err(|e| ApiError::new(e.0))?;
+    let rows: Vec<String> = text.lines().map(str::to_owned).collect();
+    Ok(Outcome {
+        message: format!(
+            "crash report {}: {} lines (a file on this computer; never sent anywhere)",
+            name.trim(),
+            rows.len()
+        ),
+        rows,
+        reloaded: false,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -136,6 +216,8 @@ mod tests {
             ("diagnostics.save", CmdKind::File),
             ("log.level", CmdKind::Setting),
             ("log.folder", CmdKind::Setting),
+            ("crash.list", CmdKind::Read),
+            ("crash.show", CmdKind::Read),
         ] {
             let spec = api::find(name).unwrap_or_else(|| panic!("there is no {name}"));
             assert_eq!(spec.kind, kind, "{name}");
@@ -156,6 +238,109 @@ mod tests {
             let s = spec_of(&tool_name(name)).unwrap();
             assert!(!is_reading(s) && !always_asks(s), "{name}");
         }
+        // The crash reports are read without a question.
+        for name in ["crash.list", "crash.show"] {
+            let s = spec_of(&tool_name(name)).unwrap();
+            assert!(is_reading(s) && !always_asks(s), "{name}");
+        }
+    }
+
+    #[test]
+    fn crash_commands_read_this_runs_folder_only() {
+        use crate::diag::crash::{CrashInfo, PanicFacts, mark_seen, write_report};
+        let dir = std::env::temp_dir().join(format!(
+            "openstation-crashcmds-{}-{}",
+            std::process::id(),
+            mcp::random_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = AppAutomation::new(AppState::demo());
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: None,
+        };
+        // No folder (a verification run): an answer that says so, no error
+        // for the list; the report cannot be shown.
+        let o = run(&mut ctx, "crash.list").unwrap();
+        assert!(o.message.contains("no crash folder"), "{}", o.message);
+        assert!(o.rows.is_empty());
+        let e = run(&mut ctx, "crash.show name=crash-1-2.txt").unwrap_err();
+        assert!(e.message.contains("no crash folder"), "{}", e.message);
+        // A folder with two reports: a stop and a task's panic.
+        ctx.app.diag = Some(DiagDirs::new(dir.clone()));
+        let crashes = dir.join("crashes");
+        let o = run(&mut ctx, "crash.list").unwrap();
+        assert_eq!(o.message, "no crash reports");
+        let tail: Vec<String> = Vec::new();
+        for (thread, message, at) in [
+            ("main", "the window stopped", 1_798_000_000),
+            ("<unnamed>", "a task stopped", 1_798_000_100),
+        ] {
+            let facts = PanicFacts {
+                message,
+                location: "src/ui.rs:1:2",
+                thread,
+                backtrace: "",
+                tail: &tail,
+            };
+            write_report(&crashes, &facts, &CrashInfo::of_this_build(), at, 5).unwrap();
+        }
+        let o = run(&mut ctx, "crash.list").unwrap();
+        assert_eq!(
+            o.rows,
+            [
+                "crash-1798000100-5.txt  2026-12-23 04:28:20 UTC  thread <unnamed>  a task \
+                 stopped  (at src/ui.rs:1:2)",
+                "crash-1798000000-5.txt  2026-12-23 04:26:40 UTC  thread main  the window \
+                 stopped  (at src/ui.rs:1:2)",
+            ]
+        );
+        assert!(
+            o.message
+                .starts_with("2 crash report(s), newest first; 1 stopped")
+        );
+        // Only the stop is pending, until it is seen.
+        let o = run(&mut ctx, "crash.list pending=true").unwrap();
+        assert_eq!(o.rows.len(), 1);
+        assert!(
+            o.rows[0].starts_with("crash-1798000000-5.txt"),
+            "{:?}",
+            o.rows
+        );
+        mark_seen(&crashes, 1_798_000_200).unwrap();
+        let o = run(&mut ctx, "crash.list pending=true").unwrap();
+        assert!(o.rows.is_empty());
+        assert!(
+            o.message.starts_with("no stop of OpenStation"),
+            "{}",
+            o.message
+        );
+        // crash.show: the report's lines; a path is refused.
+        let o = run(&mut ctx, "crash.show name=crash-1798000000-5.txt").unwrap();
+        assert_eq!(
+            o.rows.first().map(String::as_str),
+            Some("OpenStation crash report")
+        );
+        assert!(o.rows.iter().any(|r| r == "message: the window stopped"));
+        assert!(
+            o.message
+                .starts_with("crash report crash-1798000000-5.txt: ")
+        );
+        let e = run(&mut ctx, "crash.show name=../crash-1798000000-5.txt").unwrap_err();
+        assert!(e.message.contains("not a path"), "{}", e.message);
+        assert!(run(&mut ctx, "crash.list pending=perhaps").is_err());
+        // A run without a diagnostics folder that was given the crash
+        // folder to read (--script, --exec) lists and shows the same.
+        ctx.app.diag = None;
+        ctx.app.crash_reports = Some(crashes.clone());
+        let o = run(&mut ctx, "crash.list").unwrap();
+        assert_eq!(o.rows.len(), 2, "{:?}", o.rows);
+        assert!(o.rows[0].starts_with("crash-1798000100-5.txt"));
+        let o = run(&mut ctx, "crash.show name=crash-1798000000-5.txt").unwrap();
+        assert!(o.rows.iter().any(|r| r == "message: the window stopped"));
+        // A copy an AI change is tried on reads none.
+        assert_eq!(ctx.app.trial_copy().crash_folder(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

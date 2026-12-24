@@ -3200,3 +3200,105 @@ fn io_tab_finds_uses_again_after_a_same_length_code_edit() {
         "{texts:#?}"
     );
 }
+/// E2E SC-M0-03, the next start's card: a stop of an earlier run is
+/// offered once, its report shown through `crash.show`, and OK marks it
+/// seen; the same card with the demo station and with a backup open.
+#[test]
+fn sc_m0_03_the_next_start_card_for_a_station_and_a_backup() {
+    use openstation_app::diag::crash::{self, CrashInfo, PanicFacts};
+    use openstation_app::i18n::{WorkText as W, tw};
+    let dir = scratch("crash-card");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    for with_backup in [false, true] {
+        let what = if with_backup { "backup" } else { "station" };
+        // GIVEN a folder with a stop of the window and a task's panic.
+        let root = dir.join(what);
+        let crashes = openstation_app::diag::DiagDirs::new(root.clone()).crashes();
+        let tail: Vec<String> = Vec::new();
+        let stop = PanicFacts {
+            message: "the window stopped on purpose",
+            location: "crates/openstation-app/src/ui.rs:12:5",
+            thread: "main",
+            backtrace: "",
+            tail: &tail,
+        };
+        let info = CrashInfo::of_this_build();
+        crash::write_report(&crashes, &stop, &info, 1_798_000_000, 21).unwrap();
+        let task = PanicFacts {
+            message: "a task stopped",
+            thread: "<unnamed>",
+            ..stop
+        };
+        crash::write_report(&crashes, &task, &info, 1_798_000_100, 21).unwrap();
+        let mut h = Headless::new(Startup::default());
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            h.frames(2);
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        // WHEN the window starts with that folder ...
+        h.offer_crash_reports(root.clone());
+        h.frames(2);
+        // ... THEN the card says when OpenStation stopped (the stop, not
+        // the task's panic) and offers its three buttons.
+        assert!(h.crash_card_open(), "{what}");
+        let said = openstation_app::i18n::fill(tw(W::CrashCardText), &["2026-12-23 04:26:40"]);
+        let texts = h.texts();
+        assert!(texts.contains(&said), "{what}: {texts:#?}");
+        assert!(!texts.iter().any(|t| t.contains("times since")), "{what}");
+        for button in [tw(W::MenuSaveDiagnostics), tw(W::CrashCardShow)] {
+            assert!(texts.iter().any(|t| t == button), "{what}: {button}");
+        }
+        // Show the report: crash.show, its text in a window.
+        assert!(h.click_text(tw(W::CrashCardShow)), "{what}");
+        assert!(
+            h.console_commands()
+                .iter()
+                .any(|c| c == "crash.show name=crash-1798000000-21.txt"),
+            "{what}: {:?}",
+            h.console_commands()
+        );
+        let texts = h.texts();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("message: the window stopped on purpose")),
+            "{what}: {texts:#?}"
+        );
+        // Another OpenStation stops while the card is up: its stop was not
+        // offered, so OK must leave it for the next start.
+        let later = PanicFacts {
+            message: "another window stopped",
+            ..stop
+        };
+        crash::write_report(&crashes, &later, &info, 1_798_000_200, 22).unwrap();
+        // OK: the offered stop is seen; the card goes; the report window
+        // stays until closed.
+        assert!(h.click_text(tw(W::CrashCardOk)), "{what}");
+        assert!(!h.crash_card_open(), "{what}");
+        let pending = crash::pending_stops(&crashes);
+        assert_eq!(pending.len(), 1, "{what}: {pending:?}");
+        assert_eq!(pending[0].file, "crash-1798000200-22.txt", "{what}");
+        // The next start offers that one; its OK leaves none.
+        h.offer_crash_reports(root.clone());
+        assert!(h.crash_card_open(), "{what}");
+        h.frames(2);
+        assert!(h.click_text(tw(W::CrashCardOk)), "{what}");
+        assert!(crash::pending_stops(&crashes).is_empty(), "{what}");
+        assert!(h.click_text(tw(W::CrashReportClose)), "{what}");
+        assert!(
+            !h.texts()
+                .iter()
+                .any(|t| t.contains("message: the window stopped on purpose")),
+            "{what}"
+        );
+        h.offer_crash_reports(root.clone());
+        assert!(!h.crash_card_open(), "{what}");
+        // Every report stays listed.
+        assert_eq!(h.run("crash.list").unwrap().rows.len(), 3, "{what}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
