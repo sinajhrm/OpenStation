@@ -212,7 +212,11 @@ pub(super) fn overview(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiEr
                 p.name,
                 p.rows.len(),
                 crate::program_ops::format_length(crate::program_ops::station_path_length_mm(s, i)),
-                if p.in_main { ", called from main" } else { "" },
+                if s.program.in_main(i) {
+                    ", called from main"
+                } else {
+                    ""
+                },
                 if wobjs.is_empty() {
                     String::new()
                 } else {
@@ -490,7 +494,7 @@ pub(super) fn describe(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiEr
             path.name,
             path.rows.len(),
             crate::program_ops::format_length(crate::program_ops::station_path_length_mm(s, p)),
-            if path.in_main {
+            if s.program.in_main(p) {
                 ", called from main"
             } else {
                 ""

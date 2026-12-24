@@ -411,7 +411,12 @@ impl AppState {
     pub fn copy_paths(&self, indices: &[usize]) -> Result<Clip, String> {
         let paths: Vec<ProgramPath> = indices
             .iter()
-            .filter_map(|i| self.program.paths.get(*i).cloned())
+            .filter_map(|i| {
+                let mut copy = self.program.paths.get(*i).cloned()?;
+                // The copy says whether main calls it, whatever main is.
+                copy.in_main = self.program.in_main(*i);
+                Some(copy)
+            })
             .collect();
         if paths.is_empty() || paths.len() != indices.len() {
             return Err(tw(W::NothingToCopy).to_owned());
@@ -791,6 +796,11 @@ impl AppState {
                 .collect();
             new.set_steps(steps);
             self.program.paths.insert(insert_at, new);
+            // Called from main as the copied path was: a main as written
+            // gets the call (a module without a main stays without one).
+            if p.in_main && self.program.explicit_main().is_some() {
+                self.program.set_in_main(insert_at, true);
+            }
             indices.push(insert_at);
         }
         // A loop among copies cannot happen unless the originals looped;

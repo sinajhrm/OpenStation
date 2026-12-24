@@ -298,10 +298,16 @@ impl AppState {
             paths: ordered,
             confs: self.program.confs.clone(),
             // The speeds the code declares that its taken moves use.
-            speeds: std::mem::take(&mut taking.declared),
+            speeds: std::mem::take(&mut taking.declared)
+                .into_iter()
+                .map(|(name, tenths)| (name, program::SpeedDef::tcp(tenths)))
+                .collect(),
             // Which text runs is the user's choice; taking the code into
             // the station does not change it.
             runs: self.program.runs,
+            // The paths as taken: a generated main, the generator's order.
+            main: program::MainDef::Generated,
+            doc: program::ModuleDoc::default(),
         };
         program
             .confs
@@ -680,12 +686,7 @@ impl Taking<'_> {
             .entry(mv.tool.to_ascii_lowercase())
             .or_insert_with(|| (mv.tool.clone(), 0))
             .1 += 1;
-        Ok(ProgramRow {
-            target: to,
-            kind,
-            speed,
-            zone,
-        })
+        Ok(ProgramRow::new(to, kind, &speed, &zone))
     }
 
     /// The speed written for a move: its own when predefined, else the
@@ -1067,7 +1068,10 @@ mod tests {
             row.speed, "vSlow",
             "a speed the code declares is kept, name and value"
         );
-        assert_eq!(state.program.speeds.get("vSlow"), Some(&2300));
+        assert_eq!(
+            state.program.speeds.get("vSlow"),
+            Some(&program::SpeedDef::tcp(2300))
+        );
         assert_eq!(row.zone, "z10", "12 mm is nearest z10 (10) — not z15");
         assert!(
             !report.notes.iter().any(|n| n.contains("vSlow")),

@@ -2981,12 +2981,12 @@ fn sc_m7_10_clipboard_calls_reach_check_and_exports() {
         .insert_steps(
             caller,
             Some(0),
-            vec![PathStep::Move(ProgramRow {
-                target: t20,
-                kind: MoveKind::Joint,
-                speed: "v1000".to_owned(),
-                zone: "z50".to_owned(),
-            })],
+            vec![PathStep::Move(ProgramRow::new(
+                t20,
+                MoveKind::Joint,
+                "v1000",
+                "z50",
+            ))],
             "drop",
         )
         .unwrap();
@@ -3023,18 +3023,8 @@ fn sc_m7_10_clipboard_calls_reach_check_and_exports() {
         .add_target("Behind_right", at(-170.0), None);
     let mut behind = ProgramPath::new("Behind");
     behind.rows = vec![
-        ProgramRow {
-            target: s,
-            kind: MoveKind::Joint,
-            speed: "v1000".to_owned(),
-            zone: "fine".to_owned(),
-        },
-        ProgramRow {
-            target: e,
-            kind: MoveKind::Linear,
-            speed: "v200".to_owned(),
-            zone: "fine".to_owned(),
-        },
+        ProgramRow::new(s, MoveKind::Joint, "v1000", "fine"),
+        ProgramRow::new(e, MoveKind::Linear, "v200", "fine"),
     ];
     app.state.program.paths.push(behind);
     let i = app.state.program.paths.len() - 1;

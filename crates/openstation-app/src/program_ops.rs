@@ -29,11 +29,13 @@ use std::collections::HashSet;
 /// Top-level partition of a station program's paths for the hierarchical tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StationCallRoots {
-    /// Paths called directly from `main` (`in_main == true`), in program order.
+    /// Paths called directly from `main` ([`Program::main_calls`]): in
+    /// program order for a generated `main`, in the order of its calls for
+    /// a `main` as written.
     pub main_paths: Vec<usize>,
-    /// Standalone paths (`in_main == false`) that are not called by any path
-    /// reachable from `main` (and not called by another standalone path unless
-    /// cyclic).
+    /// Standalone paths (`main` does not call them) that are not called by
+    /// any path reachable from `main` (and not called by another standalone
+    /// path unless cyclic).
     pub other_paths: Vec<usize>,
 }
 
@@ -42,13 +44,7 @@ pub struct StationCallRoots {
 /// than duplicated at the top level.
 #[must_use]
 pub fn station_call_roots(program: &Program) -> StationCallRoots {
-    let main_paths: Vec<usize> = program
-        .paths
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.in_main)
-        .map(|(i, _)| i)
-        .collect();
+    let main_paths: Vec<usize> = program.main_calls();
     // Mark every path reachable from `main` (including nested PathCalls).
     let mut reached = HashSet::new();
     let mut stack: Vec<usize> = main_paths.clone();
@@ -532,12 +528,7 @@ impl AppState {
                 MoveKind::Linear
             };
             let (speed, zone) = default_motion(kind);
-            path.rows.push(ProgramRow {
-                target: id,
-                kind,
-                speed: speed.to_owned(),
-                zone: zone.to_owned(),
-            });
+            path.rows.push(ProgramRow::new(id, kind, speed, zone));
         }
         self.program.paths.push(path);
         let idx = self.program.paths.len() - 1;
@@ -615,26 +606,17 @@ mod tests {
         let mut prog = Program::default();
         let mut p1 = ProgramPath::new("Path_10");
         p1.in_main = true;
-        p1.calls.push(PathCall {
-            at: 0,
-            path: "Sub_A".to_owned(),
-        });
+        p1.calls.push(PathCall::new(0, "Sub_A"));
         let mut sub_a = ProgramPath::new("Sub_A");
         sub_a.in_main = false;
         let mut orphan = ProgramPath::new("Standalone");
         orphan.in_main = false;
         let mut cyc1 = ProgramPath::new("Cyc1");
         cyc1.in_main = false;
-        cyc1.calls.push(PathCall {
-            at: 0,
-            path: "Cyc2".to_owned(),
-        });
+        cyc1.calls.push(PathCall::new(0, "Cyc2"));
         let mut cyc2 = ProgramPath::new("Cyc2");
         cyc2.in_main = false;
-        cyc2.calls.push(PathCall {
-            at: 0,
-            path: "Cyc1".to_owned(),
-        });
+        cyc2.calls.push(PathCall::new(0, "Cyc1"));
         prog.paths = vec![p1, sub_a, orphan, cyc1, cyc2];
 
         let roots = station_call_roots(&prog);

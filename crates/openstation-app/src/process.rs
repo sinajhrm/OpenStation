@@ -935,7 +935,7 @@ impl AppState {
             });
         }
         if let Some(tenths) = declare {
-            self.program.speeds.insert(speed.clone(), tenths);
+            self.program.speeds.insert(speed.clone(), tenths.into());
         }
         let created = self.create_multi_edge_path(&segments, name, frame)?;
         // The section of every move, for the tag.
@@ -1024,7 +1024,7 @@ impl AppState {
             }
         }
         for (name, tenths) in declare {
-            self.program.speeds.insert(name, tenths);
+            self.program.speeds.insert(name, tenths.into());
         }
         self.record_program(before, fill(tw(W::JournalReapply), &[&t.name]));
         changed

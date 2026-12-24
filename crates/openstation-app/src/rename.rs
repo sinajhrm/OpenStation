@@ -966,11 +966,20 @@ impl AppState {
                     p.name.clone_from(&r.new);
                 }
             }
-            for p in &mut self.program.paths {
+            // The calls follow (those of a main as written too), and the
+            // paths' places in the module's layout.
+            for p in self.program.routines_mut() {
                 for c in &mut p.calls {
                     if let Some(new) = path_map.get(&c.path.to_ascii_lowercase()) {
                         c.path.clone_from(new);
                     }
+                }
+            }
+            for item in &mut self.program.doc.layout {
+                if let crate::program::LayoutItem::Path(name) = item
+                    && let Some(new) = path_map.get(&name.to_ascii_lowercase())
+                {
+                    name.clone_from(new);
                 }
             }
         }

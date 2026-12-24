@@ -13,7 +13,10 @@
 //! save with a clear message.
 
 use crate::jsonio::{self, Json};
-use crate::program::{MoveKind, ProgramPath, ProgramRow};
+use crate::program::{
+    DeclKey, Handler, LayoutItem, MainDef, MoveExtra, MoveKind, PathCall, PathInstruction,
+    PathKind, Program, ProgramPath, ProgramRow, Remembered, SpeedDef,
+};
 use crate::robot;
 use crate::state::AppState;
 use glam::{DQuat, DVec3, Vec3};
@@ -21,7 +24,7 @@ use kine::collide::BodyKey;
 use station_model::mesh::{CircleFeature, Mesh};
 use station_model::robots::{self, RobotDescription};
 use station_model::scene::{DisplayMode, ObjectId, ObjectKind, Pose, Rgba, TargetId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -66,10 +69,26 @@ pub const FORMAT: &str = "ostation";
 /// file instead of running the paths; other stations keep their version
 /// and their bytes (docs/decisions.md, package M4-d1a).
 ///
+/// Version 8 ([`V_LOSSLESS`]): the program holds a whole module
+/// ([`crate::program::Program::uses_lossless_fields`]; docs/decisions.md,
+/// package M5-a2a). A move may name its tool (`tool`), carry optional
+/// arguments (`extras[]`: `after`, `after_wobj`, `text`), write `wobj0`
+/// (`wobj0`) and end in a comment (`comment`); a call may stand after
+/// instructions at its place (`calls[].after`); a path may be a trap
+/// (`kind`: `"trap"`), `local`, and have routine data (`locals[]`) and
+/// `error` (`errors[]`, `steps[]`), `backward[]` and `undo[]` sections; a
+/// speed may keep its other three values (`program.speed_rest`); `main`
+/// may be written out (`program.main`: a path) or absent (`"absent"`); and
+/// the module keeps its attributes, the order of its declarations, the
+/// declarations as the code wrote them and its closing comments
+/// (`program.doc`: `attributes[]`, `layout[]`, `remembered[]`, `tail`).
+/// Written only for a program that holds one of these; other stations
+/// keep their version and their bytes.
+///
 /// A file is written with the lowest version that holds its content; a
 /// later format change adds its own condition above the others in
 /// `save_text` (highest version first).
-pub const VERSION: f64 = V_RUNS_FROM_CODE;
+pub const VERSION: f64 = V_LOSSLESS;
 /// The version that added path calls, instructions, process tags, given
 /// configurations and the program's own speeds.
 const V4: f64 = 4.0;
@@ -79,8 +98,11 @@ pub const V_ROBOT_MODEL: f64 = 5.0;
 pub const V_COLLISION: f64 = 6.0;
 /// The version that added stations that run their code as written.
 pub const V_RUNS_FROM_CODE: f64 = 7.0;
+/// The version that added programs that hold a whole module: what rows
+/// cannot express, carried as written.
+pub const V_LOSSLESS: f64 = 8.0;
 /// Every version this build reads.
-const READABLE_VERSIONS: [f64; 7] = [
+const READABLE_VERSIONS: [f64; 8] = [
     1.0,
     2.0,
     3.0,
@@ -88,6 +110,7 @@ const READABLE_VERSIONS: [f64; 7] = [
     V_ROBOT_MODEL,
     V_COLLISION,
     V_RUNS_FROM_CODE,
+    V_LOSSLESS,
 ];
 /// The model string station files have always written for the
 /// IRB 4600-40/2.55 (one of its aliases in the catalog); still written for
@@ -342,101 +365,11 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
         }
         None => Json::Null,
     };
-    #[allow(clippy::cast_precision_loss)]
-    let row_json = |row: &ProgramRow| {
-        let kind = match row.kind {
-            MoveKind::Joint => "movej",
-            MoveKind::Linear => "movel",
-            MoveKind::Circular { .. } => "movec",
-        };
-        let mut fields = vec![
-            ("target".to_owned(), Json::Num(row.target.0 as f64)),
-            ("kind".to_owned(), Json::Str(kind.to_owned())),
-        ];
-        if let MoveKind::Circular { via } = row.kind {
-            fields.push(("via".to_owned(), Json::Num(via.0 as f64)));
-        }
-        fields.push(("speed".to_owned(), Json::Str(row.speed.clone())));
-        fields.push(("zone".to_owned(), Json::Str(row.zone.clone())));
-        Json::Obj(fields)
-    };
-    #[allow(clippy::cast_precision_loss)]
-    let paths: Vec<Json> = state
-        .program
-        .paths
-        .iter()
-        .map(|p| {
-            let mut fields = vec![
-                ("name".to_owned(), Json::Str(p.name.clone())),
-                ("main".to_owned(), Json::Bool(p.in_main)),
-                (
-                    "rows".to_owned(),
-                    Json::Arr(p.rows.iter().map(row_json).collect()),
-                ),
-            ];
-            // Written only when there are calls, so other stations keep
-            // their exact bytes (and their version).
-            if !p.calls.is_empty() {
-                fields.push((
-                    "calls".to_owned(),
-                    Json::Arr(
-                        p.calls
-                            .iter()
-                            .map(|c| {
-                                Json::Obj(vec![
-                                    ("at".to_owned(), Json::Num(c.at.min(p.rows.len()) as f64)),
-                                    ("path".to_owned(), Json::Str(c.path.clone())),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ));
-            }
-            if !p.instructions.is_empty() {
-                fields.push((
-                    "instructions".to_owned(),
-                    Json::Arr(
-                        p.instructions
-                            .iter()
-                            .map(|ins| {
-                                Json::Obj(vec![
-                                    ("at".to_owned(), Json::Num(ins.at.min(p.rows.len()) as f64)),
-                                    ("text".to_owned(), Json::Str(ins.text.clone())),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ));
-            }
-            // The process template that made it, and each move's section.
-            if let Some(tag) = &p.process {
-                fields.push((
-                    "process".to_owned(),
-                    Json::Obj(vec![
-                        ("template".to_owned(), Json::Str(tag.template.clone())),
-                        (
-                            "thickness_mm".to_owned(),
-                            tag.thickness_tenths
-                                .map_or(Json::Null, |t| Json::Num(f64::from(t) / 10.0)),
-                        ),
-                        (
-                            "roles".to_owned(),
-                            Json::Arr(
-                                tag.roles
-                                    .iter()
-                                    .map(|r| Json::Str(crate::program::role_id(*r).to_owned()))
-                                    .collect(),
-                            ),
-                        ),
-                    ]),
-                ));
-            }
-            Json::Obj(fields)
-        })
-        .collect();
+    let paths: Vec<Json> = state.program.paths.iter().map(path_json).collect();
     // The lowest version that holds the content, so an older build refuses
-    // the file instead of dropping something without a word: a robot other
-    // than the IRB 4600-40/2.55 needs version 5; calls, instructions, given
+    // the file instead of dropping something without a word: a program
+    // that holds a whole module needs version 8; a robot other than the
+    // IRB 4600-40/2.55 needs version 5; calls, instructions, given
     // configurations and the program's own speeds need version 4.
     let other_robot = state
         .robot
@@ -451,7 +384,13 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
         || !state.program.speeds.is_empty();
     let collision = collision_json(state);
     let runs_code = state.program.runs == crate::program::RunsFrom::Code;
-    let version = if runs_code {
+    // What is written of the module's doc decides with the rest of the
+    // program (a doc of nothing but things that are gone writes nothing).
+    let module_doc = doc_json(state);
+    let lossless = module_doc.is_some() || state.program.uses_lossless_fields_beyond_doc();
+    let version = if lossless {
+        V_LOSSLESS
+    } else if runs_code {
         V_RUNS_FROM_CODE
     } else if collision.is_some() {
         V_COLLISION
@@ -501,7 +440,7 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
                     .program
                     .speeds
                     .iter()
-                    .map(|(n, t)| (n.clone(), Json::Num(f64::from(*t) / 10.0)))
+                    .map(|(n, s)| (n.clone(), Json::Num(f64::from(s.tcp_tenths) / 10.0)))
                     .collect(),
             ),
         ));
@@ -513,6 +452,9 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
             Json::Str(crate::program::RunsFrom::Code.word().to_owned()),
         ));
     }
+    // What a program that holds a whole module adds (version 8), each
+    // written only when it is there.
+    lossless_program_fields(state, module_doc, &mut program_fields);
     let global_mode = match station.global_mode {
         Some(m) => Json::Str(mode_name(m).to_owned()),
         None => Json::Null,
@@ -596,6 +538,280 @@ pub fn save_text(state: &AppState) -> Result<String, ArchiveError> {
     }
     let doc = Json::Obj(fields);
     jsonio::write(&doc).map_err(|e| ArchiveError::Json(e.to_string()))
+}
+
+/// A list of texts.
+fn strings_json(list: &[String]) -> Json {
+    Json::Arr(list.iter().map(|s| Json::Str(s.clone())).collect())
+}
+
+/// One move of a path. What a move carried from code adds (version 8) is
+/// written only when it is there, so other moves keep their exact bytes.
+#[allow(clippy::cast_precision_loss)]
+fn row_json(row: &ProgramRow) -> Json {
+    let kind = match row.kind {
+        MoveKind::Joint => "movej",
+        MoveKind::Linear => "movel",
+        MoveKind::Circular { .. } => "movec",
+    };
+    let mut fields = vec![
+        ("target".to_owned(), Json::Num(row.target.0 as f64)),
+        ("kind".to_owned(), Json::Str(kind.to_owned())),
+    ];
+    if let MoveKind::Circular { via } = row.kind {
+        fields.push(("via".to_owned(), Json::Num(via.0 as f64)));
+    }
+    fields.push(("speed".to_owned(), Json::Str(row.speed.clone())));
+    fields.push(("zone".to_owned(), Json::Str(row.zone.clone())));
+    if let Some(tool) = &row.tool {
+        fields.push(("tool".to_owned(), Json::Str(tool.clone())));
+    }
+    if !row.extras.is_empty() {
+        let extras = row
+            .extras
+            .iter()
+            .map(|e| {
+                let mut extra = vec![("after".to_owned(), Json::Num(f64::from(e.after)))];
+                if e.after_wobj {
+                    extra.push(("after_wobj".to_owned(), Json::Bool(true)));
+                }
+                extra.push(("text".to_owned(), Json::Str(e.text.clone())));
+                Json::Obj(extra)
+            })
+            .collect();
+        fields.push(("extras".to_owned(), Json::Arr(extras)));
+    }
+    if row.wobj0 {
+        fields.push(("wobj0".to_owned(), Json::Bool(true)));
+    }
+    if let Some(comment) = &row.comment {
+        fields.push(("comment".to_owned(), Json::Str(comment.clone())));
+    }
+    Json::Obj(fields)
+}
+
+/// One path (or a `main` as written). Calls, instructions, the process tag
+/// and what a routine carried from code adds (version 8) are written only
+/// when they are there, so other paths keep their exact bytes (and their
+/// version).
+#[allow(clippy::cast_precision_loss)]
+fn path_json(p: &ProgramPath) -> Json {
+    let mut fields = vec![
+        ("name".to_owned(), Json::Str(p.name.clone())),
+        ("main".to_owned(), Json::Bool(p.in_main)),
+        (
+            "rows".to_owned(),
+            Json::Arr(p.rows.iter().map(row_json).collect()),
+        ),
+    ];
+    if !p.calls.is_empty() {
+        fields.push((
+            "calls".to_owned(),
+            Json::Arr(
+                p.calls
+                    .iter()
+                    .map(|c| {
+                        let mut call = vec![
+                            ("at".to_owned(), Json::Num(c.at.min(p.rows.len()) as f64)),
+                            ("path".to_owned(), Json::Str(c.path.clone())),
+                        ];
+                        if c.after > 0 {
+                            call.push(("after".to_owned(), Json::Num(c.after as f64)));
+                        }
+                        Json::Obj(call)
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    if !p.instructions.is_empty() {
+        fields.push((
+            "instructions".to_owned(),
+            Json::Arr(
+                p.instructions
+                    .iter()
+                    .map(|ins| {
+                        Json::Obj(vec![
+                            ("at".to_owned(), Json::Num(ins.at.min(p.rows.len()) as f64)),
+                            ("text".to_owned(), Json::Str(ins.text.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    // The process template that made it, and each move's section.
+    if let Some(tag) = &p.process {
+        fields.push((
+            "process".to_owned(),
+            Json::Obj(vec![
+                ("template".to_owned(), Json::Str(tag.template.clone())),
+                (
+                    "thickness_mm".to_owned(),
+                    tag.thickness_tenths
+                        .map_or(Json::Null, |t| Json::Num(f64::from(t) / 10.0)),
+                ),
+                (
+                    "roles".to_owned(),
+                    Json::Arr(
+                        tag.roles
+                            .iter()
+                            .map(|r| Json::Str(crate::program::role_id(*r).to_owned()))
+                            .collect(),
+                    ),
+                ),
+            ]),
+        ));
+    }
+    if p.kind == PathKind::Trap {
+        fields.push(("kind".to_owned(), Json::Str("trap".to_owned())));
+    }
+    if p.local {
+        fields.push(("local".to_owned(), Json::Bool(true)));
+    }
+    if !p.locals.is_empty() {
+        fields.push(("locals".to_owned(), strings_json(&p.locals)));
+    }
+    if let Some(handler) = &p.error {
+        fields.push((
+            "error".to_owned(),
+            Json::Obj(vec![
+                ("errors".to_owned(), strings_json(&handler.errors)),
+                ("steps".to_owned(), strings_json(&handler.steps)),
+            ]),
+        ));
+    }
+    if let Some(steps) = &p.backward {
+        fields.push(("backward".to_owned(), strings_json(steps)));
+    }
+    if let Some(steps) = &p.undo {
+        fields.push(("undo".to_owned(), strings_json(steps)));
+    }
+    Json::Obj(fields)
+}
+
+/// What a program that holds a whole module adds to `program` (version
+/// 8): the other three values of its speeds, a `main` as written or its
+/// absence, and the module's doc. Each only when it is there.
+fn lossless_program_fields(state: &AppState, doc: Option<Json>, fields: &mut Vec<(String, Json)>) {
+    let program = &state.program;
+    let rests: Vec<(String, Json)> = program
+        .speeds
+        .iter()
+        .filter_map(|(name, s)| Some((name.clone(), Json::Arr(s.rest?.map(Json::Num).to_vec()))))
+        .collect();
+    if !rests.is_empty() {
+        fields.push(("speed_rest".to_owned(), Json::Obj(rests)));
+    }
+    match &program.main {
+        MainDef::Generated => {}
+        MainDef::Explicit(main) => fields.push(("main".to_owned(), path_json(main))),
+        MainDef::Absent => fields.push(("main".to_owned(), Json::Str(MAIN_ABSENT.to_owned()))),
+    }
+    if let Some(doc) = doc {
+        fields.push(("doc".to_owned(), doc));
+    }
+}
+
+/// `program.main` of a module without a `main`.
+const MAIN_ABSENT: &str = "absent";
+
+/// What a layout item or a remembered declaration is of, as the file
+/// names it.
+#[allow(clippy::cast_precision_loss)]
+fn decl_key_fields(key: &DeclKey) -> Vec<(String, Json)> {
+    let item = |word: &str| ("item".to_owned(), Json::Str(word.to_owned()));
+    match key {
+        DeclKey::Tool => vec![item("tool")],
+        DeclKey::Speed(name) => vec![item("speed"), ("name".to_owned(), Json::Str(name.clone()))],
+        DeclKey::WorkObject(id) => {
+            vec![item("wobj"), ("object".to_owned(), Json::Num(id.0 as f64))]
+        }
+        DeclKey::Target(id) => {
+            vec![
+                item("target"),
+                ("target".to_owned(), Json::Num(id.0 as f64)),
+            ]
+        }
+    }
+}
+
+/// The module's doc (`program.doc`), `None` when there is nothing of it to
+/// write. A layout item or a remembered declaration of a work object or a
+/// target that is gone is left out (a load refuses an id the file does not
+/// hold).
+fn doc_json(state: &AppState) -> Option<Json> {
+    let doc = &state.program.doc;
+    if doc.is_empty() {
+        return None;
+    }
+    let station = &state.station;
+    let objects: HashSet<ObjectId> = station.objects().iter().map(|o| o.id).collect();
+    let targets: HashSet<TargetId> = station.targets().iter().map(|t| t.id).collect();
+    // Whether what a declaration is of is still there.
+    let there = |key: &DeclKey| match key {
+        DeclKey::Tool | DeclKey::Speed(_) => true,
+        DeclKey::WorkObject(id) => objects.contains(id),
+        DeclKey::Target(id) => targets.contains(id),
+    };
+    let mut fields = Vec::new();
+    if !doc.attributes.is_empty() {
+        fields.push(("attributes".to_owned(), strings_json(&doc.attributes)));
+    }
+    let item = |word: &str| ("item".to_owned(), Json::Str(word.to_owned()));
+    let layout: Vec<Json> = doc
+        .layout
+        .iter()
+        .filter_map(|entry| {
+            let key = match entry {
+                LayoutItem::Tool => DeclKey::Tool,
+                LayoutItem::Speed(name) => DeclKey::Speed(name.clone()),
+                LayoutItem::WorkObject(id) => DeclKey::WorkObject(*id),
+                LayoutItem::Target(id) => DeclKey::Target(*id),
+                LayoutItem::Main => return Some(Json::Obj(vec![item("main")])),
+                LayoutItem::Path(name) => {
+                    return Some(Json::Obj(vec![
+                        item("path"),
+                        ("name".to_owned(), Json::Str(name.clone())),
+                    ]));
+                }
+                LayoutItem::Code(text) => {
+                    return Some(Json::Obj(vec![
+                        item("code"),
+                        ("text".to_owned(), Json::Str(text.clone())),
+                    ]));
+                }
+            };
+            there(&key).then(|| Json::Obj(decl_key_fields(&key)))
+        })
+        .collect();
+    if !layout.is_empty() {
+        fields.push(("layout".to_owned(), Json::Arr(layout)));
+    }
+    let remembered: Vec<Json> = doc
+        .remembered
+        .iter()
+        .filter(|(key, _)| there(key))
+        .map(|(key, r)| {
+            let mut entry = decl_key_fields(key);
+            entry.push(("text".to_owned(), Json::Str(r.text.clone())));
+            entry.push(("fingerprint".to_owned(), Json::Str(r.fingerprint.clone())));
+            if !r.lead.is_empty() {
+                entry.push(("lead".to_owned(), Json::Str(r.lead.clone())));
+            }
+            if let Some(extax) = &r.extax {
+                entry.push(("extax".to_owned(), Json::Str(extax.clone())));
+            }
+            Json::Obj(entry)
+        })
+        .collect();
+    if !remembered.is_empty() {
+        fields.push(("remembered".to_owned(), Json::Arr(remembered)));
+    }
+    if !doc.tail.is_empty() {
+        fields.push(("tail".to_owned(), Json::Str(doc.tail.clone())));
+    }
+    (!fields.is_empty()).then_some(Json::Obj(fields))
 }
 
 /// Save to a file.
@@ -961,87 +1177,11 @@ fn load_rest(
             state.program.module_name = name.to_owned();
         }
         if let Some(paths) = p.get("paths").and_then(Json::arr) {
+            // Instruction text: carried with LF line ends from version 8
+            // on; an older file's stays as the file has it.
+            let carry = version >= V_LOSSLESS;
             for (i, path) in paths.iter().enumerate() {
-                let ctx = format!("program.paths[{i}]");
-                let name = path
-                    .get("name")
-                    .and_then(Json::str)
-                    .ok_or_else(|| schema(format!("{ctx}.name is missing")))?;
-                let mut out = ProgramPath::new(name);
-                out.in_main = path.get("main").and_then(Json::boolean).unwrap_or(true);
-                out.rows = read_rows(
-                    path.get("rows").and_then(Json::arr).unwrap_or(&[]),
-                    &format!("{ctx}.rows"),
-                    &target_map,
-                )?;
-                for (k, call) in path
-                    .get("calls")
-                    .and_then(Json::arr)
-                    .unwrap_or(&[])
-                    .iter()
-                    .enumerate()
-                {
-                    let cctx = format!("{ctx}.calls[{k}]");
-                    let at = read_u64(call.get("at"), &format!("{cctx}.at"))?;
-                    let callee = call
-                        .get("path")
-                        .and_then(Json::str)
-                        .ok_or_else(|| schema(format!("{cctx}.path is missing")))?;
-                    out.calls.push(crate::program::PathCall {
-                        at: usize::try_from(at)
-                            .unwrap_or(usize::MAX)
-                            .min(out.rows.len()),
-                        path: callee.to_owned(),
-                    });
-                }
-                for (k, ins) in path
-                    .get("instructions")
-                    .and_then(Json::arr)
-                    .unwrap_or(&[])
-                    .iter()
-                    .enumerate()
-                {
-                    let ictx = format!("{ctx}.instructions[{k}]");
-                    let at = read_u64(ins.get("at"), &format!("{ictx}.at"))?;
-                    let text = ins
-                        .get("text")
-                        .and_then(Json::str)
-                        .ok_or_else(|| schema(format!("{ictx}.text is missing")))?;
-                    out.instructions.push(crate::program::PathInstruction {
-                        at: usize::try_from(at)
-                            .unwrap_or(usize::MAX)
-                            .min(out.rows.len()),
-                        text: text.to_owned(),
-                    });
-                }
-                if let Some(tag) = path.get("process") {
-                    let roles: Option<Vec<_>> = tag
-                        .get("roles")
-                        .and_then(Json::arr)
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|r| r.str().and_then(crate::program::role_from_id))
-                        .collect();
-                    if let (Some(template), Some(roles)) =
-                        (tag.get("template").and_then(Json::str), roles)
-                    {
-                        #[allow(
-                            clippy::cast_possible_truncation,
-                            clippy::cast_sign_loss,
-                            reason = "checked positive and in range"
-                        )]
-                        let thickness_tenths = tag
-                            .get("thickness_mm")
-                            .and_then(Json::num)
-                            .filter(|v| v.is_finite() && *v > 0.0 && *v < 1e8)
-                            .map(|v| (v * 10.0).round() as u32);
-                        out.process = Some(crate::program::ProcessTag {
-                            template: template.to_owned(),
-                            roles,
-                            thickness_tenths,
-                        });
-                    }
-                }
+                let out = read_path(path, &format!("program.paths[{i}]"), &target_map, carry)?;
                 state.program.paths.push(out);
             }
         } else if let Some(rows) = p.get("rows").and_then(Json::arr) {
@@ -1069,9 +1209,16 @@ fn load_rest(
                     reason = "checked positive and below 1e6"
                 )]
                 let tenths = (mm_s * 10.0).round() as u32;
-                state.program.speeds.insert(name.clone(), tenths.max(1));
+                state
+                    .program
+                    .speeds
+                    .insert(name.clone(), SpeedDef::tcp(tenths.max(1)));
             }
         }
+        // A program that holds a whole module (version 8); absent in every
+        // other file, which loads as it always did: a generated main, the
+        // generator's own order, plain paths and moves.
+        read_lossless_program(p, &mut state.program, &target_map, &object_map)?;
         for (i, c) in p
             .get("confs")
             .and_then(Json::arr)
@@ -1617,22 +1764,348 @@ fn read_rows(
                 None => return Err(schema(format!("{ctx}.kind is missing"))),
             },
         };
-        rows.push(ProgramRow {
+        let mut out = ProgramRow::new(
             target,
             kind,
-            speed: row
-                .get("speed")
+            row.get("speed")
                 .and_then(Json::str)
-                .ok_or_else(|| schema(format!("{ctx}.speed is missing")))?
-                .to_owned(),
-            zone: row
-                .get("zone")
+                .ok_or_else(|| schema(format!("{ctx}.speed is missing")))?,
+            row.get("zone")
                 .and_then(Json::str)
-                .ok_or_else(|| schema(format!("{ctx}.zone is missing")))?
-                .to_owned(),
-        });
+                .ok_or_else(|| schema(format!("{ctx}.zone is missing")))?,
+        );
+        // What a move carried from code adds (version 8); a move without it
+        // costs four lookups and nothing else.
+        if let Some(tool) = row.get("tool") {
+            out.tool = read_text(Some(tool), &format!("{ctx}.tool"))?;
+        }
+        for (k, extra) in row
+            .get("extras")
+            .and_then(Json::arr)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let ectx = format!("{ctx}.extras[{k}]");
+            let after = read_u64(extra.get("after"), &format!("{ectx}.after"))?;
+            let text = read_text(extra.get("text"), &format!("{ectx}.text"))?
+                .ok_or_else(|| schema(format!("{ectx}.text is missing")))?;
+            out.extras.push(MoveExtra {
+                // A move has five required arguments at most.
+                after: u8::try_from(after.min(5)).unwrap_or(5),
+                after_wobj: extra
+                    .get("after_wobj")
+                    .and_then(Json::boolean)
+                    .unwrap_or(false),
+                text,
+            });
+        }
+        out.wobj0 = row.get("wobj0").and_then(Json::boolean).unwrap_or(false);
+        if let Some(comment) = row.get("comment") {
+            out.comment = read_text(Some(comment), &format!("{ctx}.comment"))?;
+        }
+        rows.push(out);
     }
     Ok(rows)
+}
+
+/// An optional text of the file that the program carries: with LF line
+/// ends ([`crate::program::carried`]). Absent or `null`: `None`.
+fn read_text(v: Option<&Json>, ctx: &str) -> Result<Option<String>, ArchiveError> {
+    match v {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(s)) => Ok(Some(crate::program::carried(s))),
+        Some(_) => Err(schema(format!("{ctx} is not a text"))),
+    }
+}
+
+/// A list of carried texts; absent: `None`.
+fn read_texts(v: Option<&Json>, ctx: &str) -> Result<Option<Vec<String>>, ArchiveError> {
+    match v {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Arr(list)) => list
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                read_text(Some(item), &format!("{ctx}[{i}]"))?
+                    .ok_or_else(|| schema(format!("{ctx}[{i}] is not a text")))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(schema(format!("{ctx} is not a list of texts"))),
+    }
+}
+
+/// One path of the file (or its `main` as written). With `carry` its
+/// instruction text is kept with LF line ends, as every text that came
+/// with version 8 is ([`read_text`]); without, as the file has it: a file
+/// older than version 8 keeps its bytes when it is saved again.
+fn read_path(
+    path: &Json,
+    ctx: &str,
+    target_map: &HashMap<u64, TargetId>,
+    carry: bool,
+) -> Result<ProgramPath, ArchiveError> {
+    let name = path
+        .get("name")
+        .and_then(Json::str)
+        .ok_or_else(|| schema(format!("{ctx}.name is missing")))?;
+    let mut out = ProgramPath::new(name);
+    out.in_main = path.get("main").and_then(Json::boolean).unwrap_or(true);
+    out.rows = read_rows(
+        path.get("rows").and_then(Json::arr).unwrap_or(&[]),
+        &format!("{ctx}.rows"),
+        target_map,
+    )?;
+    let place = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
+    for (k, call) in path
+        .get("calls")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let cctx = format!("{ctx}.calls[{k}]");
+        let at = read_u64(call.get("at"), &format!("{cctx}.at"))?;
+        let callee = call
+            .get("path")
+            .and_then(Json::str)
+            .ok_or_else(|| schema(format!("{cctx}.path is missing")))?;
+        // How many instructions at its place stand before it (version 8);
+        // absent: none, as always.
+        let after = match call.get("after") {
+            None | Some(Json::Null) => 0,
+            Some(v) => place(read_u64(Some(v), &format!("{cctx}.after"))?),
+        };
+        out.calls.push(PathCall {
+            at: place(at).min(out.rows.len()),
+            path: callee.to_owned(),
+            after,
+        });
+    }
+    for (k, ins) in path
+        .get("instructions")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let ictx = format!("{ctx}.instructions[{k}]");
+        let at = read_u64(ins.get("at"), &format!("{ictx}.at"))?;
+        let text = ins
+            .get("text")
+            .and_then(Json::str)
+            .ok_or_else(|| schema(format!("{ictx}.text is missing")))?;
+        out.instructions.push(PathInstruction {
+            at: place(at).min(out.rows.len()),
+            text: if carry {
+                crate::program::carried(text)
+            } else {
+                text.to_owned()
+            },
+        });
+    }
+    if let Some(tag) = path.get("process") {
+        let roles: Option<Vec<_>> = tag
+            .get("roles")
+            .and_then(Json::arr)
+            .unwrap_or(&[])
+            .iter()
+            .map(|r| r.str().and_then(crate::program::role_from_id))
+            .collect();
+        if let (Some(template), Some(roles)) = (tag.get("template").and_then(Json::str), roles) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "checked positive and in range"
+            )]
+            let thickness_tenths = tag
+                .get("thickness_mm")
+                .and_then(Json::num)
+                .filter(|v| v.is_finite() && *v > 0.0 && *v < 1e8)
+                .map(|v| (v * 10.0).round() as u32);
+            out.process = Some(crate::program::ProcessTag {
+                template: template.to_owned(),
+                roles,
+                thickness_tenths,
+            });
+        }
+    }
+    // What a routine carried from code adds (version 8).
+    out.kind = match path.get("kind") {
+        None | Some(Json::Null) => PathKind::Proc,
+        Some(kind) => match kind.str() {
+            Some("proc") => PathKind::Proc,
+            Some("trap") => PathKind::Trap,
+            other => {
+                return Err(schema(format!(
+                    "{ctx}.kind is {}: it is \"proc\" or \"trap\"",
+                    other.map_or_else(|| "not a word".to_owned(), jsonio::shown)
+                )));
+            }
+        },
+    };
+    out.local = path.get("local").and_then(Json::boolean).unwrap_or(false);
+    out.locals = read_texts(path.get("locals"), &format!("{ctx}.locals"))?.unwrap_or_default();
+    if let Some(handler) = path.get("error").filter(|h| !h.is_null()) {
+        out.error = Some(Handler {
+            errors: read_texts(handler.get("errors"), &format!("{ctx}.error.errors"))?
+                .unwrap_or_default(),
+            steps: read_texts(handler.get("steps"), &format!("{ctx}.error.steps"))?
+                .unwrap_or_default(),
+        });
+    }
+    out.backward = read_texts(path.get("backward"), &format!("{ctx}.backward"))?;
+    out.undo = read_texts(path.get("undo"), &format!("{ctx}.undo"))?;
+    Ok(out)
+}
+
+/// What a program that holds a whole module adds to `program` (version
+/// 8): the other three values of its speeds, `main`, and the module's doc
+/// with its ids as this load numbered them.
+fn read_lossless_program(
+    p: &Json,
+    program: &mut Program,
+    target_map: &HashMap<u64, TargetId>,
+    object_map: &HashMap<u64, ObjectId>,
+) -> Result<(), ArchiveError> {
+    if let Some(Json::Obj(rests)) = p.get("speed_rest") {
+        for (name, v) in rests {
+            let ctx = format!("program.speed_rest member {}", jsonio::shown(name));
+            let rest = v
+                .arr()
+                .map(|list| list.iter().filter_map(Json::num).collect::<Vec<f64>>())
+                .and_then(|n| <[f64; 3]>::try_from(n).ok())
+                .filter(|r| r.iter().all(|x| x.is_finite()))
+                .ok_or_else(|| schema(format!("{ctx} is not three numbers")))?;
+            let Some(speed) = program.speeds.get_mut(name) else {
+                return Err(schema(format!(
+                    "{ctx} names a speed program.speeds does not hold"
+                )));
+            };
+            speed.rest = Some(rest);
+        }
+    }
+    match p.get("main") {
+        None | Some(Json::Null) => {}
+        Some(Json::Str(word)) if word == MAIN_ABSENT => program.main = MainDef::Absent,
+        Some(main @ Json::Obj(_)) => {
+            // A `main` as written came with version 8: all its text is
+            // carried.
+            program.main =
+                MainDef::Explicit(Box::new(read_path(main, "program.main", target_map, true)?));
+        }
+        Some(_) => {
+            return Err(schema(
+                "program.main is neither a path nor \"absent\"".to_owned(),
+            ));
+        }
+    }
+    let Some(doc) = p.get("doc").filter(|d| !d.is_null()) else {
+        return Ok(());
+    };
+    program.doc.attributes =
+        read_texts(doc.get("attributes"), "program.doc.attributes")?.unwrap_or_default();
+    program.doc.tail = read_text(doc.get("tail"), "program.doc.tail")?.unwrap_or_default();
+    // What an entry is of: `None` for the items that are not declarations
+    // of something the station owns (main, a path, carried code).
+    let key = |entry: &Json, ctx: &str| -> Result<Option<DeclKey>, ArchiveError> {
+        let name = || {
+            entry
+                .get("name")
+                .and_then(Json::str)
+                .map(str::to_owned)
+                .ok_or_else(|| schema(format!("{ctx}.name is missing")))
+        };
+        match entry.get("item").and_then(Json::str) {
+            Some("tool") => Ok(Some(DeclKey::Tool)),
+            Some("speed") => Ok(Some(DeclKey::Speed(name()?))),
+            Some("wobj") => {
+                let id = read_u64(entry.get("object"), &format!("{ctx}.object"))?;
+                object_map
+                    .get(&id)
+                    .map(|o| Some(DeclKey::WorkObject(*o)))
+                    .ok_or_else(|| {
+                        schema(format!(
+                            "{ctx}.object references a missing work object ({id})"
+                        ))
+                    })
+            }
+            Some("target") => {
+                let id = read_u64(entry.get("target"), &format!("{ctx}.target"))?;
+                target_map
+                    .get(&id)
+                    .map(|t| Some(DeclKey::Target(*t)))
+                    .ok_or_else(|| {
+                        schema(format!("{ctx}.target references a missing target ({id})"))
+                    })
+            }
+            Some("main" | "path" | "code") => Ok(None),
+            Some(other) => Err(schema(format!(
+                "{ctx}.item is unknown ({})",
+                jsonio::shown(other)
+            ))),
+            None => Err(schema(format!("{ctx}.item is missing"))),
+        }
+    };
+    for (i, entry) in doc
+        .get("layout")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let ctx = format!("program.doc.layout[{i}]");
+        let item = match key(entry, &ctx)? {
+            Some(DeclKey::Tool) => LayoutItem::Tool,
+            Some(DeclKey::Speed(name)) => LayoutItem::Speed(name),
+            Some(DeclKey::WorkObject(id)) => LayoutItem::WorkObject(id),
+            Some(DeclKey::Target(id)) => LayoutItem::Target(id),
+            None => match entry.get("item").and_then(Json::str) {
+                Some("main") => LayoutItem::Main,
+                Some("path") => LayoutItem::Path(
+                    entry
+                        .get("name")
+                        .and_then(Json::str)
+                        .ok_or_else(|| schema(format!("{ctx}.name is missing")))?
+                        .to_owned(),
+                ),
+                _ => LayoutItem::Code(
+                    read_text(entry.get("text"), &format!("{ctx}.text"))?
+                        .ok_or_else(|| schema(format!("{ctx}.text is missing")))?,
+                ),
+            },
+        };
+        program.doc.layout.push(item);
+    }
+    for (i, entry) in doc
+        .get("remembered")
+        .and_then(Json::arr)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let ctx = format!("program.doc.remembered[{i}]");
+        let Some(key) = key(entry, &ctx)? else {
+            return Err(schema(format!(
+                "{ctx}.item is not a tool, a speed, a work object or a target"
+            )));
+        };
+        let text = |member: &str| {
+            read_text(entry.get(member), &format!("{ctx}.{member}"))?
+                .ok_or_else(|| schema(format!("{ctx}.{member} is missing")))
+        };
+        program.doc.remembered.insert(
+            key,
+            Remembered {
+                text: text("text")?,
+                fingerprint: text("fingerprint")?,
+                lead: read_text(entry.get("lead"), &format!("{ctx}.lead"))?.unwrap_or_default(),
+                extax: read_text(entry.get("extax"), &format!("{ctx}.extax"))?,
+            },
+        );
+    }
+    Ok(())
 }
 
 fn read_u64(v: Option<&Json>, ctx: &str) -> Result<u64, ArchiveError> {
@@ -2394,17 +2867,18 @@ mod tests {
     fn loader_accepts_every_listed_version() {
         // A literal list, not READABLE_VERSIONS: dropping an old version
         // from the constant must fail here.
-        for version in [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION, 7.0] {
+        for version in [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION, 7.0, 8.0] {
             let text = format!("{{\"format\":\"ostation\",\"version\":{version}}}");
             assert!(load_text(&text).is_ok(), "version {version}");
         }
         assert_eq!(
             READABLE_VERSIONS,
-            [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION, 7.0]
+            [1.0, 2.0, 3.0, V4, V_ROBOT_MODEL, V_COLLISION, 7.0, 8.0]
         );
         assert_eq!(V_RUNS_FROM_CODE, 7.0);
-        assert_eq!(VERSION, V_RUNS_FROM_CODE);
-        let newer = V_RUNS_FROM_CODE + 1.0;
+        assert_eq!(V_LOSSLESS, 8.0);
+        assert_eq!(VERSION, V_LOSSLESS);
+        let newer = V_LOSSLESS + 1.0;
         let text = format!("{{\"format\":\"ostation\",\"version\":{newer}}}");
         let Err(err) = load_text(&text) else {
             panic!("a newer version must be refused");
@@ -2893,5 +3367,651 @@ mod tests {
         deleted.station.remove_object(table).unwrap();
         let text = save_text(&deleted).unwrap();
         assert!(!text.contains("\"collision\""), "{text}");
+    }
+
+    // ---- A program that holds a whole module (version 8) -------------------
+
+    /// One member of a station file, as its bytes.
+    fn member(text: &str, name: &str) -> String {
+        let doc = jsonio::parse(text).unwrap();
+        let value = doc.get(name).unwrap_or_else(|| panic!("no member {name}"));
+        jsonio::write(value).unwrap()
+    }
+
+    /// The demo station with everything a station file held before version
+    /// 8 in its program: a call, an instruction, a process tag, a path main
+    /// does not call, a given configuration and a speed of its own.
+    fn v4_station() -> AppState {
+        use station_model::toolpath::Role;
+        let mut state = AppState::demo();
+        let t10 = state.target_by_name("Target_10").unwrap();
+        let i = state.add_path();
+        state.add_call(i, 0, None).unwrap();
+        state.program.paths[i].in_main = false;
+        let first = &mut state.program.paths[0];
+        first.instructions.push(PathInstruction {
+            at: 1,
+            text: "WaitTime 0.5;".to_owned(),
+        });
+        first.process = Some(program::ProcessTag {
+            template: "Plasma".to_owned(),
+            roles: vec![Role::Approach, Role::Process, Role::Depart],
+            thickness_tenths: Some(100),
+        });
+        state.program.confs.insert(
+            t10,
+            kine::ik::ConfData {
+                cf1: 0,
+                cf4: -1,
+                cf6: 0,
+                cfx: 1,
+            },
+        );
+        state
+            .program
+            .speeds
+            .insert("vOwn".to_owned(), SpeedDef::tcp(125));
+        state
+    }
+
+    /// Stations of every version a file had before version 8, each with the
+    /// version its content needs.
+    fn stations_before_v8() -> Vec<(AppState, f64)> {
+        let (v6, _) = demo_with_a_pair_off();
+        vec![
+            (AppState::demo(), 3.0),
+            (v4_station(), V4),
+            (station_with(&robots::IRB1200_7_07), V_ROBOT_MODEL),
+            (v6, V_COLLISION),
+            (code_station(), V_RUNS_FROM_CODE),
+        ]
+    }
+
+    /// A program is what it was before it could hold a whole module: a
+    /// generated main, no doc, plain paths, moves and calls, speeds without
+    /// their other values.
+    fn assert_defaults(p: &Program, what: &str) {
+        assert_eq!(p.main, MainDef::Generated, "{what}");
+        assert!(p.doc.is_empty(), "{what}");
+        assert_eq!(p.doc, program::ModuleDoc::default(), "{what}");
+        for path in &p.paths {
+            assert_eq!(path.kind, PathKind::Proc, "{what}");
+            assert!(!path.local && path.locals.is_empty(), "{what}");
+            assert!(
+                path.error.is_none() && path.backward.is_none() && path.undo.is_none(),
+                "{what}"
+            );
+            for row in &path.rows {
+                assert!(row.tool.is_none() && row.extras.is_empty(), "{what}");
+                assert!(!row.wobj0 && row.comment.is_none(), "{what}");
+            }
+            assert!(path.calls.iter().all(|c| c.after == 0), "{what}");
+        }
+        assert!(p.speeds.values().all(|s| s.rest.is_none()), "{what}");
+        assert!(!p.uses_lossless_fields(), "{what}");
+    }
+
+    #[test]
+    fn older_station_versions_load_with_defaults() {
+        // Files as older builds wrote them: versions 1 and 2 by hand (one
+        // row list; paths), 3 to 7 as this build still writes them.
+        let target = "\"targets\":[{\"id\":7,\"name\":\"T\",\"pose\":{\"t\":[1,2,3],\
+                      \"q\":[1,0,0,0]},\"frame\":null}]";
+        let v1 = format!(
+            "{{\"format\":\"ostation\",\"version\":1,{target},\"program\":{{\"module\":\"M\",\
+             \"rows\":[{{\"target\":7,\"linear\":true,\"speed\":\"v100\",\"zone\":\"fine\"}}]}}}}"
+        );
+        let v2 = format!(
+            "{{\"format\":\"ostation\",\"version\":2,{target},\"program\":{{\"module\":\"M\",\
+             \"paths\":[{{\"name\":\"Cut\",\"main\":false,\"rows\":[{{\"target\":7,\
+             \"kind\":\"movej\",\"speed\":\"v100\",\"zone\":\"z1\"}}]}}]}}}}"
+        );
+        let mut files: Vec<(String, f64)> = vec![(v1, 1.0), (v2, 2.0)];
+        for (state, version) in stations_before_v8() {
+            let text = save_text(&state).unwrap();
+            assert_eq!(version_of(&text), version);
+            files.push((text, version));
+        }
+        for (text, version) in &files {
+            let what = format!("version {version}");
+            let loaded = load_text(text).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_defaults(&loaded.program, &what);
+            // Saved again it is no version-8 file.
+            let again = save_text(&loaded).unwrap();
+            assert!(version_of(&again) < V_LOSSLESS, "{what}");
+            if *version >= 3.0 {
+                assert_eq!(&again, text, "{what}");
+            }
+        }
+        // What the old files held is all there.
+        let v1 = load_text(&files[0].0).unwrap();
+        assert_eq!(v1.program.paths.len(), 1);
+        assert_eq!(v1.program.paths[0].name, "Path_10");
+        assert!(v1.program.in_main(0));
+        assert_eq!(v1.program.paths[0].rows[0].kind, MoveKind::Linear);
+        let v2 = load_text(&files[1].0).unwrap();
+        assert_eq!(v2.program.paths[0].name, "Cut");
+        assert!(!v2.program.in_main(0));
+        let v4 = load_text(&files[3].0).unwrap();
+        assert_eq!(v4.program, v4_station().program);
+        assert_eq!(v4.program.speeds["vOwn"], SpeedDef::tcp(125));
+    }
+
+    #[test]
+    fn station_without_new_fields_saves_its_old_bytes() {
+        // The program of a station as files have always held it, member by
+        // member and byte for byte.
+        let state = v4_station();
+        let id = |name: &str| state.target_by_name(name).unwrap().0;
+        let (t10, t20, t30, t40) = (
+            id("Target_10"),
+            id("Target_20"),
+            id("Target_30"),
+            id("Target_40"),
+        );
+        let text = save_text(&state).unwrap();
+        assert_eq!(version_of(&text), V4);
+        assert_eq!(
+            member(&text, "program"),
+            format!(
+                "{{\"module\":\"MainModule\",\"paths\":[{{\"name\":\"Path_10\",\"main\":true,\
+                 \"rows\":[{{\"target\":{t10},\"kind\":\"movej\",\"speed\":\"v1000\",\"zone\":\"z50\"}},\
+                 {{\"target\":{t20},\"kind\":\"movel\",\"speed\":\"v500\",\"zone\":\"z10\"}},\
+                 {{\"target\":{t40},\"kind\":\"movec\",\"via\":{t30},\"speed\":\"v500\",\"zone\":\"fine\"}}],\
+                 \"instructions\":[{{\"at\":1,\"text\":\"WaitTime 0.5;\"}}],\
+                 \"process\":{{\"template\":\"Plasma\",\"thickness_mm\":10,\
+                 \"roles\":[\"approach\",\"process\",\"depart\"]}}}},\
+                 {{\"name\":\"Path_20\",\"main\":false,\"rows\":[],\
+                 \"calls\":[{{\"at\":0,\"path\":\"Path_10\"}}]}}],\
+                 \"confs\":[{{\"target\":{t10},\"conf\":[0,-1,0,1]}}],\
+                 \"speeds\":{{\"vOwn\":12.5}}}}"
+            )
+        );
+        // The committed north-star stations were written before version 8
+        // existed (one runs its code: version 7; one has no program yet:
+        // version 3). Built again, each has the version and the program,
+        // targets, code and robot it has in its file, byte for byte. (The
+        // whole files are compared by the north-star tests, which allow for
+        // the mesh rounding of other systems.)
+        let files = [
+            (
+                crate::samples::plasmacut_01().unwrap(),
+                include_str!("../../../e2e/northstar/plasmacut-01/station.ostation"),
+                V_RUNS_FROM_CODE,
+            ),
+            (
+                crate::samples::plasmacut_01_bare().unwrap(),
+                include_str!("../../../e2e/northstar/plasmacut-01/bare.ostation"),
+                3.0,
+            ),
+        ];
+        for (state, file, version) in &files {
+            let text = save_text(state).unwrap();
+            assert_eq!(version_of(file), *version);
+            for name in ["version", "program", "targets", "rapid", "robot"] {
+                assert_eq!(member(&text, name), member(file, name), "{name}");
+            }
+        }
+        // No station of an older version gains a member or a version: saved,
+        // loaded and saved again it has the same bytes, and nothing version
+        // 8 adds is in its program.
+        for (state, version) in stations_before_v8() {
+            let text = save_text(&state).unwrap();
+            assert_eq!(version_of(&text), version);
+            assert_eq!(save_text(&load_text(&text).unwrap()).unwrap(), text);
+            let program = member(&text, "program");
+            for added in [
+                "\"tool\"",
+                "\"extras\"",
+                "\"wobj0\"",
+                "\"comment\"",
+                "\"after\"",
+                "\"kind\":\"trap\"",
+                "\"local\"",
+                "\"locals\"",
+                "\"error\"",
+                "\"backward\"",
+                "\"undo\"",
+                "\"speed_rest\"",
+                "\"doc\"",
+            ] {
+                assert!(!program.contains(added), "{added} in {program}");
+            }
+            let doc = jsonio::parse(&text).unwrap();
+            assert!(
+                doc.get("program").and_then(|p| p.get("main")).is_none(),
+                "{program}"
+            );
+        }
+        // The check can fail: one new field, and the station is no longer
+        // one of an older version.
+        let mut state = v4_station();
+        state.program.paths[0].rows[0].wobj0 = true;
+        let changed = save_text(&state).unwrap();
+        assert_eq!(version_of(&changed), V_LOSSLESS);
+        assert_ne!(member(&changed, "program"), member(&text, "program"));
+    }
+
+    /// The demo station with a program that holds everything version 8
+    /// adds.
+    fn lossless_station() -> AppState {
+        let mut state = v4_station();
+        state
+            .set_robot_tool(Some(robot::ToolDef::default()))
+            .unwrap();
+        let t10 = state.target_by_name("Target_10").unwrap();
+        let t20 = state.target_by_name("Target_20").unwrap();
+        let wobj = state.object_by_name("wobj_plate").unwrap();
+        // The arc's two targets in no work object, where they are.
+        for name in ["Target_30", "Target_40"] {
+            let id = state.target_by_name(name).unwrap();
+            let world = state.station.target_world_pose(id).unwrap();
+            state.station.set_target_frame(id, None, world).unwrap();
+        }
+        state.program.speeds.insert(
+            "vCut".to_owned(),
+            SpeedDef {
+                tcp_tenths: 400,
+                rest: Some([300.0, 2500.5, 800.0]),
+            },
+        );
+        let path = &mut state.program.paths[0];
+        path.process = None;
+        path.rows[0].extras = vec![
+            MoveExtra {
+                after: 0,
+                after_wobj: false,
+                text: "\\Conc".to_owned(),
+            },
+            MoveExtra {
+                after: 4,
+                after_wobj: true,
+                text: "\\TLoad:=load0".to_owned(),
+            },
+        ];
+        path.rows[1].tool = Some("tGun".to_owned());
+        path.rows[1].speed = "vCut".to_owned();
+        path.rows[1].comment = Some("! across".to_owned());
+        path.rows[2].wobj0 = true;
+        path.local = true;
+        path.locals = vec!["VAR num nTries := 0;".to_owned()];
+        path.error = Some(Handler {
+            errors: vec!["ERR_WAIT_MAXTIME".to_owned()],
+            steps: vec![
+                "IF nTries < 2 THEN\n    nTries := nTries + 1;\n    RETRY;\nENDIF".to_owned(),
+                "RAISE;".to_owned(),
+            ],
+        });
+        path.backward = Some(Vec::new());
+        path.undo = Some(vec!["Reset doTorch;".to_owned()]);
+        // A call after the instruction at its place.
+        let mut steps = path.steps();
+        steps.insert(2, program::PathStep::Call("Path_20".to_owned()));
+        path.set_steps(steps);
+        state.program.paths[1].calls.clear();
+        let mut trap = ProgramPath::new("trSensor");
+        trap.kind = PathKind::Trap;
+        trap.instructions.push(PathInstruction {
+            at: 0,
+            text: "nSeen := nSeen + 1;".to_owned(),
+        });
+        state.program.paths.push(trap);
+        let mut main = ProgramPath::main();
+        main.set_steps(vec![
+            program::PathStep::Instr("CONNECT intSensor WITH trSensor;".to_owned()),
+            program::PathStep::Call("Path_10".to_owned()),
+            program::PathStep::Instr("IDelete intSensor;".to_owned()),
+        ]);
+        state.program.main = MainDef::Explicit(Box::new(main));
+        state.program.doc.attributes = vec!["NOSTEPIN".to_owned()];
+        state.program.doc.tail = "! the end".to_owned();
+        state.program.doc.layout = vec![
+            LayoutItem::Code("VAR intnum intSensor;".to_owned()),
+            LayoutItem::Code("! seen so far\nVAR num nSeen := 0;".to_owned()),
+            LayoutItem::Code(
+                "PERS tooldata tGun := [TRUE, [[0, 0, 200], [1, 0, 0, 0]], [2, [0, 0, 80], [1, 0, 0, 0], 0, 0, 0]];"
+                    .to_owned(),
+            ),
+            LayoutItem::Tool,
+            LayoutItem::Speed("vCut".to_owned()),
+            LayoutItem::WorkObject(wobj),
+            LayoutItem::Target(t20),
+            LayoutItem::Target(t10),
+            LayoutItem::Path("trSensor".to_owned()),
+            LayoutItem::Main,
+            LayoutItem::Path("Path_10".to_owned()),
+        ];
+        program::remember(
+            &state.station,
+            state.robot.as_ref(),
+            &mut state.program,
+            vec![
+                (
+                    DeclKey::Target(t20),
+                    "PERS robtarget Target_20:=[[250,150,0],[0,1,0,0],[0,0,0,0],[7,9E9,9E9,9E9,9E9,9E9]];"
+                        .to_owned(),
+                    "! the far corner".to_owned(),
+                ),
+                (
+                    DeclKey::Target(t10),
+                    "CONST robtarget Target_10:=[[50,50,0],[0,1,0,0],[0,-1,0,1],[9E9,9E9,9E9,9E9,9E9,9E9]];"
+                        .to_owned(),
+                    String::new(),
+                ),
+                (
+                    DeclKey::WorkObject(wobj),
+                    "PERS wobjdata wobj_plate:=[FALSE,TRUE,\"\",[[1450,-100,730],[1,0,0,0]],[[0,0,0],[1,0,0,0]]];"
+                        .to_owned(),
+                    String::new(),
+                ),
+                (
+                    DeclKey::Speed("vCut".to_owned()),
+                    "CONST speeddata vCut:=[40,300,2500.5,800];".to_owned(),
+                    String::new(),
+                ),
+                (
+                    DeclKey::Tool,
+                    "PERS tooldata tTool:=[TRUE,[[0,0,300],[1,0,0,0]],[3,[0,0,120],[1,0,0,0],0,0,0]];"
+                        .to_owned(),
+                    String::new(),
+                ),
+            ],
+        )
+        .unwrap();
+        state
+    }
+
+    /// The RAPID a station's program writes.
+    fn rapid_of(state: &AppState) -> String {
+        program::generate_source(&state.station, state.robot.as_ref(), &state.program).unwrap()
+    }
+
+    #[test]
+    fn lossless_fields_round_trip_and_take_the_new_version() {
+        let state = lossless_station();
+        assert!(state.program.uses_lossless_fields());
+        let text = save_text(&state).unwrap();
+        // The version allocated for them, the highest this build writes: an
+        // older build refuses the file instead of dropping what it holds.
+        assert_eq!(version_of(&text), V_LOSSLESS);
+        assert_eq!(V_LOSSLESS, 8.0);
+        assert!(version_of(&text) > V_RUNS_FROM_CODE);
+        // Loaded: the same program, field for field, and the same RAPID.
+        let loaded = load_text(&text).unwrap();
+        assert_eq!(loaded.program, state.program);
+        let rapid = rapid_of(&state);
+        assert_eq!(rapid_of(&loaded), rapid);
+        // The module is what the model says: the layout's order, the
+        // declarations as the code wrote them, the sections, the trap.
+        for part in [
+            "MODULE MainModule(NOSTEPIN)\n    VAR intnum intSensor;\n    ! seen so far\n    VAR num nSeen := 0;\n",
+            "    ! the far corner\n    PERS robtarget Target_20:=[[250,150,0],",
+            "    CONST speeddata vCut:=[40,300,2500.5,800];\n",
+            "\n    TRAP trSensor\n        nSeen := nSeen + 1;\n    ENDTRAP\n",
+            "        CONNECT intSensor WITH trSensor;\n        Path_10;\n        IDelete intSensor;\n",
+            "\n    LOCAL PROC Path_10()\n        VAR num nTries := 0;\n        MoveJ \\Conc, Target_10, v1000, z50, tTool \\WObj:=wobj_plate \\TLoad:=load0;\n        WaitTime 0.5;\n        Path_20;\n        MoveL Target_20, vCut, z10, tGun \\WObj:=wobj_plate; ! across\n",
+            "        MoveC Target_30, Target_40, v500, fine, tTool \\WObj:=wobj0;\n    BACKWARD\n    ERROR (ERR_WAIT_MAXTIME)\n        IF nTries < 2 THEN\n",
+            "    UNDO\n        Reset doTorch;\n    ENDPROC\n",
+            "    ! the end\nENDMODULE\n",
+        ] {
+            assert!(rapid.contains(part), "{part:?} not in:\n{rapid}");
+        }
+        let built = program::build_source(rapid, "6.10.01").unwrap();
+        assert!(
+            built.is_clean(),
+            "{:#?}\n{}",
+            built.diagnostics,
+            built.source
+        );
+        // Save, load, save: the same bytes.
+        assert_eq!(save_text(&loaded).unwrap(), text);
+
+        // Each thing version 8 adds needs it by itself, and comes back.
+        type Change = fn(&mut AppState);
+        let alone: [(&str, Change); 17] = [
+            ("a move's tool", |s| {
+                s.program.paths[0].rows[0].tool = Some("tool0".to_owned());
+            }),
+            ("a move's optional argument", |s| {
+                s.program.paths[0].rows[0].extras.push(MoveExtra {
+                    after: 2,
+                    after_wobj: false,
+                    text: "\\V:=900".to_owned(),
+                });
+            }),
+            ("a move's comment", |s| {
+                s.program.paths[0].rows[0].comment = Some("! in".to_owned());
+            }),
+            ("a call after an instruction", |s| {
+                s.program.paths[0].calls.push(PathCall {
+                    at: 1,
+                    path: "Path_20".to_owned(),
+                    after: 1,
+                });
+                s.program.paths[1].calls.clear();
+            }),
+            ("a trap", |s| s.program.paths[1].kind = PathKind::Trap),
+            ("a local path", |s| s.program.paths[0].local = true),
+            ("routine data", |s| {
+                s.program.paths[0].locals.push("VAR num n;".to_owned());
+            }),
+            ("an error handler", |s| {
+                s.program.paths[0].error = Some(Handler::default());
+            }),
+            ("a backward section", |s| {
+                s.program.paths[0].backward = Some(vec!["WaitTime 0.1;".to_owned()]);
+            }),
+            ("an undo section", |s| {
+                s.program.paths[0].undo = Some(Vec::new());
+            }),
+            ("a speed's other values", |s| {
+                if let Some(speed) = s.program.speeds.get_mut("vOwn") {
+                    speed.rest = Some([1.0, 2.0, 3.0]);
+                }
+            }),
+            ("a main as written", |s| s.program.make_main_explicit()),
+            ("no main", |s| s.program.main = MainDef::Absent),
+            ("module attributes", |s| {
+                s.program.doc.attributes.push("SYSMODULE".to_owned());
+            }),
+            ("a layout", |s| s.program.doc.layout.push(LayoutItem::Main)),
+            ("a closing comment", |s| {
+                s.program.doc.tail = "! end".to_owned();
+            }),
+            ("a remembered declaration", |s| {
+                let id = s.target_by_name("Target_30").unwrap();
+                program::remember(
+                    &s.station,
+                    s.robot.as_ref(),
+                    &mut s.program,
+                    vec![(
+                        DeclKey::Target(id),
+                        "CONST robtarget Target_30:=[[1,2,3],[1,0,0,0],[0,0,0,0],[9E9,9E9,9E9,9E9,9E9,9E9]];"
+                            .to_owned(),
+                        String::new(),
+                    )],
+                )
+                .unwrap();
+            }),
+        ];
+        for (what, change) in alone {
+            let mut state = v4_station();
+            let before = save_text(&state).unwrap();
+            change(&mut state);
+            let text = save_text(&state).unwrap();
+            assert_eq!(version_of(&text), V_LOSSLESS, "{what}");
+            assert_ne!(text, before, "{what}");
+            let loaded = load_text(&text).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(loaded.program, state.program, "{what}");
+            assert_eq!(save_text(&loaded).unwrap(), text, "{what}");
+        }
+        // An explicit wobj0 on a move to a target in no work object.
+        let mut state = lossless_station();
+        state.program.main = MainDef::Generated;
+        let loaded = load_text(&save_text(&state).unwrap()).unwrap();
+        assert!(loaded.program.paths[0].rows[2].wobj0);
+        assert_eq!(loaded.program.main, MainDef::Generated);
+    }
+
+    #[test]
+    fn lossless_files_are_read_with_care() {
+        let state = lossless_station();
+        let text = save_text(&state).unwrap();
+        // Text the file carries is kept with LF line ends, wherever it came
+        // from.
+        let crlf = text
+            .replacen(
+                "\"tail\":\"! the end\"",
+                "\"tail\":\"! the end\\r\\n! really\"",
+                1,
+            )
+            .replacen("! seen so far\\nVAR", "! seen so far\\r\\nVAR", 1)
+            .replacen(
+                "\"locals\":[\"VAR num nTries := 0;\"]",
+                "\"locals\":[\"VAR num nTries := 0;\\r\"]",
+                1,
+            )
+            // An instruction of a path and one of main: the statements a
+            // file has always held are carried the same way in a version 8
+            // file.
+            .replacen(
+                "\"text\":\"WaitTime 0.5;\"",
+                "\"text\":\"IF nTries > 0 THEN\\r\\n    WaitTime 0.5;\\r\\nENDIF\"",
+                1,
+            )
+            .replacen(
+                "\"text\":\"IDelete intSensor;\"",
+                "\"text\":\"IDelete intSensor;\\r\"",
+                1,
+            );
+        assert_eq!(
+            crlf.matches("\\r").count(),
+            6,
+            "the fixture has the five texts"
+        );
+        let loaded = load_text(&crlf).unwrap();
+        let doc = &loaded.program.doc;
+        assert_eq!(doc.tail, "! the end\n! really");
+        assert_eq!(
+            doc.layout[1],
+            LayoutItem::Code("! seen so far\nVAR num nSeen := 0;".to_owned())
+        );
+        assert_eq!(loaded.program.paths[0].locals, ["VAR num nTries := 0;\n"]);
+        assert_eq!(
+            loaded.program.paths[0].instructions[0].text,
+            "IF nTries > 0 THEN\n    WaitTime 0.5;\nENDIF"
+        );
+        assert_eq!(
+            loaded
+                .program
+                .explicit_main()
+                .map(|m| m.instructions[1].text.as_str()),
+            Some("IDelete intSensor;\n")
+        );
+        let rapid = rapid_of(&loaded);
+        assert!(!rapid.contains('\r'));
+        assert!(
+            rapid.contains(
+                "        IF nTries > 0 THEN\n            WaitTime 0.5;\n        ENDIF\n        Path_20;\n"
+            ),
+            "{rapid}"
+        );
+        // Saved again the file holds no CR, and stays as it is from then on.
+        let saved = save_text(&loaded).unwrap();
+        assert!(!saved.contains("\\r"), "{saved}");
+        assert_eq!(save_text(&load_text(&saved).unwrap()).unwrap(), saved);
+        // A file older than version 8 keeps its instruction text as it has
+        // it, and so its bytes; the RAPID written from it has LF line ends
+        // all the same.
+        let old = save_text(&v4_station()).unwrap();
+        let old_crlf = old.replacen(
+            "\"text\":\"WaitTime 0.5;\"",
+            "\"text\":\"IF TRUE THEN\\r\\n    WaitTime 0.5;\\r\\nENDIF\"",
+            1,
+        );
+        assert_ne!(old_crlf, old);
+        assert_eq!(version_of(&old_crlf), V4);
+        let loaded = load_text(&old_crlf).unwrap();
+        assert_eq!(
+            loaded.program.paths[0].instructions[0].text,
+            "IF TRUE THEN\r\n    WaitTime 0.5;\r\nENDIF"
+        );
+        assert_eq!(save_text(&loaded).unwrap(), old_crlf);
+        let rapid = rapid_of(&loaded);
+        assert!(!rapid.contains('\r'));
+        assert!(
+            rapid.contains("        IF TRUE THEN\n            WaitTime 0.5;\n        ENDIF\n"),
+            "{rapid}"
+        );
+        // What a file says wrongly is refused with its place named.
+        let refused = |from: &str, to: &str| {
+            let bad = text.replacen(from, to, 1);
+            assert_ne!(bad, text, "the fixture holds {from}");
+            match load_text(&bad) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("{to} must be refused"),
+            }
+        };
+        let err = refused("\"item\":\"main\"", "\"item\":\"mane\"");
+        assert!(
+            err.contains("program.doc.layout[9].item is unknown (\"mane\")"),
+            "{err}"
+        );
+        let err = refused("\"kind\":\"trap\"", "\"kind\":\"func\"");
+        assert!(err.contains("program.paths[2].kind is \"func\""), "{err}");
+        assert!(err.contains("\"proc\" or \"trap\""), "{err}");
+        let err = refused(
+            "\"main\":{\"name\":\"main\"",
+            "\"main\":7,\"was\":{\"name\":\"main\"",
+        );
+        assert!(
+            err.contains("program.main is neither a path nor \"absent\""),
+            "{err}"
+        );
+        let err = refused("\"speed_rest\":{\"vCut\"", "\"speed_rest\":{\"vNone\"");
+        assert!(err.contains("program.speed_rest member \"vNone\""), "{err}");
+        assert!(err.contains("program.speeds does not hold"), "{err}");
+        let err = refused(
+            "\"speed_rest\":{\"vCut\":[300,",
+            "\"speed_rest\":{\"vCut\":[\"x\",",
+        );
+        assert!(err.contains("is not three numbers"), "{err}");
+        let t20 = state.target_by_name("Target_20").unwrap().0;
+        let err = refused(
+            &format!("\"item\":\"target\",\"target\":{t20}}}"),
+            "\"item\":\"target\",\"target\":987654}",
+        );
+        assert!(
+            err.contains("program.doc.layout[6].target references a missing target (987654)"),
+            "{err}"
+        );
+        let err = refused("\"comment\":\"! across\"", "\"comment\":5");
+        assert!(
+            err.contains("program.paths[0].rows[1].comment is not a text"),
+            "{err}"
+        );
+        // A target that is gone since: its layout item and its remembered
+        // declaration are not written, the rest is.
+        let mut gone = lossless_station();
+        let t20 = gone.target_by_name("Target_20").unwrap();
+        gone.delete_targets(&[t20], true).unwrap();
+        let text = save_text(&gone).unwrap();
+        assert!(!text.contains("Target_20"), "{text}");
+        let loaded = load_text(&text).unwrap();
+        assert_eq!(loaded.program.doc.layout.len(), 10);
+        assert_eq!(loaded.program.doc.remembered.len(), 4);
+        // The same bytes from the first load on (a load numbers the targets
+        // without the gap the deleted one left).
+        let again = save_text(&loaded).unwrap();
+        assert_eq!(save_text(&load_text(&again).unwrap()).unwrap(), again);
+        // A doc that holds nothing but things that are gone writes nothing,
+        // and such a station keeps the version its other content needs.
+        let mut stale = v4_station();
+        stale.program.doc.layout = vec![
+            LayoutItem::Target(TargetId(u64::MAX)),
+            LayoutItem::WorkObject(ObjectId(u64::MAX)),
+        ];
+        let text = save_text(&stale).unwrap();
+        assert_eq!(text, save_text(&v4_station()).unwrap());
     }
 }

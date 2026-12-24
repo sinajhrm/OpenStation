@@ -295,6 +295,8 @@ impl AppState {
                 let rows: Vec<ProgramRow> = path
                     .rows
                     .iter()
+                    // A repeated move keeps everything but its targets (its
+                    // tool and optional arguments too).
                     .map(|r| ProgramRow {
                         target: map.get(&r.target).copied().unwrap_or(r.target),
                         kind: match r.kind {
@@ -303,8 +305,7 @@ impl AppState {
                             },
                             k => k,
                         },
-                        speed: r.speed.clone(),
-                        zone: r.zone.clone(),
+                        ..r.clone()
                     })
                     .collect();
                 moves += rows.len();
@@ -312,8 +313,12 @@ impl AppState {
                     let name = self.unique_path_name(&path.name);
                     let mut np = ProgramPath::new(name.clone());
                     np.rows = rows;
-                    np.in_main = path.in_main;
+                    // Called from main as the original is.
+                    let called = self.program.in_main(index);
+                    np.in_main = called;
                     self.program.paths.push(np);
+                    let at = self.program.paths.len() - 1;
+                    self.program.set_in_main(at, called);
                     new_paths.push(name);
                 } else {
                     appended.extend(rows);

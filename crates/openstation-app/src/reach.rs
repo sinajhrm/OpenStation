@@ -28,7 +28,7 @@
 
 use crate::i18n::{WorkText as W, tw};
 use crate::paths::fill;
-use crate::program::{MoveKind, Program, StepRef};
+use crate::program::{MAIN_ROUTINE, MoveKind, Program, StepRef};
 use crate::robot::RobotInstance;
 use crate::state::AppState;
 use kine::ik::{self, ConfData, ConfMatch};
@@ -202,10 +202,12 @@ fn confl_allows(
     }
 }
 
-/// The moves in the order the robot runs them: (path, move index).
+/// The moves in the order the robot runs them: (routine, move index). A
+/// routine is a path by its index, or a `main` as written
+/// ([`MAIN_ROUTINE`]): its own moves and its calls, in its order.
 fn sequence(program: &Program, entry: Option<usize>) -> Vec<(usize, usize)> {
-    fn expand(program: &Program, path: usize, depth: usize, out: &mut Vec<(usize, usize)>) {
-        let Some(p) = program.paths.get(path) else {
+    fn expand(program: &Program, routine: usize, depth: usize, out: &mut Vec<(usize, usize)>) {
+        let Some(p) = program.routine(routine) else {
             return;
         };
         if depth > MAX_DEPTH {
@@ -213,7 +215,7 @@ fn sequence(program: &Program, entry: Option<usize>) -> Vec<(usize, usize)> {
         }
         for step in p.order() {
             match step {
-                StepRef::Move(k) => out.push((path, k)),
+                StepRef::Move(k) => out.push((routine, k)),
                 StepRef::Call(c) => {
                     if let Some(callee) = p.calls.get(c).and_then(|c| program.path_index(&c.path)) {
                         expand(program, callee, depth + 1, out);
@@ -226,11 +228,10 @@ fn sequence(program: &Program, entry: Option<usize>) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     match entry {
         Some(i) => expand(program, i, 0, &mut out),
+        None if program.explicit_main().is_some() => expand(program, MAIN_ROUTINE, 0, &mut out),
         None => {
-            for (i, p) in program.paths.iter().enumerate() {
-                if p.in_main {
-                    expand(program, i, 0, &mut out);
-                }
+            for i in program.main_calls() {
+                expand(program, i, 0, &mut out);
             }
         }
     }
@@ -483,7 +484,7 @@ impl Ctx<'_> {
         let mut joints = start;
         let mut stretch: Option<Stretch> = None;
         for &(p, k) in seq {
-            let Some(path) = self.program.paths.get(p) else {
+            let Some(path) = self.program.routine(p) else {
                 continue;
             };
             let Some(row) = path.rows.get(k) else {
@@ -686,7 +687,7 @@ pub fn written_confs(
     let c = ctx(station, robot, program);
     let mut seq = sequence(program, None);
     for i in 0..program.paths.len() {
-        if !program.paths[i].in_main {
+        if !program.in_main(i) {
             seq.extend(sequence(program, Some(i)));
         }
     }
@@ -777,12 +778,7 @@ mod tests {
     use glam::{DQuat, DVec3};
 
     fn row(target: TargetId, kind: MoveKind) -> ProgramRow {
-        ProgramRow {
-            target,
-            kind,
-            speed: "v200".to_owned(),
-            zone: "fine".to_owned(),
-        }
+        ProgramRow::new(target, kind, "v200", "fine")
     }
 
     #[test]
@@ -960,5 +956,85 @@ mod tests {
         );
         let sim = program::simulate(&state.station, robot, &state.program).unwrap();
         assert!(sim.report.error.is_none(), "{:?}", sim.report.error);
+    }
+
+    #[test]
+    fn a_main_as_written_is_walked_in_its_own_order() {
+        use crate::program::{MainDef, PathStep};
+        let mut state = AppState::demo();
+        let [t10, t20, t30, t40] = ["Target_10", "Target_20", "Target_30", "Target_40"]
+            .map(|name| state.target_by_name(name).unwrap());
+        // A second path, and a third nothing calls.
+        let mut second = ProgramPath::new("Second");
+        second.rows = vec![row(t20, MoveKind::Joint)];
+        let mut third = ProgramPath::new("Third");
+        third.rows = vec![row(t40, MoveKind::Joint)];
+        state.program.paths.extend([second, third]);
+        let walked = |state: &AppState| -> Vec<(String, usize)> {
+            check_station(state, None)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| (r.path, r.step))
+                .collect()
+        };
+        let steps = |list: &[(&str, usize)]| -> Vec<(String, usize)> {
+            list.iter().map(|(p, k)| ((*p).to_owned(), *k)).collect()
+        };
+        // A generated main: the paths marked for it, in program order.
+        state.program.paths[2].in_main = false;
+        assert_eq!(
+            walked(&state),
+            steps(&[
+                ("Path_10", 1),
+                ("Path_10", 2),
+                ("Path_10", 3),
+                ("Second", 1)
+            ])
+        );
+        // A main as written: its own move, then what it calls where it
+        // calls it (a path twice, the first path last), whatever the marks
+        // say; statements between them move nothing.
+        let mut main = ProgramPath::main();
+        main.set_steps(vec![
+            PathStep::Instr("Set doStart;".to_owned()),
+            PathStep::Move(row(t10, MoveKind::Joint)),
+            PathStep::Call("second".to_owned()),
+            PathStep::Instr("WaitTime 0.2;".to_owned()),
+            PathStep::Call("Path_10".to_owned()),
+            PathStep::Call("Second".to_owned()),
+        ]);
+        state.program.main = MainDef::Explicit(Box::new(main));
+        assert_eq!(
+            walked(&state),
+            steps(&[
+                ("main", 1),
+                ("Second", 1),
+                ("Path_10", 1),
+                ("Path_10", 2),
+                ("Path_10", 3),
+                ("Second", 1),
+            ])
+        );
+        // The configurations written are this walk's, followed by the path
+        // main does not call: every target a move goes to has one (a circle
+        // point is passed, not arrived at), and the program is written and
+        // runs.
+        let robot = state.robot.as_ref().unwrap();
+        let written = written_confs(&state.station, robot, &state.program);
+        for id in [t10, t20, t40] {
+            assert!(written.contains_key(&id), "{id:?}");
+        }
+        assert!(!written.contains_key(&t30));
+        let report = check_station(&state, None).unwrap();
+        assert!(report.is_clean(), "{report:#?}");
+        let sim = program::simulate(&state.station, robot, &state.program).unwrap();
+        assert!(sim.report.error.is_none(), "{:?}", sim.report.error);
+        // One path alone is walked as before.
+        let one = check_station(&state, Some(2)).unwrap();
+        assert_eq!((one.entry.as_str(), one.rows.len()), ("Third", 1));
+        // Without a main nothing is walked from it.
+        state.program.main = MainDef::Absent;
+        assert!(walked(&state).is_empty());
     }
 }

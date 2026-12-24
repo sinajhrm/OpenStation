@@ -181,7 +181,7 @@ impl Snapshot {
                         .insert(t.name.clone(), [c.cf1, c.cf4, c.cf6, c.cfx]);
                 }
             }
-            for p in &s.program.paths {
+            for (i, p) in s.program.paths.iter().enumerate() {
                 let moves = p
                     .rows
                     .iter()
@@ -196,7 +196,7 @@ impl Snapshot {
                     })
                     .collect();
                 out.paths.insert(p.name.clone(), moves);
-                if p.in_main {
+                if s.program.in_main(i) {
                     out.main.push(p.name.clone());
                 }
                 let steps = p

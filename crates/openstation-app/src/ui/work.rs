@@ -681,7 +681,7 @@ impl OpenStationApp {
                     moves: path.rows.len(),
                     backup: false,
                     runnable: true,
-                    in_main: Some(path.in_main),
+                    in_main: Some(ctx.state.program.in_main(i)),
                     speeds: &speeds,
                     zones: &zones,
                 };

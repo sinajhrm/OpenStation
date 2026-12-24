@@ -386,24 +386,9 @@ impl AppState {
         // arc (speeds/zones are predefined names, program.rs).
         let mut path = ProgramPath::new("Path_10");
         path.rows = vec![
-            ProgramRow {
-                target: t10,
-                kind: MoveKind::Joint,
-                speed: "v1000".to_owned(),
-                zone: "z50".to_owned(),
-            },
-            ProgramRow {
-                target: t20,
-                kind: MoveKind::Linear,
-                speed: "v500".to_owned(),
-                zone: "z10".to_owned(),
-            },
-            ProgramRow {
-                target: t40,
-                kind: MoveKind::Circular { via: t30 },
-                speed: "v500".to_owned(),
-                zone: "fine".to_owned(),
-            },
+            ProgramRow::new(t10, MoveKind::Joint, "v1000", "z50"),
+            ProgramRow::new(t20, MoveKind::Linear, "v500", "z10"),
+            ProgramRow::new(t40, MoveKind::Circular { via: t30 }, "v500", "fine"),
         ];
         state.program.paths = vec![path];
         state

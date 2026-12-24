@@ -827,7 +827,7 @@ impl OpenStationApp {
         let in_main = sel
             .paths
             .iter()
-            .filter(|p| state.program.paths.get(**p).is_some_and(|x| x.in_main))
+            .filter(|p| state.program.in_main(**p))
             .count();
         let mut set_main: Option<bool> = None;
         let mut reverse = false;

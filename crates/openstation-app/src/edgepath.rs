@@ -738,12 +738,7 @@ impl AppState {
             };
             let target = add(self, m.to);
             let (speed, zone) = motion(m, k == last, s);
-            rows.push(ProgramRow {
-                target,
-                kind,
-                speed,
-                zone,
-            });
+            rows.push(ProgramRow::new(target, kind, &speed, &zone));
         }
         let moves = rows.len();
         let mut path = ProgramPath::new(name.clone());
@@ -1209,12 +1204,7 @@ impl AppState {
                 },
             };
             let target = add(self, m.to);
-            rows.push(ProgramRow {
-                target,
-                kind,
-                speed: speed.clone(),
-                zone: zone.clone(),
-            });
+            rows.push(ProgramRow::new(target, kind, speed, zone));
         }
         let moves = rows.len();
         let mut path = ProgramPath::new(name.clone());
@@ -1223,10 +1213,8 @@ impl AppState {
             let bare = ins.statement.trim().trim_end_matches(';').trim();
             if let Some(callee_idx) = self.program.path_index(bare) {
                 let callee_name = self.program.paths[callee_idx].name.clone();
-                path.calls.push(PathCall {
-                    at: ins.before_move.min(moves),
-                    path: callee_name,
-                });
+                path.calls
+                    .push(PathCall::new(ins.before_move.min(moves), callee_name));
             } else {
                 path.instructions.push(PathInstruction {
                     at: ins.before_move.min(moves),

@@ -186,7 +186,9 @@ impl AppState {
         }
     }
 
-    /// Add an empty path at the end, called from `main`. Returns its index.
+    /// Add an empty path at the end, called from a generated `main` (a
+    /// `main` as written stays as written: it calls the path once the path
+    /// is marked for it, [`AppState::set_path_in_main`]). Returns its index.
     pub fn add_path(&mut self) -> usize {
         let name = self.unique_path_name("Path");
         let before = self.program.clone();
@@ -236,14 +238,9 @@ impl AppState {
         if let Some(p) = self.program.paths.get_mut(index) {
             name.clone_into(&mut p.name);
         }
-        // The calls of the path follow it.
-        for p in &mut self.program.paths {
-            for c in &mut p.calls {
-                if c.path.eq_ignore_ascii_case(&old) {
-                    name.clone_into(&mut c.path);
-                }
-            }
-        }
+        // The calls of the path follow it (a main as written included), and
+        // its place in the module's layout.
+        self.program.path_renamed(&old, name);
         self.record_program(before, fill(tw(W::JournalRenamePath), &[&old, &name]));
         Ok(())
     }
@@ -470,7 +467,9 @@ impl AppState {
             return Err(tw(W::NoSuchPath).to_owned());
         }
         let before = self.program.clone();
-        let removed = self.program.paths.remove(index);
+        let Some(removed) = self.program.remove_path(index) else {
+            return Err(tw(W::NoSuchPath).to_owned());
+        };
         // Calls of the path go with it.
         for p in &mut self.program.paths {
             p.calls
@@ -645,14 +644,14 @@ impl AppState {
         true
     }
 
-    /// Whether `main` calls the path.
+    /// Whether `main` calls the path ([`Program::set_in_main`]: a `main`
+    /// as written gets a call of it at its end, or loses its calls of it).
     pub fn set_path_in_main(&mut self, index: usize, on: bool) {
         let before = self.program.clone();
-        let Some(path) = self.program.paths.get_mut(index) else {
+        let Some(name) = self.program.paths.get(index).map(|p| p.name.clone()) else {
             return;
         };
-        path.in_main = on;
-        let name = path.name.clone();
+        self.program.set_in_main(index, on);
         self.record_program(before, fill(tw(W::JournalMainPath), &[&name]));
     }
 
@@ -662,9 +661,9 @@ impl AppState {
         let before = self.program.clone();
         let mut names = Vec::new();
         for &i in list {
-            if let Some(path) = self.program.paths.get_mut(i) {
-                path.in_main = on;
-                names.push(path.name.clone());
+            if let Some(name) = self.program.paths.get(i).map(|p| p.name.clone()) {
+                self.program.set_in_main(i, on);
+                names.push(name);
             }
         }
         self.record_program(before, fill(tw(W::JournalMainPath), &[&names.join(", ")]));
@@ -710,12 +709,7 @@ impl AppState {
         let (speed, zone) = default_motion(kind);
         let before = self.program.clone();
         let p = &mut self.program.paths[path];
-        p.rows.push(ProgramRow {
-            target,
-            kind,
-            speed: speed.to_owned(),
-            zone: zone.to_owned(),
-        });
+        p.rows.push(ProgramRow::new(target, kind, speed, zone));
         let name = p.name.clone();
         self.record_program(before, fill(tw(W::JournalAddMove), &[&name]));
         true
@@ -778,12 +772,12 @@ impl AppState {
             k => k,
         };
         let (speed, zone) = default_motion(kind);
-        let row = ProgramRow {
-            target: id,
+        let row = ProgramRow::new(
+            id,
             kind,
-            speed: how.speed.unwrap_or(speed).to_owned(),
-            zone: how.zone.unwrap_or(zone).to_owned(),
-        };
+            how.speed.unwrap_or(speed),
+            how.zone.unwrap_or(zone),
+        );
         let p = &mut self.program.paths[path];
         match how.step {
             None => p.rows.push(row),
@@ -943,6 +937,113 @@ mod tests {
         assert_eq!(state.program.paths[0].name, "Path_10");
         state.redo().unwrap();
         assert_eq!(state.program.paths.len(), 2);
+    }
+
+    #[test]
+    fn a_main_as_written_follows_renames_deletes_and_the_main_mark() {
+        use crate::program::LayoutItem;
+        let mut state = AppState::demo();
+        let edge = state.add_named_path("Edge").unwrap();
+        // main as written, calling both paths; the code has Edge first.
+        state.program.make_main_explicit();
+        state.program.doc.layout = vec![
+            LayoutItem::Path("Edge".to_owned()),
+            LayoutItem::Main,
+            LayoutItem::Path("Path_10".to_owned()),
+        ];
+        let called = |state: &AppState| -> Vec<String> {
+            let main = state.program.explicit_main().unwrap();
+            main.calls.iter().map(|c| c.path.clone()).collect()
+        };
+        assert_eq!(called(&state), ["Path_10", "Edge"]);
+        // Renamed: main's call follows, and the path keeps its place in the
+        // module.
+        state.rename_path(edge, "Rim").unwrap();
+        assert_eq!(called(&state), ["Path_10", "Rim"]);
+        assert_eq!(
+            state.program.doc.layout[0],
+            LayoutItem::Path("Rim".to_owned())
+        );
+        let robot = state.robot.as_ref();
+        let text = program::generate_source(&state.station, robot, &state.program).unwrap();
+        let (rim, main) = (text.find("PROC Rim()"), text.find("PROC main()"));
+        assert!(rim.is_some() && rim < main, "{text}");
+        assert!(
+            text.contains("        Path_10;\n        Rim;\n    ENDPROC\n"),
+            "{text}"
+        );
+        // Not called from main: main loses the call; one undo step.
+        let steps = state.journal.undo_len();
+        state.set_path_in_main(edge, false);
+        assert_eq!(called(&state), ["Path_10"]);
+        assert!(!state.program.in_main(edge) && state.program.in_main(0));
+        assert_eq!(state.journal.undo_len(), steps + 1);
+        // The same again changes nothing and records nothing.
+        state.set_path_in_main(edge, false);
+        assert_eq!(state.journal.undo_len(), steps + 1);
+        state.undo().unwrap();
+        assert_eq!(called(&state), ["Path_10", "Rim"]);
+        // Several at once: all out, then all in again at main's end, in the
+        // order given.
+        assert_eq!(state.set_paths_in_main(&[0, edge], false), 2);
+        assert!(called(&state).is_empty());
+        assert_eq!(state.set_paths_in_main(&[edge, 0], true), 2);
+        assert_eq!(called(&state), ["Rim", "Path_10"]);
+        // Deleted: main's call and the path's place in the module go with
+        // it, and come back with one undo.
+        let (name, _) = state.delete_path(edge, false).unwrap();
+        assert_eq!(name, "Rim");
+        assert_eq!(called(&state), ["Path_10"]);
+        assert_eq!(state.program.doc.layout.len(), 2);
+        state.undo().unwrap();
+        assert_eq!(called(&state), ["Rim", "Path_10"]);
+        assert_eq!(state.program.doc.layout.len(), 3);
+        // A trap routine: nothing calls it. main gets no call of it and no
+        // undo step is recorded, alone or among paths that are called.
+        let mut trap = ProgramPath::new("trSensor");
+        trap.kind = program::PathKind::Trap;
+        state.program.paths.push(trap);
+        let trap = state.program.paths.len() - 1;
+        let steps = state.journal.undo_len();
+        state.set_path_in_main(trap, true);
+        state.set_paths_in_main(&[trap, 0], true);
+        state.set_path_in_main(trap, false);
+        assert_eq!(called(&state), ["Rim", "Path_10"]);
+        assert_eq!(state.journal.undo_len(), steps);
+        // The command says why, and changes nothing: not the paths named
+        // with the trap either.
+        let mut app = crate::hook::AppAutomation::new(state);
+        let run = |app: &mut crate::hook::AppAutomation, line: &str| {
+            let mut ctx = crate::api::Ctx {
+                app,
+                settings: None,
+            };
+            crate::api::run(&mut ctx, &crate::api::Call::parse(line).unwrap())
+                .map(|o| o.message)
+                .map_err(|e| e.message)
+        };
+        run(&mut app, "path.main paths=Path_10 on=false").unwrap();
+        let before = app.state.program.clone();
+        let steps = app.state.journal.undo_len();
+        let err = run(&mut app, "path.main paths=Path_10,trSensor on=true").unwrap_err();
+        assert!(
+            err.contains("main cannot call trSensor") && err.contains("trap routine"),
+            "{err}"
+        );
+        assert!(!err.contains("Path_10"), "{err}");
+        assert_eq!(app.state.program, before);
+        // Not called from main is what a trap is: no refusal, no step.
+        run(&mut app, "path.main paths=trSensor on=false").unwrap();
+        assert_eq!(app.state.journal.undo_len(), steps);
+        // The same under a generated main, where the trap's mark is read by
+        // nothing and stays.
+        app.state.program.main = program::MainDef::Generated;
+        let before = app.state.program.clone();
+        let err = run(&mut app, "path.main paths=trSensor").unwrap_err();
+        assert!(err.contains("main cannot call trSensor"), "{err}");
+        run(&mut app, "path.main paths=trSensor on=false").unwrap();
+        assert_eq!(app.state.program, before);
+        assert_eq!(app.state.journal.undo_len(), steps);
     }
 
     #[test]

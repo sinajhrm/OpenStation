@@ -3316,12 +3316,16 @@ fn list(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
             }
         }
         (Some("paths"), None) => {
-            for p in &s.program.paths {
+            for (i, p) in s.program.paths.iter().enumerate() {
                 rows.push(format!(
                     "{}  {} moves{}",
                     p.name,
                     p.rows.len(),
-                    if p.in_main { ", called from main" } else { "" }
+                    if s.program.in_main(i) {
+                        ", called from main"
+                    } else {
+                        ""
+                    }
                 ));
             }
         }
@@ -4073,12 +4077,12 @@ fn path_add(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
             let steps: Vec<crate::program::PathStep> = v
                 .iter()
                 .map(|t| {
-                    crate::program::PathStep::Move(crate::program::ProgramRow {
-                        target: *t,
+                    crate::program::PathStep::Move(crate::program::ProgramRow::new(
+                        *t,
                         kind,
-                        speed: a.text("speed").unwrap_or(speed).to_owned(),
-                        zone: a.text("zone").unwrap_or(zone).to_owned(),
-                    })
+                        a.text("speed").unwrap_or(speed),
+                        a.text("zone").unwrap_or(zone),
+                    ))
                 })
                 .collect();
             let name = s
@@ -4728,6 +4732,23 @@ fn path_main(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     let on = a.flag_or("on", true)?;
     let s = state(ctx);
     let list = refs::paths(s, a.need("paths")?)?;
+    // Nothing calls a trap routine (the checker refuses a call of one, in
+    // its words below). Refused before anything changes.
+    if on {
+        let traps: Vec<&str> = list
+            .iter()
+            .filter_map(|i| s.program.paths.get(*i))
+            .filter(|p| p.kind == crate::program::PathKind::Trap)
+            .map(|p| p.name.as_str())
+            .collect();
+        if !traps.is_empty() {
+            return Err(ApiError::new(format!(
+                "main cannot call {}: a trap routine runs via CONNECT and interrupts, \
+                 not by calling it",
+                traps.join(", ")
+            )));
+        }
+    }
     // Every path named, one undo step.
     s.set_paths_in_main(&list, on);
     Ok(Outcome::say(format!(

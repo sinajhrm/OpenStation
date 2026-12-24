@@ -20,7 +20,9 @@ use std::collections::HashSet;
 pub struct PathUse {
     /// Who calls it: `main` (when main calls it) and the paths that do.
     pub callers: Vec<String>,
-    /// How many calls there are (main's counts one).
+    /// How many calls there are: those of the paths, and main's (a
+    /// generated main calls a path once; a main as written as often as it
+    /// has a call of it).
     pub calls: usize,
     /// Its targets no other path uses (they can go with it).
     pub own_targets: Vec<TargetId>,
@@ -115,9 +117,9 @@ impl AppState {
         };
         let mut callers = Vec::new();
         let mut calls = 0;
-        if p.in_main {
+        if self.program.in_main(index) {
             callers.push("main".to_owned());
-            calls += 1;
+            calls += self.program.main_calls_of(index);
         }
         for (i, other) in self.program.paths.iter().enumerate() {
             if i == index {
@@ -139,7 +141,10 @@ impl AppState {
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != index)
-            .flat_map(|(_, q)| targets_of_path(q))
+            .map(|(_, q)| q)
+            // A main as written moves the robot itself.
+            .chain(self.program.explicit_main())
+            .flat_map(targets_of_path)
             .collect();
         let mine = targets_of_path(p);
         let shared_targets = mine.iter().filter(|t| others.contains(t)).count();
@@ -164,11 +169,14 @@ impl AppState {
         }
         let before = self.program.clone();
         let mut removed = 0;
-        for (i, p) in self.program.paths.iter_mut().enumerate() {
-            if paths.contains(&i) && p.in_main {
-                p.in_main = false;
-                removed += 1;
+        for &i in paths {
+            // A main as written may call a path more than once.
+            let of_main = self.program.main_calls_of(i);
+            if of_main > 0 && self.program.set_in_main(i, false) {
+                removed += of_main;
             }
+        }
+        for p in &mut self.program.paths {
             let n = p.calls.len();
             p.calls
                 .retain(|c| !names.iter().any(|x| x.eq_ignore_ascii_case(&c.path)));
@@ -221,12 +229,11 @@ impl AppState {
         }
         let before = self.program.clone();
         let mine: Vec<TargetId> = self.paths_targets(&list);
-        let mut removed_calls = list
-            .iter()
-            .filter(|i| self.program.paths[**i].in_main)
-            .count();
+        // main's calls of them go too: one each from a generated main, as
+        // many as it has from a main as written.
+        let mut removed_calls: usize = list.iter().map(|i| self.program.main_calls_of(*i)).sum();
         for i in list.iter().rev() {
-            self.program.paths.remove(*i);
+            self.program.remove_path(*i);
         }
         for p in &mut self.program.paths {
             let n = p.calls.len();
@@ -282,22 +289,23 @@ impl AppState {
             return Err(tw(W::NothingToDelete).to_owned());
         }
         let set: HashSet<TargetId> = list.iter().copied().collect();
-        let used = self.moves_using(&list);
-        if !used.is_empty() && !with_moves {
+        // The moves of the paths, and those a main as written makes itself.
+        let used = self.moves_using(&list).len()
+            + self.program.explicit_main().map_or(0, |main| {
+                main.rows.iter().filter(|r| uses_any(r, &set)).count()
+            });
+        if used > 0 && !with_moves {
             let names: Vec<String> = list
                 .iter()
                 .filter(|id| self.program.rows_using(**id) > 0)
                 .map(|id| self.target_name(*id))
                 .take(8)
                 .collect();
-            return Err(fill(
-                tw(W::DeleteTargetsUsed),
-                &[&names.join(", "), &used.len()],
-            ));
+            return Err(fill(tw(W::DeleteTargetsUsed), &[&names.join(", "), &used]));
         }
         let before = self.program.clone();
-        if !used.is_empty() {
-            for p in &mut self.program.paths {
+        if used > 0 {
+            for p in self.program.routines_mut() {
                 if !p.rows.iter().any(|r| uses_any(r, &set)) {
                     continue;
                 }
@@ -334,7 +342,7 @@ impl AppState {
             fill(tw(W::JournalDeleteTargets), &[&format!("{n}")])
         };
         self.journal.record(Step::Batch(undo), label, None);
-        Ok((n, used.len()))
+        Ok((n, used))
     }
 
     /// Delete station objects (parts, fixtures, obstacles, work objects)
@@ -480,10 +488,9 @@ mod tests {
         for (p, t) in [(ia, a1), (ia, shared), (ib, shared), (ib, b1)] {
             assert!(s.add_move(p, t, MoveKind::Linear));
         }
-        s.program.paths[ib].calls.push(crate::program::PathCall {
-            at: 0,
-            path: "PA".to_owned(),
-        });
+        s.program.paths[ib]
+            .calls
+            .push(crate::program::PathCall::new(0, "PA"));
         (s, [a1, shared, b1])
     }
 
@@ -550,5 +557,67 @@ mod tests {
         s.undo().unwrap();
         assert!(s.station.target_world_pose(a1).is_some());
         assert_eq!(s.program.paths[ib].rows.len(), 2);
+    }
+
+    #[test]
+    fn a_main_as_written_counts_as_a_caller_and_a_user() {
+        use crate::program::{MainDef, ProgramRow};
+        let (mut s, [a1, shared, _]) = station();
+        let (ia, ib) = (
+            s.program.path_index("PA").unwrap(),
+            s.program.path_index("PB").unwrap(),
+        );
+        // main as written: it calls both paths, PA twice (before and after
+        // a move it makes to a target itself).
+        s.program.paths[ia].in_main = false;
+        s.program.make_main_explicit();
+        if let Some(main) = s.program.explicit_main_mut() {
+            let mut steps = main.steps();
+            steps.push(PathStep::Call("PA".to_owned()));
+            steps.push(PathStep::Move(ProgramRow::new(
+                a1,
+                MoveKind::Joint,
+                "v500",
+                "fine",
+            )));
+            steps.push(PathStep::Call("pa".to_owned()));
+            main.set_steps(steps);
+        }
+        // Who calls a path: main by its call, not by the path's mark; once
+        // as a caller, with every call it makes counted (two, and PB's).
+        assert_eq!(s.path_use(ia).callers, ["main", "PB"]);
+        assert_eq!(s.path_use(ia).calls, 3);
+        assert_eq!(s.path_use(ib).calls, 1);
+        // A target main moves to is not the path's alone.
+        assert_eq!(s.path_use(ia).own_targets, Vec::<TargetId>::new());
+        assert_eq!(s.path_use(ia).shared_targets, 2);
+        // A used target refuses the delete, main's move counted; with its
+        // moves it goes, main's move too, in one undo step.
+        let err = s.delete_targets(&[a1], false).unwrap_err();
+        assert!(err.contains("bA1") && err.contains("2 move(s)"), "{err}");
+        assert_eq!(s.delete_targets(&[a1], true), Ok((1, 2)));
+        assert_eq!(s.program.explicit_main().map(|m| m.rows.len()), Some(0));
+        assert_eq!(s.program.rows_using(shared), 2);
+        s.undo().unwrap();
+        assert_eq!(s.program.explicit_main().map(|m| m.rows.len()), Some(1));
+        // The calls of a path go, both of main's too, and each is counted;
+        // the path stays.
+        assert_eq!(s.program.explicit_main().map(|m| m.calls.len()), Some(4));
+        assert_eq!(s.remove_calls_to(&[ia]), 3);
+        assert!(!s.program.in_main(ia) && s.program.in_main(ib));
+        assert_eq!(s.program.explicit_main().map(|m| m.calls.len()), Some(2));
+        s.undo().unwrap();
+        // A deleted path takes main's calls along, counted the same.
+        let deleted = s.delete_paths(&[ia], true, false).unwrap();
+        assert_eq!((deleted.paths, deleted.calls), (vec!["PA".to_owned()], 3));
+        assert!(matches!(s.program.main, MainDef::Explicit(_)));
+        let called: Vec<&str> = s
+            .program
+            .main_calls()
+            .into_iter()
+            .map(|i| s.program.paths[i].name.as_str())
+            .collect();
+        assert_eq!(called, ["Path_10", "PB"]);
+        assert_eq!(s.program.explicit_main().map(|m| m.calls.len()), Some(2));
     }
 }
