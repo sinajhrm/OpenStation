@@ -132,6 +132,22 @@ enum Card {
         tool: ToolCall,
         reply: Sender<ToolReply>,
     },
+    /// The built-in assistant asks to remember something (Ask mode,
+    /// M8-5a2): Keep runs the engine's memory command, Skip writes nothing
+    /// ([`OpenStationApp::remember_answer`]).
+    Remember {
+        proposal: crate::assistant::memory::Proposal,
+        reply: Sender<ToolReply>,
+    },
+}
+
+/// A card's title.
+fn card_title(card: &Card) -> &'static str {
+    match card {
+        Card::Approve { .. } => tw(W::McpCardTitle),
+        Card::Ask { .. } => tw(W::McpAskTitle),
+        Card::Remember { .. } => tw(W::AssistRememberTitle),
+    }
 }
 
 /// A picture of the 3D view waiting for its frame.
@@ -250,12 +266,34 @@ impl OpenStationApp {
         self.ai.cards.len()
     }
 
+    /// The titles of the cards waiting, first first.
+    pub(super) fn ai_card_titles(&self) -> Vec<String> {
+        self.ai
+            .cards
+            .iter()
+            .map(|c| card_title(c).to_owned())
+            .collect()
+    }
+
+    /// The built-in assistant's memory write waits for the user's Keep
+    /// (M8-5a2): a Remember card; its answer goes to `reply`.
+    pub(super) fn remember_card(
+        &mut self,
+        proposal: crate::assistant::memory::Proposal,
+        reply: Sender<ToolReply>,
+    ) {
+        self.ai.cards.push_back(Card::Remember { proposal, reply });
+        self.egui.request_repaint();
+    }
+
     /// Take away the cards of `client` (the assistant stopped): nobody
     /// waits for them any more.
     pub(super) fn drop_cards_of(&mut self, client: &str) {
         self.ai.cards.retain(|c| match c {
             Card::Approve { approval, .. } => approval.client != client,
             Card::Ask { tool, .. } => tool.client != client,
+            // Only the built-in assistant remembers.
+            Card::Remember { .. } => client != crate::assistant::CLIENT,
         });
     }
 
@@ -426,10 +464,7 @@ impl OpenStationApp {
         let mut done: Option<bool> = None; // Some(true) apply/answer, Some(false) skip/cancel
         // The built-in assistant's card: "Apply all in this chat" (M8-2a7).
         let mut all = false;
-        let title = match card {
-            Card::Approve { .. } => tw(W::McpCardTitle),
-            Card::Ask { .. } => tw(W::McpAskTitle),
-        };
+        let title = card_title(card);
         egui::Window::new(title)
             .id(egui::Id::unique("openstation_ai_card"))
             .collapsible(false)
@@ -593,6 +628,37 @@ impl OpenStationApp {
                             }
                         });
                     }
+                    // The assistant asks to remember (M8-5a2).
+                    Card::Remember { proposal, .. } => {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(fill(
+                                    tw(W::AssistRememberWants),
+                                    &[&proposal.describe()],
+                                ))
+                                .strong(),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(tw(W::AssistRememberHint))
+                                    .small()
+                                    .weak(),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if super::kit::primary(ui, tw(W::AssistRememberKeep), true).clicked() {
+                                done = Some(true);
+                            }
+                            if ui.button(tw(W::McpSkip)).clicked() {
+                                done = Some(false);
+                            }
+                        });
+                    }
                 }
             });
         if all {
@@ -687,6 +753,11 @@ impl OpenStationApp {
                     agent::call(&mut self.automation, &env, &tool)
                 };
                 self.mcp_next(next, reply);
+            }
+            // Keep or Skip (M8-5a2).
+            Card::Remember { proposal, reply } => {
+                let r = self.remember_answer(&proposal, yes);
+                let _ = reply.send(ToolReply::Done(r));
             }
         }
     }

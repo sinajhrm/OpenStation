@@ -47,6 +47,8 @@ pub mod agents;
 pub use agents::{Helper, SharedLedger, run_helper};
 // Models lists, the model and effort of a chat, cheaper summaries (M8-2a10).
 pub mod models;
+// The user's and the station's memory (M8-5a2).
+pub mod memory;
 pub use reach::Unreachable;
 pub use session::{CLIENT, Live, MAX_TURNS, Phase, Session, Step, Wake, run_tool_headless};
 
@@ -1031,6 +1033,10 @@ pub struct Chat {
     /// The skills loaded in this chat, by name, in the order loaded: a
     /// summary keeps their content word for word. Saved as `"skills"`.
     pub skills: Vec<String>,
+    /// The memory as the model knows it (M8-5a2): what its first message
+    /// carried, or a change note since; a later change goes as a note, a
+    /// summary keeps it word for word. Saved as `"memory_sent"`.
+    pub memory_sent: memory::Blocks,
 }
 
 impl Chat {
@@ -1071,6 +1077,7 @@ impl Chat {
             instructions_sent: String::new(),
             stash: results::ResultStore::default(),
             skills: Vec::new(),
+            memory_sent: memory::Blocks::default(),
         }
     }
 
@@ -1142,6 +1149,10 @@ impl Chat {
         // Only when a skill was loaded: other chats save as before.
         if !self.skills.is_empty() {
             v["skills"] = json!(self.skills);
+        }
+        // Only when something was remembered: other chats save as before.
+        if !self.memory_sent.is_empty() {
+            v["memory_sent"] = self.memory_sent.to_json();
         }
         v
     }
@@ -1237,6 +1248,8 @@ impl Chat {
                 .iter()
                 .filter_map(|s| s.as_str().map(str::to_owned))
                 .collect(),
+            // Chats saved before memory knew none.
+            memory_sent: memory::Blocks::from_json(v.get("memory_sent")),
         })
     }
 
@@ -1580,6 +1593,9 @@ pub struct AiSettings {
     /// Keys kept or forgotten through these settings
     /// ([`AiSettings::key_writes`]).
     key_writes: KeyWrites,
+    /// The memory of settings kept in memory (a verification run, a test):
+    /// never a file ([`AiSettings::memory_place`]; M8-5a2).
+    memory_mem: memory::Shelf,
 }
 
 /// A key store given to [`AiSettings`] (tests, verification runs). Two
@@ -1741,6 +1757,7 @@ impl AiSettings {
             where_: None,
             store: None,
             key_writes: KeyWrites::default(),
+            memory_mem: memory::Shelf::default(),
         }
     }
 
@@ -1754,6 +1771,14 @@ impl AiSettings {
         self.where_
             .as_ref()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    }
+
+    /// Where the assistant's memory is (M8-5a2): the files below the
+    /// profile, or for settings in memory this run's memory alone (copies
+    /// of these settings share it).
+    #[must_use]
+    pub fn memory_place(&self) -> memory::Place {
+        memory::Place::new(self.profile_dir(), self.memory_mem.clone())
     }
 
     /// The user's own skills folder (`<profile>/skills`; none in memory).
@@ -2244,7 +2269,9 @@ pub fn apply_summary(chat: &mut Chat, summary: &str) -> (u64, u64) {
     }
     // The skills loaded in this chat stay word for word, as the model got
     // them, apart from the user's pins.
-    let keep = skills::kept_blocks(&chat.history, &chat.skills);
+    let mut keep = skills::kept_blocks(&chat.history, &chat.skills);
+    // The memory as the model knows it stays word for word too (M8-5a2).
+    keep.extend(chat.memory_sent.kept());
     if !keep.is_empty() {
         text.push_str("\n\nKept word for word through the summary:");
         for block in keep {
@@ -2582,6 +2609,9 @@ pub fn ask_headless_with(
     let mut s = Session::new(ai, p.clone(), transport, std::sync::Arc::new(|| {}))
         .with_source_tools(crate::source::set_up(&app.source));
     s.max_turns = u32::try_from(max_turns.max(1)).unwrap_or(u32::MAX);
+    // A memory write follows the mode as a change does; without the window
+    // Ask works as Plan (M8-5a2).
+    s.set_mode(mode, false);
     s.send_with(app, text, images)?;
     loop {
         match s.poll(true, on_event) {
@@ -2759,10 +2789,34 @@ pub fn pictures_note(images: usize) -> String {
 /// The first message of a chat: the request, and the station as it is.
 #[must_use]
 pub fn first_message(text: &str, overview: &str) -> Message {
-    Message::user(format!(
+    first_message_with(None, "", overview, text)
+}
+
+/// The first message of a chat, built in this one place, in this order:
+/// the chat's instructions (`<instructions>…</instructions>`, when set), the
+/// memory (the user's, then the station's: [`memory::Blocks::first`]), the
+/// station as it is, then the request. The system prompt stays the same for
+/// every chat (docs/decisions.md, package M8-5a2).
+#[must_use]
+pub fn first_message_with(
+    instructions: Option<&str>,
+    memory: &str,
+    overview: &str,
+    text: &str,
+) -> Message {
+    let mut out = String::new();
+    for part in [instructions.unwrap_or_default(), memory] {
+        let part = part.trim();
+        if !part.is_empty() {
+            out.push_str(part);
+            out.push_str("\n\n");
+        }
+    }
+    out.push_str(&format!(
         "<station>\n{}\n</station>\n\n{text}",
         short(overview, 12_000)
-    ))
+    ));
+    Message::user(out)
 }
 
 /// What `@name` mentions in a request add: each thing described.
@@ -4299,7 +4353,114 @@ mod tests {
                 list.iter().any(|n| n == "with-files")
                     && list.iter().any(|n| n == "openstation-plate")
             );
+            // The memory tools too, in every mode (M8-5a2).
+            for name in [memory::MEMORY_READ_TOOL, memory::MEMORY_WRITE_TOOL] {
+                let t = s
+                    .chat
+                    .tools
+                    .iter()
+                    .find(|t| t.name == name)
+                    .unwrap_or_else(|| panic!("{mode:?} has no {name}"));
+                assert!(!t.deferred, "{mode:?}: {name} is deferred");
+            }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Memory (M8-5a2)
+
+    #[test]
+    fn first_message_order_is_instructions_memory_station_request() {
+        let m = memory::Memory {
+            user: "- lead-in 5 mm on plates".into(),
+            station: Some((PathBuf::from("cell.ostation"), "- table at 600 mm".into())),
+        };
+        let first = first_message_with(
+            Some("<instructions>answer in millimetres</instructions>"),
+            &memory::for_model(&m),
+            "Table — fixture",
+            "Program the plate.",
+        )
+        .text();
+        let at = |what: &str| {
+            first
+                .find(what)
+                .unwrap_or_else(|| panic!("no {what} in {first}"))
+        };
+        assert_eq!(at("<instructions>"), 0, "{first}");
+        assert!(at("</instructions>") < at("<memory scope=\"user\">"));
+        assert!(at("<memory scope=\"user\">") < at("<memory scope=\"station\""));
+        assert!(at("<memory scope=\"station\"") < at("<station>"));
+        assert!(
+            first.ends_with("</station>\n\nProgram the plate."),
+            "{first}"
+        );
+        // Without instructions and memory: as before.
+        assert_eq!(
+            first_message_with(None, "", "Table", "Hi").text(),
+            "<station>\nTable\n</station>\n\nHi"
+        );
+        assert_eq!(
+            first_message("Hi", "Table").text(),
+            first_message_with(None, "", "Table", "Hi").text()
+        );
+        // The memory is counted with the station in the breakdown.
+        let b = ai_core::context::breakdown("", &[], &[Message::user(first.clone())]);
+        let mem = memory::for_model(&m).chars().count() as u64;
+        assert!(b.station * 4 >= mem, "{b:?}");
+    }
+
+    #[test]
+    fn compaction_keeps_the_memory_word_for_word() {
+        let p = ai_core::providers::presets().remove(0).provider;
+        let mut chat = Chat::new(&p);
+        let m = memory::Memory {
+            user: "- lead-in 5 mm on plates".into(),
+            station: None,
+        };
+        chat.memory_sent = memory::Blocks::of(&m);
+        chat.pins.push("use v200".to_owned());
+        chat.history.push(Message::user("program the plate"));
+        chat.history.push(Message::user("and the next one"));
+        apply_summary(&mut chat, "Plates programmed.");
+        let text = chat.history[0].text();
+        let kept = text
+            .find("Kept word for word through the summary:")
+            .unwrap_or_else(|| panic!("{text}"));
+        let block = text
+            .find(&chat.memory_sent.user)
+            .unwrap_or_else(|| panic!("{text}"));
+        let pinned = text
+            .find("Pinned by the user")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(kept < block && block < pinned, "{text}");
+        // Saved with the chat; an older chat has none.
+        let back = Chat::from_json(&chat.to_json()).unwrap();
+        assert_eq!(back.memory_sent, chat.memory_sent);
+        assert!(Chat::new(&p).to_json().get("memory_sent").is_none());
+    }
+
+    #[test]
+    fn the_memory_place_follows_the_settings() {
+        let dir = scratch("memory-place");
+        let ai = AiSettings::with_store(
+            Some(dir.clone()),
+            Arc::new(ai_core::secrets::MemoryStore::default()),
+        );
+        assert_eq!(
+            ai.memory_place().folder(),
+            Some(dir.join(memory::MEMORY_DIR))
+        );
+        // Settings in memory share one memory with their copies, never a
+        // file; two settings still compare by their settings alone.
+        let mem = AiSettings::in_memory();
+        let copy = mem.clone();
+        mem.memory_place()
+            .write(memory::Scope::User, None, "- kept")
+            .unwrap();
+        assert_eq!(copy.memory_place().load(None).user, "- kept");
+        assert_eq!(mem.memory_place().folder(), None);
+        assert_eq!(AiSettings::in_memory(), mem);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

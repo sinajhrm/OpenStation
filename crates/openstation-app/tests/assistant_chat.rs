@@ -602,8 +602,8 @@ fn the_small_tool_set_runs_any_command_by_its_text() {
     let seen = t.seen.lock().unwrap();
     assert_eq!(
         seen[0]["tools"].as_array().unwrap().len(),
-        9,
-        "command + five + read_more + skill + agent"
+        11,
+        "command + five + read_more + skill + agent + memory_read + memory_write"
     );
     assert!(matches!(
         chat.transcript.last(),
@@ -2587,8 +2587,10 @@ fn tool_names(body: &Value) -> Vec<String> {
 /// The always-loaded tools of the deferred mode (`read_more`, the
 /// assistant's tool for long results, in every mode; `skill`, its tool that
 /// loads a skill, in every mode while a skill can be loaded, M8-5a1;
-/// `agent`, its tool that asks a subagent, in every mode, M8-5b1).
-const LOADED: [&str; 11] = [
+/// `agent`, its tool that asks a subagent, in every mode, M8-5b1;
+/// `memory_read` and `memory_write`, its memory tools, in every mode,
+/// M8-5a2).
+const LOADED: [&str; 13] = [
     "tool_search",
     "call_tool",
     "overview",
@@ -2600,6 +2602,8 @@ const LOADED: [&str; 11] = [
     "read_more",
     "skill",
     "agent",
+    "memory_read",
+    "memory_write",
 ];
 
 #[test]
@@ -2630,8 +2634,8 @@ fn deferred_request_marks_every_engine_tool_but_the_core() {
     let tools = seen[0]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        openstation_app::agent::tools().len() + 5,
-        "every engine tool, the three of the assistant, its skill and agent tools"
+        openstation_app::agent::tools().len() + 7,
+        "every engine tool, the three of the assistant, its skill and agent tools, its two memory tools"
     );
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -3195,19 +3199,22 @@ fn per_chat_instructions_reach_the_model() {
         h.run("ai.ask text=\"And its width?\"").unwrap();
         settle(&mut h);
         // THEN the first request's first message holds the instructions,
-        // after the station and before the words.
+        // first, then the station, then the words (the order of the first
+        // message: docs/decisions.md, package M8-5a2).
         let seen = t.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 3, "backup open: {with_backup}");
         let first = message_text(&seen[0]["messages"][0]);
         assert!(
-            first.contains(
-                "<instructions>answer in millimetres</instructions>\n\nWhere is the table?"
-            ),
+            first.starts_with("<instructions>answer in millimetres</instructions>\n\n<station>"),
             "{first}"
         );
-        let station_end = first.find("</station>").expect("the station block");
-        let instr = first.find("<instructions>").expect("the instructions");
-        assert!(station_end < instr, "{first}");
+        assert!(
+            first.ends_with("</station>\n\nWhere is the table?"),
+            "{first}"
+        );
+        let station = first.find("<station>").expect("the station block");
+        let instr = first.find("</instructions>").expect("the instructions");
+        assert!(instr < station, "{first}");
         // The system prompt is the same bytes in every request and holds
         // no instructions.
         let system = seen[0]["system"].to_string();
@@ -3266,9 +3273,11 @@ fn a_declined_first_message_takes_its_instructions_back() {
     let seen = t.seen.lock().unwrap();
     let first = message_text(&seen[1]["messages"][0]);
     assert!(
-        first.contains(
-            "<instructions>answer in millimetres</instructions>\n\nWhere is the table, please?"
-        ),
+        first.starts_with("<instructions>answer in millimetres</instructions>\n\n<station>"),
+        "{first}"
+    );
+    assert!(
+        first.ends_with("\n\nWhere is the table, please?"),
         "{first}"
     );
     assert_eq!(s.chat.instructions_sent, "answer in millimetres");

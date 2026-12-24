@@ -937,6 +937,9 @@ impl OpenStationApp {
                             ui.separator();
                             self.skills_prefs(ui);
                             ui.separator();
+                            // The assistant's memory (M8-5a2).
+                            self.memory_prefs(ui);
+                            ui.separator();
                             self.mcp_prefs(ui);
                             ui.separator();
                             self.ext_prefs(ui);

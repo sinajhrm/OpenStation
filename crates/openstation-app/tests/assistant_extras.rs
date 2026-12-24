@@ -10,6 +10,12 @@
 //! Preferences list, and `/name` in the panel's input sending the skill's
 //! instructions with the message.
 //!
+//! E2E SC-M8-05, the memory part: the user's and the station's memory go
+//! in a chat's first message (after the instructions, before the station)
+//! and survive a summary word for word; a change reaches the model once;
+//! the model's `memory_write` follows the mode, and in Ask in the window a
+//! Remember card waits for the user's Keep.
+//!
 //! E2E SC-M8-07: the subagents part (read-only helpers on copies of the
 //! station) and the hooks part (a blocking `export.before` hook stops an
 //! export of a program that does not build; a `simulation.finished` hook's
@@ -525,6 +531,372 @@ fn sc_m8_05_slash_uses_a_skill_with_no_chat_open() {
         "{text}"
     );
     assert!(text.contains("ARGUMENTS: Path_10"), "{text}");
+}
+
+// ---- Memory (M8-5a2) --------------------------------------------------------
+
+/// Run an engine command with `ai` as the settings (the window's way).
+fn engine(app: &mut AppAutomation, ai: &AiSettings, line: &str) -> api::Outcome {
+    let mut settings = openstation_app::settings::Settings::in_memory();
+    settings.ai = ai.clone();
+    let mut ctx = Ctx {
+        app,
+        settings: Some(&mut settings),
+    };
+    api::run(&mut ctx, &Call::parse(line).unwrap()).unwrap_or_else(|e| panic!("{line}: {e}"))
+}
+
+/// The text of a request's last message.
+fn last_message_text(request: &Value) -> String {
+    let last = request["messages"].as_array().unwrap().last().unwrap();
+    last["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// E2E SC-M8-05, the memory part (first half): GIVEN the user's memory
+/// "lead-in 5 mm on plates" and the saved station's memory, WHEN a chat
+/// starts, THEN the first request carries `<memory scope="user">` with it
+/// and the station's block, after the chat's instructions and before the
+/// station; `ai.context`'s station part counts them; after a forced
+/// compaction the next request's summary keeps both word for word.
+#[test]
+fn memory_goes_in_the_first_message_and_after_compaction() {
+    let profile = scratch("memory-first");
+    let (ai, p) = settings(&profile);
+    let mut app = AppAutomation::new(AppState::demo());
+    // The station saved (its memory is keyed by its file), and the memory
+    // written through the engine.
+    app.state.station_path = Some(profile.join("cell.ostation"));
+    engine(
+        &mut app,
+        &ai,
+        "ai.memory.add scope=user text=\"lead-in 5 mm on plates\"",
+    );
+    engine(
+        &mut app,
+        &ai,
+        "ai.memory.add scope=station text=\"the table top is at 600 mm\"",
+    );
+    let t = Scripted::new(vec![
+        turn("Holes first, 5 mm lead-ins.", None),
+        // The summary a compaction asks for.
+        turn("Goal: program the plate with 5 mm lead-ins.", None),
+        turn("Going on.", None),
+    ]);
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.set_instructions("answer in millimetres");
+    s.send(&mut app, "Program the plate.").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    let seen = t.seen();
+    let first = seen[0]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let user = "<memory scope=\"user\">\n- lead-in 5 mm on plates\n</memory>";
+    let station =
+        "<memory scope=\"station\" of=\"cell.ostation\">\n- the table top is at 600 mm\n</memory>";
+    let at = |what: &str| {
+        first
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what} in {first}"))
+    };
+    assert!(at("<instructions>") < at(user), "{first}");
+    assert!(at(user) < at(station), "{first}");
+    assert!(at(station) < at("<station>"), "{first}");
+    assert!(first.ends_with("Program the plate."), "{first}");
+    // The system prompt holds no memory.
+    assert!(!seen[0]["system"].to_string().contains("lead-in 5 mm"));
+    // `ai.context` counts the memory with the station.
+    let (_, _, b) = s.context();
+    let mem = (user.chars().count() + station.chars().count()) as u64;
+    assert!(b.station * 4 >= mem, "{b:?}");
+    // A forced compaction: the next request's summary keeps both blocks
+    // word for word, apart from the user's pins.
+    s.chat.pins.push("use v200".to_owned());
+    s.compact(None).unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    s.send(&mut app, "Go on.").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    let seen = t.seen();
+    assert_eq!(seen.len(), 3);
+    let summary = seen[2]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let kept = summary
+        .find("Kept word for word through the summary")
+        .unwrap_or_else(|| panic!("{summary}"));
+    let pinned = summary
+        .find("Pinned by the user")
+        .unwrap_or_else(|| panic!("{summary}"));
+    for block in [user, station] {
+        let b = summary
+            .find(block)
+            .unwrap_or_else(|| panic!("{block} in {summary}"));
+        assert!(kept < b && b < pinned, "{summary}");
+    }
+    // Nothing changed since: no note in the request after the summary.
+    assert!(!seen[2].to_string().contains("memory-changed"));
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// A memory write follows the user's mode: Plan proposes, Auto writes,
+/// Ask without the window works as Plan; Ask in the window waits for the
+/// user's Keep (the Remember card's logic: the session hands the change to
+/// the window and writes nothing until the answer says keep).
+#[test]
+fn memory_write_follows_the_mode() {
+    let profile = scratch("memory-mode");
+    let (ai, p) = settings(&profile);
+    let user_file = profile.join("ai-memory").join("user.md");
+    let write = json!({"scope": "user", "op": "add", "text": "pierce delay 0.5 s"});
+    let run_headless = |mode: PermissionMode| {
+        let t = Scripted::new(vec![
+            turn("", Some(("m1", "memory_write", write.clone()))),
+            turn("Done.", None),
+        ]);
+        let mut app = AppAutomation::new(AppState::demo());
+        let chat = assistant::ask_headless(
+            &mut app,
+            &ai,
+            t.clone(),
+            &p,
+            "Remember the pierce delay.",
+            mode,
+            10,
+            &mut |_| {},
+        )
+        .unwrap();
+        let result = last_results(&t.seen()[1])[0].clone();
+        // The tool row the panel shows.
+        assert!(
+            chat.transcript
+                .iter()
+                .any(|x| matches!(x, Shown::Tool { name, .. } if name == "memory_write")),
+            "{mode:?}"
+        );
+        result
+    };
+    // Plan: proposed only.
+    let r = run_headless(PermissionMode::Plan);
+    assert!(r.starts_with("Plan mode: not written"), "{r}");
+    assert!(r.contains("add to your memory: pierce delay 0.5 s"), "{r}");
+    assert!(!user_file.exists());
+    // Ask without the window: as Plan.
+    let r = run_headless(PermissionMode::Ask);
+    assert!(
+        r.starts_with("Not written: without the OpenStation window"),
+        "{r}"
+    );
+    assert!(!user_file.exists());
+    // Auto: written.
+    let r = run_headless(PermissionMode::Auto);
+    assert!(r.starts_with("Written: added to your memory"), "{r}");
+    assert_eq!(
+        std::fs::read_to_string(&user_file).unwrap(),
+        "- pierce delay 0.5 s\n"
+    );
+    // A change that cannot be made is refused at once, in every mode.
+    let again = run_headless(PermissionMode::Auto);
+    assert!(
+        again.contains("not written: the memory holds that already"),
+        "{again}"
+    );
+
+    // Ask in the window, the station's memory: the change waits for the
+    // user; nothing is written until the answer says keep.
+    let station = profile.join("cell.ostation");
+    let station_write = json!({"scope": "station", "text": "the table top is at 600 mm"});
+    for keep in [false, true] {
+        let t = Scripted::new(vec![
+            turn("", Some(("m2", "memory_write", station_write.clone()))),
+            turn("Noted.", None),
+        ]);
+        let mut app = AppAutomation::new(AppState::demo());
+        app.state.station_path = Some(station.clone());
+        let mut s = Session::new(&ai, p.clone(), t.clone(), Arc::new(|| {}));
+        s.set_mode(PermissionMode::Ask, true);
+        s.send(&mut app, "Remember where the table top is.")
+            .unwrap();
+        let Step::Tools(calls) = until_still(&mut s) else {
+            panic!("the round waits for the user")
+        };
+        assert!(calls.is_empty(), "no engine call: {calls:?}");
+        let waiting = s.take_remember();
+        assert_eq!(waiting.len(), 1);
+        assert!(s.take_remember().is_empty(), "taken once");
+        let (i, proposal) = waiting.into_iter().next().unwrap();
+        assert_eq!(proposal.station.as_deref(), Some(station.as_path()));
+        assert_eq!(s.waiting(), 1);
+        assert_eq!(t.seen().len(), 1, "nothing sent while the card waits");
+        let shown = engine(&mut app, &ai, "ai.memory.show scope=station");
+        assert_eq!(shown.rows[1], "  (nothing remembered)", "{keep}");
+        // The card's answer: Keep runs the engine's command the proposal
+        // names (the window's way), Skip writes nothing.
+        let answer = if keep {
+            let call = proposal.call();
+            assert_eq!(
+                call.to_text(),
+                "ai.memory.add scope=station text=\"the table top is at 600 mm\""
+            );
+            let mut settings = openstation_app::settings::Settings::in_memory();
+            settings.ai = ai.clone();
+            let mut ctx = Ctx {
+                app: &mut app,
+                settings: Some(&mut settings),
+            };
+            api::run(&mut ctx, &call).unwrap();
+            s.memory_known(proposal.scope);
+            mcp::ToolResult::text(format!("Written: {}.", proposal.did()))
+        } else {
+            mcp::ToolResult::text("The user chose not to remember this; nothing was written.")
+        };
+        s.give(i, answer);
+        assert!(matches!(until_still(&mut s), Step::Finished));
+        let seen = t.seen();
+        assert_eq!(seen.len(), 2);
+        let result = &last_results(&seen[1])[0];
+        let shown = engine(&mut app, &ai, "ai.memory.show scope=station");
+        if keep {
+            assert!(
+                result.starts_with("Written: added to this station's memory"),
+                "{result}"
+            );
+            assert_eq!(shown.rows[1], "  1: - the table top is at 600 mm");
+            // The model wrote it itself: the next message carries no note.
+            assert_eq!(
+                s.chat.memory_sent.station,
+                "<memory scope=\"station\" of=\"cell.ostation\">\n- the table top is at 600 mm\n</memory>"
+            );
+        } else {
+            assert!(result.contains("not to remember"), "{result}");
+            assert_eq!(shown.rows[1], "  (nothing remembered)");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// The user edits the memory during a chat: the next message carries the
+/// change as a `<memory-changed>` note before the words, once.
+#[test]
+fn edited_memory_is_announced_once() {
+    let profile = scratch("memory-changed");
+    let (ai, p) = settings(&profile);
+    let mut app = AppAutomation::new(AppState::demo());
+    engine(
+        &mut app,
+        &ai,
+        "ai.memory.add scope=user text=\"lead-in 5 mm\"",
+    );
+    let t = Scripted::new(vec![
+        turn("First.", None),
+        turn("Second.", None),
+        turn("Third.", None),
+    ]);
+    let mut s = Session::new(&ai, p, t.clone(), Arc::new(|| {}));
+    s.send(&mut app, "Program the plate.").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    // The user changes it (the Memory editor's Save runs ai.memory.set).
+    engine(
+        &mut app,
+        &ai,
+        "ai.memory.set scope=user text=\"- lead-in 4 mm\"",
+    );
+    s.send(&mut app, "And the next plate?").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    s.send(&mut app, "And the third?").unwrap();
+    assert!(matches!(until_still(&mut s), Step::Finished));
+    let seen = t.seen();
+    assert_eq!(seen.len(), 3);
+    assert!(!last_message_text(&seen[0]).contains("memory-changed"));
+    assert_eq!(
+        last_message_text(&seen[1]),
+        "<memory-changed scope=\"user\">\n- lead-in 4 mm\n</memory-changed>\nAnd the next plate?"
+    );
+    // Once: the third request holds the one note (its two tags), in the
+    // second message, and its own last message none.
+    assert_eq!(last_message_text(&seen[2]), "And the third?");
+    assert_eq!(
+        seen[2].to_string().matches("memory-changed").count(),
+        2,
+        "one note"
+    );
+    // The first message still carries the memory as it was sent.
+    assert!(
+        seen[2]["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("- lead-in 5 mm")
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+/// E2E SC-M8-05, the memory part (second half), in the window driven frame
+/// by frame (no GPU): the `airemember` scene's model asks in Ask mode to
+/// remember a rule; a Remember card waits and nothing is written; Keep runs
+/// `ai.memory.add` (shown in the Command line) and the memory holds it.
+#[test]
+fn sc_m8_05_the_window_asks_to_remember_and_keep_writes_it() {
+    use openstation_app::ui::{Startup, testkit::Headless};
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    h.start_memory_demo();
+    let mut titles = Vec::new();
+    for _ in 0..600 {
+        h.frames(1);
+        titles = h.ai_card_titles();
+        if !titles.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        titles,
+        ["Remember this?"],
+        "{} cards; {:?}",
+        h.ai_cards_waiting(),
+        h.texts()
+    );
+    // The chat waits for the user (the card itself is drawn over the 3D
+    // view, which a window without a renderer does not reach: the
+    // `airemember` screenshot shows it); nothing is written yet.
+    assert!(
+        h.texts()
+            .iter()
+            .any(|t| t == "Waiting for you: 1 to apply or skip (the card over the 3D view)"),
+        "{:?}",
+        h.texts()
+    );
+    let shown = h.run("ai.memory.show scope=user").unwrap();
+    assert_eq!(shown.rows[1], "  (nothing remembered)");
+    // Keep.
+    h.answer_ai_card(true);
+    for _ in 0..600 {
+        h.frames(1);
+        if !h.assistant_settling() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(h.ai_card_titles().is_empty());
+    assert!(
+        h.status().starts_with("remembered: added to your memory"),
+        "{}",
+        h.status()
+    );
+    let commands = h.console_commands();
+    assert!(
+        commands
+            .iter()
+            .any(|c| c == "ai.memory.add scope=user text=\"Lead-ins on plates are 5 mm.\""),
+        "{commands:?}"
+    );
+    let shown = h.run("ai.memory.show scope=user").unwrap();
+    assert_eq!(shown.rows[1], "  1: - Lead-ins on plates are 5 mm.");
 }
 
 // ---- Subagents (M8-5b1) -----------------------------------------------------

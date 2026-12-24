@@ -359,6 +359,11 @@ impl OpenStationApp {
                 if super::aiskills::forgets_skills(&call.name) {
                     self.forget_skills();
                 }
+                // The Memory editors read the memory again after a command
+                // that changed it (M8-5a2).
+                if super::aimemory::changes_memory(&call.name) {
+                    self.forget_memory_editors();
+                }
                 // Preferences, Hooks keeps a test's answer and clears its
                 // form after a hook is added.
                 if call.name.to_ascii_lowercase().starts_with("hook.") {

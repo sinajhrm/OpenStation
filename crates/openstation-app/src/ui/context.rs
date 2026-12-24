@@ -472,7 +472,9 @@ impl OpenStationApp {
 /// `welcome`: the welcome card as a first start shows it (a verification
 /// run shows it only for this). `sample`: PlasmaCut-01 opened as File >
 /// Open sample station opens it, before `--demo-sim` runs it.
-pub const DEMO_MENUS: [&str; 57] = [
+/// `airemember`: in Ask mode the assistant asks to remember a rule of the
+/// user's; its Remember card waits over the 3D view.
+pub const DEMO_MENUS: [&str; 58] = [
     "context",
     "recent",
     "hover",
@@ -531,6 +533,8 @@ pub const DEMO_MENUS: [&str; 57] = [
     // The first run (REL-a5).
     "welcome",
     "sample",
+    // The assistant's memory (M8-5a2).
+    "airemember",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays

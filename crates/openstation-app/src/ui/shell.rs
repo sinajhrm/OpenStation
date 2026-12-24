@@ -268,8 +268,20 @@ impl OpenStationApp {
                     .set_file_name(suggested)
                     .save_file()
                 {
-                    self.automation.state.station_path = Some(with_extension(&path, "ostation"));
-                    self.save_station();
+                    // The assistant's memory of the station goes along to the
+                    // new name (M8-5a2), as the engine's `save path=` takes it.
+                    let before = crate::assistant::memory::station_of(&self.automation.state);
+                    let path = with_extension(&path, "ostation");
+                    self.automation.state.station_path = Some(path.clone());
+                    if self.save_station()
+                        && self
+                            .settings
+                            .ai
+                            .memory_place()
+                            .follow(before.as_deref(), &path)
+                    {
+                        log::info!(target: "ai", "the assistant's memory of the station went to its new name");
+                    }
                 }
             }
             Command::ExportPackage => {

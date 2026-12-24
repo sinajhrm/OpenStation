@@ -11,16 +11,26 @@
 //!
 //! Now: `skill` and `skill_read` (docs/decisions.md, package M8-5a1), and
 //! `agent` (package M8-5b1), which answers later: the session starts the
-//! subagent and gives its answer when it ends ([`agent_args`]).
+//! subagent and gives its answer when it ends ([`agent_args`]); and
+//! `memory_read` and `memory_write` (package M8-5a2), which the session
+//! answers from the chat's memory ([`memory_args`]): a write follows the
+//! user's mode, and in Ask in the window it waits for the user's Keep.
 
 use super::agents::AGENT_TOOL;
+use super::memory::{MEMORY_READ_TOOL, MEMORY_WRITE_TOOL};
 use super::skills::{self, Catalog, SKILL_READ_TOOL, SKILL_TOOL};
 use super::{CALL_TOOL, Chat};
 use mcp::{ToolResult, Value};
 
 /// The names of the assistant's extra tools: no engine command may take
 /// one as its tool name.
-pub const EXTRA_TOOLS: [&str; 3] = [SKILL_TOOL, SKILL_READ_TOOL, AGENT_TOOL];
+pub const EXTRA_TOOLS: [&str; 5] = [
+    SKILL_TOOL,
+    SKILL_READ_TOOL,
+    AGENT_TOOL,
+    MEMORY_READ_TOOL,
+    MEMORY_WRITE_TOOL,
+];
 
 /// One of the assistant's extra tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +41,10 @@ pub enum Extra {
     SkillRead,
     /// Ask a subagent (answered when it ends).
     Agent,
+    /// Read a memory (M8-5a2).
+    MemoryRead,
+    /// Change a memory, as the user's mode says (M8-5a2).
+    MemoryWrite,
 }
 
 /// The extra tool a tool name names.
@@ -40,6 +54,24 @@ pub fn route(name: &str) -> Option<Extra> {
         SKILL_TOOL => Some(Extra::Skill),
         SKILL_READ_TOOL => Some(Extra::SkillRead),
         AGENT_TOOL => Some(Extra::Agent),
+        MEMORY_READ_TOOL => Some(Extra::MemoryRead),
+        MEMORY_WRITE_TOOL => Some(Extra::MemoryWrite),
+        _ => None,
+    }
+}
+
+/// A model's call of a memory tool, directly or through `call_tool`, when
+/// the chat offers it: which one and its arguments (a call whose
+/// `call_tool` arguments cannot be read gives the reason). `None` for every
+/// other call.
+#[must_use]
+pub fn memory_args(
+    name: &str,
+    input: &Value,
+    chat: &Chat,
+) -> Option<(Extra, Result<Value, String>)> {
+    match routed(name, input, chat)? {
+        (e @ (Extra::MemoryRead | Extra::MemoryWrite), args) => Some((e, args)),
         _ => None,
     }
 }
@@ -99,8 +131,9 @@ pub fn answer_now(
     round: &[(String, String, ToolResult)],
 ) -> Option<(Extra, ToolResult)> {
     let (extra, args) = routed(name, input, chat)?;
-    // A subagent answers later ([`agent_args`]).
-    if extra == Extra::Agent {
+    // A subagent answers later ([`agent_args`]); the session answers the
+    // memory tools from the chat's memory ([`memory_args`]).
+    if matches!(extra, Extra::Agent | Extra::MemoryRead | Extra::MemoryWrite) {
         return None;
     }
     let args = match args {
@@ -112,7 +145,7 @@ pub fn answer_now(
         match extra {
             Extra::Skill => load(&args, chat, catalog, round),
             Extra::SkillRead => read(&args, chat, catalog, round),
-            Extra::Agent => return None,
+            Extra::Agent | Extra::MemoryRead | Extra::MemoryWrite => return None,
         },
     ))
 }

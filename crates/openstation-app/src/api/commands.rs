@@ -2445,6 +2445,78 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::skillcmds::folder,
     },
+    // ---- The assistant's memory (M8-5a2): `super::memorycmds`. Hidden from
+    // AI clients; the built-in assistant proposes through its own tool.
+    Spec {
+        name: "ai.memory.show",
+        summary: "The assistant's memory with numbered lines: yours (every chat) and the open station's (its chats), or one of them",
+        params: &[opt(
+            "scope",
+            Kind::Text,
+            "user (yours) or station (the open station's); both when left out",
+        )],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::memorycmds::show,
+    },
+    Spec {
+        name: "ai.memory.add",
+        summary: "Add a line to the assistant's memory; replace= replaces the one line that holds those words",
+        params: &[
+            req(
+                "scope",
+                Kind::Text,
+                "user (yours, every chat) or station (the open station's; it must be saved)",
+            ),
+            req("text", Kind::Text, "the line to remember"),
+            opt(
+                "replace",
+                Kind::Text,
+                "words of the one line this line replaces",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::memorycmds::add,
+    },
+    Spec {
+        name: "ai.memory.forget",
+        summary: "Remove the one line of the assistant's memory that holds these words (refused when none or several do)",
+        params: &[
+            req(
+                "scope",
+                Kind::Text,
+                "user (yours) or station (the open station's)",
+            ),
+            req("text", Kind::Text, "words of the line to remove"),
+        ],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::memorycmds::forget,
+    },
+    Spec {
+        name: "ai.memory.set",
+        summary: "Set the whole text of the assistant's memory (the Memory editors' Save); text=\"\" forgets it all",
+        params: &[
+            req(
+                "scope",
+                Kind::Text,
+                "user (yours) or station (the open station's)",
+            ),
+            opt("text", Kind::Text, "the whole memory, Markdown"),
+        ],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::memorycmds::set,
+    },
+    Spec {
+        name: "ai.memory.folder",
+        summary: "Show the assistant's memory folder in the system's file manager (the window; made when missing); otherwise say where it is",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::memorycmds::folder,
+    },
     // ---- The assistant's subagents (M8-5b1): `super::agentcmds`
     Spec {
         name: "ai.agent.list",
@@ -3673,9 +3745,17 @@ fn save(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
             .ok_or_else(|| ApiError::new("the station has not been saved yet: give path=…"))?,
     };
     crate::archive::save_file(s, &path).map_err(|e| ApiError::new(e.to_string()))?;
+    // The assistant's memory of the station goes along to a new name
+    // (M8-5a2).
+    let before = crate::assistant::memory::station_of(s);
     s.station_path = Some(path.clone());
     s.mark_saved();
     let mut message = format!("saved {}", path.display());
+    if let Some(settings) = ctx.settings.as_deref()
+        && settings.ai.memory_place().follow(before.as_deref(), &path)
+    {
+        message.push_str("; the assistant's memory of the station goes with it");
+    }
     super::remember_recent(&mut ctx.app.recent, &path, &mut message);
     Ok(Outcome::say(message))
 }

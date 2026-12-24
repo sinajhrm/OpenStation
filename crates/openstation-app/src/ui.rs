@@ -23,6 +23,9 @@ use viewport::snap::SnapMode;
 
 mod aimodels;
 mod aiskills;
+// The assistant's memory: the Memory view, Preferences, the Remember card's
+// answer (M8-5a2).
+mod aimemory;
 // The assistant's subagents' rows and their scene (M8-5b1).
 mod aiagents;
 mod aiwin;
@@ -1039,6 +1042,10 @@ impl OpenStationApp {
             Some("aiagents") if app.automation.state.cell.is_none() => {
                 app.agents_demo();
             }
+            // The assistant asks to remember; its Remember card (M8-5a2).
+            Some("airemember") if app.automation.state.cell.is_none() => {
+                app.memory_demo();
+            }
             // Hooks: a run's hook line, Preferences at Hooks (M8-5b2).
             Some("aihooks") if app.automation.state.cell.is_none() => {
                 app.hooks_demo();
@@ -1140,8 +1147,8 @@ impl OpenStationApp {
     // ---- Station archive (save / load / transfer package) ---------------
 
     /// Save to where the station was loaded from, or `station.ostation` in
-    /// the working directory on first save.
-    fn save_station(&mut self) {
+    /// the working directory on first save: `true` when it was saved.
+    fn save_station(&mut self) -> bool {
         let path = self
             .automation
             .state
@@ -1161,9 +1168,11 @@ impl OpenStationApp {
                 self.saved_now();
                 // The user's hooks (M8-5b2): `station.saved`.
                 self.fire_event(&crate::events::saved(&path));
+                true
             }
             Err(e) => {
                 self.status = tr(Text::StatusStationSaveFailed).replacen("{}", &e.to_string(), 1);
+                false
             }
         }
     }

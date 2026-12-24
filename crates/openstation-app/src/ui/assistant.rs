@@ -156,6 +156,9 @@ pub(super) struct AssistUi {
     /// The models lists being read, the summary model typed
     /// ([`super::aimodels`]; M8-2a10).
     pub(super) models: super::aimodels::ModelsUi,
+    /// The Memory view and Preferences, AI, Memory ([`super::aimemory`];
+    /// M8-5a2).
+    pub(super) memory: super::aimemory::MemoryUi,
 }
 
 /// Preferences' rows of kept keys ("key kept", "no key yet"). The window
@@ -946,8 +949,12 @@ impl OpenStationApp {
         // A models list that came in (M8-2a10).
         self.assistant_models_tick();
         self.assist_view_tick();
+        let mode = self.settings.ai.mode;
         let (step, declined, pictures) = match self.assist.session.as_mut() {
             Some(s) => {
+                // The model's memory writes follow the mode as set now; in
+                // Ask a Remember card asks the user (M8-5a2).
+                s.set_mode(mode, true);
                 let step = s.poll(false, &mut |_| {});
                 (
                     step,
@@ -1003,6 +1010,19 @@ impl OpenStationApp {
             }
             Step::Failed(e) => self.status = e,
             Step::Nothing | Step::Progress | Step::Finished | Step::Budget(_) => {}
+        }
+        // The round's memory writes waiting for the user: a Remember card
+        // each, answered like the other cards (M8-5a2).
+        let remember = self
+            .assist
+            .session
+            .as_mut()
+            .map(Session::take_remember)
+            .unwrap_or_default();
+        for (i, p) in remember {
+            let (tx, rx) = mpsc::channel();
+            self.remember_card(p, tx);
+            self.assist.waiting.push((i, rx));
         }
         let mut got = Vec::new();
         self.assist.waiting.retain(|(i, rx)| match rx.try_recv() {
@@ -1088,6 +1108,11 @@ impl OpenStationApp {
         ui.separator();
         if self.assist.chats.is_some() {
             self.assist_chat_list(ui);
+            return;
+        }
+        // The Memory view (M8-5a2).
+        if self.assist.memory.open {
+            self.memory_view(ui);
             return;
         }
         // The chat, then the input at the bottom.
@@ -1233,6 +1258,17 @@ impl OpenStationApp {
                     .clicked()
                 {
                     self.assist.chats = Some(self.assist_list());
+                    self.assist.memory.open = false;
+                }
+                // The Memory view (M8-5a2): read again each time it opens.
+                if ui
+                    .selectable_label(self.assist.memory.open, tw(W::AssistMemory))
+                    .on_hover_text(tw(W::AssistMemoryTip))
+                    .clicked()
+                {
+                    self.assist.memory.open = !self.assist.memory.open;
+                    self.assist.chats = None;
+                    self.forget_memory_editors();
                 }
                 if ui
                     .selectable_label(self.assist.instructions.is_some(), tw(W::AssistInstrButton))
@@ -2889,6 +2925,15 @@ fn flag_word(v: &str) -> Option<bool> {
 }
 
 impl OpenStationApp {
+    /// The open chat's model wrote a memory (the user's Keep): it knows the
+    /// change from the tool's result, so its next message carries no note
+    /// of it (M8-5a2).
+    pub(super) fn assistant_memory_known(&mut self, scope: assistant::memory::Scope) {
+        if let Some(s) = self.assist.session.as_mut() {
+            s.memory_known(scope);
+        }
+    }
+
     /// The mode a tool call of the open chat runs in: the settings' mode,
     /// except a change that "Apply all in this chat" or an allow rule
     /// covers runs in Ask as in Auto ([`assistant::allow::call_mode`]).

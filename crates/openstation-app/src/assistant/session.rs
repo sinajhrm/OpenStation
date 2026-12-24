@@ -138,6 +138,9 @@ struct Asked {
     /// The pictures that went with the words: a declined request gives
     /// them back too.
     pictures: Vec<Part>,
+    /// The memory as the model knew it before (M8-5a2): a declined request
+    /// takes the memory (or its change) it carried back out too.
+    memory_sent: super::memory::Blocks,
 }
 
 /// A chat going on.
@@ -246,6 +249,19 @@ pub struct Session {
     /// whether a turn follows, to ask the serving model once when that
     /// request fails.
     summary_retry: Option<(Option<String>, bool)>,
+    // ---- Memory (M8-5a2) ----
+    /// Where the memory is (none: a helper, which has no memory).
+    memory: Option<super::memory::Place>,
+    /// The station the chat was about at its last message: the station
+    /// scope of the memory.
+    station: Option<PathBuf>,
+    /// The mode the model's memory writes follow, and whether the window
+    /// is there to ask the user ([`Session::set_mode`]).
+    memory_mode: PermissionMode,
+    in_window: bool,
+    /// The open round's memory writes waiting for the user's Keep in the
+    /// window: their index and the change ([`Session::take_remember`]).
+    remember: Vec<(usize, super::memory::Proposal)>,
 }
 
 /// What a session is made of besides its chat (M8-5b1: a helper session is
@@ -266,6 +282,17 @@ struct Parts {
     /// The providers' models lists and the summary model (M8-2a10).
     models: Arc<super::models::ModelLists>,
     summary: Option<ai_core::providers::FallbackTarget>,
+    /// Where the memory is (M8-5a2; none for a helper).
+    memory: Option<super::memory::Place>,
+}
+
+/// `text` with its first letter in upper case ("your memory" at the start
+/// of a sentence).
+fn upper_first(text: &str) -> String {
+    let mut c = text.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// The run's log: how a turn of the assistant ended, never what it said
@@ -309,6 +336,10 @@ impl Session {
         if let Some(t) = agents::tool_spec(&s.agents) {
             s.chat.tools.push(t);
         }
+        // The memory tools, in every tool mode (M8-5a2).
+        if s.memory.is_some() {
+            s.chat.tools.extend(super::memory::tool_specs());
+        }
         s
     }
 
@@ -336,8 +367,11 @@ impl Session {
             agents: Arc::new(ai.agent_catalog()),
             models: Arc::clone(&ai.models),
             summary: ai.summary.clone(),
+            memory: Some(ai.memory_place()),
         };
-        Self::from_parts(parts, chat, provider, transport, wake)
+        let mut s = Self::from_parts(parts, chat, provider, transport, wake);
+        s.memory_mode = ai.mode;
+        s
     }
 
     /// A helper's session (a subagent, M8-5b1): `h`'s system prompt and
@@ -370,6 +404,8 @@ impl Session {
             // The parent's models lists; summaries to the serving model.
             models: Arc::clone(&env.models),
             summary: None,
+            // Helpers never read or write memory (M8-5a2).
+            memory: None,
         };
         let mut s = Self::from_parts(parts, chat, provider, Arc::clone(&env.transport), wake);
         s.bill_to = Some(h.bill_to.to_owned());
@@ -436,6 +472,11 @@ impl Session {
             models: p.models,
             summary: p.summary,
             summary_retry: None,
+            memory: p.memory,
+            station: None,
+            memory_mode: PermissionMode::default(),
+            in_window: false,
+            remember: Vec::new(),
         }
     }
 
@@ -709,6 +750,121 @@ impl Session {
             self.chat.skills.push(skill.name);
         }
         sent
+    }
+
+    // ---- Memory (M8-5a2) ----------------------------------------------------
+
+    /// The mode the model's memory writes follow (the settings' mode, as a
+    /// change of the station follows it) and whether the window is there:
+    /// Plan proposes only, Auto writes, Ask waits for the user's Keep in the
+    /// window ([`Session::take_remember`]); without the window Ask works as
+    /// Plan. Settings' mode when the session began; the window sets it
+    /// before each poll.
+    pub fn set_mode(&mut self, mode: PermissionMode, in_window: bool) {
+        self.memory_mode = mode;
+        self.in_window = in_window;
+    }
+
+    /// The open round's memory writes that wait for the user's Keep (Ask in
+    /// the window): each the call's index and the change. Taken once: the
+    /// window shows a card for each and gives its answer with
+    /// [`Session::give`].
+    pub fn take_remember(&mut self) -> Vec<(usize, super::memory::Proposal)> {
+        std::mem::take(&mut self.remember)
+    }
+
+    /// The station the chat was about at its last message (the station
+    /// scope of its memory; none for a station never saved).
+    #[must_use]
+    pub fn memory_station(&self) -> Option<&std::path::Path> {
+        self.station.as_deref()
+    }
+
+    /// One scope of the memory changed through the model's own write (in
+    /// Auto, or the user's Keep): the model has it from the tool's result,
+    /// so the next message carries no note of it.
+    pub fn memory_known(&mut self, scope: super::memory::Scope) {
+        let Some(place) = &self.memory else {
+            return;
+        };
+        let now = super::memory::Blocks::of(&place.load(self.station.as_deref()));
+        match scope {
+            super::memory::Scope::User => self.chat.memory_sent.user = now.user,
+            super::memory::Scope::Station => self.chat.memory_sent.station = now.station,
+        }
+    }
+
+    /// `memory_read`: one memory whole, with numbered lines.
+    fn memory_read(&self, args: &mcp::Value) -> mcp::ToolResult {
+        use super::memory::Scope;
+        let Some(place) = &self.memory else {
+            return mcp::ToolResult::error("there is no memory in this chat");
+        };
+        let scope = match args
+            .get("scope")
+            .and_then(mcp::Value::as_str)
+            .ok_or_else(|| "memory_read needs scope: user or station".to_owned())
+            .and_then(Scope::parse)
+        {
+            Ok(s) => s,
+            Err(e) => return mcp::ToolResult::error(e),
+        };
+        match place.read(scope, self.station.as_deref()) {
+            Ok(text) if text.trim().is_empty() => mcp::ToolResult::text(format!(
+                "{} is empty: nothing is remembered there yet",
+                upper_first(scope.whose())
+            )),
+            Ok(text) => {
+                let lines = super::memory::numbered(&text);
+                mcp::ToolResult::text(format!(
+                    "{} ({} lines):\n{}",
+                    upper_first(scope.whose()),
+                    lines.len(),
+                    lines.join("\n")
+                ))
+            }
+            Err(e) => mcp::ToolResult::error(e),
+        }
+    }
+
+    /// `memory_write` (the round's call `index`): what it asks is checked
+    /// first (a change that cannot be made is refused at once, with no card
+    /// for nothing), then the mode decides; `None` when it waits for the
+    /// user's Keep ([`Session::take_remember`]).
+    fn memory_write(&mut self, index: usize, args: &mcp::Value) -> Option<mcp::ToolResult> {
+        let Some(place) = self.memory.clone() else {
+            return Some(mcp::ToolResult::error("there is no memory in this chat"));
+        };
+        let p = match super::memory::Proposal::from_args(args, self.station.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return Some(mcp::ToolResult::error(e)),
+        };
+        if let Err(e) = place.preview(p.scope, p.station.as_deref(), &p.edit) {
+            return Some(mcp::ToolResult::error(format!("not written: {e}")));
+        }
+        let what = p.describe();
+        Some(match self.memory_mode {
+            PermissionMode::Auto => match place.edit(p.scope, p.station.as_deref(), &p.edit) {
+                Ok(_) => {
+                    self.memory_known(p.scope);
+                    mcp::ToolResult::text(format!(
+                        "Written: {}. The user can change it under Memory.",
+                        p.did()
+                    ))
+                }
+                Err(e) => mcp::ToolResult::error(format!("not written: {e}")),
+            },
+            PermissionMode::Ask if self.in_window => {
+                self.remember.push((index, p));
+                return None;
+            }
+            PermissionMode::Ask => mcp::ToolResult::text(format!(
+                "Not written: without the OpenStation window a memory is written only in Auto mode (the user decides). It would {what}."
+            )),
+            PermissionMode::Plan => mcp::ToolResult::text(format!(
+                "Plan mode: not written (the user decides). It would {what}."
+            )),
+        })
     }
 
     /// The last request reached no provider of its chain (the network, a
@@ -1144,21 +1300,43 @@ impl Session {
             shown: self.chat.transcript.len(),
             instructions_sent: self.chat.instructions_sent.clone(),
             pictures: images.clone(),
+            memory_sent: self.chat.memory_sent.clone(),
         };
         let shown_images = images.len();
+        // The memory as it is now (M8-5a2), for the station the chat is
+        // about now: whole in the first message, a change since as a note
+        // before the words.
+        self.station = super::memory::station_of(&app.state);
+        let memory = self
+            .memory
+            .as_ref()
+            .map(|m| m.load(self.station.as_deref()));
         // The chat's instructions: in the first message, later a change as
         // a note before the words (the system prompt never changes).
         let instructions = self.chat.instructions_for_next();
         if self.chat.history.is_empty() {
-            let body = match instructions {
-                Some(i) => format!("{i}\n\n{body}"),
-                None => body,
-            };
-            let first = super::first_message(&body, &super::overview(app));
+            let blocks = memory
+                .as_ref()
+                .map(super::memory::Blocks::of)
+                .unwrap_or_default();
+            let first = super::first_message_with(
+                instructions.as_deref(),
+                &blocks.first(),
+                &super::overview(app),
+                &body,
+            );
+            self.chat.memory_sent = blocks;
             self.chat.history.push(first);
         } else {
             if let Some(note) = instructions {
                 self.push_user(Part::Text(note));
+            }
+            if let Some(m) = &memory {
+                let (note, now) = super::memory::changes(m, &self.chat.memory_sent);
+                if let Some(note) = note {
+                    self.push_user(Part::Text(note));
+                    self.chat.memory_sent = now;
+                }
             }
             self.push_user(Part::Text(body));
         }
@@ -1266,6 +1444,9 @@ impl Session {
         if self.phase == Phase::Tools {
             self.close_round("The user stopped this before it ran.");
         }
+        // Memory writes waiting for the user's Keep are answered with the
+        // round's other calls (M8-5a2).
+        self.remember.clear();
         self.phase = Phase::Idle;
         self.asked = None;
         self.chat
@@ -1770,6 +1951,7 @@ impl Session {
         self.results = Vec::with_capacity(calls.len());
         self.given = Vec::with_capacity(calls.len());
         self.whole.clear();
+        self.remember.clear();
         let mut run = Vec::new();
         // The transcript row of the round's first call (`take_turn` added a
         // row per call, last), and the round's subagent calls (M8-5b1).
@@ -1790,6 +1972,23 @@ impl Session {
                 let r = super::results::read_more(&mut self.chat.stash, &input);
                 self.results.push((id, name, r));
                 self.given.push(true);
+                continue;
+            }
+            // The memory tools (M8-5a2), by name or through call_tool:
+            // answered here from the chat's memory, before the tool layer; a
+            // write in Ask in the window waits for the user's Keep.
+            if let Some((extra, args)) = super::extras::memory_args(&name, &input, &self.chat) {
+                let r = match args {
+                    Err(e) => Some(mcp::ToolResult::error(e)),
+                    Ok(a) if extra == super::extras::Extra::MemoryRead => {
+                        Some(self.memory_read(&a))
+                    }
+                    Ok(a) => self.memory_write(i, &a),
+                };
+                let given = r.is_some();
+                self.results
+                    .push((id, name, r.unwrap_or_else(|| mcp::ToolResult::text(""))));
+                self.given.push(given);
                 continue;
             }
             // The assistant's extra tools (skills), by name or through
@@ -1922,8 +2121,9 @@ impl Session {
         self.declined = Some(asked.text);
         self.declined_pictures = asked.pictures;
         // The instructions (or their change) left with the words: they go
-        // again with the next message.
+        // again with the next message. So does the memory (M8-5a2).
         self.chat.instructions_sent = asked.instructions_sent;
+        self.chat.memory_sent = asked.memory_sent;
         true
     }
 
@@ -1937,9 +2137,13 @@ impl Session {
         let (added, sent) = match &self.asked {
             Some(a) => (
                 self.chat.excluded.insert(a.shown),
-                Some(std::mem::replace(
-                    &mut self.chat.instructions_sent,
-                    a.instructions_sent.clone(),
+                Some((
+                    std::mem::replace(
+                        &mut self.chat.instructions_sent,
+                        a.instructions_sent.clone(),
+                    ),
+                    // The memory likewise (M8-5a2).
+                    std::mem::replace(&mut self.chat.memory_sent, a.memory_sent.clone()),
                 )),
             ),
             None => (false, None),
@@ -1948,8 +2152,9 @@ impl Session {
         if added && let Some(a) = &self.asked {
             self.chat.excluded.remove(&a.shown);
         }
-        if let Some(sent) = sent {
+        if let Some((sent, memory)) = sent {
             self.chat.instructions_sent = sent;
+            self.chat.memory_sent = memory;
         }
         r
     }

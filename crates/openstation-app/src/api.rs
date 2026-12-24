@@ -48,6 +48,8 @@ mod devcmds;
 // The assistant's skills (M8-5a1).
 mod skillcmds;
 pub use skillcmds::row as skill_row;
+// The assistant's memory (M8-5a2).
+mod memorycmds;
 // Keeping and forgetting kept keys in parts, for the window's background
 // path (REL-c3b).
 mod keystore;

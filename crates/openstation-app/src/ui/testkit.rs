@@ -781,6 +781,26 @@ impl Headless {
         self.app.ai_cards_waiting()
     }
 
+    /// The titles of the cards waiting for the user, the one shown first
+    /// (M8-5a2).
+    #[must_use]
+    pub fn ai_card_titles(&self) -> Vec<String> {
+        self.app.ai_card_titles()
+    }
+
+    /// Answer the card shown, as its buttons do: Apply, Answer or Keep
+    /// (`yes`), else Skip or Cancel.
+    pub fn answer_ai_card(&mut self, yes: bool) {
+        self.app.answer_first_card(yes);
+    }
+
+    /// Start the memory scene (`--demo-menu airemember`: in Ask mode the
+    /// assistant asks to remember a rule of the user's, a scripted provider,
+    /// no network; its Remember card waits) in the demo station.
+    pub fn start_memory_demo(&mut self) {
+        self.app.memory_demo();
+    }
+
     /// The status bar's sentence.
     #[must_use]
     pub fn status(&self) -> &str {

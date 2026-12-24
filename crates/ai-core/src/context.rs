@@ -53,7 +53,9 @@ pub struct Breakdown {
     pub pictures: u64,
     /// The station as the user's messages carry it: the text inside
     /// `<station>…</station>` and inside `<about name="…">…</about>` blocks
-    /// (a thing described with `@`), but for `module:` blocks.
+    /// (a thing described with `@`), but for `module:` blocks; and the
+    /// memory the user keeps for the assistant (`<memory …>…</memory>`,
+    /// `<memory-changed …>…</memory-changed>`).
     pub station: u64,
     /// What the user attached: pictures in the user's own messages and the
     /// text of `<about name="module:…">…</about>` blocks (`@module:Name`).
@@ -87,22 +89,36 @@ const ABOUT_OPEN: &str = "<about name=\"";
 const ABOUT_CLOSE: &str = "</about>";
 /// The name an `<about>` block of an attached module starts with.
 const MODULE_NAME: &str = "module:";
+/// The user's and the station's memory, counted with the station
+/// (OpenStation's `<memory scope="…">…</memory>` blocks and their
+/// `<memory-changed …>…</memory-changed>` notes; M8-5a2).
+const MEMORY_OPEN: &str = "<memory";
+const MEMORY_CLOSE: &str = "</memory>";
+const MEMORY_CHANGED_OPEN: &str = "<memory-changed";
+const MEMORY_CHANGED_CLOSE: &str = "</memory-changed>";
 
-/// The characters of `text` inside the station's blocks and inside the
-/// attached modules' blocks (tags included), in that order. A block without
-/// its closing tag runs to the end of the text.
+/// The characters of `text` inside the station's blocks (the memory's
+/// among them) and inside the attached modules' blocks (tags included), in
+/// that order. A block without its closing tag runs to the end of the text.
 fn tagged_chars(text: &str) -> (usize, usize) {
     let (mut station, mut attached) = (0, 0);
     let mut rest = text;
     loop {
-        let s = rest.find(STATION_OPEN);
-        let a = rest.find(ABOUT_OPEN);
-        let (at, close, module) = match (s, a) {
-            (None, None) => break,
-            (Some(s), Some(a)) if a < s => (a, ABOUT_CLOSE, true),
-            (Some(s), _) => (s, STATION_CLOSE, false),
-            (None, Some(a)) => (a, ABOUT_CLOSE, true),
+        // The block that opens first.
+        let first = [
+            (rest.find(STATION_OPEN), STATION_CLOSE, false),
+            (rest.find(ABOUT_OPEN), ABOUT_CLOSE, true),
+            (rest.find(MEMORY_OPEN), MEMORY_CLOSE, false),
+        ]
+        .into_iter()
+        .filter_map(|(at, close, module)| at.map(|at| (at, close, module)))
+        .min_by_key(|(at, ..)| *at);
+        let Some((at, mut close, module)) = first else {
+            break;
         };
+        if close == MEMORY_CLOSE && rest[at..].starts_with(MEMORY_CHANGED_OPEN) {
+            close = MEMORY_CHANGED_CLOSE;
+        }
         let block = &rest[at..];
         let end = block.find(close).map_or(block.len(), |i| i + close.len());
         let n = block[..end].chars().count();
@@ -477,5 +493,43 @@ mod tests {
             (0, chars("<about name=\"module:X\">abc"))
         );
         assert_eq!(tagged_chars("no blocks here"), (0, 0));
+    }
+
+    /// The memory the user keeps for the assistant (M8-5a2) counts with the
+    /// station: the first message's blocks and a later change note, never
+    /// the words around them.
+    #[test]
+    fn memory_is_counted_with_the_station_in_the_breakdown() {
+        let user = format!(
+            "<memory scope=\"user\">\n{}\n</memory>",
+            "- lead-in 5 mm on plates\n".repeat(20)
+        );
+        let station_memory = format!(
+            "<memory scope=\"station\" of=\"cell.ostation\">\n{}\n</memory>",
+            "- table at 600 mm\n".repeat(10)
+        );
+        let station = format!("<station>\n{}\n</station>", "table; ".repeat(30));
+        let words = "Program the plate.";
+        let text = format!("{user}\n\n{station_memory}\n\n{station}\n\n{words}");
+        let first = Message::user(text.clone());
+        let chars = |s: &str| s.chars().count();
+        let b = breakdown("", &[], std::slice::from_ref(&first));
+        assert_eq!(
+            b.station,
+            chars_tokens(chars(&user) + chars(&station_memory) + chars(&station))
+        );
+        assert_eq!(b.attachments, 0);
+        assert_eq!(b.total(), estimate(&text), "the total stays as it was");
+        assert!(b.messages > 0 && b.messages < estimate(words) + 3, "{b:?}");
+        // A change note later in the chat counts with the station too, to
+        // its own closing tag.
+        let note = "<memory-changed scope=\"user\">\n- lead-in 4 mm on plates\n</memory-changed>";
+        let later = format!("{note}\nGo on.");
+        assert_eq!(tagged_chars(&later), (chars(note), 0));
+        // A memory block left open runs to the end of the text.
+        assert_eq!(
+            tagged_chars("<memory scope=\"user\">x"),
+            (chars("<memory scope=\"user\">x"), 0)
+        );
     }
 }
