@@ -30,7 +30,8 @@
 //! - `--warm-start` makes runs of the opened backup start where a cycle
 //!   ends (the Run tab's "Start from");
 //! - `--tab <properties|run|rapid|io|export|robot>` (dev) opens that tab of
-//!   the backup panel, for verification shots (`edit` = `properties`);
+//!   the panels (a station's too; `export` is a backup's only), for
+//!   verification shots (`edit` = `properties`);
 //! - `--tool <select|move|rotate|scale|place>` (dev) starts with that
 //!   viewport tool (the toolbar's Q/W/E/R/T);
 //! - `--shortcuts` (dev) opens the keyboard-shortcuts window (F1);

@@ -183,6 +183,23 @@ pub enum SmokeMode {
     PerfCheck,
 }
 
+/// A station's panel and Program view for a backup panel's tab (`--tab`);
+/// `None` for the Export tab, which a station does not have.
+fn station_tabs_for(t: cell::CellTab) -> Option<(StationTab, Option<ProgramTab>)> {
+    use cell::CellTab as T;
+    Some(match t {
+        T::Edit => (StationTab::Properties, None),
+        T::Geometry => (StationTab::Geometry, None),
+        T::Path => (StationTab::Program, Some(ProgramTab::Rows)),
+        T::Edges => (StationTab::Program, Some(ProgramTab::Edges)),
+        T::Optimize => (StationTab::Program, Some(ProgramTab::Optimize)),
+        T::Text => (StationTab::Program, Some(ProgramTab::Rapid)),
+        T::Run | T::Io => (StationTab::Simulation, None),
+        T::Robot => (StationTab::Robot, None),
+        T::Export => return None,
+    })
+}
+
 /// Screenshot request progress for [`SmokeMode::Shot`].
 const SHOT_IDLE: u8 = 0;
 const SHOT_REQUESTED: u8 = 1;
@@ -507,7 +524,8 @@ pub struct Startup {
     pub crash_test: bool,
 }
 
-/// The `--tab` values: the backup panel's tabs.
+/// The `--tab` values: the panels' tabs, for a station and a backup alike
+/// (`export` is a backup's only).
 pub const TAB_FLAGS: [&str; 12] = [
     "properties",
     "edit",
@@ -824,6 +842,14 @@ impl OpenStationApp {
         }
         if let Some(t) = tab.as_deref().and_then(cell::CellTab::from_flag) {
             app.cell_ui.tab = t;
+            // A station's panels keep fields of their own: the same tab
+            // there, so the flag shows one tab whatever is open.
+            if let Some((station, program)) = station_tabs_for(t) {
+                app.station_tab = station;
+                if let Some(p) = program {
+                    app.program_tab = p;
+                }
+            }
             if t == cell::CellTab::Optimize {
                 app.analyze_now();
             }

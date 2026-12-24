@@ -3599,7 +3599,8 @@ window's close button. Useful flags:
 - `--warm-start` — runs of the opened backup start where a cycle ends
   (the Run tab's **Start from**).
 - `--tab <properties|run|rapid|io|export|robot>` — open that tab of the
-  backup panel; for screenshots.
+  panels, for a station as for a backup (`export` is a backup's only); for
+  screenshots.
 - `--tool <select|move|rotate|scale|place>` — start with that tool.
 - `--shortcuts` — open the keyboard-shortcuts window; for screenshots.
 - `--demo-drag` — with `--select`, `--tool` and `--smoke-shot`: drag the

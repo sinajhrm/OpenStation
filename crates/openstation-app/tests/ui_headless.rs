@@ -3693,6 +3693,45 @@ fn io_tab_now_column_keeps_one_width_while_the_playback_moves() {
     );
 }
 
+/// `--tab` (the verification screenshots' start flag) shows the same tab
+/// for a station as for an opened backup: `rapid` is Program ▸ RAPID with
+/// its "Runs the RAPID code as written" row, `io` is Simulation ▸ I/O.
+#[test]
+fn tab_flag_shows_the_same_tab_for_a_station_and_a_backup() {
+    use openstation_app::i18n::{WorkText as W, tw};
+
+    for with_backup in [false, true] {
+        for (flag, panel) in [("rapid", "Program"), ("io", "Simulation")] {
+            let mut h = Headless::new(Startup {
+                tab: Some(flag.to_owned()),
+                sample_cell: with_backup,
+                ..Startup::default()
+            });
+            h.set_size(eframe::egui::vec2(1280.0, 2000.0));
+            h.frames(3);
+            let shown = h.panel_shown();
+            if with_backup {
+                assert!(h.app.automation.state.cell.is_some());
+            } else {
+                assert!(
+                    shown.contains(&format!("station tab {panel}")),
+                    "{flag}: {shown}"
+                );
+            }
+            let texts = h.texts();
+            let want = if flag == "rapid" {
+                tw(W::RunsCodeRow).to_owned()
+            } else {
+                tw(W::IoTabSignals).to_uppercase()
+            };
+            assert!(
+                texts.contains(&want),
+                "backup {with_backup}, --tab {flag}: {want:?} not drawn ({shown})"
+            );
+        }
+    }
+}
+
 /// The automatic answer has one editor, the I/O tab: the Run tab shows it
 /// and leads there, and drawing the Run tab never writes it back (a
 /// backup's Run tab once kept its own copy, which overwrote the I/O tab's
