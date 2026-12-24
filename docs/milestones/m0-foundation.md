@@ -23,7 +23,7 @@ Goal: a buildable skeleton on all three OSes, green CI, and the one big decision
 
 ## Acceptance
 
-- [ ] `cargo build && cargo test` green on all three OSes in CI. *(workflow written; [UNVERIFIED] — no GitHub remote yet, deferred by user 2026-12-03)*
-- [ ] Blank application window opens on all three OSes. *(SC-M0-01 **verified on Windows** 2026-12-03 — window title, smoke run, exit 0; macOS/Linux pending CI, see decisions.md ADR-005 resolution)*
+- [x] `cargo build && cargo test` green on all three OSes in CI. *(The workflow was written on 2026-12-03; there was no GitHub remote until 2026-12-23. **2026-12-23: CI run 51475565364 (commit 8fcb641) was green on all three.** Its job `build-test-lint` passed the format check, clippy with warnings denied, the build and the tests on `windows-latest` (1 221 tests passed), `ubuntu-latest` (1 217) and `macos-latest` (1 217), 0 failed. Before it: in run 1 Windows passed and one test failed on Linux and one on macOS (both corrected); in run 2 Linux and Windows passed and the macOS job was never given a runner. Later runs: progress.md, session 2026-12-23 (c).)*
+- [x] Blank application window opens on all three OSes. *(SC-M0-01. Windows: verified locally on 2026-12-03 — window title, smoke run, exit 0. **All three in CI on 2026-12-23**, run 51475565364: the job `app-smoke` printed "smoke: window opened and closed cleanly" on `windows-latest`, `macos-latest` and `ubuntu-latest`. Linux ran under a virtual X display with Mesa's software Vulkan driver, so a real Linux desktop session (X11 or Wayland) is still [UNVERIFIED]; see decisions.md, ADR-005 resolution.)*
 - [x] CHANGELOG.md and docs/USER_GUIDE.md exist; roadmap carries every milestone's status.
 - [x] ADR-001 written into [../decisions.md](../decisions.md) — **approved by user 2026-12-03** (egui + wgpu via eframe).

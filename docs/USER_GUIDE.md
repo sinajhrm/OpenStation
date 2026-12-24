@@ -569,6 +569,19 @@ you type:
 
 In a script, write the colour without `#` (a `#` starts a comment).
 
+**Placing targets by snap** (target commands):
+
+| Command | What it does |
+|---|---|
+| `snap.mode mode=…` | Where a placed target lands on the surface under it: `vertex` (the nearest corner of the face), `edge` (the midpoint of the face's nearest edge), `face` (the face's centre), `circle` (the centre of the nearest exact circle, such as a hole rim of a STEP or SAT part), `free` (the point itself). The same setting as the snap bar and the ribbon's snap buttons. Not an undo step and not saved with the station. |
+| `target.snap at=x,y,z [dir=x,y,z] [mode=…] [name=…] [wobj=…]` | Places a target as a click with the Place tool does, without a pointer. OpenStation looks along `dir` (default `0,0,-1`, straight down) on the line through `at` and takes the first visible surface on that line, wherever on the line `at` is; hidden parts are not hit. `mode` is the snap for this target only (default: the snap mode set). `name` defaults to the next free `Target_N`; it must be a free RAPID name. `wobj` expresses the target in that work object (default: the world). The tool's Z points into the surface. One undo step. |
+| `target.snap at=… path=<routine> [before=…\|after=…] …` | With a backup open: adds a move to a new robtarget there to the routine (at its end, or before/after one of its moves), written with the speed, zone, tool and work object of the move next to it. `path=` is needed with a backup; `wobj=` is for a station only. One undo step. |
+
+Example: `snap.mode mode=edge` then `target.snap at=1550,-40,730
+name=pEdge` puts `pEdge` on the midpoint of the plate edge nearest to
+(1550, -40). In a station, `target.snap` does not take `path=`: place the
+target, then add it with `path.add path=… target=…`.
+
 Wherever a command takes `objects=`, an entry can be a name (`*` for any
 run of characters, capitals ignored), `@sel`, `@all`, or `id:<n>`:
 exactly the object with that id. Names need not be unique (a file
@@ -659,6 +672,17 @@ tab and click **Assistant**. It opens beside the other panels.
 
 In every mode, opening, saving, importing, a new station and the exports
 ask first. Undo takes back any change the assistant made.
+
+**A declined request.** A provider can decline a request (a safety
+refusal). The panel then shows a notice with the provider's category ("no
+category" when it names none) and the start of what the model had
+written. Nothing the declined answer asked for is run, and the answer is
+not sent back to the provider later. If the model declined your request at
+once, your words go back into the input box (before anything you have
+typed since) so you can rephrase them, and the message is marked as left
+out of summaries. If it declined in the middle of a tool loop, the work
+done so far stays and your next message goes on from it. A declined turn
+is still recorded in the usage log: a refusal partway through is billed.
 
 **Context and cost.** The line under the mode shows how full the
 assistant's memory of this chat is (its *context*), the tokens used and,
@@ -795,13 +819,28 @@ open (see the end of this section).
 
 **File ▸ New station…** (Ctrl+N) asks for:
 - a **Name**;
-- the **Robot**. Only robots whose kinematics and axis limits this build
-  carries from ABB's data are listed. Today that is the ABB IRB
-  4600-40/2.55;
+- the **Robot** (see below);
 - the **RobotWare** release the program is checked against (6.10.01 unless
   you change it);
 - where the **robot base** stands;
 - whether to **add a table** in front of the robot.
+
+**Robot.** Pick the robot of your cell. OpenStation carries six ABB
+robots: the IRB 1200-7/0.7 and IRB 1200-5/0.9, and the IRB 4600-60/2.05,
+IRB 4600-45/2.05, IRB 4600-40/2.55 and IRB 4600-20/2.50, each listed with
+its payload and reach. Their link lengths, axis ranges, axis speeds and
+accelerations come from ABB's product specifications (IRB 1200:
+3HAC046982-001 revision V; IRB 4600: 3HAC032885-001 revision AK). The
+robot's shape on screen is an approximation drawn from the dimensions in
+those specifications, not ABB's CAD model: use it to see the robot, not to
+judge clearances to the millimetre. The robot's Properties card says so
+too. "Add a table in front of the robot" places a table the chosen robot
+reaches with the default tool: 1.6 m in front for an IRB 4600, 400 mm in
+front and 250 mm high for an IRB 1200.
+
+The Command line does the same: `robot.models` lists the robots with their
+sources (and marks the one in use `current`), and `station.new name=Cell
+robot=irb1200-7-0.7 table=true` makes a station with one.
 
 **Create** replaces what is open. The new station has the robot, the table
 and one empty path, Path_10. The undo history starts empty, and the
@@ -906,6 +945,9 @@ mode; click **Vertex**, **Edge midpoint**, **Face origin**, **Circle
 centre** or **Free point** there to change it. Where nothing can be taken —
 Circle centre on a part without exact hole rims (only STEP and SAT parts
 have them) — a crossed ring says so.
+
+Choosing a snap mode in the snap bar, the ribbon or the Geometry tab runs
+`snap.mode`, so it also appears in the Command line.
 
 ### Measuring (D)
 
@@ -1310,6 +1352,13 @@ robot, as for every configuration OpenStation writes.
     start with `--open part.step`); they load as parts in station
     millimetres, at the station origin, selected — drag them into place
     with the Move tool or type their **Placement** in Properties.
+    STL and OBJ files carry no units, so they are read as millimetres
+    with Z up; glTF files are in metres with Y up (the glTF standard) and
+    are turned into millimetres with Z up. A part takes its file's name
+    without the extension. The Command line and scripts import with
+    `import path=<file>` (one undo step); a file that cannot be read is
+    refused with "Import of <file> failed:" and the reason, as in the
+    status bar.
   - **Exact CAD from STEP or SAT:** a STEP or SAT part keeps its real geometry. Its
     edges are the CAD edges (no triangle diagonals in Shaded + edges or
     Wireframe), and every circular edge (hole rims, bosses, fillets'
@@ -1384,6 +1433,13 @@ robot, as for every configuration OpenStation writes.
   animates the robot along the simulated trajectory while the
   viewport draws the **TCP path** — the part already traversed in
   orange, the rest dimmed.
+- **Singularities in the run log.** A linear or circular move that comes
+  near a singularity says so in the run log, once per kind, with the
+  closest value and the time: within 2° of the wrist singularity (axis 5
+  at 0°), within 50 mm of the shoulder singularity (the wrist centre over
+  the base, on the axis-1 line) or within 2° of the elbow singularity
+  (the arm stretched straight or folded flat). Joint moves are not
+  reported. The limits are OpenStation's choice, not ABB's.
 - **The programmed path is drawn before you simulate**: from the robot's
   flange through each row's target — MoveJ grey, MoveL cyan, MoveC
   violet along the real arc. A MoveJ is drawn as a straight line that
@@ -1420,6 +1476,44 @@ robot, as for every configuration OpenStation writes.
   tool starts to turn later than the zone's documented edge, so that it
   never swings the wrong way first. This rule departs from the manual's
   sizes (decisions.md, A-M3-3).
+- **Motion settings and motion arguments in RAPID code.** When the
+  virtual controller runs RAPID as written (a routine of an opened backup,
+  or a module in the Code tab), it follows these:
+  - `AccSet Acc, Ramp`: `Acc` is the percentage of the normal
+    acceleration and deceleration for the moves after it, linear,
+    circular and joint. `AccSet 50, 100` doubles the time a move needs to
+    reach its speed and to brake. A value below 20 counts as 20. `Ramp`
+    and `\FinePointRamp` are read and checked, but they do not change the
+    run: OpenStation has no model of how fast the acceleration itself
+    builds up. The log says so once.
+  - `\V`, `\T` and `\Z` in a move instruction: `MoveL p, v1000 \V:=300,
+    ...` runs the TCP at 300 mm/s; `MoveL p, v1000 \T:=5, ...` takes 5 s
+    plus the time to speed up and brake (the manual: from or to a stop
+    point "the actual movement time will be larger than the programmed
+    time"); `MoveL p, v500, z50 \Z:=10, ...` rounds the corner with a
+    10 mm zone. `\Z` on a stop point (`fine`) changes nothing, and the log
+    says so. A move takes `\V` or `\T`, not both.
+  - `ConfJ \Off`: a `MoveJ` goes to the nearest solution that keeps the
+    arm as it is (the same side of axis 1 and the same elbow), whatever
+    configuration the target names. With `ConfJ \On`, the default, it goes
+    to the configuration in the target.
+  - `VelSet`, `PathAccLim`, `SingArea \Wrist` and `SingArea \LockAxis4`
+    are accepted and noted in the log, and the run goes on as if they
+    were not there: speeds as programmed, acceleration as set by
+    `AccSet`, the tool's orientation kept as programmed on linear and
+    circular moves. A program that relies on one of them can therefore
+    take a different time in OpenStation than on the controller; near a
+    wrist singularity a program written for `SingArea \Wrist` may run
+    slower here. `ConfL` is accepted and changes nothing here (the reach
+    and configuration check is where configurations of linear moves are
+    looked at).
+  - All settings are back at their defaults when a run starts.
+
+  These instructions take effect only where the code runs as written. A
+  station's own program is generated from its paths and targets, and Code
+  to Station keeps moves, targets, work objects and the tool: `AccSet`,
+  `\V` and the others stay in the code and are not part of the program a
+  station simulates.
 - **The RAPID tab** (Properties panel, "Program", **RAPID** tab): the
   module text itself, prefilled from your rows. Edit it freely —
   including instructions the rows cannot express yet, like `Set` or
@@ -1434,6 +1528,13 @@ robot, as for every configuration OpenStation writes.
   Open… or drop it into the window — the whole station,
   robot pose and program come back exactly, and a simulation after
   loading matches the one before saving.
+
+  A station file remembers its robot. Stations with an IRB 4600-40/2.55
+  are written as before, so older OpenStation builds still open them; a
+  station with another robot is written as format version 5, which older
+  builds refuse instead of showing the wrong robot. If a station is linked
+  to a controller backup whose robot differs, the station keeps its own
+  robot and the status line says so.
 - **Export transfer package…** (File menu): asks for a folder and writes
   `<module>_package/` in it, containing
   `RAPID/TASK1/PROGMOD/<module>.mod` and `station.ostation` under a
@@ -1450,8 +1551,8 @@ robot, as for every configuration OpenStation writes.
     character of the problem and `~` under the rest of it on that line.
     Tabs in front of the problem are repeated in the caret line, so the
     caret lines up whatever width your terminal gives a tab.
-- The workspace builds and its tests pass on Windows (macOS and Linux
-  await CI).
+- The workspace builds and its tests pass on Windows. In CI it also
+  compiles and passes clippy on Linux and macOS.
 
 ## Controller backups: open, edit, simulate, write back
 
@@ -1467,6 +1568,13 @@ of its motion task (`T_ROB1`).
    modules, targets and moves were found and whether the program builds
    for the backup's RobotWare version (the same checker as
    `rapid_check`).
+
+   OpenStation reads the robot from the backup's product list. An IRB
+   1200 or IRB 4600 variant it carries is shown and simulated as that
+   robot. A backup with any other robot opens so you can read and edit
+   its program, but OpenStation will not simulate it or check reach; the
+   Controller tab shows that backup's own robot line with "(not modelled;
+   the virtual controller cannot run it)".
 2. **Look at it.** The 3D view shows the robot, every work object (a
    coordinate triad), every target (a small cross with a short line
    along the tool's approach axis) and every move's programmed path:
@@ -1652,8 +1760,10 @@ What is not verified yet, and what to do about it:
   that move; use **Start from: Where a cycle ends** (or the **Run again
   from where a cycle ends** button) for the cycle time of a program that
   runs in a loop, or jog the robot to where the real one starts.
-- Only the IRB 4600-40/2.55 is modeled; a backup for another robot opens
-  and can be edited and written, but does not simulate or check reach.
+- Only the six catalog robots (IRB 1200-7/0.7, IRB 1200-5/0.9,
+  IRB 4600-60/2.05, -45/2.05, -40/2.55, -20/2.50) are modelled; a backup
+  for another robot opens and can be edited and written, but does not
+  simulate or check reach.
 
 ## A program from scratch to the controller
 
@@ -1812,6 +1922,11 @@ and data with their types; click one to go there.
   newer than 6.16.04, these arguments are not checked, because that
   manual is not the one that describes them. About one builtin in seven
   is not checked either, where the manual's own syntax text is unclear.
+
+  In a station, a text with such an error is not taken: Code ▸ To station
+  (and `rapid.write`) says why and the program stays as it was. In an
+  opened backup the module text is kept as you wrote it, and Check
+  (`program.check`) lists the error with its line until it is corrected.
 - **Apply** (backups): writes each changed module into the opened backup,
   one undo step per module; the 3D targets and paths follow. A station's
   code is edited in place, so there is nothing to apply.
@@ -2111,6 +2226,26 @@ cargo test --workspace      # Windows: add --target x86_64-pc-windows-msvc
 
 Expected: a clean build and all tests passing. If either fails on a supported
 platform, that is a bug — please report it with the full output.
+
+**Checking that the code compiles for Linux and macOS from Windows.** You
+can find most Linux or macOS compile errors before you push, without a Mac
+or a Linux machine. Install the two standard libraries once (a one-time
+download): `rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin`.
+Then run, in a build folder of its own (outside a synced folder):
+
+```
+cargo clippy --workspace --all-targets --locked --offline --target x86_64-unknown-linux-gnu -- -D warnings
+cargo clippy --workspace --all-targets --locked --offline --target aarch64-apple-darwin -- -D warnings
+```
+
+If cargo reports a missing crate for one of these targets, run `cargo fetch
+--locked --target <target>` once and repeat. This only checks the code:
+nothing is linked or run for the other system, so tests on Linux and macOS
+still run in CI (the `check` job on `ubuntu-latest` and `macos-latest`).
+The launchers get an `xcheck` command for this later.
+
+How to run the project's other checks (parse speed, coverage, the fuzz
+engine) is in `docs/testing.md`, "Running the checks".
 
 ## Running the application
 

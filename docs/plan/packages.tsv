@@ -1,18 +1,18 @@
 id	brief	kind	size	layer	status	depends_on	title
 ENG-1	eng-1	app	S	0	done		api::Spec gains CmdKind; is_reading and the ask rules derive from it
 M1-a1	m1-toolchain	lib	M	0	done		Public span stripper, diagnostic hygiene, whole-corpus round-trip
-M1-a2a	m1-toolchain	lib	S	0	open		Generic fuzz engine in dev-only fuzzkit crate
+M1-a2a	m1-toolchain	lib	S	0	done		Generic fuzz engine in dev-only fuzzkit crate
 M1-a2b	m1-toolchain	lib	M	1	open	M1-a1,M1-a2a	RAPID fuzzer, 60 s local run, crash fixes
 M1-a3	m1-toolchain	lib	S	2	open	M1-a2b	Nightly CI fuzzing: stable-fuzz job and cargo-fuzz targets
 M1-a4	m1-toolchain	lib	M	0	done		Builtin argument checks from RW6 Syntax blocks: single signature table
-M1-a6	m1-toolchain	app	S	1	open	M1-a4	E2E SC-M1-01: builtin argument checks in station and backup
-M1-a5	m1-toolchain	lib	S	0	open		Parse budget, regression gate, CI bench job, coverage script
+M1-a6	m1-toolchain	app	S	1	done	M1-a4	E2E SC-M1-01: builtin argument checks in station and backup
+M1-a5	m1-toolchain	lib	S	0	done		Parse budget, regression gate, CI bench job, coverage script
 M2-a1	m2-display-snap	app	S	0	done		Snap face outline for Vertex and Edge-midpoint in the app
 M2-a2	m2-display-snap	app	M	1	done	ENG-1,M2-a1	Display modes: render plan, display.* engine commands, undo, UI wiring
-M2-a3	m2-display-snap	app	M	2	open	M2-a1,M2-a2	Hook display/snap/place-on-ray ops, snap commands, trial_copy, SC-M2-13
+M2-a3	m2-display-snap	app	M	2	done	M2-a1,M2-a2	Hook display/snap/place-on-ray ops, snap commands, trial_copy, SC-M2-13
 M2-a4	m2-display-snap	app	S	3	open	M2-a3	Target RobotWare editable: station.robotware, Controller card, SC-M2-19
 M2-a5	m2-display-snap	app	M	3	open	M2-a2,M2-a3	Headless window harness, hide/show/hover scenario, Open recent through engine
-M2-a6	m2-display-snap	app	S	2	open	M2-a2	Mesh import scenario with hand-written STL, OBJ, glTF samples (SC-M2-14)
+M2-a6	m2-display-snap	app	S	2	done	M2-a2	Mesh import scenario with hand-written STL, OBJ, glTF samples (SC-M2-14)
 M2-a7	m2-display-snap	app	M	4	open	M2-a5	Paths & targets tree menu mappers and path.teach command (SC-M2-17)
 M2-a8	m2-display-snap	app	S	3	open	M2-a3	Viewport playback commands playback.seek|play|pause|rewind (SC-M2-18)
 M2-b1	m2-perf	app	M	2	open	M2-a2	Perf harness first: generated torus, orbit step, vsync switch, perf commands, launcher
@@ -30,11 +30,11 @@ M2-c4	m2-step	lib	S	5	optional	M2-c3,M2-c7	Optional: surfaces of revolution and 
 M2-c6	m2-step	app	M	5	open	M2-c3,M2-c5,M2-b3	Station parts per leaf, import as= and import.check, SC-M2-22/23
 M2-d1	m2-robots	lib	S	0	done		Robot catalog in station-model, RobotModel::from_description, IK beyond +-180 degrees
 M2-d2	m2-robots	lib	S	1	done	M2-d1	Approximate link shells and their convex pieces generated from the description
-M2-d3	m2-robots	app	M	2	open	M2-d1,M2-d2	App: every catalog robot in New station, .ostation, backups, engine, SC-M2-21
+M2-d3	m2-robots	app	M	2	done	M2-d1,M2-d2	App: every catalog robot in New station, .ostation, backups, engine, SC-M2-21
 M3-c1	m3-tests-motion	lib	M	0	done		Planner limits: exact sampler, local joint caps, curvature and reorientation caps
 M3-c2	m3-tests-motion	lib	M	1	done	M3-c1	Reorientation zones: pzone_ori/zone_ori decoded, C1 orientation blend windows
-M3-c3	m3-tests-motion	lib	M	2	open	M3-c2,M3-c1	Motion settings in the VC: AccSet, \V \T \Z, recorded VelSet/PathAccLim/SingArea
-M3-c4	m3-tests-motion	lib	S	3	open	M3-c3,M3-c1	Singularity distances, per-move minima and run-log notes in kine and VC
+M3-c3	m3-tests-motion	lib	M	2	done	M3-c2,M3-c1	Motion settings in the VC: AccSet, \V \T \Z, recorded VelSet/PathAccLim/SingArea
+M3-c4	m3-tests-motion	lib	S	3	done	M3-c3,M3-c1	Singularity distances, per-move minima and run-log notes in kine and VC
 M3-c6	m3-tests-motion	lib	L	4	open	M3-c4,M3-c3	Fly-by on joint moves: plan_joint_chain and joint queue in the VC
 M3-a1	m3-tests-motion	lib	S	1	done	M2-d1	Proptest: IK honours the requested configuration over every catalogue model
 M3-a3	m3-tests-motion	lib	S	2	open	M3-c1,M3-c2	Property test: blended paths respect speed and acceleration limits
@@ -57,7 +57,7 @@ M4-b1b	m4-signals-interrupts	lib	S	11	open	M4-b1a	ISleep, IWatch, IDisable, IEna
 M4-a3a	m4-signals-interrupts	app	M	13	open	M4-a2b,M4-b1a,M4-c4	App I/O model, .ostation io section, io.* commands, facade, goldens, SC-M4-02
 M4-a3b	m4-signals-interrupts	app	M	14	open	M4-a3a,M2-a5	I/O tab for station and backup, through the io.* commands
 M4-b2	m4-signals-interrupts	app	S	15	open	M4-b1b,M4-a3b	Interrupts end to end: trap lines in the I/O tab, trap goldens, SC-M4-03
-M4-c1	m4-services	lib	S	0	open		controller-api crate, trait vocabulary and ADR (or fallback services module)
+M4-c1	m4-services	lib	S	0	done		controller-api crate, trait vocabulary and ADR (or fallback services module)
 M4-c2	m4-services	lib	L	6	open	M3-c6,M4-a1	Golden capture, then resumable explicit-stack machine, behaviour-preserving
 M4-c3	m4-services	lib	M	7	open	M4-c2	Canonical execution log with integer-microsecond times and source map
 M4-c4	m4-services	lib	L	12	open	M4-c3,M4-a2a,M4-a2b,M4-b1a,M4-b1b	Machine services: start/stop, steps, PP moves with rollback, override, watch
@@ -69,7 +69,7 @@ M4-d2	northstar	app	S	18	open	M4-d1b,M4-a1,M4-a2a,M4-a2b,M4-a3a,M4-a3b,M4-c3,M3-
 M4-d3	northstar	app	M	19	open	M4-d2,M2-d3,M4-b1a,M4-b1b,M4-b2,M4-c3,M3-c6	PickAndPlace-01 headless on the IRB 1200: TRAP, retry, SC-M4-04
 M4-e1	northstar	app	M	20	open	M4-c5,M4-a3a,M4-a3b,M4-d2,M4-d3,M2-a5	Demos through the window: live host run, speed override, signal panel, SC-M4-05
 M4-e2	northstar	app	S	21	open	M4-e1	Launcher northstar window check in both scripts plus CI e2e-smoke step
-M5-b1	m5-visual	lib	M	1	open	M1-a4	Palette metadata on M1-a4's signature table
+M5-b1	m5-visual	lib	M	1	done	M1-a4	Palette metadata on M1-a4's signature table
 M5-a2a	m5-visual	app	L	18	open	M4-d1a,M4-d1b,M1-a1	Lossless program model, generator with remembered declarations, archive version
 M5-a2b	m5-visual	app	M	19	open	M5-a2a,M2-a7	Names in carried text, clipboard and tree nodes for traps and handlers
 M5-a3	m5-visual	app	M	19	open	M5-a2a	Code to station statement by statement, SC-M5-03
@@ -100,8 +100,8 @@ M7-a7	m7-backup	app	M	2	open	M7-a1,M7-a3	Transfer package layout, TRANSFER.txt, 
 M7-a5	m7-backup	app	M	8	open	M7-a2,M7-a3,M7-a7,M4-c3	Station backup module, backup.* commands, SC-M7-19 first form, SC-M7-20, SC-M7-21
 M7-a8	m7-backup	app	S	9	open	M7-a5,M2-a5	Station backup File menu entries, dialogs and Replace question
 M7-a6	m7-backup	app	S	20	open	M7-a5,M4-c3,M4-d2,M4-d3	North-star backup, wipe, restore, hash-identical log (SC-M7-19 full)
-M8-2a0	m8-s2	app	S	0	open		Refused turns and server-side fallback turns decoded and handled right
-M8-2a1	m8-s2	app	S	1	open	M8-2a0	Parallel-call fixtures for all four wire formats, Chat Completions decoder hardening
+M8-2a0	m8-s2	app	S	0	done		Refused turns and server-side fallback turns decoded and handled right
+M8-2a1	m8-s2	app	S	1	done	M8-2a0	Parallel-call fixtures for all four wire formats, Chat Completions decoder hardening
 M8-2a2	m8-s2	app	M	2	open	M8-2a1,M8-3b-1,M8-3a1	Cost per message, per-attempt usage, rate-limit headers, HTTP-date Retry-After
 M8-2a3	m8-s2	app	M	3	open	M8-2a2,M8-3b-2	Budgets per provider with scope combo, bars and footer
 M8-2a4a	m8-s2	app	M	3	open	M8-2a0,M8-2a2,M8-3b-2	Fallback chain in ai-core: FallbackTarget, turn_chain, classification, Event::Fallback
@@ -115,8 +115,8 @@ M8-2a6	m8-s2	app	M	9	open	M8-2a9,M8-3a6	Capped tool results with read_more, per-
 M8-2a7	m8-s2	app	M	10	open	M8-2a6,M8-2a9	Allow rules from Spec kind, Apply all, sent-data log, ai.context, @module attachments
 M8-2a10	m8-s2	app	M	11	open	M8-2a7	Models endpoint, model and effort controls, cheaper summaries
 M8-2a11	m8-s2	app	M	12	open	M8-2a10	Headless view through an offscreen wgpu render matching the window picture
-M8-3a1	m8-s3-oauth	lib	S	1	open	M8-3b-1	OAuth core: random, PKCE, base64url, form/query, token parsing, claim checks
-M8-3a2	m8-s3-oauth	lib	M	2	open	M8-3a1	Loopback listener, browser opener, discovery, auth-code flow, mock authorization server
+M8-3a1	m8-s3-oauth	lib	S	1	done	M8-3b-1	OAuth core: random, PKCE, base64url, form/query, token parsing, claim checks
+M8-3a2	m8-s3-oauth	lib	M	2	done	M8-3a1	Loopback listener, browser opener, discovery, auth-code flow, mock authorization server
 M8-3a3	m8-s3-oauth	lib	S	3	open	M8-3a2	Device authorization grant with polling, slow_down, expiry and cancel
 M8-3a4	m8-s3-oauth	lib	M	5	open	M8-3a2,M8-3b-2,M8-2a4a,M8-2a4b	Chunked token store, token cache with cross-process lock, OAuth arm of auth::apply, sign-out
 M8-3a6	m8-s3-oauth	lib	M	3	open	M8-3a2	RS256 ID-token signature check for ChatGPT, own bignum, JWKS fetch
@@ -148,7 +148,7 @@ M8-5a2	m8-s5-extras	app	M	11	open	M8-5a1,M8-2a7,M8-2a8	Memory: user and station 
 M8-5a4	m8-s5-extras	app	M	11	open	M8-2a8,M8-5a1,M8-3c3	Chat history: index, search, rename, fork, edit-and-resend as fork
 M8-5a3	m8-s5-extras	app	S	12	open	M8-5a1,M8-5a2,M8-5a4,M8-2a7,M8-2a8	Slash commands mapped to owned engine commands, skill invocation
 M8-5b3a	m8-s5-extras	lib	M	0	done		MCP client core and stdio: probe, handshake, tools, MRTR, cancel
-M8-5b3b	m8-s5-extras	lib	M	1	open	M8-5b3a	MCP client Streamable HTTP: headers, sessions, SSE, resumption, x-mcp-header
+M8-5b3b	m8-s5-extras	lib	M	1	done	M8-5b3a	MCP client Streamable HTTP: headers, sessions, SSE, resumption, x-mcp-header
 M8-5b1	m8-s5-extras	app	M	11	open	M8-5a1,M8-2a5a,M8-2a5b,M8-2a6	Shared ledger, read-only subagents on trial copies, is_reading
 M8-5b2	m8-s5-extras	app	M	12	open	M8-5b1	Event bus events.rs and hooks with engine and window fire sites
 M8-5b4a	m8-s5-extras	app	M	15	open	M8-5b3a,M8-5b3b,M8-5b2,M8-5a1,M8-3c1,M8-3c3,M8-2a5a,M8-2a5b,M8-2a6,M8-4a2-1,M8-4a2-2	MCP client in app: config, hub, spawner, permissions, ai.mcp commands
@@ -187,7 +187,7 @@ REL-a8a	release	app	M	28	open	M8-ev3a,M8-ev3b	Scenario audit against the roadmap
 REL-a8b	release	app	M	29	open	REL-a8a	Write the missing E2E scenarios in batches until OWED is empty
 REL-b2	release	lib	M	25	open	REL-b1b,REL-c1,REL-c2,REL-c3,REL-c4	macOS dmg and Linux AppImage plus deb packaging scripts
 REL-b3	release	lib	M	26	open	M1-a3,M1-a5,REL-a3c,REL-b1b,REL-b2	CI: coverage, release-mode nightly, release workflow with draft release
-REL-c1	xplat	app	S	0	open		Cross-target clippy for Linux and macOS from the development PC
+REL-c1	xplat	app	S	0	done		Cross-target clippy for Linux and macOS from the development PC
 REL-c2	xplat	lib	M	10	open	M8-3c1,M8-2a6,M8-3b-4	HTTPS off Windows through the system curl, tested on both transports
 REL-c3	xplat	app	M	11	open	REL-c2,M8-3b-2,M8-3a4,M8-3c1,M8-3c3	Key store through security and secret-tool, cache, prime_secrets, SC-M8-30
 REL-c4	xplat	app	S	24	open	M2-b4,M8-6a3,M8-2a9,M8-3c1,M8-3c3,M6-c1a,M6-c1b,M8-4a2-1,M8-4a2-2,REL-c2	Recovery file locks, private api.txt, Windows-only clients hidden, system.info

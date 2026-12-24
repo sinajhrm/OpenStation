@@ -16,6 +16,7 @@ Written 2026-12-23. A brief must agree with every decision here; where a brief a
 7. **Review.** A second agent that has not seen the author's reasoning reviews the commit against the brief and these rules; its findings are fixed before integration.
 8. **Integration** into `main`, one package at a time: the whole test suite, clippy with warnings denied, the format check, the launcher's `smoke` and `doctor`, the privacy scan, the docs, then the push and the CI run on Windows, Linux and macOS. An acceptance box is ticked only here, with the output that was run.
 9. **Public repository.** Nothing personal, nothing machine-specific and nothing from private cell files enters any file; no verbatim quotes of chat messages.
+10. **Absolute paths only.** Every path given to a tool, a command or a script is absolute and inside the package's own checkout (or its scratch folder). A relative path in a file call of a script is resolved against the folder the agent was started in, which is the main checkout; one package rewrote a file there that way (with the same content, so nothing was lost). Code that is broken on purpose to show that a test can fail is changed and put back in the package's checkout, and the diff is read before the commit.
 
 ## Decisions of record
 

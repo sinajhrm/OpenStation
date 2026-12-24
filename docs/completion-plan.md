@@ -14,11 +14,12 @@ Written 2026-12-23, when the user asked for a plan to finish every milestone, th
 
 ## Where we stand (2026-12-23)
 
-- 1113 tests pass locally on Windows (806 before wave 1). The core loop works end to end for an IRC5 cell with RobotWare 6.10 and an IRB 4600.
-- Wave 1 is integrated (2026-12-23): 16 packages, marked `done` in [plan/packages.tsv](plan/packages.tsv). It ticked two boxes (M1: corpus and caret; M3: the IK proptest); the M1 round-trip box followed when its reading was settled.
-- 42 acceptance boxes are open (45 when the plan was written): M0 2, M1 2, M2 3, M3 3, M4 3, M5 2, M6 3, M7 2, M8 18, release 4.
+- Tests on `main` after round 2: 1 387 passed, 0 failed; 1 505 with the three packages integrated right after it (1113 after wave 1, 806 before it). The core loop works end to end for an IRC5 cell with RobotWare 6.10 and an IRB 4600; New station now offers six catalog robots.
+- Wave 1 is integrated (2026-12-23): 16 packages. It ticked two boxes (M1: corpus and caret; M3: the IK proptest); the M1 round-trip box followed when its reading was settled.
+- Round 2 is integrated (2026-12-23): 16 more packages (M3-c3, M3-c4, M2-a3, M2-a6, M2-d3, M8-2a0, M8-2a1, REL-c1, M1-a6, M8-3a1, M8-5b3b, M8-3a2, M1-a5, M5-b1, M1-a2a, M4-c1). It added motion settings and singularity notes to the virtual controller, the robot catalog in the window, two new crates (`controller-api`, `fuzzkit`), the OAuth browser sign-in and MCP over HTTP as libraries, and ticked the M2 hook E2E box (SC-M2-13). 33 packages are `done` in [plan/packages.tsv](plan/packages.tsv).
+- 38 acceptance boxes are open (45 when the plan was written): M0 0, M1 1, M2 2, M3 3, M4 3, M5 2, M6 3, M7 2, M8 18, release 4. M0 is complete: CI closed its last two boxes on 2026-12-23, and the first CI benchmark run closed M1's benchmark box.
 - The milestones were built as vertical slices, so most open boxes are the acceptance tests and the parts of scope a slice skipped. M6 had no code when the plan was written; its protocol foundations landed in wave 1.
-- A GitHub remote exists since today, so the checks that needed CI on Windows, Linux and macOS can now run. The macOS and Linux code has never been compiled; the first CI runs are expected to fail there.
+- CI has run on GitHub since 2026-12-23. Its third run was the first green one on Windows, Linux and macOS, with the app's window opening on each (Linux under a virtual display). Every run is listed in progress.md, session 2026-12-23 (c).
 
 ## What needs a person
 
@@ -49,6 +50,9 @@ Still open for the user:
 |---|---|---|
 | Installer choices and names (a per-user Windows installer, unsigned 0.1.0, macOS arm64 first; publisher and maintainer names) | The GitHub account and its no-reply address | REL-b1b, REL-b2 |
 | Linux packaging: an AppImage (its runtime links an LGPL-2 library) or a `.deb` and a `.tar.gz` only | `.deb` and `.tar.gz` | REL-b2 |
+| Two small STEP files from NIST (about 335 KB, "can be used without any restrictions", acknowledgement requested) in the repository as the first real-exporter regression | Yes, with a README crediting NIST; until then the check reads them from a git-ignored folder and does not run in CI | M2-c7 |
+| The IRB 1200 product specification was fetched from ABB's public library, not supplied by the user: may it be treated like the manuals on file? Does a cell with an IRB 1200 use an IRC5 Compact (axes 4 and 5 are a few °/s slower there)? | Yes; 3-phase values stay the default | nothing waits for it |
+| The repository's visibility. While it is private, CI draws on a monthly allowance, and a macOS minute costs about ten times a Linux minute (GitHub's runner pricing, read 2026-12-23) | Make it public, as planned, when the user is ready; until then pushes are batched | every push |
 ## The packages
 
 Sizes: S under a day of one agent, M one to two, L several. "App" packages build `openstation-app`; the others build small crates only.

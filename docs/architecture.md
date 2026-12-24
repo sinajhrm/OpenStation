@@ -22,13 +22,19 @@ All domain logic lives in UI-agnostic library crates with **zero** rendering or 
 | `kine` | Kinematics, motion generation, collision |
 | `virtual-controller` | RAPID interpreter, simulated I/O, execution services |
 | `controller-comms` | Real-controller protocols (RWS client) |
+| `controller-api` | The controller services trait (`RobotController`) and its vocabulary: load, PP, start / stop / step, speed override, watch, signals, state and events; zero-dependency; implemented by virtual-controller and controller-comms, driven by the app (ADR-015) |
 | `backup` | Station archive create / verify / restore |
 | `ai-core` | LLM providers and wire formats, authentication, HTTP, streaming, context accounting, compaction, usage and prices, secrets in the OS store (M8, ADR-013) |
 | `mcp` | JSON-RPC 2.0, Model Context Protocol server and client (both spec generations), stdio and loopback-HTTP transports (M8, ADR-013) |
 | `automation-api` | Test-automation hook trait (`AutomationHook`) + op/probe vocabulary; zero-dependency; implemented by the UI crate, driven by the E2E harness (ADR-002) |
+| `fuzzkit` | Development-only fuzz engine (RNG, byte and line mutators, ddmin, guarded runs, worker-process pool, crash files, common CLI); standard library only; used only as a dev-dependency, never in the shipped program (D12, ADR-014) |
 | `openstation-app` | The UI crate (ADR-001, approved): eframe/egui + wgpu application shell; thin layer over the crates above; implements `AutomationHook` |
 
 Dependency direction: **UI → domain crates, never the reverse.** If you feel the need for the reverse, stop and ask the user.
+
+**Test-only edges** (`[dev-dependencies]`; nothing under `src/` uses them, so the shipped program's dependency graph does not change; lead note L20 in [plan/README.md](plan/README.md)):
+- `virtual-controller` → `rapid-core`: the engine's tests run files of the RAPID corpus (M3-c3). "The engine takes IR only" is a rule about `src/`. Decisions.md, "Round 2 of the completion plan".
+- `rapid-core` → `fuzzkit`: the shared fuzz engine, for the RAPID fuzzer in rapid-core's tests (edge added by M1-a2a; the fuzzer itself is M1-a2b; ADR-014).
 
 ## Language abstraction (multi-brand readiness)
 
