@@ -476,6 +476,31 @@ impl IoSource {
 /// A signal of a run, by its place in [`IoState::sigs`].
 pub(crate) type SigId = usize;
 
+/// The options of a wait (on a signal, or on a condition), read when the
+/// wait begins. Neutral: what the options do, not how a language spells
+/// them (the RAPID option names are read in `rapid_sys.rs`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WaitOpts {
+    /// The longest the wait may take (s); `None`: no limit.
+    pub(crate) max_time: Option<f64>,
+    /// A boolean variable that says whether the wait ran out of time;
+    /// when one is given, running out of time is not an error.
+    pub(crate) time_flag: Option<Place>,
+    /// A variable that receives the error number when the wait ends
+    /// without its condition (set to 0 when the wait begins); when one is
+    /// given, the error goes there instead of to the error handler.
+    pub(crate) error_number: Option<Place>,
+    /// A digital output set to 0 when the wait begins and to 1 when it
+    /// runs out of time; with its name as the program wrote it.
+    pub(crate) timeout_signal: Option<(SigId, String)>,
+    /// A group output set to 0 when the wait begins and to the value when
+    /// it runs out of time; with its name as the program wrote it.
+    pub(crate) timeout_group: Option<(SigId, String, f64)>,
+    /// How often a condition is evaluated again (s), for a wait on a
+    /// condition; `None`: the default period.
+    pub(crate) poll_rate: Option<f64>,
+}
+
 /// One signal during a run.
 #[derive(Clone, Debug)]
 pub(crate) struct Sig {

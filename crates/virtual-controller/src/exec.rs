@@ -96,8 +96,8 @@
 //! faults without an `ERR_*` constant (unreachable targets, unsupported
 //! instructions, type errors) end the run; long-jump error recovery
 //! (`LONG_JMP_ALL_ERR`) is not supported; interrupts never fire; the
-//! options of `WaitDI` / `WaitDO` (`\MaxTime` and the others) are noted
-//! and not applied yet.
+//! display options of the waits (`\Visualize` and the others, a message on
+//! the FlexPendant) are noted and not simulated.
 //!
 //! Simulated I/O ([`crate::io`], M4-a2a): a run starts from the signal
 //! list and the scripted inputs of [`ExecOptions::io`]. Signals are read
@@ -112,6 +112,18 @@
 //! at the time of the change it waits for; one that nothing can end is an
 //! honest "would wait forever" error, unless the automatic answer (A30) is
 //! on.
+//!
+//! Wait options and `WaitUntil` (M4-a2b): `\MaxTime` gives a wait a
+//! deadline; running out of time raises `ERR_WAIT_MAXTIME` for the error
+//! handler (a RETRY begins the wait again, with a new deadline), unless
+//! `\ErrorNumber` receives the error number or `\TimeFlag` becomes TRUE;
+//! `\TimeOutSignal` (and `\TimeOutGOSignal` with `\TimeOutGOValue`) is set
+//! to 0 when the wait begins and to 1 (the value) when it runs out of
+//! time. `WaitUntil` evaluates its condition at once, then every
+//! `\PollRate` (0.1 s by default) and once more at its deadline, so it
+//! ends at the first poll instant at or after the change; an error in the
+//! condition goes to the error handler. The option names and their rules
+//! are read in `rapid_sys.rs`, the waits in `machine.rs`.
 
 use glam::DVec3;
 use kine::model::RobotModel;
@@ -129,12 +141,14 @@ use crate::execlog::{DEFAULT_MAX_EXEC_RECORDS, ExecLog, LogKind, LogRecord, micr
 use crate::faults::Fault;
 use crate::io::{
     Event, EventKind, IoSetup, IoSource, IoState, MAX_EVENTS_AT_ONE_INSTANT, SigId, SignalKind,
+    WaitOpts,
 };
 use crate::machine::{Activation, Blocked, Machine, WaitKind};
 use crate::motion_settings::{
     AccelError, MotionSettings, PathAccelRecord, SingMode, VelocityRecord,
 };
 use crate::rapid_sys;
+use crate::rapid_sys::WaitOp;
 use crate::sysdata;
 use crate::value::{self, Value};
 use std::sync::Arc;
@@ -1073,6 +1087,11 @@ impl Engine {
                     })
                 }
                 Callee::External(name) => {
+                    // A wait on a condition blocks the activation; every
+                    // other system procedure completes at once.
+                    if rapid_sys::is_waituntil(&name.identity) {
+                        return self.exec_waituntil(args, frame, depth, span);
+                    }
                     self.call_external_proc(name, args, frame, depth, span)?;
                     Ok(Step::Next)
                 }
@@ -1127,12 +1146,15 @@ impl Engine {
                     Value::Bool(b) => f64::from(u8::from(b)),
                     other => other.as_num().map_err(|e| fatal(e, expected.span()))?,
                 };
-                for extra in extras {
-                    if let ArgIr::Named { name, .. } = extra {
-                        self.warn_once(&format!("wait option \\{} is ignored (v1)", name.display));
-                    }
+                // \MaxTime, \TimeFlag, \ErrorNumber, \TimeOutSignal, ...
+                // (rapid_sys.rs reads them; machine.rs does what running
+                // out of time means).
+                let opts = self.wait_options(WaitOp::Signal, extras, frame, depth, span)?;
+                if self.begin_wait(WaitOp::Signal, &opts, frame, depth, span)? {
+                    return Ok(Step::Next);
                 }
                 if (self.io.value(id) - want).abs() < 1e-9 {
+                    self.wait_met_now(&opts, frame, depth)?;
                     return Ok(Step::Next);
                 }
                 // The automatic answer (A30), for a signal no scripted
@@ -1175,6 +1197,7 @@ impl Engine {
                     }
                     _ => None,
                 };
+                let deadline = self.wait_deadline(&opts);
                 Ok(Step::Block(Box::new(Blocked {
                     kind: WaitKind::Signal {
                         sig: id,
@@ -1183,15 +1206,24 @@ impl Engine {
                         answer_after,
                     },
                     since: self.clock,
-                    deadline: f64::INFINITY,
+                    deadline,
                     span,
                     due: false,
+                    opts,
                 })))
             }
             InstrKind::WaitTime { seconds, extras } => {
                 for extra in extras {
                     if let ArgIr::Named { name, .. } = extra {
-                        self.warn_once(&format!("wait option \\{} is ignored (v1)", name.display));
+                        // \InPos: the robot stands still already, as
+                        // every wait plays the motion queue and waits for
+                        // the robot first.
+                        if !rapid_sys::is_in_pos(&name.identity) {
+                            self.warn_once(&format!(
+                                "wait option \\{} is ignored (v1)",
+                                name.display
+                            ));
+                        }
                     }
                 }
                 let s = self
@@ -1212,6 +1244,7 @@ impl Engine {
                     deadline: self.clock + s,
                     span,
                     due: false,
+                    opts: WaitOpts::default(),
                 })))
             }
             InstrKind::RaiseError { code } => {
@@ -2914,8 +2947,8 @@ impl Engine {
                 self.record(
                     LogKind::Wait,
                     format!(
-                        "WaitSignal {name} = {}: simulated input after {} s (t={:.3} s)",
-                        fmt_num(want),
+                        "{}: simulated input after {} s (t={:.3} s)",
+                        rapid_sys::wait_signal_label(name, want),
                         fmt_num(delay),
                         self.clock
                     ),
@@ -2924,8 +2957,8 @@ impl Engine {
             _ => self.record(
                 LogKind::Wait,
                 format!(
-                    "WaitSignal {name} = {}: {:.3} s (t={:.3} s)",
-                    fmt_num(want),
+                    "{}: {:.3} s (t={:.3} s)",
+                    rapid_sys::wait_signal_label(name, want),
                     self.clock - since,
                     self.clock
                 ),

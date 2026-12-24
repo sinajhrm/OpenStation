@@ -72,8 +72,14 @@
 //! activation, and the clock moves from one event to the next
 //! ([`machine`]), so inputs, delayed outputs and pulse ends happen at
 //! their own times, also while the robot moves. Every change is in the
-//! I/O trace with its source ([`io::IoSource`]). The options of the waits
-//! (`\MaxTime` and the others) and `WaitUntil` come next (M4-a2b).
+//! I/O trace with its source ([`io::IoSource`]).
+//!
+//! Wait options and `WaitUntil` (M4-a2b): `WaitDI`, `WaitDO` and
+//! `WaitUntil` take `\MaxTime` (a time-out raises `ERR_WAIT_MAXTIME` for
+//! the error handler), `\TimeFlag`, `\ErrorNumber`, `\TimeOutSignal` and
+//! `\TimeOutGOSignal` / `\TimeOutGOValue`; `WaitUntil` also `\PollRate`
+//! and `\InPos`, and evaluates its condition at poll instants. Interrupts
+//! come next (M4-b1).
 
 pub mod exec;
 pub mod execlog;

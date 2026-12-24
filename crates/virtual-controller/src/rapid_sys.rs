@@ -18,15 +18,16 @@
 //! types, RobotWare 6.16.04; "Instr" below) and 3HAC050946-001 rev L
 //! (RAPID kernel, RobotWare 6.16.03; "Kernel" below).
 
-use program_ir::ir::{ArgIr, ExprIr, Span};
+use program_ir::ir::{ArgIr, Callee, ExprIr, Instr, InstrKind, Name, Place, SlotRef, Span};
 
 use crate::exec::{
-    Engine, ExecMark, Flow, Frame, OptArg, OptValue, fatal, fmt_num, fmt_value, raise,
-    split_call_args, switch_only, unknown_option,
+    Engine, ExecMark, Flow, Frame, OptArg, OptValue, Step, TrajSample, fatal, fmt_num, fmt_value,
+    raise, split_call_args, switch_only, unknown_option,
 };
 use crate::execlog::LogKind;
 use crate::faults::Fault;
-use crate::io::{ArgAt, SignalKind, group_holds};
+use crate::io::{ArgAt, SigId, SignalKind, WaitOpts, group_holds};
+use crate::machine::{Blocked, TimeoutAction, WaitKind};
 use crate::value::Value;
 
 /// Every `ERR_*` error constant and the number OpenStation gives it.
@@ -972,6 +973,548 @@ impl Engine {
         let n = self.next_booked;
         self.next_booked += 1.0;
         self.write_place(place, frame, Value::Num(n), depth)
+    }
+}
+
+// ---- Waits: the options of WaitDI / WaitDO / WaitUntil, and WaitUntil -------
+
+/// `WaitUntil` in messages and in its log lines.
+pub(crate) const WAIT_UNTIL: &str = "WaitUntil";
+
+/// How often `WaitUntil` evaluates its condition again without
+/// `\PollRate` (Instr pp. 1082-1089, `\PollRate`: "If this argument is not
+/// used then the default polling rate is set to 0.1 s"; p. 1085: "checked
+/// again every 100 ms").
+pub(crate) const DEFAULT_POLL_RATE_S: f64 = 0.1;
+
+/// The smallest `\PollRate` (Instr pp. 1082-1089: "Min. polling rate value
+/// 0.004 s").
+pub(crate) const MIN_POLL_RATE_S: f64 = 0.004;
+
+/// The options of the waits that only shape the message box on the
+/// FlexPendant (WaitDI p. 1036 and WaitUntil p. 1082 syntax: `\Visualize`,
+/// `\Header`, `\Message` | `\MsgArray`, `\Wrap`, `\Icon`, `\Image`,
+/// `\VisualizeTime`, `\UIActiveSignal`), by lower-case name.
+const DISPLAY_OPTIONS: &[&str] = &[
+    "visualize",
+    "header",
+    "message",
+    "msgarray",
+    "wrap",
+    "icon",
+    "image",
+    "visualizetime",
+    "uiactivesignal",
+];
+
+/// The note a run writes once when a wait has display options.
+// ASSUMPTION: A-M4-U19 - the FlexPendant message box is not simulated, so
+// \UIActiveSignal ("set to 1 when the visualization message box is
+// activated on the FlexPendant", Instr p. 1039) is never driven
+// (docs/decisions.md, package M4-a2b).
+const DISPLAY_NOTE: &str = "the display options of the waits (\\Visualize, \\Header, \\Message, \
+     \\MsgArray, \\Wrap, \\Icon, \\Image, \\VisualizeTime, \\UIActiveSignal) show a message on \
+     the FlexPendant, which is not simulated; \\UIActiveSignal is not driven";
+
+/// Which wait an option list belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitOp {
+    /// `WaitDI` or `WaitDO` (one IR instruction for both).
+    Signal,
+    /// `WaitUntil`.
+    Until,
+}
+
+impl WaitOp {
+    /// The instruction's name in messages.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Signal => WAIT_DI_DO,
+            Self::Until => WAIT_UNTIL,
+        }
+    }
+
+    /// The optional arguments the instruction has, for messages.
+    fn takes(self) -> &'static str {
+        match self {
+            Self::Signal => {
+                "\\MaxTime, \\TimeFlag, \\ErrorNumber, \\TimeOutSignal, \\TimeOutGOSignal, \
+                 \\TimeOutGOValue and the display options"
+            }
+            Self::Until => {
+                "\\InPos, \\MaxTime, \\TimeFlag, \\PollRate, \\ErrorNumber, \\TimeOutSignal, \
+                 \\TimeOutGOSignal, \\TimeOutGOValue and the display options"
+            }
+        }
+    }
+}
+
+/// Whether a lower-case procedure name is `WaitUntil`.
+pub(crate) fn is_waituntil(identity: &str) -> bool {
+    identity == "waituntil"
+}
+
+/// Whether a lower-case option name is `\InPos`.
+pub(crate) fn is_in_pos(identity: &str) -> bool {
+    identity == "inpos"
+}
+
+/// The condition of a `WaitUntil` instruction: its one positional
+/// argument (`WaitUntil [\InPos] Cond ...`, Instr p. 1082).
+pub(crate) fn waituntil_condition(instr: &Instr) -> Option<&ExprIr> {
+    match &instr.kind {
+        InstrKind::CallProcedure {
+            callee: Callee::External(name),
+            args,
+        } if is_waituntil(&name.identity) => args.iter().find_map(|a| match a {
+            ArgIr::Positional(e) => Some(e),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+/// How a wait on a signal names itself in its log lines (the line of a
+/// wait that ended in time has the same start).
+pub(crate) fn wait_signal_label(name: &str, want: f64) -> String {
+    format!("WaitSignal {name} = {}", fmt_num(want))
+}
+
+/// The log line of a wait that ran out of time after `waited` seconds, at
+/// `t`, with what it does then.
+pub(crate) fn wait_timeout_line(what: &str, waited: f64, t: f64, action: TimeoutAction) -> String {
+    let then = match action {
+        TimeoutAction::Code => format!(", {} in \\ErrorNumber", err_name(Fault::WaitTimeout)),
+        TimeoutAction::Flag => ", \\TimeFlag := TRUE".to_owned(),
+        TimeoutAction::Raise => format!(", error {}", err_name(Fault::WaitTimeout)),
+    };
+    format!(
+        "{what}: timed out after {} s{then} (t={t:.3} s)",
+        fmt_num(waited)
+    )
+}
+
+/// An optional argument of a wait, as given.
+enum Given<'a> {
+    /// `\Name` alone.
+    Switch,
+    /// `\Name := expression`.
+    Expr(&'a ExprIr),
+    /// `\Name ? parameter`, the calling routine's optional parameter, which
+    /// is present.
+    Param(usize),
+}
+
+impl Engine {
+    /// Read the optional arguments of a wait (`args` may hold positional
+    /// ones too; they are passed over), when it begins. A conditional
+    /// argument (`\Name ? parameter`) counts only when the calling
+    /// routine's parameter is present, and then stands for it (its value,
+    /// or the parameter itself as the variable to write).
+    ///
+    /// The manual's rules (WaitDI pp. 1036-1041, the same for WaitDO
+    /// pp. 1042-1047; WaitUntil pp. 1082-1089): `\TimeFlag` is "ignored if
+    /// the MaxTime argument is not included" (the run notes it once);
+    /// "If both TimeFlag and ErrorNumber are used, then the TimeFlag is
+    /// ignored"; `\TimeOutSignal` and `\TimeOutGOSignal` "can only be used
+    /// if the argument MaxTime is used" (the run stops otherwise);
+    /// `\PollRate` is at least 0.004 s. The display options are noted once
+    /// and do nothing else.
+    pub(crate) fn wait_options(
+        &mut self,
+        op: WaitOp,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<WaitOpts, Flow> {
+        let what = op.name();
+        let mut opts = WaitOpts::default();
+        let mut seen: Vec<&str> = Vec::new();
+        let mut group_signal: Option<(SigId, String)> = None;
+        let mut group_value: Option<f64> = None;
+        for arg in args {
+            let (opt, given, opt_span) = match arg {
+                ArgIr::Positional(_) => continue,
+                ArgIr::Named { name, value, span } => (
+                    name,
+                    value.as_ref().map_or(Given::Switch, Given::Expr),
+                    *span,
+                ),
+                ArgIr::Conditional { name, param, span } => {
+                    if !matches!(frame.params.get(*param), Some(Some(_))) {
+                        continue;
+                    }
+                    (name, Given::Param(*param), *span)
+                }
+            };
+            let key = opt.identity.as_str();
+            if seen.contains(&key) {
+                return Err(fatal(
+                    format!("{what} \\{} is given twice", opt.display),
+                    opt_span,
+                ));
+            }
+            seen.push(key);
+            match key {
+                "maxtime" => {
+                    let t = self.given_num(&given, what, opt, frame, depth, opt_span)?;
+                    if !(t.is_finite() && t >= 0.0) {
+                        return Err(fatal(
+                            format!(
+                                "{what} \\MaxTime must be a time of 0 s or more, got {}",
+                                fmt_num(t)
+                            ),
+                            opt_span,
+                        ));
+                    }
+                    opts.max_time = Some(t);
+                }
+                "timeflag" => opts.time_flag = Some(given_place(&given, what, opt, opt_span)?),
+                "errornumber" => {
+                    opts.error_number = Some(given_place(&given, what, opt, opt_span)?);
+                }
+                "timeoutsignal" => {
+                    opts.timeout_signal =
+                        Some(self.given_signal(&given, what, opt, SignalKind::Do, opt_span)?);
+                }
+                "timeoutgosignal" => {
+                    group_signal =
+                        Some(self.given_signal(&given, what, opt, SignalKind::Go, opt_span)?);
+                }
+                "timeoutgovalue" => {
+                    group_value = Some(self.given_num(&given, what, opt, frame, depth, opt_span)?);
+                }
+                "pollrate" if op == WaitOp::Until => {
+                    let p = self.given_num(&given, what, opt, frame, depth, opt_span)?;
+                    if !(p.is_finite() && p >= MIN_POLL_RATE_S) {
+                        return Err(fatal(
+                            format!(
+                                "{what} \\PollRate must be at least {} s, got {}",
+                                fmt_num(MIN_POLL_RATE_S),
+                                fmt_num(p)
+                            ),
+                            opt_span,
+                        ));
+                    }
+                    opts.poll_rate = Some(p);
+                }
+                // \InPos: "the robot and external axes must have reached
+                // the stop point ... before the execution can continue"
+                // (p. 1082). Every wait plays the motion queue and waits
+                // for the robot before it runs (A28), so it holds already.
+                "inpos" if op == WaitOp::Until => {
+                    if matches!(given, Given::Expr(_)) {
+                        return Err(fatal(format!("{what} \\InPos takes no value"), opt_span));
+                    }
+                }
+                k if DISPLAY_OPTIONS.contains(&k) => self.warn_once(DISPLAY_NOTE),
+                _ => {
+                    return Err(fatal(
+                        format!(
+                            "{what} has no argument \\{} (it takes {})",
+                            opt.display,
+                            op.takes()
+                        ),
+                        opt_span,
+                    ));
+                }
+            }
+        }
+        match (group_signal, group_value) {
+            (Some((id, name)), Some(value)) => opts.timeout_group = Some((id, name, value)),
+            (None, None) => {}
+            // ASSUMPTION: A-M4-a2b-2 - the group output and the value it
+            // takes on a time-out are given together; the manual describes
+            // them as a pair (Instr p. 1039) without saying what one alone
+            // does (docs/decisions.md, package M4-a2b).
+            _ => {
+                return Err(fatal(
+                    format!("{what} takes \\TimeOutGOSignal and \\TimeOutGOValue together"),
+                    span,
+                ));
+            }
+        }
+        if opts.max_time.is_none() {
+            // p. 1039: "This argument can only be used if the argument
+            // MaxTime is used."
+            let without = if opts.timeout_signal.is_some() {
+                Some("\\TimeOutSignal")
+            } else if opts.timeout_group.is_some() {
+                Some("\\TimeOutGOSignal")
+            } else {
+                None
+            };
+            if let Some(option) = without {
+                return Err(fatal(
+                    format!(
+                        "{what} {option} needs \\MaxTime (the signal shows that the maximum \
+                         waiting time ran out)"
+                    ),
+                    span,
+                ));
+            }
+            // p. 1037: "This argument is ignored if the MaxTime argument
+            // is not included".
+            if opts.time_flag.take().is_some() {
+                self.warn_once(&format!(
+                    "{what} \\TimeFlag without \\MaxTime is ignored: the flag is not written"
+                ));
+            }
+        }
+        // p. 1037: "If both TimeFlag and ErrorNumber are used, then the
+        // TimeFlag is ignored."
+        if opts.error_number.is_some() {
+            opts.time_flag = None;
+        }
+        Ok(opts)
+    }
+
+    /// The number an optional argument of a wait carries.
+    fn given_num(
+        &mut self,
+        given: &Given<'_>,
+        what: &str,
+        opt: &Name,
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<f64, Flow> {
+        let value = match given {
+            Given::Expr(e) => self.eval(e, frame, depth)?,
+            Given::Param(i) => match frame.params.get(*i) {
+                Some(Some(v)) => v.clone(),
+                _ => return Err(raise(Fault::ArgumentNotPresent, span)),
+            },
+            Given::Switch => {
+                return Err(fatal(
+                    format!(
+                        "{what} \\{0} needs a number (write \\{0}:=<number>)",
+                        opt.display
+                    ),
+                    span,
+                ));
+            }
+        };
+        value
+            .as_num()
+            .map_err(|e| fatal(format!("{what} \\{}: {e}", opt.display), span))
+    }
+
+    /// The signal an optional argument of a wait names (`want` is its
+    /// kind).
+    fn given_signal(
+        &mut self,
+        given: &Given<'_>,
+        what: &str,
+        opt: &Name,
+        want: SignalKind,
+        span: Span,
+    ) -> Result<(SigId, String), Flow> {
+        let op = format!("{what} \\{}", opt.display);
+        match given {
+            Given::Expr(e) => self.signal_ref(e, &op, &[want]),
+            // A signal passed as a parameter is a signal held in the
+            // program's data.
+            Given::Param(_) => Err(fatal(alias_signal_not_yet(&op), span)),
+            Given::Switch => Err(fatal(
+                format!("{op} needs a signal (write \\{}:=<signal>)", opt.display),
+                span,
+            )),
+        }
+    }
+
+    /// When a wait with these options that begins now ends at the latest.
+    pub(crate) fn wait_deadline(&self, opts: &WaitOpts) -> f64 {
+        // ASSUMPTION: A-M4-U3 - the deadline is fixed when the wait begins
+        // (its start plus \MaxTime) and nothing that happens during the
+        // wait moves it (docs/decisions.md, package M4-a2b).
+        opts.max_time.map_or(f64::INFINITY, |t| self.clock + t)
+    }
+
+    /// What a wait with these options does as it begins, before it looks
+    /// at its condition: `\ErrorNumber` "before used it is set to 0 by the
+    /// system", `\TimeOutSignal` "is set to 0 when entering the Wait
+    /// instruction" (Instr p. 1039), and the group output of
+    /// `\TimeOutGOSignal` likewise. Returns whether the instruction is
+    /// over already: a `\TimeOutGOValue` the group cannot hold is
+    /// ERR_GO_LIM (one of the constants p. 1039 lists for `\ErrorNumber`),
+    /// written into `\ErrorNumber` when there is one.
+    pub(crate) fn begin_wait(
+        &mut self,
+        op: WaitOp,
+        opts: &WaitOpts,
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<bool, Flow> {
+        if let Some(place) = &opts.error_number {
+            self.write_place(place, frame, Value::Num(0.0), depth)?;
+        }
+        if let Some((id, name, value)) = &opts.timeout_group {
+            let bits = self.io.sig(*id).and_then(|s| s.bits);
+            // ASSUMPTION: A-M4-a2b-1 - the group output is set to 0 when
+            // the wait begins, like \TimeOutSignal, and its value is
+            // checked then, before the wait (docs/decisions.md, package
+            // M4-a2b).
+            if !group_holds(bits, *value) {
+                let Some(place) = &opts.error_number else {
+                    return Err(raise(Fault::GroupLimit, span));
+                };
+                let Some(code) = fault_errno(Fault::GroupLimit) else {
+                    return Err(fatal("internal: ERR_GO_LIM has no number", span));
+                };
+                self.write_place(place, frame, Value::Num(code), depth)?;
+                self.record(
+                    LogKind::Wait,
+                    format!(
+                        "{} \\TimeOutGOValue {} is outside what {name} holds: {} in \
+                         \\ErrorNumber (t={:.3} s)",
+                        op.name(),
+                        fmt_num(*value),
+                        err_name(Fault::GroupLimit),
+                        self.clock
+                    ),
+                );
+                return Ok(true);
+            }
+        }
+        if let Some((id, name)) = &opts.timeout_signal {
+            self.program_write(*id, name, 0.0);
+        }
+        if let Some((id, name, _)) = &opts.timeout_group {
+            self.program_write(*id, name, 0.0);
+        }
+        Ok(false)
+    }
+
+    /// A wait whose condition holds when it begins: its flag, if it has
+    /// one, becomes FALSE (A-M4-U9, see `machine.rs`).
+    pub(crate) fn wait_met_now(
+        &mut self,
+        opts: &WaitOpts,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Result<(), Flow> {
+        match &opts.time_flag {
+            Some(flag) => self.write_place(flag, frame, Value::Bool(false), depth),
+            None => Ok(()),
+        }
+    }
+
+    /// Evaluate the condition of a `WaitUntil`: TRUE or FALSE. An error in
+    /// it is the instruction's error, for the error handler.
+    pub(crate) fn wait_condition(
+        &mut self,
+        cond: &ExprIr,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Result<bool, Flow> {
+        self.eval(cond, frame, depth)?.as_bool().map_err(|e| {
+            fatal(
+                format!("{WAIT_UNTIL} needs a condition that is TRUE or FALSE: {e}"),
+                cond.span(),
+            )
+        })
+    }
+
+    /// `WaitUntil [\InPos] Cond [\MaxTime] [\TimeFlag] [\PollRate] ...`
+    /// (Instr pp. 1082-1089): "WaitUntil first check the condition at
+    /// once, and if not TRUE, then after the specified time until TRUE".
+    /// The activation then waits ([`WaitKind::Until`]); the condition is
+    /// evaluated again every `\PollRate` (0.1 s without it) and once more
+    /// at the deadline `\MaxTime` sets. Unlike a wait on a signal, it ends
+    /// at the first poll instant at or after the change, and the automatic
+    /// answer never answers it (its condition can be anything).
+    pub(crate) fn exec_waituntil(
+        &mut self,
+        args: &[ArgIr],
+        frame: &mut Frame,
+        depth: usize,
+        span: Span,
+    ) -> Result<Step, Flow> {
+        let positional: Vec<&ExprIr> = args
+            .iter()
+            .filter_map(|a| match a {
+                ArgIr::Positional(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        let [cond] = positional.as_slice() else {
+            return Err(fatal(
+                format!(
+                    "{WAIT_UNTIL} takes one condition (WaitUntil [\\InPos,] Cond [\\MaxTime] ...)"
+                ),
+                span,
+            ));
+        };
+        let opts = self.wait_options(WaitOp::Until, args, frame, depth, span)?;
+        if self.begin_wait(WaitOp::Until, &opts, frame, depth, span)? {
+            return Ok(Step::Next);
+        }
+        if self.wait_condition(cond, frame, depth)? {
+            self.wait_met_now(&opts, frame, depth)?;
+            return Ok(Step::Next);
+        }
+        let period = opts.poll_rate.unwrap_or(DEFAULT_POLL_RATE_S);
+        let deadline = self.wait_deadline(&opts);
+        Ok(Step::Block(Box::new(Blocked {
+            kind: WaitKind::Until {
+                t0: self.clock,
+                period,
+                polls: 0,
+            },
+            since: self.clock,
+            deadline,
+            span,
+            due: false,
+            opts,
+        })))
+    }
+
+    /// A `WaitUntil` whose condition became TRUE: the hold sample, the
+    /// mark and the log line.
+    pub(crate) fn end_wait_until(&mut self, since: f64, span: Span) {
+        self.trajectory.push(TrajSample {
+            t: self.clock,
+            joints: self.joints,
+        });
+        self.marks.push(ExecMark {
+            t_start: since,
+            t_end: self.clock,
+            span,
+        });
+        self.record(
+            LogKind::Wait,
+            format!(
+                "{WAIT_UNTIL}: {:.3} s (t={:.3} s)",
+                self.clock - since,
+                self.clock
+            ),
+        );
+    }
+}
+
+/// The variable an optional argument of a wait names (`\TimeFlag`,
+/// `\ErrorNumber`): a variable of the program, or the calling routine's
+/// parameter of a conditional argument.
+fn given_place(given: &Given<'_>, what: &str, opt: &Name, span: Span) -> Result<Place, Flow> {
+    match given {
+        Given::Expr(ExprIr::Load { place }) if !matches!(place.base, SlotRef::External(_)) => {
+            Ok(place.clone())
+        }
+        Given::Param(i) => Ok(Place {
+            base: SlotRef::Param(*i),
+            projections: Vec::new(),
+            span,
+        }),
+        _ => Err(fatal(
+            format!(
+                "{what} \\{0} needs a variable of the program to write (\\{0}:=<variable>)",
+                opt.display
+            ),
+            span,
+        )),
     }
 }
 

@@ -71,7 +71,7 @@ use std::sync::Arc;
 
 use kine::model::RobotModel;
 use program_ir::ir::{
-    ArgIr, Body, InstrKind, ModuleIr, Optionality, RoutineIr, RoutineKindIr, Span,
+    ArgIr, Body, InstrKind, ModuleIr, Optionality, Place, RoutineIr, RoutineKindIr, Span,
 };
 
 use crate::exec::{
@@ -80,7 +80,7 @@ use crate::exec::{
 };
 use crate::execlog::{ExecLog, LogKind};
 use crate::faults::Fault;
-use crate::io::{IoState, SigId, signal_names};
+use crate::io::{IoState, SigId, WaitOpts, signal_names};
 use crate::rapid_sys;
 use crate::value::Value;
 use std::sync::atomic::Ordering;
@@ -106,6 +106,35 @@ pub(crate) enum WaitKind {
         name: String,
         answer_after: Option<f64>,
     },
+    /// A wait until a condition holds: the condition (re-read from the
+    /// instruction the activation waits on) is evaluated again at the
+    /// instants `t0 + k * period`, `k` counted from 1, never by adding up
+    /// periods; `polls` is how many of those instants have passed.
+    Until { t0: f64, period: f64, polls: u64 },
+}
+
+impl WaitKind {
+    /// The next instant a wait on a condition evaluates it again.
+    fn next_poll(&self) -> Option<f64> {
+        match self {
+            WaitKind::Until { t0, period, polls } => {
+                Some(poll_instant(*t0, *period, polls.saturating_add(1)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The `k`-th instant a wait on a condition that began at `t0` evaluates
+/// it again: `t0 + k * period`, computed from `k` each time so that the
+/// instants do not drift.
+fn poll_instant(t0: f64, period: f64, k: u64) -> f64 {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "poll counts stay far below 2^53"
+    )]
+    let k = k as f64;
+    t0 + k * period
 }
 
 /// An activation that waits. While it does, its program counter stays on
@@ -124,6 +153,22 @@ pub(crate) struct Blocked {
     pub(crate) span: Span,
     /// The wait is over: the next step of the activation finishes it.
     pub(crate) due: bool,
+    /// The options of a wait on a signal or a condition, read when it
+    /// began (what running out of time does); empty for the others.
+    pub(crate) opts: WaitOpts,
+}
+
+/// What a wait that ran out of time does, by its options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimeoutAction {
+    /// The error number goes into the program's variable, and the program
+    /// goes on.
+    Code,
+    /// The program's flag becomes TRUE, and the program goes on.
+    Flag,
+    /// The wait instruction fails with the time-out error, for the error
+    /// handler.
+    Raise,
 }
 
 /// What a stack (or a run that has ended while the robot still moves)
@@ -213,6 +258,43 @@ fn body_of(routine: &RoutineIr, in_handler: bool) -> &Body {
         (Some(handler), true) => &handler.body,
         _ => &routine.body,
     }
+}
+
+/// The body `act` is in, in `module`.
+fn body_of_activation<'m>(module: &'m ModuleIr, act: &Activation) -> Option<&'m Body> {
+    module
+        .routines
+        .get(act.frame.routine)
+        .map(|routine| body_of(routine, act.in_handler))
+}
+
+/// How many poll instants of a wait on a condition (begun at `t0`, every
+/// `period`) lie at or before `clock`, and never fewer than `polls`, the
+/// count so far: the next look is at the instant after them.
+fn polls_passed(t0: f64, period: f64, polls: u64, clock: f64) -> u64 {
+    if !(period > 0.0 && period.is_finite() && clock.is_finite() && t0.is_finite()) {
+        return polls.saturating_add(1);
+    }
+    let mut k = polls;
+    let estimate = ((clock - t0) / period).floor();
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a count of poll instants; the cast saturates and is corrected below"
+    )]
+    let estimated = estimate.max(0.0) as u64;
+    if estimated > k {
+        k = estimated;
+        // The division rounds on its own: step back to an instant at or
+        // before the clock.
+        while k > polls && poll_instant(t0, period, k) > clock {
+            k -= 1;
+        }
+    }
+    while poll_instant(t0, period, k.saturating_add(1)) <= clock {
+        k += 1;
+    }
+    k
 }
 
 /// The top activation of `stack` ends with `flow`: it leaves the stack,
@@ -478,6 +560,12 @@ impl Engine {
             WaitKind::Signal { sig, want, .. } => {
                 time_up || (self.io.value(*sig) - want).abs() < 1e-9
             }
+            // A wait on a condition looks again at its next poll instant
+            // (and once more at its deadline): the condition is evaluated
+            // where the activation's data is, in its next step.
+            WaitKind::Until { .. } => {
+                time_up || b.kind.next_poll().is_some_and(|t| self.clock >= t)
+            }
         }
     }
 
@@ -506,6 +594,22 @@ impl Engine {
             Some(t) => t.min(b.deadline),
             None => b.deadline,
         };
+        if let Some(poll) = b.kind.next_poll() {
+            // A wait on a condition looks again at every poll instant, for
+            // as long as it lasts: one whose next look lies past the run's
+            // time limit ends there (it has no end of its own otherwise).
+            let next = next.min(poll);
+            if next > self.opts.max_virtual_s {
+                return Err(fatal(
+                    format!(
+                        "virtual time limit exceeded ({} s)",
+                        self.opts.max_virtual_s
+                    ),
+                    b.span,
+                ));
+            }
+            return Ok(Poll::Instant(next));
+        }
         if let WaitKind::Signal {
             sig, want, name, ..
         } = &b.kind
@@ -571,19 +675,26 @@ impl Engine {
         if let Some(b) = stack.last().and_then(|a| a.blocked.as_ref())
             && !self.wait_over(b)
         {
-            if let Some(stop) = &self.opts.stop
-                && stop.load(Ordering::Relaxed)
-            {
-                return Err(fatal(STOPPED.to_owned(), b.span));
-            }
-            if let Some(p) = &self.opts.progress_ms {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "a progress display; the clock is finite and non-negative"
-                )]
-                p.store((self.clock.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
-            }
+            self.observe_wait(b.span)?;
+        }
+        Ok(())
+    }
+
+    /// Inside a wait that goes on: the stop flag is looked at and the
+    /// progress written, so a long wait stays stoppable.
+    fn observe_wait(&self, span: Span) -> Result<(), Flow> {
+        if let Some(stop) = &self.opts.stop
+            && stop.load(Ordering::Relaxed)
+        {
+            return Err(fatal(STOPPED.to_owned(), span));
+        }
+        if let Some(p) = &self.opts.progress_ms {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a progress display; the clock is finite and non-negative"
+            )]
+            p.store((self.clock.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -682,7 +793,7 @@ impl Engine {
                 return Ok(Progress::Ran);
             }
             if stack.last().is_some_and(|a| a.blocked.is_some()) {
-                return self.finish_wait(stack);
+                return self.finish_wait(module, stack);
             }
         }
         self.step_ready(module, stack)
@@ -709,6 +820,7 @@ impl Engine {
                 deadline: self.motion_until,
                 span: self.at.span,
                 due: false,
+                opts: WaitOpts::default(),
             }));
         }
         result
@@ -717,39 +829,216 @@ impl Engine {
     /// The top activation's wait is over: finish it. A wait for the robot
     /// leaves nothing to do (its moves were logged when they were
     /// planned); a timed wait or a wait on a signal writes its line, and
-    /// the program goes on after the instruction.
-    fn finish_wait(&mut self, stack: &mut [Activation]) -> Result<Progress, Flow> {
+    /// the program goes on after the instruction. A wait on a condition
+    /// evaluates it (at a poll instant or at its deadline) and goes on
+    /// waiting while it is false and time is left. A wait that ran out of
+    /// time does what its options say ([`TimeoutAction`]).
+    ///
+    /// Anything that fails here (the condition, writing an option's
+    /// variable, the time-out error itself) is the error of the wait
+    /// instruction: it is carried to the activation's next step, which
+    /// looks for the error handler with the program counter on the wait
+    /// (a RETRY then begins the wait again).
+    fn finish_wait(
+        &mut self,
+        module: &ModuleIr,
+        stack: &mut [Activation],
+    ) -> Result<Progress, Flow> {
         let Some(act) = stack.last_mut() else {
             return Ok(Progress::Ran);
         };
         let Some(blocked) = act.blocked.take() else {
             return Ok(Progress::Ran);
         };
-        let blocked = *blocked;
+        let mut blocked = *blocked;
         // The wait's records belong to the instruction that waits.
         self.at = RecordAt {
             routine: u32::try_from(act.frame.routine).ok(),
             span: blocked.span,
             t: None,
         };
-        match blocked.kind {
+        // As in `wait_over`: a clock or deadline that is not a number ends
+        // the wait, so a wait looked at again cannot hold the run.
+        let time_up =
+            self.clock >= blocked.deadline || self.clock.is_nan() || blocked.deadline.is_nan();
+        let complete = match &blocked.kind {
             WaitKind::Motion => return Ok(Progress::Ran),
-            WaitKind::Time { seconds } => self.end_wait_time(seconds),
+            WaitKind::Time { seconds } => {
+                self.end_wait_time(*seconds);
+                true
+            }
             WaitKind::Signal {
                 sig,
                 want,
                 name,
                 answer_after,
-            } => self.end_wait_signal(sig, want, &name, answer_after, blocked.since, blocked.span),
+            } => {
+                // The value first: a change at the very deadline is in
+                // time. A wait looked at before its deadline with the
+                // value still wrong (a TRAP that returned into it: the
+                // condition first, then the deadline, A-M4-U3) goes on
+                // waiting.
+                if (self.io.value(*sig) - want).abs() < 1e-9 {
+                    self.end_wait_signal(
+                        *sig,
+                        *want,
+                        name,
+                        *answer_after,
+                        blocked.since,
+                        blocked.span,
+                    );
+                    self.wait_met(act, &blocked.opts)
+                } else if time_up {
+                    let what = rapid_sys::wait_signal_label(name, *want);
+                    self.wait_timed_out(act, &blocked, &what)
+                } else {
+                    blocked.due = false;
+                    let span = blocked.span;
+                    act.blocked = Some(Box::new(blocked));
+                    self.observe_wait(span)?;
+                    return Ok(Progress::Ran);
+                }
+            }
+            WaitKind::Until { .. } => {
+                let Some(cond) = body_of_activation(module, act)
+                    .and_then(|body| body.instrs.get(act.pc))
+                    .and_then(rapid_sys::waituntil_condition)
+                else {
+                    return Err(fatal(
+                        "internal: the wait on a condition lost its instruction",
+                        blocked.span,
+                    ));
+                };
+                match self.wait_condition(cond, &mut act.frame, act.depth) {
+                    // Instr p. 1085: errors in the condition "must be
+                    // handled in an error handler. It can not be handled
+                    // with use of the ErrorNumber optional argument."
+                    Err(flow) => {
+                        act.carried = Some(flow);
+                        false
+                    }
+                    Ok(true) => {
+                        self.end_wait_until(blocked.since, blocked.span);
+                        self.wait_met(act, &blocked.opts)
+                    }
+                    Ok(false) if time_up => {
+                        self.wait_timed_out(act, &blocked, rapid_sys::WAIT_UNTIL)
+                    }
+                    Ok(false) => {
+                        // Not yet: wait for the next poll instant.
+                        if let WaitKind::Until { t0, period, polls } = &mut blocked.kind {
+                            *polls = polls_passed(*t0, *period, *polls, self.clock);
+                        }
+                        blocked.due = false;
+                        let span = blocked.span;
+                        act.blocked = Some(Box::new(blocked));
+                        self.observe_wait(span)?;
+                        return Ok(Progress::Ran);
+                    }
+                }
+            }
+        };
+        if complete {
+            // The wait instruction is complete: when it is the instruction
+            // a RETRY ran again, the retry counter starts again (p. 620).
+            if !act.in_handler && act.retried_pc == Some(act.pc) {
+                self.retries = 0;
+                act.retried_pc = None;
+            }
+            act.pc += 1;
         }
-        // The wait instruction is complete: when it is the instruction a
-        // RETRY ran again, the retry counter starts again (p. 620).
-        if !act.in_handler && act.retried_pc == Some(act.pc) {
-            self.retries = 0;
-            act.retried_pc = None;
-        }
-        act.pc += 1;
         Ok(Progress::Ran)
+    }
+
+    /// A wait on a signal or a condition ended with its condition met: its
+    /// flag, if it has one, becomes FALSE. Returns whether the instruction
+    /// is complete (writing the flag can fail).
+    fn wait_met(&mut self, act: &mut Activation, opts: &WaitOpts) -> bool {
+        match &opts.time_flag {
+            // ASSUMPTION: A-M4-U9 - the flag is set FALSE when the
+            // condition is met in time (the manual states only TRUE on a
+            // time-out, Instr p. 1037); it is not written when an error
+            // number variable is given, which `wait_options` drops it for
+            // (docs/decisions.md, package M4-a2b).
+            Some(flag) => self.write_wait_result(act, flag, Value::Bool(false)),
+            None => true,
+        }
+    }
+
+    /// A wait on a signal or a condition ran out of time (Instr pp. 1036-
+    /// 1047 for WaitDI / WaitDO, pp. 1082-1089 for WaitUntil): the hold
+    /// sample and the mark, its time-out signal set to 1 (a group to its
+    /// value), then the error number into the program's variable, or its
+    /// flag TRUE, or the time-out error for the error handler. `what`
+    /// names the wait in the log. Returns whether the instruction is
+    /// complete (the program goes on after it).
+    fn wait_timed_out(&mut self, act: &mut Activation, blocked: &Blocked, what: &str) -> bool {
+        self.trajectory.push(TrajSample {
+            t: self.clock,
+            joints: self.joints,
+        });
+        self.marks.push(ExecMark {
+            t_start: blocked.since,
+            t_end: self.clock,
+            span: blocked.span,
+        });
+        // The automatic answer of a wait that ended never comes.
+        if let WaitKind::Signal { sig, .. } = &blocked.kind
+            && let Some(s) = self.io.sig_mut(*sig)
+        {
+            s.pending_answer = 0;
+        }
+        let opts = &blocked.opts;
+        let action = if opts.error_number.is_some() {
+            TimeoutAction::Code
+        } else if opts.time_flag.is_some() {
+            TimeoutAction::Flag
+        } else {
+            TimeoutAction::Raise
+        };
+        let waited = opts.max_time.unwrap_or(self.clock - blocked.since);
+        self.record(
+            LogKind::Wait,
+            rapid_sys::wait_timeout_line(what, waited, self.clock, action),
+        );
+        if let Some((id, name)) = &opts.timeout_signal {
+            self.program_write(*id, name, 1.0);
+        }
+        if let Some((id, name, value)) = &opts.timeout_group {
+            self.program_write(*id, name, *value);
+        }
+        let Some(errno) = rapid_sys::fault_errno(Fault::WaitTimeout) else {
+            act.carried = Some(fatal(
+                "internal: the time-out error has no number",
+                blocked.span,
+            ));
+            return false;
+        };
+        match (action, &opts.error_number, &opts.time_flag) {
+            (TimeoutAction::Code, Some(place), _) => {
+                self.write_wait_result(act, place, Value::Num(errno))
+            }
+            (TimeoutAction::Flag, _, Some(flag)) => {
+                self.write_wait_result(act, flag, Value::Bool(true))
+            }
+            _ => {
+                act.carried = Some(raise(Fault::WaitTimeout, blocked.span));
+                false
+            }
+        }
+    }
+
+    /// Write an option's variable of a wait in the activation's frame. A
+    /// failure is the error of the wait instruction. Returns whether the
+    /// write succeeded.
+    fn write_wait_result(&mut self, act: &mut Activation, place: &Place, value: Value) -> bool {
+        match self.write_place(place, &mut act.frame, value, act.depth) {
+            Ok(()) => true,
+            Err(flow) => {
+                act.carried = Some(flow);
+                false
+            }
+        }
     }
 
     /// Run at most one instruction of the top activation (none waits).
@@ -1480,7 +1769,8 @@ fn first_micro_at_or_after(seconds: f64) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        Machine, MachineState, WaitKind, first_micro_at_or_after, horizon_s, may_run, seconds_at,
+        Machine, MachineState, WaitKind, first_micro_at_or_after, horizon_s, may_run, poll_instant,
+        polls_passed, seconds_at,
     };
     use crate::exec::ExecOptions;
     use crate::io::{IoRule, IoSetup, Trigger};
@@ -1587,6 +1877,25 @@ mod tests {
         assert!(matches!(kind, WaitKind::Signal { want, .. } if want == 1.0));
         assert_eq!(machine.instructions(), 2);
         assert_eq!(machine.clock_s(), 1.0);
+        // Looked at again before the input (as when a TRAP returns into
+        // the wait, A-M4-U3): the value is still wrong and no deadline has
+        // passed, so it goes on waiting on the same instruction.
+        machine
+            .stack
+            .last_mut()
+            .and_then(|a| a.blocked.as_mut())
+            .expect("main waits")
+            .due = true;
+        let module = Arc::clone(&machine.module);
+        assert!(
+            machine.core.step_once(&module, &mut machine.stack).is_ok(),
+            "the wait goes on"
+        );
+        let (pc, span, kind, _) = top(&machine);
+        assert_eq!((pc, span), (1, Span::new(30, 40)));
+        assert!(matches!(kind, WaitKind::Signal { want, .. } if want == 1.0));
+        assert!(!machine.stack.last().unwrap().blocked.as_ref().unwrap().due);
+        assert_eq!(machine.instructions(), 2);
         // The input ends it at its own time.
         machine.advance_to_end();
         assert_eq!(*machine.state(), MachineState::Ended { error: None });
@@ -1596,6 +1905,30 @@ mod tests {
             report.log.last().map(String::as_str),
             Some("program ended: cycle time 2.500 s")
         );
+    }
+
+    #[test]
+    fn poll_instants_are_counted_and_never_skipped_back() {
+        // Instants are t0 + k * period, from k.
+        assert_eq!(poll_instant(0.0, 0.1, 3), 3.0 * 0.1);
+        assert_eq!(poll_instant(0.3, 0.1, 2), 0.3 + 2.0 * 0.1);
+        // After the look at an instant, the count covers it.
+        assert_eq!(polls_passed(0.0, 0.1, 0, poll_instant(0.0, 0.1, 1)), 1);
+        assert_eq!(polls_passed(0.0, 0.1, 0, 0.35), 3);
+        // Never fewer than counted so far (a look before the next instant).
+        assert_eq!(polls_passed(0.0, 0.1, 5, 0.2), 5);
+        // A clock far ahead: every instant at or before it is counted, and
+        // the next one lies after it.
+        for (t0, period, clock) in [(0.0, 0.004, 1000.0), (0.28, 0.04, 77.7), (1.0, 0.1, 1.0)] {
+            let k = polls_passed(t0, period, 0, clock);
+            assert!(
+                poll_instant(t0, period, k + 1) > clock,
+                "{t0} {period} {clock}"
+            );
+            assert!(k == 0 || poll_instant(t0, period, k) <= clock);
+        }
+        // A period that is not a number cannot hold the count still.
+        assert_eq!(polls_passed(0.0, f64::NAN, 4, 1.0), 5);
     }
 
     #[test]
