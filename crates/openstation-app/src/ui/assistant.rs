@@ -1668,6 +1668,7 @@ impl OpenStationApp {
                     ai_core::providers::Auth::AzureCli { resource } => {
                         fill(tw(W::AiPrefAzureCli), &[resource])
                     }
+                    ai_core::providers::Auth::OAuth(_) => tw(W::AiPrefOAuth).to_owned(),
                 };
                 ui.label(egui::RichText::new(sign_in).small());
                 if matches!(p.auth, ai_core::providers::Auth::StoredKey(_)) {

@@ -102,6 +102,7 @@ mod tests {
         // package are all there, this one included.
         for name in [
             "browser.rs",
+            "cache.rs",
             "discovery.rs",
             "flow.rs",
             "http1.rs",
@@ -113,6 +114,7 @@ mod tests {
             "random.rs",
             "request.rs",
             "rsa.rs",
+            "store.rs",
             "token.rs",
         ] {
             assert!(read.iter().any(|n| n == name), "{name} was not scanned");

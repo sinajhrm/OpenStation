@@ -2332,6 +2332,18 @@ mod tests {
     }
 
     #[test]
+    fn quota_covers_chatgpt_usage_limit() {
+        // OpenAI's Sign in with ChatGPT guide: a 429 with the code
+        // `subscription_sharing_usage_limit_exceeded` means "Pause new
+        // requests"; the existing `usage_limit_exceeded` keyword covers it,
+        // so it is not retried.
+        assert!(quota(
+            br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#
+        ));
+        assert!(!quota(br#"{"error":{"code":"rate_limit_exceeded"}}"#));
+    }
+
+    #[test]
     fn backoff_is_one_two_four_eight_seconds() {
         let secs: Vec<u64> = (0..MAX_RETRIES).map(|a| backoff(a).as_secs()).collect();
         assert_eq!(secs, [1, 2, 4, 8]);

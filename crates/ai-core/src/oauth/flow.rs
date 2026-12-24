@@ -44,7 +44,9 @@
 //!    receives an error response with any other error code, it MUST stop
 //!    polling". The code's lifetime (`expires_in`) ending stops it too.
 //!
-//! Renewing and signing out come with the next packages.
+//! Renewing ([`refresh`], RFC 6749 §6) and ending a sign-in on the server
+//! ([`revoke`], RFC 7009) are single requests; when they run, and keeping
+//! the tokens, is [`cache`](super::cache)'s.
 
 use super::browser::Opener;
 use super::discovery::{self, Metadata};
@@ -823,6 +825,166 @@ pub fn sign_in_device(
             now,
         },
     )
+}
+
+/// The error codes after which a kept refresh token is of no more use,
+/// beside RFC 6749's `invalid_grant` (§5.2: the grant "is invalid, expired,
+/// revoked, does not match the redirection URI used in the authorization
+/// request, or was issued to another client"): the ones OpenAI's Sign in
+/// with ChatGPT guide lists for a refresh token that cannot be used.
+pub const REFRESH_ENDED: [&str; 5] = [
+    "invalid_refresh_token",
+    "token_expired",
+    "refresh_token_expired",
+    "refresh_token_invalidated",
+    "refresh_token_reused",
+];
+
+/// The token endpoint of `o`, for a renewal: as given (`https://` or on
+/// this computer), or read from the server's settings.
+fn token_endpoint(cx: &Ctx, o: &OAuth) -> Result<String, OAuthError> {
+    match &o.endpoints {
+        Endpoints::Fixed { token, .. } => {
+            if discovery::may_carry_secrets(token) {
+                Ok(token.clone())
+            } else {
+                Err(OAuthError::Discovery(
+                    "the token endpoint is not an https:// address".to_owned(),
+                ))
+            }
+        }
+        Endpoints::Discover { issuer } => {
+            Ok(discovery::discover(cx.transport, issuer, cx.cancel)?.token_endpoint)
+        }
+    }
+}
+
+/// Renew a sign-in: a `refresh_token` grant at the token endpoint (RFC 6749
+/// §6: `grant_type` "Value MUST be set to "refresh_token"", with
+/// `refresh_token`), with the client id (the one the server issued, when it
+/// did: [`Record::client_id`]) and `resource` when the provider sets one.
+/// `scope` is left out (§6: "if omitted is treated as equal to the scope
+/// originally granted"), except for Microsoft Entra ID, which gets the
+/// scopes first asked, so the new token is for the same resource ("The
+/// scopes requested in this leg must be equivalent to or a subset of the
+/// scopes requested in the original authorization_code request leg").
+///
+/// The answer's refresh token replaces the kept one (§6: "the client MUST
+/// discard the old refresh token and replace it with the new refresh
+/// token"); when the answer has none, or no identity token, or no scope,
+/// the kept one stays.
+///
+/// # Errors
+/// - [`OAuthError::InvalidGrant`] when the kept refresh token is of no more
+///   use (`invalid_grant` or one of [`REFRESH_ENDED`]), or there is none;
+/// - a token type other than bearer; the other errors of
+///   [`token::token_request`]; the endpoint's errors (a server's settings
+///   that cannot be read, a given endpoint that is not `https://`);
+/// - [`OAuthError::Local`] for OpenRouter, whose sign-in ends with a key
+///   that is not renewed.
+pub fn refresh(cx: &Ctx, o: &OAuth, rec: &Record) -> Result<TokenSet, OAuthError> {
+    if o.profile == Profile::OpenRouterKey {
+        return Err(OAuthError::Local(
+            "this provider's sign-in gives a key, which is not renewed".to_owned(),
+        ));
+    }
+    let Some(old) = &rec.tokens else {
+        return Err(OAuthError::InvalidGrant(
+            "no sign-in is kept to renew".to_owned(),
+        ));
+    };
+    let Some(refresh_token) = old.refresh_token.as_deref() else {
+        return Err(OAuthError::InvalidGrant(
+            "the sign-in keeps no refresh token".to_owned(),
+        ));
+    };
+    let endpoint = token_endpoint(cx, o)?;
+    let client_id = rec.client_id.as_deref().unwrap_or(&o.client_id);
+    let scope = o.scopes.join(" ");
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", client_id),
+    ];
+    if let Some(resource) = &o.resource {
+        form.push(("resource", resource));
+    }
+    if matches!(o.profile, Profile::Entra { .. }) && !scope.is_empty() {
+        form.push(("scope", &scope));
+    }
+    let new = match token::token_request(cx.transport, &endpoint, &form, cx.now, cx.cancel) {
+        Ok(new) => new,
+        Err(OAuthError::Server {
+            error: Some(code),
+            description,
+            ..
+        }) if REFRESH_ENDED.contains(&code.as_str()) => {
+            return Err(OAuthError::InvalidGrant(description.unwrap_or(code)));
+        }
+        Err(e) => return Err(e),
+    };
+    check_token_type(&new)?;
+    Ok(TokenSet {
+        refresh_token: new.refresh_token.or_else(|| old.refresh_token.clone()),
+        id_token: new.id_token.or_else(|| old.id_token.clone()),
+        scope: new.scope.or_else(|| old.scope.clone()),
+        ..new
+    })
+}
+
+/// What [`revoke`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revoked {
+    /// The server ended the sign-in (or says the token was no longer valid:
+    /// RFC 7009 §2.2 answers 200 "if the client submitted an invalid token"
+    /// too).
+    Done,
+    /// Nothing was sent: the server has no revocation endpoint, or nothing
+    /// that could be revoked is kept.
+    NotOffered,
+}
+
+/// End a sign-in on the server (RFC 7009 §2.1): a form `POST` of
+/// `token=<refresh token>`, `token_type_hint=refresh_token` and the client
+/// id to the revocation endpoint, when the server has one (given, or
+/// `revocation_endpoint` in its settings). An answer of 200 is success
+/// (§2.2: "The authorization server responds with HTTP status code 200 if
+/// the token has been revoked successfully or if the client submitted an
+/// invalid token").
+///
+/// # Errors
+/// No answer, or any other status (as [`token::token_error`] reads it); the
+/// errors of reading the server's settings.
+pub fn revoke(cx: &Ctx, o: &OAuth, rec: &Record) -> Result<Revoked, OAuthError> {
+    let Some(refresh_token) = rec.tokens.as_ref().and_then(|t| t.refresh_token.as_deref()) else {
+        return Ok(Revoked::NotOffered);
+    };
+    let endpoint = match &o.endpoints {
+        Endpoints::Fixed { revoke, .. } => revoke.clone(),
+        Endpoints::Discover { issuer } => {
+            discovery::discover(cx.transport, issuer, cx.cancel)?.revocation_endpoint
+        }
+    };
+    let Some(endpoint) = endpoint else {
+        return Ok(Revoked::NotOffered);
+    };
+    if !discovery::may_carry_secrets(&endpoint) {
+        return Err(OAuthError::Discovery(
+            "the revocation endpoint is not an https:// address".to_owned(),
+        ));
+    }
+    let client_id = rec.client_id.as_deref().unwrap_or(&o.client_id);
+    let form = [
+        ("token", refresh_token),
+        ("token_type_hint", "refresh_token"),
+        ("client_id", client_id),
+    ];
+    let (head, body) = http::fetch(cx.transport, &request::form(&endpoint, &form), cx.cancel)?;
+    if head.status == 200 {
+        Ok(Revoked::Done)
+    } else {
+        Err(token::token_error(head.status, &body))
+    }
 }
 
 #[cfg(test)]

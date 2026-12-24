@@ -11,7 +11,14 @@
 //!   code: `POST /device` (RFC 8628 §3.1-3.2) and the device-code grant on
 //!   `POST /token` (§3.4-3.5), which answers `authorization_pending` and
 //!   `slow_down` as often as it is told to, and the keys its identity
-//!   tokens are signed with at `GET /jwks.json` (a JWK Set, RFC 7517 §5).
+//!   tokens are signed with at `GET /jwks.json` (a JWK Set, RFC 7517 §5);
+//!   the `refresh_token` grant on `POST /token` (RFC 6749 §6), which hands
+//!   out a new refresh token each time and refuses one used before
+//!   (`invalid_grant`, as a server with rotating refresh tokens does);
+//!   `POST /revoke` (RFC 7009: an empty 200); and a minimal chat at
+//!   `POST /v1/chat/completions` and `POST /v1/responses`, which answers
+//!   only `Authorization: Bearer <an access token it handed out and still
+//!   accepts>` and 401 otherwise.
 //!   It checks what a real server checks (RFC 7636 §4.6:
 //!   `BASE64URL-ENCODE(SHA256(ASCII(code_verifier))) == code_challenge`;
 //!   RFC 6749 §4.1.3: the same `redirect_uri`; RFC 8252 §8.5: no client
@@ -90,6 +97,10 @@ pub struct MockConfig {
     /// The name (`kid`) of its signing key, in its tokens and in its key
     /// set.
     pub key_id: String,
+    /// A renewal hands out a new refresh token and refuses the old one from
+    /// then on; when not, the answer carries no refresh token and the old
+    /// one stays good.
+    pub rotate_refresh: bool,
     /// How it misbehaves, if it does.
     pub fail: Option<MockFail>,
 }
@@ -112,10 +123,14 @@ impl Default for MockConfig {
             device_complete: true,
             sign_id_token: true,
             key_id: MOCK_KEY_ID.to_owned(),
+            rotate_refresh: true,
             fail: None,
         }
     }
 }
+
+/// What the mock's chat answers say.
+pub const MOCK_ANSWER: &str = "Hi from the mock";
 
 /// The code a user types in a sign-in with a code on the mock server.
 pub const MOCK_USER_CODE: &str = "WDJB-MJHT";
@@ -174,6 +189,12 @@ pub enum MockFail {
     /// were changed: it holds the signing key under another name (the name
     /// with `-old` appended). Every later answer is the current one.
     StaleKeys,
+    /// A renewal (the `refresh_token` grant) answers `invalid_grant`.
+    InvalidGrantRefresh,
+    /// `/revoke` answers 503.
+    RevokeFails,
+    /// The chat answers 401 to every token.
+    ApiRefuses,
 }
 
 /// The client id the answer to the browser carries with
@@ -232,6 +253,15 @@ struct DeviceGrant {
     done: bool,
 }
 
+/// A refresh token handed out, waiting for a renewal.
+#[derive(Debug)]
+struct RefreshGrant {
+    client_id: String,
+    scope: String,
+    /// Renewed or revoked: refused from then on.
+    used: bool,
+}
+
 /// What the server thread and the test share.
 #[derive(Debug)]
 struct Shared {
@@ -240,6 +270,9 @@ struct Shared {
     seen: Mutex<Vec<Seen>>,
     grants: Mutex<HashMap<String, Grant>>,
     devices: Mutex<HashMap<String, DeviceGrant>>,
+    refreshes: Mutex<HashMap<String, RefreshGrant>>,
+    /// The access tokens the chat accepts.
+    access: Mutex<Vec<String>>,
     stop: AtomicBool,
 }
 
@@ -286,6 +319,8 @@ impl MockAuth {
             seen: Mutex::new(Vec::new()),
             grants: Mutex::new(HashMap::new()),
             devices: Mutex::new(HashMap::new()),
+            refreshes: Mutex::new(HashMap::new()),
+            access: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         });
         let server = Arc::clone(&shared);
@@ -326,6 +361,23 @@ impl MockAuth {
     #[must_use]
     pub fn requests(&self) -> Vec<Seen> {
         lock(&self.shared.seen).clone()
+    }
+
+    /// How many renewals (`refresh_token` grants on `/token`) it was asked
+    /// for, answered or refused.
+    #[must_use]
+    pub fn refresh_count(&self) -> usize {
+        lock(&self.shared.seen)
+            .iter()
+            .filter(|s| s.path == "/token" && s.param("grant_type") == Some("refresh_token"))
+            .count()
+    }
+
+    /// Stop accepting every access token handed out so far (as after the
+    /// account's password changed): the chat answers them 401. Refresh
+    /// tokens stay good.
+    pub fn refuse_access_tokens(&self) {
+        lock(&self.shared.access).clear();
     }
 }
 
@@ -415,8 +467,69 @@ impl Shared {
             ("GET", "/authorize") => self.authorize(r),
             ("POST", "/device") => self.device(r),
             ("POST", "/token") => self.token(r),
+            ("POST", "/revoke") => self.revoke(r),
+            ("POST", "/v1/chat/completions" | "/v1/responses") => self.chat(r),
             _ => http1::response(404, &[("Content-Type", "text/plain")], b"not found"),
         }
+    }
+
+    /// `POST /revoke` (RFC 7009 §2): the refresh token is refused from now
+    /// on; an empty 200, also for a token it does not know (§2.2).
+    fn revoke(&self, r: &Seen) -> Vec<u8> {
+        if self.fails(MockFail::RevokeFails) {
+            return error_reply(503, "temporarily_unavailable", "The mock fails on purpose");
+        }
+        if r.param("client_secret").is_some() {
+            return error_reply(401, "invalid_client", "A native app sends no client secret");
+        }
+        if let Some(grant) = lock(&self.refreshes).get_mut(r.param("token").unwrap_or_default()) {
+            grant.used = true;
+        }
+        http1::response(200, &[("Cache-Control", "no-store")], b"")
+    }
+
+    /// The chat: one short answer in the shape of the format asked for,
+    /// when the request carries an access token it accepts.
+    fn chat(&self, r: &Seen) -> Vec<u8> {
+        let bearer = r
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+            .and_then(|(_, v)| v.strip_prefix("Bearer "))
+            .unwrap_or_default();
+        let accepted =
+            !self.fails(MockFail::ApiRefuses) && lock(&self.access).iter().any(|t| t == bearer);
+        if !accepted {
+            return json_reply(
+                401,
+                &json!({"error": {"message": "The access token is not valid",
+                    "type": "invalid_request_error", "code": "invalid_token"}}),
+            );
+        }
+        let text = json!(MOCK_ANSWER);
+        let body = if r.path == "/v1/responses" {
+            format!(
+                "data: {}\n\n",
+                json!({"type": "response.completed", "response": {"status": "completed",
+                    "output": [{"type": "message", "content": [{"type": "output_text",
+                    "text": text}]}], "usage": {"input_tokens": 1, "output_tokens": 1}}})
+            )
+        } else {
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"index": 0, "delta": {"role": "assistant",
+                    "content": text}, "finish_reason": null}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            )
+        };
+        http1::response(
+            200,
+            &[
+                ("Content-Type", "text/event-stream"),
+                ("Cache-Control", "no-store"),
+            ],
+            body.as_bytes(),
+        )
     }
 
     /// The published settings.
@@ -431,6 +544,7 @@ impl Shared {
             "authorization_endpoint": format!("{}/authorize", self.base),
             "token_endpoint": format!("{}/token", self.base),
             "device_authorization_endpoint": format!("{}/device", self.base),
+            "revocation_endpoint": format!("{}/revoke", self.base),
             "jwks_uri": self.jwks_uri(),
             "id_token_signing_alg_values_supported": [
                 if self.config.sign_id_token { "RS256" } else { "none" }
@@ -603,12 +717,56 @@ impl Shared {
         match r.param("grant_type") {
             Some("authorization_code") => self.exchange_code(r),
             Some(DEVICE_GRANT) => self.poll_device(r),
+            Some("refresh_token") => self.renew(r),
             _ => error_reply(
                 400,
                 "unsupported_grant_type",
-                "Only authorization_code and the device code are served",
+                "Only authorization_code, refresh_token and the device code are served",
             ),
         }
+    }
+
+    /// The `refresh_token` grant on `/token` (RFC 6749 §6): new tokens for
+    /// a refresh token it handed out and that was not used before, to the
+    /// client it was handed to.
+    fn renew(&self, r: &Seen) -> Vec<u8> {
+        if self.fails(MockFail::InvalidGrantRefresh) {
+            return error_reply(400, "invalid_grant", "The refresh token is no longer valid");
+        }
+        let p = |name| r.param(name).unwrap_or_default();
+        let mut refreshes = lock(&self.refreshes);
+        let Some(grant) = refreshes.get_mut(p("refresh_token")) else {
+            return error_reply(400, "invalid_grant", "Unknown refresh token");
+        };
+        if grant.used {
+            return error_reply(
+                400,
+                "invalid_grant",
+                "The refresh token was used before (refresh_token_reused)",
+            );
+        }
+        if p("client_id") != grant.client_id {
+            return error_reply(
+                400,
+                "invalid_grant",
+                "The refresh token was issued to another client",
+            );
+        }
+        let rotate = self.config.rotate_refresh;
+        if rotate {
+            grant.used = true;
+        }
+        let (client_id, scope) = (grant.client_id.clone(), grant.scope.clone());
+        drop(refreshes);
+        let mut answer = self.issue(&client_id, &scope, None);
+        if !rotate && let Some(o) = answer.as_object_mut() {
+            o.remove("refresh_token");
+        }
+        // A renewal sends no identity token here.
+        if let Some(o) = answer.as_object_mut() {
+            o.remove("id_token");
+        }
+        json_reply(200, &answer)
     }
 
     /// The device-code grant on `/token` (RFC 8628 §3.4-3.5): pending,
@@ -710,11 +868,22 @@ impl Shared {
     /// when one was sent), signed unless the configuration says not.
     fn issue(&self, client_id: &str, scope: &str, nonce: Option<&str>) -> Value {
         let now = unix_now();
+        let access = format!("mock-at-{}", random::token(24).unwrap_or_default());
+        let refresh = format!("mock-rt-{}", random::token(24).unwrap_or_default());
+        lock(&self.access).push(access.clone());
+        lock(&self.refreshes).insert(
+            refresh.clone(),
+            RefreshGrant {
+                client_id: client_id.to_owned(),
+                scope: scope.to_owned(),
+                used: false,
+            },
+        );
         let mut answer = json!({
-            "access_token": format!("mock-at-{}", random::token(24).unwrap_or_default()),
+            "access_token": access,
             "token_type": "Bearer",
             "expires_in": self.config.access_ttl,
-            "refresh_token": format!("mock-rt-{}", random::token(24).unwrap_or_default()),
+            "refresh_token": refresh,
         });
         if scope.split(' ').any(|s| s == "openid") {
             let mut claims = json!({

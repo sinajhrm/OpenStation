@@ -89,6 +89,27 @@ impl std::fmt::Display for SignInError {
 
 impl std::error::Error for SignInError {}
 
+impl From<crate::oauth::OAuthError> for SignInError {
+    /// An OAuth sign-in that cannot be used for a request: nobody signed in
+    /// is [`SignInError::Missing`], a sign-in the server no longer renews is
+    /// [`SignInError::Expired`] (only the user can sign in again), anything
+    /// else [`SignInError::Failed`] with the error's sentence.
+    fn from(e: crate::oauth::OAuthError) -> Self {
+        use crate::oauth::OAuthError;
+        match e {
+            OAuthError::NotSignedIn(text) => Self::Missing(text),
+            OAuthError::RefreshEnded { provider } => Self::Expired {
+                what: format!("The sign-in to {provider} has ended and could not be renewed"),
+                fix: format!(
+                    "Sign in again (Preferences, AI providers, Sign in, or ai.provider.signin \
+                     id={provider})"
+                ),
+            },
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
 /// What a program printed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CmdOut {
@@ -522,6 +543,31 @@ pub fn apply(p: &Provider, req: &mut HttpRequest, ctx: &AuthCtx<'_>) -> Result<(
             })?;
         }
         Auth::AzureCli { resource } => azure::apply(p, resource, req, ctx)?,
+        Auth::OAuth(o) => {
+            let token = if o.profile == crate::oauth::Profile::OpenRouterKey {
+                // OpenRouter's sign-in ends with a key, kept like any key.
+                ctx.secrets
+                    .get(&key_name(&p.id))
+                    .map_err(SignInError::Failed)?
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| {
+                        SignInError::Missing(format!(
+                            "not signed in to {id}: Preferences, AI providers, Sign in (or \
+                             ai.provider.signin id={id})",
+                            id = p.id
+                        ))
+                    })?
+            } else {
+                let cx = crate::oauth::Ctx {
+                    transport: ctx.transport,
+                    now: ctx.now,
+                    cancel: ctx.cancel,
+                };
+                ctx.helpers.oauth.access_token(&p.id, o, ctx.secrets, &cx)?
+            };
+            push(req, o.place.header(&token));
+        }
     }
     Ok(())
 }
@@ -539,7 +585,13 @@ pub fn forget(p: &Provider, ctx: &AuthCtx<'_>) -> bool {
             .remove(&aws_cache_key(p, source))
             .is_some_and(|c| c.from_cache_source),
         Auth::AzureCli { resource } => azure::forget(p, resource, ctx),
-        Auth::None | Auth::StoredKey(_) | Auth::EnvKey(..) => false,
+        // A refused access token is renewed at the next request; a key
+        // from OpenRouter's sign-in is a kept key (asking again gives the
+        // same one).
+        Auth::OAuth(o) if o.profile != crate::oauth::Profile::OpenRouterKey => {
+            ctx.helpers.oauth.force(&p.id)
+        }
+        Auth::OAuth(_) | Auth::None | Auth::StoredKey(_) | Auth::EnvKey(..) => false,
     }
 }
 
@@ -1100,6 +1152,43 @@ mod tests {
                 .write_atomic(Path::new(".."), "x")
                 .unwrap_err()
                 .contains("is not a file name")
+        );
+    }
+
+    #[test]
+    fn oauth_error_maps_into_sign_in_error() {
+        use crate::oauth::OAuthError;
+        let text = "not signed in to work: Preferences, AI providers, Sign in (or \
+                    ai.provider.signin id=work)";
+        assert_eq!(
+            SignInError::from(OAuthError::NotSignedIn(text.to_owned())),
+            SignInError::Missing(text.to_owned())
+        );
+        let e = SignInError::from(OAuthError::RefreshEnded {
+            provider: "work".to_owned(),
+        });
+        assert!(matches!(&e, SignInError::Expired { what, fix }
+            if what.contains("work") && fix.contains("ai.provider.signin id=work")));
+        assert_eq!(
+            e.to_string(),
+            "The sign-in to work has ended and could not be renewed. Sign in again \
+             (Preferences, AI providers, Sign in, or ai.provider.signin id=work)."
+        );
+        for other in [
+            OAuthError::Network("the connection was reset".to_owned()),
+            OAuthError::Store("access was refused".to_owned()),
+            OAuthError::Cancelled,
+            OAuthError::InvalidClient(String::new()),
+        ] {
+            assert_eq!(
+                SignInError::from(other.clone()),
+                SignInError::Failed(other.to_string())
+            );
+        }
+        assert_eq!(
+            SignInError::from(OAuthError::Network("the connection was reset".to_owned()))
+                .to_string(),
+            "The sign-in server could not be reached: the connection was reset."
         );
     }
 

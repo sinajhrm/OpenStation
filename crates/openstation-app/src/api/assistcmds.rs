@@ -208,6 +208,7 @@ pub(super) fn provider_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, 
                     Auth::AzureCli { resource } => {
                         format!("token from the Azure CLI ({resource})")
                     }
+                    Auth::OAuth(_) => "OAuth sign-in".to_owned(),
                 };
                 format!(
                     "{}{} — {} {} at {} ({key}{})",

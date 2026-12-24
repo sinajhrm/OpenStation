@@ -142,6 +142,12 @@ pub enum Auth {
         /// The resource the token is for (`https://ai.azure.com`).
         resource: String,
     },
+    /// A sign-in with OAuth 2.0 in the browser or with a code
+    /// ([`crate::oauth`]): its tokens are kept in the OS credential store
+    /// and renewed before they run out; OpenRouter's sign-in ends with a
+    /// key kept like [`Auth::StoredKey`]. Boxed: its settings are several
+    /// times the size of the other kinds'.
+    OAuth(Box<crate::oauth::OAuth>),
 }
 
 /// Where AWS access keys come from.
@@ -227,6 +233,7 @@ impl Auth {
                 json!({"type": "aws", "source": source.id(), "region": region, "service": service})
             }
             Self::AzureCli { resource } => json!({"type": "azure-cli", "resource": resource}),
+            Self::OAuth(o) => oauth_to_json(o),
         }
     }
 
@@ -254,6 +261,9 @@ impl Auth {
             "azure-cli" => Self::AzureCli {
                 resource: text("resource"),
             },
+            // A sign-in this version cannot read whole (an unknown profile,
+            // no endpoints) signs nothing, like an unknown `type`.
+            "oauth" => oauth_from_json(v).map_or(Self::None, |o| Self::OAuth(Box::new(o))),
             "stored" => Self::StoredKey(place),
             "env" => Self::EnvKey(
                 place,
@@ -274,6 +284,120 @@ impl Auth {
             _ => Self::None,
         }
     }
+}
+
+/// An OAuth sign-in as JSON (no secret: the tokens live in the OS store):
+/// `{"type": "oauth", "profile": "oidc" | "entra" | "chatgpt" |
+/// "openrouter-key", "tenant" (Entra only), "client_id", "scopes",
+/// "resource", "endpoints": {"discover": issuer} | {"authorize", "token",
+/// "device", "revoke", "issuer", "jwks", "iss_param"}, "redirect": {"host":
+/// "127.0.0.1" | "localhost", "path", "port"}, "place", "device"}`.
+fn oauth_to_json(o: &crate::oauth::OAuth) -> Value {
+    use crate::oauth::{Endpoints, Profile};
+    let (profile, tenant) = match &o.profile {
+        Profile::Oidc => ("oidc", None),
+        Profile::Entra { tenant } => ("entra", Some(tenant)),
+        Profile::ChatGpt => ("chatgpt", None),
+        Profile::OpenRouterKey => ("openrouter-key", None),
+    };
+    let endpoints = match &o.endpoints {
+        Endpoints::Discover { issuer } => json!({"discover": issuer}),
+        Endpoints::Fixed {
+            authorize,
+            token,
+            device,
+            revoke,
+            issuer,
+            jwks,
+            iss_param,
+        } => json!({
+            "authorize": authorize,
+            "token": token,
+            "device": device,
+            "revoke": revoke,
+            "issuer": issuer,
+            "jwks": jwks,
+            "iss_param": iss_param,
+        }),
+    };
+    let mut v = json!({
+        "type": "oauth",
+        "profile": profile,
+        "client_id": o.client_id,
+        "scopes": o.scopes,
+        "resource": o.resource,
+        "endpoints": endpoints,
+        "redirect": {
+            "host": o.redirect.host.name(),
+            "path": o.redirect.path,
+            "port": o.redirect.preferred_port,
+        },
+        "place": o.place.id(),
+        "device": o.device,
+    });
+    if let Some(tenant) = tenant {
+        v["tenant"] = json!(tenant);
+    }
+    v
+}
+
+/// An OAuth sign-in written by [`oauth_to_json`]; `None` when it cannot be
+/// read whole (an unknown profile or host, no endpoints).
+fn oauth_from_json(v: &Value) -> Option<crate::oauth::OAuth> {
+    use crate::oauth::{Endpoints, LoopHost, OAuth, Profile, Redirect};
+    let text = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).map(str::to_owned);
+    let profile = match v.get("profile")?.as_str()? {
+        "oidc" => Profile::Oidc,
+        "entra" => Profile::Entra {
+            tenant: text(v, "tenant").filter(|t| !t.trim().is_empty())?,
+        },
+        "chatgpt" => Profile::ChatGpt,
+        "openrouter-key" => Profile::OpenRouterKey,
+        _ => return None,
+    };
+    let e = v.get("endpoints")?;
+    let endpoints = match text(e, "discover") {
+        Some(issuer) => Endpoints::Discover { issuer },
+        None => Endpoints::Fixed {
+            authorize: text(e, "authorize")?,
+            token: text(e, "token")?,
+            device: text(e, "device"),
+            revoke: text(e, "revoke"),
+            issuer: text(e, "issuer"),
+            jwks: text(e, "jwks"),
+            iss_param: e.get("iss_param").and_then(Value::as_bool).unwrap_or(false),
+        },
+    };
+    let r = v.get("redirect")?;
+    let host = match r.get("host")?.as_str()? {
+        "127.0.0.1" => LoopHost::Ip4,
+        "localhost" => LoopHost::Localhost,
+        _ => return None,
+    };
+    let redirect = Redirect {
+        host,
+        path: text(r, "path").unwrap_or_default(),
+        preferred_port: u16::try_from(r.get("port").and_then(Value::as_u64).unwrap_or(0)).ok()?,
+    };
+    Some(OAuth {
+        profile,
+        client_id: text(v, "client_id").unwrap_or_default(),
+        scopes: v
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        resource: text(v, "resource"),
+        endpoints,
+        redirect,
+        place: KeyPlace::from_id(v.get("place").and_then(Value::as_str).unwrap_or("bearer")),
+        device: v.get("device").and_then(Value::as_bool).unwrap_or(false),
+    })
 }
 
 /// Most fallback models a provider keeps (the rest of a longer list in a
@@ -795,6 +919,115 @@ mod tests {
         let v = json!({"id": "a", "kind": "anthropic", "base_url": "https://x", "model": "m",
             "fallbacks": "default"});
         assert!(Provider::from_json(&v).unwrap().fallbacks.is_empty());
+    }
+
+    #[test]
+    fn oauth_auth_json_round_trips() {
+        use crate::oauth::{Endpoints, LoopHost, OAuth, Profile, Redirect};
+        let fixed = Endpoints::Fixed {
+            authorize: "https://login.example/t1/authorize".to_owned(),
+            token: "https://login.example/t1/token".to_owned(),
+            device: Some("https://login.example/t1/devicecode".to_owned()),
+            revoke: None,
+            issuer: Some("https://login.example/t1/v2.0".to_owned()),
+            jwks: Some("https://login.example/keys".to_owned()),
+            iss_param: true,
+        };
+        let base = OAuth {
+            profile: Profile::Oidc,
+            client_id: "station-app".to_owned(),
+            scopes: vec!["openid".to_owned(), "offline_access".to_owned()],
+            resource: Some("https://api.example/v1".to_owned()),
+            endpoints: Endpoints::Discover {
+                issuer: "https://sso.example/realm".to_owned(),
+            },
+            redirect: Redirect {
+                host: LoopHost::Ip4,
+                path: "/callback".to_owned(),
+                preferred_port: 1455,
+            },
+            place: KeyPlace::Bearer,
+            device: false,
+        };
+        let mut p = presets().remove(0).provider;
+        for o in [
+            base.clone(),
+            OAuth {
+                profile: Profile::Entra {
+                    tenant: "organizations".to_owned(),
+                },
+                endpoints: fixed.clone(),
+                redirect: Redirect {
+                    host: LoopHost::Localhost,
+                    path: String::new(),
+                    preferred_port: 0,
+                },
+                resource: None,
+                device: true,
+                ..base.clone()
+            },
+            OAuth {
+                profile: Profile::ChatGpt,
+                place: KeyPlace::Header("x-token".to_owned()),
+                ..base.clone()
+            },
+            OAuth {
+                profile: Profile::OpenRouterKey,
+                client_id: String::new(),
+                scopes: Vec::new(),
+                endpoints: fixed.clone(),
+                ..base.clone()
+            },
+        ] {
+            p.auth = Auth::OAuth(Box::new(o));
+            let v = p.to_json();
+            assert_eq!(v["auth"]["type"], "oauth");
+            assert_eq!(Provider::from_json(&v).unwrap(), p, "{v}");
+            // Through text, as the settings file holds it.
+            let text = v.to_string();
+            let again: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(Provider::from_json(&again).unwrap().auth, p.auth);
+        }
+        // The form as written, field by field.
+        p.auth = Auth::OAuth(Box::new(base.clone()));
+        assert_eq!(
+            p.to_json()["auth"],
+            json!({"type": "oauth", "profile": "oidc", "client_id": "station-app",
+                "scopes": ["openid", "offline_access"], "resource": "https://api.example/v1",
+                "endpoints": {"discover": "https://sso.example/realm"},
+                "redirect": {"host": "127.0.0.1", "path": "/callback", "port": 1455},
+                "place": "bearer", "device": false})
+        );
+        // What cannot be read whole signs nothing.
+        let mut v = p.to_json();
+        for (field, bad) in [
+            ("profile", json!("someday")),
+            ("endpoints", json!({"authorize": "https://x/a"})),
+            (
+                "redirect",
+                json!({"host": "[::1]", "path": "/cb", "port": 0}),
+            ),
+            (
+                "redirect",
+                json!({"host": "127.0.0.1", "path": "/cb", "port": 70000}),
+            ),
+        ] {
+            let mut broken = v.clone();
+            broken["auth"][field] = bad;
+            assert_eq!(
+                Provider::from_json(&broken).unwrap().auth,
+                Auth::None,
+                "{field}"
+            );
+        }
+        // Entra without a tenant: the same.
+        v["auth"]["profile"] = json!("entra");
+        assert_eq!(Provider::from_json(&v).unwrap().auth, Auth::None);
+        v["auth"]["tenant"] = json!("common");
+        assert!(matches!(
+            Provider::from_json(&v).unwrap().auth,
+            Auth::OAuth(ref o) if o.profile == Profile::Entra { tenant: "common".to_owned() }
+        ));
     }
 
     #[test]

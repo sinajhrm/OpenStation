@@ -193,13 +193,18 @@ mod windows {
 
 /// The sign-in caches, shared by the chats of a window
 /// (`Session::with_helpers` in the app): tokens from helper commands, kept
-/// while fresh, and cloud credentials with an expiry.
+/// while fresh, cloud credentials with an expiry, and the tokens of OAuth
+/// sign-ins.
 #[derive(Default)]
 pub struct Helpers {
     /// Token commands' output and when it was read, by command line.
     tokens: Mutex<HashMap<String, (String, Instant)>>,
     /// Cloud credentials (AWS keys, tokens) with their expiry.
     pub creds: CredCache,
+    /// The tokens of OAuth sign-ins, renewed before they run out. Give it
+    /// the settings folder (`oauth.set_lock_dir`) so that two OpenStation
+    /// programs never renew one sign-in at the same time.
+    pub oauth: crate::oauth::TokenCache,
 }
 
 impl std::fmt::Debug for Helpers {
@@ -209,6 +214,7 @@ impl std::fmt::Debug for Helpers {
         f.debug_struct("Helpers")
             .field("tokens", &tokens)
             .field("creds", &self.creds)
+            .field("oauth", &self.oauth)
             .finish()
     }
 }
@@ -271,11 +277,14 @@ mod tests {
     // (`auth::tests::keys_come_from_where_the_provider_says`).
 
     /// The real Credential Manager: writes, reads and deletes one test
-    /// credential (only when OPENSTATION_TEST_CREDENTIALS=1, so ordinary
-    /// runs leave the user's store alone).
+    /// credential, then a 6 KB value in parts (more than the 2560 bytes one
+    /// credential holds). Only when OPENSTATION_TEST_CREDENTIALS=1, so
+    /// ordinary runs leave the user's store alone; CI sets it in a job of
+    /// its own.
     #[cfg(windows)]
     #[test]
     fn credential_manager_round_trip_when_asked() {
+        use crate::oauth::store::{MOST_PARTS, delete_long, get_long, part_name, put_long};
         if std::env::var("OPENSTATION_TEST_CREDENTIALS").as_deref() != Ok("1") {
             return;
         }
@@ -286,5 +295,19 @@ mod tests {
         s.delete(&name).unwrap();
         assert_eq!(s.get(&name).unwrap(), None);
         s.delete(&name).unwrap();
+        // One credential refuses 6 KB; the parts take it.
+        let long: String = (0..6 * 1024)
+            .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+            .collect();
+        let single = s.set(&name, &long);
+        s.delete(&name).unwrap();
+        assert!(single.is_err(), "one credential took 6 KB");
+        put_long(&s, &name, &long).unwrap();
+        assert_eq!(get_long(&s, &name).unwrap(), Some(long));
+        delete_long(&s, &name).unwrap();
+        assert_eq!(get_long(&s, &name).unwrap(), None);
+        for k in 1..MOST_PARTS {
+            assert_eq!(s.get(&part_name(&name, k)).unwrap(), None, "part {k}");
+        }
     }
 }
