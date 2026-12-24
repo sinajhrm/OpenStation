@@ -4080,3 +4080,734 @@ fn sc_m2_16_open_recent_lists_opens_and_forgets() {
     assert_eq!(app.state.station_path.as_deref(), Some(c.as_path()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// M3 motion through the app: SC-M3-10, SC-M3-11, SC-M3-12.
+//
+// RAPID motion instructions and the arguments `\V`, `\T`, `\Z` take effect
+// only where the code runs as written: a routine of an opened backup. A
+// station's program is generated from its paths, and Code to Station keeps
+// moves, targets, work objects and the tool, nothing else. So SC-M3-10 and
+// SC-M3-12 run in the synthetic sample backup, and SC-M3-11 (plain MoveJ
+// and MoveL with predefined data) in the station. Every target is worked
+// out from joint angles or walked to with the IK and checked with
+// `ik::solve_with_conf`, so no scenario depends on a lucky pose.
+//
+// These run in CI on Windows, Linux and macOS: every tolerance is far
+// above what different maths libraries can change, and small rotations
+// are measured from the vector part of the relative quaternion
+// (`m3::angle`), never with an arc-cosine.
+
+/// Helpers of the M3 motion scenarios.
+mod m3 {
+    use super::scratch;
+    use glam::{DQuat, DVec3};
+    use kine::fk;
+    use kine::ik::{self, ConfData, ConfMatch};
+    use kine::model::RobotModel;
+    use openstation_app::api::{self, Call, Ctx, Outcome};
+    use openstation_app::hook::AppAutomation;
+    use openstation_app::imported::{ImportedCell, RunInsights, write_sample_backup};
+    use station_model::scene::Pose;
+    use std::path::PathBuf;
+
+    /// Run one engine command as the Code tab and the command line do.
+    pub fn run(app: &mut AppAutomation, call: Call) -> Result<Outcome, String> {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        api::run(&mut ctx, &call).map_err(|e| e.message)
+    }
+
+    /// A RAPID number: nine decimals, trailing zeros trimmed. A billionth
+    /// of a millimetre, of a degree or of a quaternion part is far below
+    /// every tolerance of these scenarios.
+    fn num(v: f64) -> String {
+        let mut s = format!("{v:.9}");
+        while s.contains('.') && s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+        if s == "-0" { "0".to_owned() } else { s }
+    }
+
+    /// A `robtarget` literal as the sample backup writes them: position,
+    /// orientation scalar first, robot configuration, external axes
+    /// unused.
+    pub fn robtarget(pose: &Pose, conf: ConfData) -> String {
+        let (t, q) = (pose.translation, pose.rotation.normalize());
+        format!(
+            "[[{},{},{}],[{},{},{},{}],[{},{},{},{}],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]]",
+            num(t.x),
+            num(t.y),
+            num(t.z),
+            num(q.w),
+            num(q.x),
+            num(q.y),
+            num(q.z),
+            conf.cf1,
+            conf.cf4,
+            conf.cf6,
+            conf.cfx,
+        )
+    }
+
+    /// A `jointtarget` literal: axes 1 to 6 in degrees, external axes
+    /// unused.
+    pub fn jointtarget(joints: &[f64; 6]) -> String {
+        let axes: Vec<String> = joints.iter().map(|j| num(j.to_degrees())).collect();
+        format!(
+            "[[{}],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]]",
+            axes.join(",")
+        )
+    }
+
+    /// Walk the flange in `steps` equal steps along the straight line from
+    /// `from` to `to` (the orientation turning evenly), chaining the
+    /// nearest IK solution from `seed`, as a linear move does. The axes at
+    /// `to`.
+    pub fn walk(model: &RobotModel, seed: [f64; 6], from: Pose, to: Pose, steps: u32) -> [f64; 6] {
+        let mut joints = seed;
+        for k in 1..=steps {
+            let f = f64::from(k) / f64::from(steps);
+            let flange = Pose {
+                translation: from.translation.lerp(to.translation, f),
+                rotation: from.rotation.slerp(to.rotation, f),
+            };
+            joints = ik::nearest_to_seed(model, &flange, &joints)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("no in-limit solution at step {k} of {steps} toward {to:?}")
+                })
+                .joints;
+        }
+        joints
+    }
+
+    /// The configuration of `joints`, checked: the IK asked for their
+    /// flange pose with that configuration, from the home posture, gives
+    /// exactly that configuration and pose back.
+    pub fn checked_conf(model: &RobotModel, joints: &[f64; 6]) -> ConfData {
+        let flange = fk::flange_pose(model, joints);
+        let conf = ik::conf_data(model, joints).unwrap();
+        let (sol, matched) = ik::solve_with_conf(model, &flange, &[0.0; 6], conf)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{flange:?} has no in-limit solution"));
+        assert_eq!(matched, ConfMatch::Exact, "{flange:?} in {conf:?}");
+        assert_eq!(sol.conf, conf);
+        let back = fk::flange_pose(model, &sol.joints);
+        assert!((back.translation - flange.translation).length() < 1e-6);
+        assert!(angle(back.rotation, flange.rotation) < 1e-9);
+        conf
+    }
+
+    /// The angle between two orientations (rad), from the vector part of
+    /// the relative quaternion: exact for small angles, where an
+    /// arc-cosine (`DQuat::angle_between`) reads about 2e-8 rad for two
+    /// equal orientations.
+    pub fn angle(a: DQuat, b: DQuat) -> f64 {
+        let d = (a.inverse() * b).normalize();
+        2.0 * DVec3::new(d.x, d.y, d.z).length().atan2(d.w.abs())
+    }
+
+    /// The synthetic sample backup, written to a scratch folder and opened
+    /// with `open`, as File > Open does.
+    pub fn open_sample_backup(test: &str) -> (PathBuf, AppAutomation) {
+        let dir = scratch(test);
+        let backup = dir.join("Cell");
+        write_sample_backup(&backup).unwrap();
+        let mut app = AppAutomation::default();
+        run(
+            &mut app,
+            Call::new("open").with("path", backup.display().to_string()),
+        )
+        .unwrap();
+        assert!(app.state.cell.is_some(), "the backup did not open");
+        (dir, app)
+    }
+
+    /// Add declarations and routines to the sample's program module
+    /// `Seams` with `rapid.write` (its own routine stays, so `main` still
+    /// builds), and check that the program builds.
+    pub fn add_to_seams(app: &mut AppAutomation, decls: &str, procs: &str) {
+        let lines = run(app, Call::new("rapid.read").with("module", "Seams"))
+            .unwrap()
+            .rows;
+        let head = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("MODULE Seams"))
+            .unwrap_or_else(|| panic!("no MODULE line in {lines:#?}"));
+        let end = lines
+            .iter()
+            .rposition(|l| l.trim() == "ENDMODULE")
+            .unwrap_or_else(|| panic!("no ENDMODULE in {lines:#?}"));
+        let mut text = String::new();
+        for line in &lines[..=head] {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(decls);
+        for line in &lines[head + 1..end] {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(procs);
+        for line in &lines[end..] {
+            text.push_str(line);
+            text.push('\n');
+        }
+        let said = run(
+            app,
+            Call::new("rapid.write")
+                .with("module", "Seams")
+                .with("text", &text),
+        )
+        .unwrap();
+        assert!(said.message.contains("written"), "{}", said.message);
+        let check = run(app, Call::new("program.check")).unwrap();
+        assert!(
+            check.message.starts_with("builds"),
+            "{}: {:#?}",
+            check.message,
+            check.rows
+        );
+    }
+
+    /// The open backup.
+    pub fn cell(app: &AppAutomation) -> &ImportedCell {
+        app.state.cell.as_ref().unwrap()
+    }
+
+    /// The last run's insights, which must be of `entry` and clean.
+    pub fn insights<'a>(app: &'a AppAutomation, entry: &str) -> &'a RunInsights {
+        let insights = cell(app).insights.as_ref().unwrap();
+        assert_eq!(insights.entry, entry);
+        assert!(insights.clean, "the run of {entry} did not end cleanly");
+        insights
+    }
+
+    /// Start and end time (s) of the one executed move to `label` in the
+    /// last run.
+    pub fn move_span(app: &AppAutomation, label: &str) -> (f64, f64) {
+        let cell = cell(app);
+        let insights = cell.insights.as_ref().unwrap();
+        let spans: Vec<(f64, f64)> = insights
+            .marks
+            .iter()
+            .filter(|m| {
+                m.mv.and_then(|i| cell.build.moves.get(i))
+                    .is_some_and(|mv| mv.target_label == label)
+            })
+            .map(|m| (m.t_start, m.t_end))
+            .collect();
+        assert_eq!(spans.len(), 1, "moves to {label}: {spans:?}");
+        spans[0]
+    }
+
+    /// The TCP speeds (mm/s) of the last run over trace steps that lie
+    /// wholly inside `[from, to]` (s).
+    pub fn speeds_within(insights: &RunInsights, from: f64, to: f64) -> Vec<f64> {
+        let mut out = Vec::new();
+        for (i, speed) in insights.tcp_speed.iter().enumerate().skip(1) {
+            let (t0, t1) = (insights.tcp_world[i - 1].0, insights.tcp_world[i].0);
+            if t0 >= from
+                && t1 <= to
+                && let Some(v) = speed
+            {
+                out.push(*v);
+            }
+        }
+        out
+    }
+
+    /// The last run's log.
+    pub fn log(app: &AppAutomation) -> Vec<String> {
+        app.last_sim.as_ref().unwrap().report.log.clone()
+    }
+
+    /// The log line of the move to `name` (`MoveL pA: 0.612 s (t=…)…`).
+    pub fn move_line<'a>(log: &'a [String], label: &str, name: &str) -> &'a str {
+        let head = format!("{label} {name}:");
+        let lines: Vec<&String> = log.iter().filter(|l| l.starts_with(&head)).collect();
+        assert_eq!(lines.len(), 1, "log lines of {name}: {log:#?}");
+        lines[0]
+    }
+}
+
+/// SC-M3-10: a short near-singular stretch in a blended chain slows only
+/// itself. M3-c1 replaced the planner's one stretch of the whole path by
+/// local caps: the axis speeds are checked along the path, and only the
+/// stretch where an axis binds runs slower.
+#[test]
+fn sc_m3_10_near_singular_stretch_slows_only_itself() {
+    use glam::DVec3;
+    use kine::fk;
+    use openstation_app::api::Call;
+    use station_model::scene::Pose;
+
+    // GIVEN the synthetic sample backup, opened.
+    let (dir, mut app) = m3::open_sample_backup("sc-m3-10");
+    let model = m3::cell(&app).robot().clone();
+    let base = m3::cell(&app).base;
+    // The near-singular recipe (docs/plan/m3-tests-motion.md, as M3-c1
+    // chose it for this scenario): the posture with axis 5 at 0.5°, its
+    // flange pose P. B runs 200 mm along x through P with P's orientation;
+    // A (600 mm along y) leads into it and C (600 mm along y) out of it,
+    // one orientation throughout. Worked out in the robot's base frame and
+    // written in world coordinates through the cell's base.
+    let near = [-0.5, 0.0, -0.2, 2.6, 0.5f64.to_radians(), 0.2];
+    let mid = fk::flange_pose(&model, &near);
+    let at = |p: DVec3| Pose {
+        translation: p,
+        rotation: mid.rotation,
+    };
+    let b0 = mid.translation - 100.0 * DVec3::X;
+    let b1 = mid.translation + 100.0 * DVec3::X;
+    let a0 = b0 - 600.0 * DVec3::Y;
+    let c1 = b1 + 600.0 * DVec3::Y;
+    // The axes along the chain, walked from the near-singular posture so
+    // every target is in the configuration the run passes it in.
+    let j_b0 = m3::walk(&model, near, mid, at(b0), 100);
+    let j_a0 = m3::walk(&model, j_b0, at(b0), at(a0), 300);
+    let j_b1 = m3::walk(&model, near, mid, at(b1), 100);
+    let j_c1 = m3::walk(&model, j_b1, at(b1), at(c1), 300);
+    // Passing the wrist singularity turns axes 4 and 6 by about 164° each,
+    // so B's two ends lie in different cf4/cf6 quadrants. The controller's
+    // configuration supervision still lets the linear move B go from one
+    // to the other: for a 6-axis robot axes 1, 4 and 6 may turn up to 180°
+    // and cfx must not change (ConfL\On; 3HAC050917-001 rev AC §1.55
+    // pp. 160-161 and §3.20 p. 1651, the rule `reach` applies).
+    let (conf_b0, conf_b1) = (
+        m3::checked_conf(&model, &j_b0),
+        m3::checked_conf(&model, &j_b1),
+    );
+    assert_eq!(conf_b0.cfx, conf_b1.cfx, "B's ends: {j_b0:?} and {j_b1:?}");
+    for k in [0usize, 3, 5] {
+        assert!(
+            (j_b1[k] - j_b0[k]).abs() < 170f64.to_radians(),
+            "axis {} turns {:.1}° along B",
+            k + 1,
+            (j_b1[k] - j_b0[k]).abs().to_degrees()
+        );
+    }
+    // A and C start and end far from the wrist singularity.
+    for j in [&j_a0, &j_c1] {
+        assert!(j[4].abs() > 5f64.to_radians(), "axis 5 at {j:?}");
+    }
+    let target = |name: &str, p: DVec3, joints: &[f64; 6]| {
+        format!(
+            "    CONST robtarget {name}:={};\n",
+            m3::robtarget(&base.compose(at(p)), m3::checked_conf(&model, joints))
+        )
+    };
+    let decls = format!(
+        "    CONST jointtarget jM310Start:={};\n{}{}{}",
+        m3::jointtarget(&j_a0),
+        target("pM310A", b0, &j_b0),
+        target("pM310B", b1, &j_b1),
+        target("pM310C", c1, &j_c1),
+    );
+    let procs = "    PROC Sc_M3_10()\n\
+                 \x20       MoveAbsJ jM310Start,v1000,fine,tool0;\n\
+                 \x20       MoveL pM310A,v1000,z10,tool0;\n\
+                 \x20       MoveL pM310B,v1000,z10,tool0;\n\
+                 \x20       MoveL pM310C,v1000,fine,tool0;\n\
+                 \x20   ENDPROC\n";
+    m3::add_to_seams(&mut app, &decls, procs);
+
+    // WHEN the routine is simulated.
+    let out = m3::run(&mut app, Call::new("simulate").with("entry", "Sc_M3_10")).unwrap();
+    assert!(out.message.starts_with("ran Sc_M3_10"), "{}", out.message);
+
+    // THEN it ran without an error …
+    let report = &app.last_sim.as_ref().unwrap().report;
+    assert!(report.error.is_none(), "{:?}", report.error);
+    let insights = m3::insights(&app, "Sc_M3_10");
+    // … only B's log line says an axis held it back, and no line carries
+    // the old whole-path stretch …
+    let log = m3::log(&app);
+    let line = |name: &str| m3::move_line(&log, "MoveL", name);
+    assert!(
+        line("pM310B").contains(", held back by joint speed +"),
+        "{}",
+        line("pM310B")
+    );
+    for other in ["pM310A", "pM310C"] {
+        assert!(!line(other).contains("held back"), "{}", line(other));
+    }
+    assert!(
+        !log.iter().any(|l| l.contains("joint-speed limited x")),
+        "{log:#?}"
+    );
+    // … both corners are fly-by points (one blended chain) …
+    for zoned in ["pM310A", "pM310B"] {
+        assert!(line(zoned).contains(", fly-by"), "{}", line(zoned));
+    }
+    // … A and C reach their programmed 1000 mm/s within 1 % in the middle
+    // 80 % of their time, while B runs slower than that in its middle.
+    let middle = |label: &str, share: f64| -> Vec<f64> {
+        let (t0, t1) = m3::move_span(&app, label);
+        let margin = (t1 - t0) * (1.0 - share) / 2.0;
+        let speeds = m3::speeds_within(insights, t0 + margin, t1 - margin);
+        assert!(speeds.len() >= 5, "{label}: {speeds:?}");
+        speeds
+    };
+    let peak = |v: &[f64]| v.iter().copied().fold(f64::MIN, f64::max);
+    for label in ["pM310A", "pM310C"] {
+        let top = peak(&middle(label, 0.8));
+        assert!(
+            (990.0..=1010.0).contains(&top),
+            "{label}: peak {top:.2} mm/s"
+        );
+    }
+    let slowest = middle("pM310B", 0.8).into_iter().fold(f64::MAX, f64::min);
+    assert!(slowest < 990.0, "B never slowed: {slowest:.2} mm/s");
+    // … and the run really took B within 0.5° of the wrist singularity:
+    // the smallest |axis 5| over the joint samples inside B's span (it read
+    // 0.4255° when this was written).
+    let (b_start, b_end) = m3::move_span(&app, "pM310B");
+    let closest_axis5 = report
+        .trajectory
+        .iter()
+        .filter(|s| s.t >= b_start && s.t <= b_end)
+        .map(|s| s.joints[4].abs())
+        .fold(f64::MAX, f64::min);
+    assert!(
+        closest_axis5 <= 0.5f64.to_radians(),
+        "B's closest axis 5: {:.4}°",
+        closest_axis5.to_degrees()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SC-M3-11: a large reorientation starts at the reorientation zone, not
+/// before it (M3-c2: `pzone_ori` and `zone_ori` of zonedata, 3HAC050917-001
+/// §3.102 pp. 1822-1826; the blend's shape is A-M3-3). In a station: the
+/// moves are plain MoveJ and MoveL with predefined data, which Code to
+/// Station keeps.
+#[test]
+fn sc_m3_11_reorientation_starts_at_the_zone() {
+    use glam::{DQuat, DVec3};
+    use kine::{fk, ik};
+    use openstation_app::api::Call;
+    use openstation_app::program::MoveKind;
+    use station_model::scene::Pose;
+
+    // GIVEN the demo station.
+    let mut app = AppAutomation::new(AppState::demo());
+    let robot = app.state.robot.as_ref().unwrap();
+    let model = robot.model.clone();
+    let base = app.state.station.world_pose(robot.base).unwrap();
+    // P1 -> P2: 400 mm along y, the tool pointing down, no reorientation.
+    // P2 -> P3: 400 mm up, the tool turning 30° about its own z. The tool
+    // down is [0, 0, 1, 0], exact in the six decimals the station writes
+    // its program with, so P1's orientation is the same in the run.
+    let down = DQuat::from_xyzw(0.0, 1.0, 0.0, 0.0);
+    let turned = down * DQuat::from_rotation_z(30f64.to_radians());
+    let p1 = Pose {
+        translation: DVec3::new(1200.0, -400.0, 1000.0),
+        rotation: down,
+    };
+    let p2 = Pose {
+        translation: DVec3::new(1200.0, 0.0, 1000.0),
+        rotation: down,
+    };
+    let p3 = Pose {
+        translation: DVec3::new(1200.0, 0.0, 1400.0),
+        rotation: turned,
+    };
+    let j1 = ik::nearest_to_seed(&model, &p1, &[0.0, 0.0, 0.0, 0.0, 1.5, 0.0])
+        .unwrap()
+        .unwrap()
+        .joints;
+    let j2 = m3::walk(&model, j1, p1, p2, 200);
+    let j3 = m3::walk(&model, j2, p2, p3, 200);
+    let target = |name: &str, pose: &Pose, joints: &[f64; 6]| {
+        format!(
+            "    CONST robtarget {name}:={};\n",
+            m3::robtarget(&base.compose(*pose), m3::checked_conf(&model, joints))
+        )
+    };
+    let text = format!(
+        "MODULE M3Reorient\n{}{}{}\
+         \x20   PROC main()\n\
+         \x20       Path_M3_11;\n\
+         \x20   ENDPROC\n\
+         \x20   PROC Path_M3_11()\n\
+         \x20       MoveJ P1,v1000,fine,tool0;\n\
+         \x20       MoveL P2,v100,z50,tool0;\n\
+         \x20       MoveL P3,v100,fine,tool0;\n\
+         \x20   ENDPROC\n\
+         ENDMODULE\n",
+        target("P1", &p1, &j1),
+        target("P2", &p2, &j2),
+        target("P3", &p3, &j3),
+    );
+    let said = m3::run(&mut app, Call::new("rapid.write").with("text", &text)).unwrap();
+    assert!(
+        said.message
+            .starts_with("the RAPID is now the station's program"),
+        "{}",
+        said.message
+    );
+    // The station's program is now that path, with its data as written.
+    let path = app
+        .state
+        .program
+        .paths
+        .iter()
+        .find(|p| p.name == "Path_M3_11")
+        .unwrap_or_else(|| panic!("no Path_M3_11 in {:#?}", app.state.program.paths));
+    let rows: Vec<(bool, &str, &str)> = path
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                matches!(r.kind, MoveKind::Joint),
+                r.speed.as_str(),
+                r.zone.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (true, "v1000", "fine"),
+            (false, "v100", "z50"),
+            (false, "v100", "fine")
+        ]
+    );
+    assert!(
+        path.rows[1..]
+            .iter()
+            .all(|r| matches!(r.kind, MoveKind::Linear))
+    );
+
+    // WHEN the station is simulated.
+    let out = m3::run(&mut app, Call::new("simulate")).unwrap();
+    assert!(out.message.starts_with("ran main"), "{}", out.message);
+
+    // THEN the run is clean, P2 is a fly-by point …
+    let report = &app.last_sim.as_ref().unwrap().report;
+    assert!(report.error.is_none(), "{:?}", report.error);
+    assert!(
+        m3::move_line(&report.log, "MoveL", "P2").contains(", fly-by"),
+        "{:#?}",
+        report.log
+    );
+    // … and along the line P1 -> P2 (from the start of the move to P2)
+    // the tool keeps P1's orientation while the TCP is 77 mm or more from
+    // P2. The reorientation zone of z50 is 75 mm on this side (pzone_ori;
+    // the move does not turn the tool) and 75 mm on the other
+    // (min(75 mm, 7.5° / 30° of 400 mm)), so the tool starts to turn at
+    // 75 mm: the first sample at 70 mm or nearer has turned more than
+    // 1e-3° (the cubic blend starts slowly; 0.019° at 68.5 mm when this
+    // scenario was written).
+    assert_eq!(report.marks.len(), 3, "{:#?}", report.marks);
+    let from_t = report.marks[1].t_start;
+    let (w1, w2) = (base.compose(p1), base.compose(p2));
+    let along = (w2.translation - w1.translation).normalize();
+    let length = (w2.translation - w1.translation).length();
+    let (mut kept, mut first_near) = (0usize, None);
+    for s in report.trajectory.iter().filter(|s| s.t >= from_t) {
+        let tcp = base.compose(fk::flange_pose(&model, &s.joints));
+        let rel = tcp.translation - w1.translation;
+        let u = rel.dot(along);
+        let off_line = (rel - u * along).length();
+        if off_line > 1e-4 || !(-1e-4..=length + 1e-4).contains(&u) {
+            continue;
+        }
+        let d = length - u;
+        let turn = m3::angle(w1.rotation, tcp.rotation);
+        if d >= 77.0 {
+            assert!(
+                turn < 1e-6f64.to_radians(),
+                "turned {:.3e}° at {d:.3} mm before P2 (t={:.3} s)",
+                turn.to_degrees(),
+                s.t
+            );
+            kept += 1;
+        } else if d > 50.0 && d <= 70.0 && first_near.is_none() {
+            first_near = Some((d, turn));
+        }
+    }
+    // v100 with the station's 20 ms samples: one sample every 2 mm, and
+    // the robot stands at P1 at the start.
+    assert!(kept >= 150, "only {kept} samples 77 mm or more before P2");
+    let (d, turn) = first_near.unwrap_or_else(|| panic!("no sample 50 to 70 mm before P2"));
+    assert!(
+        turn > 1e-3f64.to_radians(),
+        "only {:.3e}° turned at {d:.3} mm before P2",
+        turn.to_degrees()
+    );
+    // AND the run ends on P3 with P3's orientation (written with six
+    // decimals by the station, so within 1e-5 rad).
+    let fin = base.compose(fk::flange_pose(&model, &report.final_joints));
+    let w3 = base.compose(p3);
+    assert!((fin.translation - w3.translation).length() < 0.01);
+    assert!(m3::angle(fin.rotation, w3.rotation) < 1e-5);
+}
+
+/// SC-M3-12: motion settings and motion arguments change the run (M3-c3):
+/// `AccSet` halves the acceleration of the moves after it, `\T` gives a
+/// move its time and `\V` its TCP speed (3HAC050917-001 rev AC: AccSet
+/// p. 27, MoveL `\V` and `\T` p. 463). In the synthetic backup: a station's
+/// program would not keep these instructions.
+#[test]
+fn sc_m3_12_motion_settings_change_the_run() {
+    use glam::{DQuat, DVec3};
+    use kine::ik;
+    use openstation_app::api::Call;
+    use station_model::scene::Pose;
+
+    // GIVEN the synthetic sample backup, opened.
+    let (dir, mut app) = m3::open_sample_backup("sc-m3-12");
+    let model = m3::cell(&app).robot().clone();
+    let base = m3::cell(&app).base;
+    // Start -> A -> B: two straight 500 mm moves along y, the tool down.
+    let down = DQuat::from_xyzw(0.0, 1.0, 0.0, 0.0);
+    let at = |y: f64| Pose {
+        translation: DVec3::new(1000.0, y, 1000.0),
+        rotation: down,
+    };
+    let j0 = ik::nearest_to_seed(&model, &at(-500.0), &[0.0, 0.0, 0.0, 0.0, 1.5, 0.0])
+        .unwrap()
+        .unwrap()
+        .joints;
+    let ja = m3::walk(&model, j0, at(-500.0), at(0.0), 250);
+    let jb = m3::walk(&model, ja, at(0.0), at(500.0), 250);
+    let target = |name: &str, y: f64, joints: &[f64; 6]| {
+        format!(
+            "    CONST robtarget {name}:={};\n",
+            m3::robtarget(&base.compose(at(y)), m3::checked_conf(&model, joints))
+        )
+    };
+    let decls = format!(
+        "{}{}{}",
+        target("pM312Start", -500.0, &j0),
+        target("pM312A", 0.0, &ja),
+        target("pM312B", 500.0, &jb),
+    );
+    // One routine with AccSet 50, 100 before the two moves, one without.
+    let procs = "    PROC Sc_M3_12_AccSet()\n\
+                 \x20       MoveJ pM312Start,v1000,fine,tool0;\n\
+                 \x20       AccSet 50, 100;\n\
+                 \x20       MoveL pM312A,v1000\\T:=5,fine,tool0;\n\
+                 \x20       MoveL pM312B,v1000\\V:=300,fine,tool0;\n\
+                 \x20   ENDPROC\n\
+                 \x20   PROC Sc_M3_12_Default()\n\
+                 \x20       MoveJ pM312Start,v1000,fine,tool0;\n\
+                 \x20       MoveL pM312A,v1000\\T:=5,fine,tool0;\n\
+                 \x20       MoveL pM312B,v1000\\V:=300,fine,tool0;\n\
+                 \x20   ENDPROC\n";
+    m3::add_to_seams(&mut app, &decls, procs);
+
+    /// What one run gives: the three moves' (start, end) and the `\V`
+    /// move's TCP speeds in the middle half of its time.
+    struct Run {
+        start: (f64, f64),
+        timed: (f64, f64),
+        fast: (f64, f64),
+        fast_speeds: Vec<f64>,
+        log: Vec<String>,
+    }
+    let simulate = |app: &mut AppAutomation, entry: &str| -> Run {
+        let out = m3::run(app, Call::new("simulate").with("entry", entry)).unwrap();
+        assert!(
+            out.message.starts_with(&format!("ran {entry}")),
+            "{}",
+            out.message
+        );
+        let report = &app.last_sim.as_ref().unwrap().report;
+        assert!(report.error.is_none(), "{entry}: {:?}", report.error);
+        let insights = m3::insights(app, entry);
+        let fast = m3::move_span(app, "pM312B");
+        let quarter = (fast.1 - fast.0) / 4.0;
+        Run {
+            start: m3::move_span(app, "pM312Start"),
+            timed: m3::move_span(app, "pM312A"),
+            fast,
+            fast_speeds: m3::speeds_within(insights, fast.0 + quarter, fast.1 - quarter),
+            log: m3::log(app),
+        }
+    };
+    let duration = |span: (f64, f64)| span.1 - span.0;
+
+    // WHEN the routine without AccSet runs, then the one with it, then the
+    // one without again. A run starts where the robot stands, so the last
+    // two both start where a run of the routine ends.
+    let first = simulate(&mut app, "Sc_M3_12_Default");
+    let slow = simulate(&mut app, "Sc_M3_12_AccSet");
+    let plain = simulate(&mut app, "Sc_M3_12_Default");
+
+    // THEN every run ended without an error (checked in `simulate`), and
+    // nothing in a log says an argument or a setting was passed over.
+    for run in [&first, &slow, &plain] {
+        assert!(
+            !run.log
+                .iter()
+                .any(|l| l.contains("is ignored") || l.contains("not available")),
+            "{:#?}",
+            run.log
+        );
+    }
+    // The timed move takes its 5 s and a little more: from and to a stop
+    // point the ramps add to the programmed time (p. 463); at 100 mm/s they
+    // take hundredths of a second.
+    for (name, run) in [("AccSet", &slow), ("default", &plain)] {
+        let t = duration(run.timed);
+        assert!(
+            (5.0..=5.2).contains(&t),
+            "{name}: the timed move took {t:.4} s"
+        );
+    }
+    // The \V move holds 300 mm/s within 1 % in the middle half of its time.
+    for (name, run) in [("AccSet", &slow), ("default", &plain)] {
+        assert!(run.fast_speeds.len() >= 10, "{name}: {:?}", run.fast_speeds);
+        for v in &run.fast_speeds {
+            assert!(
+                (297.0..=303.0).contains(v),
+                "{name}: the \\V move ran at {v:.2} mm/s"
+            );
+        }
+    }
+    // AccSet 50 halves the acceleration of the moves after it: the \V move
+    // speeds up and brakes at 7 500 instead of 15 000 mm/s2, which costs
+    // 300 / 7 500 - 300 / 15 000 = 0.02 s more (the planning acceleration,
+    // A24). The move before AccSet is not affected.
+    let extra = duration(slow.fast) - duration(plain.fast);
+    assert!(
+        (0.01..=0.03).contains(&extra),
+        "the \\V move took {extra:.4} s longer after AccSet 50"
+    );
+    assert!(
+        duration(slow.timed) > duration(plain.timed),
+        "the timed move: {:.4} s after AccSet 50, {:.4} s without",
+        duration(slow.timed),
+        duration(plain.timed)
+    );
+    assert!(
+        (duration(slow.start) - duration(plain.start)).abs() < 1e-9,
+        "the MoveJ before AccSet: {:.6} s and {:.6} s",
+        duration(slow.start),
+        duration(plain.start)
+    );
+    // AND AccSet does not outlive its run: the settings are back at their
+    // defaults when a run starts (AccSet p. 28), so the run after it moves
+    // exactly as the run before it.
+    for (what, a, b) in [
+        ("timed", first.timed, plain.timed),
+        ("\\V", first.fast, plain.fast),
+    ] {
+        assert!(
+            (duration(a) - duration(b)).abs() < 1e-9,
+            "the {what} move: {:.6} s before the AccSet run, {:.6} s after it",
+            duration(a),
+            duration(b)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
