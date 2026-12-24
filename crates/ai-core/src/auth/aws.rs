@@ -1042,7 +1042,7 @@ mod tests {
     }
 
     /// Files from a [`MapEnv`]; every program fails to start with the
-    /// sentence `process::run_limited` writes, which names the program as
+    /// sentence `process::run` writes, which names the program as
     /// written.
     struct CannotStart(MapEnv);
 
