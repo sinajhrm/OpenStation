@@ -1042,6 +1042,103 @@ pub fn pillow_step() -> String {
     s.finish()
 }
 
+#[cfg(test)]
+impl Writer {
+    /// A closed edge round the z axis: the circle of radius `r` about +z
+    /// at height `z`, from and back to its one vertex on +x.
+    fn z_ring(&mut self, z: f64, r: f64) -> u64 {
+        let p = self.placement([0.0, 0.0, z], Z, X);
+        let c = self.add(&format!("CIRCLE('',#{p},{})", real(r)));
+        let v = self.vertex([r, 0.0, z]);
+        self.arc_edge(v, v, c)
+    }
+
+    /// A surface placed at (0, 0, `z`) with its axis along +z: `surface`
+    /// is its entity with `#P` where the placement goes.
+    fn about_z(&mut self, z: f64, surface: &str) -> u64 {
+        let p = self.placement([0.0, 0.0, z], Z, X);
+        self.add(&surface.replace("#P", &format!("#{p}")))
+    }
+
+    /// A face on `surface` bounded by one-edge loops, (edge, forward)
+    /// each; the first is written as the outer bound.
+    fn ring_face(&mut self, surface: u64, same_sense: bool, loops: &[(u64, bool)]) -> u64 {
+        let bounds: Vec<u64> = loops
+            .iter()
+            .enumerate()
+            .map(|(k, &edge)| {
+                let lp = self.edge_loop(&[edge]);
+                self.bound(lp, k == 0)
+            })
+            .collect();
+        self.face(&bounds, surface, same_sense)
+    }
+}
+
+/// A flat ring with both top edges rounded, as a complete STEP (AP214)
+/// file, made up for this project with the fillet sizes of a public
+/// exporter part (two ring tori of minor radius 1.5 mm, major radii 30 and
+/// 17.5 mm). Turned about +z: the bottom is the annulus z = 0 between
+/// radii 16 and 31.5; the outer and inner walls are cylinders up to
+/// z = 1.5; a quarter of each torus turns them into the top, the annulus
+/// z = 3 between radii 17.5 and 30. Each wall and fillet is one face
+/// bounded by its two rim circles (a band round the axis), the case a
+/// reader unrolls along a cut line.
+#[cfg(test)]
+pub(crate) fn fillet_ring_step() -> String {
+    let mut s = Writer::new();
+    let product = s.part("fillet ring");
+    // Rims, bottom outer round to bottom inner, each counter-clockwise
+    // seen from +z.
+    let e1 = s.z_ring(0.0, 31.5);
+    let e2 = s.z_ring(1.5, 31.5);
+    let e3 = s.z_ring(3.0, 30.0);
+    let e4 = s.z_ring(3.0, 17.5);
+    let e5 = s.z_ring(1.5, 16.0);
+    let e6 = s.z_ring(0.0, 16.0);
+    let mut faces = Vec::new();
+    // Each face's loops run counter-clockwise round its outward normal
+    // (the outer one) or clockwise (a hole); same_sense false where the
+    // surface's own normal points into the solid.
+    let bottom = s.about_z(0.0, "PLANE('',#P)");
+    faces.push(s.ring_face(bottom, false, &[(e1, false), (e6, true)]));
+    let outer = s.about_z(0.0, "CYLINDRICAL_SURFACE('',#P,31.5)");
+    faces.push(s.ring_face(outer, true, &[(e1, true), (e2, false)]));
+    let outer_fillet = s.about_z(1.5, "TOROIDAL_SURFACE('',#P,30.,1.5)");
+    faces.push(s.ring_face(outer_fillet, true, &[(e2, true), (e3, false)]));
+    let top = s.about_z(3.0, "PLANE('',#P)");
+    faces.push(s.ring_face(top, true, &[(e3, true), (e4, false)]));
+    let inner_fillet = s.about_z(1.5, "TOROIDAL_SURFACE('',#P,17.5,1.5)");
+    faces.push(s.ring_face(inner_fillet, true, &[(e4, true), (e5, false)]));
+    let inner = s.about_z(0.0, "CYLINDRICAL_SURFACE('',#P,16.)");
+    faces.push(s.ring_face(inner, false, &[(e5, true), (e6, false)]));
+    s.solid("fillet ring", &faces, product);
+    s.finish()
+}
+
+/// A barrel made up for this project, as a complete STEP (AP214) file:
+/// the zone of the sphere of `radius` about the origin between z = −`half`
+/// and z = `half`, one face bounded by its two rim circles (of radius
+/// `rim`, which the caller gives exactly: √(radius² − half²)), closed by
+/// two flat discs.
+#[cfg(test)]
+pub(crate) fn sphere_zone_step(radius: f64, half: f64, rim: f64) -> String {
+    let mut s = Writer::new();
+    let product = s.part("sphere zone");
+    let low = s.z_ring(-half, rim);
+    let high = s.z_ring(half, rim);
+    let sphere = s.about_z(0.0, &format!("SPHERICAL_SURFACE('',#P,{})", real(radius)));
+    let bottom = s.about_z(-half, "PLANE('',#P)");
+    let top = s.about_z(half, "PLANE('',#P)");
+    let faces = [
+        s.ring_face(sphere, true, &[(low, true), (high, false)]),
+        s.ring_face(bottom, false, &[(low, false)]),
+        s.ring_face(top, true, &[(high, true)]),
+    ];
+    s.solid("sphere zone", &faces, product);
+    s.finish()
+}
+
 /// How [`assembly_step`] ties its parts into an assembly: the layouts of
 /// ISO/TS 10303-1345 Annex F (docs/plan/m2-step.md, Facts 21-24). Every
 /// placement is written with exact unit directions and whole-number

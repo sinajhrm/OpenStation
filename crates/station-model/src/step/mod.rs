@@ -27,10 +27,14 @@
 //! steps; B-spline curves: split at their knots, then halved to the same
 //! chord error), placed on the surface (a closed form for the analytic
 //! surfaces, a nearest-point search for a B-spline surface), unwrapped
-//! across the seam of a closed direction, triangulated by ear clipping,
-//! refined (analytic surfaces: until no interior edge spans more than one
-//! boundary step; B-spline surfaces: until every interior edge stays
-//! within the same chord error of the surface), and lifted back onto the
+//! across the seam of a closed direction (the cut line it is unrolled
+//! along sampled like an edge), triangulated by ear clipping, refined
+//! (analytic surfaces: until no interior edge spans more than one
+//! boundary step, and on a sphere or torus — filled first with a lattice
+//! of points about a step apart — until every triangle's and edge's
+//! middle lies within the same chord error of the surface; B-spline
+//! surfaces: until every interior edge stays within that chord error),
+//! and lifted back onto the
 //! exact surface. Boundary points are the exact edge samples, shared by
 //! both faces of an edge, so the mesh has no cracks along edges.
 //!
@@ -68,6 +72,10 @@ const REFINE_PASSES: usize = 12;
 /// Refinement stops before one face's triangles pass this many; a face that
 /// needs more is drawn coarser rather than built without bound.
 const MAX_REFINED_TRIANGLES: usize = 1 << 17;
+// ASSUMPTION (STEP faces, package M2-c8): OpenStation's number, not a value
+// from a standard: the same cap as the points of one sampled edge.
+/// Most parts the cut line of an unrolled face is divided into.
+const MAX_CUT_PIECES: usize = 4096;
 // ASSUMPTION (REL-a3a): OpenStation's number, not a value from a standard.
 /// A face boundary point farther than this from the origin on any axis (a
 /// thousand kilometres) is refused: no part of a robot cell is that large,
@@ -249,6 +257,12 @@ enum Placed {
     Pole(usize),
 }
 
+/// How far the chord of an arc of `angle` (radians) on a circle of
+/// `radius` lies from the arc at its middle, millimetres.
+fn sagitta(radius: f64, angle: f64) -> f64 {
+    radius * (1.0 - (angle * 0.5).cos())
+}
+
 /// Angular step for a curve of radius `r`: chord error ≤ the tolerance,
 /// clamped to [2°, 10°].
 pub(crate) fn arc_step(r: f64) -> f64 {
@@ -322,12 +336,79 @@ impl Surface {
     /// v than `steps` (this surface's [`Surface::max_step`]). On a
     /// parametric surface: when the surface leaves the straight edge by
     /// more than the chord tolerance.
+    ///
+    /// On a surface that turns both ways (sphere, torus) an edge within
+    /// both steps is split as well when the middle of its chord lies off
+    /// the surface by more than [`Surface::off_allowed`]: the step box
+    /// alone lets an edge one step long both ways stand off by the two
+    /// directions' chord errors together.
     fn split_edge(&self, a: DVec2, b: DVec2, (du, dv): (f64, f64)) -> bool {
         if let Self::Param(s) = self {
             return s.split_edge(a, b);
         }
         let delta = (a - b).abs();
-        !(delta.x <= du * 1.0001 && delta.y <= dv * 1.0001)
+        if !(delta.x <= du * 1.0001 && delta.y <= dv * 1.0001) {
+            return true;
+        }
+        match self.off_allowed() {
+            Some(allowed) => {
+                let middle = (self.eval(a) + self.eval(b)) * 0.5;
+                self.distance(middle)
+                    .is_some_and(|off| off > allowed * (1.0 + 1e-9))
+            }
+            None => false,
+        }
+    }
+
+    /// For a surface that turns both ways, the radius u turns round where
+    /// it is largest, and the radius v turns round: the step of each
+    /// direction ([`Surface::max_step`]) is the [`arc_step`] of its
+    /// radius. `None` elsewhere.
+    fn turn_radii(&self) -> Option<(f64, f64)> {
+        match *self {
+            Self::Sphere(_, r) => Some((r, r)),
+            Self::Torus(_, big, small) => Some((big + small, small)),
+            _ => None,
+        }
+    }
+
+    /// Distance of `p` from a sphere or torus, millimetres (closed form;
+    /// `None` for other surfaces).
+    fn distance(&self, p: DVec3) -> Option<f64> {
+        match *self {
+            Self::Sphere(f, r) => Some((f.local(p).length() - r).abs()),
+            Self::Torus(f, big, small) => {
+                let l = f.local(p);
+                Some(((l.x.hypot(l.y) - big).hypot(l.z) - small).abs())
+            }
+            _ => None,
+        }
+    }
+
+    /// How far the middle of an edge or of a triangle may lie off a
+    /// sphere or torus, millimetres: the chord tolerance — or, where a
+    /// direction's step is held at the 2° floor of [`arc_step`] (a radius
+    /// past about 330 mm, whose 2° chord already passes the tolerance),
+    /// what a lattice of that step leaves (4/3 of the chord's sagitta, see
+    /// [`seed_lattice`]), so the floor still holds. `None` elsewhere.
+    // ASSUMPTION (STEP faces, package M2-c8): OpenStation's rule. Testing
+    // triangle and edge middles against the true surface, and the 4/3
+    // (a flat triangle's middle lies off a surface of one curvature in
+    // every direction by 4/9 of its three edges' sagittas together: the
+    // error of linear interpolation of a quadratic at the centroid), are
+    // OpenStation's derivations, not text of a standard; the tests
+    // measure the distances.
+    fn off_allowed(&self) -> Option<f64> {
+        let (ru, rv) = self.turn_radii()?;
+        let (su, sv) = self.max_step();
+        let floor = |radius: f64, step: f64| {
+            if step <= MIN_STEP * (1.0 + 1e-9) {
+                sagitta(radius, step) * 4.0 / 3.0
+            } else {
+                0.0
+            }
+        };
+        Some(CHORD_TOL_MM.max(floor(ru, su)).max(floor(rv, sv)))
     }
 
     /// Parameters of a point on (or near) the surface; on an analytic
@@ -400,6 +481,30 @@ impl Surface {
         let finite = |x: f64| if x.is_finite() { x } else { 1.0 };
         let (mu, mv) = (finite(m.x), finite(m.y).max(1e-9));
         DVec2::new(mu.max(1e-3 * mv), mv)
+    }
+
+    /// The scale of u and v in which [`refine`] judges triangle shapes
+    /// (its Delaunay flips), at `at`, a place inside the face.
+    ///
+    /// Where the surface turns in both directions (sphere, torus), an edge
+    /// is split by its length in u and in v against the two steps of
+    /// [`Surface::max_step`], so shapes are judged in those steps: a
+    /// triangle one step long either way is the shape the splitting
+    /// leaves alone. Judged in millimetres instead, the two disagree
+    /// wherever one step is many times longer on the surface than the
+    /// other — a fillet's tube (r 1.5 mm) against its ring (R 30 mm): the
+    /// flips made triangles a few steps tall in v, the splits cut them,
+    /// the flips made them again, and the face grew until it hit its
+    /// triangle budget. Elsewhere (a step only round one direction, or a
+    /// parametric surface's chord test) the millimetre scale of
+    /// [`Surface::metric`] is kept.
+    fn flip_scale(&self, at: DVec2) -> DVec2 {
+        let (du, dv) = self.max_step();
+        if du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0 {
+            DVec2::new(1.0 / du, 1.0 / dv)
+        } else {
+            self.metric(at)
+        }
     }
 
     /// Unit normal along ∂σ/∂u × ∂σ/∂v. `toward` is a place inside the
@@ -2601,6 +2706,97 @@ fn open_from(
         .collect()
 }
 
+/// The ring of a face unrolled along a cut line: the `first` polyline, the
+/// cut line from its end to the start of `second`, `second`, and the cut
+/// line's other copy from the end of `second` back to the start of
+/// `first`.
+///
+/// The cut line is no edge of the part, so nothing samples it, and the
+/// ring's two copies of it are boundary edges, which refinement never
+/// splits. Left as one segment each, a cut line longer than the surface's
+/// step made the triangles beside it split again on every pass: an edge
+/// from either end of the cut to a third point is long whatever that
+/// point. So the cut line is given points of its own, as many as the
+/// surface asks of an edge ([`cut_line`]). Each point is evaluated once
+/// and both copies carry that one 3D point, so the copies still match
+/// vertex for vertex (the face's mesh stays closed along its cut).
+fn with_cut_lines(
+    surface: &Surface,
+    first: &[(DVec2, Option<DVec3>)],
+    second: &[(DVec2, Option<DVec3>)],
+) -> Vec<(DVec2, Option<DVec3>)> {
+    let mut out: Vec<(DVec2, Option<DVec3>)> = Vec::with_capacity(first.len() + second.len());
+    out.extend_from_slice(first);
+    let (Some(&(from, _)), Some(&(to, _)), Some(&(start, _))) =
+        (first.last(), second.first(), first.first())
+    else {
+        out.extend_from_slice(second);
+        return out;
+    };
+    let cut: Vec<(DVec2, DVec3)> = cut_line(surface, from, to)
+        .into_iter()
+        .map(|uv| (uv, surface.eval(uv)))
+        .collect();
+    out.extend(cut.iter().map(|&(uv, p)| (uv, Some(p))));
+    out.extend_from_slice(second);
+    // The other copy runs from the end of `second` (the cut's far end one
+    // turn on) back to `start` (its near end one turn on): the same
+    // points in reverse, shifted by that turn.
+    let turn = start - from;
+    out.extend(cut.iter().rev().map(|&(uv, p)| (uv + turn, Some(p))));
+    out
+}
+
+/// The parameters inside the straight piece of parameter plane from `a`
+/// to `b` that cut it into equal parts none of which the refinement would
+/// split ([`Surface::split_edge`]); empty when the piece needs no split.
+fn cut_line(surface: &Surface, a: DVec2, b: DVec2) -> Vec<DVec2> {
+    let piece = |n: usize, j: usize| {
+        #[allow(clippy::cast_precision_loss)]
+        let t = j as f64 / n as f64;
+        a + (b - a) * t
+    };
+    let steps = surface.max_step();
+    let needs_more =
+        |n: usize| (0..n).any(|j| surface.split_edge(piece(n, j), piece(n, j + 1), steps));
+    let param = matches!(surface, Surface::Param(_));
+    // An analytic surface starts from the count its steps give (the same
+    // allowance as `split_edge`; a straight direction, an infinite step,
+    // asks for no part, and NaN for none either); a parametric one, whose
+    // chord test has no closed form, from one.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let mut pieces = if param {
+        1
+    } else {
+        let d = (b - a).abs();
+        let over = |len: f64, step: f64| {
+            let parts = len / (step * 1.0001);
+            if parts.is_nan() { 0.0 } else { parts }
+        };
+        over(d.x, steps.0)
+            .max(over(d.y, steps.1))
+            .ceil()
+            .clamp(1.0, MAX_CUT_PIECES as f64) as usize
+    };
+    // Then more until no part is split: halving on a parametric surface,
+    // an eighth more at a time on an analytic one (where the start is
+    // nearly always enough; a sphere or torus also tests each part's
+    // chord).
+    while pieces < MAX_CUT_PIECES && needs_more(pieces) {
+        pieces = if param {
+            pieces * 2
+        } else {
+            pieces + pieces / 8 + 1
+        };
+    }
+    let pieces = pieces.min(MAX_CUT_PIECES);
+    (1..pieces).map(|j| piece(pieces, j)).collect()
+}
+
 /// Whether the parameter `u` (any turn of `period`) lies inside one of
 /// the ranges.
 fn blocked(u: f64, ranges: &[(f64, f64)], period: f64) -> bool {
@@ -2824,16 +3020,11 @@ pub(crate) fn tessellate(
                 return Err("an empty face loop".to_owned());
             };
             let k = ((end_a.0.x - start_b.0.x) / period).round();
-            let ring_pts: Vec<(DVec2, Option<DVec3>)> = first
+            let second: Vec<(DVec2, Option<DVec3>)> = second
                 .iter()
-                .copied()
-                .chain(
-                    second
-                        .iter()
-                        .map(|&(uv, p)| (uv + DVec2::new(k * period, 0.0), p)),
-                )
+                .map(|&(uv, p)| (uv + DVec2::new(k * period, 0.0), p))
                 .collect();
-            let ring = b.ring(&ring_pts);
+            let ring = b.ring(&with_cut_lines(surface, &first, &second));
             (ring, plain)
         }
         _ => {
@@ -2966,17 +3157,248 @@ pub(crate) fn tessellate(
     })
 }
 
+/// Points of a lattice at most one step apart inside the face, added to
+/// the triangulation before [`refine`] splits anything, on a surface that
+/// turns both ways (sphere, torus: both steps of [`Surface::max_step`]
+/// finite). Rows run along u, each point one spacing from the next and
+/// the rows √3/2 of a spacing apart, every other row shifted by half, so
+/// the triangles between them are equilateral in steps: no edge longer
+/// than a step either way, which is what the splitting asks for, and the
+/// spacing (a part of the step, below) keeps each triangle's middle
+/// within [`Surface::off_allowed`] as well.
+///
+/// Without them the face's first triangles are the strips the boundary
+/// gives — from one rim to the other across the whole face — and halving
+/// them gives each new row one point for every strip edge that crosses
+/// it: the rows fill up in u far beyond the step while v is still being
+/// halved (a fillet ring came out with ten times the points it needs).
+///
+/// A lattice point closer than half a spacing to the boundary is left out
+/// (the splitting fills that gap), and so is one that falls on a
+/// triangle's edge or outside the face. When the lattice would pass the
+/// face's triangle budget, nothing is added and the face is refined as
+/// before.
+// ASSUMPTION (STEP faces, package M2-c8): the lattice, its spacing rule
+// and the half-spacing margin are OpenStation's choices, not from a
+// standard; the tests measure the distances to the true surface.
+fn seed_lattice(surface: &Surface, b: &mut Build, tris: Vec<[usize; 3]>) -> Vec<[usize; 3]> {
+    let (su, sv) = surface.max_step();
+    let (Some((ru, rv)), Some(allowed)) = (surface.turn_radii(), surface.off_allowed()) else {
+        return tris;
+    };
+    if !(su.is_finite() && sv.is_finite() && su > 0.0 && sv > 0.0) || tris.is_empty() {
+        return tris;
+    }
+    // The lattice's spacing as a part of the steps. An equilateral
+    // triangle's middle lies off a surface curved both ways by 4/3 of its
+    // edges' chord error (on a sphere; with the two directions' errors
+    // eu and ev, (2/3)·f²·(eu + ev) for the lattice of spacing f): so f
+    // is chosen to keep that within the allowance, with 5 % to spare for
+    // what the second-order estimate leaves out.
+    let (eu, ev) = (sagitta(ru, su), sagitta(rv, sv));
+    let f = (0.95 * 1.5 * allowed / (eu + ev)).sqrt().min(1.0);
+    if !(f.is_finite() && f > 0.0) {
+        return tris;
+    }
+    let (su, sv) = (su * f, sv * f);
+    let row = 3f64.sqrt() / 2.0;
+    let to_s = |uv: DVec2| DVec2::new(uv.x / su, uv.y / sv);
+    let (mut lo, mut hi) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+    for &uv in &b.uv {
+        lo = lo.min(to_s(uv));
+        hi = hi.max(to_s(uv));
+    }
+    let extent = hi - lo;
+    // Lattice points the box holds; NaN or too many: no lattice.
+    let count = (extent.x + 2.0) * (extent.y / row + 2.0);
+    #[allow(clippy::cast_precision_loss)]
+    let budget = (MAX_REFINED_TRIANGLES / 4) as f64;
+    if count.is_nan() || count > budget {
+        return tris;
+    }
+    // Cells one step wide, keyed by the lattice's floor in steps.
+    let cell = |p: DVec2| -> (i64, i64) {
+        #[allow(clippy::cast_possible_truncation)]
+        let c = ((p.x - lo.x).floor() as i64, (p.y - lo.y).floor() as i64);
+        c
+    };
+    let cells_of = |a: DVec2, c: DVec2, grow: f64| {
+        let (x0, y0) = cell(a.min(c) - DVec2::splat(grow));
+        let (x1, y1) = cell(a.max(c) + DVec2::splat(grow));
+        (x0..=x1).flat_map(move |x| (y0..=y1).map(move |y| (x, y)))
+    };
+    // A boundary segment goes into every cell within half a step of it.
+    let segs: Vec<(DVec2, DVec2)> = b
+        .boundary
+        .iter()
+        .map(|k| (to_s(b.uv[k[0]]), to_s(b.uv[k[1]])))
+        .collect();
+    let mut seg_cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut entries = 0usize;
+    for (i, &(a, c)) in segs.iter().enumerate() {
+        for key in cells_of(a, c, 0.5) {
+            entries += 1;
+            if entries > MAX_REFINED_TRIANGLES {
+                // A boundary that spans far more cells than it has points
+                // (not a sampled one): leave the face as it was.
+                return tris;
+            }
+            seg_cells.entry(key).or_default().push(i);
+        }
+    }
+    let near_boundary = |p: DVec2| {
+        seg_cells.get(&cell(p)).is_some_and(|ids| {
+            ids.iter().any(|&i| {
+                let (a, c) = segs[i];
+                let d = c - a;
+                let t = if d.length_squared() > 0.0 {
+                    ((p - a).dot(d) / d.length_squared()).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                p.distance(a + d * t) < 0.5
+            })
+        })
+    };
+    // The lattice points clear of the boundary, each with the coarsest of
+    // the nested lattices (every 2^m-th row, every 2^m-th point) it
+    // belongs to: they are added coarsest first, with the triangles
+    // flipped toward Delaunay after each round, so a new point always
+    // lands in a well-shaped triangle (added all at once into the strips,
+    // each split would make slivers and the flips afterwards would take
+    // quadratic time).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (cols, rows) = (
+        extent.x.ceil() as usize + 2,
+        (extent.y / row).ceil() as usize + 2,
+    );
+    const LEVELS: usize = 16;
+    let level_of = |j: usize, k: usize| {
+        (1..LEVELS)
+            .rev()
+            .find(|&m| {
+                let size = 1usize << m;
+                let offset = if (k >> m) % 2 == 1 { size / 2 } else { 0 };
+                k.is_multiple_of(size) && j % size == offset
+            })
+            .unwrap_or(0)
+    };
+    let mut by_level: Vec<Vec<DVec2>> = vec![Vec::new(); LEVELS];
+    for k in 0..rows {
+        #[allow(clippy::cast_precision_loss)]
+        let y = lo.y + k as f64 * row;
+        let shift = if k % 2 == 1 { 0.5 } else { 0.0 };
+        for j in 0..cols {
+            #[allow(clippy::cast_precision_loss)]
+            let p = DVec2::new(lo.x + j as f64 + shift, y);
+            if !near_boundary(p) {
+                by_level[level_of(j, k)].push(p);
+            }
+        }
+    }
+    let scale = DVec2::new(1.0 / su, 1.0 / sv);
+    let orient = |a: DVec2, c: DVec2, d: DVec2| (c - a).perp_dot(d - a);
+    // How many cells a triangle's box covers, before any is filed: the
+    // work of indexing is held to a budget (triangles far wider than the
+    // lattice, not from a sampled boundary, stop the lattice instead of
+    // filling memory).
+    let box_cells = |uv: &[DVec2], tri: [usize; 3]| -> usize {
+        let [p, q, r] = tri.map(|i| to_s(uv[i]));
+        let ((x0, y0), (x1, y1)) = (cell(p.min(q).min(r)), cell(p.max(q).max(r)));
+        let side = |a: i64, c: i64| usize::try_from(c.saturating_sub(a)).map_or(0, |d| d + 1);
+        side(x0, x1).saturating_mul(side(y0, y1))
+    };
+    let budget = 4 * MAX_REFINED_TRIANGLES;
+    let mut tris = tris;
+    for points in by_level.iter().rev().filter(|l| !l.is_empty()) {
+        let cost = tris
+            .iter()
+            .fold(0usize, |n, &t| n.saturating_add(box_cells(&b.uv, t)));
+        if entries.saturating_add(cost) > budget {
+            break;
+        }
+        // Triangles by the cells their boxes cover.
+        let mut tri_cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        let file = |tri_cells: &mut HashMap<(i64, i64), Vec<usize>>,
+                    uv: &[DVec2],
+                    t: usize,
+                    tri: [usize; 3]| {
+            let [p, q, r] = tri.map(|i| to_s(uv[i]));
+            for key in cells_of(p.min(q).min(r), p.max(q).max(r), 0.0) {
+                tri_cells.entry(key).or_default().push(t);
+            }
+        };
+        for (t, &tri) in tris.iter().enumerate() {
+            file(&mut tri_cells, &b.uv, t, tri);
+        }
+        entries += cost;
+        let mut live = vec![true; tris.len()];
+        let mut over_budget = false;
+        for &p in points {
+            // The live triangle that holds p strictly inside, CCW.
+            let Some(t) = tri_cells.get(&cell(p)).and_then(|ids| {
+                ids.iter().copied().find(|&t| {
+                    if !live[t] {
+                        return false;
+                    }
+                    let [a, c, d] = tris[t].map(|i| to_s(b.uv[i]));
+                    let area = orient(a, c, d);
+                    let eps = 1e-9 * area.abs();
+                    area > 0.0
+                        && orient(a, c, p) > eps
+                        && orient(c, d, p) > eps
+                        && orient(d, a, p) > eps
+                })
+            }) else {
+                continue;
+            };
+            let [a, c, d] = tris[t];
+            let i = b.push(DVec2::new(p.x * su, p.y * sv), None);
+            let children = [[a, c, i], [c, d, i], [d, a, i]];
+            let cost = children
+                .iter()
+                .fold(0usize, |n, &t| n.saturating_add(box_cells(&b.uv, t)));
+            if entries.saturating_add(cost) > budget {
+                // Taken back: no triangle refers to it.
+                b.uv.pop();
+                b.xyz.pop();
+                over_budget = true;
+                break;
+            }
+            entries += cost;
+            live[t] = false;
+            for tri in children {
+                tris.push(tri);
+                live.push(true);
+                file(&mut tri_cells, &b.uv, tris.len() - 1, tri);
+            }
+        }
+        tris = tris
+            .into_iter()
+            .zip(live)
+            .filter_map(|(t, alive)| alive.then_some(t))
+            .collect();
+        flip_to_delaunay(b, scale, &mut tris);
+        if over_budget {
+            break;
+        }
+    }
+    tris
+}
+
 /// Split interior edges until none needs it ([`Surface::split_edge`]: on
 /// an analytic surface an edge longer than the surface's step, on a
 /// parametric one an edge the surface leaves by more than the chord
 /// tolerance); splits are decided per edge, so neighbouring triangles
-/// agree. A plane needs none. Before
+/// agree. A plane needs none. A sphere or torus face first gets the
+/// points of [`seed_lattice`]. Before
 /// and between passes the interior edges are flipped toward a Delaunay
-/// triangulation in the surface's metric: ear clipping leaves fans whose
+/// triangulation in the scale of [`Surface::flip_scale`]: ear clipping
+/// leaves fans whose
 /// long diagonals would otherwise be split again and again (a 10 mm deep
 /// Ø30 hole wall went from 78 triangles to 25 180), while the flipped mesh
 /// of the same wall is a 78-triangle strip that needs no split at all.
-fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[usize; 3]> {
+fn refine(surface: &Surface, b: &mut Build, tris: Vec<[usize; 3]>) -> Vec<[usize; 3]> {
     if surface.is_flat() {
         return tris;
     }
@@ -2985,7 +3407,8 @@ fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[u
     // an edge found short enough is remembered, so each is tested once.
     let costly = matches!(surface, Surface::Param(_));
     let mut kept: HashSet<[usize; 2]> = HashSet::new();
-    let scale = surface.metric(centroid(&b.uv));
+    let scale = surface.flip_scale(centroid(&b.uv));
+    let mut tris = seed_lattice(surface, b, tris);
     flip_to_delaunay(b, scale, &mut tris);
     let mut mids: HashMap<[usize; 2], usize> = HashMap::new();
     for _ in 0..REFINE_PASSES {
@@ -2996,6 +3419,7 @@ fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[u
         if tris.len() > MAX_REFINED_TRIANGLES / 4 {
             break;
         }
+        let longest = middles_off(surface, b, &tris);
         let mut changed = false;
         let mut next = Vec::with_capacity(tris.len() * 2);
         for [a, c, d] in tris {
@@ -3010,7 +3434,7 @@ fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[u
                 let mid = match mids.get(&key) {
                     Some(&i) => i,
                     None => {
-                        if !surface.split_edge(b.uv[p], b.uv[q], steps) {
+                        if !longest.contains(&key) && !surface.split_edge(b.uv[p], b.uv[q], steps) {
                             if costly {
                                 kept.insert(key);
                             }
@@ -3040,6 +3464,42 @@ fn refine(surface: &Surface, b: &mut Build, mut tris: Vec<[usize; 3]>) -> Vec<[u
         flip_to_delaunay(b, scale, &mut tris);
     }
     tris
+}
+
+/// On a sphere or torus, the longest interior edge of every triangle whose
+/// middle (the mean of its corners) lies off the surface by more than
+/// [`Surface::off_allowed`]: [`refine`] splits these as well. The test of
+/// an edge alone does not cover the inside: a triangle's middle can lie
+/// off by 4/9 of its three edges' errors together, 4/3 of one when all
+/// three are equal. Empty on every other surface. Decided before any
+/// triangle is cut, so both triangles of an edge agree.
+fn middles_off(surface: &Surface, b: &Build, tris: &[[usize; 3]]) -> HashSet<[usize; 2]> {
+    let mut out = HashSet::new();
+    let Some(allowed) = surface.off_allowed() else {
+        return out;
+    };
+    let at = |i: usize| b.xyz[i].unwrap_or_else(|| surface.eval(b.uv[i]));
+    for t in tris {
+        let p = t.map(at);
+        let middle = (p[0] + p[1] + p[2]) / 3.0;
+        if !surface
+            .distance(middle)
+            .is_some_and(|off| off > allowed * (1.0 + 1e-9))
+        {
+            continue;
+        }
+        let longest = (0..3)
+            .map(|e| {
+                let (i, j) = (t[e], t[(e + 1) % 3]);
+                ([i.min(j), i.max(j)], p[e].distance_squared(p[(e + 1) % 3]))
+            })
+            .filter(|(key, _)| !b.boundary.contains(key))
+            .max_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((key, _)) = longest {
+            out.insert(key);
+        }
+    }
+    out
 }
 
 /// Lawson flips: an interior edge shared by two triangles is replaced by
@@ -3943,6 +4403,211 @@ mod tests {
             top = top.max(p.z);
         }
         assert!((top - 10.0).abs() < 1e-4);
+    }
+
+    /// Every face of the file's shells, read as the reader reads it: its
+    /// surface and its mesh in f64 (before the part's f32 mesh is made).
+    fn faces_of(text: &str) -> Vec<(u64, Surface, FaceMesh)> {
+        let ex = part21::parse(text).unwrap();
+        let mut notes = Vec::new();
+        let (mm, rad) = units(&ex, &mut notes);
+        let mut reader = Reader {
+            ex: &ex,
+            mm,
+            rad,
+            tol: boundary_tolerance(&ex, mm),
+            edges: HashMap::new(),
+            circles: BTreeMap::new(),
+            round_spline_edges: 0,
+        };
+        shell_faces(&ex)
+            .into_iter()
+            .map(|f| {
+                let r = ex.record(f).unwrap().clone();
+                let (surface, _) = reader.surface(reference(&r, 2).unwrap()).unwrap();
+                (f, surface, reader.face(f).unwrap())
+            })
+            .collect()
+    }
+
+    /// The farthest any triangle's middle or any edge's middle of `fm`
+    /// lies from the true surface, by `off` (millimetres from a point).
+    pub(super) fn farthest_off(fm: &FaceMesh, off: impl Fn(DVec3) -> f64) -> f64 {
+        let mut worst: f64 = 0.0;
+        for t in &fm.triangles {
+            let [a, b, c] = t.map(|i| fm.positions[i as usize]);
+            for p in [
+                (a + b + c) / 3.0,
+                (a + b) / 2.0,
+                (b + c) / 2.0,
+                (c + a) / 2.0,
+            ] {
+                worst = worst.max(off(p));
+            }
+        }
+        worst
+    }
+
+    /// The face's edges (by exact position) that only one of its
+    /// triangles has: its open boundary. A band unrolled along a cut line
+    /// whose two copies did not match vertex for vertex would show the
+    /// cut here as well as its rims.
+    fn open_edges(fm: &FaceMesh) -> usize {
+        let mut uses: HashMap<[[u64; 3]; 2], usize> = HashMap::new();
+        for t in &fm.triangles {
+            for e in 0..3 {
+                let [a, b] = [t[e], t[(e + 1) % 3]]
+                    .map(|i| fm.positions[i as usize].to_array().map(f64::to_bits));
+                *uses.entry(if a < b { [a, b] } else { [b, a] }).or_default() += 1;
+            }
+        }
+        uses.values().filter(|&&n| n == 1).count()
+    }
+
+    /// Triangles of a uniform grid in (u, v) whose steps meet the chord
+    /// tolerance: `turns` radians round a circle of radius `ru` by
+    /// `across` radians round one of radius `rv` (each step the
+    /// [`arc_step`] of its radius), two triangles a cell.
+    fn grid_triangles(turns: f64, ru: f64, across: f64, rv: f64) -> f64 {
+        2.0 * (turns / arc_step(ru)).ceil() * (across / arc_step(rv)).ceil()
+    }
+
+    /// How many times a uniform grid at the tolerance a round band may
+    /// have: the inside is filled with a lattice somewhat finer than the
+    /// steps (a triangle's middle on a surface curved both ways lies
+    /// farther off than its edges), and the boundary adds a little. Before
+    /// the refinement was fixed these faces had 6 to 30 times the grid.
+    const GRID_FACTOR: f64 = 2.5;
+
+    #[test]
+    #[allow(clippy::print_stderr)] // the counts, for the progress log
+    fn torus_fillets_and_cylinder_bands_are_refined_to_the_tolerance_not_beyond() {
+        let text = super::sample::fillet_ring_step();
+        let part = read(&text).unwrap();
+        assert!(part.skipped.is_empty(), "{:?}", part.skipped);
+        assert!(part.notes.is_empty(), "{:?}", part.notes);
+        assert_eq!(part.faces, 6);
+        assert_watertight(&part.mesh, "fillet ring");
+        // Pappus: the cross-section (16..31.5) × (0..3) less a corner of
+        // 1.5 × 1.5 minus a quarter disc at each top edge, turned once.
+        let (r, corner) = (1.5, 1.5 * 1.5 * (1.0 - PI / 4.0));
+        let lever = r / 6.0 / (1.0 - PI / 4.0); // its centroid from the fillet's axis
+        let exact = TAU * (15.5 * 3.0 * 23.75 - corner * (30.0 + lever) - corner * (17.5 - lever));
+        // The mesh lies within the tolerance of the surface everywhere:
+        // the volume within the surface's area times the tolerance.
+        let area = PI * (31.5f64.powi(2) - 16.0f64.powi(2))
+            + PI * (30.0f64.powi(2) - 17.5f64.powi(2))
+            + TAU * (31.5 + 16.0) * 1.5
+            + TAU * r * (PI / 2.0) * (30.0 + 17.5);
+        let v = signed_volume(&part.mesh);
+        assert!(
+            (v - exact).abs() <= area * CHORD_TOL_MM,
+            "volume {v} mm3, exact {exact} mm3"
+        );
+        let mut tori = 0;
+        for (id, surface, fm) in faces_of(&text) {
+            let (off, grid): (Box<dyn Fn(DVec3) -> f64>, f64) = match surface {
+                Surface::Torus(f, big, small) => {
+                    tori += 1;
+                    let off = move |p: DVec3| {
+                        let l = p - f.o;
+                        ((l.x.hypot(l.y) - big).hypot(l.z) - small).abs()
+                    };
+                    (
+                        Box::new(off),
+                        grid_triangles(TAU, big + small, PI / 2.0, small),
+                    )
+                }
+                Surface::Cylinder(f, radius) => {
+                    let off = move |p: DVec3| ((p - f.o).truncate().length() - radius).abs();
+                    // Straight along the axis: one row of cells.
+                    (Box::new(off), 2.0 * (TAU / arc_step(radius)).ceil())
+                }
+                _ => continue,
+            };
+            let worst = farthest_off(&fm, off);
+            let n = fm.triangles.len();
+            #[allow(clippy::cast_precision_loss)]
+            let factor = n as f64 / grid;
+            eprintln!(
+                "fillet ring face #{id}: {n} triangles, {factor:.2} x the grid, \
+                 farthest {worst:.4} mm off"
+            );
+            assert!(
+                worst <= CHORD_TOL_MM * (1.0 + 1e-9),
+                "face #{id}: a triangle or edge middle {worst} mm off its surface"
+            );
+            assert!(
+                factor <= GRID_FACTOR,
+                "face #{id}: {n} triangles, {factor:.2} times the {grid} of a grid at the tolerance"
+            );
+            assert_eq!(
+                open_edges(&fm),
+                fm.segments.len(),
+                "face #{id}: its open boundary is more than its rims (a crack along the cut)"
+            );
+        }
+        assert_eq!(tori, 2);
+    }
+
+    #[test]
+    #[allow(clippy::print_stderr)] // the counts, for the progress log
+    fn sphere_zones_are_refined_to_the_tolerance_not_beyond() {
+        // (radius, half height, rim radius): 25² − 15² = 20², and a sphere
+        // whose 2° step already passes the chord tolerance:
+        // 1700² − 260² = 1680².
+        for (radius, half, rim) in [(25.0, 15.0, 20.0), (1700.0, 260.0, 1680.0)] {
+            let what = format!("sphere zone r {radius}");
+            let text = super::sample::sphere_zone_step(radius, half, rim);
+            let part = read(&text).unwrap();
+            assert!(part.skipped.is_empty(), "{what}: {:?}", part.skipped);
+            assert_eq!(part.faces, 3, "{what}");
+            assert_watertight(&part.mesh, &what);
+            let step = arc_step(radius);
+            // The allowance: the tolerance, or what the 2° floor leaves.
+            let allowed = if step <= MIN_STEP {
+                sagitta(radius, step) * 4.0 / 3.0
+            } else {
+                CHORD_TOL_MM
+            };
+            assert_eq!(radius > 1000.0, allowed > CHORD_TOL_MM, "{what}");
+            let exact = PI * (2.0 * half * radius * radius - 2.0 * half.powi(3) / 3.0);
+            let area = TAU * radius * 2.0 * half + 2.0 * PI * rim * rim;
+            let v = signed_volume(&part.mesh);
+            assert!(
+                (v - exact).abs() <= area * allowed,
+                "{what}: volume {v} mm3, exact {exact} mm3"
+            );
+            let (id, surface, fm) = faces_of(&text)
+                .into_iter()
+                .find(|(_, s, _)| matches!(s, Surface::Sphere(..)))
+                .unwrap();
+            let Surface::Sphere(f, r) = surface else {
+                panic!("{what}: face #{id} is not the sphere")
+            };
+            let worst = farthest_off(&fm, |p| ((p - f.o).length() - r).abs());
+            let grid = grid_triangles(TAU, radius, 2.0 * (half / radius).asin(), radius);
+            let n = fm.triangles.len();
+            #[allow(clippy::cast_precision_loss)]
+            let factor = n as f64 / grid;
+            eprintln!(
+                "{what} face #{id}: {n} triangles, {factor:.2} x the grid, \
+                 farthest {worst:.4} mm off (allowed {allowed:.4})"
+            );
+            assert!(
+                worst <= allowed * (1.0 + 1e-9),
+                "{what}: a triangle or edge middle {worst} mm off its surface"
+            );
+            assert!(
+                factor <= GRID_FACTOR,
+                "{what}: {n} triangles, {factor:.2} times the {grid} of a grid at the tolerance"
+            );
+            assert_eq!(
+                open_edges(&fm),
+                fm.segments.len(),
+                "{what}: crack along the cut"
+            );
+        }
     }
 
     #[test]
@@ -6529,6 +7194,19 @@ mod tests {
         // A quarter of the tube's 2π · 5 round a mean radius of about 23.2.
         let got = area(&part.mesh);
         assert!(got > 1100.0 && got < 1160.0, "area {got}");
+        // The cut line the band is unrolled along has points of its own:
+        // it used to be one straight chord across the quarter tube,
+        // 5 · (1 − cos 45°) = 1.46 mm inside it. A B-spline face is refined
+        // by its edges' chords, which leaves a triangle's middle up to 4/3
+        // of the tolerance off where the surface turns both ways.
+        let faces = faces_of(&text);
+        let fm = &faces[0].2;
+        let worst = farthest_off(fm, |p| ((p.x.hypot(p.y) - 20.0).hypot(p.z) - 5.0).abs());
+        assert!(
+            worst <= CHORD_TOL_MM * 4.0 / 3.0,
+            "a triangle or edge middle {worst} mm off the torus"
+        );
+        assert_eq!(open_edges(fm), fm.segments.len(), "crack along the cut");
         // Round the tube: only u is unrolled, so this face is named.
         assert_eq!(
             read(&face(false).0),

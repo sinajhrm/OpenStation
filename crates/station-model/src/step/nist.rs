@@ -12,12 +12,14 @@
 //!
 //! What is asserted per file: every face read (none skipped), no face with
 //! a degenerate boundary, the face count and length unit the file states,
-//! and each `CLOSED_SHELL` read on its own is watertight with a positive
-//! (outward) volume.
+//! each torus face within a few thousand triangles and within the chord
+//! tolerance of its torus at every triangle's and edge's middle, and each
+//! `CLOSED_SHELL` read on its own is watertight with a positive (outward)
+//! volume.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::tests::{assert_watertight, signed_volume};
+use super::tests::{assert_watertight, farthest_off, signed_volume};
 use super::*;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -101,6 +103,41 @@ fn forced_faces(ex: &Exchange, faces: &[u64], u: ShapeUnits) -> Vec<(u64, usize)
         .collect()
 }
 
+/// Most triangles a torus face of these parts may have. Before the
+/// refinement stopped at the tolerance (docs/decisions.md, package M2-c8)
+/// one fillet of ftc_11 had 65 842 and the largest torus faces of ctc_05
+/// 12 604; "a few thousand" was the target set for the fix.
+const MOST_TORUS_TRIANGLES: usize = 4000;
+
+/// Each torus face among `faces` (read with one reader for all of them):
+/// its id, triangles and the farthest any triangle's or edge's middle
+/// lies from the exact torus, millimetres.
+fn torus_faces(ex: &Exchange, faces: &[u64], u: ShapeUnits) -> Vec<(u64, usize, f64)> {
+    let mut reader = Reader {
+        ex,
+        mm: u.mm,
+        rad: u.rad,
+        tol: u.tol,
+        edges: HashMap::new(),
+        circles: BTreeMap::new(),
+        round_spline_edges: 0,
+    };
+    let mut out = Vec::new();
+    for &f in faces {
+        let r = ex.record(f).unwrap().clone();
+        let surface = reader.surface(reference(&r, 2).unwrap()).map(|s| s.0);
+        let fm = reader.face(f).unwrap();
+        if let Ok(Surface::Torus(frame, big, small)) = surface {
+            let worst = farthest_off(&fm, |p| {
+                let l = frame.local(p);
+                ((l.x.hypot(l.y) - big).hypot(l.z) - small).abs()
+            });
+            out.push((f, fm.triangles.len(), worst));
+        }
+    }
+    out
+}
+
 /// One closed shell read as a part of its own.
 struct Shell {
     /// Its `CLOSED_SHELL` instance.
@@ -167,6 +204,25 @@ fn check(file: &NistFile, path: &Path) -> String {
         file.name
     );
 
+    // Round faces refined to the tolerance, not beyond.
+    let tori = torus_faces(&ex, &every, u);
+    for &(f, n, worst) in &tori {
+        assert!(
+            n <= MOST_TORUS_TRIANGLES,
+            "{}: torus face #{f} has {n} triangles, more than {MOST_TORUS_TRIANGLES}",
+            file.name
+        );
+        assert!(
+            worst <= CHORD_TOL_MM * (1.0 + 1e-9),
+            "{}: torus face #{f}: a triangle or edge middle {worst} mm off the torus",
+            file.name
+        );
+    }
+    let tori_text: Vec<String> = tori
+        .iter()
+        .map(|(f, n, worst)| format!("#{f} {n} ({worst:.4} mm)"))
+        .collect();
+
     let shells = closed_shells(&ex, u);
     assert_eq!(
         shells.len(),
@@ -200,7 +256,7 @@ fn check(file: &NistFile, path: &Path) -> String {
 
     format!(
         "{}: {} faces, 0 skipped, {} triangles, {} circles, {} mm per unit, {}; read in {} ms; \
-         notes: {:?}",
+         notes: {:?}; torus faces (triangles, farthest off): {}",
         file.name,
         part.faces,
         part.mesh.triangle_count(),
@@ -208,7 +264,8 @@ fn check(file: &NistFile, path: &Path) -> String {
         part.mm_per_unit,
         shell_text.join(", "),
         took.as_millis(),
-        part.notes
+        part.notes,
+        tori_text.join(", ")
     )
 }
 
