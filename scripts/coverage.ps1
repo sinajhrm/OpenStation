@@ -24,6 +24,16 @@
 # before pushing. Doc-tests are not counted (measuring them needs an
 # unstable compiler flag).
 #
+# llvm-cov may warn "N functions have mismatched data". A test program
+# holds an unused copy (hash 0, no counters) of a function that another
+# test program compiled and ran; llvm-cov skips the copy and reports the
+# function from a program whose record matches the profile (with none, the
+# function is left out of the table). In the measurements of 2026-12-24
+# every such function was in a registry crate (glam, hashbrown, foldhash,
+# allocator-api2), outside the counted files. To list them, run the
+# llvm-cov report line of this script by hand with -dump. The full story,
+# with the measurement and its sources: docs/plan/notes/REL-a6a.md.
+#
 # House rules for this file (as for scripts\openstation.ps1): ASCII only and
 # no PowerShell 7 syntax.
 
@@ -198,33 +208,13 @@ try {
     $Objects = @($Programs[0])
     foreach ($program in @($Programs | Select-Object -Skip 1)) { $Objects += '--object'; $Objects += $program }
 
-    # Only the crate's own sources count. The test programs also hold the
-    # code of the workspace crates it uses, of its tests, examples and
-    # benches, of the standard library and of registry crates; the table
-    # leaves those out by name (the pattern is a POSIX one: it cannot say
-    # "everything but"). The parts that name folders of this checkout start
-    # with the checkout's own path, so a folder called tests, benches or
-    # crates above the checkout does not hide its files. The standard
-    # library's files are named /rustc/<40-digit commit hash>/...
-    $RepoPattern = ConvertTo-PathPattern ([IO.Path]::GetFullPath($Repo).TrimEnd('\', '/'))
-    $Others = @(Get-ChildItem -LiteralPath $CratesDir -Directory | Where-Object { $_.Name -ne $Crate } | ForEach-Object { ConvertTo-PathPattern $_.Name })
-    $Skip = @(
-        '\.cargo[\\/]registry[\\/]',
-        '[\\/]rustc[\\/][0-9a-f]{40}[\\/]',
-        ($RepoPattern + '[\\/]crates[\\/]' + (ConvertTo-PathPattern $Crate) + '[\\/](tests|examples|benches)[\\/]')
-    )
-    if ($Others.Count -gt 0) { $Skip += ($RepoPattern + '[\\/]crates[\\/](' + ($Others -join '|') + ')[\\/]') }
-    $Ignore = '--ignore-filename-regex=(' + ($Skip -join '|') + ')'
-
-    Invoke-Tool $LlvmCov (@('report', "--instr-profile=$Merged") + $Objects + @($Ignore, '--summary-only'))
-    if ($LASTEXITCODE -ne 0) {
-        Stop-Coverage "llvm-cov could not write its report (exit code $LASTEXITCODE)."
-    }
-
-    # The number does not rest on that pattern or on the table's columns: it
-    # is added up from llvm-cov's JSON summary of every file (no
+    # The number is added up from llvm-cov's JSON summary of every file (no
     # --ignore-filename-regex here), over the files whose full path is under
-    # crates\<crate>\src of this checkout.
+    # crates\<crate>\src of this checkout. A file is judged by where it
+    # really is: a test-support file that a module under src takes in with
+    # #[path = "../tests/..."] is named src\../tests/... in the coverage
+    # data, and its full path is outside src, so it does not count (as
+    # cargo-llvm-cov leaves out folders named tests).
     $SummaryText = (Invoke-Tool $LlvmCov (@('export', "--instr-profile=$Merged") + $Objects + @('--summary-only', '--format=text')) | Out-String)
     $ExportCode = $LASTEXITCODE
     $Files = @()
@@ -238,15 +228,47 @@ try {
     $Count = 0
     $Covered = 0
     $Counted = 0
+    # Files named through a '..' folder whose full path is outside src: the
+    # table's name patterns below cannot see where such a name leads.
+    $Outside = @()
     foreach ($file in $Files) {
-        $full = [IO.Path]::GetFullPath([string]$file.filename)
-        if (-not $full.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $name = [string]$file.filename
+        $full = [IO.Path]::GetFullPath($name)
+        if (-not $full.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            if ($name -match '(^|[\\/])\.\.([\\/]|$)') { $Outside += $name }
+            continue
+        }
         $Count += [long]$file.summary.lines.count
         $Covered += [long]$file.summary.lines.covered
         $Counted += 1
     }
     if ($ExportCode -ne 0 -or $Count -le 0) {
         Stop-Coverage "llvm-cov's summary names no source line under crates\$Crate\src (llvm-cov export --summary-only, exit code $ExportCode)."
+    }
+
+    # The table shows the same files. The test programs also hold the code
+    # of the workspace crates it uses, of its tests, examples and benches,
+    # of the standard library and of registry crates; the table leaves those
+    # out by name (the pattern is a POSIX one: it cannot say "everything
+    # but"). The parts that name folders of this checkout start with the
+    # checkout's own path, so a folder called tests, benches or crates above
+    # the checkout does not hide its files. The standard library's files are
+    # named /rustc/<40-digit commit hash>/... The files found above outside
+    # src under a '..' name are left out by their exact names.
+    $RepoPattern = ConvertTo-PathPattern ([IO.Path]::GetFullPath($Repo).TrimEnd('\', '/'))
+    $Others = @(Get-ChildItem -LiteralPath $CratesDir -Directory | Where-Object { $_.Name -ne $Crate } | ForEach-Object { ConvertTo-PathPattern $_.Name })
+    $Skip = @(
+        '\.cargo[\\/]registry[\\/]',
+        '[\\/]rustc[\\/][0-9a-f]{40}[\\/]',
+        ($RepoPattern + '[\\/]crates[\\/]' + (ConvertTo-PathPattern $Crate) + '[\\/](tests|examples|benches)[\\/]')
+    )
+    if ($Others.Count -gt 0) { $Skip += ($RepoPattern + '[\\/]crates[\\/](' + ($Others -join '|') + ')[\\/]') }
+    foreach ($name in $Outside) { $Skip += ('^' + (ConvertTo-PathPattern $name) + '$') }
+    $Ignore = '--ignore-filename-regex=(' + ($Skip -join '|') + ')'
+
+    Invoke-Tool $LlvmCov (@('report', "--instr-profile=$Merged") + $Objects + @($Ignore, '--summary-only'))
+    if ($LASTEXITCODE -ne 0) {
+        Stop-Coverage "llvm-cov could not write its report (exit code $LASTEXITCODE)."
     }
 
     $Percent = 100.0 * $Covered / $Count
