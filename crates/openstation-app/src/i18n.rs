@@ -764,7 +764,8 @@ pub fn tc(key: CellText) -> &'static str {
         C::Confs => "Configurations ({})",
         C::ConfsHint => {
             "Every way this robot can stand at the target, from OpenStation's robot model \
-             (base at the world origin, A32). [cf1, cf4, cf6, cfx] as RAPID writes it; axes in \
+             (base from the backup's MOC.cfg, the world origin when it sets none: A-moc, A32). \
+             [cf1, cf4, cf6, cfx] as RAPID writes it; axes in \
              degrees. Show puts the robot there; Use writes the configuration into the \
              target (one undo step). Warnings below are OpenStation's thresholds, not ABB \
              values."
@@ -801,7 +802,7 @@ pub fn tc(key: CellText) -> &'static str {
             "Reached by {} from {}: following that path the robot arrives in {}; programmed \
              {}. The arm configuration (cfx) is the same and the axis quadrants differ by one \
              at most. Programs that run on real robots show such differences against \
-             OpenStation's model (the robot base is assumed at the world origin, A32), so this \
+             OpenStation's model (the robot base read from MOC.cfg is unverified, A-moc, A32), so this \
              is a note, not a warning; a controller's tolerance is not modeled."
         }
         C::StatusConfShown => "Robot shown at {} in configuration {}.",
@@ -821,8 +822,8 @@ pub fn tc(key: CellText) -> &'static str {
         C::AutoModelWarn => {
             "{} of these targets cannot be reached in their written configuration by \
              OpenStation's robot model, and {} of {} MoveJ destinations solve differently. The \
-             model may not match the robot (the robot base is assumed at the world origin, \
-             A32): those rows are not pre-selected."
+             model may not match the robot (the robot base read from MOC.cfg is unverified, \
+             A-moc, A32): those rows are not pre-selected."
         }
         C::AutoSkipped => "{} moves not followed (hover for why)",
         C::AutoSkipUnknown => "destination or tool known only at run time",
@@ -3074,6 +3075,16 @@ work_texts! {
     PerfOrbitStopped => "Perf orbit stopped; vsync, the display mode and the tool are back as they were.",
     PerfOutFailed => "Cannot write the perf figures to {}: {}",
     PerfCheckFailed => "Perf check failed: {}",
+    // Robot base of an opened backup (MOC.cfg).
+    BaseNoMoc => "The backup has no SYSPAR/MOC.cfg: the robot base is at the world origin (the default; assumption A32).",
+    BaseNoRobot => "MOC.cfg defines no ROBOT: the robot base is at the world origin (the default; assumption A32).",
+    BaseDefault => "The robot base is at the world origin: MOC.cfg sets no base frame for robot {}, which means the default (assumption A32).",
+    BaseFromMoc => "The robot base is placed from MOC.cfg (robot {}): X {} Y {} Z {} mm, turned {} degrees about [{}] (MOC.cfg names per the Additional axes manual; assumption A-moc).",
+    BaseFromMocNoTurn => "The robot base is placed from MOC.cfg (robot {}): X {} Y {} Z {} mm, not turned (MOC.cfg names per the Additional axes manual; assumption A-moc).",
+    BaseUnusable => "The robot base is at the world origin: the base frame MOC.cfg gives robot {} cannot be used ({}).",
+    BaseSeveralRobots => "MOC.cfg defines {} robots ({}); the robot base is taken from the first (assumption A-moc).",
+    BaseMovedBy => "The robot base is moved by {}; OpenStation places it where MOC.cfg puts it and does not follow the unit.",
+    BaseUnread => "MOC.cfg has base-frame settings OpenStation does not read ({}); world positions shown may be offset.",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

@@ -186,6 +186,9 @@ fn is_attr_start(s: &str) -> bool {
     chars.next() == Some('-') && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
 }
 
+mod moc;
+pub use moc::{BaseFrame, BaseFrameError, robot_base_frames};
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -31,8 +31,10 @@ Automation: `crates/openstation-app/tests/e2e_scenarios.rs::sc_m7_02_backup_impo
 Honesty boundary (`docs/decisions.md`, "User decisions — 2026-12-04,
 fourth round" and "Imported cells"): that a real controller restores an
 edited backup is assumption **A29** (not verified); the robot base is
-placed at the world origin (**A32**); the input that answers the torch is
-simulated (**A30**).
+placed where the backup's `SYSPAR/MOC.cfg` puts it, and the synthetic
+sample's MOC.cfg defines no robot, so here it stands at the world origin
+(**A32** for that absent case; a moved base is SC-M7-22, **A-moc**); the
+input that answers the torch is simulated (**A30**).
 
 Status (2026-12-04): verified locally on Windows; **[UNVERIFIED] in
 CI** — no GitHub remote yet (deferred by the user).

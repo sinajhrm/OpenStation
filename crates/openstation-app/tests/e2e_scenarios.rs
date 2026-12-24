@@ -5115,3 +5115,189 @@ fn sc_m3_13_singularities_reported_per_move() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// SC-M7-22: the robot base comes from the backup's MOC.cfg.
+
+/// A synthetic MOC.cfg in the layout of ABB's `moc.cfg` example (type
+/// line, indented `-attr value` pairs, `\` continuations, CRLF as backups
+/// write it): one `ROBOT` with `attrs` after its name. The robot name,
+/// robot type and every number are invented.
+fn moc_cfg(attrs: &str) -> String {
+    let mut text = String::from(
+        "MOC:CFG_1.0:6:0::\r\n#\r\nROBOT:\r\n\r\n      -name \"ROB_1\" -use_robot_type \"ROB1_X\"",
+    );
+    if !attrs.is_empty() {
+        text.push_str("\\\r\n      ");
+        text.push_str(attrs);
+    }
+    text.push_str("\r\n");
+    text
+}
+
+/// The angle of the rotation between two `[w, x, y, z]` quaternions (rad),
+/// through atan2 of the relative rotation: exact near zero on every
+/// platform.
+fn turn_between(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let qa = glam::DQuat::from_xyzw(a[1], a[2], a[3], a[0]);
+    let qb = glam::DQuat::from_xyzw(b[1], b[2], b[3], b[0]);
+    let r = qa.inverse() * qb;
+    2.0 * r.xyz().length().atan2(r.w.abs())
+}
+
+fn entity_pose(app: &dyn AutomationHook, name: &str) -> automation_api::Pose {
+    let ProbeValue::Pose(pose) = app
+        .probe(&Probe::EntityPose(EntityId(name.to_owned())))
+        .unwrap()
+    else {
+        panic!("EntityPose answered with the wrong variant");
+    };
+    pose
+}
+
+/// SC-M7-22: an opened backup places its robot where its MOC.cfg puts the
+/// base frame; a program whose work objects and wobj0 targets moved with
+/// the base runs exactly as before; a MOC.cfg that sets no base, or one
+/// whose values cannot be used, leaves the robot at the world origin and
+/// says so.
+#[test]
+fn sc_m7_22_robot_base_from_moc_cfg() {
+    use openstation_app::imported::write_sample_backup;
+    let dir = scratch("sc-m7-22");
+    let make = |name: &str, moc: Option<String>, twin: bool| -> PathBuf {
+        let backup = dir.join(name);
+        write_sample_backup(&backup).unwrap();
+        if let Some(moc) = moc {
+            std::fs::write(backup.join("SYSPAR/MOC.cfg"), moc).unwrap();
+        }
+        // The work object's user frame and pHome (programmed without a
+        // work object) moved by the same base: (x, y, z) turned 90 degrees
+        // about Z, plus (1500, -250, 100).
+        let rewrites: &[(&str, &str, &str)] = if twin {
+            &[
+                (
+                    "RAPID/TASK1/PROGMOD/MainModule.mod",
+                    "[[1300,-250,500],[1,0,0,0]]",
+                    "[[1750,1050,600],[0.7071067811865476,0,0,0.7071067811865476]]",
+                ),
+                (
+                    "RAPID/TASK1/SYSMOD/Service.sys",
+                    "[[1100,0,1300],[0,0,1,0]",
+                    "[[1500,850,1400],[0,-0.7071067811865476,0.7071067811865476,0]",
+                ),
+            ]
+        } else {
+            &[]
+        };
+        for (file, from, to) in rewrites {
+            let path = backup.join(file);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{file} must hold {from}");
+            std::fs::write(&path, text.replacen(from, to, 1)).unwrap();
+        }
+        backup
+    };
+    let moved = "-base_frame_pos_x 1.5 -base_frame_pos_y -0.25 -base_frame_pos_z 0.1\\\r\n      \
+                 -base_frame_orient_u0 0.7071068 -base_frame_orient_u3 0.7071068";
+
+    // GIVEN the synthetic sample backup and its twin, whose MOC.cfg moves
+    // the base and whose work object and wobj0 target moved with it.
+    let plain_dir = make("plain", None, false);
+    let twin_dir = make("twin", Some(moc_cfg(moved)), true);
+
+    // WHEN each is opened through the hook, built and simulated.
+    let mut plain = AppAutomation::default();
+    plain.load_station(&plain_dir).unwrap();
+    let mut twin = AppAutomation::default();
+    twin.load_station(&twin_dir).unwrap();
+
+    // THEN the robot entity stands at the base pose.
+    let base = entity_pose(&twin, "IRB4600");
+    for (got, want) in base.translation_mm.iter().zip([1500.0, -250.0, 100.0]) {
+        assert!((got - want).abs() < 1e-9, "{base:?}");
+    }
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(
+        turn_between(base.rotation_wxyz, [half, 0.0, 0.0, half]) < 1e-9,
+        "{base:?}"
+    );
+    let origin = entity_pose(&plain, "IRB4600");
+    assert_eq!(origin.translation_mm, [0.0; 3]);
+    assert!(turn_between(origin.rotation_wxyz, [1.0, 0.0, 0.0, 0.0]) < 1e-12);
+    // The engine's overview reads the same base.
+    let overview = engine(&mut twin, "overview").unwrap();
+    assert!(
+        overview
+            .rows
+            .iter()
+            .any(|r| r.contains("base at (1500.0, -250.0, 100.0)")),
+        "{:?}",
+        overview.rows
+    );
+
+    // AND both build and produce identical logs and final joints.
+    assert!(plain.build_program().unwrap().success);
+    assert!(twin.build_program().unwrap().success);
+    let a = simulate_main(&mut plain);
+    let b = simulate_main(&mut twin);
+    assert!(a.cycle_time_s > 0.0);
+    assert_eq!(a.log, b.log);
+    let tolerance_deg = 1e-9_f64.to_degrees();
+    for (x, y) in a.final_joints[0].1.0.iter().zip(&b.final_joints[0].1.0) {
+        assert!(
+            (x - y).abs() < tolerance_deg,
+            "{:?} vs {:?}",
+            a.final_joints,
+            b.final_joints
+        );
+    }
+
+    // AND the cell notes name MOC.cfg.
+    let notes = &twin.state.cell.as_ref().unwrap().notes;
+    let base_note = notes
+        .iter()
+        .find(|n| n.contains("placed from MOC.cfg"))
+        .unwrap_or_else(|| panic!("{notes:?}"));
+    assert!(
+        base_note.contains("(robot ROB_1): X 1500.0 Y -250.0 Z 100.0 mm, turned 90.00 degrees"),
+        "{base_note}"
+    );
+
+    // GIVEN a MOC.cfg whose robot sets no base-frame attribute: the robot
+    // stays at the world origin and the note says it is the default.
+    let default_dir = make("default", Some(moc_cfg("")), false);
+    let mut app = AppAutomation::default();
+    app.load_station(&default_dir).unwrap();
+    let pose = entity_pose(&app, "IRB4600");
+    assert_eq!(pose.translation_mm, [0.0; 3]);
+    assert!(turn_between(pose.rotation_wxyz, [1.0, 0.0, 0.0, 0.0]) < 1e-12);
+    let notes = &app.state.cell.as_ref().unwrap().notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("MOC.cfg sets no base frame for robot ROB_1")
+                && n.contains("the default")),
+        "{notes:?}"
+    );
+    assert_eq!(simulate_main(&mut app).log, a.log);
+
+    // GIVEN a non-unit quaternion: the world origin and a note naming the
+    // attribute.
+    let bad_dir = make(
+        "bad",
+        Some(moc_cfg("-base_frame_orient_u0 1 -base_frame_orient_u3 1")),
+        false,
+    );
+    let mut app = AppAutomation::default();
+    app.load_station(&bad_dir).unwrap();
+    let pose = entity_pose(&app, "IRB4600");
+    assert_eq!(pose.translation_mm, [0.0; 3]);
+    let notes = &app.state.cell.as_ref().unwrap().notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("cannot be used") && n.contains("base_frame_orient_u0")),
+        "{notes:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

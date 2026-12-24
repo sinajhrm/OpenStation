@@ -71,6 +71,11 @@ const ARC_SAMPLES: usize = 24;
 /// the I/O domain; backups keep it under `SYSPAR`).
 const EIO_CFG: &str = "SYSPAR/EIO.cfg";
 
+/// The motion configuration inside a backup: its `ROBOT` instances carry
+/// the robot's base frame (System parameters, p. 478; read by
+/// `backup::cfg::robot_base_frames`).
+const MOC_CFG: &str = "SYSPAR/MOC.cfg";
+
 mod delete;
 mod pathedit;
 
@@ -1366,17 +1371,9 @@ impl ImportedCell {
                 (&robots::IRB4600_40_255, true)
             }
         };
-        // ASSUMPTION: A32 — the robot base frame coincides with the world
-        // frame; MOC.cfg's base-frame parameters are not read
-        // (docs/decisions.md).
-        notes.push(
-            "The robot base is placed at the world origin (the base frame in MOC.cfg is not \
-             read — assumption A32)."
-                .to_owned(),
-        );
+        let base = robot_base(&backup, &mut notes);
         let robot = RobotModel::from_description(robot_desc);
-        let base = Pose::IDENTITY;
-        let build = build(&modules, target.as_ref(), &robot);
+        let build = build(&modules, target.as_ref(), &robot, base);
         let io = backup
             .file(EIO_CFG)
             .map(|bytes| IoConfig::parse(&irc5::decode_text(bytes).0));
@@ -1541,7 +1538,7 @@ impl ImportedCell {
         if let Some(p) = &self.progress {
             p.set_phase("Building the program");
         }
-        self.build = build(&self.modules, self.target.as_ref(), &self.robot);
+        self.build = build(&self.modules, self.target.as_ref(), &self.robot, self.base);
     }
 
     /// Report how far long edits are to `progress` (work on another
@@ -1577,6 +1574,118 @@ impl ImportedCell {
     }
 }
 
+/// The robot base in world coordinates, from the backup's `SYSPAR/MOC.cfg`
+/// (the base frame of its `ROBOT` instance, `backup::cfg::robot_base_frames`),
+/// with a note saying where it came from. Programmed positions are related
+/// to the world frame (System parameters, p. 478), so the virtual
+/// controller, reach checks and drawing all go through this pose.
+///
+/// The world origin when MOC.cfg is missing, defines no robot or sets no
+/// base frame (the defaults are not written in a cfg file; A32 for this
+/// "absent" case), and when the values cannot be used (the note names the
+/// attribute).
+// ASSUMPTION: A-moc - with several ROBOT instances the first is the
+// motion task's robot (the task to mechanical unit group to robot chain
+// is not read), and a base moved by another unit stays where MOC.cfg puts
+// it. docs/decisions.md, package M7-a4.
+fn robot_base(backup: &Irc5Backup, notes: &mut Vec<String>) -> Pose {
+    use crate::i18n::{WorkText as W, fill, tw};
+    let Some(bytes) = backup.file(MOC_CFG) else {
+        notes.push(tw(W::BaseNoMoc).to_owned());
+        return Pose::IDENTITY;
+    };
+    let moc = backup::cfg::CfgFile::parse(&irc5::decode_text(bytes).0);
+    let frames = backup::cfg::robot_base_frames(&moc);
+    let Some(first) = frames.first() else {
+        notes.push(tw(W::BaseNoRobot).to_owned());
+        return Pose::IDENTITY;
+    };
+    let shown = |name: &str| {
+        if name.is_empty() {
+            "?".to_owned()
+        } else {
+            name.to_owned()
+        }
+    };
+    if frames.len() > 1 {
+        let names: Vec<String> = frames
+            .iter()
+            .map(|f| match f {
+                Ok(b) => shown(&b.robot),
+                Err((robot, _)) => shown(robot),
+            })
+            .collect();
+        notes.push(fill(
+            tw(W::BaseSeveralRobots),
+            &[&frames.len().to_string(), &names.join(", ")],
+        ));
+    }
+    let frame = match first {
+        Ok(frame) => frame,
+        Err((robot, e)) => {
+            notes.push(fill(tw(W::BaseUnusable), &[&shown(robot), &e.to_string()]));
+            return Pose::IDENTITY;
+        }
+    };
+    let base = if frame.written {
+        let [w, x, y, z] = frame.quat_wxyz;
+        let pose = Pose {
+            translation: DVec3::from_array(frame.pos_m) * 1000.0,
+            rotation: DQuat::from_xyzw(x, y, z, w),
+        };
+        let mm = |v: f64| format!("{v:.1}");
+        let (x_mm, y_mm, z_mm) = (
+            mm(pose.translation.x),
+            mm(pose.translation.y),
+            mm(pose.translation.z),
+        );
+        let note = match base_turn(pose.rotation) {
+            Some((angle_deg, axis)) => fill(
+                tw(W::BaseFromMoc),
+                &[
+                    &shown(&frame.robot),
+                    &x_mm,
+                    &y_mm,
+                    &z_mm,
+                    &format!("{angle_deg:.2}"),
+                    &format!("{:.3}, {:.3}, {:.3}", axis.x, axis.y, axis.z),
+                ],
+            ),
+            None => fill(
+                tw(W::BaseFromMocNoTurn),
+                &[&shown(&frame.robot), &x_mm, &y_mm, &z_mm],
+            ),
+        };
+        notes.push(note);
+        pose
+    } else {
+        notes.push(fill(tw(W::BaseDefault), &[&shown(&frame.robot)]));
+        Pose::IDENTITY
+    };
+    if let Some(unit) = &frame.moved_by {
+        notes.push(fill(tw(W::BaseMovedBy), &[unit]));
+    }
+    if !frame.unread.is_empty() {
+        notes.push(fill(tw(W::BaseUnread), &[&frame.unread.join(", ")]));
+    }
+    base
+}
+
+/// The base's turn for the note: (angle in degrees, unit axis), or `None`
+/// when the note would show 0.00 degrees (below 0.005 degrees, the note's
+/// display precision; an OpenStation choice). The angle is
+/// `2 atan2(|xyz|, |w|)`, which stays exact for small turns on every system.
+fn base_turn(rotation: DQuat) -> Option<(f64, DVec3)> {
+    let v = DVec3::new(rotation.x, rotation.y, rotation.z);
+    let len = v.length();
+    let angle_deg = (2.0 * len.atan2(rotation.w.abs())).to_degrees();
+    if angle_deg.is_nan() || angle_deg < 0.005 {
+        return None;
+    }
+    let axis = if rotation.w < 0.0 { -v / len } else { v / len };
+    Some((angle_deg, axis))
+}
+
 /// Build RAPID module texts (file name, text) the way a backup's task is
 /// built — link, parse, check and lower for the RobotWare, then outline and
 /// place everything in world coordinates — without a backup: the station's
@@ -1598,12 +1707,20 @@ pub fn build_texts(
             text: text.clone(),
         })
         .collect();
-    build(&modules, target, robot)
+    // The base only places MoveAbsJ end poses, which Code to Station leaves
+    // in the code (`codesync`): those stay in the robot's base frame here.
+    build(&modules, target, robot, Pose::IDENTITY)
 }
 
 /// Build the task: link, parse, check and lower for the target RobotWare,
-/// then outline and place everything in world coordinates.
-fn build(modules: &[CellModule], target: Option<&Target>, robot: &RobotModel) -> CellBuild {
+/// then outline and place everything in world coordinates (`base` is the
+/// robot base in world coordinates, for poses reached by axis angles).
+fn build(
+    modules: &[CellModule],
+    target: Option<&Target>,
+    robot: &RobotModel,
+    base: Pose,
+) -> CellBuild {
     let inputs: Vec<TaskModule<'_>> = modules
         .iter()
         .map(|m| TaskModule {
@@ -1681,7 +1798,7 @@ fn build(modules: &[CellModule], target: Option<&Target>, robot: &RobotModel) ->
     };
     if let Some(ir) = module {
         out.outline = inspect::outline(&ir, robot);
-        place(&mut out, &ir, modules, &lines, robot);
+        place(&mut out, &ir, modules, &lines, robot, base);
         out.module = Some(ir);
     }
     out
@@ -1780,6 +1897,7 @@ fn place(
     modules: &[CellModule],
     lines: &[LineIndex],
     robot: &RobotModel,
+    base: Pose,
 ) {
     let image = &out.image;
     let editable = |data: usize, paths: &[&[usize]]| -> bool {
@@ -1881,6 +1999,7 @@ fn place(
         tool_of_data: &tool_of_data,
         target_of_data: &target_of_data,
         robot,
+        base,
         image,
         lines,
     };
@@ -1964,6 +2083,8 @@ struct Placing<'a> {
     tool_of_data: &'a HashMap<usize, usize>,
     target_of_data: &'a HashMap<usize, usize>,
     robot: &'a RobotModel,
+    /// The robot base in world coordinates.
+    base: Pose,
     image: &'a TaskImage,
     lines: &'a [LineIndex],
 }
@@ -2049,11 +2170,15 @@ fn motion(
         _ => None,
     };
     let to = match m.kind {
-        // Joint targets: forward kinematics, then the tool. The base frame
-        // is the world frame (assumption A32).
+        // Joint targets: forward kinematics gives the flange in the robot's
+        // base frame; the base puts it in the world, then the tool.
         MotionKind::JointAbsolute => joints.and_then(|j| {
             let tool = tool.as_ref()?;
-            Some(fk::flange_pose(ctx.robot, &j).compose(tool.tframe))
+            Some(
+                ctx.base
+                    .compose(fk::flange_pose(ctx.robot, &j))
+                    .compose(tool.tframe),
+            )
         }),
         _ => cartesian(&m.target),
     };
@@ -3756,9 +3881,13 @@ impl ImportedCell {
             let linear = matches!(m.kind, MotionKind::Linear | MotionKind::Circular);
             if linear && let Some((p, from_name)) = posture.as_ref() {
                 plan.followed += 1;
-                // Where this tool's TCP is now (the previous move may have
-                // used another tool).
-                let from = fk::flange_pose(&self.robot, p).compose(tool.tframe);
+                // Where this tool's TCP is now, in world coordinates as
+                // `follow_path` takes it (the previous move may have used
+                // another tool).
+                let from = self
+                    .base
+                    .compose(fk::flange_pose(&self.robot, p))
+                    .compose(tool.tframe);
                 match self.follow_path(tool, &label, from, m.via_pose, to, p) {
                     Ok(Some(j)) => {
                         if let Some(t) = m.target {
@@ -5643,5 +5772,465 @@ mod tests {
         assert_eq!(changed_lines("a\nb", "a\nb\nc"), None);
         assert!(is_identifier("v100") && is_identifier("z_1"));
         assert!(!is_identifier("1v") && !is_identifier("v 1") && !is_identifier(""));
+    }
+
+    // -- The robot base from MOC.cfg --------------------------------------
+
+    /// A synthetic MOC.cfg in the layout of ABB's `moc.cfg` example (type
+    /// line, indented `-attr value` pairs, `\` continuations), one `ROBOT`
+    /// instance with `attrs` after its name. Robot name, robot type and
+    /// numbers are invented.
+    fn moc_text(attrs: &str) -> String {
+        let mut text = String::from(
+            "MOC:CFG_1.0:6:0::\n#\nROBOT:\n\n      -name \"ROB_1\" -use_robot_type \"ROB1_X\"",
+        );
+        if !attrs.is_empty() {
+            text.push_str("\\\n      ");
+            text.push_str(attrs);
+        }
+        text.push('\n');
+        text
+    }
+
+    /// 1.5 m, -0.25 m, 0.1 m and 90 degrees about Z (u1, u2 not written,
+    /// read as 0: A-moc).
+    const MOVED_BASE: &str = "-base_frame_pos_x 1.5 -base_frame_pos_y -0.25 \
+         -base_frame_pos_z 0.1\\\n      -base_frame_orient_u0 0.7071068 -base_frame_orient_u3 0.7071068";
+
+    fn moved_base() -> Pose {
+        Pose {
+            translation: DVec3::new(1500.0, -250.0, 100.0),
+            rotation: DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2),
+        }
+    }
+
+    /// The same position, turned 180 degrees about Z: only u3 written, u0
+    /// at its default 0. Every number of this turn is exact in floating
+    /// point, so a cell moved by it computes bit for bit what the plain one
+    /// does in the robot's base frame.
+    const HALF_TURN_BASE: &str = "-base_frame_pos_x 1.5 -base_frame_pos_y -0.25 \
+         -base_frame_pos_z 0.1 -base_frame_orient_u3 1";
+
+    fn half_turn_base() -> Pose {
+        Pose {
+            translation: DVec3::new(1500.0, -250.0, 100.0),
+            rotation: DQuat::from_xyzw(0.0, 0.0, 1.0, 0.0),
+        }
+    }
+
+    /// Rewrites (file, from, to) that move the sample's work object user
+    /// frame and `pHome` (its one target programmed without a work object)
+    /// by [`moved_base`], so everything stands where it stood relative to
+    /// the robot.
+    const TWIN_QUARTER: [(&str, &str, &str); 2] = [
+        // (1300, -250, 500) turned 90 degrees about Z is (250, 1300, 500);
+        // plus the base's (1500, -250, 100).
+        (
+            "RAPID/TASK1/PROGMOD/MainModule.mod",
+            "[[1300,-250,500],[1,0,0,0]]",
+            "[[1750,1050,600],[0.7071067811865476,0,0,0.7071067811865476]]",
+        ),
+        // (1100, 0, 1300) the same way; the orientation [0,0,1,0] turned by
+        // the base is [0,-s,s,0].
+        (
+            "RAPID/TASK1/SYSMOD/Service.sys",
+            "[[1100,0,1300],[0,0,1,0]",
+            "[[1500,850,1400],[0,-0.7071067811865476,0.7071067811865476,0]",
+        ),
+    ];
+
+    /// The same for [`half_turn_base`]: (x, y, z) becomes (1500 - x,
+    /// -250 - y, z + 100); [1,0,0,0] becomes [0,0,0,1] and [0,0,1,0]
+    /// becomes [0,-1,0,0].
+    const TWIN_HALF: [(&str, &str, &str); 2] = [
+        (
+            "RAPID/TASK1/PROGMOD/MainModule.mod",
+            "[[1300,-250,500],[1,0,0,0]]",
+            "[[200,0,600],[0,0,0,1]]",
+        ),
+        (
+            "RAPID/TASK1/SYSMOD/Service.sys",
+            "[[1100,0,1300],[0,0,1,0]",
+            "[[400,-250,1400],[0,-1,0,0]",
+        ),
+    ];
+
+    /// The angle of the rotation from `a` to `b` (rad), through atan2 of
+    /// the relative rotation: exact near zero on every platform.
+    fn turn_between(a: DQuat, b: DQuat) -> f64 {
+        let r = a.inverse() * b;
+        2.0 * r.xyz().length().atan2(r.w.abs())
+    }
+
+    fn assert_pose_near(a: Pose, b: Pose, mm: f64, rad: f64) {
+        let d = (a.translation - b.translation).length();
+        let t = turn_between(a.rotation, b.rotation);
+        assert!(d < mm && t < rad, "{a:?} vs {b:?}: {d} mm, {t} rad");
+    }
+
+    /// The sample backup with `moc` as its MOC.cfg (`None` keeps the
+    /// sample's, which defines no robot) and the rewrites of `twin`
+    /// ([`TWIN_QUARTER`], [`TWIN_HALF`] or none). With `park`, a routine
+    /// `Park` with a `MoveAbsJ` is added.
+    fn sample_on_base(
+        tag: &str,
+        moc: Option<&str>,
+        twin: &[(&str, &str, &str)],
+        park: bool,
+    ) -> ImportedCell {
+        let root = scratch(tag);
+        let backup = root.join("SampleCell");
+        write_sample_backup(&backup).unwrap();
+        let rewrite = |file: &str, from: &str, to: &str| {
+            let path = backup.join(file);
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{file} must hold {from}");
+            fs::write(&path, text.replacen(from, to, 1)).unwrap();
+        };
+        if let Some(moc) = moc {
+            fs::write(backup.join(MOC_CFG), moc.replace('\n', "\r\n")).unwrap();
+        }
+        for (file, from, to) in twin {
+            rewrite(file, from, to);
+        }
+        if park {
+            rewrite(
+                "RAPID/TASK1/SYSMOD/Service.sys",
+                "    PROC GoHome()",
+                "    CONST jointtarget jPark:=[[10,-20,30,40,50,60],\
+                 [9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];\r\n    PROC GoHome()",
+            );
+            rewrite(
+                "RAPID/TASK1/SYSMOD/Service.sys",
+                "ENDMODULE",
+                "    PROC Park()\r\n        MoveAbsJ jPark,v1000,fine,tTorch;\r\n    \
+                 ENDPROC\r\nENDMODULE",
+            );
+        }
+        let cell = ImportedCell::open(&backup).unwrap();
+        assert!(cell.build.is_clean(), "{:#?}", cell.build.diagnostics);
+        cell
+    }
+
+    fn base_notes(cell: &ImportedCell) -> Vec<&str> {
+        cell.notes
+            .iter()
+            .map(String::as_str)
+            .filter(|n| n.contains("MOC.cfg"))
+            .collect()
+    }
+
+    #[test]
+    fn moved_base_places_robot_and_targets_reach_same() {
+        let moc = moc_text(MOVED_BASE);
+        let mut plain = sample_on_base("base-plain", None, &[], false);
+        let mut twin = sample_on_base("base-twin", Some(&moc), &TWIN_QUARTER, false);
+        assert_eq!(plain.base, Pose::IDENTITY);
+        assert_pose_near(twin.base, moved_base(), 1e-9, 1e-9);
+        let notes = base_notes(&twin);
+        assert_eq!(notes.len(), 1, "{:?}", twin.notes);
+        assert!(notes[0].contains("placed from MOC.cfg"), "{notes:?}");
+        assert!(
+            notes[0].contains("X 1500.0 Y -250.0 Z 100.0 mm, turned 90.00 degrees"),
+            "{notes:?}"
+        );
+
+        // The work object moved with the base: its targets did too, and the
+        // robot reaches every one of them the same way.
+        let pe = plain.build.target_by_name("pEdge").unwrap();
+        assert_pose_near(
+            twin.build.targets[pe].world.unwrap(),
+            moved_base().compose(plain.build.targets[pe].world.unwrap()),
+            1e-9,
+            1e-9,
+        );
+        assert_eq!(plain.preflight().unwrap(), twin.preflight().unwrap());
+
+        // The same run, to the same axes.
+        let a = plain.simulate(&RunSettings::default()).unwrap();
+        let b = twin.simulate(&RunSettings::default()).unwrap();
+        assert!(a.error.is_none(), "{:?}", a.error);
+        assert_eq!(a.log, b.log);
+        for (x, y) in a.final_joints.iter().zip(b.final_joints) {
+            assert!(
+                (x - y).abs() < 1e-9,
+                "{:?} vs {:?}",
+                a.final_joints,
+                b.final_joints
+            );
+        }
+
+        // The world TCP trace is the plain one carried by the base. Turned
+        // a quarter, the targets differ from the plain ones by rounding
+        // (about 1e-13 mm), and the virtual controller amplifies that on
+        // the MoveL after the first MoveJ of Seam_1 (about 4e-4 mm and 4 us
+        // here): so this is checked on the half turn, whose arithmetic is
+        // exact.
+        let mut half = sample_on_base(
+            "base-half",
+            Some(&moc_text(HALF_TURN_BASE)),
+            &TWIN_HALF,
+            false,
+        );
+        assert_eq!(half.base, half_turn_base());
+        assert_eq!(plain.preflight().unwrap(), half.preflight().unwrap());
+        let h = half.simulate(&RunSettings::default()).unwrap();
+        assert_eq!(a.log, h.log);
+        for (x, y) in a.final_joints.iter().zip(h.final_joints) {
+            assert!(
+                (x - y).abs() < 1e-9,
+                "{:?} vs {:?}",
+                a.final_joints,
+                h.final_joints
+            );
+        }
+        let (pa, ph) = (
+            plain.insights.as_ref().unwrap(),
+            half.insights.as_ref().unwrap(),
+        );
+        assert_eq!(pa.tcp_world.len(), ph.tcp_world.len());
+        assert!(pa.tcp_world.len() > 100);
+        for ((ta, p), (th, q)) in pa.tcp_world.iter().zip(&ph.tcp_world) {
+            assert!((ta - th).abs() < 1e-9, "{ta} vs {th}");
+            let moved = half_turn_base().transform_point(*p);
+            assert!((moved - *q).length() < 1e-6, "{moved:?} vs {q:?} at {ta} s");
+        }
+
+        // The base moved but not the work objects: the program no longer
+        // stands where it did relative to the robot, and the note says why.
+        let mut only = sample_on_base("base-only", Some(&moc), &[], false);
+        assert!(base_notes(&only)[0].contains("placed from MOC.cfg"));
+        let reach_differs = only.preflight().unwrap() != plain.preflight().unwrap();
+        let c = only.simulate(&RunSettings::default());
+        let log_differs = c.map_or(true, |c| c.log != a.log);
+        assert!(reach_differs || log_differs);
+    }
+
+    #[test]
+    fn base_turn_for_the_note() {
+        assert_eq!(base_turn(DQuat::IDENTITY), None);
+        // Below the note's 0.01-degree display step: no turn is shown.
+        assert_eq!(
+            base_turn(DQuat::from_rotation_x(0.004f64.to_radians())),
+            None
+        );
+        let (deg, axis) = base_turn(half_turn_base().rotation).unwrap();
+        assert!((deg - 180.0).abs() < 1e-9, "{deg}");
+        assert!((axis - DVec3::Z).length() < 1e-12, "{axis:?}");
+        // The same turn written with w < 0 shows the same axis and angle.
+        let (deg, axis) = base_turn(-moved_base().rotation).unwrap();
+        assert!((deg - 90.0).abs() < 1e-9, "{deg}");
+        assert!((axis - DVec3::Z).length() < 1e-12, "{axis:?}");
+    }
+
+    #[test]
+    fn absent_base_note_says_default() {
+        // The sample's own MOC.cfg defines no robot.
+        let cell = sample_on_base("base-none", None, &[], false);
+        assert_eq!(cell.base, Pose::IDENTITY);
+        assert_eq!(
+            base_notes(&cell),
+            [crate::i18n::tw(crate::i18n::WorkText::BaseNoRobot)]
+        );
+
+        // A robot with no base-frame attribute: every value is the default.
+        let cell = sample_on_base("base-default", Some(&moc_text("")), &[], false);
+        assert_eq!(cell.base, Pose::IDENTITY);
+        let notes = base_notes(&cell);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("sets no base frame for robot ROB_1"),
+            "{notes:?}"
+        );
+        assert!(notes[0].contains("default"), "{notes:?}");
+
+        // Values that cannot be used: the world origin, the attribute named.
+        let bad = moc_text("-base_frame_orient_u0 1 -base_frame_orient_u3 1");
+        let cell = sample_on_base("base-bad", Some(&bad), &[], false);
+        assert_eq!(cell.base, Pose::IDENTITY);
+        let notes = base_notes(&cell);
+        assert!(notes[0].contains("cannot be used"), "{notes:?}");
+        assert!(notes[0].contains("base_frame_orient_u0"), "{notes:?}");
+
+        // Several robots: the first, named; a moving unit and an unread
+        // setting are said.
+        let several = format!(
+            "{}\n      -name \"ROB_2\" -use_robot_type \"ROB2_X\"\n",
+            moc_text(
+                "-base_frame_pos_x 0.5 -base_frame_moved_by \"TRACK_1\" \
+                 -base_frame_coordinated \"X\""
+            )
+        );
+        let cell = sample_on_base("base-several", Some(&several), &[], false);
+        assert_pose_near(
+            cell.base,
+            Pose::from_translation(DVec3::new(500.0, 0.0, 0.0)),
+            1e-9,
+            1e-12,
+        );
+        let notes = base_notes(&cell).join("\n");
+        assert!(notes.contains("2 robots (ROB_1, ROB_2)"), "{notes}");
+        assert!(notes.contains("moved by TRACK_1"), "{notes}");
+        assert!(notes.contains("(base_frame_coordinated)"), "{notes}");
+        // Only a position: the note does not speak of a turn.
+        assert!(
+            notes.contains("(robot ROB_1): X 500.0 Y 0.0 Z 0.0 mm, not turned"),
+            "{notes}"
+        );
+        assert!(!notes.contains("degrees about"), "{notes}");
+
+        // No MOC.cfg at all.
+        let root = scratch("base-no-moc");
+        let backup = root.join("SampleCell");
+        write_sample_backup(&backup).unwrap();
+        fs::remove_file(backup.join(MOC_CFG)).unwrap();
+        let cell = ImportedCell::open(&backup).unwrap();
+        assert_eq!(cell.base, Pose::IDENTITY);
+        assert!(
+            cell.notes
+                .iter()
+                .any(|n| n == crate::i18n::tw(crate::i18n::WorkText::BaseNoMoc)),
+            "{:?}",
+            cell.notes
+        );
+    }
+
+    #[test]
+    fn moveabsj_end_pose_drawn_in_world() {
+        let moc = moc_text(MOVED_BASE);
+        let plain = sample_on_base("absj-plain", None, &[], true);
+        let moved = sample_on_base("absj-moved", Some(&moc), &[], true);
+        let park = |cell: &ImportedCell| {
+            cell.build
+                .moves
+                .iter()
+                .find(|m| m.kind == MotionKind::JointAbsolute)
+                .cloned()
+                .unwrap()
+        };
+        let (a, b) = (park(&plain), park(&moved));
+        let joints = a.joints.unwrap();
+        assert_eq!(Some(joints), b.joints, "the axes do not depend on the base");
+        // Plain: the flange by forward kinematics, then the torch.
+        let tool = plain
+            .build
+            .tools
+            .iter()
+            .find(|t| t.name == "tTorch")
+            .unwrap();
+        let fk_tcp = fk::flange_pose(plain.robot(), &joints).compose(tool.tframe);
+        assert_pose_near(a.to.unwrap(), fk_tcp, 1e-9, 1e-12);
+        // Moved: the same pose carried by the base, in world coordinates.
+        assert_pose_near(
+            b.to.unwrap(),
+            moved_base().compose(a.to.unwrap()),
+            1e-9,
+            1e-9,
+        );
+        let end = |m: &CellMove| *m.points.last().unwrap();
+        assert!((end(&b) - b.to.unwrap().translation).length() < 1e-9);
+        assert!((end(&b) - end(&a)).length() > 100.0);
+    }
+
+    #[test]
+    fn auto_configure_unchanged_by_matching_base() {
+        let moc = moc_text(MOVED_BASE);
+        let mut plain = sample_on_base("autoconf-plain", None, &[], false);
+        let mut twin = sample_on_base("autoconf-twin", Some(&moc), &TWIN_QUARTER, false);
+        // As in `auto_configure_goes_on_from_a_move_abs_j`: the approach
+        // becomes a MoveAbsJ to axes that stand at pStart in another
+        // configuration, so the MoveL after it is followed from forward
+        // kinematics of those axes.
+        let ps = plain.build.target_by_name("pStart").unwrap();
+        let found = plain.conf_options(ps, &[0.0; 6]).unwrap();
+        let o = *found.options.iter().find(|o| !o.programmed).unwrap();
+        let deg: Vec<String> = o
+            .joints
+            .iter()
+            .map(|j| format!("{:.9}", j.to_degrees()))
+            .collect();
+        let mut plans = Vec::new();
+        for cell in [&mut plain, &mut twin] {
+            let seams = cell
+                .modules
+                .iter()
+                .position(|m| m.path.ends_with("Seams.mod"))
+                .unwrap();
+            let text = &cell.modules[seams].text;
+            let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let text = text
+                .replacen(
+                    "    PROC Seam_1()",
+                    &format!(
+                        "    CONST jointtarget jStart:=[[{}],[9E+09,9E+09,9E+09,9E+09,9E+09,9E+09]];{nl}    \
+                         PROC Seam_1()",
+                        deg.join(",")
+                    ),
+                    1,
+                )
+                .replacen(
+                    "MoveJ Offs(pStart,0,0,80),v1000,z20,tTorch\\WObj:=wTable;",
+                    "MoveAbsJ jStart,v1000,z20,tTorch;",
+                    1,
+                );
+            cell.set_module_text(seams, text).unwrap();
+            assert!(cell.build.is_clean());
+            let routine = cell
+                .build
+                .routines
+                .iter()
+                .position(|r| r.name == "Seam_1")
+                .unwrap();
+            plans.push(cell.auto_configure(routine, &[0.0; 6]).unwrap());
+        }
+        let (a, b) = (&plans[0], &plans[1]);
+        assert!(
+            a.skipped.is_empty() && b.skipped.is_empty(),
+            "{a:#?}\n{b:#?}"
+        );
+        assert_eq!(a.followed, 5);
+        assert_eq!(
+            (
+                a.followed,
+                a.to_targets,
+                a.as_programmed,
+                a.joint_moves,
+                a.joint_mismatch
+            ),
+            (
+                b.followed,
+                b.to_targets,
+                b.as_programmed,
+                b.joint_moves,
+                b.joint_mismatch
+            )
+        );
+        assert_eq!(a.rows.len(), b.rows.len());
+        assert!(a.rows.iter().any(|r| r.target == ps && r.from == "jStart"));
+        for (x, y) in a.rows.iter().zip(&b.rows) {
+            assert_eq!(
+                (
+                    x.target,
+                    x.mv,
+                    &x.from,
+                    x.arrives,
+                    x.change,
+                    x.suggested,
+                    x.blocked
+                ),
+                (
+                    y.target,
+                    y.mv,
+                    &y.from,
+                    y.arrives,
+                    y.change,
+                    y.suggested,
+                    y.blocked
+                )
+            );
+            for (p, q) in x.arrives_joints.iter().zip(y.arrives_joints) {
+                assert!((p - q).abs() < 1e-9, "{x:?} vs {y:?}");
+            }
+        }
     }
 }
