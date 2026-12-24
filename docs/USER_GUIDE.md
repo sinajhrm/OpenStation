@@ -639,6 +639,14 @@ An AI application is asked before `perf.model` runs (it writes a file), and
 `perf.orbit` is never counted as reading. The launcher's `perf` command runs
 the whole check on the optimized program (see "Setting up and running").
 
+**The network and the local API:**
+
+| Command | What it does |
+|---|---|
+| `ai.enable on=` | "Use the assistant": `true` (the default) lets it reach its providers, `false` stops it. Works without a window too; kept in the settings. Not offered to AI applications. |
+| `api.serve on= port=` | The local API (Preferences ▸ Automation): `on=true` (the default) serves, `on=false` stops, `port=` (1024 to 65535) moves it and keeps it on or off. The window's preference: refused without a window; not offered to AI applications. |
+| `net.report` | Every connection, listener and program start of this session, allowed or refused, and the switches in effect. AI applications may run it. |
+
 Wherever a command takes `objects=`, an entry can be a name (`*` for any
 run of characters, capitals ignored), `@sel`, `@all`, or `id:<n>`:
 exactly the object with that id. Names need not be unique (a file
@@ -651,8 +659,9 @@ Without a window: `openstation-app --script file.oscmd` runs a file,
 `openstation-app --exec "station.new; target.create name=a at=1500,0,800;
 list what=targets"` runs commands given on the line. Each prints what it
 did; the exit code is 0 when all ran, 1 at the first that failed (the
-line is named). Rust programs use `openstation_app::api::run` the same
-way.
+line is named). Secret arguments (`key=`, `token=`, `password=` and the
+like) print as `••••`. Rust programs use `openstation_app::api::run` the
+same way.
 
 ### Other programs: the OpenStation API on this computer
 
@@ -664,7 +673,8 @@ It is **off** until you tick it. It listens only on this computer
 (127.0.0.1, port 47815 unless you change it) and only to a program that
 first sends the key OpenStation writes to `api.txt` beside its settings
 (`%APPDATA%\OpenStation` on Windows) — another user, or a web page in a
-browser, cannot use it. **Copy a Python example** puts a ready program on
+browser, cannot use it. The switch and the port run `api.serve`, shown in
+the Command line. **Copy a Python example** puts a ready program on
 the clipboard; `scripts/openstation_client.py` is a complete client:
 
     python scripts/openstation_client.py "list what=paths" "plate.program part=Plate x=robot"
@@ -689,6 +699,28 @@ station, makes the change the way your mode allows, and says what it did.
 It works with the AI provider you choose: Anthropic (Claude), OpenAI,
 Google Gemini, a model on this computer (Ollama, LM Studio), OpenRouter,
 or any OpenAI-compatible server.
+
+**Use the assistant.** The assistant reaches its AI providers over the
+network only while "Use the assistant" is on (Preferences ▸ AI providers,
+the first row; or the Assistant panel's **Turn the assistant on**; or
+`ai.enable on=true`). It is off for a new installation; if you set up a
+provider before this switch existed, it starts on. While it is off you can
+still set up providers, keys, budgets and prices in Preferences, and list,
+export or delete your chats and see your spending from the Command line
+(`ai.chat.list`, `ai.chat.export`, `ai.chat.delete`, `ai.usage`); the
+Assistant panel shows only its off state and the button to turn it on, so
+a chat opens there once the assistant is on. Nothing is sent: asking,
+testing a provider, compacting and going on past a budget answer "The
+assistant is off (Preferences, AI, Use the assistant)." With the
+assistant, the local API and MCP all off, OpenStation opens no network
+connection. This works the same with a station and with a backup open.
+
+**Network activity this session** (Preferences ▸ AI providers, at the
+end) lists every connection, listener and program start OpenStation tried
+since it started, newest first: allowed or refused, why (`ai-provider`,
+`sign-in`, `token-helper`, `local-api`, `mcp-http`, `mcp-bridge`,
+`controller`, `spawn` …), where, and when (UTC). `net.report` prints the
+same list with the switches in effect.
 
 **1. Set up a provider.** Edit ▸ Preferences ▸ **AI providers**:
 1. Under *Add a provider*, pick one and click **Add**.
@@ -897,9 +929,21 @@ with ×. A model on another provider receives the chat's history.
 | `ai.stop` | Stops the assistant. |
 | `ai.budget [provider=<id>] [clear=true] [chat_usd=…] [day_usd=…] [month_usd=…] [chat_tokens=…] [day_tokens=…] [month_tokens=…] [compact_at=…]` | Spending limits per chat, day and month, in US dollars and tokens (0 removes one). Without `provider=` they are the limits for all providers together; with it, that provider's own limits, which count only its spending. `clear=true` removes every limit of that scope first. Warns at 80 %, asks before going on at 100 %. `compact_at` (a percentage or 0 to 1) is when a chat is summarized; it is the same for every provider. |
 | `ai.usage [days=<n>] [provider=<id>] [path=<file.csv>]` | Tokens and money spent today and this month; one row per day for the last `days` days (7 when not given, at most 400; days with no spending are left out); each provider's rate limits as its last answer reported them, with the time they were reported; the budget state of the total and, below it, of each provider with limits of its own. `provider=` narrows the totals, the days and the limits to one provider. `path=` writes every turn as CSV. |
+| `ai.enable on=` | Turns "Use the assistant" on or off; described under "The network and the local API" in the Command line's tables. |
+
+**Keys stay hidden.** A key you type never shows again: the Command line,
+its history, script output (`--script`, `--exec`) and the `--serve` log
+show it as `••••`. OpenStation also remembers, for the time it runs, every
+key and token it uses (keys you keep or set, keys from environment
+variables, token commands, cloud and sign-in tokens, the local API's key),
+and replaces each with `••••` wherever it would appear: in the assistant's
+answers and its errors, in saved and exported chats, in the spending
+ledger and in everything the program prints. This works with a station and
+with a backup open alike.
 
 Without a window, `ai.ask` runs the whole exchange and prints it. There,
 Ask works as Plan, because nobody is there to approve.
+
 ### AI applications: Claude Code, Claude Desktop, VS Code, Codex, Cursor (MCP)
 
 AI applications that speak MCP (the Model Context Protocol) can work in
@@ -1862,6 +1906,38 @@ robot, as for every configuration OpenStation writes.
   not shown. A wait whose signal the simulated cell answers automatically
   (a backup's response time, 0.5 s unless changed) times out first when
   its `\MaxTime` is shorter than the response time.
+- **Interrupts and TRAP routines.** A simulated program can connect
+  interrupts with `CONNECT ... WITH <trap>`, order them with `ISignalDI` /
+  `ISignalDO` (on the change of a digital signal to `low`, `high`, or both
+  with `edge`; `\Single` for once only) or `ITimer` (after a time, once
+  with `\Single`, otherwise again and again; at least 0.01 s once and
+  0.1 s repeated), and erase them with `IDelete`. The TRAP routine runs at
+  the moment the interrupt comes, also while the program waits or the
+  robot moves; the program then goes on where it was, and a wait keeps its
+  own end. `INTNO` holds the number of the interrupt the TRAP answers.
+  Interrupts that come while a TRAP runs wait (up to 30) and are answered
+  in turn. An error in a TRAP that its own error handler does not recover,
+  and any `RAISE` in a TRAP, stop the run. A TRAP may move the robot only
+  when the robot stands still. The log shows each TRAP's start and return;
+  interrupt numbers are 1, 2, 3, ... in the order of the `CONNECT`s of a
+  run.
+- **Sleeping and disabled interrupts.** `ISleep <interrupt>` puts one
+  interrupt to sleep: what it generates while it sleeps is thrown away,
+  and the log says so ("interrupt 1 ignored: ISleep"). `IWatch
+  <interrupt>` wakes it; what came while it slept stays thrown away. An
+  interrupt ordered with `\SingleSafe` cannot be put to sleep (error
+  `ERR_INOISSAFE`), and putting to sleep or waking an interrupt that is
+  not connected and ordered gives `ERR_UNKINO`; both can be handled in an
+  error handler. `IDisable` keeps every interrupt that comes waiting in
+  the queue ("interrupt 1 queued"); `IEnable` lets their TRAP routines run
+  in the order the interrupts came, before the next statement. `IEnable`
+  does not wake an interrupt put to sleep with `ISleep`. Interrupts are on
+  when a run starts. The queue holds 30 interrupts; one more stops the
+  run. Interrupts still waiting when the program ends are dropped, with a
+  note in the log. Not supported yet (the run stops with a message that
+  says so): `ISignalAI`, `ISignalAO`, `ISignalGI`, `ISignalGO`, `IError`,
+  `IPers`, `IVarValue`, a signal passed to a routine as a parameter, and
+  error recovery with long jump (`LONG_JMP_ALL_ERR`).
 - **The RAPID tab** (Properties panel, "Program", **RAPID** tab): the
   module text itself, prefilled from your rows. Edit it freely —
   including instructions the rows cannot express yet, like `Set` or
@@ -1903,8 +1979,9 @@ robot, as for every configuration OpenStation writes.
     and `.`, start with a letter, a digit or `_`, have at most 100
     characters and end in `.mod`, `.modx`, `.sys` or `.pgf` (in any case);
     another name is refused at export, by name;
-  - `station.ostation` (with a backup open it links the backup's folder, as
-    Save station does);
+  - `station.osbackup`, a station backup of the station (with a backup
+    open, the controller backup is inside it); `backup.restore` restores
+    it;
   - `MANIFEST.sha256` and `PACKAGE.txt`: every file but the label is hashed,
     so any later change is detected and named.
 
@@ -1925,6 +2002,59 @@ robot, as for every configuration OpenStation writes.
   which. A folder named `.<name>.osrestore-...` or `.<name>.osold-...` that
   is left beside it after a crash is never deleted by OpenStation; you can
   delete it when you no longer need it.
+- **Station backups: what is in one, and what is not** (`backup.create`,
+  `backup.verify`, `backup.restore`; the Command line, Ctrl+`, scripts
+  and AI clients run them; the File menu entries come later).
+  - `backup.create path=<file>.osbackup` writes one file with everything
+    the open station needs to reopen and run the same way. It works for a
+    station, a station that links a controller backup, and a controller
+    backup opened on its own. `controller=false` leaves the linked
+    controller backup's files out (they hold the controller's identity and
+    licence files); the restored station then still links the backup where
+    it was on this computer.
+  - `backup.verify path=<file>` checks every byte without writing anything
+    and lists what the backup says of itself (format, program that made it,
+    station file, RobotWare, how many files). A damaged or changed backup is
+    refused with the byte or the file at fault, for example
+    `"station/station.json" in the station backup was modified or corrupted
+    (...)` or `the station backup is damaged at byte 2048: entry 3's header
+    does not match (...)`.
+  - `backup.restore path=<file> to=<folder>` checks the backup the same
+    way, then writes the station file and the controller backup (in
+    `controller/`) into the folder in one step: the folder appears complete
+    or not at all. The folder must be new or empty; `replace=true` replaces
+    a folder only when OpenStation restored it before (it holds the file
+    `.openstation-restore`), and keeps the old folder until the new one is
+    in place. Any other folder with content is refused and left as it was.
+    With `open=true` (the default) the restored station opens, and the
+    robot is put at the backed-up start joints; the backed-up run's entry,
+    speed override and warm start are listed, and a run started with them
+    starts as the backed-up run did. If the restored station cannot be
+    opened, the message names the restored folder and the reason (the
+    folder stays; `replace=true` restores into it again). Differences
+    between the RAPID copy in the backup and the code the restored station
+    gives are listed.
+  - The three commands ask first in every AI mode and take one file or
+    folder each. They wait for their answer, as `open` does: with 100 MB
+    of controller files, creating took about 0.8 s and restoring with
+    opening about 1.6 s in the program the launcher starts.
+  - **In a station backup:** the station (parts as triangles with their
+    exact edges and circles, objects, targets, paths, program, robot and
+    tool, RobotWare target, work frame, kept measurements, and any other
+    part of the station file); the RAPID code (the station's module, or
+    every module of an opened backup's motion task with its current text);
+    the linked controller backup's files exactly as they were when it was
+    opened, plus your unsaved module edits; the run settings (entry
+    routine, start joints, speed override, warm start, and an opened
+    backup's input response time); a SHA-256 manifest over every file.
+  - **Not in it:** your OpenStation preferences (theme, keys, layout); AI
+    provider settings and keys (never); the local API key (`api.txt`);
+    recent files; autosave; process templates (`processes.json`); the
+    original STEP/SAT files (the geometry is kept, not the CAD file);
+    simulation results (they are computed again).
+  - **Honesty boundary:** a station backup is not a RobotWare backup and
+    cannot be restored on a controller; a controller backup written by
+    OpenStation is still unverified on a controller (A29).
 - **Controller backups** (IRC5, RobotWare 6) — see the next section.
 - **The RAPID toolchain** (M1): lexer, parser, semantic checker, formatter
   and IR lowering, with checks against a chosen target RobotWare
