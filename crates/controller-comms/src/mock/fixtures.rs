@@ -126,8 +126,9 @@ pub(crate) const TASK: &str = r#"<li class="rap-task-li" title="{name}"><a href=
 
 /// Page `rapid_task_pcp_get_page`: the program pointer and the motion
 /// pointer, with the example's `modulemame`, and `begposition` where the
-/// motion pointer's end stands.
-pub(crate) const PCP: &str = r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>rapid</title><base href="{base}/rw/rapid/"/></head><body><div class="state"><a href="tasks/{task}/pcp" rel="self"></a> <a href="tasks/{task}/pcp?action=show" rel="action"></a><ul><li class="pcp-info" title="progpointer"><span class="beginposition">{begin}</span><span class="endposition">{end}</span><span class="modulemame">{module}</span><span class="routinename">{routine}</span><span class="changecount">-1</span><span class="executiontype">normal</span></li><li class="pcp-info" title="motionpointer"><span class="beginposition">{begin}</span><span class="begposition">{end}</span><span class="modulemame">{module}</span><span class="routinename">{routine}</span><span class="executiontype">-1</span></li></ul></div></body></html>"#;
+/// motion pointer's end stands. The `{m...}` values are the motion
+/// pointer's.
+pub(crate) const PCP: &str = r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>rapid</title><base href="{base}/rw/rapid/"/></head><body><div class="state"><a href="tasks/{task}/pcp" rel="self"></a> <a href="tasks/{task}/pcp?action=show" rel="action"></a><ul><li class="pcp-info" title="progpointer"><span class="beginposition">{begin}</span><span class="endposition">{end}</span><span class="modulemame">{module}</span><span class="routinename">{routine}</span><span class="changecount">-1</span><span class="executiontype">normal</span></li><li class="pcp-info" title="motionpointer"><span class="beginposition">{mbegin}</span><span class="begposition">{mend}</span><span class="modulemame">{mmodule}</span><span class="routinename">{mroutine}</span><span class="executiontype">-1</span></li></ul></div></body></html>"#;
 
 /// Page `rapid_modules_get_page`: the list; `{!items}` is one [`MODULE`]
 /// for each module of the task.

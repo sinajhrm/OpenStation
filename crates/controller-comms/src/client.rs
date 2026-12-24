@@ -1472,36 +1472,42 @@ fn read_signal_event(item: &Item) -> Result<EventKind, RwsError> {
 pub fn events_of(doc: &Doc) -> Result<Vec<EventKind>, RwsError> {
     let mut events = Vec::new();
     for item in &doc.items {
-        let event = match item.class.as_str() {
-            "rap-ctrlexecstate-ev" => Some(EventKind::Exec(ExecState::from_wire(&needed(
-                item,
-                "ctrlexecstate",
-                "an execution event",
-            )?))),
-            // The page's example says `rap-pp-ev`, its resource list
-            // `rap-pcp-ev`.
-            "rap-pp-ev" | "rap-pcp-ev" => read_pointer_event(item)?.map(EventKind::ProgramPointer),
-            "ios-signalstate-ev" => Some(read_signal_event(item)?),
-            "pnl-ctrlstate-ev" => Some(EventKind::Ctrl(CtrlState::from_wire(&needed(
-                item,
-                "ctrlstate",
-                "a controller state event",
-            )?))),
-            "pnl-opmode-ev" => Some(EventKind::OpMode(OpMode::from_wire(&needed(
-                item,
-                "opmode",
-                "an operating mode event",
-            )?))),
-            "pnl-speedratio-ev" => Some(EventKind::Speed(speed_ratio_of(&needed(
-                item,
-                "speedratio",
-                "a speed ratio event",
-            )?)?)),
-            _ => None,
-        };
-        events.extend(event);
+        events.extend(event_of(item)?);
     }
     Ok(events)
+}
+
+/// The event of one item of an event document ([`events_of`]); `None` for
+/// an item of a class OpenStation does not know, and for the empty program
+/// pointer event.
+pub(crate) fn event_of(item: &Item) -> Result<Option<EventKind>, RwsError> {
+    Ok(match item.class.as_str() {
+        "rap-ctrlexecstate-ev" => Some(EventKind::Exec(ExecState::from_wire(&needed(
+            item,
+            "ctrlexecstate",
+            "an execution event",
+        )?))),
+        // The page's example says `rap-pp-ev`, its resource list
+        // `rap-pcp-ev`.
+        "rap-pp-ev" | "rap-pcp-ev" => read_pointer_event(item)?.map(EventKind::ProgramPointer),
+        "ios-signalstate-ev" => Some(read_signal_event(item)?),
+        "pnl-ctrlstate-ev" => Some(EventKind::Ctrl(CtrlState::from_wire(&needed(
+            item,
+            "ctrlstate",
+            "a controller state event",
+        )?))),
+        "pnl-opmode-ev" => Some(EventKind::OpMode(OpMode::from_wire(&needed(
+            item,
+            "opmode",
+            "an operating mode event",
+        )?))),
+        "pnl-speedratio-ev" => Some(EventKind::Speed(speed_ratio_of(&needed(
+            item,
+            "speedratio",
+            "a speed ratio event",
+        )?)?)),
+        _ => None,
+    })
 }
 
 /// [`events_of`] for the bytes of an event message.

@@ -9,7 +9,9 @@
 //! version, an OpenStation choice), program pointer to a cursor, changing
 //! the operating mode (the controller's key switch; the manual documents
 //! no request for it), the variable watch, an execution log and virtual
-//! time.
+//! time. (Virtual time is switched on only against OpenStation's mock
+//! controller with a controller behind it, which sends it in an
+//! OpenStation-only span of its events: docs/plan/m6-rws.md, R20.)
 //!
 //! How each call maps (the pages are those of the Application manual -
 //! Robot Web Services, 3HAC050973-001 rev M, as listed in
@@ -625,7 +627,16 @@ impl RwsController {
 
     /// Takes one event of the link into the state; whether the state
     /// changed, and what to tell beside that.
+    ///
+    /// An event with a virtual time (only OpenStation's mock controller
+    /// with a controller behind it sends one, R20) moves
+    /// [`ControllerState::virtual_time_s`] to it. A change of that time
+    /// alone is not a change of the state: it is told with the next real
+    /// change, and a signal carries its own time.
     fn take(&mut self, kind: EventKind, vtime: Option<f64>) -> (bool, Option<ControllerEvent>) {
+        if vtime.is_some() {
+            self.state.virtual_time_s = vtime;
+        }
         let before = self.state.clone();
         let mut tell = None;
         match kind {
@@ -732,7 +743,10 @@ impl RobotController for RwsController {
             watch_locals: false,
             watch_subscribe: false,
             execution_log: false,
-            virtual_time: false,
+            // A real controller sends no time. OpenStation's mock with a
+            // controller behind it does (R20): from its first timed event
+            // on, the state has a virtual time.
+            virtual_time: self.state.virtual_time_s.is_some(),
             motors: true,
             set_operating_mode: false,
             set_signals: true,

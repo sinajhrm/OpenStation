@@ -12,6 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use controller_api::{
+    ControllerError, ControllerEvent, ControllerState, ExecState, ModuleSource, PointerPos,
+    ProgramSource, RobotController, RunMode, StartMode,
+};
+
+use super::backend::{self, Backend};
 use super::fixtures as fx;
 use super::{ElogRow, Exchange, Fault, MockOptions, RmmpScript, RmmpState};
 use crate::digest;
@@ -64,6 +70,11 @@ const SIGNALS_PAGE: usize = 200;
 
 /// Events kept for a subscription whose WebSocket is not reading.
 const MAX_QUEUE: usize = 4096;
+
+/// The same with a controller behind the mock, which may report a whole
+/// run in one go (the virtual controller at full pace): enough that no
+/// event of such a run is lost while the WebSocket catches up.
+const MAX_BACKEND_QUEUE: usize = 1 << 18;
 
 /// Requests kept for [`MockState::exchanges`].
 const MAX_LOG: usize = 20_000;
@@ -194,6 +205,37 @@ struct Pointer {
     at: usize,
 }
 
+/// Where a pointer stands, as the documents show it: the module, the
+/// routine, and the begin and end as line and column (from 1).
+struct Place {
+    module: String,
+    routine: String,
+    begin: (usize, usize),
+    end: (usize, usize),
+}
+
+impl Place {
+    fn of(pointer: &PointerPos) -> Self {
+        let wide = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        Self {
+            module: pointer.module.clone(),
+            routine: pointer.routine.clone(),
+            begin: (wide(pointer.begin.0), wide(pointer.begin.1)),
+            end: (wide(pointer.end.0), wide(pointer.end.1)),
+        }
+    }
+}
+
+/// What the controller behind the mock last reported, beside what is kept
+/// in the mock's own fields (the controller state, the speed ratio, the
+/// cycle, the axes).
+#[derive(Default)]
+struct Mirror {
+    running: bool,
+    program: Option<PointerPos>,
+    motion: Option<PointerPos>,
+}
+
 struct Run {
     started: Instant,
     /// Pointer steps made so far.
@@ -283,6 +325,14 @@ pub(crate) struct MockState {
     next_group: u32,
     joints: [f64; 6],
     base_frame: [f64; 7],
+    /// The controller behind the mock, when one stands there.
+    backend: Option<Backend>,
+    /// Where its signals are served (network, device).
+    signal_unit: (String, String),
+    /// What it last reported.
+    mirror: Mirror,
+    /// Its virtual time at the event being sent, for the `os-vtime` span.
+    vtime: Option<f64>,
 }
 
 fn field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -343,6 +393,195 @@ impl MockState {
             next_group: 1,
             joints: [0.0; 6],
             base_frame: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            backend: None,
+            signal_unit: options.signal_unit.clone(),
+            mirror: Mirror::default(),
+            vtime: None,
+        }
+    }
+
+    // ---- A controller behind the mock --------------------------------------------
+
+    /// Puts `controller` behind the mock: the motors as the options say,
+    /// its signals in place of the mock's own, its state in the mock's.
+    pub(crate) fn attach(&mut self, controller: Box<dyn RobotController + Send>, now: Instant) {
+        let mut held = Backend::new(controller, now);
+        let motors = match self.ctrlstate.as_str() {
+            "motoron" => Some(true),
+            "motoroff" => Some(false),
+            _ => None,
+        };
+        if let Some(on) = motors
+            && let Err(error) = held.controller.set_motors(on)
+        {
+            held.error = Some(error.to_string());
+        }
+        self.backend = Some(held);
+        self.signals.clear();
+        self.refresh_signals();
+        self.sync_backend();
+    }
+
+    pub(crate) fn backend_error(&self) -> Option<String> {
+        self.backend.as_ref().and_then(|held| held.error.clone())
+    }
+
+    /// Moves the controller behind the mock on by the wall time since the
+    /// last time, sends every event it reports, in order, and then takes
+    /// its `state()` in.
+    ///
+    /// The last step matters: a `State` event comes only when the
+    /// execution state, a pointer or the speed override changed (the
+    /// trait's documentation), so the robot's axes during a long move, or
+    /// motors the controller switched off by itself, would otherwise stay
+    /// as the last event left them. Taking the state in right after
+    /// `update()` was drained is consistent with the events just sent, and
+    /// sends an event for whatever else changed.
+    pub(crate) fn pump(&mut self, now: Instant) {
+        let Some(held) = &mut self.backend else {
+            return;
+        };
+        let elapsed = held.elapsed(now);
+        match held.controller.update(elapsed) {
+            Ok(events) => {
+                for event in events {
+                    self.take_backend_event(event);
+                }
+            }
+            Err(error) => held.error = Some(error.to_string()),
+        }
+        self.sync_backend();
+    }
+
+    fn take_backend_event(&mut self, event: ControllerEvent) {
+        match event {
+            ControllerEvent::State(state) => self.mirror_state(&state),
+            ControllerEvent::Signal {
+                name,
+                value,
+                virtual_time_s,
+            } => {
+                self.vtime = virtual_time_s;
+                let (network, unit) = &self.signal_unit;
+                let path = format!("{network}/{unit}/{name}");
+                let lvalue = backend::lvalue_text(value);
+                if !self.signals.iter().any(|s| s.path == path) {
+                    // A signal the list did not have yet: read the list
+                    // again, so that it can be subscribed to from now on.
+                    self.refresh_signals();
+                }
+                if let Some(signal) = self.signals.iter_mut().find(|s| s.path == path) {
+                    signal.lvalue = lvalue;
+                }
+                self.emit(&Resource::Signal(path));
+            }
+            // OpenStation mock choice: messages of the controller behind
+            // the mock have no documented place on the wire (the event log
+            // is the controller's own); they are not sent.
+            _ => {}
+        }
+    }
+
+    /// Takes a state the controller behind the mock reported into the
+    /// mock's state, and sends an event for each resource that changed:
+    /// the controller state, the speed ratio, the program pointer, then
+    /// the execution state.
+    fn mirror_state(&mut self, state: &ControllerState) {
+        self.vtime = state.virtual_time_s;
+        if (self.ctrlstate == "motoron") != state.motors_on {
+            self.ctrlstate = if state.motors_on {
+                "motoron"
+            } else {
+                "motoroff"
+            }
+            .to_string();
+            self.emit(&Resource::CtrlState);
+        }
+        let speed = state.speed_override_pct.min(100);
+        if self.speedratio != speed {
+            self.speedratio = speed;
+            self.emit(&Resource::SpeedRatio);
+        }
+        self.cycle = match state.run_mode {
+            RunMode::Once => "once",
+            RunMode::Forever => "forever",
+        }
+        .to_string();
+        if let Some(joints) = state.joints_deg {
+            self.joints = joints;
+        }
+        self.mirror.motion.clone_from(&state.motion_pointer);
+        if self.mirror.program != state.program_pointer {
+            self.mirror.program.clone_from(&state.program_pointer);
+            self.emit(&Resource::Pointer);
+        }
+        let running = state.exec == ExecState::Running;
+        if self.mirror.running != running {
+            self.mirror.running = running;
+            self.has_run |= running;
+            self.emit(&Resource::Exec);
+        }
+    }
+
+    /// The controller's state now, taken in.
+    fn sync_backend(&mut self) {
+        if let Some(held) = &self.backend {
+            let state = held.controller.state();
+            self.mirror_state(&state);
+        }
+    }
+
+    /// The controller's signals, read again, in place of the mock's list.
+    fn refresh_signals(&mut self) {
+        let Some(held) = &mut self.backend else {
+            return;
+        };
+        match held.controller.signals() {
+            Ok(list) => {
+                let (network, unit) = &self.signal_unit;
+                self.signals = list
+                    .into_iter()
+                    .map(|signal| Signal {
+                        path: format!("{network}/{unit}/{}", signal.name),
+                        kind: signal.kind,
+                        lvalue: backend::lvalue_text(signal.value),
+                    })
+                    .collect();
+            }
+            Err(error) => held.error = Some(error.to_string()),
+        }
+    }
+
+    /// Hands a request to the controller behind the mock: `None` when the
+    /// mock runs its own script; otherwise 204 when the controller did it,
+    /// or the controller's refusal (400 with [`backend::call_code`]). The
+    /// controller's state is taken in either way.
+    fn call_backend(
+        &mut self,
+        call: impl FnOnce(&mut dyn RobotController) -> controller_api::Result<()>,
+    ) -> Option<Result<Reply, Reply>> {
+        let held = self.backend.as_mut()?;
+        let result = call(held.controller.as_mut());
+        self.sync_backend();
+        Some(match result {
+            Ok(()) => Ok(Reply::empty(204)),
+            Err(error) => Err(self.backend_refusal(backend::call_code(&error), &error)),
+        })
+    }
+
+    /// The answer to a request the controller behind the mock refused: 400
+    /// with `code` and the controller's error as the message.
+    fn backend_refusal(&self, code: i64, error: &ControllerError) -> Reply {
+        self.refuse(400, Some(code), &error.to_string())
+    }
+
+    /// Whether the program is running: the script's run, or the controller
+    /// behind the mock's state.
+    fn exec_running(&self) -> bool {
+        if self.backend.is_some() {
+            self.mirror.running
+        } else {
+            self.run.is_some()
         }
     }
 
@@ -376,7 +615,7 @@ impl MockState {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.run.is_some()
+        self.exec_running()
     }
 
     pub(crate) fn sessions(&self) -> usize {
@@ -391,6 +630,20 @@ impl MockState {
         if self.opmode != opmode {
             self.opmode = opmode.to_string();
             self.emit(&Resource::OpMode);
+        }
+        let motors = match ctrlstate {
+            "motoron" => Some(true),
+            "motoroff" => Some(false),
+            _ => None,
+        };
+        if let (Some(held), Some(on)) = (&mut self.backend, motors) {
+            // The motors of a controller behind the mock are its own: it
+            // is asked, and the mock shows what it then reports.
+            if let Err(error) = held.controller.set_motors(on) {
+                held.error = Some(error.to_string());
+            }
+            self.sync_backend();
+            return;
         }
         self.set_ctrlstate(ctrlstate);
     }
@@ -479,11 +732,17 @@ impl MockState {
 
     // ---- Time ----------------------------------------------------------------
 
-    /// Brings the state up to `now`: a run moves its pointer and ends, a
+    /// Brings the state up to `now`: a run moves its pointer and ends (or
+    /// the controller behind the mock is moved on, so that what it did
+    /// before a request goes out before the request's own events), a
     /// request for remote access is granted, denied or forgotten.
     pub(crate) fn tick(&mut self, now: Instant) {
         self.settle_rmmp(now);
-        self.advance_run(now);
+        if self.backend.is_some() {
+            self.pump(now);
+        } else {
+            self.advance_run(now);
+        }
     }
 
     fn settle_rmmp(&mut self, now: Instant) {
@@ -886,6 +1145,17 @@ impl MockState {
             Ok(fields) => fields,
             Err(refusal) => return Outcome::Reply(refusal),
         };
+        // The signals of a controller behind the mock come and go with its
+        // program: read them again before they are listed, read, written
+        // or subscribed to.
+        if self.backend.is_some()
+            && matches!(
+                segments.as_slice(),
+                ["rw", "iosystem", ..] | ["subscription", ..]
+            )
+        {
+            self.refresh_signals();
+        }
         let reply = match (method, segments.as_slice(), action) {
             ("GET", ["logout"], None) => self.logout(session),
             ("GET", ["ctrl", "identity"], None) => self.doc(
@@ -1117,6 +1387,9 @@ impl MockState {
             Some(state @ ("motoron" | "motoroff")) => state.to_string(),
             _ => return Err(self.invalid("ctrl-state must be motoron or motoroff (mock)")),
         };
+        if let Some(answer) = self.call_backend(|c| c.set_motors(state == "motoron")) {
+            return answer;
+        }
         self.set_ctrlstate(&state);
         Ok(Reply::empty(204))
     }
@@ -1141,6 +1414,9 @@ impl MockState {
                 Some(SYS_CTRL_E_MODE_REJECT),
                 "the speed ratio can be set in automatic mode only (mock)",
             ));
+        }
+        if let Some(answer) = self.call_backend(|c| c.set_speed_override(ratio)) {
+            return answer;
         }
         if self.speedratio != ratio {
             self.speedratio = ratio;
@@ -1167,7 +1443,7 @@ impl MockState {
     }
 
     fn exec_text(&self) -> &'static str {
-        if self.run.is_some() {
+        if self.exec_running() {
             "running"
         } else {
             "stopped"
@@ -1201,6 +1477,14 @@ impl MockState {
             Ok(cycle)
         })();
         let cycle = checked.map_err(|why| self.invalid(&why))?;
+        // A controller behind the mock decides itself whether it can start
+        // (its motors, its program); its refusal is the answer.
+        if let Some(answer) = self.call_backend(|c| {
+            let mode = backend::run_mode(&cycle, c.state().run_mode);
+            c.start(StartMode::Continue, mode)
+        }) {
+            return answer;
+        }
         if self.ctrlstate != "motoron" {
             // OpenStation mock choice: 400 with SYS_CTRL_E_EXEC_STATE when
             // the motors are off (docs/plan/m6-rws.md, R15).
@@ -1241,6 +1525,10 @@ impl MockState {
         if !allowed("usetsp", &["normal", "alltsk"]) {
             return Err(self.invalid("usetsp must be normal or alltsk (mock)"));
         }
+        let mode = backend::stop_mode(field(fields, "stopmode"));
+        if let Some(answer) = self.call_backend(|c| c.stop(mode)) {
+            return answer;
+        }
         self.end_run();
         Ok(Reply::empty(204))
     }
@@ -1248,6 +1536,9 @@ impl MockState {
     /// `POST /rw/rapid/execution?action=resetpp`: the program pointer goes
     /// to `main` (page `rapid_execution_resetpp_page`).
     fn reset_pp(&mut self) -> Reply {
+        if let Some(answer) = self.call_backend(|c| c.pp_to_main()) {
+            return either(answer);
+        }
         let found = self
             .modules
             .iter()
@@ -1274,7 +1565,7 @@ impl MockState {
         // loaded" and `excstate` one of "ready, stopped, started,
         // uninitialized" (page `rapid_tasks_get_page`); the manual does
         // not say what each means.
-        let excstate = if self.run.is_some() {
+        let excstate = if self.exec_running() {
             "started"
         } else if self.has_run {
             "stopped"
@@ -1391,8 +1682,30 @@ impl MockState {
         } else {
             "ProgMod"
         };
-        self.drop_pointer_in(&name);
         let module = Module { name, kind, text };
+        let mut modules: Vec<&Module> = self.modules.iter().collect();
+        match loaded {
+            Some(index) => modules[index] = &module,
+            None => modules.push(&module),
+        }
+        let program = program_source(task, &modules);
+        if let Some(held) = &mut self.backend {
+            // The controller behind the mock gets every module of the task
+            // now loaded, the new one in its place. Known risk (M6-c2, see
+            // docs/plan/notes/M6-b2.md): the client loads a program one
+            // module at a time, so a controller that builds and links on
+            // load sees an incomplete program first and may refuse it (a
+            // call into a module not sent yet), which ends the whole load.
+            let result = held.controller.load(&program);
+            self.sync_backend();
+            if let Err(error) = result {
+                // OpenStation mock choice: a load the controller refused
+                // leaves the module list as it was.
+                return Err(self.backend_refusal(backend::load_code(&error), &error));
+            }
+            self.refresh_signals();
+        }
+        self.drop_pointer_in(&module.name);
         match loaded {
             Some(index) => self.modules[index] = module,
             None => self.modules.push(module),
@@ -1417,6 +1730,27 @@ impl MockState {
         let Some(index) = self.modules.iter().position(|m| m.name == name) else {
             return Err(self.not_found(&format!("no module {name} is loaded (mock)")));
         };
+        let rest: Vec<&Module> = self
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at != index)
+            .map(|(_, module)| module)
+            .collect();
+        let program = program_source(task, &rest);
+        // OpenStation mock choice: the controller behind the mock is given
+        // the modules that stay. The trait has no unload, so when none
+        // stays, it keeps the program it had.
+        if !program.modules.is_empty()
+            && let Some(held) = &mut self.backend
+        {
+            let result = held.controller.load(&program);
+            self.sync_backend();
+            if let Err(error) = result {
+                return Err(self.backend_refusal(backend::load_code(&error), &error));
+            }
+            self.refresh_signals();
+        }
         self.modules.remove(index);
         self.drop_pointer_in(name);
         Ok(Reply::empty(204))
@@ -1429,38 +1763,62 @@ impl MockState {
         }
     }
 
-    /// The pointer's line and columns: (line, first column, line, column
-    /// after the last character).
-    fn pointer_place(&self) -> Option<(&Pointer, usize, usize, usize)> {
+    /// Where the program pointer stands: the script's pointer (its line,
+    /// from its first column to the column after its last character), or
+    /// the program pointer the controller behind the mock reported.
+    fn pointer_place(&self) -> Option<Place> {
+        if self.backend.is_some() {
+            return self.mirror.program.as_ref().map(Place::of);
+        }
         let pointer = self.pointer.as_ref()?;
         let (begin, end) = pointer.spans.get(pointer.at).copied()?;
-        Some((pointer, pointer.first + pointer.at, begin, end))
+        let line = pointer.first + pointer.at;
+        Some(Place {
+            module: pointer.module.clone(),
+            routine: pointer.routine.clone(),
+            begin: (line, begin),
+            end: (line, end),
+        })
+    }
+
+    /// Where the motion pointer stands. The script has no motion of its
+    /// own: its motion pointer shows the program pointer's place.
+    fn motion_place(&self) -> Option<Place> {
+        if self.backend.is_some() {
+            self.mirror.motion.as_ref().map(Place::of)
+        } else {
+            self.pointer_place()
+        }
     }
 
     /// `GET /rw/rapid/tasks/{task}/pcp` (page `rapid_task_pcp_get_page`).
-    /// The mock has no motion of its own: the motion pointer shows the
-    /// program pointer's place.
     fn pointers(&self, task: &str) -> Result<Reply, Reply> {
         self.known_task(task)?;
         // OpenStation mock choice: with no pointer set, every property is
         // empty. The manual shows only a pointer that is set.
-        let (begin, end, module, routine) = match self.pointer_place() {
-            Some((pointer, line, begin, end)) => (
-                format!("{line},{begin}"),
-                format!("{line},{end}"),
-                pointer.module.as_str(),
-                pointer.routine.as_str(),
-            ),
-            None => (String::new(), String::new(), "", ""),
+        let shown = |place: Option<Place>| match place {
+            Some(place) => [
+                format!("{},{}", place.begin.0, place.begin.1),
+                format!("{},{}", place.end.0, place.end.1),
+                place.module,
+                place.routine,
+            ],
+            None => [const { String::new() }; 4],
         };
+        let [begin, end, module, routine] = shown(self.pointer_place());
+        let [mbegin, mend, mmodule, mroutine] = shown(self.motion_place());
         Ok(self.doc(
             fx::PCP,
             &[
                 ("task", task),
                 ("begin", begin.as_str()),
                 ("end", end.as_str()),
-                ("module", module),
-                ("routine", routine),
+                ("module", module.as_str()),
+                ("routine", routine.as_str()),
+                ("mbegin", mbegin.as_str()),
+                ("mend", mend.as_str()),
+                ("mmodule", mmodule.as_str()),
+                ("mroutine", mroutine.as_str()),
             ],
         ))
     }
@@ -1488,6 +1846,9 @@ impl MockState {
                 Some(SYS_CTRL_E_MODE_REJECT),
                 "the program pointer can be set to a routine in automatic mode only (mock)",
             ));
+        }
+        if let Some(answer) = self.call_backend(|c| c.pp_to_routine(Some(module), routine)) {
+            return answer;
         }
         let lines = self
             .modules
@@ -1860,6 +2221,19 @@ impl MockState {
         if !fits {
             return Err(self.invalid(&format!("{value} is not a value of signal {path} (mock)")));
         }
+        if self.backend.is_some() {
+            // The controller behind the mock writes its own signal (named
+            // by the last part of the path); its change comes back as an
+            // event of its own.
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let Some(number) = value.parse::<f64>().ok().filter(|n| n.is_finite()) else {
+                return Err(self.invalid(&format!("{value} is not a number (mock)")));
+            };
+            if let Some(answer) = self.call_backend(|c| c.set_signal(name, number)) {
+                self.refresh_signals();
+                return answer;
+            }
+        }
         if self.signals[index].lvalue != value {
             self.signals[index].lvalue = value.to_string();
             self.emit(&Resource::Signal(path.to_string()));
@@ -1967,28 +2341,35 @@ impl MockState {
     }
 
     /// The event item that shows a resource's value now; `None` for a
-    /// program pointer that is not set.
+    /// program pointer that is not set. With a controller behind the mock
+    /// the item also carries that controller's virtual time (R20).
     fn event_item(&self, resource: &Resource) -> Option<String> {
         let panel = |name: &str, value: &str| {
             fx::fill(fx::EVENT_PANEL, &[("name", name), ("value", value)])
         };
-        Some(match resource {
+        let item = match resource {
             Resource::Exec => fx::fill(fx::EVENT_EXEC, &[("ctrlexecstate", self.exec_text())]),
             Resource::CtrlState => panel("ctrlstate", &self.ctrlstate),
             Resource::OpMode => panel("opmode", &self.opmode),
             Resource::SpeedRatio => panel("speedratio", &self.speedratio.to_string()),
             Resource::Pointer => {
-                let (pointer, line, begin, end) = self.pointer_place()?;
+                let place = self.pointer_place()?;
+                let numbers = [place.begin.0, place.begin.1, place.end.0, place.end.1];
                 pointer_event(
-                    &pointer.module,
-                    &pointer.routine,
-                    &[line, begin, line, end].map(|n| n.to_string()),
+                    &place.module,
+                    &place.routine,
+                    &numbers.map(|n| n.to_string()),
                 )
             }
             Resource::Signal(path) => {
                 let signal = self.signals.iter().find(|s| s.path == *path)?;
                 fx::fill(fx::EVENT_SIGNAL, &signal_values(signal))
             }
+        };
+        Some(match (&self.backend, self.vtime) {
+            // OpenStation mock extension, not part of RWS (R20).
+            (Some(_), Some(seconds)) => backend::with_vtime(&item, seconds),
+            _ => item,
         })
     }
 
@@ -2012,8 +2393,13 @@ impl MockState {
     }
 
     fn queue(&mut self, group: u32, event: String) {
+        let most = if self.backend.is_some() {
+            MAX_BACKEND_QUEUE
+        } else {
+            MAX_QUEUE
+        };
         if let Some(held) = self.groups.get_mut(&group) {
-            if held.queue.len() >= MAX_QUEUE {
+            if held.queue.len() >= most {
                 held.queue.pop_front();
             }
             held.queue.push_back(event);
@@ -2263,6 +2649,21 @@ fn session_cookies(req: &Req) -> (Option<&str>, Option<&str>) {
         }
     }
     (token, abbcx)
+}
+
+/// The modules of `task` as the program a controller behind the mock
+/// loads.
+fn program_source(task: &str, modules: &[&Module]) -> ProgramSource {
+    ProgramSource {
+        task: task.to_string(),
+        modules: modules
+            .iter()
+            .map(|module| ModuleSource {
+                name: module.name.clone(),
+                text: module.text.clone(),
+            })
+            .collect(),
+    }
 }
 
 fn is_form(req: &Req) -> bool {
@@ -2604,7 +3005,7 @@ mod tests {
             .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
             .collect()
         };
-        let line = |state: &MockState| state.pointer_place().map(|(_, line, _, _)| line);
+        let line = |state: &MockState| state.pointer_place().map(|place| place.begin.0);
         let mut state = state(RmmpScript::NeverAnswer);
         state.run_ms = 450;
         state.modules.push(Module {

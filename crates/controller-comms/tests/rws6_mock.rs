@@ -16,20 +16,29 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use controller_api::{
+    Capabilities, ControllerError, ControllerEvent, ControllerIdentity, ControllerKind,
+    ControllerState, ErrorKind, ExecState as ApiExec, LoadReport, ModuleSource, OperatingMode,
+    PointerPos, ProgramSource, RobotController, RunMode, SignalState, SourcePos, StartMode,
+    StopCause, StopMode as ApiStopMode, SymbolRef, WatchValue,
+};
 use controller_comms::digest::{DigestState, cnonce, digest_header};
 use controller_comms::xhtml::{self, Doc};
 use controller_comms::{
     BaseFrame, Config, CtrlState, Cycle, Dialect, Doing, Domain, ElogKind, ElogRow, EventKind,
-    Exchange, ExecState, Execution, Fault, Gate, Hello, MockController, MockOptions, ModuleInfo,
-    ModuleKind, ModuleLoad, NotAllowed, OpMode, PageRef, Panel, Phase, Pointer, Pointers, Position,
-    Priority, Privilege, RemoteAccess, RemotePath, ReportedCycle, Request, Response, RmmpScript,
-    RmmpState, Rws, RwsError, Secret, Session, Signal, SignalKind, SignalPath, StopMode,
-    TaskExecState, TaskState, TcpTransport, Transport, TransportError, decode_events, form,
+    Exchange, ExecState, Execution, Fault, Gate, Hello, MockBackend, MockController, MockOptions,
+    ModuleInfo, ModuleKind, ModuleLoad, NotAllowed, OpMode, PageRef, Panel, Phase, Pointer,
+    Pointers, Position, Priority, Privilege, RemoteAccess, RemotePath, ReportedCycle, Request,
+    Response, RmmpScript, RmmpState, Rws, RwsController, RwsError, Secret, Session, Signal,
+    SignalKind, SignalPath, StopMode, TaskExecState, TaskState, TcpTransport, Transport,
+    TransportError, TransportFactory, decode_events, form,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -4533,4 +4542,610 @@ fn sessions_full_message() {
     );
     assert_eq!(mock.log(), ["GET /ctrl/identity 503"]);
     assert_eq!(mock.sessions(), 0);
+}
+
+// ==== A controller behind the mock (decision D21) ===================================
+//
+// `controller-comms` never depends on the virtual controller, so these tests
+// put a small scripted controller of their own behind the mock. The
+// application's tests put the virtual controller there.
+
+/// What the fake controller behind the mock was given, and what the test
+/// asks it to change quietly, shared with the test after the fake is
+/// handed to the mock.
+#[derive(Default)]
+struct FakeSeen {
+    /// Every program `load` was called with, in order.
+    loads: Vec<ProgramSource>,
+    /// The run modes `start` was called with.
+    starts: Vec<RunMode>,
+    /// Axes the next `update` moves the robot to without reporting an
+    /// event, as a long move between two instructions does.
+    quiet_joints: Option<[f64; 6]>,
+    /// Whether the next `update` switches the motors off without
+    /// reporting an event.
+    quiet_motors_off: bool,
+}
+
+/// A scripted controller: `load` records the modules (or fails with the
+/// error it is given), and `start` queues three changes of `do1` at 0.1,
+/// 0.25 and 0.4 s of virtual time and the end of the run at 0.5 s, which
+/// the next `update` reports, each with its time.
+struct FakeController {
+    seen: Arc<Mutex<FakeSeen>>,
+    fail_load: Option<ControllerError>,
+    state: ControllerState,
+    signals: Vec<SignalState>,
+    queued: VecDeque<ControllerEvent>,
+}
+
+impl FakeController {
+    fn new(seen: &Arc<Mutex<FakeSeen>>) -> Self {
+        let signal = |name: &str, kind: &str| SignalState {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            value: 0.0,
+        };
+        Self {
+            seen: Arc::clone(seen),
+            fail_load: None,
+            state: ControllerState {
+                exec: ApiExec::Stopped,
+                cause: None,
+                run_mode: RunMode::Once,
+                operating_mode: OperatingMode::Auto,
+                motors_on: false,
+                speed_override_pct: 100,
+                loaded: false,
+                program_pointer: None,
+                motion_pointer: None,
+                joints_deg: Some([0.0; 6]),
+                virtual_time_s: Some(0.0),
+            },
+            signals: vec![signal("di1", "DI"), signal("do1", "DO")],
+            queued: VecDeque::new(),
+        }
+    }
+
+    fn at(&self, seconds: f64) -> ControllerState {
+        ControllerState {
+            virtual_time_s: Some(seconds),
+            ..self.state.clone()
+        }
+    }
+}
+
+impl RobotController for FakeController {
+    fn identity(&self) -> ControllerIdentity {
+        ControllerIdentity {
+            name: "fake".to_string(),
+            kind: ControllerKind::Virtual,
+            robotware: None,
+            task: "T_ROB1".to_string(),
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            motors: true,
+            set_signals: true,
+            read_signals: true,
+            virtual_time: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn load(&mut self, program: &ProgramSource) -> controller_api::Result<LoadReport> {
+        self.seen.lock().unwrap().loads.push(program.clone());
+        if let Some(error) = &self.fail_load {
+            return Err(error.clone());
+        }
+        self.state.loaded = true;
+        Ok(LoadReport {
+            modules: program.modules.iter().map(|m| m.name.clone()).collect(),
+            diagnostics: Vec::new(),
+        })
+    }
+
+    fn pp_to_main(&mut self) -> controller_api::Result<()> {
+        if !self.state.loaded {
+            return Err(ControllerError::new(
+                ErrorKind::NotLoaded,
+                "nothing loaded (fake)",
+            ));
+        }
+        self.state.program_pointer = Some(PointerPos {
+            module: "Station".to_string(),
+            routine: "main".to_string(),
+            begin: (3, 5),
+            end: (3, 34),
+        });
+        Ok(())
+    }
+
+    fn pp_to_routine(&mut self, _: Option<&str>, _: &str) -> controller_api::Result<()> {
+        Err(ControllerError::new(
+            ErrorKind::Unsupported,
+            "not in the fake",
+        ))
+    }
+
+    fn pp_to_cursor(&mut self, _: &str, _: &SourcePos) -> controller_api::Result<()> {
+        Err(ControllerError::new(
+            ErrorKind::Unsupported,
+            "not in the fake",
+        ))
+    }
+
+    fn start(&mut self, _: StartMode, run_mode: RunMode) -> controller_api::Result<()> {
+        if !self.state.motors_on {
+            return Err(ControllerError::new(
+                ErrorKind::InvalidState,
+                "the motors are off (fake)",
+            ));
+        }
+        self.seen.lock().unwrap().starts.push(run_mode);
+        self.state.exec = ApiExec::Running;
+        self.state.run_mode = run_mode;
+        self.state.virtual_time_s = Some(0.0);
+        for (seconds, value) in [(0.1, 1.0), (0.25, 0.0), (0.4, 1.0)] {
+            self.queued.push_back(ControllerEvent::Signal {
+                name: "do1".to_string(),
+                value,
+                virtual_time_s: Some(seconds),
+            });
+        }
+        let mut end = self.at(0.5);
+        end.exec = ApiExec::Stopped;
+        end.cause = Some(StopCause::ProgramEnd);
+        self.queued.push_back(ControllerEvent::State(end));
+        Ok(())
+    }
+
+    fn stop(&mut self, _: ApiStopMode) -> controller_api::Result<()> {
+        self.state.exec = ApiExec::Stopped;
+        Ok(())
+    }
+
+    fn set_speed_override(&mut self, pct: u8) -> controller_api::Result<()> {
+        self.state.speed_override_pct = pct;
+        Ok(())
+    }
+
+    fn set_motors(&mut self, on: bool) -> controller_api::Result<()> {
+        self.state.motors_on = on;
+        Ok(())
+    }
+
+    fn set_operating_mode(&mut self, _: OperatingMode) -> controller_api::Result<()> {
+        Err(ControllerError::new(
+            ErrorKind::Unsupported,
+            "not in the fake",
+        ))
+    }
+
+    fn set_signal(&mut self, name: &str, value: f64) -> controller_api::Result<()> {
+        let Some(signal) = self.signals.iter_mut().find(|s| s.name == name) else {
+            return Err(ControllerError::new(
+                ErrorKind::NotFound,
+                "no signal (fake)",
+            ));
+        };
+        signal.value = value;
+        let seconds = self.state.virtual_time_s;
+        self.queued.push_back(ControllerEvent::Signal {
+            name: name.to_string(),
+            value,
+            virtual_time_s: seconds,
+        });
+        Ok(())
+    }
+
+    fn signals(&mut self) -> controller_api::Result<Vec<SignalState>> {
+        Ok(self.signals.clone())
+    }
+
+    fn watch(&mut self, _: &[SymbolRef]) -> controller_api::Result<Vec<WatchValue>> {
+        Err(ControllerError::new(
+            ErrorKind::Unsupported,
+            "not in the fake",
+        ))
+    }
+
+    fn state(&self) -> ControllerState {
+        self.state.clone()
+    }
+
+    fn update(&mut self, _: Duration) -> controller_api::Result<Vec<ControllerEvent>> {
+        {
+            let mut seen = self.seen.lock().unwrap();
+            if let Some(joints) = seen.quiet_joints.take() {
+                self.state.joints_deg = Some(joints);
+            }
+            if std::mem::take(&mut seen.quiet_motors_off) {
+                self.state.motors_on = false;
+            }
+        }
+        let events: Vec<ControllerEvent> = self.queued.drain(..).collect();
+        // The state moves with what is reported, so that `state()` never
+        // runs ahead of the events.
+        for event in &events {
+            match event {
+                ControllerEvent::State(state) => self.state = state.clone(),
+                ControllerEvent::Signal {
+                    name,
+                    value,
+                    virtual_time_s,
+                } => {
+                    self.state.virtual_time_s = *virtual_time_s;
+                    if let Some(signal) = self.signals.iter_mut().find(|s| s.name == *name) {
+                        signal.value = *value;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(events)
+    }
+}
+
+/// A mock with `fake` behind it.
+fn mock_behind(fake: FakeController) -> MockController {
+    mock_with(|o| o.backend = MockBackend::Controller(Box::new(fake)))
+}
+
+fn factory(mock: &MockController) -> TransportFactory {
+    let port = mock.port();
+    Arc::new(move || Box::new(TcpTransport::new("127.0.0.1", port)) as Box<dyn Transport>)
+}
+
+/// [`STATION`] as the program the trait loads.
+fn station_program() -> ProgramSource {
+    ProgramSource {
+        task: "T_ROB1".to_string(),
+        modules: vec![ModuleSource {
+            name: "Station".to_string(),
+            text: STATION.to_string(),
+        }],
+    }
+}
+
+/// Calls `update` until `done` holds for the events seen so far, and
+/// returns them all.
+fn updates_until(
+    controller: &mut RwsController,
+    what: &str,
+    done: impl Fn(&[ControllerEvent]) -> bool,
+) -> Vec<ControllerEvent> {
+    let until = Instant::now() + WAIT;
+    let mut seen = Vec::new();
+    loop {
+        seen.extend(controller.update(Duration::from_millis(10)).unwrap());
+        if done(&seen) {
+            return seen;
+        }
+        assert!(
+            Instant::now() < until,
+            "never happened: {what}; saw {seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn is_exec(event: &ControllerEvent, exec: ApiExec) -> bool {
+    matches!(event, ControllerEvent::State(state) if state.exec == exec)
+}
+
+/// Where a run shows among `events`: the first state that runs, and the
+/// first stopped state after it.
+fn run_of(events: &[ControllerEvent]) -> Option<(usize, usize)> {
+    let running = events.iter().position(|e| is_exec(e, ApiExec::Running))?;
+    let stopped = running
+        + events[running..]
+            .iter()
+            .position(|e| is_exec(e, ApiExec::Stopped))?;
+    Some((running, stopped))
+}
+
+/// The signal changes among `events`: name, value, virtual time.
+fn signal_changes(events: &[ControllerEvent]) -> Vec<(String, f64, Option<f64>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ControllerEvent::Signal {
+                name,
+                value,
+                virtual_time_s,
+            } => Some((name.clone(), *value, *virtual_time_s)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A module the client uploads and loads reaches the controller behind
+/// the mock as the trait's `ProgramSource`: the bytes read as Latin-1
+/// (a character beyond ASCII comes through as itself), the task the load
+/// named, and every module of the task now loaded, a replaced one in its
+/// place.
+#[test]
+fn backend_receives_uploaded_modules_as_program_source() {
+    let seen = Arc::new(Mutex::new(FakeSeen::default()));
+    let mock = mock_behind(FakeController::new(&seen));
+    let mut rws = rws(&mock);
+
+    // "Größe" in a comment, as the Latin-1 bytes a controller stores.
+    let station_text = format!("{STATION}! Gr\u{f6}\u{df}e\n");
+    let station_bytes: Vec<u8> = station_text
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)).unwrap())
+        .collect();
+    assert!(station_bytes.contains(&0xf6), "a byte beyond ASCII is sent");
+    let file = station_file();
+    let load = ModuleLoad {
+        bytes: &station_bytes,
+        ..station_load(&file)
+    };
+    rws.upload_and_load(&load, &never()).unwrap();
+
+    let tools_text = "MODULE Tools\n  PROC helper()\n  ENDPROC\nENDMODULE\n";
+    let tools_file = RemotePath::home("Tools.mod").unwrap();
+    let tools = ModuleLoad {
+        task: "T_ROB1",
+        file: &tools_file,
+        module: "Tools",
+        bytes: tools_text.as_bytes(),
+        unload: &[],
+        replace: true,
+    };
+    rws.upload_and_load(&tools, &never()).unwrap();
+    // Station again, as it was before (the module is replaced in place).
+    load_station(&mut rws);
+
+    let module = |name: &str, text: &str| ModuleSource {
+        name: name.to_string(),
+        text: text.to_string(),
+    };
+    let program = |modules: Vec<ModuleSource>| ProgramSource {
+        task: "T_ROB1".to_string(),
+        modules,
+    };
+    assert_eq!(
+        seen.lock().unwrap().loads,
+        [
+            program(vec![module("Station", &station_text)]),
+            program(vec![
+                module("Station", &station_text),
+                module("Tools", tools_text)
+            ]),
+            program(vec![
+                module("Station", STATION),
+                module("Tools", tools_text)
+            ]),
+        ]
+    );
+    assert_eq!(mock.loaded("T_ROB1"), ["Station", "Tools"]);
+    // The load still needs mastership, as against the scripted mock.
+    assert_eq!(count(&mock, TAKE_RAPID), 3);
+    assert_eq!(mock.backend_error(), None);
+}
+
+/// The controller behind the mock refuses the program (kind `Program`):
+/// the client gets `SYS_CTRL_E_RAPID_SYNTAX_ERROR` with the controller's
+/// own message, and the module is not listed as loaded.
+#[test]
+fn backend_program_error_is_rapid_syntax_error() {
+    const WHY: &str = "Line 3: MoveJ needs a zone (fake).";
+    let seen = Arc::new(Mutex::new(FakeSeen::default()));
+    let mut fake = FakeController::new(&seen);
+    fake.fail_load = Some(ControllerError::new(ErrorKind::Program, WHY));
+    let mock = mock_behind(fake);
+    let mut rws = rws(&mock);
+    let file = station_file();
+    let error = rws
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    match &error {
+        RwsError::Controller {
+            status,
+            code,
+            name,
+            msg,
+            ..
+        } => {
+            assert_eq!(*status, 400);
+            assert_eq!(*code, Some(RAPID_SYNTAX_ERROR));
+            assert_eq!(*name, Some("SYS_CTRL_E_RAPID_SYNTAX_ERROR"));
+            assert_eq!(msg.as_deref(), Some(WHY));
+        }
+        other => panic!("not the controller's refusal: {other:?}"),
+    }
+    assert!(
+        error
+            .to_string()
+            .ends_with(&format!("Controller says: {WHY}")),
+        "{error}"
+    );
+    assert_eq!(seen.lock().unwrap().loads, [station_program()]);
+    assert!(mock.loaded("T_ROB1").is_empty());
+    // Another kind of refusal is SYS_CTRL_E_INVALIDARG.
+    let seen = Arc::new(Mutex::new(FakeSeen::default()));
+    let mut fake = FakeController::new(&seen);
+    fake.fail_load = Some(ControllerError::new(ErrorKind::Refused, "busy (fake)"));
+    let mock = mock_behind(fake);
+    let mut client = self::rws(&mock);
+    let error = client
+        .upload_and_load(&station_load(&file), &never())
+        .unwrap_err();
+    assert!(
+        matches!(&error, RwsError::Controller { code: Some(INVALIDARG), msg: Some(msg), .. }
+            if msg == "busy (fake)"),
+        "{error:?}"
+    );
+}
+
+/// The run of the controller behind the mock reaches the client with its
+/// virtual time: through `RwsController::update`, the three signal changes
+/// with 0.1, 0.25 and 0.4 s, in order, then the stopped state at 0.5 s.
+#[test]
+fn backend_signals_arrive_with_virtual_time() {
+    let seen = Arc::new(Mutex::new(FakeSeen::default()));
+    let mock = mock_behind(FakeController::new(&seen));
+    let mut controller = RwsController::connect(config(&mock), factory(&mock)).unwrap();
+    assert_eq!(
+        controller
+            .watch_signals(&["Virtual1/Board1/do1".to_string()])
+            .unwrap(),
+        0
+    );
+    controller.load(&station_program()).unwrap();
+    controller.pp_to_main().unwrap();
+    // What came before the start (the values at the subscription) is not
+    // part of the run.
+    let _ = controller.update(Duration::ZERO).unwrap();
+
+    controller
+        .start(StartMode::Continue, RunMode::Once)
+        .unwrap();
+    let events = updates_until(&mut controller, "the run ended", |events| {
+        run_of(events).is_some()
+    });
+    assert_eq!(seen.lock().unwrap().starts, [RunMode::Once]);
+    assert_eq!(
+        signal_changes(&events),
+        [
+            ("do1".to_string(), 1.0, Some(0.1)),
+            ("do1".to_string(), 0.0, Some(0.25)),
+            ("do1".to_string(), 1.0, Some(0.4)),
+        ]
+    );
+    let (running, stopped) = run_of(&events).unwrap();
+    let first_signal = events
+        .iter()
+        .position(|e| matches!(e, ControllerEvent::Signal { .. }))
+        .unwrap();
+    let last_signal = events
+        .iter()
+        .rposition(|e| matches!(e, ControllerEvent::Signal { .. }))
+        .unwrap();
+    assert!(
+        running < first_signal && last_signal < stopped,
+        "the signals are not inside the run: {events:?}"
+    );
+    match (&events[running], &events[stopped]) {
+        (ControllerEvent::State(start), ControllerEvent::State(end)) => {
+            assert_eq!(start.virtual_time_s, Some(0.0));
+            assert_eq!(end.virtual_time_s, Some(0.5));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(controller.state().virtual_time_s, Some(0.5));
+    assert!(controller.capabilities().virtual_time);
+    assert_eq!(mock.signal("Virtual1/Board1/do1").as_deref(), Some("1"));
+    // The mock's own view follows the controller behind it.
+    assert!(!mock.is_running());
+    assert_eq!(mock.backend_error(), None);
+    controller.disconnect().unwrap();
+}
+
+/// What the controller behind the mock changes without reporting an event
+/// still reaches the client: GET jointtarget answers the axes its `state()`
+/// has now (as during one long move, when no pointer moves), and GET
+/// ctrlstate and a subscriber see motors it switched off by itself.
+#[test]
+fn backend_state_is_read_without_an_event() {
+    let seen = Arc::new(Mutex::new(FakeSeen::default()));
+    let mock = mock_behind(FakeController::new(&seen));
+    let mut rws = rws(&mock);
+    assert_eq!(rws.joints("ROB_1").unwrap(), [0.0; 6]);
+    assert_eq!(rws.ctrl_state().unwrap(), CtrlState::MotorOn);
+
+    let pose = [12.5, -30.0, 41.25, 0.5, 60.0, -175.0];
+    seen.lock().unwrap().quiet_joints = Some(pose);
+    // Every request moves the controller on first, so the next GET has it.
+    assert_eq!(rws.joints("ROB_1").unwrap(), pose);
+    let later = [13.0, -29.5, 41.0, 0.5, 59.5, -174.0];
+    seen.lock().unwrap().quiet_joints = Some(later);
+    assert_eq!(rws.joints("ROB_1").unwrap(), later);
+
+    // Motors off by themselves: the panel and a subscriber both follow.
+    let mut client = Client::new(&mock);
+    let subscribed = client.subscribe(&[("/rw/panel/ctrlstate", "1")]);
+    assert_eq!(subscribed.status, 201);
+    let mut ws = Ws::open(
+        &mock,
+        subscribed.header("Location").unwrap(),
+        &client.cookies(),
+    );
+    seen.lock().unwrap().quiet_motors_off = true;
+    let (class, spans) = ws.event();
+    assert_eq!(class, "pnl-ctrlstate-ev");
+    assert!(spans.contains(&pair("ctrlstate", "motoroff")), "{spans:?}");
+    assert_eq!(rws.ctrl_state().unwrap(), CtrlState::MotorOff);
+    assert_eq!(mock.backend_error(), None);
+}
+
+/// The scripted mock sends no virtual time, as a real controller sends
+/// none: no `os-vtime` span on the wire, and through `RwsController` every
+/// event and the state stay without a time.
+#[test]
+fn scripted_backend_events_have_no_virtual_time() {
+    let mock = mock_with(|o| o.run_ms = 300);
+
+    // On the wire: a raw subscription sees the events without the span.
+    let mut client = Client::new(&mock);
+    let subscribed = client.subscribe(&[
+        ("/rw/rapid/execution;ctrlexecstate", "1"),
+        ("/rw/iosystem/signals/Virtual1/Board1/do1;state", "2"),
+    ]);
+    assert_eq!(subscribed.status, 201);
+    let mut ws = Ws::open(
+        &mock,
+        subscribed.header("Location").unwrap(),
+        &client.cookies(),
+    );
+    assert_eq!(
+        client
+            .post(
+                "/rw/iosystem/signals/Virtual1/Board1/do1?action=set",
+                &[("lvalue", "1")]
+            )
+            .status,
+        204
+    );
+    let (class, spans) = ws.event();
+    assert_eq!(class, "ios-signalstate-ev");
+    assert!(
+        spans.iter().all(|(name, _)| name != "os-vtime"),
+        "{spans:?}"
+    );
+
+    // Through the controller: a run and a signal change, all untimed.
+    let mut controller = RwsController::connect(config(&mock), factory(&mock)).unwrap();
+    controller
+        .watch_signals(&["Virtual1/Board1/do1".to_string()])
+        .unwrap();
+    controller.load(&station_program()).unwrap();
+    controller.pp_to_main().unwrap();
+    let _ = controller.update(Duration::ZERO).unwrap();
+    controller
+        .start(StartMode::Continue, RunMode::Once)
+        .unwrap();
+    controller.set_signal("do1", 0.0).unwrap();
+    let events = updates_until(&mut controller, "the run ended", |events| {
+        run_of(events).is_some() && !signal_changes(events).is_empty()
+    });
+    assert!(
+        signal_changes(&events)
+            .iter()
+            .all(|(_, _, seconds)| seconds.is_none()),
+        "{events:?}"
+    );
+    for event in &events {
+        if let ControllerEvent::State(state) = event {
+            assert_eq!(state.virtual_time_s, None, "{event:?}");
+        }
+    }
+    assert_eq!(controller.state().virtual_time_s, None);
+    assert!(!controller.capabilities().virtual_time);
+    controller.disconnect().unwrap();
 }

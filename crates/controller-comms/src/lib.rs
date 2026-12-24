@@ -62,7 +62,10 @@
 //! - [`mock`]: [`MockController`], a Robot Web Services server on this
 //!   computer that stands in for a controller in tests, demos and dry
 //!   runs, and fails on purpose when told to ([`Fault`]). It does not run
-//!   RAPID, and it proves nothing about a real controller;
+//!   RAPID, and it proves nothing about a real controller. Any
+//!   `controller_api::RobotController` can stand behind it
+//!   ([`MockBackend::Controller`]), so that the client carries that
+//!   controller's run over the wire;
 //! - the one place that opens a socket, behind a [`Gate`] (private);
 //! - the WebSocket client of RFC 6455 (private);
 //! - hashes and base64 for sign-in and the WebSocket handshake (private).
@@ -97,7 +100,9 @@ pub use digest::{Auth, Secret, Session};
 pub use error::{CtrlState, Doing, NotAllowed, OpMode, RwsError};
 pub use http::{Limits, Phase, Request, Response, TcpTransport, Transport, TransportError};
 pub use link::{Answer, Ask, Link, LinkOptions, Snapshot, Stopper, TransportFactory};
-pub use mock::{ElogRow, Exchange, Fault, MockController, MockOptions, RmmpScript, RmmpState};
+pub use mock::{
+    ElogRow, Exchange, Fault, MockBackend, MockController, MockOptions, RmmpScript, RmmpState,
+};
 pub use net::Gate;
 pub use watch::{Event, Stream};
 

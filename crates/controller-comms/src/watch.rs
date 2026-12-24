@@ -26,6 +26,12 @@
 //! The controller's event log has no documented event; while a controller
 //! is watched its log is read every two seconds and each new message is
 //! handed on as [`EventKind::Log`].
+//!
+//! An event that arrives on the WebSocket from OpenStation's mock
+//! controller with a controller behind it carries that controller's
+//! virtual time in a `<span class="os-vtime">` of its item; it is read into
+//! [`Event::vtime`]. That span is an OpenStation mock extension, not part
+//! of RWS: a real controller never sends it (docs/plan/m6-rws.md, R20).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,11 +39,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::client::{
-    EventKind, ExecState, Execution, Panel, Pointer, Pointers, Priority, Rws, decode_events,
+    EventKind, ExecState, Execution, Panel, Pointer, Pointers, Priority, Rws, event_of,
 };
 use crate::error::{CtrlState, NotAllowed, OpMode, RwsError};
 use crate::net::Gate;
 use crate::ws::{Incoming, WsClient, WsTarget};
+use crate::xhtml::{self, Item};
 
 /// Something that happened on the controller or to the event stream, as
 /// [`crate::Link::try_event`] hands it out.
@@ -49,6 +56,63 @@ pub struct Event {
     /// OpenStation's mock controller with a controller behind it; a real
     /// controller sends no time, and this is `None`.
     pub vtime: Option<f64>,
+}
+
+impl Event {
+    /// An event without a time: everything a real controller sends, and
+    /// what OpenStation itself reports about the stream.
+    pub(crate) fn untimed(kind: EventKind) -> Self {
+        Self { kind, vtime: None }
+    }
+}
+
+/// The class of the span in which OpenStation's mock controller sends the
+/// virtual time of an event.
+// OpenStation mock extension, not part of RWS (docs/plan/m6-rws.md, R20).
+const VTIME_CLASS: &str = "os-vtime";
+
+/// The virtual time an event item carries: `None` without the span.
+///
+/// # Errors
+///
+/// [`RwsError::Protocol`] when the span holds anything but a number of
+/// seconds that is not negative.
+// OpenStation mock extension, not part of RWS (docs/plan/m6-rws.md, R20).
+fn vtime_of(item: &Item) -> Result<Option<f64>, RwsError> {
+    let Some(text) = item.span(VTIME_CLASS) else {
+        return Ok(None);
+    };
+    match text.trim().parse::<f64>() {
+        Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Ok(Some(seconds)),
+        _ => {
+            let shown: String = text.chars().take(40).collect();
+            Err(RwsError::Protocol(format!(
+                "an event carries the virtual time \"{shown}\", not a number of seconds."
+            )))
+        }
+    }
+}
+
+/// The events of one message of a subscription's WebSocket, each with the
+/// virtual time its item carries (see [`Event::vtime`]), in the order of
+/// the items.
+///
+/// # Errors
+///
+/// As [`crate::decode_events`], and when a virtual time is not a number of
+/// seconds.
+pub(crate) fn timed_events(bytes: &[u8]) -> Result<Vec<Event>, RwsError> {
+    let doc = xhtml::parse(bytes)?;
+    let mut events = Vec::new();
+    for item in &doc.items {
+        if let Some(kind) = event_of(item)? {
+            events.push(Event {
+                kind,
+                vtime: vtime_of(item)?,
+            });
+        }
+    }
+    Ok(events)
 }
 
 /// How the state of a watched controller arrives.
@@ -64,7 +128,7 @@ pub enum Stream {
 }
 
 /// Where every event goes, in order.
-pub(crate) type Sink = Arc<dyn Fn(EventKind) + Send + Sync>;
+pub(crate) type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// How often the state is asked for while there is no event stream.
 pub(crate) const POLL_EVERY: Duration = Duration::from_millis(500);
@@ -243,10 +307,10 @@ fn read_events(
             return;
         }
         match ws.read(READ_SLICE.min(pong_within)) {
-            Ok(Some(Incoming::Message(bytes))) => match decode_events(&bytes) {
+            Ok(Some(Incoming::Message(bytes))) => match timed_events(&bytes) {
                 Ok(events) => {
-                    for kind in events {
-                        sink(kind);
+                    for event in events {
+                        sink(event);
                     }
                 }
                 Err(error) => break format!("an event could not be read ({error})"),
@@ -281,10 +345,10 @@ fn read_events(
         }
     };
     if !stop.load(Ordering::SeqCst) {
-        sink(EventKind::Lost(format!(
+        sink(Event::untimed(EventKind::Lost(format!(
             "The event stream from the controller was lost: {why}. OpenStation now asks the \
              controller for its state instead."
-        )));
+        ))));
     }
     lost.store(true, Ordering::SeqCst);
     ws.close();
@@ -350,8 +414,10 @@ impl Watch {
             let (for_sink, for_stop, for_lost) =
                 (Arc::clone(&sink), Arc::clone(&stop), Arc::clone(&lost));
             let times = (place.ping_every, place.pong_within);
+            // The values in the answer to the subscription carry no time
+            // here: the client reads the answer as RWS documents it.
             for kind in subscription.initial.iter().cloned() {
-                sink(kind);
+                sink(Event::untimed(kind));
             }
             thread::Builder::new()
                 .name("rws-events".to_string())
@@ -393,9 +459,9 @@ impl Watch {
     /// stream by its nature gives no reason: nothing was lost.
     pub(crate) fn polling(rws: &Rws, task: &str, sink: Sink, why: Option<&str>) -> Self {
         if let Some(why) = why {
-            sink(EventKind::Lost(why.to_string()));
+            sink(Event::untimed(EventKind::Lost(why.to_string())));
         }
-        sink(EventKind::Polling);
+        sink(Event::untimed(EventKind::Polling));
         Self {
             elog: Elog::new(rws.now()),
             sink,
@@ -428,7 +494,7 @@ impl Watch {
             // more use.
             reader.end();
             let _ = rws.unsubscribe(group);
-            (self.sink)(EventKind::Polling);
+            (self.sink)(Event::untimed(EventKind::Polling));
             self.mode = Mode::Polling {
                 due: now,
                 seen: Seen::default(),
@@ -447,7 +513,7 @@ impl Watch {
             match round {
                 Ok((execution, panel, pointers)) => {
                     for kind in changes(seen, &execution, &panel, &pointers) {
-                        (self.sink)(kind);
+                        (self.sink)(Event::untimed(kind));
                     }
                     *failing = false;
                     *due = rws.now() + POLL_EVERY;
@@ -456,7 +522,7 @@ impl Watch {
                 Err(error) => {
                     // Said once for a run of failures, not twice a second.
                     if !*failing {
-                        (self.sink)(EventKind::Lost(error.to_string()));
+                        (self.sink)(Event::untimed(EventKind::Lost(error.to_string())));
                     }
                     *failing = true;
                     *due = rws.now() + POLL_AFTER_FAILURE;
@@ -481,7 +547,7 @@ impl Watch {
                 let newest = messages.last().map(|message| message.seq);
                 if self.elog.newest.is_some() {
                     for message in messages {
-                        (self.sink)(EventKind::Log(message));
+                        (self.sink)(Event::untimed(EventKind::Log(message)));
                     }
                 }
                 self.elog.newest = Some(newest.or(self.elog.newest).unwrap_or(0));
@@ -554,6 +620,46 @@ mod tests {
         let got: Vec<(&str, Priority)> = all.iter().map(|(r, p)| (r.as_str(), *p)).collect();
         assert_eq!(got, expected);
         assert_eq!(resources("T_ROB1", &[]).len(), 5);
+    }
+
+    /// The mock-only `os-vtime` span (R20) is read into the event's time,
+    /// item by item; an item without it has none, and a span that is not
+    /// a number of seconds is refused rather than read as no time.
+    #[test]
+    fn virtual_time_is_read_from_the_mock_span() {
+        let message = "<html><body><div class=\"state\"><ul>\
+            <li class=\"ios-signalstate-ev\"><a href=\"/rw/iosystem/signals/Virtual1/Board1/do1;state\" \
+            rel=\"self\"/><span class=\"lvalue\">1</span><span class=\"os-vtime\">0.250000</span></li>\
+            <li class=\"rap-ctrlexecstate-ev\"><span class=\"ctrlexecstate\">stopped</span></li>\
+            <li class=\"some-other-ev\"><span class=\"os-vtime\">9.0</span></li>\
+            </ul></div></body></html>";
+        assert_eq!(
+            timed_events(message.as_bytes()).unwrap(),
+            [
+                Event {
+                    kind: EventKind::Signal {
+                        path: "Virtual1/Board1/do1".to_string(),
+                        lvalue: "1".to_string(),
+                    },
+                    vtime: Some(0.25),
+                },
+                Event {
+                    kind: EventKind::Exec(ExecState::Stopped),
+                    vtime: None,
+                },
+            ]
+        );
+        for bad in ["x", "-1.0", "inf", ""] {
+            let message = format!(
+                "<li class=\"rap-ctrlexecstate-ev\"><span class=\"ctrlexecstate\">running</span>\
+                 <span class=\"os-vtime\">{bad}</span></li>"
+            );
+            let error = timed_events(message.as_bytes()).unwrap_err();
+            assert!(
+                matches!(&error, RwsError::Protocol(text) if text.contains("virtual time")),
+                "{bad}: {error:?}"
+            );
+        }
     }
 
     fn pointer(line: u32) -> Pointer {
@@ -666,7 +772,10 @@ mod tests {
         .unwrap();
         let seen: Arc<Mutex<Vec<EventKind>>> = Arc::new(Mutex::new(Vec::new()));
         let for_sink = Arc::clone(&seen);
-        let sink: Sink = Arc::new(move |kind| for_sink.lock().unwrap().push(kind));
+        let sink: Sink = Arc::new(move |event: Event| {
+            assert_eq!(event.vtime, None);
+            for_sink.lock().unwrap().push(event.kind);
+        });
         let (stop, lost) = (AtomicBool::new(false), AtomicBool::new(false));
         let started = Instant::now();
         read_events(

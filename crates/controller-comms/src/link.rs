@@ -1043,10 +1043,10 @@ impl Drop for Link {
 
 fn sink_for(shared: &Arc<Shared>, events: Sender<Event>) -> Sink {
     let shared = Arc::clone(shared);
-    Arc::new(move |kind: EventKind| {
-        fold(&mut lock(&shared.snapshot), &kind);
+    Arc::new(move |event: Event| {
+        fold(&mut lock(&shared.snapshot), &event.kind);
         // A link that is gone has nobody to tell.
-        let _ = events.send(Event { kind, vtime: None });
+        let _ = events.send(event);
     })
 }
 
@@ -1430,7 +1430,7 @@ impl Worker {
             lock(&self.shared.snapshot).motion_pointer = pointers.motion;
         }
         if let Err(error) = self.rws.keepalive_if_idle() {
-            (self.sink)(EventKind::Lost(error.to_string()));
+            (self.sink)(Event::untimed(EventKind::Lost(error.to_string())));
         }
     }
 

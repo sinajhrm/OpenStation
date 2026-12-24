@@ -13,7 +13,12 @@
 //! - **It does not run RAPID.** A loaded module is kept as text. The mock
 //!   finds a `MODULE` line and `PROC` lines in it and nothing more. A
 //!   "start" runs for [`MockOptions::run_ms`] while the program pointer
-//!   walks the lines of its routine, then stops.
+//!   walks the lines of its routine, then stops. With
+//!   [`MockBackend::Controller`] a controller stands behind the mock (the
+//!   application's tests put the virtual controller there): the program
+//!   and the run are then that controller's, the mock still reads no
+//!   RAPID itself, and each event it sends carries the controller's
+//!   virtual time in an OpenStation-only span (see [`MockBackend`]).
 //! - **It is no evidence about a controller.** Where the manual does not
 //!   say how a controller answers (what comes back for a third connection,
 //!   for a load without mastership, for a start with the motors off), the
@@ -26,9 +31,12 @@
 //! WebSocket, a load that is accepted and lost, a start that asks for
 //! mastership.
 
+mod backend;
 mod fixtures;
 mod frames;
 mod state;
+
+pub use backend::MockBackend;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -100,10 +108,9 @@ pub enum RmmpState {
 
 /// How a mock controller starts.
 ///
-/// More options come with later steps (another RobotWare dialect, a
-/// controller behind the mock), so build one from the default:
+/// More options come with later steps (another RobotWare dialect), so
+/// build one from the default:
 /// `MockOptions { run_ms: 400, ..MockOptions::default() }`.
-#[derive(Clone)]
 pub struct MockOptions {
     /// The user who can sign in.
     pub user: String,
@@ -132,12 +139,24 @@ pub struct MockOptions {
     /// The check asked before the mock listens (about `127.0.0.1` and the
     /// port, which is 0 for "any"); with none, it listens.
     pub gate: Option<Gate>,
+    /// Who decides what the program does: the mock's own script, or a
+    /// controller behind the mock. With a controller, [`Self::ctrlstate`]
+    /// is handed to it at the start (`motoron` switches its motors on,
+    /// `motoroff` off) and [`Self::run_ms`] is not used.
+    pub backend: MockBackend,
+    /// The network and the device under which the signals of a controller
+    /// behind the mock are served: a signal `do1` of the controller is
+    /// `/rw/iosystem/signals/Virtual1/Board1/do1` by default.
+    // OpenStation mock choice (docs/plan/m6-rws.md, R21): the trait names a
+    // signal by its name only. The default is the place of the manual's
+    // subscription sample ("/rw/iosystem/signals/Virtual1/Board1/do1").
+    pub signal_unit: (String, String),
 }
 
 impl Default for MockOptions {
     /// The user and password of the manual's sample calls (`curl --digest
     /// -u "Default User":robotics`), automatic mode, motors on, a run of
-    /// one second, remote access granted at once.
+    /// one second, remote access granted at once, the mock's own script.
     ///
     /// The identity and the version are invented. The version has the
     /// digits-and-dots form of the manual's example (`6.05.0047`); the
@@ -156,6 +175,8 @@ impl Default for MockOptions {
             run_ms: 1000,
             rmmp: RmmpScript::default(),
             gate: None,
+            backend: MockBackend::Scripted,
+            signal_unit: ("Virtual1".to_string(), "Board1".to_string()),
         }
     }
 }
@@ -175,6 +196,8 @@ impl fmt::Debug for MockOptions {
             .field("run_ms", &self.run_ms)
             .field("rmmp", &self.rmmp)
             .field("gate", &self.gate.as_ref().map(|_| "set"))
+            .field("backend", &self.backend)
+            .field("signal_unit", &self.signal_unit)
             .finish()
     }
 }
@@ -364,7 +387,9 @@ impl Shared {
 /// - `GET /logout`.
 ///
 /// Anything else is answered 404. The one task is `T_ROB1`; the signals
-/// at the start are `Virtual1/Board1/do1` and `Virtual1/Board1/di1`.
+/// at the start are `Virtual1/Board1/do1` and `Virtual1/Board1/di1`, or,
+/// with a controller behind the mock, that controller's signals under
+/// [`MockOptions::signal_unit`].
 ///
 /// # Limits it keeps
 ///
@@ -378,22 +403,39 @@ pub struct MockController {
     addr: SocketAddr,
     shared: Arc<Shared>,
     listener: Option<JoinHandle<()>>,
+    /// The thread that moves a controller behind the mock on.
+    pump: Option<JoinHandle<()>>,
 }
 
 impl MockController {
     /// Starts a mock controller on `127.0.0.1`, on a free port.
+    ///
+    /// With [`MockBackend::Controller`], a pump thread also calls the
+    /// controller's `update` every 2 ms with the wall time measured since
+    /// the call before, and every event it returns goes out to the
+    /// subscriptions that watch its resource, in order. While a request or
+    /// the pump is with the controller, the mock answers nothing else.
     ///
     /// # Errors
     ///
     /// The system's error when the port cannot be opened or a thread
     /// cannot be started; an error of kind `PermissionDenied` with the
     /// gate's sentence when [`MockOptions::gate`] refuses.
-    pub fn start(options: MockOptions) -> io::Result<Self> {
+    pub fn start(mut options: MockOptions) -> io::Result<Self> {
         let listener = net::listen_loopback(0, options.gate.as_ref())?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
+        let backend = std::mem::take(&mut options.backend);
+        let mut state = MockState::new(&options, addr.port());
+        let pumped = match backend {
+            MockBackend::Scripted => false,
+            MockBackend::Controller(controller) => {
+                state.attach(controller, Instant::now());
+                true
+            }
+        };
         let shared = Arc::new(Shared {
-            state: Mutex::new(MockState::new(&options, addr.port())),
+            state: Mutex::new(state),
             stop: AtomicBool::new(false),
             connections: Mutex::new(HashMap::new()),
             threads: Mutex::new(Vec::new()),
@@ -402,11 +444,32 @@ impl MockController {
         let handle = thread::Builder::new()
             .name("mock-rws-listener".to_string())
             .spawn(move || accept_loop(&listener, &for_listener))?;
-        Ok(Self {
+        let mut mock = Self {
             addr,
             shared,
             listener: Some(handle),
-        })
+            pump: None,
+        };
+        if pumped {
+            let for_pump = Arc::clone(&mock.shared);
+            // On an error here the value is dropped, which ends the
+            // listener again.
+            mock.pump = Some(
+                thread::Builder::new()
+                    .name("mock-rws-pump".to_string())
+                    .spawn(move || pump_loop(&for_pump))?,
+            );
+        }
+        Ok(mock)
+    }
+
+    /// The last error the controller behind the mock gave outside a
+    /// request (while it was moved on, or while its signals were read);
+    /// `None` when it gave none, and always for the mock's own script. An
+    /// error inside a request is the request's answer instead.
+    #[must_use]
+    pub fn backend_error(&self) -> Option<String> {
+        self.shared.state().backend_error()
     }
 
     /// The address the mock listens on: `127.0.0.1` and its port.
@@ -568,6 +631,9 @@ impl Drop for MockController {
         if let Some(listener) = self.listener.take() {
             let _ = listener.join();
         }
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
         // Closing each connection wakes the thread that waits on it.
         for stream in lock(&self.shared.connections).values() {
             let _ = stream.shutdown(Shutdown::Both);
@@ -596,6 +662,15 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
                 thread::sleep(ACCEPT_POLL);
             }
         }
+    }
+}
+
+/// Moves the controller behind the mock on every [`backend::PUMP_EVERY`],
+/// until the mock ends.
+fn pump_loop(shared: &Shared) {
+    while !shared.stopping() {
+        shared.state().pump(Instant::now());
+        thread::sleep(backend::PUMP_EVERY);
     }
 }
 
