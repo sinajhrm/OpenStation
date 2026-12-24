@@ -721,7 +721,7 @@ impl Headless {
     /// `scope` (a provider's id; none: all providers together), as its
     /// combo box picks them.
     pub fn show_ai_preferences(&mut self, scope: Option<&str>) {
-        self.app.show_preferences = true;
+        self.app.open_prefs(super::prefs::PrefsPage::Ai);
         self.app.assist.scroll_prefs = true;
         self.app.set_budget_scope(scope);
     }
@@ -1074,6 +1074,26 @@ impl Headless {
     /// Open the Preferences window, as Edit, Preferences does.
     pub fn show_preferences(&mut self) {
         self.app.show_preferences = true;
+    }
+
+    /// Open the Preferences window at a page by its short name
+    /// (`appearance`, `view`, `input`, `measuring`, `automation`, `ai`,
+    /// `skills`, `apps`, `developer`), as the buttons that lead to a page
+    /// do; false for a name that is no page.
+    pub fn show_preferences_page(&mut self, page: &str) -> bool {
+        match super::prefs::PrefsPage::from_id(page) {
+            Some(p) => {
+                self.app.open_prefs(p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The short name of the page the Preferences window shows.
+    #[must_use]
+    pub fn preferences_page(&self) -> &'static str {
+        self.app.prefs.page.id()
     }
 
     /// Close the Preferences window, as its close button does (from the

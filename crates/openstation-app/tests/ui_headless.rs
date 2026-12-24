@@ -2856,8 +2856,13 @@ fn sc_m8_20_developer_section_offers_the_install_card_for_every_source() {
                 .unwrap();
             assert!(h.app.automation.state.cell.is_some());
         }
+        // Preferences open on their first page; Developer is a click away
+        // in the list on the left.
         h.show_preferences();
+        h.frames(2);
+        assert!(h.click_text(tw(W::PrefsDeveloper)), "{:#?}", h.texts());
         h.frames(3);
+        assert_eq!(h.preferences_page(), "developer");
         let texts = h.texts();
         assert!(
             texts.iter().any(|t| t == tw(W::DevPrefLabel))
@@ -2967,7 +2972,12 @@ fn sc_m0_03_log_detail_and_diagnostics_in_the_window_for_every_source() {
             h.frames(2);
             assert!(h.app.automation.state.cell.is_some());
         }
-        // Preferences, Log detail: "debug".
+        // Preferences, Developer, Log detail: "debug".
+        assert!(
+            h.click_text(tw(W::PrefsDeveloper)),
+            "{what}: no Developer page in the list"
+        );
+        h.frames(2);
         assert!(h.click_text("debug"), "{what}: no Log detail row drawn");
         h.frames(1);
         assert!(

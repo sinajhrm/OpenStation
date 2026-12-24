@@ -70,6 +70,7 @@ mod objmenu;
 mod optimizer;
 mod pastewin;
 mod perfrun;
+mod prefs;
 mod process;
 mod programming;
 mod reachview;
@@ -474,6 +475,8 @@ pub struct OpenStationApp {
     /// The live run of the developer flags (`--run-live`), from its start
     /// to its end.
     live: Option<liverun::LiveRun>,
+    /// The Preferences window's page and search (`prefs.rs`).
+    prefs: prefs::PrefsUi,
 }
 
 /// How the app starts: the command-line flags (`main.rs` documents them).
@@ -792,7 +795,11 @@ impl OpenStationApp {
             hooks_ui: hooks::HooksUi::default(),
             welcome: welcome::WelcomeUi::default(),
             live: None,
+            prefs: prefs::PrefsUi::default(),
         };
+        if preferences_ai {
+            app.open_prefs(prefs::PrefsPage::Apps);
+        }
         if app.smoke == SmokeMode::PerfCheck {
             app.perf_check = Some(perfrun::PerfCheck::new(perf_check.unwrap_or_default()));
         }
@@ -1048,7 +1055,7 @@ impl OpenStationApp {
                 app.assistant_demo(m);
             }
             Some("aiproviders") => {
-                app.show_preferences = true;
+                app.open_prefs(prefs::PrefsPage::Ai);
                 app.assistant_prefs_demo();
             }
             // The assistant loads a skill; Preferences at Skills (M8-5a1).

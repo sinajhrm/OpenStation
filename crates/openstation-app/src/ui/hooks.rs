@@ -368,7 +368,7 @@ impl OpenStationApp {
             Call::new("simulate"),
         ]);
         self.console.open = true;
-        self.show_preferences = true;
+        self.open_prefs(super::prefs::PrefsPage::Automation);
         self.hooks_ui.scroll = 3;
     }
 }

@@ -145,7 +145,7 @@ controller, and keep restorable backups. See `docs/charter.md` for scope.
   of the part you start the drag on (a small ring marks it), so what you
   look at stays put. The axis triad in the corner shows the world axes;
   click X, Y or Z to look along it.
-- **Other mouse modes** (**Edit ▸ Preferences ▸ Mouse**, or the command
+- **Other mouse modes** (**Edit ▸ Preferences ▸ Mouse and keyboard**, or the command
   `settings.navigation`), for hands used to another program:
 
   | Mode | Turn | Pan | Zoom (besides the wheel) | Box select |
@@ -856,7 +856,7 @@ folder**, or `log.folder`). Each run has its own file,
 at most 5 MiB. Verification runs, `--script` and `--exec` keep their log
 in memory only.
 
-**How much it keeps.** Edit ▸ Preferences ▸ **Log detail**: error, warn,
+**How much it keeps.** Edit ▸ Preferences ▸ Developer ▸ **Log detail**: error, warn,
 info (the default), debug, trace or off; or `log.level level=debug`. To
 change it for one run only, set the environment variable
 `OPENSTATION_LOG=debug` before starting OpenStation.
@@ -1186,7 +1186,7 @@ words (`ai.skill.use name=openstation-reach args=Path_10`). A new chat
 takes the skills as they are when it begins; a chat already open keeps
 its own.
 
-**Your own skills.** Preferences ▸ AI ▸ Skills: type a name (lowercase
+**Your own skills.** Preferences ▸ Skills and memory ▸ Skills: type a name (lowercase
 letters, numbers and hyphens, for example `how-we-program-plates`) and
 when the assistant should use it, then press **New skill**
 (`ai.skill.new`). **Open folder** shows your skills folder
@@ -1502,7 +1502,7 @@ table, 50 mm above it, and show me the RAPID". They read the station,
 ask you when something is unclear, and show each change before it is
 made.
 
-**1. Switch it on.** Edit ▸ Preferences ▸ **AI applications (MCP)** ▸
+**1. Switch it on.** Edit ▸ Preferences ▸ **AI applications** ▸
 *Let AI applications on this computer work in OpenStation*.
 - It is **off** until you tick it.
 - It uses the local API's port and key. Only programs of your user on
@@ -1913,7 +1913,7 @@ what is under the pointer is drawn a little bolder too.
   theme), Standard, Vivid, Colour-blind safe, Print (light); **Outline**;
   **Behind solids** (paths, targets and frames behind parts dimmed, or
   hidden); **More…** opens Preferences.
-- **Edit ▸ Preferences ▸ 3D lines**: the same, plus each pen's **width**
+- **Edit ▸ Preferences ▸ 3D view ▸ 3D lines**: the same, plus each pen's **width**
   (Grid, World axes, Frames, Targets, Paths, Selected, Under the pointer,
   Previews, Tool trace, Measurements, Reach and boxes, Check marks, Tool
   and running move, Part edges) and what shows of it **behind solids**
@@ -3494,7 +3494,7 @@ pace is how fast you watch a run on the controller. The playback rate
   card: while the moment shown is inside a contact, both bodies are tinted
   red, a cross marks where they touch and a label names them ("Collision:
   tTool - Wall"). The red is the "Collisions" colour of View ▸ Lines
-  (Preferences ▸ 3D lines), so it changes with the colour set you choose.
+  (Preferences ▸ 3D view ▸ 3D lines), so it changes with the colour set you choose.
 - **Live highlight.** Tick "Live highlight" in the Collisions card (or type
   `collision.live on=true`): while you jog the robot or a run plays, where
   the robot stands is checked in the background and bodies in contact are
@@ -3688,7 +3688,12 @@ colour**, the interface **size** (Larger, Smaller, back to 100 %), the
 **Browser** and **Properties** panels, and the 3D view's background
 (**Gradient** or **Plain**). The theme button at the right end of the menu
 row (or Ctrl+Shift+L) switches to the next theme; **Preferences…**
-(Ctrl+,) has the same settings. **Help ▸ Keyboard shortcuts** (F1) lists every
+(Ctrl+,) has the same settings on its Appearance page. Preferences lists its
+pages on the left (Appearance, 3D view, Mouse and keyboard, Measuring,
+Automation, AI providers, Skills and memory, AI applications, Developer) under
+a search box that finds a page by the names of its settings; each page shows
+its settings in groups, and every change is saved at once. **Help ▸ Keyboard
+shortcuts** (F1) lists every
 command; **Change** a command's keys by pressing new ones (Esc cancels,
 Backspace leaves it without keys); a key another command had moves to
 the new one and the status line says so; **Reset** / **Reset all** bring

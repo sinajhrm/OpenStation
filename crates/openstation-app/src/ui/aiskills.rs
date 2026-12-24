@@ -249,7 +249,7 @@ impl OpenStationApp {
             std::sync::Mutex::new(script),
         )));
         self.focus_dock_panel(super::dock::DockPanel::Assistant);
-        self.show_preferences = true;
+        self.open_prefs(super::prefs::PrefsPage::Skills);
         self.assist.skills.scroll = true;
         let _ = self.run_call(&Call::new("ai.ask").with("text", "Program the plate."));
     }

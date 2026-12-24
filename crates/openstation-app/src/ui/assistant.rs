@@ -882,17 +882,17 @@ impl OpenStationApp {
             AiAct::Export => self.assist_export(),
             AiAct::Mode(m) => self.assist_run(Call::new("ai.mode").with("mode", m.id())),
             AiAct::Providers => {
-                self.show_preferences = true;
+                self.open_prefs(super::prefs::PrefsPage::Ai);
                 self.assist.scroll_prefs = true;
             }
             AiAct::Usage => self.assist_run(Call::new("ai.usage")),
             AiAct::Mcp(on) => self.assist_run(Call::new("mcp.serve").with("on", on)),
             AiAct::Apps => {
-                self.show_preferences = true;
+                self.open_prefs(super::prefs::PrefsPage::Apps);
                 self.ai.scroll_here = true;
             }
             AiAct::Models => {
-                self.show_preferences = true;
+                self.open_prefs(super::prefs::PrefsPage::Ai);
                 self.assist.models.scroll = true;
             }
         }
@@ -1088,7 +1088,7 @@ impl OpenStationApp {
             );
             ui.add_space(6.0);
             if super::kit::primary(ui, tw(W::AssistSetUp), true).clicked() {
-                self.show_preferences = true;
+                self.open_prefs(super::prefs::PrefsPage::Ai);
                 self.assist.scroll_prefs = true;
             }
             return;

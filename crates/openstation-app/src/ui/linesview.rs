@@ -236,7 +236,7 @@ impl OpenStationApp {
                     .with("hidden", if on { "default" } else { "hide" })
             }
             LinesAct::Prefs => {
-                self.show_preferences = true;
+                self.open_prefs(super::prefs::PrefsPage::View);
                 return;
             }
         };

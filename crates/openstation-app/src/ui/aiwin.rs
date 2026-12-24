@@ -988,7 +988,7 @@ impl OpenStationApp {
     pub(super) fn mcp_demo(&mut self, which: &str) {
         // Preferences at AI applications, the Windows entry shown.
         if which == "aisetup" {
-            self.show_preferences = true;
+            self.open_prefs(super::prefs::PrefsPage::Apps);
             self.ai.scroll_here = true;
             self.mcp_show_setup(Client::WindowsAgents);
             return;
