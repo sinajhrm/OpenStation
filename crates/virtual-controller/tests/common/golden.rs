@@ -950,20 +950,15 @@ fn read_golden(path: &Path) -> String {
 
 /// Runs of unit tests that have no golden text, as (test, run); run 0
 /// stands for every run of the test. The tests themselves run and assert
-/// as always.
+/// as always. An entry is for a run whose numbers another package is
+/// changing on purpose at the same time; it names that package, and it
+/// goes, with the test's file blessed, once that change has landed.
 ///
-/// Both programs have a zoned point where the path of linear moves turns
-/// by more than 150 degrees. How the path planner treats such a corner is
-/// being changed (plan package M3-c10), so their numbers are not pinned
-/// here. Pin them once that change has landed: remove the entry and bless
-/// the test's file.
-const NOT_PINNED: &[(&str, usize)] = &[
-    // MoveL p1, z20 and straight back: a turn of 180 degrees.
-    ("a_zone_on_a_straight_reversal_is_logged_as_a_stop", 0),
-    // Its fourth program: MoveL pD, z50 and then MoveL pA, a turn of 153
-    // degrees.
-    ("movej_then_movel_corner_is_a_stop_point_with_a_note", 4),
-];
+/// None at present. Two runs with a zoned point where the path of linear
+/// moves turns by more than 150 degrees stood here while the planner's
+/// treatment of such a corner was changed (plan package M3-c10); they are
+/// pinned since 2026-12-24.
+const NOT_PINNED: &[(&str, usize)] = &[];
 
 fn not_pinned(test: &str, run: usize) -> bool {
     NOT_PINNED
