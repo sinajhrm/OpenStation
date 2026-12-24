@@ -28,6 +28,7 @@ mod assistant;
 mod browser;
 mod cell;
 mod clip;
+mod closest;
 mod code;
 mod console;
 mod context;

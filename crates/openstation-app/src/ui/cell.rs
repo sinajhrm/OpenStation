@@ -2609,92 +2609,53 @@ impl OpenStationApp {
                 );
             }
 
-            // Closest approaches: where to look first, one click away.
-            egui::CollapsingHeader::new(tc(C::Insights))
-                .id_salt("cell_insights")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(tc(C::InsightsHint)).small().weak());
-                    let near = |rad: f64| rad.to_degrees() < 5.0;
-                    let mut row = |ui: &mut egui::Ui, text: String, warn: bool, t: f64| {
-                        ui.horizontal(|ui| {
-                            if ui.small_button(tc(C::Go)).clicked() {
-                                jump = Some(t);
-                            }
-                            let text = format!("{text}   t = {t:.1} s");
-                            if warn {
-                                ui.colored_label(ui.visuals().warn_fg_color, text);
-                            } else {
-                                ui.label(text);
-                            }
-                        });
-                    };
-                    let p = &ins.path;
-                    if let Some((v, t)) = p.peak_speed {
-                        row(ui, fill(tc(C::PeakSpeed), &[&format!("{v:.0}")]), false, t);
-                    }
-                    if let Some((v, t)) = p.peak_cartesian {
-                        row(ui, fill(tc(C::PeakPath), &[&format!("{v:.0}")]), false, t);
-                    }
-                    if let Some((a5, t)) = p.wrist {
-                        let deg = format!("{:.1}", a5.to_degrees());
-                        row(ui, fill(tc(C::WristLine), &[&deg]), near(a5), t);
-                    }
-                    for (axis, m) in p.limit_margin.iter().enumerate() {
-                        if let Some((margin, t)) = m {
-                            let deg = format!("{:.1}", margin.to_degrees());
-                            row(
-                                ui,
-                                fill(tc(C::LimitLine), &[&(axis + 1), &deg]),
-                                near(*margin),
-                                *t,
-                            );
-                        }
-                    }
-                    // Where the cycle time goes: moves held back below
-                    // their speed data.
-                    if !ins.slow.is_empty() {
-                        let over: f64 = ins.slow.iter().map(SlowMove::over_s).sum();
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            fill(tc(C::SlowHeader), &[&ins.slow.len(), &format!("{over:.1}")]),
-                        )
-                        .on_hover_text(tc(C::SlowHint));
-                        if ins.start == RunStart::Given
-                            && ui
-                                .small_button(tc(C::WarmAgain))
-                                .on_hover_text(tc(C::StartHint))
-                                .clicked()
-                        {
-                            warm_again = true;
-                        }
-                        for s in ins.slow.iter().take(SLOW_ROWS) {
-                            let at = ins.marks.get(s.mark).and_then(|m| m.at);
-                            row(
-                                ui,
-                                fill(
-                                    tc(C::SlowLine),
-                                    &[
-                                        &cell.describe_at(at),
-                                        &format!("{:.1}", s.actual_s),
-                                        &format!("{:.1}", s.programmed_s),
-                                    ],
-                                ),
-                                true,
-                                s.t_start,
-                            );
-                        }
-                    }
-                    ui.checkbox(&mut self.trace_by_speed, tc(C::SpeedColors));
-                    if self.trace_by_speed
-                        && let Some((v, _)) = p.peak_speed
+            // Closest approaches: where to look first, one click away (the
+            // same section as the station's Run tab).
+            let trace_by_speed = &mut self.trace_by_speed;
+            let more = |ui: &mut egui::Ui, jump: &mut Option<f64>| {
+                // Where the cycle time goes: moves held back below their
+                // speed data.
+                if !ins.slow.is_empty() {
+                    let over: f64 = ins.slow.iter().map(SlowMove::over_s).sum();
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        fill(tc(C::SlowHeader), &[&ins.slow.len(), &format!("{over:.1}")]),
+                    )
+                    .on_hover_text(tc(C::SlowHint));
+                    if ins.start == RunStart::Given
+                        && ui
+                            .small_button(tc(C::WarmAgain))
+                            .on_hover_text(tc(C::StartHint))
+                            .clicked()
                     {
-                        ui.label(
-                            egui::RichText::new(fill(tc(C::SpeedLegend), &[&format!("{v:.0}")]))
-                                .small(),
-                        );
+                        warm_again = true;
                     }
-                });
+                    for s in ins.slow.iter().take(SLOW_ROWS) {
+                        let at = ins.marks.get(s.mark).and_then(|m| m.at);
+                        let text = fill(
+                            tc(C::SlowLine),
+                            &[
+                                &cell.describe_at(at),
+                                &format!("{:.1}", s.actual_s),
+                                &format!("{:.1}", s.programmed_s),
+                            ],
+                        );
+                        super::closest::go_row(ui, text, true, s.t_start, jump);
+                    }
+                }
+                ui.checkbox(trace_by_speed, tc(C::SpeedColors));
+                if *trace_by_speed && let Some((v, _)) = ins.path.peak_speed {
+                    ui.label(
+                        egui::RichText::new(fill(tc(C::SpeedLegend), &[&format!("{v:.0}")]))
+                            .small(),
+                    );
+                }
+            };
+            if let Some(t) =
+                super::closest::closest_section(ui, "cell_insights", &ins.path, &ins.closest, more)
+            {
+                jump = Some(t);
+            }
 
             if !st.signals.is_empty() {
                 egui::CollapsingHeader::new(tc(C::Outputs))
@@ -4447,11 +4408,7 @@ impl OpenStationApp {
         let label = fill(tc(C::RunLabel), &[&insights.entry]);
         self.install_run(
             label,
-            Simulation {
-                source: String::new(),
-                diagnostics: Vec::new(),
-                report,
-            },
+            Simulation::new(String::new(), Vec::new(), report),
             Some(insights),
             rate,
             take_over,

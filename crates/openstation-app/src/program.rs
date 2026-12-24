@@ -650,6 +650,32 @@ pub struct Simulation {
     pub diagnostics: Vec<Diagnostic>,
     /// The virtual controller's run report.
     pub report: RunReport,
+    /// This run's Closest approaches, worked out the first time they are
+    /// asked for. It belongs to the run, so a new run never shows an older
+    /// run's numbers, however alike their timings.
+    path_stats: std::sync::OnceLock<crate::imported::PathStats>,
+}
+
+impl Simulation {
+    /// A finished run.
+    #[must_use]
+    pub fn new(source: String, diagnostics: Vec<Diagnostic>, report: RunReport) -> Self {
+        Self {
+            source,
+            diagnostics,
+            report,
+            path_stats: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The run's [`crate::imported::PathStats`] as a station's run gives
+    /// them (computed once per run on `robot`, the robot it ran on).
+    #[must_use]
+    pub fn path_stats(&self, robot: &kine::model::RobotModel) -> crate::imported::PathStats {
+        *self
+            .path_stats
+            .get_or_init(|| crate::imported::station_path_stats(robot, &self.report))
+    }
 }
 
 /// Why a simulation could not run (a run that fails *inside* the virtual
@@ -1194,11 +1220,7 @@ pub fn run_source(
         ..ExecOptions::default()
     };
     let report = exec::execute(&module, model, &opts);
-    Ok(Simulation {
-        source: built.source,
-        diagnostics: built.diagnostics,
-        report,
-    })
+    Ok(Simulation::new(built.source, built.diagnostics, report))
 }
 
 /// Build and run the program on the virtual controller, starting from the
@@ -1592,6 +1614,53 @@ mod tests {
         let mid = joints_at(&traj, 0.25).unwrap();
         assert!((mid[0] - 0.25).abs() < 1e-12);
         assert!(joints_at(&[], 0.0).is_none());
+    }
+
+    #[test]
+    fn each_run_keeps_its_own_closest_approaches() {
+        // Two runs alike in cycle time and in their counts of samples,
+        // marks and closest approaches, but not in their joints: a target
+        // turned about its tool axis between them.
+        let run = |a5: f64| {
+            let span = program_ir::ir::Span::new(20, 24);
+            let report = RunReport {
+                cycle_time_s: 2.5,
+                marks: vec![exec::ExecMark {
+                    t_start: 1.0,
+                    t_end: 2.5,
+                    span,
+                }],
+                closest: vec![exec::MoveClosest {
+                    span,
+                    label: "MoveL",
+                    target: "p1".to_owned(),
+                    wrist: (a5, 2.0),
+                    shoulder: (900.0, 2.0),
+                    elbow: (0.7, 2.0),
+                }],
+                trajectory: vec![
+                    TrajSample {
+                        t: 1.5,
+                        joints: [0.0, 0.0, 0.0, 0.0, 0.8, 0.0],
+                    },
+                    TrajSample {
+                        t: 2.0,
+                        joints: [0.0, 0.0, 0.0, 0.0, a5, 0.0],
+                    },
+                ],
+                ..RunReport::default()
+            };
+            Simulation::new(String::new(), Vec::new(), report)
+        };
+        let robot = kine::model::RobotModel::irb4600_40_255();
+        let near = run(0.05);
+        let far = run(0.6);
+        assert_eq!(near.path_stats(&robot).wrist, Some((0.05, 2.0)));
+        // The second run's numbers are its own, not the first run's.
+        assert_eq!(far.path_stats(&robot).wrist, Some((0.6, 2.0)));
+        assert_ne!(near.path_stats(&robot), far.path_stats(&robot));
+        // A parked copy of a run is the same run: same numbers.
+        assert_eq!(near.clone().path_stats(&robot), near.path_stats(&robot));
     }
 
     #[test]

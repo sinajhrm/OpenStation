@@ -296,11 +296,11 @@ impl AppAutomation {
         if let Some(robot) = &mut self.state.robot {
             robot.set_joints(&mut self.state.station, report.final_joints);
         }
-        self.last_sim = Some(Simulation {
-            source: cell.build.image.source.clone(),
-            diagnostics: Vec::new(),
+        self.last_sim = Some(Simulation::new(
+            cell.build.image.source.clone(),
+            Vec::new(),
             report,
-        });
+        ));
         if let Some(err) = outcome {
             return Err(AutomationError::InvalidState {
                 reason: format!("the program failed: {}", err.message),

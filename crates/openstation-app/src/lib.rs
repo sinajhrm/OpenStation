@@ -66,6 +66,8 @@
 //!   colour), each change one undo step, and the station's global mode.
 //! - [`mcpserve`]: the MCP server's ways in (stdio, the window's local
 //!   API, HTTP) and headless serving.
+//! - [`singularities`]: which linear and circular moves of the last run
+//!   came near a singularity (`motion.singularities`, both Run tabs).
 
 pub mod agent;
 pub mod align;
@@ -110,6 +112,7 @@ pub mod selection;
 pub mod server;
 pub mod settings;
 pub mod shot;
+pub mod singularities;
 pub mod state;
 pub mod transform;
 pub mod ui;

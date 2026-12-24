@@ -57,6 +57,8 @@ pub struct Headless {
     t: f64,
     /// What the last frame drew.
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// The window's size for the next frames ([`SIZE`] unless set).
+    size: egui::Vec2,
 }
 
 impl Headless {
@@ -81,14 +83,33 @@ impl Headless {
             app,
             t: 0.0,
             shapes: Vec::new(),
+            size: SIZE,
         }
     }
 
-    /// Run `n` frames, 1/60 s apart, at [`SIZE`].
+    /// The window's size for the next frames: a tall window lays out a
+    /// long panel whole (egui draws no label outside the window).
+    pub fn set_size(&mut self, size: egui::Vec2) {
+        self.size = size;
+    }
+
+    /// Show the Run tab of what is open, as a click on Simulation does: the
+    /// station's Run panel, or an opened backup's Run tab.
+    pub fn show_run_tab(&mut self) {
+        if self.app.automation.state.cell.is_some() {
+            self.app.cell_ui.tab = super::cell::CellTab::Run;
+        } else {
+            self.app.station_tab = super::StationTab::Simulation;
+        }
+        self.app.show_properties = true;
+    }
+
+    /// Run `n` frames, 1/60 s apart, at the window's size ([`SIZE`] unless
+    /// [`Headless::set_size`] changed it).
     pub fn frames(&mut self, n: usize) {
         for _ in 0..n {
             let mut raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 time: Some(self.t),
                 predicted_dt: FRAME_S as f32,
                 ..egui::RawInput::default()
@@ -143,6 +164,15 @@ impl Headless {
     pub fn run(&mut self, line: &str) -> Result<Outcome, ApiError> {
         let call = Call::parse(line)?;
         self.app.run_call(&call)
+    }
+
+    /// [`Headless::run`] for a call already built (a value with line
+    /// breaks, such as a module's text for `rapid.write`).
+    ///
+    /// # Errors
+    /// The command's own refusal.
+    pub fn call(&mut self, call: &Call) -> Result<Outcome, ApiError> {
+        self.app.run_call(call)
     }
 
     /// The status bar's sentence.

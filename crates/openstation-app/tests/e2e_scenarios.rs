@@ -4811,3 +4811,221 @@ fn sc_m3_12_motion_settings_change_the_run() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The program of SC-M3-13, shared with the window check in
+/// `ui_headless.rs`.
+#[path = "common/singular_moves.rs"]
+#[allow(dead_code)]
+mod singular_moves;
+
+/// SC-M3-13: singularities are reported per move (M3-c4 measures, M3-c8
+/// reports): the run log, `motion.singularities` and the Run tabs' Closest
+/// approaches name the moves that came near a singularity, for a station
+/// and for an opened backup alike. The distances and the limits (2°,
+/// 50 mm, 2°) are OpenStation's (A-M3-6).
+#[test]
+fn sc_m3_13_singularities_reported_per_move() {
+    use openstation_app::api::Call;
+    use singular_moves::{MOVES, SingularMoves};
+    use virtual_controller::exec::MoveClosest;
+
+    let deg = |d: f64| d.to_radians();
+    let targets = |closest: &[MoveClosest]| -> Vec<(&'static str, String)> {
+        closest
+            .iter()
+            .map(|c| (c.label, c.target.clone()))
+            .collect()
+    };
+    let four = [
+        ("MoveL", "pM313A".to_owned()),
+        ("MoveL", "pM313B".to_owned()),
+        ("MoveL", "pM313C".to_owned()),
+        ("MoveL", "pM313D".to_owned()),
+    ];
+    let wrist_row = |c: &MoveClosest| {
+        format!(
+            "t={:.3} s  MoveL {}  wrist: axis 5 {:.2}° from 0° or 180°",
+            c.wrist.1,
+            c.target,
+            c.wrist.0.to_degrees()
+        )
+    };
+    let shoulder_row = |c: &MoveClosest| {
+        format!(
+            "t={:.3} s  MoveL {}  shoulder: wrist centre {:.1} mm from axis 1",
+            c.shoulder.1, c.target, c.shoulder.0
+        )
+    };
+    let summary = "2 of 4 linear or circular moves came near a singularity in the last run \
+                   (limits: wrist 2°, shoulder 50 mm, elbow 2°)";
+
+    // GIVEN the demo station with a program of four MoveLs (Code to
+    // Station keeps plain moves to declared targets with predefined data):
+    // the second near the wrist singularity, the fourth near the shoulder
+    // singularity, the first and third far from all.
+    let mut app = AppAutomation::new(AppState::demo());
+    let robot = app.state.robot.as_ref().unwrap();
+    let model = robot.model.clone();
+    let base = app.state.station.world_pose(robot.base).unwrap();
+    let moves = SingularMoves::new(&model);
+    let text = format!(
+        "MODULE M3Singular\n{}\
+         \x20   PROC main()\n\
+         \x20       Path_M3_13;\n\
+         \x20   ENDPROC\n\
+         \x20   PROC Path_M3_13()\n{MOVES}\
+         \x20   ENDPROC\n\
+         ENDMODULE\n",
+        moves.decls(&model, &base),
+    );
+    let said = m3::run(&mut app, Call::new("rapid.write").with("text", &text)).unwrap();
+    assert!(
+        said.message
+            .starts_with("the RAPID is now the station's program"),
+        "{}",
+        said.message
+    );
+
+    // WHEN the station is simulated.
+    let out = m3::run(&mut app, Call::new("simulate")).unwrap();
+    assert!(out.message.starts_with("ran main"), "{}", out.message);
+
+    // THEN the run is clean and has one closest approach per MoveL.
+    let report = app.last_sim.as_ref().unwrap().report.clone();
+    assert!(report.error.is_none(), "{:?}", report.error);
+    assert_eq!(targets(&report.closest), four);
+    let (a, b, c, d) = (
+        &report.closest[0],
+        &report.closest[1],
+        &report.closest[2],
+        &report.closest[3],
+    );
+    // The far moves are far from every singularity …
+    for far in [a, c] {
+        assert!(far.wrist.0 > deg(5.0), "{far:?}");
+        assert!(far.shoulder.0 > 200.0, "{far:?}");
+        assert!(far.elbow.0 > deg(5.0), "{far:?}");
+    }
+    // … the second comes within 0.5° of the wrist singularity and is far
+    // from the others …
+    assert!(b.wrist.0 <= deg(0.5) + 1e-6, "{b:?}");
+    assert!(b.shoulder.0 > 200.0 && b.elbow.0 > deg(5.0), "{b:?}");
+    // … and the fourth's wrist centre passes 30 mm from axis 1 at the
+    // middle of its line: the samples (10 mm apart at v500) read 30 mm to
+    // sqrt(30² + 5²) = 30.41 mm.
+    assert!(d.shoulder.0 >= 30.0 - 1e-6 && d.shoulder.0 <= 30.5, "{d:?}");
+    assert!(d.wrist.0 > deg(5.0) && d.elbow.0 > deg(5.0), "{d:?}");
+
+    // WHEN the moves near a singularity are asked for.
+    let out = m3::run(&mut app, Call::new("motion.singularities")).unwrap();
+    // THEN exactly the second (wrist) and the fourth (shoulder) are listed,
+    // in time order, with their time and closest value.
+    assert_eq!(out.message, summary);
+    assert_eq!(out.rows, [wrist_row(b), shoulder_row(d)]);
+    // AND the run log has one note for each of those two moves, none for
+    // the others.
+    let notes: Vec<&String> = report
+        .log
+        .iter()
+        .filter(|l| l.starts_with("note: ") && l.contains(" singularity "))
+        .collect();
+    assert_eq!(notes.len(), 2, "{notes:#?}");
+    assert!(
+        notes[0].starts_with("note: MoveL pM313B: near the wrist singularity (axis 5 at "),
+        "{}",
+        notes[0]
+    );
+    assert!(
+        notes[1]
+            .starts_with("note: MoveL pM313D: near the shoulder singularity (wrist centre 30 mm"),
+        "{}",
+        notes[1]
+    );
+
+    // WHEN the wrist limit is 0.25°.
+    let out = m3::run(
+        &mut app,
+        Call::parse("motion.singularities wrist=0.25").unwrap(),
+    )
+    .unwrap();
+    // THEN the second move is listed only if it came within 0.25° (worked
+    // out from the run, not assumed).
+    let expected: Vec<String> = if b.wrist.0 < deg(0.25) {
+        vec![wrist_row(b), shoulder_row(d)]
+    } else {
+        vec![shoulder_row(d)]
+    };
+    assert_eq!(out.rows, expected);
+    assert!(
+        out.message
+            .ends_with("(limits: wrist 0.25°, shoulder 50 mm, elbow 2°)"),
+        "{}",
+        out.message
+    );
+    let station_rows = (b.clone(), d.clone());
+
+    // AND the same program as a routine of the synthetic backup.
+    let (dir, mut app) = m3::open_sample_backup("sc-m3-13");
+    let model = m3::cell(&app).robot().clone();
+    let base = m3::cell(&app).base;
+    let moves = SingularMoves::new(&model);
+    m3::add_to_seams(
+        &mut app,
+        &moves.decls(&model, &base),
+        &format!("    PROC Sc_M3_13()\n{MOVES}    ENDPROC\n"),
+    );
+    let out = m3::run(&mut app, Call::new("simulate").with("entry", "Sc_M3_13")).unwrap();
+    assert!(out.message.starts_with("ran Sc_M3_13"), "{}", out.message);
+    let insights = m3::insights(&app, "Sc_M3_13");
+    // The backup keeps the run's closest approaches with its insights.
+    assert_eq!(
+        insights.closest,
+        app.last_sim.as_ref().unwrap().report.closest
+    );
+    assert_eq!(targets(&insights.closest), four);
+    let (bb, bd) = (insights.closest[1].clone(), insights.closest[3].clone());
+    // The same moves came as close as in the station (the same axes from
+    // the robot's base; the station writes its program with six decimals).
+    let (sb, sd) = station_rows;
+    assert!((bb.wrist.0 - sb.wrist.0).abs() < deg(0.01), "{bb:?} {sb:?}");
+    assert!(
+        (bd.shoulder.0 - sd.shoulder.0).abs() < 0.05,
+        "{bd:?} {sd:?}"
+    );
+    let out = m3::run(&mut app, Call::new("motion.singularities")).unwrap();
+    // THEN it lists the same two moves (one window, both sources).
+    assert_eq!(out.message, summary);
+    assert_eq!(out.rows, [wrist_row(&bb), shoulder_row(&bd)]);
+    // AND its run log has the same two notes: B's wrist, D's shoulder.
+    let notes: Vec<String> = m3::log(&app)
+        .into_iter()
+        .filter(|l| l.starts_with("note: ") && l.contains(" singularity "))
+        .collect();
+    assert_eq!(notes.len(), 2, "{notes:#?}");
+    assert!(
+        notes[0].starts_with("note: MoveL pM313B: near the wrist singularity (axis 5 at "),
+        "{}",
+        notes[0]
+    );
+    assert!(
+        notes[1]
+            .starts_with("note: MoveL pM313D: near the shoulder singularity (wrist centre 30 mm"),
+        "{}",
+        notes[1]
+    );
+
+    // AND after an edit of the backup the run is stale: still listed,
+    // and said.
+    m3::run(
+        &mut app,
+        Call::parse("move targets=pM313A0 d=0,0,1").unwrap(),
+    )
+    .unwrap();
+    let out = m3::run(&mut app, Call::new("motion.singularities")).unwrap();
+    assert_eq!(out.rows, [wrist_row(&bb), shoulder_row(&bd)]);
+    assert_eq!(
+        out.message,
+        format!("{summary} — the backup changed since this run; simulate again for current values")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

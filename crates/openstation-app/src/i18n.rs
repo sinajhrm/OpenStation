@@ -375,7 +375,16 @@ pub enum CellText {
     PeakSpeed,
     PeakPath,
     WristLine,
+    ShoulderLine,
+    ElbowLine,
     LimitLine,
+    NearHeader,
+    NearNone,
+    NearLimits,
+    NearHint,
+    NearWrist,
+    NearShoulder,
+    NearElbow,
     Go,
     SpeedColors,
     SpeedLegend,
@@ -637,14 +646,30 @@ pub fn tc(key: CellText) -> &'static str {
         C::InsightsHint => {
             "Go puts the robot at that moment of the run and shows the running line. \
              Values come from the simulation. A5 = 0° is the wrist singularity (axes 4 \
-             and 6 aligned); it matters where the TCP follows a path (MoveL/MoveC). \
-             Highlighted under 5°: a display threshold chosen by OpenStation, not an ABB \
-             limit."
+             and 6 aligned), the wrist centre on the axis-1 line the shoulder singularity, \
+             the arm stretched straight or folded flat the elbow singularity; they matter \
+             where the TCP follows a path (MoveL/MoveC). Highlighted: A5 and joint limits \
+             under 5°, the shoulder under 50 mm, the elbow under 2°; thresholds chosen by \
+             OpenStation, not ABB limits."
         }
         C::PeakSpeed => "Peak TCP speed {} mm/s",
         C::PeakPath => "Peak in MoveL/MoveC {} mm/s",
         C::WristLine => "A5 nearest 0° in MoveL/MoveC: {}°",
+        C::ShoulderLine => "Wrist centre nearest axis 1 in MoveL/MoveC: {} mm",
+        C::ElbowLine => "Arm nearest straight or folded flat in MoveL/MoveC: {}°",
         C::LimitLine => "A{} nearest its limit: {}° away",
+        C::NearHeader => "Moves near a singularity: {} of {} ({})",
+        C::NearNone => "No MoveL/MoveC came near a singularity ({}).",
+        C::NearLimits => "wrist {}°, shoulder {} mm, elbow {}°",
+        C::NearHint => {
+            "Each linear or circular move whose closest approach is under the limits, \
+             with its closest value; the same list as the command motion.singularities \
+             at its default limits (OpenStation's choice, not ABB's). Joint moves are not \
+             listed: interpolating the axes passes a singular posture without trouble."
+        }
+        C::NearWrist => "{} {}: wrist, A5 {}° from 0° or 180°",
+        C::NearShoulder => "{} {}: shoulder, wrist centre {} mm from axis 1",
+        C::NearElbow => "{} {}: elbow, {}° from straight or folded flat",
         C::Go => "Go",
         C::SpeedColors => "Color the TCP path by speed",
         C::SlowHeader => "Slower than their speed data: {} move(s), {} s over",

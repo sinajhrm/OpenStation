@@ -754,6 +754,14 @@ pub struct PathStats {
     /// Smallest |axis 5| during linear and circular moves, and when: the
     /// wrist is singular at axis 5 = 0 (axes 4 and 6 aligned).
     pub wrist: Option<(f64, f64)>,
+    /// Smallest distance of the wrist centre from the axis-1 line during
+    /// linear and circular moves (mm), and when: the shoulder singularity
+    /// ([`kine::ik::SingularityDistance::shoulder_mm`]).
+    pub shoulder: Option<(f64, f64)>,
+    /// Smallest angle of the arm from stretched straight or folded flat
+    /// during linear and circular moves (rad), and when: the elbow
+    /// singularity ([`kine::ik::SingularityDistance::elbow_rad`]).
+    pub elbow: Option<(f64, f64)>,
     /// Per axis, the smallest distance to either joint limit and when.
     pub limit_margin: [Option<(f64, f64)>; 6],
 }
@@ -793,6 +801,10 @@ impl PathStats {
         for sample in trajectory {
             if in_cartesian(&mut c, sample.t) {
                 lower(&mut s.wrist, sample.joints[4].abs(), sample.t);
+                if let Some(d) = ik::singularity_distance(robot, &sample.joints) {
+                    lower(&mut s.shoulder, d.shoulder_mm, sample.t);
+                    lower(&mut s.elbow, d.elbow_rad, sample.t);
+                }
             }
             for (axis, slot) in s.limit_margin.iter_mut().enumerate() {
                 if let Some(lim) = robot.limits.get(axis) {
@@ -970,6 +982,61 @@ pub fn tcp_speeds(tcp: &[(f64, DVec3)], motions: &[MotionSpan]) -> Vec<Option<f6
     out
 }
 
+/// The TCP speed at each trace sample ([`tcp_speeds`]) and the
+/// [`PathStats`] of a run: one computation for a backup's run
+/// ([`ImportedCell::simulate`]) and a station's ([`station_path_stats`]),
+/// so both Run tabs show the same Closest approaches. `tcp` in any one
+/// frame (speeds do not depend on it), `motions` sorted by time.
+#[must_use]
+pub fn run_path_stats(
+    robot: &RobotModel,
+    trajectory: &[TrajSample],
+    tcp: &[(f64, DVec3)],
+    motions: &[MotionSpan],
+) -> (Vec<Option<f64>>, PathStats) {
+    let speeds = tcp_speeds(tcp, motions);
+    let stats = PathStats::of(robot, trajectory, tcp, &speeds, motions);
+    (speeds, stats)
+}
+
+/// The timed instructions of a station's run, for [`run_path_stats`]: a
+/// station knows no moves by position as a backup's build does, so an
+/// instruction that took time is a motion of the program's one tool (a
+/// wait does not move the TCP, so it adds no speed), and it is linear or
+/// circular when the run reported its closest approaches
+/// ([`RunReport::closest`], one per executed `MoveL` / `MoveC`). A program
+/// written in the RAPID tab that changes tools between back-to-back moves
+/// would show the tool change as a speed here.
+#[must_use]
+pub fn station_motions(report: &RunReport) -> Vec<MotionSpan> {
+    let cartesian: std::collections::HashSet<(usize, usize)> = report
+        .closest
+        .iter()
+        .map(|c| (c.span.start, c.span.end))
+        .collect();
+    let mut motions: Vec<MotionSpan> = report
+        .marks
+        .iter()
+        .filter(|m| m.t_end > m.t_start + TIME_EPS)
+        .map(|m| MotionSpan {
+            t_start: m.t_start,
+            t_end: m.t_end,
+            cartesian: cartesian.contains(&(m.span.start, m.span.end)),
+            tool: Some(0),
+        })
+        .collect();
+    motions.sort_by(|a, b| a.t_start.total_cmp(&b.t_start));
+    motions
+}
+
+/// The [`PathStats`] of a station's run (its report as the virtual
+/// controller gave it; the TCP trace stays in the robot's base frame).
+#[must_use]
+pub fn station_path_stats(robot: &RobotModel, report: &RunReport) -> PathStats {
+    let tcp: Vec<(f64, DVec3)> = report.tcp_trace.iter().map(|s| (s.t, s.pos)).collect();
+    run_path_stats(robot, &report.trajectory, &tcp, &station_motions(report)).1
+}
+
 /// One executed instruction, located in the cell's files.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MarkAt {
@@ -1009,6 +1076,10 @@ pub struct RunInsights {
     pub tcp_speed: Vec<Option<f64>>,
     /// Closest approaches to singularity and joint limits, peak speed.
     pub path: PathStats,
+    /// How close each executed `MoveL` / `MoveC` came to each singularity
+    /// ([`RunReport::closest`], copied): what `motion.singularities` and the
+    /// Run tab list per move.
+    pub closest: Vec<exec::MoveClosest>,
     /// Linear and circular moves far slower than their speed data, the
     /// most time lost first ([`slow_moves`]).
     pub slow: Vec<SlowMove>,
@@ -3261,14 +3332,7 @@ fn insights(job: &SimJob, report: &RunReport, wall_s: f64) -> RunInsights {
         })
         .collect();
     motions.sort_by(|a, b| a.t_start.total_cmp(&b.t_start));
-    let tcp_speed = tcp_speeds(&tcp_world, &motions);
-    let path = PathStats::of(
-        &job.robot,
-        &report.trajectory,
-        &tcp_world,
-        &tcp_speed,
-        &motions,
-    );
+    let (tcp_speed, path) = run_path_stats(&job.robot, &report.trajectory, &tcp_world, &motions);
     // The engine runs at speed data × override (exec.rs).
     let ovr = job.opts.speed_override.clamp(1e-3, 1.0);
     let timed: Vec<TimedMove> = marks
@@ -3317,6 +3381,7 @@ fn insights(job: &SimJob, report: &RunReport, wall_s: f64) -> RunInsights {
         tcp_world,
         tcp_speed,
         path,
+        closest: report.closest.clone(),
         slow,
         start: RunStart::Given,
     }
@@ -4508,6 +4573,63 @@ mod tests {
     }
 
     #[test]
+    fn a_station_runs_linear_moves_are_those_with_closest_approaches() {
+        let mark = |t_start: f64, t_end: f64, at: usize| exec::ExecMark {
+            t_start,
+            t_end,
+            span: pir::Span::new(at, at + 4),
+        };
+        let report = RunReport {
+            // A joint move, an instant signal change, a linear move.
+            marks: vec![mark(0.0, 1.0, 0), mark(1.0, 1.0, 10), mark(1.0, 2.5, 20)],
+            closest: vec![exec::MoveClosest {
+                span: pir::Span::new(20, 24),
+                label: "MoveL",
+                target: "p1".to_owned(),
+                wrist: (0.5, 2.0),
+                shoulder: (900.0, 2.0),
+                elbow: (0.7, 2.0),
+            }],
+            ..RunReport::default()
+        };
+        let motions = station_motions(&report);
+        assert_eq!(
+            motions,
+            [
+                MotionSpan {
+                    t_start: 0.0,
+                    t_end: 1.0,
+                    cartesian: false,
+                    tool: Some(0),
+                },
+                MotionSpan {
+                    t_start: 1.0,
+                    t_end: 2.5,
+                    cartesian: true,
+                    tool: Some(0),
+                },
+            ]
+        );
+        // Only the linear move's samples count for the wrist.
+        let robot = RobotModel::irb4600_40_255();
+        let report = RunReport {
+            trajectory: vec![
+                TrajSample {
+                    t: 0.5,
+                    joints: [0.0, 0.0, 0.0, 0.0, 0.01, 0.0],
+                },
+                TrajSample {
+                    t: 2.0,
+                    joints: [0.0, 0.0, 0.0, 0.0, 0.3, 0.0],
+                },
+            ],
+            ..report
+        };
+        let s = station_path_stats(&robot, &report);
+        assert_eq!(s.wrist, Some((0.3, 2.0)));
+    }
+
+    #[test]
     fn path_stats_find_the_closest_approaches() {
         let robot = RobotModel::irb4600_40_255();
         let point = |t: f64, a1: f64, a5: f64| TrajSample {
@@ -4554,6 +4676,12 @@ mod tests {
         assert_eq!(s.wrist, Some((0.2, 3.0)));
         assert_eq!(s.peak_speed, Some((80.0, 4.0)));
         assert_eq!(s.peak_cartesian, Some((80.0, 4.0)));
+        // Shoulder and elbow: the linear move's samples only (axes 2 and 3
+        // at 0 in both, so the first keeps the minimum).
+        let d = ik::singularity_distance(&robot, &[0.0; 6]).unwrap();
+        assert_eq!(s.shoulder, Some((d.shoulder_mm, 3.0)));
+        assert_eq!(s.elbow, Some((d.elbow_rad, 3.0)));
+        assert!(d.shoulder_mm > 100.0 && d.elbow_rad > 0.01, "{d:?}");
         let joint_only = [motions[0]];
         let s = PathStats::of(
             &robot,
@@ -4563,7 +4691,7 @@ mod tests {
             &joint_only,
         );
         assert_eq!((s.peak_speed, s.peak_cartesian), (Some((50.0, 2.0)), None));
-        assert_eq!(s.wrist, None);
+        assert_eq!((s.wrist, s.shoulder, s.elbow), (None, None, None));
         let s = PathStats::of(&robot, &trajectory, &tcp, &speeds, &motions);
         // Axis 1 came within (limit - 3.0 rad) of its upper limit at t = 2.
         let (margin, t) = s.limit_margin[0].unwrap();

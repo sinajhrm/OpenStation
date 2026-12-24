@@ -1130,3 +1130,150 @@ fn station_new_takes_a_robot() {
         "irb4600-40-2.55"
     );
 }
+
+/// The SC-M3-13 program (four MoveLs, the second near the wrist
+/// singularity, the fourth near the shoulder singularity), shared with the
+/// scenario suites.
+#[path = "common/singular_moves.rs"]
+#[allow(dead_code)]
+mod singular_moves;
+
+/// The demo station with the SC-M3-13 program as its own, simulated.
+fn station_with_a_singular_run() -> AppAutomation {
+    use singular_moves::{MOVES, SingularMoves};
+    let mut app = AppAutomation::new(AppState::demo());
+    let robot = app.state.robot.as_ref().unwrap();
+    let model = robot.model.clone();
+    let base = app.state.station.world_pose(robot.base).unwrap();
+    let text = format!(
+        "MODULE M3Singular\n{}    PROC main()\n        Path_M3_13;\n    ENDPROC\n    \
+         PROC Path_M3_13()\n{MOVES}    ENDPROC\nENDMODULE\n",
+        SingularMoves::new(&model).decls(&model, &base)
+    );
+    let mut ctx = Ctx {
+        app: &mut app,
+        settings: None,
+    };
+    api::run(&mut ctx, &Call::new("rapid.write").with("text", &text)).unwrap();
+    run(&mut app, "simulate");
+    assert_eq!(app.last_sim.as_ref().unwrap().report.closest.len(), 4);
+    app
+}
+
+#[test]
+fn motion_singularities_lists_moves_below_the_limit() {
+    let mut app = station_with_a_singular_run();
+    let closest = app.last_sim.as_ref().unwrap().report.closest.clone();
+    let listed = |out: &api::Outcome| -> Vec<String> {
+        // "t=… s  MoveL pM313B  wrist: …" -> "pM313B wrist"
+        out.rows
+            .iter()
+            .map(|r| {
+                let mut words = r.split_whitespace().skip(3);
+                let target = words.next().unwrap_or_default();
+                let kind = words.next().unwrap_or_default().trim_end_matches(':');
+                format!("{target} {kind}")
+            })
+            .collect()
+    };
+
+    // At the default limits: the two moves the program puts near.
+    let out = run(&mut app, "motion.singularities");
+    assert_eq!(listed(&out), ["pM313B wrist", "pM313D shoulder"]);
+    // Every kind of a move under its limit is listed, all rows in time
+    // order: with the shoulder limit far out, every move's shoulder row
+    // comes in beside pM313B's wrist row.
+    let out = run(&mut app, "motion.singularities shoulder=5000");
+    let times: Vec<f64> = out
+        .rows
+        .iter()
+        .map(|r| r[2..r.find(" s ").unwrap()].parse().unwrap())
+        .collect();
+    assert_eq!(out.rows.len(), 5, "{:#?}", out.rows);
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
+    let mut rows = listed(&out);
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            "pM313A shoulder",
+            "pM313B shoulder",
+            "pM313B wrist",
+            "pM313C shoulder",
+            "pM313D shoulder"
+        ]
+    );
+    assert!(
+        out.message
+            .starts_with("4 of 4 linear or circular moves came near a singularity"),
+        "{}",
+        out.message
+    );
+    // Limits take arithmetic, and a limit just above a move's minimum
+    // lists it while one at the minimum does not (below, not at).
+    let b_wrist = closest[1].wrist.0.to_degrees();
+    let out = run(
+        &mut app,
+        &format!("motion.singularities wrist={:.9}+0.001 shoulder=0", b_wrist),
+    );
+    assert_eq!(listed(&out), ["pM313B wrist"]);
+    let out = run(
+        &mut app,
+        &format!("motion.singularities wrist={:.9}-0.001 shoulder=0", b_wrist),
+    );
+    assert!(out.rows.is_empty(), "{:#?}", out.rows);
+    assert!(
+        out.message.starts_with("0 of 4 linear or circular moves"),
+        "{}",
+        out.message
+    );
+    // It only reads: nothing to undo, the run is kept.
+    assert!(app.last_sim.is_some());
+    assert_eq!(
+        openstation_app::api::find("motion.singularities")
+            .unwrap()
+            .kind,
+        api::CmdKind::Read
+    );
+}
+
+#[test]
+fn motion_singularities_without_a_run_says_so() {
+    let mut app = AppAutomation::new(AppState::demo());
+    let said = fails(&mut app, "motion.singularities");
+    assert_eq!(said, "no simulation has run yet — run simulate first");
+    // The same in an opened backup that has not run.
+    let dir = scratch("sing-no-run");
+    write_sample_backup(&dir.join("Cell")).unwrap();
+    run(
+        &mut app,
+        &format!("open path=\"{}\"", dir.join("Cell").display()),
+    );
+    assert!(app.state.cell.is_some());
+    let said = fails(&mut app, "motion.singularities");
+    assert_eq!(said, "no simulation has run yet — run simulate first");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn motion_singularities_rejects_a_negative_limit() {
+    let mut app = station_with_a_singular_run();
+    for (line, key) in [
+        ("motion.singularities wrist=-1", "wrist"),
+        ("motion.singularities shoulder=-0.5", "shoulder"),
+        ("motion.singularities elbow=2-3", "elbow"),
+    ] {
+        let said = fails(&mut app, line);
+        assert!(
+            said.starts_with(&format!("{key}=")) && said.contains("is not a limit: give 0 or more"),
+            "{line}: {said}"
+        );
+    }
+    // Not a number, or not finite, is refused naming the argument too.
+    let said = fails(&mut app, "motion.singularities wrist=abc");
+    assert_eq!(said, "wrist=abc is not a number");
+    let said = fails(&mut app, "motion.singularities elbow=1/0");
+    assert_eq!(said, "elbow=1/0 is not a number");
+    let said = fails(&mut app, "motion.singularities speed=3");
+    assert!(said.contains("has no argument speed="), "{said}");
+}

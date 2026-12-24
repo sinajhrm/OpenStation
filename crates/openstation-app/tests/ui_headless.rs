@@ -212,6 +212,158 @@ fn sc_m2_16_open_recent_in_the_file_menu_and_through_the_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The program of SC-M3-13, shared with the engine scenario.
+#[path = "common/singular_moves.rs"]
+#[allow(dead_code)]
+mod singular_moves;
+
+/// What the Closest approaches section draws for a run: its title, the
+/// shoulder and elbow rows, the header of the moves near a singularity and
+/// one row per such move (each row as the section writes it, Go time
+/// included).
+fn closest_texts(
+    stats: &openstation_app::imported::PathStats,
+    closest: &[virtual_controller::exec::MoveClosest],
+) -> Vec<String> {
+    use openstation_app::i18n::{CellText as C, tc};
+    let go = |text: String, t: f64| format!("{text}   t = {t:.1} s");
+    let (mm, t) = stats.shoulder.unwrap();
+    let (elbow, t_elbow) = stats.elbow.unwrap();
+    let limits = fill(tc(C::NearLimits), &["2", "50", "2"]);
+    let mut out = vec![
+        tc(C::Insights).to_owned(),
+        go(fill(tc(C::ShoulderLine), &[&format!("{mm:.0}")]), t),
+        go(
+            fill(tc(C::ElbowLine), &[&format!("{:.1}", elbow.to_degrees())]),
+            t_elbow,
+        ),
+        fill(tc(C::NearHeader), &["2", "4", limits.as_str()]),
+    ];
+    let (b, d) = (&closest[1], &closest[3]);
+    out.push(go(
+        fill(
+            tc(C::NearWrist),
+            &["MoveL", "pM313B", &format!("{:.2}", b.wrist.0.to_degrees())],
+        ),
+        b.wrist.1,
+    ));
+    out.push(go(
+        fill(
+            tc(C::NearShoulder),
+            &["MoveL", "pM313D", &format!("{:.1}", d.shoulder.0)],
+        ),
+        d.shoulder.1,
+    ));
+    out
+}
+
+/// SC-M3-13 in the window: the station's Run tab and an opened backup's
+/// Run tab show the same Closest approaches section (one window for every
+/// source), with the shoulder and elbow rows and the moves near a
+/// singularity that `motion.singularities` lists.
+#[test]
+fn sc_m3_13_closest_approaches_in_both_run_tabs() {
+    use openstation_app::api::Call;
+    use singular_moves::{MOVES, SingularMoves};
+
+    // GIVEN the window, tall enough to lay the Run tab out whole, with the
+    // SC-M3-13 program as the station's program.
+    let mut h = Headless::new(Startup::default());
+    h.set_size(eframe::egui::vec2(1280.0, 4000.0));
+    h.frames(2);
+    let robot = h.app.automation.state.robot.as_ref().unwrap();
+    let model = robot.model.clone();
+    let base = h
+        .app
+        .automation
+        .state
+        .station
+        .world_pose(robot.base)
+        .unwrap();
+    let text = format!(
+        "MODULE M3Singular\n{}    PROC main()\n        Path_M3_13;\n    ENDPROC\n    \
+         PROC Path_M3_13()\n{MOVES}    ENDPROC\nENDMODULE\n",
+        SingularMoves::new(&model).decls(&model, &base)
+    );
+    h.call(&Call::new("rapid.write").with("text", &text))
+        .unwrap();
+
+    // WHEN it is simulated as the window simulates, and the Run tab shown.
+    h.run("simulate").unwrap();
+    h.show_run_tab();
+    h.frames(3);
+
+    // THEN the Run tab draws the section with the run's numbers.
+    let report = h.app.automation.last_sim.as_ref().unwrap().report.clone();
+    assert!(report.error.is_none(), "{:?}", report.error);
+    let stats = openstation_app::imported::station_path_stats(&model, &report);
+    let texts = h.texts();
+    for expected in closest_texts(&stats, &report.closest) {
+        assert!(texts.contains(&expected), "{expected:?} not in {texts:#?}");
+    }
+
+    // GIVEN the synthetic backup opened in the window, with the same
+    // program as a routine of its module Seams.
+    let dir = scratch("sc-m3-13-window");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    let cell = h.app.automation.state.cell.as_ref().unwrap();
+    let model = cell.robot().clone();
+    let base = cell.base;
+    let seams = h.run("rapid.read module=Seams").unwrap().rows;
+    let end = seams.iter().rposition(|l| l.trim() == "ENDMODULE").unwrap();
+    let head = seams
+        .iter()
+        .position(|l| l.trim_start().starts_with("MODULE Seams"))
+        .unwrap();
+    let mut text = String::new();
+    for line in &seams[..=head] {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&SingularMoves::new(&model).decls(&model, &base));
+    for line in &seams[head + 1..end] {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "    PROC Sc_M3_13()\n{MOVES}    ENDPROC\nENDMODULE\n"
+    ));
+    h.call(
+        &Call::new("rapid.write")
+            .with("module", "Seams")
+            .with("text", &text),
+    )
+    .unwrap();
+
+    // WHEN the routine runs and the backup's Run tab is shown.
+    h.run("simulate entry=Sc_M3_13").unwrap();
+    h.show_run_tab();
+    h.frames(3);
+
+    // THEN the backup's Run tab draws the same section from its run (the
+    // moves as the virtual controller reported them).
+    let report = h.app.automation.last_sim.as_ref().unwrap().report.clone();
+    let insights = h
+        .app
+        .automation
+        .state
+        .cell
+        .as_ref()
+        .unwrap()
+        .insights
+        .clone()
+        .unwrap();
+    assert!(insights.clean);
+    let texts = h.texts();
+    for expected in closest_texts(&insights.path, &report.closest) {
+        assert!(texts.contains(&expected), "{expected:?} not in {texts:#?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_station_that_does_not_load_is_refused_by_the_window_as_headless() {
     use openstation_app::api::{self, Call, Ctx};

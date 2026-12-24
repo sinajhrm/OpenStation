@@ -123,6 +123,9 @@ impl OpenStationApp {
                 ui.label(egui::RichText::new(tw(W::NoRunYet)).weak());
             }
             self.station_sim_results(ui);
+            // Where the run came closest to trouble, as in a backup's Run
+            // tab.
+            self.station_closest_section(ui);
         });
     }
 

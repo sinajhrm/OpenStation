@@ -945,6 +945,19 @@ pub(super) static SPECS: &[Spec] = &[
         run: simulate,
     },
     Spec {
+        name: "motion.singularities",
+        summary: "List the linear and circular moves of the last run that came near a singularity",
+        params: &[
+            opt("wrist", Kind::Number, "degrees (2)"),
+            opt("shoulder", Kind::Number, "mm (50)"),
+            opt("elbow", Kind::Number, "degrees (2)"),
+        ],
+        edits: false,
+        // It reads the last run of the station or the open backup.
+        kind: CmdKind::Read,
+        run: motion_singularities,
+    },
+    Spec {
         name: "reach.check",
         summary: "Check reach and configurations of the station's program",
         params: &[opt(
@@ -3367,6 +3380,54 @@ fn simulate(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         "ran {}: {:.1} s of robot time",
         request.entry, report.cycle_time_s
     )))
+}
+
+/// `motion.singularities`: the moves of the last run (station or open
+/// backup) whose closest approach to a singularity is below the limits, in
+/// time order; the Run tabs list the same rows at the default limits.
+fn motion_singularities(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    use crate::singularities::{self, LimitsAsTyped};
+    let default = LimitsAsTyped::default();
+    let limit = |key: &str, default: f64, unit: &str| -> Result<f64, ApiError> {
+        let v = a.num_or(key, default)?;
+        if v.is_finite() && v >= 0.0 {
+            Ok(v)
+        } else {
+            Err(ApiError::new(format!(
+                "{key}={} is not a limit: give 0 or more ({unit})",
+                a.text(key).unwrap_or_default()
+            )))
+        }
+    };
+    let typed = LimitsAsTyped {
+        wrist_deg: limit("wrist", default.wrist_deg, "degrees")?,
+        shoulder_mm: limit("shoulder", default.shoulder_mm, "mm")?,
+        elbow_deg: limit("elbow", default.elbow_deg, "degrees")?,
+    };
+    let run = singularities::last_run(ctx.app)
+        .ok_or_else(|| ApiError::new("no simulation has run yet — run simulate first"))?;
+    let rows = singularities::near_singularities(run.closest, &typed.limits());
+    let mut message = if run.closest.is_empty() {
+        "the last run has no linear or circular move (joint moves are not checked)".to_owned()
+    } else {
+        format!(
+            "{} of {} came near a singularity in the last run (limits: {})",
+            singularities::moves_named(&rows),
+            names(run.closest.len(), "linear or circular move"),
+            typed.text()
+        )
+    };
+    if run.stale {
+        message.push_str(" — the backup changed since this run; simulate again for current values");
+    }
+    Ok(Outcome {
+        message,
+        rows: rows
+            .iter()
+            .map(singularities::NearSingularity::row)
+            .collect(),
+        reloaded: false,
+    })
 }
 
 fn reach_check(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
