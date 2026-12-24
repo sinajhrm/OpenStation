@@ -563,6 +563,55 @@ impl Headless {
         self.app.console.commands()
     }
 
+    /// Every line the Command line shows, oldest first: commands, what they
+    /// said, their rows and refusals, and the user's hooks' lines
+    /// (`hook <name>: <command> - <said>`).
+    #[must_use]
+    pub fn console_lines(&self) -> Vec<String> {
+        self.app.console.lines()
+    }
+
+    /// Start the hooks scene (`--demo-menu aihooks`: two hooks in memory, a
+    /// run of the station, the Command line and Preferences at Hooks).
+    pub fn start_hooks_demo(&mut self) {
+        self.app.hooks_demo();
+    }
+
+    /// What Preferences, Hooks showed in its last frame: a row per hook.
+    #[must_use]
+    pub fn hook_rows(&self) -> Vec<String> {
+        self.app.hooks_ui.rows.clone()
+    }
+
+    /// The last `hook.test` Preferences, Hooks shows: the hook and the
+    /// lines of its answer.
+    #[must_use]
+    pub fn hook_test_shown(&self) -> Option<(String, Vec<String>)> {
+        self.app.hooks_ui.tested.clone()
+    }
+
+    /// Open a controller backup as the window run normally does: read on
+    /// another thread, installed by a frame when it is done (verification
+    /// runs read it at once otherwise). [`Headless::settle`] waits for it.
+    pub fn open_backup_in_background(&mut self, path: &std::path::Path) {
+        self.app.open_backup_in_background(path);
+    }
+
+    /// With a backup open: its revision now, and the one the reach colours
+    /// were checked for (equal when they show the backup as it is).
+    #[must_use]
+    pub fn backup_reach_revisions(&self) -> Option<(u64, Option<u64>)> {
+        let cell = self.app.automation.state.cell.as_ref()?;
+        Some((cell.revision(), self.app.cell_ui.reach_checked_at()))
+    }
+
+    /// Save the station to `path` as File, Save does (the window's own
+    /// save, not the engine's `save`).
+    pub fn save_station_as(&mut self, path: &std::path::Path) {
+        self.app.automation.state.station_path = Some(path.to_path_buf());
+        self.app.save_station();
+    }
+
     /// Run frames until no background task runs (a backup's edit runs on
     /// a copy and is put in place by a frame), at most two minutes. Returns
     /// false when work was still running then.

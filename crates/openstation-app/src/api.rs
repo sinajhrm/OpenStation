@@ -54,6 +54,8 @@ mod keystore;
 // The assistant's subagents (M8-5b1).
 mod agentcmds;
 pub use agentcmds::row as agent_row;
+// The user's hooks (M8-5b2).
+mod hookcmds;
 
 pub(crate) use backupcmds::{
     Ending as BackupEnding, OpenMark, finish as backup_finish, plan as backup_plan,
@@ -870,8 +872,102 @@ fn check_args(spec: &Spec, call: &Call) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Run a script's commands in order, stopping at the first that fails.
-/// Returns each command with what it did.
+/// Run one command as [`run`] does, with the user's hooks around it
+/// ([`crate::hooks`], taken from `ctx.app.hooks`): `export.before` before
+/// every `export.*` (a blocking hook that fails stops it: "export stopped
+/// by hook <name>: <why>"), and after it `station.opened` (`open`,
+/// `recent.open`, `station.new`), `station.saved` (`save`) and
+/// `simulation.finished` (`simulate`, whenever a run was kept, one that
+/// stopped on a program error too). What the hooks ran is added to the
+/// outcome's rows, one `hook <name>: <command> - <said>` line each; when the
+/// command failed, the same lines follow its refusal, a line each (a hook
+/// that ran after a run that stopped on a program error is not left
+/// unsaid).
+///
+/// The ways in that run commands for people and programs use it: the
+/// Command line's engine branch, scripts (`--script`, `--exec`), the local
+/// API (`--serve`) and AI clients' commands run without the window. A path
+/// of the window that runs a command its own way fires that command's
+/// event itself, so each moment fires once.
+///
+/// # Errors
+/// As [`run`], and the hook's refusal of a stopped export.
+pub fn run_hooked(ctx: &mut Ctx<'_>, call: &Call) -> Result<Outcome, ApiError> {
+    let (result, ran) = run_hooked_parts(ctx, call);
+    let lines = ran.iter().map(crate::events::Ran::line);
+    match result {
+        Ok(mut o) => {
+            o.rows.extend(lines);
+            Ok(o)
+        }
+        Err(mut e) => {
+            for line in lines {
+                e.message.push('\n');
+                e.message.push_str(&line);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// [`run_hooked`], with what the hooks ran apart (the Command line shows
+/// each as a line of its own).
+pub fn run_hooked_parts(
+    ctx: &mut Ctx<'_>,
+    call: &Call,
+) -> (Result<Outcome, ApiError>, Vec<crate::events::Ran>) {
+    use crate::events::{self, Verdict};
+    let mut ran = Vec::new();
+    // A call the engine refuses as it stands fires nothing.
+    let Ok(spec) = check_call(call) else {
+        return (run(ctx, call), ran);
+    };
+    if spec.name.starts_with("export.") {
+        let ev = events::export_before(spec.name, call.get("path").unwrap_or(""));
+        let fired = events::emit(ctx.app, ctx.settings.as_deref_mut(), &ev);
+        ran.extend(fired.ran);
+        if let Verdict::Block { hook, why } = fired.verdict {
+            let e = ApiError::new(format!("export stopped by hook {hook}: {why}"));
+            log_call(call);
+            log_failure(call, &e);
+            return (Err(e), ran);
+        }
+    }
+    let last_run = ctx
+        .app
+        .last_sim
+        .as_ref()
+        .map(crate::program::Simulation::run_id);
+    let result = run(ctx, call);
+    let after = match spec.name {
+        "open" | "recent.open" if result.is_ok() => {
+            let state = &ctx.app.state;
+            let path = state
+                .station_path
+                .clone()
+                .or_else(|| state.cell.as_ref().map(|c| c.origin.clone()))
+                .or_else(|| call.get("path").map(std::path::PathBuf::from));
+            Some(events::opened(path.as_deref()))
+        }
+        "station.new" if result.is_ok() => Some(events::opened(None)),
+        "save" if result.is_ok() => ctx.app.state.station_path.as_deref().map(events::saved),
+        "simulate" => ctx
+            .app
+            .last_sim
+            .as_ref()
+            .filter(|s| Some(s.run_id()) != last_run)
+            .map(|s| events::simulation_finished(&s.report)),
+        _ => None,
+    };
+    if let Some(ev) = after {
+        ran.extend(events::emit(ctx.app, ctx.settings.as_deref_mut(), &ev).ran);
+    }
+    (result, ran)
+}
+
+/// Run a script's commands in order, stopping at the first that fails,
+/// with the user's hooks around each ([`run_hooked`]). Returns each command
+/// with what it did.
 ///
 /// # Errors
 /// [`ApiError`] naming the line of the first command that failed (the
@@ -879,7 +975,7 @@ fn check_args(spec: &Spec, call: &Call) -> Result<(), ApiError> {
 pub fn run_script(ctx: &mut Ctx<'_>, text: &str) -> Result<Vec<(Call, Outcome)>, ApiError> {
     let mut done = Vec::new();
     for (line, call) in parse_script(text)? {
-        let outcome = run(ctx, &call)
+        let outcome = run_hooked(ctx, &call)
             .map_err(|e| ApiError::new(format!("line {line}: {}: {}", call.name, e.message)))?;
         done.push((call, outcome));
     }
@@ -1672,6 +1768,277 @@ mod tests {
             err.message
         );
         assert_eq!(cell.state.journal.undo_len(), steps);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Hooks around the engine's commands (M8-5b2)
+
+    /// The demo station with its code broken (a RETRY outside an error
+    /// handler, which the checker refuses), and it runs its code.
+    fn broken_station() -> AppAutomation {
+        let mut app = AppAutomation::new(crate::state::AppState::demo());
+        app.state.sync_to_rapid().unwrap();
+        {
+            let code = app.state.rapid.as_mut().unwrap();
+            code.text = code.text.replacen("ENDPROC", "    RETRY;\n    ENDPROC", 1);
+        }
+        engine(&mut app, &Call::parse("program.runs from=code").unwrap()).unwrap();
+        app
+    }
+
+    fn add_hook(app: &mut AppAutomation, line: &str) {
+        engine(app, &Call::parse(line).unwrap()).unwrap_or_else(|e| panic!("{line}: {e}"));
+    }
+
+    #[test]
+    fn program_check_strict_fails_on_a_broken_program() {
+        // A station: without strict a broken program is an answer; with it,
+        // a failure naming the count and the first error.
+        let mut app = broken_station();
+        let said = engine(&mut app, &Call::parse("program.check").unwrap()).unwrap();
+        assert!(
+            said.message.starts_with("does not build ("),
+            "{}",
+            said.message
+        );
+        let e = engine(&mut app, &Call::parse("program.check strict=true").unwrap()).unwrap_err();
+        assert!(e.message.starts_with("does not build: "), "{e}");
+        assert!(e.message.contains("diagnostics; first: error: "), "{e}");
+        // A station that builds passes either way.
+        let mut good = AppAutomation::new(crate::state::AppState::demo());
+        let said = engine(
+            &mut good,
+            &Call::parse("program.check strict=true").unwrap(),
+        )
+        .unwrap();
+        assert!(said.message.starts_with("builds"), "{}", said.message);
+        // An opened backup whose task does not build: the same.
+        let dir = scratch("strict-backup");
+        let backup = dir.join("Cell");
+        crate::imported::write_sample_backup(&backup).unwrap();
+        let module = backup.join("RAPID/TASK1/PROGMOD/MainModule.mod");
+        let text = std::fs::read_to_string(&module).unwrap();
+        std::fs::write(
+            &module,
+            text.replacen(
+                "ENDMODULE",
+                "PROC broken()\r\n    RETRY;\r\nENDPROC\r\nENDMODULE",
+                1,
+            ),
+        )
+        .unwrap();
+        let mut cell = AppAutomation::default();
+        engine(
+            &mut cell,
+            &Call::new("open").with("path", backup.display().to_string()),
+        )
+        .unwrap();
+        let said = engine(&mut cell, &Call::parse("program.check").unwrap()).unwrap();
+        assert!(
+            said.message.starts_with("does not build ("),
+            "{}",
+            said.message
+        );
+        let e = engine(&mut cell, &Call::parse("program.check strict=yes").unwrap()).unwrap_err();
+        assert!(e.message.starts_with("does not build: "), "{e}");
+        // A word that is not true or false runs nothing.
+        let e = engine(
+            &mut good,
+            &Call::parse("program.check strict=maybe").unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("strict=maybe"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hooked(app: &mut AppAutomation, line: &str) -> Result<Outcome, ApiError> {
+        let mut ctx = Ctx {
+            app,
+            settings: None,
+        };
+        run_hooked(&mut ctx, &Call::parse(line).unwrap())
+    }
+
+    #[test]
+    fn blocking_export_hook_stops_export_when_program_check_fails() {
+        let dir = scratch("export-hook");
+        let tar = |n: &str| dir.join(format!("{n}.tar"));
+        let export = |p: &std::path::Path| format!("export.program path=\"{}\"", p.display());
+        // A station that builds: the blocking check lets the export go on,
+        // and the file is written; the hook's line is in the rows.
+        let mut good = AppAutomation::new(crate::state::AppState::demo());
+        add_hook(
+            &mut good,
+            "hook.add name=check event=export.before run=\"program.check strict=true\" blocks=true",
+        );
+        let said = hooked(&mut good, &export(&tar("good"))).unwrap();
+        assert!(tar("good").exists());
+        assert!(
+            said.rows
+                .iter()
+                .any(|r| r.starts_with("hook check: program.check strict=true - builds")),
+            "{:?}",
+            said.rows
+        );
+        // A broken program: the hook stops the export with its reason, and
+        // no file is written.
+        let mut app = broken_station();
+        add_hook(
+            &mut app,
+            "hook.add name=check event=export.before run=\"program.check strict=true\" blocks=true",
+        );
+        let e = hooked(&mut app, &export(&tar("stopped"))).unwrap_err();
+        assert!(
+            e.message
+                .starts_with("export stopped by hook check: program.check: does not build: "),
+            "{e}"
+        );
+        assert!(!tar("stopped").exists());
+        // Without strict the check answers and passes: the hook does not
+        // stop it (the export refuses a program that does not build by
+        // itself, in its own words, and writes nothing).
+        add_hook(
+            &mut app,
+            "hook.add name=check event=export.before run=\"program.check\" blocks=true",
+        );
+        let e = hooked(&mut app, &export(&tar("unstrict"))).unwrap_err();
+        assert!(!e.message.contains("stopped by hook"), "{e}");
+        assert!(!tar("unstrict").exists());
+        // The same hook not blocking: the export goes on (and refuses by
+        // itself here, since the program does not build).
+        add_hook(
+            &mut app,
+            "hook.add name=check event=export.before run=\"program.check strict=true\"",
+        );
+        let e = hooked(&mut app, &export(&tar("noblock"))).unwrap_err();
+        assert!(!e.message.contains("stopped by hook"), "{e}");
+        // `run` without hooks never fires them; a trial copy holds none.
+        add_hook(
+            &mut good,
+            "hook.add name=never event=export.before run=\"get name=NoSuchThing\" blocks=true",
+        );
+        assert!(hooked(&mut good, &export(&tar("blocked"))).is_err());
+        engine(&mut good, &Call::parse(&export(&tar("plain"))).unwrap()).unwrap();
+        assert!(tar("plain").exists() && !tar("blocked").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simulation_finished_fires_once_from_the_console() {
+        // The engine's `simulate` with a counter hook (each firing runs
+        // measure.list once): one line per run, also for a run that
+        // stopped on a program error; none for a run that could not start.
+        let mut app = AppAutomation::new(crate::state::AppState::demo());
+        add_hook(
+            &mut app,
+            "hook.add name=count event=simulation.finished run=\"measure.list\"",
+        );
+        let count = |o: &Outcome| {
+            o.rows
+                .iter()
+                .filter(|r| r.starts_with("hook count:"))
+                .count()
+        };
+        let said = hooked(&mut app, "simulate collisions=false").unwrap();
+        assert_eq!(count(&said), 1, "{:?}", said.rows);
+        app.state.robot.as_mut().unwrap().joints = [0.0; 6];
+        let said = hooked(&mut app, "simulate collisions=false").unwrap();
+        assert_eq!(count(&said), 1, "{:?}", said.rows);
+        // A hook whose own command runs the program again fires nothing
+        // more.
+        add_hook(
+            &mut app,
+            "hook.add name=count event=simulation.finished run=\"simulate collisions=false; measure.list\"",
+        );
+        app.state.robot.as_mut().unwrap().joints = [0.0; 6];
+        let mut ctx = Ctx {
+            app: &mut app,
+            settings: None,
+        };
+        let (r, ran) =
+            run_hooked_parts(&mut ctx, &Call::parse("simulate collisions=false").unwrap());
+        assert!(r.is_ok());
+        let names: Vec<&str> = ran
+            .iter()
+            .filter_map(|x| x.call.as_ref().map(|c| c.name.as_str()))
+            .collect();
+        assert_eq!(names, ["simulate", "measure.list"]);
+        // A run that stops on a program error fires with ok=false.
+        let mut broken = AppAutomation::new(crate::state::AppState::demo());
+        broken.state.sync_to_rapid().unwrap();
+        {
+            let code = broken.state.rapid.as_mut().unwrap();
+            code.text = code
+                .text
+                .replacen("ENDPROC", "    WaitDI diNever, 1;\n    ENDPROC", 1);
+        }
+        engine(&mut broken, &Call::parse("program.runs from=code").unwrap()).unwrap();
+        add_hook(
+            &mut broken,
+            "hook.add name=ok event=simulation.finished run=\"find text=${ok}\"",
+        );
+        let mut ctx = Ctx {
+            app: &mut broken,
+            settings: None,
+        };
+        let (r, ran) =
+            run_hooked_parts(&mut ctx, &Call::parse("simulate collisions=false").unwrap());
+        assert!(r.is_err());
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].call.as_ref().unwrap().get("text"), Some("false"));
+        // Scripts, the local API and AI clients without the window
+        // (`run_hooked`) are told what the hook ran, after the refusal.
+        let e = hooked(&mut broken, "simulate collisions=false").unwrap_err();
+        assert!(e.message.contains("\nhook ok: find text=false - "), "{e}");
+        // A run that cannot start (no code) fires nothing.
+        broken.state.rapid = None;
+        let mut ctx = Ctx {
+            app: &mut broken,
+            settings: None,
+        };
+        let (r, ran) =
+            run_hooked_parts(&mut ctx, &Call::parse("simulate collisions=false").unwrap());
+        assert!(r.is_err() && ran.is_empty());
+    }
+
+    #[test]
+    fn opened_and_saved_fire_from_the_engine() {
+        let dir = scratch("opened-saved");
+        let file = dir.join("demo.ostation");
+        let mut app = AppAutomation::new(crate::state::AppState::demo());
+        add_hook(
+            &mut app,
+            "hook.add name=o event=station.opened run=\"find text=${source}\"",
+        );
+        add_hook(
+            &mut app,
+            "hook.add name=s event=station.saved run=\"find text=${path}\"",
+        );
+        let said = hooked(&mut app, &format!("save path=\"{}\"", file.display())).unwrap();
+        assert_eq!(
+            said.rows
+                .iter()
+                .filter(|r| r.starts_with("hook s: find text="))
+                .count(),
+            1
+        );
+        let said = hooked(&mut app, &format!("open path=\"{}\"", file.display())).unwrap();
+        assert!(
+            said.rows
+                .iter()
+                .any(|r| r.starts_with("hook o: find text=ostation")),
+            "{:?}",
+            said.rows
+        );
+        let said = hooked(&mut app, "station.new").unwrap();
+        assert!(
+            said.rows
+                .iter()
+                .any(|r| r.starts_with("hook o: find text=new"))
+        );
+        // A refused call fires nothing.
+        let e = hooked(&mut app, "open").unwrap_err();
+        assert!(e.message.contains("needs path"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

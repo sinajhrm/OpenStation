@@ -466,7 +466,10 @@ impl OpenStationApp {
 /// panel) and Preferences open at Skills.
 /// `aiagents`: in Auto mode the assistant asks two subagents in one turn;
 /// both rows work at once and each answers.
-pub const DEMO_MENUS: [&str; 54] = [
+/// `aihooks`: two hooks in memory (a blocking program check before every
+/// export, `measure.list` after every run), a run of the station, the
+/// Command line with the hook's line, Preferences open at Hooks.
+pub const DEMO_MENUS: [&str; 55] = [
     "context",
     "recent",
     "hover",
@@ -521,6 +524,7 @@ pub const DEMO_MENUS: [&str; 54] = [
     "controller",
     "aiskills",
     "aiagents",
+    "aihooks",
 ];
 
 /// One scripted pointer event, at a place the UI reports while it lays

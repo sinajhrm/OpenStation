@@ -81,6 +81,8 @@ fn hidden(command: &str) -> bool {
         // never switches extensions on or downloads programs.
         || command.starts_with("dev.")
         || matches!(command, "ext.python" | "ext.mode")
+        // The user's hooks (M8-5b2): only the user sets them.
+        || command.starts_with("hook.")
 }
 
 /// A command that reads or writes files or replaces the station
@@ -474,6 +476,11 @@ pub fn call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next {
             &[],
         )));
     }
+    // The user's `tool.before` hooks, before every other rule (a question,
+    // a file, a read, a change tried on a copy): one of them may stop it.
+    if let Some(stopped) = tool_before(app, tc, &call) {
+        return stopped;
+    }
     // A required value missing: ask for it.
     let missing: Vec<Question> = spec
         .params
@@ -528,6 +535,25 @@ pub fn call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next {
         };
     }
     decide(app, env, tc, call, changes.rows, changes.poses, false)
+}
+
+/// The `tool.before` moment of an AI client's tool call ([`crate::events`]):
+/// the user's hooks run (what they ran waits for the window to show it,
+/// [`crate::hooks::HookSet::take_unshown`]); a blocking hook that failed
+/// stops the call, and the client is told so in a tool error. Hooks only
+/// tighten: going on leaves every rule after this as it was. A trial copy
+/// (a subagent's) holds no hooks, so nothing fires there.
+fn tool_before(app: &mut AppAutomation, tc: &ToolCall, call: &Call) -> Option<Next> {
+    let ev = crate::events::tool_before(&tc.name, &tc.client, call);
+    let fired = crate::events::emit(app, None, &ev);
+    app.hooks.keep_unshown(fired.ran);
+    match fired.verdict {
+        crate::events::Verdict::Go => None,
+        crate::events::Verdict::Block { hook, why } => Some(reply_error(format!(
+            "{}: stopped by the user's hook {hook}: {why}; nothing was done",
+            tool_name(&call.name)
+        ))),
+    }
 }
 
 // ---- Source mode, for the built-in assistant only ----------------------------
@@ -604,6 +630,9 @@ pub fn assistant_call(app: &mut AppAutomation, env: &Env, tc: &ToolCall) -> Next
             &[],
             &[],
         )));
+    }
+    if let Some(stopped) = tool_before(app, tc, &call) {
+        return stopped;
     }
     let missing: Vec<Question> = spec
         .params
@@ -924,13 +953,14 @@ pub fn try_on_copy(app: &AppAutomation, call: &Call) -> Result<Changes, ApiError
 }
 
 /// Run a command now and say what it did (headless; the window runs its
-/// own way and calls [`result_of`]).
+/// own way and calls [`result_of`]). The user's hooks run around it
+/// ([`api::run_hooked`]): an export a hook stops is not run.
 pub fn run_live(app: &mut AppAutomation, call: &Call, changes: &[String]) -> ToolResult {
     let mut ctx = Ctx {
         app,
         settings: None,
     };
-    let r = api::run(&mut ctx, call);
+    let r = api::run_hooked(&mut ctx, call);
     result_of(call, &r, changes)
 }
 
@@ -1794,6 +1824,104 @@ mod tests {
             let n = call(&mut app, &plan, &tc(&tool_name(s.name), json!({})));
             assert!(matches!(n, Next::Run { .. }), "{}: {n:?}", s.name);
         }
+    }
+
+    /// The user's `tool.before` hooks (M8-5b2): a blocking one stops an MCP
+    /// client's call and the assistant's alike, before anything is done.
+    #[test]
+    fn tool_before_block_reaches_mcp_client_and_assistant() {
+        use mcp::Handler as _;
+        // A blocking hook that fails for target tools (a name that names
+        // nothing), and one that only watches every tool.
+        let hooks = vec![
+            crate::hooks::Hook {
+                name: "no-targets".to_owned(),
+                event: crate::events::EventKind::ToolBefore,
+                run: "get name=NoSuchThing".to_owned(),
+                when: Some("target.*".to_owned()),
+                blocks: true,
+                enabled: true,
+            },
+            crate::hooks::Hook {
+                name: "watch".to_owned(),
+                event: crate::events::EventKind::ToolBefore,
+                run: "find text=${tool}".to_owned(),
+                when: None,
+                blocks: false,
+                enabled: true,
+            },
+        ];
+        let flip = || tc("target_flip", json!({"targets": "Target_10"}));
+        let auto = Env {
+            mode: PermissionMode::Auto,
+            window: false,
+        };
+        // An MCP client without a window (`--mcp --headless`).
+        let mut headless = crate::mcpserve::Headless {
+            app: AppAutomation::new(AppState::demo()),
+            mode: PermissionMode::Auto,
+        };
+        headless.app.hooks.replace(hooks.clone()).unwrap();
+        let before = Snapshot::take(&headless.app.state);
+        let ToolReply::Done(r) = headless.call_tool(&flip()) else {
+            panic!("no answer")
+        };
+        assert!(r.is_error, "{r:?}");
+        let text = format!("{r:?}");
+        assert!(
+            text.contains("target_flip: stopped by the user's hook no-targets: get: "),
+            "{text}"
+        );
+        assert_eq!(Snapshot::take(&headless.app.state), before);
+        assert_eq!(headless.app.state.journal.undo_len(), 0);
+        // A tool the pattern does not name goes on, and the watching
+        // hook's line waits for the window.
+        let ToolReply::Done(r) = headless.call_tool(&tc("overview", json!({}))) else {
+            panic!("no answer")
+        };
+        assert!(!r.is_error, "{r:?}");
+        let lines: Vec<String> = headless
+            .app
+            .hooks
+            .take_unshown()
+            .iter()
+            .map(crate::events::Ran::line)
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("hook watch: find text=overview")),
+            "{lines:?}"
+        );
+        // The built-in assistant (its own entry, with the source-mode
+        // tools): the same stop, in Auto, before anything is tried.
+        let mut app = AppAutomation::new(AppState::demo());
+        app.hooks.replace(hooks).unwrap();
+        let n = assistant_call(&mut app, &auto, &flip());
+        let Next::Reply(ToolReply::Done(r)) = n else {
+            panic!("{n:?}")
+        };
+        assert!(r.is_error);
+        assert!(format!("{r:?}").contains("stopped by the user's hook no-targets"));
+        assert_eq!(Snapshot::take(&app.state), before);
+        // A hook stops even a call that would only ask (a change in Ask
+        // mode with the window: a card): hooks run first.
+        let ask = Env {
+            mode: PermissionMode::Ask,
+            window: true,
+        };
+        let n = call(
+            &mut app,
+            &ask,
+            &tc("target_delete", json!({"targets": "Target_10"})),
+        );
+        assert!(
+            matches!(&n, Next::Reply(ToolReply::Done(r)) if r.is_error),
+            "{n:?}"
+        );
+        // Without hooks the same call goes on.
+        let mut plain = AppAutomation::new(AppState::demo());
+        assert!(matches!(call(&mut plain, &auto, &flip()), Next::Run { .. }));
     }
 
     /// The read-only rule of M8 stage 5's helpers (subagents): every

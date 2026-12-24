@@ -81,6 +81,28 @@ impl ConsoleUi {
         }
     }
 
+    /// A command one of the user's hooks ran: `hook <name>: <command> -
+    /// <said>`, in red when it failed.
+    pub(super) fn hook_line(&mut self, ran: &crate::events::Ran) {
+        let line = ran.line();
+        self.push(if ran.result.is_ok() {
+            Line::Said(line)
+        } else {
+            Line::Failed(line)
+        });
+    }
+
+    /// Every line of the log, oldest first, as shown (without the marks in
+    /// front).
+    pub(super) fn lines(&self) -> Vec<String> {
+        self.log
+            .iter()
+            .map(|l| match l {
+                Line::Command(t) | Line::Said(t) | Line::Row(t) | Line::Failed(t) => t.clone(),
+            })
+            .collect()
+    }
+
     /// Commands wait for a background task to finish (they run then).
     pub(super) fn waiting(&self) -> bool {
         !self.queue.is_empty()
@@ -160,6 +182,12 @@ impl OpenStationApp {
                 return result;
             }
         }
+        // What the user's hooks ran around an engine command (the engine's
+        // branch below), and what the window's own paths fire while the
+        // command runs: shown after the command's own lines.
+        let mut hook_runs = Vec::new();
+        let mut in_background = false;
+        self.hooks_call_started();
         let result = match name.as_str() {
             "open" => match call.get("path") {
                 Some(p) => self.open_in_window(std::path::Path::new(p)),
@@ -176,7 +204,10 @@ impl OpenStationApp {
             // then run in the background (M8-4a1).
             _ if api::is_python_setup(call) => match self.ext_python_in_window(call) {
                 // Gone to the background: shown when it ends.
-                Ok(None) => return Ok(Outcome::say(self.status.clone())),
+                Ok(None) => {
+                    in_background = true;
+                    Ok(Outcome::say(self.status.clone()))
+                }
                 Ok(Some(o)) => Ok(o),
                 Err(e) => Err(e),
             },
@@ -212,18 +243,31 @@ impl OpenStationApp {
                 }
                 result
             }
+            // The engine's run, with the user's hooks around it (an export
+            // a blocking hook stops is not run). The branches above are
+            // the window's own paths: each fires its moment itself
+            // (`open` when the station is replaced, a run when it is kept),
+            // so nothing fires twice.
             _ => {
                 let mut ctx = Ctx {
                     app: &mut self.automation,
                     settings: Some(&mut self.settings),
                 };
-                api::run(&mut ctx, call)
+                let (result, ran) = api::run_hooked_parts(&mut ctx, call);
+                hook_runs = ran;
+                result
             }
         };
+        if in_background {
+            self.hooks_call_done();
+            return result;
+        }
         if own && let Err(e) = &result {
             api::log_failure(call, e);
         }
         self.after_call(call, &result);
+        self.after_hook_runs(hook_runs);
+        self.hooks_call_done();
         result
     }
 
@@ -286,6 +330,15 @@ impl OpenStationApp {
                 // command that changed them.
                 if super::aiskills::forgets_skills(&call.name) {
                     self.forget_skills();
+                }
+                // Preferences, Hooks keeps a test's answer and clears its
+                // form after a hook is added.
+                if call.name.to_ascii_lowercase().starts_with("hook.") {
+                    self.hooks_after_call(call, o);
+                }
+                // A backup written: its change report in the Export tab.
+                if call.name.eq_ignore_ascii_case("export.backup") {
+                    self.after_backup_export();
                 }
                 // What a paste made is selected; a copy also goes to the
                 // system clipboard (not in verification runs).

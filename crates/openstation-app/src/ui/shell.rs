@@ -517,13 +517,16 @@ impl OpenStationApp {
         } else {
             path.with_extension("stl")
         };
-        self.status = match self.automation.state.export_geometry(&ids, &path) {
-            Ok(x) => fill(
-                tw(W::StatusGeometryExported),
-                &[&x.parts, &x.triangles, &path.display()],
-            ),
-            Err(e) => e,
-        };
+        // Through the engine (`export.geometry`), so the user's
+        // `export.before` hooks run (M8-5b2); its sentence goes to the
+        // status bar.
+        let objects = ids
+            .first()
+            .map(|id| crate::api::object_entry(&self.automation.state, *id));
+        let call = crate::api::Call::new("export.geometry")
+            .with("path", path.display())
+            .with_opt("objects", objects);
+        let _ = self.run_call(&call);
     }
 
     /// Open whatever a path names: a backup (folder or `.tar`), a station

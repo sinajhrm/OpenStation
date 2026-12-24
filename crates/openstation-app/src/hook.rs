@@ -103,6 +103,16 @@ pub struct AppAutomation {
     /// window run normally and `--exec` / `--script`, a folder of a test's
     /// own ([`crate::source::Place`]).
     pub source: crate::source::Place,
+    /// The user's hooks ([`crate::hooks`]): in memory and empty unless the
+    /// run loads the user's (the window run normally, `--mcp`, `--serve`,
+    /// `--script`, `--exec`). Every moment of [`crate::events`] reads them
+    /// here.
+    pub hooks: crate::hooks::HookSet,
+    /// What the last `export.backup` wrote, with the backup's revision then
+    /// (its change report among it): the window takes it after the call
+    /// for its Export tab and status bar. Nothing takes it without a
+    /// window.
+    pub last_backup_export: Option<(u64, crate::imported::ExportOutcome)>,
 }
 
 /// The viewport's playback of the last run: the same for a station's run
@@ -152,6 +162,8 @@ impl AppAutomation {
             crash_reports: None,
             controller: crate::controller_host::ControllerSlot::NotYet,
             source: crate::source::Place::Off,
+            hooks: crate::hooks::HookSet::in_memory(),
+            last_backup_export: None,
         }
     }
 
@@ -195,6 +207,9 @@ impl AppAutomation {
     ///   on a copy.
     /// - `source`: nowhere: nothing tried on a copy reads or changes the
     ///   user's sources.
+    /// - `hooks`: none, in memory: nothing tried on a copy fires a hook
+    ///   (subagents, try-on-copy, `hook.test` and extension runs alike).
+    /// - `last_backup_export`: none: nothing tried on a copy writes a file.
     #[must_use]
     pub fn trial_copy(&self) -> Self {
         Self {
@@ -212,6 +227,8 @@ impl AppAutomation {
             crash_reports: None,
             controller: crate::controller_host::ControllerSlot::TrialCopy,
             source: crate::source::Place::Off,
+            hooks: crate::hooks::HookSet::in_memory(),
+            last_backup_export: None,
         }
     }
 

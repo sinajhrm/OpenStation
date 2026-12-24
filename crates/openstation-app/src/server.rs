@@ -521,14 +521,15 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Run a request's commands with `ctx` and answer it: the last command's
-/// outcome, or the first failure (the rest are not run).
+/// outcome, or the first failure (the rest are not run). The user's hooks
+/// run around each command ([`crate::api::run_hooked`]).
 pub fn answer_with(ctx: &mut crate::api::Ctx<'_>, request: Request) {
     let json = match crate::api::parse_script(&request.text) {
         Err(e) => reply_json(false, &e.message, &[]),
         Ok(calls) => {
             let mut last = reply_json(true, "", &[]);
             for (_, call) in calls {
-                match crate::api::run(ctx, &call) {
+                match crate::api::run_hooked(ctx, &call) {
                     Ok(o) => last = reply_json(true, &o.message, &o.rows),
                     Err(e) => {
                         last = reply_json(false, &format!("{}: {}", call.name, e.message), &[]);

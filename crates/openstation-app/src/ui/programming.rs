@@ -983,23 +983,28 @@ impl OpenStationApp {
             if dest.extension().is_none() {
                 dest.set_extension("tar");
             }
+            // The user's hooks (M8-5b2): the program package goes through
+            // the engine (`export.program`, its `export.before` there); the
+            // program written into a backup has no command of its own yet,
+            // so its `export.before` is fired here.
             let result = if x.into_backup {
-                self.automation
-                    .state
-                    .write_into_backup(&base, &dest)
-                    .map(|(out, removed)| {
-                        fill(
-                            tw(W::StatusExported),
-                            &[&out.dest.display(), &out.files, &removed.len()],
-                        )
-                    })
+                if self.export_may_go_on("export.program", &dest) {
+                    self.automation
+                        .state
+                        .write_into_backup(&base, &dest)
+                        .map(|(out, removed)| {
+                            fill(
+                                tw(W::StatusExported),
+                                &[&out.dest.display(), &out.files, &removed.len()],
+                            )
+                        })
+                } else {
+                    Err(self.status.clone())
+                }
             } else {
-                self.automation.state.write_program_tar(&dest).map(|pkg| {
-                    fill(
-                        tw(W::StatusPackage),
-                        &[&pkg.dest.display(), &pkg.files.len()],
-                    )
-                })
+                self.run_call(&crate::api::Call::new("export.program").with("path", dest.display()))
+                    .map(|o| o.message)
+                    .map_err(|e| e.message)
             };
             match result {
                 Ok(message) => {

@@ -1108,8 +1108,12 @@ pub(super) static SPECS: &[Spec] = &[
     },
     Spec {
         name: "program.check",
-        summary: "Build the program and list its diagnostics",
-        params: &[],
+        summary: "Build the program and list its diagnostics; strict=true fails when it does not build",
+        params: &[opt(
+            "strict",
+            Kind::Bool,
+            "fail when the program does not build (for an export.before hook); default false",
+        )],
         edits: false,
         // It builds the program to report its diagnostics; the build is
         // not kept.
@@ -2435,6 +2439,79 @@ pub(super) static SPECS: &[Spec] = &[
         kind: CmdKind::Setting,
         run: super::agentcmds::run,
     },
+    // ---- The user's hooks (M8-5b2): `super::hookcmds`. Hidden from AI
+    // clients: only the user sets hooks.
+    Spec {
+        name: "hook.add",
+        summary: "Add a hook: OpenStation commands run when something happens (a hook of the same name is replaced)",
+        params: &[
+            req("name", Kind::Text, "its name"),
+            req(
+                "event",
+                Kind::Text,
+                "when: station.opened, station.saved, export.before, simulation.finished or tool.before",
+            ),
+            req(
+                "run",
+                Kind::Text,
+                "the commands, ; between them; ${name} words of the event in values (${path} …)",
+            ),
+            opt(
+                "when",
+                Kind::Text,
+                "tool.before only: the tools it runs for, a pattern with * (target_* or target.*)",
+            ),
+            opt(
+                "blocks",
+                Kind::Bool,
+                "export.before and tool.before: a failed command stops the export or the call",
+            ),
+        ],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::hookcmds::add,
+    },
+    Spec {
+        name: "hook.list",
+        summary: "The hooks: each with its event, what it runs, whether it blocks and is on; where they are kept",
+        params: &[],
+        edits: false,
+        kind: CmdKind::Read,
+        run: super::hookcmds::list,
+    },
+    Spec {
+        name: "hook.remove",
+        summary: "Remove a hook",
+        params: &[req("name", Kind::Text, "the hook (hook.list)")],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::hookcmds::remove,
+    },
+    Spec {
+        name: "hook.enable",
+        summary: "Switch a hook on",
+        params: &[req("name", Kind::Text, "the hook (hook.list)")],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::hookcmds::enable,
+    },
+    Spec {
+        name: "hook.disable",
+        summary: "Switch a hook off (kept, not run)",
+        params: &[req("name", Kind::Text, "the hook (hook.list)")],
+        edits: false,
+        kind: CmdKind::Setting,
+        run: super::hookcmds::disable,
+    },
+    Spec {
+        name: "hook.test",
+        summary: "Try a hook on a copy of the station with sample words: what it would run, and whether it would block",
+        params: &[req("name", Kind::Text, "the hook (hook.list)")],
+        edits: false,
+        // It works on a copy and writes no file: it changes nothing.
+        kind: CmdKind::Read,
+        run: super::hookcmds::test,
+    },
     // ---- Collisions (M3): `super::collisioncmds`
     Spec {
         name: "collision.check",
@@ -3558,7 +3635,9 @@ fn export_backup(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
         .cell
         .as_ref()
         .ok_or_else(|| ApiError::new("no backup is open"))?;
-    cell.export(dest).map_err(cell_err)?;
+    let out = cell.export(dest).map_err(cell_err)?;
+    // The window shows the change report in its Export tab.
+    ctx.app.last_backup_export = Some((cell.revision(), out));
     Ok(Outcome::say(format!("wrote {}", dest.display())))
 }
 
@@ -4884,11 +4963,29 @@ fn program_runs(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
     Ok(Outcome::say(message))
 }
 
-fn program_check(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, ApiError> {
+/// `program.check`: the program built (a station's, or the opened backup's
+/// task) and its diagnostics listed. A program that does not build is an
+/// answer, not a failure, unless `strict=true`: then it fails, so that a
+/// blocking `export.before` hook stops the export (docs/decisions.md,
+/// package M8-5b2).
+fn program_check(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
+    let strict = a.flag_or("strict", false)?;
     let report = ctx
         .app
         .build_program()
         .map_err(|e| ApiError::new(e.to_string()))?;
+    if strict && !report.success {
+        let first = report
+            .diagnostics
+            .iter()
+            .find(|d| d.starts_with("error"))
+            .or_else(|| report.diagnostics.first())
+            .map_or_else(|| "none listed".to_owned(), Clone::clone);
+        return Err(ApiError::new(format!(
+            "does not build: {} diagnostics; first: {first}",
+            report.diagnostics.len()
+        )));
+    }
     Ok(Outcome {
         message: if report.success {
             format!("builds ({} notes)", report.diagnostics.len())

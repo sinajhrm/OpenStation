@@ -9,6 +9,12 @@
 //! frame by frame): the skill's tool row in the Assistant panel, the
 //! Preferences list, and `/name` in the panel's input sending the skill's
 //! instructions with the message.
+//!
+//! E2E SC-M8-07: the subagents part (read-only helpers on copies of the
+//! station) and the hooks part (a blocking `export.before` hook stops an
+//! export of a program that does not build; a `simulation.finished` hook's
+//! line follows a run; each moment fires once, from the engine and from the
+//! window's own paths).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -1495,4 +1501,405 @@ fn a_row_kept_while_its_subagent_ran_reads_back_as_not_finished() {
     let back = assistant::Chat::from_json(&chat.to_json()).unwrap();
     assert_eq!(back.transcript, vec![done]);
     let _ = std::fs::remove_dir_all(&profile);
+}
+
+// ---- SC-M8-07, the hooks part (M8-5b2) -----------------------------------
+
+/// Run one command through the engine with the user's hooks around it.
+fn hooked(app: &mut AppAutomation, line: &str) -> Result<api::Outcome, api::ApiError> {
+    let mut ctx = Ctx {
+        app,
+        settings: None,
+    };
+    api::run_hooked(&mut ctx, &Call::parse(line).unwrap())
+}
+
+/// The demo station running its code, which holds a RETRY outside an error
+/// handler: a program that does not build.
+fn broken_station() -> AppAutomation {
+    let mut app = AppAutomation::new(AppState::demo());
+    app.state.sync_to_rapid().unwrap();
+    {
+        let code = app.state.rapid.as_mut().unwrap();
+        code.text = code.text.replacen("ENDPROC", "    RETRY;\n    ENDPROC", 1);
+    }
+    hooked(&mut app, "program.runs from=code").unwrap();
+    app
+}
+
+/// The lines of one hook in the Command line.
+fn hook_lines(h: &openstation_app::ui::testkit::Headless, hook: &str) -> Vec<String> {
+    let start = format!("hook {hook}: ");
+    h.console_lines()
+        .into_iter()
+        .filter(|l| l.starts_with(&start))
+        .collect()
+}
+
+/// A hook's last line comes after the last line of the command that caused
+/// it (the Command line shows the command first).
+fn assert_hook_after(h: &openstation_app::ui::testkit::Headless, command: &str, hook: &str) {
+    let lines = h.console_lines();
+    let start = format!("hook {hook}: ");
+    let cmd = lines.iter().rposition(|l| l == command);
+    let hk = lines.iter().rposition(|l| l.starts_with(&start));
+    assert!(
+        matches!((cmd, hk), (Some(c), Some(k)) if c < k),
+        "{command} / {hook}: {lines:?}"
+    );
+}
+
+/// E2E SC-M8-07 (e2e/scenarios/SC-M8-07-subagents-hooks.md), the hooks
+/// part, through the engine: a blocking export check, a hook after a run.
+#[test]
+fn sc_m8_07_a_blocking_hook_stops_an_export_and_a_run_runs_a_hook() {
+    let dir = scratch("sc-hooks");
+    let tar = dir.join("program.tar");
+    let export = format!("export.program path=\"{}\"", tar.display());
+    // GIVEN a hook `export.before: program.check strict=true` that blocks,
+    // and a program that does not build.
+    let mut app = broken_station();
+    hooked(
+        &mut app,
+        "hook.add name=check event=export.before run=\"program.check strict=true\" blocks=true",
+    )
+    .unwrap();
+    // WHEN the program is exported, THEN the export is stopped with the
+    // hook's reason and no file is written.
+    let e = hooked(&mut app, &export).unwrap_err();
+    assert!(
+        e.message
+            .starts_with("export stopped by hook check: program.check: does not build: "),
+        "{}",
+        e.message
+    );
+    assert!(!tar.exists());
+    // Without strict the hook passes: what refuses then is the export's own
+    // rule (a program that does not build is never written), not the hook.
+    hooked(
+        &mut app,
+        "hook.add name=check event=export.before run=\"program.check\" blocks=true",
+    )
+    .unwrap();
+    let e = hooked(&mut app, &export).unwrap_err();
+    assert!(!e.message.contains("stopped by hook"), "{}", e.message);
+    assert!(!tar.exists());
+    // With a program that builds, the blocking check lets the export go
+    // on: the file is written.
+    let mut good = AppAutomation::new(AppState::demo());
+    hooked(
+        &mut good,
+        "hook.add name=check event=export.before run=\"program.check strict=true\" blocks=true",
+    )
+    .unwrap();
+    hooked(&mut good, &export).unwrap();
+    assert!(tar.exists());
+    // GIVEN `simulation.finished: measure.list`, WHEN a run ends, THEN the
+    // hook's line comes with the answer.
+    hooked(
+        &mut good,
+        "hook.add name=after-run event=simulation.finished run=measure.list",
+    )
+    .unwrap();
+    let said = hooked(&mut good, "simulate collisions=false").unwrap();
+    let lines: Vec<&String> = said
+        .rows
+        .iter()
+        .filter(|r| r.starts_with("hook after-run: measure.list - "))
+        .collect();
+    assert_eq!(lines.len(), 1, "{:?}", said.rows);
+    // Hooks belong to this run of OpenStation, never to the station: a
+    // station saved and opened again carries none.
+    let file = dir.join("with-hooks.ostation");
+    hooked(&mut good, &format!("save path=\"{}\"", file.display())).unwrap();
+    let mut fresh = AppAutomation::new(AppState::demo());
+    hooked(&mut fresh, &format!("open path=\"{}\"", file.display())).unwrap();
+    assert!(fresh.hooks.hooks().is_empty());
+    assert!(
+        !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("after-run")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn simulation_finished_fires_from_engine_and_window() {
+    use openstation_app::ui::{Startup, testkit::Headless};
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    h.run("hook.add name=after-run event=simulation.finished run=measure.list")
+        .unwrap();
+    // The window's own Simulate (the station's run kept by the window): one
+    // line.
+    h.run("simulate").unwrap();
+    h.settle();
+    assert_eq!(
+        hook_lines(&h, "after-run").len(),
+        1,
+        "{:?}",
+        h.console_lines()
+    );
+    // ... shown under the command that ran the program.
+    assert_hook_after(&h, "simulate", "after-run");
+    // A run the window leaves to the engine (another speed): one more.
+    h.run("simulate speed=50").unwrap();
+    h.settle();
+    assert_eq!(
+        hook_lines(&h, "after-run").len(),
+        2,
+        "{:?}",
+        h.console_lines()
+    );
+    assert_hook_after(&h, "simulate speed=50", "after-run");
+    // The same typed in the Command line: one each, never twice.
+    h.type_line("simulate");
+    assert_eq!(
+        hook_lines(&h, "after-run").len(),
+        3,
+        "{:?}",
+        h.console_lines()
+    );
+    assert_hook_after(&h, "simulate", "after-run");
+    // An opened backup's run, kept by the window when it ends.
+    let dir = scratch("window-cell-run");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    h.run("simulate").unwrap();
+    for _ in 0..2000 {
+        h.frames(1);
+        if hook_lines(&h, "after-run").len() == 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.frames(5);
+    assert_eq!(
+        hook_lines(&h, "after-run").len(),
+        4,
+        "{:?}",
+        h.console_lines()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opened_fires_after_a_background_backup_load() {
+    use openstation_app::ui::{Startup, testkit::Headless};
+    let dir = scratch("window-opened");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let file = dir.join("demo.ostation");
+    openstation_app::archive::save_file(&AppState::demo(), &file).unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    h.run("hook.add name=opened event=station.opened run=\"find text=${source}\"")
+        .unwrap();
+    h.run("hook.add name=saved event=station.saved run=\"find text=${path}\"")
+        .unwrap();
+    // File, New station, Create (the window's own new station), once.
+    h.type_line("ui.file.new");
+    h.frames(2);
+    assert!(h.click_text("Create"), "{:?}", h.texts());
+    let lines = hook_lines(&h, "opened");
+    assert_eq!(lines.len(), 1, "{:?}", h.console_lines());
+    assert!(
+        lines[0].starts_with("hook opened: find text=new - "),
+        "{lines:?}"
+    );
+    // A backup read in the background, as the window run normally reads
+    // one: installed by a frame when it is read, once.
+    h.open_backup_in_background(&backup);
+    assert!(h.settle());
+    let lines = hook_lines(&h, "opened");
+    assert_eq!(lines.len(), 2, "{:?}", h.console_lines());
+    assert!(
+        lines[1].starts_with("hook opened: find text=backup - "),
+        "{lines:?}"
+    );
+    // A backup read at once (`open` in a verification run), once.
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    h.settle();
+    let lines = hook_lines(&h, "opened");
+    assert_eq!(lines.len(), 3, "{:?}", h.console_lines());
+    assert!(
+        lines[2].starts_with("hook opened: find text=backup - "),
+        "{lines:?}"
+    );
+    // A station file, once.
+    h.run(&format!("open path=\"{}\"", file.display())).unwrap();
+    h.settle();
+    let lines = hook_lines(&h, "opened");
+    assert_eq!(lines.len(), 4, "{:?}", h.console_lines());
+    assert!(
+        lines[3].starts_with("hook opened: find text=ostation - "),
+        "{lines:?}"
+    );
+    // A new station through the engine, once.
+    h.run("station.new").unwrap();
+    let lines = hook_lines(&h, "opened");
+    assert_eq!(lines.len(), 5, "{:?}", h.console_lines());
+    assert!(
+        lines[4].starts_with("hook opened: find text=new - "),
+        "{lines:?}"
+    );
+    // File, Save (the window's own save), once.
+    let saved = dir.join("saved.ostation");
+    h.save_station_as(&saved);
+    assert!(saved.exists());
+    let lines = hook_lines(&h, "saved");
+    assert_eq!(lines.len(), 1, "{:?}", h.console_lines());
+    assert!(lines[0].contains("saved.ostation"), "{lines:?}");
+    // An export the window runs through the engine is stopped by a
+    // blocking hook, and writes nothing.
+    h.run("hook.add name=no event=export.before run=\"get name=NoSuchThing\" blocks=true")
+        .unwrap();
+    let stl = dir.join("parts.stl");
+    let e = h
+        .run(&format!("export.geometry path=\"{}\"", stl.display()))
+        .unwrap_err();
+    assert!(
+        e.message.starts_with("export stopped by hook no: get: "),
+        "{}",
+        e.message
+    );
+    assert!(!stl.exists());
+    assert_eq!(hook_lines(&h, "no").len(), 1, "{:?}", h.console_lines());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_hook_that_edits_brings_the_backup_views_up_to_date() {
+    use openstation_app::ui::{Startup, testkit::Headless};
+    let dir = scratch("window-hook-edit");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    // Opened without a hook: the reach colours show the backup as read.
+    h.open_backup_in_background(&backup);
+    assert!(h.settle());
+    let (read, checked) = h.backup_reach_revisions().unwrap();
+    assert_eq!(checked, Some(read));
+    // A hook that changes the backup as soon as it is open: the window
+    // catches up after it (the reach colours are checked again for the
+    // backup as the hook left it), as after a backup edit of its own.
+    h.run("hook.add name=flip event=station.opened run=\"target.flip targets=pBack\"")
+        .unwrap();
+    h.open_backup_in_background(&backup);
+    assert!(h.settle());
+    let lines = hook_lines(&h, "flip");
+    assert_eq!(lines.len(), 1, "{:?}", h.console_lines());
+    let (now, checked) = h.backup_reach_revisions().unwrap();
+    assert_ne!(now, read, "the hook changed nothing: {lines:?}");
+    assert_eq!(checked, Some(now), "{lines:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_backup_runs_through_the_engine_with_its_hooks() {
+    use openstation_app::ui::{Startup, testkit::Headless};
+    let dir = scratch("window-write-backup");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let out = dir.join("written.tar");
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    h.run(&format!("open path=\"{}\"", backup.display()))
+        .unwrap();
+    h.settle();
+    h.run("hook.add name=before event=export.before run=\"find text=${command}\"")
+        .unwrap();
+    // Write backup's call (the button runs `export.backup path=` through
+    // the engine): the backup is written, the window shows the change
+    // report's sentence, and the Command line shows the call, then the
+    // hook's line.
+    h.run(&format!("export.backup path=\"{}\"", out.display()))
+        .unwrap();
+    assert!(out.exists());
+    assert!(
+        h.status().starts_with("Backup written to "),
+        "{}",
+        h.status()
+    );
+    let lines = h.console_lines();
+    let call = lines.iter().rposition(|l| l.starts_with("export.backup "));
+    let hook = lines
+        .iter()
+        .rposition(|l| l.starts_with("hook before: find text=export.backup - "));
+    assert!(
+        matches!((call, hook), (Some(c), Some(k)) if c < k),
+        "{lines:?}"
+    );
+    // A blocking hook stops it before anything is written.
+    h.run("hook.add name=before event=export.before run=\"get name=NoSuchThing\" blocks=true")
+        .unwrap();
+    let stopped = dir.join("stopped.tar");
+    let e = h
+        .run(&format!("export.backup path=\"{}\"", stopped.display()))
+        .unwrap_err();
+    assert!(
+        e.message
+            .starts_with("export stopped by hook before: get: "),
+        "{}",
+        e.message
+    );
+    assert!(!stopped.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sc_m8_07_the_window_shows_the_hook_line_and_the_hooks_preferences() {
+    use openstation_app::ui::{Startup, testkit::Headless};
+    let mut h = Headless::new(Startup::default());
+    h.frames(3);
+    h.start_hooks_demo();
+    h.settle();
+    h.frames(5);
+    // The run's hook line in the Command line.
+    let lines = hook_lines(&h, "after-run");
+    assert_eq!(lines.len(), 1, "{:?}", h.console_lines());
+    assert!(
+        lines[0].starts_with("hook after-run: measure.list - "),
+        "{lines:?}"
+    );
+    // ... under the run's command, as the screenshot shows it.
+    assert_hook_after(&h, "simulate", "after-run");
+    // Preferences, Hooks lists both (what the section drew in its last
+    // frame; the window without a renderer does not scroll Preferences, so
+    // the rows are read from the section, as the skills' are) and its form
+    // is on the screen, set to the event a new hook starts with.
+    assert_eq!(
+        h.hook_rows(),
+        [
+            "check-before-export  export.before  blocks  run: program.check strict=true",
+            "after-run  simulation.finished  run: measure.list",
+        ]
+    );
+    let texts = h.texts();
+    assert!(
+        texts.iter().any(|t| t == "commands, ; between them"),
+        "{texts:?}"
+    );
+    // Test from the window: the answer is kept for the section.
+    h.run("hook.test name=check-before-export").unwrap();
+    h.frames(3);
+    let (tested, said) = h.hook_test_shown().unwrap();
+    assert_eq!(tested, "check-before-export");
+    assert!(
+        said[0].ends_with("it would let the export.before go on"),
+        "{said:?}"
+    );
+    // Off from the window, through the engine.
+    h.run("hook.disable name=after-run").unwrap();
+    h.frames(2);
+    assert!(h.hook_rows()[1].contains("  off  "), "{:?}", h.hook_rows());
+    h.run("simulate").unwrap();
+    h.settle();
+    assert_eq!(hook_lines(&h, "after-run").len(), 1, "an off hook ran");
+    // Only the user sets hooks: no AI client sees them.
+    assert!(openstation_app::agent::spec_of("hook_add").is_none());
 }

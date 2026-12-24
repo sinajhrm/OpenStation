@@ -378,6 +378,8 @@ impl OpenStationApp {
                         &[&spec.name.trim(), &robot_name(spec.robot)],
                     );
                     self.work.new_station = None;
+                    // The user's hooks (M8-5b2): a new station is open.
+                    self.after_station_replaced(None);
                 }
                 Err(e) => self.work.new_station_error = Some(e),
             }

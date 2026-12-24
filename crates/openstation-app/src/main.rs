@@ -711,6 +711,8 @@ fn run_server(port: u16, file: Option<std::path::PathBuf>) -> i32 {
         app: openstation_app::hook::AppAutomation {
             // `diagnostics` reads this run's log and crash folders.
             diag: openstation_app::diag::DiagDirs::user_default(),
+            // The user's hooks (`hooks.json` beside the settings).
+            hooks: openstation_app::hooks::HookSet::user(),
             ..openstation_app::hook::AppAutomation::default()
         },
         mode,
@@ -768,6 +770,8 @@ fn run_headless(text: &str) -> i32 {
         crash_reports: openstation_app::diag::DiagDirs::user_default().map(|d| d.crashes()),
         // Source mode's commands work in the user's source folders.
         source: openstation_app::source::Place::User,
+        // The user's hooks (`hooks.json` beside the settings).
+        hooks: openstation_app::hooks::HookSet::user(),
         ..openstation_app::hook::AppAutomation::default()
     };
     let mut ctx = Ctx {
@@ -777,7 +781,8 @@ fn run_headless(text: &str) -> i32 {
     for (line, call) in calls {
         // A call shows masked (`key=••••`).
         say!("> {call}");
-        match api::run(&mut ctx, &call) {
+        // The user's hooks run around each command (`hook.*`).
+        match api::run_hooked(&mut ctx, &call) {
             Ok(outcome) => {
                 if !outcome.message.is_empty() {
                     say!("  {}", outcome.message);

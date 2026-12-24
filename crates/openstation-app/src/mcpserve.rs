@@ -150,6 +150,8 @@ pub fn run_stdio(
     let mut app = AppAutomation {
         // `diagnostics` reads this run's log and crash folders.
         diag: crate::diag::DiagDirs::user_default(),
+        // The user's hooks (`hooks.json` beside the settings).
+        hooks: crate::hooks::HookSet::user(),
         ..AppAutomation::default()
     };
     if let Some(p) = open {
@@ -157,7 +159,7 @@ pub fn run_stdio(
             app: &mut app,
             settings: None,
         };
-        crate::api::run(
+        crate::api::run_hooked(
             &mut ctx,
             &crate::api::Call::new("open").with("path", p.display()),
         )

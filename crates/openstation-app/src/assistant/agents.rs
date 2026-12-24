@@ -1312,7 +1312,20 @@ mod tests {
         )
         .unwrap();
         assert!(app.last_sim.is_some() && app.clip.is_some() && !app.previews.is_empty());
+        // A hook of the user's (M8-5b2): the copy holds none.
+        app.hooks
+            .replace(vec![crate::hooks::Hook {
+                name: "after-run".to_owned(),
+                event: crate::events::EventKind::SimulationFinished,
+                run: "measure.list".to_owned(),
+                when: None,
+                blocks: false,
+                enabled: true,
+            }])
+            .unwrap();
         let copy = station_copy(&app);
+        assert!(copy.hooks.hooks().is_empty(), "a copy holds no hooks");
+        assert!(copy.hooks.store().is_none());
         assert!(copy.last_sim.is_none(), "a copy holds no simulation");
         assert!(copy.previews.is_empty(), "a copy holds no previews");
         assert!(copy.clip.is_none(), "a copy holds no clip");
@@ -1322,8 +1335,6 @@ mod tests {
             copy.controller,
             crate::controller_host::ControllerSlot::TrialCopy
         ));
-        // (There are no hooks yet: the copy is made by `trial_copy`, so a
-        // hook set added later is left out there, in one place.)
         assert_eq!(
             crate::agent::Snapshot::take(&copy.state),
             crate::agent::Snapshot::take(&app.state)

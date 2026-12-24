@@ -44,6 +44,9 @@ mod edges;
 mod ext;
 mod guard;
 mod handles;
+// The user's hooks in the window: the moments the window fires, and
+// Preferences, Automation, Hooks (M8-5b2).
+mod hooks;
 mod icons;
 mod inline_rename;
 mod io;
@@ -450,6 +453,8 @@ pub struct OpenStationApp {
     crash: crashcard::CrashUi,
     /// `--crash-test`: stop on purpose on the first frame.
     crash_test: bool,
+    /// Preferences, Automation, Hooks (M8-5b2).
+    hooks_ui: hooks::HooksUi,
 }
 
 /// How the app starts: the command-line flags (`main.rs` documents them).
@@ -645,6 +650,8 @@ impl OpenStationApp {
                 .map(|d| crate::diag::DiagDirs { window: true, ..d });
             // Source mode's commands work in the user's source folders.
             automation.source = crate::source::Place::User;
+            // The user's hooks; verification runs keep theirs in memory.
+            automation.hooks = crate::hooks::HookSet::user();
         }
         let mut app = Self {
             automation,
@@ -758,6 +765,7 @@ impl OpenStationApp {
             coll: collmatrix::CollisionUi::default(),
             crash: crashcard::CrashUi::default(),
             crash_test,
+            hooks_ui: hooks::HooksUi::default(),
         };
         if app.smoke == SmokeMode::PerfCheck {
             app.perf_check = Some(perfrun::PerfCheck::new(perf_check.unwrap_or_default()));
@@ -1014,6 +1022,10 @@ impl OpenStationApp {
             Some("aiagents") if app.automation.state.cell.is_none() => {
                 app.agents_demo();
             }
+            // Hooks: a run's hook line, Preferences at Hooks (M8-5b2).
+            Some("aihooks") if app.automation.state.cell.is_none() => {
+                app.hooks_demo();
+            }
             Some(m @ ("plate" | "platemenu" | "platealign")) => {
                 app.run_command(&cc.egui_ctx, shell::Command::AddStepPlate);
                 if let Ok(id) = app.automation.state.object_by_name("PlasmaPlate") {
@@ -1127,6 +1139,8 @@ impl OpenStationApp {
                     tr(Text::StatusStationSaved).replacen("{}", &path.display().to_string(), 1);
                 self.remember(&path);
                 self.saved_now();
+                // The user's hooks (M8-5b2): `station.saved`.
+                self.fire_event(&crate::events::saved(&path));
             }
             Err(e) => {
                 self.status = tr(Text::StatusStationSaveFailed).replacen("{}", &e.to_string(), 1);
@@ -1166,6 +1180,7 @@ impl OpenStationApp {
                 self.status = msg;
                 self.remember(path);
                 self.note_station_load(started, load);
+                self.after_station_replaced(Some(path));
                 true
             }
             Err(e) => {
@@ -1671,11 +1686,16 @@ impl OpenStationApp {
             }
             Some(e) => tr(Text::StatusSimRunFailed).replacen("{}", &e.message, 1),
         };
+        // The user's hooks (M8-5b2): `simulation.finished`, where the
+        // window keeps the run (never inside `program::run_station`, which
+        // the engine's `simulate` calls too).
+        let finished = crate::events::simulation_finished(&sim.report);
         let rate = self.automation.playback.rate;
         self.install_run(label, sim, None, rate, true);
         // Every station run is checked for collisions, in the background
         // (D24), unless this one was asked for without.
         self.check_after_station_run(check);
+        self.fire_event(&finished);
     }
 
     /// Drive the robot to the run's joints at the playback time, as
@@ -2666,6 +2686,8 @@ impl eframe::App for OpenStationApp {
             self.serve_api();
             self.serve_mcp();
             self.assistant_tick();
+            // What the user's hooks ran before AI clients' tool calls.
+            self.show_unshown_hook_runs();
             self.poll_cell_job(&ctx);
             self.poll_tasks(&ctx);
             self.tick_playback(&ctx);

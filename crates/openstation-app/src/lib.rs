@@ -165,3 +165,9 @@ pub mod workflow;
 // against an expectations file.
 pub mod expect;
 pub mod samples;
+
+// The one event bus and the user's hooks (M8-5b2): `events` is the single
+// way a moment is told (`events::emit`); `hooks` runs the user's commands
+// on the hookable ones.
+pub mod events;
+pub mod hooks;

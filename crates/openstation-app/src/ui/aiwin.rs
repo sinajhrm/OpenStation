@@ -321,12 +321,14 @@ impl OpenStationApp {
             // The engine's run, so the client gets the result (the window
             // plays a run back from its own Simulate). A station's goes
             // through `mcp_station_run`: here only an opened backup's.
+            // With the user's hooks (`simulation.finished`, M8-5b2).
             let mut ctx = Ctx {
                 app: &mut self.automation,
                 settings: Some(&mut self.settings),
             };
-            let r = api::run(&mut ctx, call);
+            let (r, ran) = api::run_hooked_parts(&mut ctx, call);
             self.after_call(call, &r);
+            self.after_hook_runs(ran);
             r
         } else {
             self.run_call(call)

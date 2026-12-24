@@ -2,7 +2,7 @@
 
 **Milestone:** M8 stage 5 ("Skills, memory, subagents, hooks, the MCP client, slash commands, and chat history (search, fork, export), each with tests.")
 
-This scenario has two parts. The **subagents** part is built (package M8-5b1). The **hooks** part (M8-5b2) is added by that package.
+This scenario has two parts: the **subagents** part (package M8-5b1) and the **hooks** part (package M8-5b2). Both are built.
 
 **Automation (subagents):**
 - `crates/openstation-app/tests/assistant_extras.rs` (scripted providers, Anthropic's documented stream shapes, no network; settings and profile in temp folders of the test's own):
@@ -20,9 +20,18 @@ This scenario has two parts. The **subagents** part is built (package M8-5b1). T
 - Unit tests: `assistant/agents.rs` (`appautomation_is_send`, `session_is_send`, the built-in definitions name only tools a helper may use, a user definition listing a changing, unknown or nesting tool is refused with a problem row, the copy a subagent works on holds no simulation, previews or clip, a poisoned ledger is read and reported over budget, a ledger file is shared while held), `agent.rs` (`is_reading_matches_the_known_lists`), `assistant/extras.rs` (the `agent` name never clashes with an engine tool's), `api/agentcmds.rs` (`ai.agent.list`, refusals, both commands hidden from AI clients), `ui/aiagents.rs` (a row's line).
 - Screenshot with a scripted provider: `--demo-menu aiagents` (two subagent rows in the Assistant panel, both answered, the chat's answer under them).
 
+**Automation (hooks):**
+- `crates/openstation-app/tests/assistant_extras.rs` (engine and window; hooks in memory, temp folders of the test's own):
+  - `sc_m8_07_a_blocking_hook_stops_an_export_and_a_run_runs_a_hook` — GIVEN a blocking hook `export.before: program.check strict=true` and a program that does not build, WHEN `export.program path=…` runs through the engine with the hooks (`api::run_hooked`), THEN it is refused with "export stopped by hook check: program.check: does not build: …" and no file is written; with `program.check` without `strict` the hook passes (the export then refuses by its own rule, not the hook's); with a program that builds the file is written; GIVEN `simulation.finished: measure.list`, WHEN a run ends, THEN the answer holds one `hook after-run: measure.list - …` line; a station saved and opened again carries no hook.
+  - `simulation_finished_fires_from_engine_and_window` — the real window, frame by frame: the window's Simulate, an engine run at another speed, the same typed in the Command line, and an opened backup's run each add exactly one hook line.
+  - `opened_fires_after_a_background_backup_load` — a backup installed by the window (the step a background read ends with), a station file and `station.new` each fire `station.opened` once, with `${source}` `backup`, `ostation`, `new`; File, Save fires `station.saved` once; an `export.geometry` from the window is stopped by a blocking hook and writes nothing.
+  - `sc_m8_07_the_window_shows_the_hook_line_and_the_hooks_preferences` — the `aihooks` scene: the run's hook line in the Command line, Preferences, Hooks listing both hooks (`check-before-export  export.before  blocks  run: program.check strict=true`, `after-run  simulation.finished  run: measure.list`) with its form on the screen, `hook.test` from the window kept for the section, `hook.disable` stops the hook from running.
+- Unit tests: `hooks.rs` (`variables_substitute_only_inside_values`, `non_blocking_hook_failure_does_not_stop`, `hooks_do_not_fire_hooks`, `tool_before_hook_may_only_run_reading_commands`, `hook_add_refuses_open_import_ai_mcp_hook`, `hook_add_refuses_selection_and_changed_events`, the file read back and a bad one not written over, unshown lines capped), `events.rs` (`event_kinds_map_to_engine_ids_and_sdk_names`, a tool call's event hides secret values, a line's text), `api.rs` (`program_check_strict_fails_on_a_broken_program`, `blocking_export_hook_stops_export_when_program_check_fails`, `simulation_finished_fires_once_from_the_console`, `opened_and_saved_fire_from_the_engine`), `agent.rs` (`tool_before_block_reaches_mcp_client_and_assistant`), `api/hookcmds.rs` (`hook_commands_add_list_switch_test_and_remove`, `hook_commands_are_hidden_from_ai_clients`), `assistant/agents.rs` (a subagent's copy holds no hooks).
+- Screenshot: `--demo-menu aihooks` (the Command line with `hook after-run: measure.list - …` under the run, Preferences scrolled to Hooks with the two hooks and the form).
+
 ## User goal
 
-Let the assistant ask helpers to look into several things at once (a reach check, a RAPID draft) without any risk to the station, and keep their cost inside the chat's budget.
+Let the assistant ask helpers to look into several things at once (a reach check, a RAPID draft) without any risk to the station, and keep their cost inside the chat's budget. Run checks of one's own when something happens (before an export, after a run), and stop an export of a program that does not build.
 
 ## Scenario
 
@@ -32,14 +41,19 @@ Let the assistant ask helpers to look into several things at once (a reach check
 4. **Nothing changed.** Undo shows nothing new; the station is as it was.
 5. **Cost.** The helpers' spending is kept under the chat's id; a chat budget covers them.
 6. **Yourself.** `ai.agent.run kind=explore task=…` asks a helper in the open chat (the chat waits for it; Stop ends it); `ai.agent.list` lists the helpers.
+7. **A hook before exports.** `hook.add name=check event=export.before run="program.check strict=true" blocks=true` (or Preferences, Automation, Hooks). Break the program and export it: the export is stopped with the hook's reason, and nothing is written.
+8. **A hook after runs.** `hook.add name=after-run event=simulation.finished run=measure.list`; Simulate: the Command line shows `hook after-run: measure.list - …` under the run.
 
 ## Expected
 
 - A subagent reads only: Plan mode, a copy of the station, only tools a helper may use, never a file.
 - At most three run at once; the chat's Stop ends them.
 - Their spending is in the one ledger, under the chat that asked.
+- Hooks are the user's: hidden from AI clients, kept beside the settings and never in a station file; a hook's words are filled into values only; no hook fires a hook; a copy of the station holds none.
+- Each moment fires once, whether the engine or the window's own path ran it.
 
 ## Not covered (honest)
 
 - A real model choosing to ask subagents: only scripted models are tested (live check: M8-live).
-- The hooks part (M8-5b2) of this scenario.
+- Without `strict` a broken program's export is still refused, by the export's own rule (every export builds the program first); the brief's "without strict the file is written" cannot happen, so the test shows the hook passing instead.
+- The Preferences section's scroll in the real window and its look: the screenshot `--demo-menu aihooks` (the window test reads the section's rows; it draws no picture).

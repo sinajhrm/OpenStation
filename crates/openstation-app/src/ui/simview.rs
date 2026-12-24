@@ -384,6 +384,16 @@ impl OpenStationApp {
         let ran = kept.is_some() && kept != before;
         if ran {
             self.coll.auto_pending = false;
+            // The user's hooks (M8-5b2): `simulation.finished`, once (the
+            // engine's part above ran without them).
+            if let Some(ev) = self
+                .automation
+                .last_sim
+                .as_ref()
+                .map(|s| crate::events::simulation_finished(&s.report))
+            {
+                self.fire_event(&ev);
+            }
         }
         let check = check && ran && self.automation.state.cell.is_none();
         (result, check)

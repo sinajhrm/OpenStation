@@ -920,6 +920,10 @@ impl OpenStationApp {
                                 self.status = tw(W::ApiExampleCopied).to_owned();
                             }
                             ui.separator();
+                            // Automation, Hooks: every change a `hook.*`
+                            // command (M8-5b2).
+                            self.hooks_prefs(ui, &mut api_calls);
+                            ui.separator();
                             self.assistant_prefs(ui);
                             ui.separator();
                             self.skills_prefs(ui);

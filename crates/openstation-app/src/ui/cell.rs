@@ -916,6 +916,11 @@ impl CellUi {
         }
     }
 
+    /// The backup's revision the reach colours were checked for.
+    pub(super) fn reach_checked_at(&self) -> Option<u64> {
+        self.reach.as_ref().map(|(r, _)| *r)
+    }
+
     /// The reach of a target, when the current check covers this revision.
     fn reach_of(&self, revision: u64, target: usize) -> Option<Reach> {
         self.reach
@@ -937,20 +942,7 @@ impl OpenStationApp {
         // Read and built in the background (a large backup takes a
         // while); verification runs open it at once.
         if self.smoke == super::SmokeMode::Off {
-            let p = path.to_path_buf();
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into(),
-            );
-            self.spawn_task(fill(tc(C::TaskOpening), &[&name]), false, move |progress| {
-                progress.set_phase(tc(C::TaskOpeningPhase));
-                let opened = ImportedCell::open(&p);
-                Box::new(move |app: &mut OpenStationApp| {
-                    if app.install_backup(&p, opened) {
-                        app.remember(&p);
-                    }
-                })
-            });
+            self.open_backup_in_background(path);
             return true;
         }
         let opened = self.load_backup(path);
@@ -958,6 +950,25 @@ impl OpenStationApp {
             self.remember(path);
         }
         opened
+    }
+
+    /// Read and build a backup on another thread; a frame installs it
+    /// when it is done (the window run normally opens every backup so).
+    pub(super) fn open_backup_in_background(&mut self, path: &Path) {
+        let p = path.to_path_buf();
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into(),
+        );
+        self.spawn_task(fill(tc(C::TaskOpening), &[&name]), false, move |progress| {
+            progress.set_phase(tc(C::TaskOpeningPhase));
+            let opened = ImportedCell::open(&p);
+            Box::new(move |app: &mut OpenStationApp| {
+                if app.install_backup(&p, opened) {
+                    app.remember(&p);
+                }
+            })
+        });
     }
 
     /// Open a controller backup as the station; whether it opened.
@@ -1002,6 +1013,9 @@ impl OpenStationApp {
                     ],
                 );
                 self.check_reach();
+                // The user's hooks (M8-5b2): read here or in the background,
+                // the backup is open now.
+                self.after_station_replaced(Some(path));
                 true
             }
             Err(e) => {
@@ -3002,7 +3016,6 @@ impl OpenStationApp {
         let cu = &mut self.cell_ui;
         let mut write: Option<PathBuf> = None;
         let mut modules: Option<PathBuf> = None;
-        let mut exported = false;
         let suggested = PathBuf::from(cu.export_path.trim().trim_matches('"'));
         ui.horizontal_wrapped(|ui| {
             ui.label(tc(C::ExportDest));
@@ -3109,25 +3122,20 @@ impl OpenStationApp {
                     });
             });
 
-        if let Some(dest) = write {
-            match cell.export(&dest) {
-                Ok(out) => {
-                    self.status = fill(
-                        tc(C::StatusExported),
-                        &[
-                            &out.dest.display(),
-                            &out.files,
-                            &out.changed.len(),
-                            &out.report_path.display(),
-                        ],
-                    );
-                    cu.export_path = default_export_path(&cell.origin).display().to_string();
-                    cu.last_export = Some((cell.revision(), out));
-                    exported = true;
-                }
-                Err(e) => self.status = fill(tc(C::StatusExportFailed), &[&e]),
-            }
+        // Write backup goes through the engine (`export.backup`, its
+        // `export.before` hooks there; the change report comes back through
+        // `after_backup_export`). The changed modules alone have no command
+        // of their own yet: their `export.before` is fired here (M8-5b2).
+        if let Some(dest) = write
+            && let Err(e) =
+                self.run_call(&crate::api::Call::new("export.backup").with("path", dest.display()))
+        {
+            self.status = fill(tc(C::StatusExportFailed), &[&e.message]);
         }
+        let modules = modules.filter(|dir| self.export_may_go_on("export.modules", dir));
+        let Some(cell) = self.automation.state.cell.as_ref() else {
+            return;
+        };
         if let Some(parent) = modules {
             let mut name = suggested
                 .file_stem()
@@ -3144,10 +3152,32 @@ impl OpenStationApp {
                 Err(e) => self.status = fill(tc(C::StatusExportFailed), &[&e]),
             }
         }
-        if exported {
-            // What is open is written: nothing left to ask about.
-            self.saved_now();
-        }
+    }
+
+    /// After `export.backup` wrote the open backup (Write backup, the
+    /// Command line, a script in the window): its sentence in the status
+    /// bar, the change report in the Export tab, and nothing left to ask
+    /// about on closing.
+    pub(super) fn after_backup_export(&mut self) {
+        let Some((revision, out)) = self.automation.last_backup_export.take() else {
+            return;
+        };
+        let Some(cell) = self.automation.state.cell.as_ref() else {
+            return;
+        };
+        self.status = fill(
+            tc(C::StatusExported),
+            &[
+                &out.dest.display(),
+                &out.files,
+                &out.changed.len(),
+                &out.report_path.display(),
+            ],
+        );
+        self.cell_ui.export_path = default_export_path(&cell.origin).display().to_string();
+        self.cell_ui.last_export = Some((revision, out));
+        // What is open is written: nothing left to ask about.
+        self.saved_now();
     }
 }
 
@@ -4209,6 +4239,9 @@ impl OpenStationApp {
             .unwrap_or(RATES[RATES.len() - 1]);
         let label = fill(tc(C::RunLabel), &[&insights.entry]);
         let run = insights.settings.clone();
+        // The user's hooks (M8-5b2): `simulation.finished`, where the
+        // window keeps the backup's run.
+        let finished = crate::events::simulation_finished(&report);
         self.install_run(
             label,
             Simulation::new(String::new(), Vec::new(), report).with_run(run),
@@ -4216,6 +4249,7 @@ impl OpenStationApp {
             rate,
             take_over,
         );
+        self.fire_event(&finished);
     }
 
     /// Select a target of the cell by name (the `--select` verification
