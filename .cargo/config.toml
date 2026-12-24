@@ -8,3 +8,20 @@
 # LNK4099 (no debug info for an object of the static C runtime) is noise.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/IGNORE:4099"]
+
+# Windows without Microsoft's libraries: x86_64-pc-windows-gnullvm (package
+# LIC-3 of docs/plan/licences.md; the owner's decision is in docs/decisions.md,
+# "Licence audit", 2026-12-23). Not the default: the launchers and CI build the
+# msvc target above. It needs no flags here. What it needs is per machine:
+# `rustup target add x86_64-pc-windows-gnullvm`, and the llvm-mingw tool chain
+# for the MinGW-w64 runtime libraries and the linker. The linker is its clang
+# driver, named in the user's own ~/.cargo/config.toml
+#   [target.x86_64-pc-windows-gnullvm]
+#   linker = '<llvm-mingw folder>\bin\x86_64-w64-mingw32-clang.exe'
+# or in the variable CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER. Do not put
+# llvm-mingw's bin folder on PATH instead: a windows-gnu host tool chain then
+# links build scripts with it too, and fails (it has no libgcc). The C runtime
+# is the Universal CRT that Windows 10 and 11 ship, so there is no crt-static
+# to set; the unwinder is linked statically.
+# crates/openstation-app/tests/windows_imports.rs checks, for either target,
+# that the program imports only DLLs that are part of Windows.
