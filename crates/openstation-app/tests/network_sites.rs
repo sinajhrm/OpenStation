@@ -49,8 +49,16 @@ const SITES: &[(&str, &str, &str)] = &[
     // the AWS and Azure command-line tools) and the `auth=helper:` token
     // command.
     ("ai-core/src/auth/process.rs", "Command::new", "TokenHelper"),
-    ("ai-core/src/secrets.rs", "process::Command", "TokenHelper"),
-    ("ai-core/src/secrets.rs", "Command::new", "TokenHelper"),
+    (
+        "ai-core/src/secrets/mod.rs",
+        "process::Command",
+        "TokenHelper",
+    ),
+    ("ai-core/src/secrets/mod.rs", "Command::new", "TokenHelper"),
+    // ai-core: the key stores' programs off Windows (`security` on macOS,
+    // `secret-tool` elsewhere): local programs that open no connection,
+    // started in one place.
+    ("ai-core/src/secrets/child.rs", "Command::new", "Spawn"),
     // ai-core: OAuth sign-ins (the browser's answer, the browser itself,
     // the mock sign-in server and its plain transport).
     (
