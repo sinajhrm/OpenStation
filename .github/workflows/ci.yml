@@ -119,7 +119,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       GEN_MODULE: crates/rapid-core/benches/gen_module.rs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The base commit has to be in the clone.
           fetch-depth: 0
@@ -127,8 +127,20 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
+      # actions/cache is MIT-licensed (docs/plan/licences.md). Its own key:
+      # this job builds optimized code, the check job does not. Criterion's
+      # results are left out; every run measures both commits afresh.
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            !target/criterion
+          key: cargo-bench-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-bench-${{ runner.os }}-
 
       # No comparison when there is nothing comparable to compare with. The
       # budget check below runs either way.
