@@ -77,6 +77,7 @@ M4-c4	m4-services	lib	L	12	done	M4-c3,M4-a2a,M4-a2b,M4-b1a,M4-b1b	Machine servic
 M4-c5	m4-services	app	L	15	done	M4-c4,M4-c1,M4-a3a,M4-a3b	VirtualController trait impl, controller host, controller.* engine commands, simulate speed
 M4-c6	m4-services	app	M	16	open	M4-c5,M2-a5	Controller tab, Code tab PP/MP markers, watch card, execution log card
 M4-c7	m4-services	lib	S	8	done	M4-c3,M4-a2b,M4-b1b	A deep recursion of functions in expressions ends with its error in every build and on a small stack
+M4-c8	m4-signals-interrupts	app	S	19	open	M4-b2,M4-d3	The execution log's place after a trap routine returns; the three app traces written again
 M4-d1a	northstar	app	M	16	open	M4-c5,M3-b4a,M3-b4b,M4-a3a,M4-a3b	Code-run stations and the one station-run entry point (run_station, station_source)
 M4-d1b	northstar	app	M	17	open	M4-d1a,M4-a3a,M4-a3b,M2-a4,ENG-2e	North-star files, builders, expectations checker, sim.expect, CLI script
 M4-d2	northstar	app	S	18	open	M4-d1b,M4-a1,M4-a2a,M4-a2b,M4-a3a,M4-a3b,M4-c3,M3-c6	PlasmaCut-01 headless complete: goldens, variants, SC-M4-01 in CI
