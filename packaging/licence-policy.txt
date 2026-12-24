@@ -1,0 +1,130 @@
+# OpenStation licence policy - the project's record of the licence rule.
+#
+# The rule (the owner, 2026-12-23; docs/decisions.md "User decisions on the
+# plan" and "Licence audit against the 'free for commercial use' rule"):
+# everything used to create OpenStation is free for commercial use or written
+# by the project. That covers code linked into the program, data and fonts
+# compiled into it, and the tools and libraries the build needs.
+#
+# This file is read by crates/openstation-app/tests/licence_rule.rs, which
+# runs with every `cargo test` and in CI on Windows, Linux and macOS. The test
+# walks the crate graph of all three systems (cargo metadata) and fails when a
+# crate's licence is outside this file, when an exception is no longer used,
+# or when a pinned file (the fonts compiled into the program) changes. The
+# third-party notices of a release (package REL-b1b) read the same file.
+# Background and every licence sentence quoted: docs/plan/licences.md.
+#
+# Format: one row per line; `#` starts a comment; fields are separated by
+# ` | `; named fields are `key=value`.
+#
+#   allow <SPDX id>
+#       A licence on the project's list (docs/conventions.md). The rows are in
+#       order of preference: where a crate offers several allowed licences
+#       (for example "MIT OR Apache-2.0"), the side taken is the one whose
+#       licences come first in this list.
+#
+#   with <SPDX exception id> | source=... | decision=...
+#       An exception that only adds permissions: "X WITH <exception>" is
+#       allowed wherever X is allowed.
+#
+#   except <SPDX id> | crates=<name,name> | scope=<linked|build|dev|ci> | source=... | decision=...
+#       A licence outside the list, accepted by the owner for the crates
+#       named and no others. The scope says how far the crate may reach:
+#         linked  linked into the program (and anything below),
+#         build   used only to build it (build scripts, procedural macros),
+#         dev     used only by tests,
+#         ci      used only by the CI-only fuzz workspaces (crates/*/fuzz).
+#       `except license-file` accepts a crate that names a licence file in
+#       place of an SPDX expression; source= is then the file read.
+#
+#   choice <name,name> | <the crate's licence expression> | take=<the side taken> | source=... [| decision=...]
+#       The crate offers a choice in which one side is outside the list (for
+#       example "Unlicense OR MIT"). The row names the side OpenStation takes.
+#       The test fails when the crate's expression changes. Two versions of a
+#       crate that declare different expressions take one row each.
+#
+#   content <crate>@<version> | <file in the crate> | <licence> | sha256=<hex> | source=... | decision=...
+#       A file a person has read, pinned by its SHA-256: the fonts compiled
+#       into the program with their licence texts, and files under a licence
+#       the crate does not declare. A new version of the crate, or a changed
+#       file, fails the test until the file is read again and the row updated.
+#       Every version of the crate in the build needs rows of its own.
+#
+#   feature-off <crate>/<feature> | reason=... | decision=...
+#       A crate feature that must stay off in every graph, because turning it
+#       on brings in content the owner has not accepted.
+#
+# decision= names a heading in docs/decisions.md (part of its text, never
+# empty); the test checks that the heading exists. Rows are added only after the owner's
+# decision is written there.
+
+# --- The project's list (docs/conventions.md), in order of preference -------
+
+allow MIT
+allow Apache-2.0
+allow BSD-3-Clause
+allow BSD-2-Clause
+allow ISC
+allow Zlib
+
+# --- Exceptions that only add permissions -----------------------------------
+
+# For example rustix and linux-raw-sys on Linux (and compiler-builtins in
+# Rust's standard library). The LLVM exception waives Apache-2.0 sections 4(a), 4(b)
+# and 4(d) for code embedded in an object form by compiling.
+with LLVM-exception | source=licenses/LLVM-exception.txt in the Rust toolchain; quoted in docs/plan/licences.md | decision=Licence audit against the "free for commercial use" rule
+
+# --- Licences outside the list, accepted by the owner -----------------------
+
+# Unicode License V3 for code and data. The text grants the same rights for
+# "Software" as for "Data Files": free of charge, without restriction, with
+# the notice kept. Rust's standard library itself carries it.
+except Unicode-3.0 | crates=yoke,zerofrom,unicode-ident,unicode-properties | scope=linked | source=yoke-0.8.4/LICENSE, zerofrom-0.1.8/LICENSE, unicode-ident-1.0.27/LICENSE-UNICODE, unicode-properties-0.1.5/LICENSE-UNICODE (each headed UNICODE LICENSE V3) | decision=Licence audit against the "free for commercial use" rule
+except Unicode-3.0 | crates=yoke-derive,zerofrom-derive | scope=build | source=yoke-derive-0.8.4/LICENSE, zerofrom-derive-0.1.8/LICENSE (the same file as yoke's) | decision=Licence audit against the "free for commercial use" rule
+
+# The UI library's fonts. The crate declares
+# "(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0".
+# Ubuntu Light (Ubuntu Font Licence 1.0) is compiled in as the UI font.
+except Ubuntu-font-1.0 | crates=epaint_default_fonts | scope=linked | source=epaint_default_fonts-0.38.0/fonts/UFL.txt | decision=Licence audit against the "free for commercial use" rule
+# OFL-1.1 is the licence of Noto Emoji, which is compiled in only with the
+# feature `monochrome_emoji_fonts`. The feature stays off (row below); the
+# row is here because the crate's expression names the licence.
+except OFL-1.1 | crates=epaint_default_fonts | scope=linked | source=epaint_default_fonts-0.38.0/fonts/OFL.txt | decision=User decisions on the plan
+
+# libFuzzer for the cargo-fuzz targets, which run only in CI and are never
+# shipped. Declared "(MIT OR Apache-2.0) AND NCSA".
+except NCSA | crates=libfuzzer-sys | scope=ci | source=libfuzzer-sys 0.4.13 Cargo.toml (license field) | decision=User decisions on the plan
+
+# --- Choices that include a licence outside the list: the side taken --------
+
+choice self_cell | Apache-2.0 OR GPL-2.0-only | take=Apache-2.0 | source=self_cell-1.3.0/LICENSE-APACHE
+choice adler2 | 0BSD OR MIT OR Apache-2.0 | take=MIT | source=adler2-2.0.1 Cargo.toml (license field)
+choice aho-corasick,byteorder,byteorder-lite,memchr,termcolor,winapi-util | Unlicense OR MIT | take=MIT | source=each crate's LICENSE-MIT (memchr-2.8.3/UNLICENSE also allows any purpose)
+choice same-file,walkdir | Unlicense/MIT | take=MIT | source=each crate's LICENSE-MIT
+
+# --- Pinned files: the fonts compiled into the program ----------------------
+
+# epaint compiles in exactly three fonts of this crate (EGUI_ICONS,
+# HACK_REGULAR, UBUNTU_LIGHT; epaint-0.38.0/src/text/font_definitions.rs).
+# The crate's licence field leaves out the Hack licence (MIT plus the
+# Bitstream Vera licence), and its UFL.txt has no copyright line: the font's
+# name table says "Copyright 2011 Canonical Ltd.", which the notices add.
+content epaint_default_fonts@0.38.0 | fonts/Ubuntu-Light.ttf | Ubuntu-font-1.0 | sha256=80307b8da7649aa4ee4d484b232140e3ce1ec0ca093073d3c53c8f5a5ced7a70 | source=fonts/UFL.txt and the font's name table | decision=Licence audit against the "free for commercial use" rule
+content epaint_default_fonts@0.38.0 | fonts/UFL.txt | Ubuntu-font-1.0 | sha256=2f0015108d68627bd788d313f529c21ff4da2c2c42a5e1f3883acc83480f9002 | source=the licence text itself | decision=Licence audit against the "free for commercial use" rule
+content epaint_default_fonts@0.38.0 | fonts/Hack-Regular.ttf | MIT AND Bitstream-Vera | sha256=15f55cc0c85a2988d2b4b3a8cdb5d77fdfbaf319e1bb5309d725db9818fb7125 | source=fonts/Hack-Regular.txt and the font's name table | decision=Licence audit against the "free for commercial use" rule
+content epaint_default_fonts@0.38.0 | fonts/Hack-Regular.txt | MIT AND Bitstream-Vera | sha256=47c0cccbeec7e8614548cc485588b28149e7874188df5f41b36efebcee285c87 | source=the licence text itself | decision=Licence audit against the "free for commercial use" rule
+# The icon font carries the Android, Windows, GitHub and Apple logos and the
+# word "git" (trademarks; OpenStation never draws them).
+content epaint_default_fonts@0.38.0 | fonts/egui-icons.ttf | MIT | sha256=122806555c73df7cef55aa1d945289ae27fbc4dbbd31abbb4204ee0cda829cc8 | source=fonts/egui-icons.txt, fonts/emoji-icon-font-mit-license.txt | decision=Licence audit against the "free for commercial use" rule
+content epaint_default_fonts@0.38.0 | fonts/egui-icons.txt | MIT | sha256=36dbbfd79d73974f864116879c17dd11559e1340277385f1ac52d8d29a5f5c79 | source=the file itself | decision=Licence audit against the "free for commercial use" rule
+content epaint_default_fonts@0.38.0 | fonts/emoji-icon-font-mit-license.txt | MIT | sha256=b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1 | source=the licence text itself | decision=Licence audit against the "free for commercial use" rule
+
+feature-off epaint_default_fonts/monochrome_emoji_fonts | reason=it compiles in two more fonts (Noto Emoji under OFL-1.1, and the whole emoji-icon-font); the owner kept exactly the three fonts pinned above | decision=Licence audit against the "free for commercial use" rule
+
+# --- Pinned files under a licence the crate does not declare ----------------
+
+# Linux only. winit links bindings that wayland-protocols-plasma (declared
+# MIT) generates from this KDE protocol file, which is marked
+# "SPDX-License-Identifier: LGPL-2.1-or-later". The owner keeps Wayland; the
+# notices name the file and its marking.
+content wayland-protocols-plasma@0.3.12 | plasma-wayland-protocols/src/protocols/blur.xml | LGPL-2.1-or-later | sha256=a8a8aaf9f9284d55960b0ca628469cd7c06646a5d69c5362a03a525f0ea773b7 | source=the file's SPDX header | decision=Licence audit against the "free for commercial use" rule
