@@ -3564,6 +3564,15 @@ work_texts! {
     SkillsPrefReloadTip => "Read the skills again after editing them (ai.skill.reload)",
     AssistSlashTip => "Use this skill now: its instructions go with your message (ai.skill.use)",
     AssistSkillUsed => "skill {} sent to {}",
+    // Keeping or forgetting a key in the background (REL-c3b): the task in
+    // the status bar, the Preferences row while it runs, and a Cancel that
+    // came before the key store was asked.
+    KeyStoreKeepTask => "Keeping the key of {}",
+    KeyStoreForgetTask => "Forgetting the key of {}",
+    KeyStoreRemoveTask => "Removing the provider {}",
+    AiPrefKeyKeeping => "keeping the key in the key store…",
+    AiPrefKeyForgetting => "forgetting the key in the key store…",
+    KeyStoreCancelled => "{}: cancelled before the key store was asked; nothing changed",
 }
 
 /// Fills the `{}` slots of a template in one pass, in order. A value that

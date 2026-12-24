@@ -32,12 +32,74 @@ pub(super) struct Task {
     /// It works on a copy of the opened backup, or is a station backup
     /// command: the commands queued after it wait for it.
     edits_backup: bool,
+    /// It keeps or forgets a kept key ([`OpenStationApp::start_key_store_call`]):
+    /// the key's name in the store, and whether it forgets it.
+    key_store: Option<(String, bool)>,
 }
 
 /// The tasks running.
 #[derive(Default)]
 pub(super) struct Tasks {
     list: Vec<Task>,
+    /// The line key-store writes wait in, first come, first served: a task
+    /// takes its place on the window's thread when it is planned and asks
+    /// the store only once every task before it has ended, so two never ask
+    /// it at once and they ask it in the order they were started, whichever
+    /// path started them ([`KeyLine`]).
+    key_line: Arc<KeyLine>,
+}
+
+/// The line of key-store writes (REL-c3b): the numbers of the tasks waiting
+/// or asking the store, in the order they were started, and the next number
+/// to give. The first in the line asks the store; a task leaves it when it
+/// has asked the store or when it is cancelled or dropped
+/// ([`KeyTicket`]'s `Drop`), and the next one's turn comes.
+#[derive(Default)]
+struct KeyLine {
+    waiting: std::sync::Mutex<(u64, std::collections::VecDeque<u64>)>,
+}
+
+impl KeyLine {
+    /// The line, whatever a thread that panicked holding it left (a list of
+    /// numbers: nothing in it is half done).
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, std::collections::VecDeque<u64>)> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A place at the end of the line (on the window's thread, when the
+    /// task is planned).
+    fn join(self: &Arc<Self>) -> KeyTicket {
+        let mut line = self.lock();
+        let number = line.0;
+        line.0 = line.0.wrapping_add(1);
+        line.1.push_back(number);
+        KeyTicket {
+            line: Arc::clone(self),
+            number,
+        }
+    }
+}
+
+/// A task's place in the [`KeyLine`]; it leaves the line when dropped.
+struct KeyTicket {
+    line: Arc<KeyLine>,
+    number: u64,
+}
+
+impl KeyTicket {
+    /// Every task before this one has left the line.
+    fn first(&self) -> bool {
+        self.line.lock().1.front() == Some(&self.number)
+    }
+}
+
+impl Drop for KeyTicket {
+    fn drop(&mut self) {
+        let mut line = self.line.lock();
+        line.1.retain(|n| *n != self.number);
+    }
 }
 
 impl Tasks {
@@ -58,6 +120,34 @@ impl Tasks {
     /// a time).
     pub(super) fn running(&self, label: &str) -> bool {
         self.list.iter().any(|t| t.label == label)
+    }
+
+    /// A task keeps or forgets a kept key: no read of the key store starts
+    /// meanwhile (Preferences' checks wait for it).
+    pub(super) fn key_store_busy(&self) -> bool {
+        self.list.iter().any(|t| t.key_store.is_some())
+    }
+
+    /// The key kept under `name` is being kept (`Some(false)`) or forgotten
+    /// (`Some(true)`) by a task now: the one started last, whose write
+    /// stays (the writes ask the store in the order they were started).
+    pub(super) fn key_store_for(&self, name: &str) -> Option<bool> {
+        self.list
+            .iter()
+            .rev()
+            .find_map(|t| t.key_store.as_ref().filter(|(n, _)| n == name))
+            .map(|(_, forgets)| *forgets)
+    }
+
+    /// The task the commands queued after it wait for: work on the backup,
+    /// or a key kept or forgotten (a script's next line may use that key).
+    pub(super) fn queue_busy(&self) -> Option<&str> {
+        self.backup_busy().or_else(|| {
+            self.list
+                .iter()
+                .find(|t| t.key_store.is_some())
+                .map(|t| t.label.as_str())
+        })
     }
 }
 
@@ -132,6 +222,7 @@ impl OpenStationApp {
             started: Instant::now(),
             handle,
             edits_backup,
+            key_store: None,
         });
     }
 
@@ -199,6 +290,22 @@ impl OpenStationApp {
             // local API's does not).
             return self
                 .start_backup_call(
+                    call,
+                    Box::new(|app: &mut OpenStationApp, r| {
+                        if r.is_err() {
+                            app.console_failed();
+                        }
+                    }),
+                )
+                .err()
+                .map(Err);
+        }
+        // A key kept or forgotten (`ai.key`, `ai.provider.remove`): the key
+        // store is asked in the background, on every system and with a
+        // station or a backup open.
+        if crate::api::key_store_in_background(call) {
+            return self
+                .start_key_store_call(
                     call,
                     Box::new(|app: &mut OpenStationApp, r| {
                         if r.is_err() {
@@ -348,6 +455,73 @@ impl OpenStationApp {
         Ok(())
     }
 
+    /// `ai.key` or `ai.provider.remove` in the window, wherever the call
+    /// comes from (Preferences' Keep the key and Remove, the Command line,
+    /// the local API), with a station or a backup open: the window never
+    /// waits for a key store on its own thread, on any system (on macOS and
+    /// Linux a write starts a program that may wait up to 60 s for the key
+    /// ring's unlock dialog). The call is checked and planned here, the
+    /// store is asked on a worker, and the end (the key change counted, the
+    /// settings changed and saved, the Command line, the status bar) comes
+    /// back to the window's thread. `then` gets the outcome exactly once:
+    /// when it ends, or at once when it cannot start (returned too).
+    ///
+    /// One write of the key store at a time and none beside a read of it:
+    /// the worker waits for Preferences' checks still running and for every
+    /// write started before it (`Tasks::key_line`, first come, first
+    /// served, whichever path started them), and no check starts while it runs
+    /// ([`Tasks::key_store_busy`]). The commands queued after it wait for it
+    /// ([`Tasks::queue_busy`]). Cancel ends it while it waits, before the
+    /// store is asked (docs/decisions.md, package REL-c3b).
+    ///
+    /// The command's parts run here and not through the engine's `run`, so
+    /// its log lines are written here (`api::log_call` when it starts,
+    /// `api::log_failure` when it is refused or fails at its end), after
+    /// the engine's own refusals.
+    pub(super) fn start_key_store_call(
+        &mut self,
+        call: &Call,
+        then: super::simview::CheckThen,
+    ) -> Result<(), ApiError> {
+        api::log_call(call);
+        let job = api::check_call(call).and_then(|_| api::key_store_plan(&self.settings.ai, call));
+        let job = match job {
+            Ok(job) => job,
+            Err(e) => {
+                api::log_failure(call, &e);
+                let result = Err(e.clone());
+                self.after_call(call, &result);
+                then(self, result);
+                return Err(e);
+            }
+        };
+        let mark = (job.key_name().to_owned(), job.forgets());
+        let checks = self.assistant_key_checks_running();
+        // Its place in the line, taken now, in the order the calls came.
+        let ticket = self.tasks.key_line.join();
+        let call = call.clone();
+        self.spawn_task(job.label(), false, move |progress| {
+            let done = key_store_turn(&ticket, &checks, &progress).then(|| job.run());
+            // Out of the line: the next write's turn.
+            drop(ticket);
+            Box::new(move |app: &mut OpenStationApp| {
+                let result = match done {
+                    Some(done) => api::key_store_finish(&mut app.settings.ai, &job, done),
+                    None => Err(api::key_store_cancelled(&job)),
+                };
+                if let Err(e) = &result {
+                    api::log_failure(&call, e);
+                }
+                app.after_call(&call, &result);
+                then(app, result);
+            })
+        });
+        if let Some(task) = self.tasks.list.last_mut() {
+            task.key_store = Some(mark);
+        }
+        Ok(())
+    }
+
     /// A restored station was opened by the engine: the backup's panels
     /// follow the controller backup it links, as opening its station file
     /// does.
@@ -432,6 +606,28 @@ impl OpenStationApp {
     }
 }
 
+/// A key-store write's turn (on its worker): `true` once every read of the
+/// store it was started beside has ended and every write started before it
+/// has left the line (`ticket` is first); `false` when Cancel came first.
+/// The caller asks the store and then drops `ticket`. Every wait is bounded
+/// by the store's own time limit on the reads and writes it waits for.
+fn key_store_turn(
+    ticket: &KeyTicket,
+    checks: &[crate::assistant::KeyCheck],
+    progress: &Progress,
+) -> bool {
+    const STEP: std::time::Duration = std::time::Duration::from_millis(5);
+    loop {
+        if progress.cancelled() {
+            return false;
+        }
+        if ticket.first() && checks.iter().all(crate::assistant::KeyCheck::done) {
+            return true;
+        }
+        std::thread::sleep(STEP);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::in_background;
@@ -465,5 +661,36 @@ mod tests {
         assert!(!in_background("Object.Hide"));
         assert!(!in_background("SELECT"));
         assert!(in_background("Path.Reverse"));
+    }
+
+    /// REL-c3b: key-store writes take their turn in the order they joined
+    /// the line; one that leaves (cancelled, dropped) gives its place up at
+    /// once, wherever it stands.
+    #[test]
+    fn key_store_writes_are_served_first_come_first_served() {
+        use super::{KeyLine, key_store_turn};
+        use crate::jobs::Progress;
+        use std::sync::Arc;
+        let line = Arc::new(KeyLine::default());
+        let (a, b, c) = (line.join(), line.join(), line.join());
+        assert!(a.first() && !b.first() && !c.first());
+        // b cancelled while a asks the store: a stays first, c comes next.
+        let cancelled = Progress::new();
+        cancelled.cancel();
+        assert!(!key_store_turn(&b, &[], &cancelled));
+        drop(b);
+        assert!(a.first() && !c.first());
+        // c waits on another thread until a has left the line.
+        let waiting = std::thread::spawn(move || {
+            let turn = key_store_turn(&c, &[], &Progress::new());
+            (turn, c.first())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!waiting.is_finished(), "c's turn came while a was first");
+        drop(a);
+        assert_eq!(waiting.join().ok(), Some((true, true)));
+        // A later one joins behind, and the line was empty again.
+        let d = line.join();
+        assert!(d.first());
     }
 }

@@ -193,6 +193,9 @@ enum KeyShown {
     /// The store could not be read (with its reason when known).
     Unread(Option<String>),
     Checking,
+    /// A key is being kept (`false`) or forgotten (`true`) in the
+    /// background (REL-c3b).
+    Writing(bool),
 }
 
 impl KeyRows {
@@ -262,6 +265,20 @@ impl KeyRows {
         } else {
             KeyShown::Checking
         }
+    }
+}
+
+impl KeyRows {
+    /// The reads of the key store still running: a key kept or forgotten
+    /// waits for them, so no two key-store programs (or unlock prompts) run
+    /// side by side (docs/decisions.md, package REL-c3b).
+    fn running(&self) -> Vec<assistant::KeyCheck> {
+        self.stale
+            .iter()
+            .chain(&self.checks)
+            .filter(|c| !c.done())
+            .cloned()
+            .collect()
     }
 }
 
@@ -372,6 +389,11 @@ impl OpenStationApp {
     /// ended starts no second read of the store ([`KeyRows`]).
     pub(super) fn assistant_prime_keys_now(&mut self) {
         let wake = self.assist_wake();
+        // Nor while a key is kept or forgotten (Preferences reads the store
+        // after it).
+        if self.tasks.key_store_busy() {
+            return;
+        }
         let keys = &mut self.assist.keys;
         // No check starts while one runs: one still running stays.
         if keys.stale.as_ref().is_some_and(|c| !c.done())
@@ -382,6 +404,12 @@ impl OpenStationApp {
         // The window is drawn again when it ends (Preferences may show its
         // rows by then).
         keys.checks.push(self.settings.ai.prime_secrets(Some(wake)));
+    }
+
+    /// The reads of the key store still running (Preferences' and the
+    /// start's): a key kept or forgotten waits for them.
+    pub(super) fn assistant_key_checks_running(&self) -> Vec<assistant::KeyCheck> {
+        self.assist.keys.running()
     }
 
     fn assist_wake(&self) -> assistant::Wake {
@@ -2369,9 +2397,13 @@ impl OpenStationApp {
         let presets = ai_core::providers::presets();
         let store = self.settings.ai.secrets();
         let wake = self.assist_wake();
-        self.assist
-            .keys
-            .frame(&self.settings.ai, store.as_ref(), wake);
+        // No read of the key store starts while a key is kept or forgotten:
+        // the rows are checked when it has ended.
+        if !self.tasks.key_store_busy() {
+            self.assist
+                .keys
+                .frame(&self.settings.ai, store.as_ref(), wake);
+        }
         let default = self.settings.ai.default.clone();
         if self.settings.ai.providers.is_empty() {
             ui.label(egui::RichText::new(tw(W::AiPrefNone)).small().weak());
@@ -2400,7 +2432,14 @@ impl OpenStationApp {
                     ai_core::providers::Auth::None => tw(W::AiPrefNoSignIn).to_owned(),
                     ai_core::providers::Auth::StoredKey(_) => {
                         let name = ai_core::secrets::key_name(&p.id);
-                        match self.assist.keys.shown(store.as_ref(), &name) {
+                        // A key being kept or forgotten in the background.
+                        let writing = self.tasks.key_store_for(&name);
+                        match writing.map_or_else(
+                            || self.assist.keys.shown(store.as_ref(), &name),
+                            KeyShown::Writing,
+                        ) {
+                            KeyShown::Writing(false) => tw(W::AiPrefKeyKeeping).to_owned(),
+                            KeyShown::Writing(true) => tw(W::AiPrefKeyForgetting).to_owned(),
                             KeyShown::Kept => tw(W::AiPrefKeyKept).to_owned(),
                             KeyShown::NoKey => tw(W::AiPrefNoKey).to_owned(),
                             KeyShown::Checking => tw(W::AiPrefKeyChecking).to_owned(),

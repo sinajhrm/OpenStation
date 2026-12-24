@@ -217,6 +217,20 @@ pub trait SecretStore: Send + Sync {
     fn peek(&self, _name: &str) -> Option<Option<bool>> {
         None
     }
+
+    /// The secret of this name as the store holds it now, never an answer
+    /// remembered from an earlier read: for a value another OpenStation
+    /// program may have changed meanwhile (an OAuth sign-in it renewed or
+    /// ended, [`crate::oauth::store`]). A store that remembers nothing
+    /// answers it with [`SecretStore::get`], the default; [`Cached`] asks
+    /// its store and remembers that answer (docs/decisions.md, package
+    /// REL-c3b).
+    ///
+    /// # Errors
+    /// The store cannot be read.
+    fn get_fresh(&self, name: &str) -> Result<Option<String>, String> {
+        self.get(name)
+    }
 }
 
 /// The name a provider's key is kept under.

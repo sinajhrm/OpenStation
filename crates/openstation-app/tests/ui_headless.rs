@@ -4316,6 +4316,12 @@ fn preferences_read_the_key_store_off_the_window_thread_for_every_source() {
             after_reopen + 1,
             "{what}: a key change started a second read beside the running one"
         );
+        // The key is forgotten in the background, after the read that runs
+        // (REL-c3b: no write of the key store beside a read of it).
+        assert!(
+            keys.store.get(&key_name("anthropic")).unwrap().is_some(),
+            "{what}: the key was forgotten beside a running read"
+        );
         // ... and once it ends, the row follows the change: a store that
         // remembers knows it, one that does not is asked once more.
         keys.open.store(true, SeqCst);
@@ -4328,6 +4334,339 @@ fn preferences_read_the_key_store_off_the_window_thread_for_every_source() {
             !keys.askers.lock().unwrap().contains(&window),
             "{what}: the window asked the key store on its own thread"
         );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key store whose writes and deletes wait until the test lets each one
+/// go (one message on a channel; each wait bounded at 10 s, after which
+/// the write fails), noting which threads wrote and how many writes ran at
+/// once: a key ring whose unlock dialog nobody has answered yet. Reads
+/// answer at once.
+#[derive(Clone)]
+struct GatedKeys(std::sync::Arc<GatedState>);
+
+struct GatedState {
+    store: ai_core::secrets::MemoryStore,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    writers: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    /// Writes and deletes started.
+    started: std::sync::atomic::AtomicUsize,
+    /// In a write now, and the most at once.
+    now: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+    /// While set, reads wait until it is cleared (at most 10 s): a read
+    /// of the store still running (REL-c3b's Cancel step).
+    hold_reads: std::sync::atomic::AtomicBool,
+}
+
+impl GatedKeys {
+    fn new(go: std::sync::mpsc::Receiver<()>) -> Self {
+        Self(std::sync::Arc::new(GatedState {
+            store: ai_core::secrets::MemoryStore::default(),
+            go: std::sync::Mutex::new(go),
+            writers: std::sync::Mutex::default(),
+            started: std::sync::atomic::AtomicUsize::new(0),
+            now: std::sync::atomic::AtomicUsize::new(0),
+            most: std::sync::atomic::AtomicUsize::new(0),
+            hold_reads: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    fn started(&self) -> usize {
+        self.0.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait for the test's word, counted as a write running.
+    fn wait_turn(&self) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let s = &self.0;
+        s.writers.lock().unwrap().push(std::thread::current().id());
+        let now = s.now.fetch_add(1, SeqCst) + 1;
+        s.most.fetch_max(now, SeqCst);
+        s.started.fetch_add(1, SeqCst);
+        let told =
+            s.go.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+        s.now.fetch_sub(1, SeqCst);
+        told.map_err(|_| "never let go".to_owned())
+    }
+}
+
+impl ai_core::secrets::SecretStore for GatedKeys {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.0.hold_reads.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.0.store.get(name)
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        self.wait_turn()?;
+        self.0.store.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.wait_turn()?;
+        self.0.store.delete(name)
+    }
+}
+
+/// REL-c3b, with the demo station and with an opened backup, with a store
+/// asked each time (Windows' Credential Manager) and one that remembers
+/// its answers (macOS and Linux): keeping or forgetting a key never waits
+/// for the key store on the window's thread. Keep the key in Preferences
+/// and `ai.key` in the Command line run in the background: the frames go
+/// on while the store waits (for its unlock dialog, say), the row says the
+/// key is being kept, a second `ai.key` waits for the first (never two
+/// writes at once), and the row shows the key kept when it has ended.
+/// Remove forgets the key the same way.
+#[test]
+fn keeping_a_key_runs_off_the_window_thread_for_every_source() {
+    use ai_core::secrets::{Cached, SecretStore, key_name};
+    use openstation_app::i18n::{WorkText as W, tw};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::{Duration, Instant};
+    let dir = scratch("key-writes");
+    let backup = dir.join("Cell");
+    openstation_app::imported::write_sample_backup(&backup).unwrap();
+    let window = std::thread::current().id();
+    let first = "osk-gated-first-1a2b3c4d5e6f-made-up";
+    let second = "osk-gated-second-6f5e4d3c2b1a-made-up";
+    for (cached, with_backup) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("remembering store: {cached}, backup open: {with_backup}");
+        // GIVEN the window with a provider without a key, and a key store
+        // whose writes wait for the test.
+        let (go, turns) = std::sync::mpsc::channel();
+        let gated = GatedKeys::new(turns);
+        let store: Arc<dyn SecretStore> = if cached {
+            Arc::new(Cached::new(gated.clone()))
+        } else {
+            Arc::new(gated.clone())
+        };
+        let shows = |h: &Headless, word: W| h.texts().iter().any(|t| t == tw(word));
+        // Frames until the store has seen `n` writes (at most 10 s).
+        let frames_until_writes = |h: &mut Headless, n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while gated.started() < n && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+                h.frames(1);
+            }
+            gated.started() == n
+        };
+        let mut h = Headless::new(Startup::default());
+        h.set_size(eframe::egui::vec2(1280.0, 6000.0));
+        h.frames(2);
+        if with_backup {
+            h.run(&format!("open path=\"{}\"", backup.display()))
+                .unwrap();
+            assert!(h.app.automation.state.cell.is_some());
+        }
+        h.use_key_store(store.clone());
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9")
+            .unwrap();
+
+        // WHEN ai.key is typed while Preferences' first read of the store
+        // still runs, and Cancel is pressed in the status bar while the
+        // task waits for that read, THEN the store is never asked to write,
+        // no key change is counted, and the status bar and the Command line
+        // say it was cancelled (the log line: tests/diagnostics.rs).
+        gated.0.hold_reads.store(true, SeqCst);
+        h.show_ai_preferences(None);
+        assert!(frames_until(&mut h, tw(W::AiPrefKeyChecking)), "{what}");
+        let counted = h.key_writes();
+        h.type_line_without_waiting("ai.key provider=anthropic key=osk-cancelled-0a1b2c-made-up");
+        h.frames(5);
+        assert!(h.task_running("Keeping the key of anthropic"), "{what}");
+        assert!(h.click_text(tw(W::TaskCancel)), "{what}: {:#?}", h.texts());
+        assert!(h.settle(), "{what}: the cancelled task never ended");
+        assert_eq!(gated.started(), 0, "{what}: the store was asked");
+        assert_eq!(h.key_writes(), counted, "{what}: a key change counted");
+        assert_eq!(
+            h.status(),
+            "Keeping the key of anthropic: cancelled before the key store was asked; nothing changed",
+            "{what}"
+        );
+        gated.0.hold_reads.store(false, SeqCst);
+        assert!(frames_until(&mut h, tw(W::AiPrefNoKey)), "{what}");
+
+        // WHEN a key is typed into the key field and Keep the key clicked.
+        let field = h.text_centres(tw(W::AiPrefKey));
+        assert_eq!(field.len(), 1, "{what}: the key field's hint");
+        h.click_at(field[0]);
+        h.type_text(first);
+        assert!(h.click_text(tw(W::AiPrefKeySave)), "{what}");
+        assert!(frames_until_writes(&mut h, 1), "{what}: never asked");
+        // THEN the frames go on while the store waits, the window's thread
+        // did not ask it, and the row says the key is being kept.
+        let started = Instant::now();
+        h.frames(20);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{what}: the window waited for the key store"
+        );
+        assert!(shows(&h, W::AiPrefKeyKeeping), "{what}: {:#?}", h.texts());
+        assert!(h.task_running("Keeping the key of anthropic"), "{what}");
+        assert!(!gated.0.writers.lock().unwrap().contains(&window), "{what}");
+
+        // WHEN ai.key is typed in the Command line while the first runs,
+        // THEN it waits for it: no second write beside the first.
+        h.type_line_without_waiting(&format!("ai.key provider=anthropic key={second}"));
+        h.frames(20);
+        assert_eq!(gated.started(), 1, "{what}: two writes at once");
+        // WHEN the store keeps the first, THEN the second starts (and the
+        // row says it is being kept again).
+        go.send(()).unwrap();
+        assert!(
+            frames_until_writes(&mut h, 2),
+            "{what}: the second never ran"
+        );
+        h.frames(2);
+        assert!(shows(&h, W::AiPrefKeyKeeping), "{what}");
+        assert_eq!(
+            store.get(&key_name("anthropic")).unwrap().as_deref(),
+            Some(first),
+            "{what}"
+        );
+        // WHEN the store keeps the second, THEN the row shows the key kept,
+        // the newer key is the one kept, and the Command line shows both
+        // calls, the key hidden.
+        go.send(()).unwrap();
+        assert!(frames_until(&mut h, tw(W::AiPrefKeyKept)), "{what}");
+        assert!(h.settle(), "{what}");
+        assert_eq!(
+            store.get(&key_name("anthropic")).unwrap().as_deref(),
+            Some(second),
+            "{what}"
+        );
+        assert_eq!(gated.0.most.load(SeqCst), 1, "{what}: two writes at once");
+        let keys = h
+            .console_commands()
+            .into_iter()
+            .filter(|c| c.starts_with("ai.key"))
+            .collect::<Vec<_>>();
+        // The cancelled call first, then the two kept.
+        assert_eq!(keys, ["ai.key provider=anthropic key=••••"; 3], "{what}");
+        assert_eq!(
+            h.status(),
+            "the key of anthropic is kept in memory (this run only)"
+        );
+
+        // WHEN Remove is clicked, THEN the key is forgotten in the
+        // background as well, and the row says so while the store waits.
+        assert!(h.click_text(tw(W::AiPrefRemove)), "{what}");
+        assert!(frames_until_writes(&mut h, 3), "{what}: never asked");
+        h.frames(5);
+        assert!(
+            shows(&h, W::AiPrefKeyForgetting),
+            "{what}: {:#?}",
+            h.texts()
+        );
+        assert!(h.task_running("Removing the provider anthropic"), "{what}");
+        go.send(()).unwrap();
+        assert!(frames_until(&mut h, tw(W::AiPrefNone)), "{what}");
+        assert_eq!(store.get(&key_name("anthropic")).unwrap(), None, "{what}");
+        assert_eq!(
+            h.run("ai.provider.list").unwrap().message,
+            "0 provider(s)",
+            "{what}"
+        );
+
+        // WHEN the local API keeps a key and lists the providers in one
+        // request, THEN the answer waits for the key store, and the listing
+        // runs after the key is kept.
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9")
+            .unwrap();
+        let answer = h.api_request(&format!(
+            "ai.key provider=anthropic key={first}; ai.provider.list"
+        ));
+        assert!(frames_until_writes(&mut h, 4), "{what}: never asked");
+        h.frames(10);
+        assert!(
+            answer.try_recv().is_err(),
+            "{what}: answered before the store"
+        );
+        go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let json = loop {
+            if let Ok(json) = answer.try_recv() {
+                break json;
+            }
+            assert!(Instant::now() < deadline, "{what}: no answer");
+            std::thread::sleep(Duration::from_millis(2));
+            h.frames(1);
+        };
+        assert!(json.contains("\"ok\":true"), "{what}: {json}");
+        assert!(
+            json.contains("anthropic") && json.contains("key kept"),
+            "{what}: {json}"
+        );
+        assert!(!json.contains(first), "{what}: the key in the answer");
+
+        // The window's own thread never wrote to the store.
+        assert!(
+            !gated.0.writers.lock().unwrap().contains(&window),
+            "{what}: the window wrote to the key store on its own thread"
+        );
+        assert_eq!(gated.started(), 4, "{what}");
+        assert_eq!(gated.0.most.load(SeqCst), 1, "{what}: two writes at once");
+
+        // WHEN a Command-line ai.key waits on the store and two local-API
+        // requests keep a key meanwhile (they do not wait in the Command
+        // line's queue), THEN the store is asked one write at a time and in
+        // the order the calls came: the Command line's, then the first
+        // request's, then the second's, so the newest key is the one kept;
+        // each request is answered once its own write has ended.
+        let line = [
+            "osk-line-one-a1b2c3d4-made-up",
+            "osk-line-two-e5f6a7b8-made-up",
+            "osk-line-three-c9d0e1f2-made-up",
+        ];
+        h.type_line_without_waiting(&format!("ai.key provider=anthropic key={}", line[0]));
+        assert!(frames_until_writes(&mut h, 5), "{what}: never asked");
+        let answers = [
+            h.api_request(&format!("ai.key provider=anthropic key={}", line[1])),
+            h.api_request(&format!("ai.key provider=anthropic key={}", line[2])),
+        ];
+        h.frames(20);
+        assert_eq!(gated.started(), 5, "{what}: two writes at once");
+        for (n, key) in line.iter().enumerate() {
+            go.send(()).unwrap();
+            if n + 1 < line.len() {
+                // The next write starts once this one has been kept.
+                assert!(
+                    frames_until_writes(&mut h, 6 + n),
+                    "{what}: write {} never ran",
+                    n + 2
+                );
+            } else {
+                assert!(h.settle(), "{what}");
+            }
+            assert_eq!(
+                store.get(&key_name("anthropic")).unwrap().as_deref(),
+                Some(*key),
+                "{what}: write {} out of turn",
+                n + 1
+            );
+        }
+        for answer in &answers {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let json = loop {
+                if let Ok(json) = answer.try_recv() {
+                    break json;
+                }
+                assert!(Instant::now() < deadline, "{what}: no answer");
+                std::thread::sleep(Duration::from_millis(2));
+                h.frames(1);
+            };
+            assert!(json.contains("\"ok\":true"), "{what}: {json}");
+            assert!(line.iter().all(|k| !json.contains(k)), "{what}: {json}");
+        }
+        assert_eq!(gated.started(), 7, "{what}");
+        assert_eq!(gated.0.most.load(SeqCst), 1, "{what}: two writes at once");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

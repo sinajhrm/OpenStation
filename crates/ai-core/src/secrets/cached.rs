@@ -8,6 +8,11 @@
 //! update the memory only when the store succeeded. A failed read is not
 //! remembered as an answer: the next `get` asks the store again.
 //!
+//! [`SecretStore::get_fresh`] asks the store whatever the memory holds and
+//! remembers its answer: for a name another OpenStation program may have
+//! written meanwhile (an OAuth sign-in it renewed; every read of
+//! [`crate::oauth::store`] is one), which this memory cannot know of.
+//!
 //! What is remembered is never printed, logged or shown ([`Cached`]'s
 //! `Debug` gives counts only).
 
@@ -82,6 +87,27 @@ impl<S> Cached<S> {
     }
 }
 
+impl<S: SecretStore> Cached<S> {
+    /// Ask the store for `name` (its fresh read) and remember the answer,
+    /// unless a write or delete came between `asked_at` (the write count
+    /// when the question started) and the answer: then it may be the old
+    /// value, and the memory keeps what the write left.
+    fn ask(&self, name: &str, asked_at: u64) -> Result<Option<String>, String> {
+        // The store is asked without holding the memory, so `peek` never
+        // waits for it.
+        let answer = self.inner.get_fresh(name);
+        let mut state = self.state();
+        if state.writes == asked_at {
+            let known = match &answer {
+                Ok(a) => Known::Answer(a.clone()),
+                Err(_) => Known::Failed,
+            };
+            state.known.insert(name.to_owned(), known);
+        }
+        answer
+    }
+}
+
 impl<S> std::fmt::Debug for Cached<S> {
     /// How much is remembered, never what.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,18 +125,14 @@ impl<S: SecretStore> SecretStore for Cached<S> {
             }
             state.writes
         };
-        // The store is asked without holding the memory, so `peek` never
-        // waits for it.
-        let answer = self.inner.get(name);
-        let mut state = self.state();
-        if state.writes == asked_at {
-            let known = match &answer {
-                Ok(a) => Known::Answer(a.clone()),
-                Err(_) => Known::Failed,
-            };
-            state.known.insert(name.to_owned(), known);
-        }
-        answer
+        self.ask(name, asked_at)
+    }
+
+    /// Asks the store even when the memory has an answer (another program
+    /// may have written the name since), and remembers what it says.
+    fn get_fresh(&self, name: &str) -> Result<Option<String>, String> {
+        let asked_at = self.state().writes;
+        self.ask(name, asked_at)
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), String> {
@@ -343,6 +365,115 @@ mod tests {
             // this `peek` would wait until the store gave up after 5 s and
             // then see the failed read.)
             assert_eq!(c.peek("OpenStation/ai/a"), None);
+            c.set("OpenStation/ai/a", "sk-new").unwrap();
+            c.inner().go.store(true, Ordering::SeqCst);
+            assert_eq!(reader.join().unwrap().unwrap().as_deref(), Some("sk-old"));
+        });
+        assert_eq!(
+            c.get("OpenStation/ai/a").unwrap().as_deref(),
+            Some("sk-new")
+        );
+    }
+
+    /// One store seen by two programs: each `Cached` is one program's
+    /// memory, the counting store under both is the key ring they share.
+    #[derive(Clone, Default)]
+    struct Shared(std::sync::Arc<Counting>);
+
+    impl SecretStore for Shared {
+        fn get(&self, name: &str) -> Result<Option<String>, String> {
+            self.0.get(name)
+        }
+        fn set(&self, name: &str, value: &str) -> Result<(), String> {
+            self.0.set(name, value)
+        }
+        fn delete(&self, name: &str) -> Result<(), String> {
+            self.0.delete(name)
+        }
+    }
+
+    #[test]
+    fn cached_fresh_read_sees_another_programs_write() {
+        let ring = Shared::default();
+        let a = Cached::new(ring.clone());
+        let b = Cached::new(ring.clone());
+        let name = "OpenStation/ai/p/oauth";
+        ring.set(name, "record-1").unwrap();
+        // Program A reads and remembers.
+        assert_eq!(a.get(name).unwrap().as_deref(), Some("record-1"));
+        let asked = ring.0.gets.load(Ordering::SeqCst);
+        // Program B renews: a new value through its own memory.
+        b.set(name, "record-2").unwrap();
+        // A's plain read still answers from its memory, without asking.
+        assert_eq!(a.get(name).unwrap().as_deref(), Some("record-1"));
+        assert_eq!(ring.0.gets.load(Ordering::SeqCst), asked);
+        // A's fresh read asks the store and sees B's value ...
+        assert_eq!(a.get_fresh(name).unwrap().as_deref(), Some("record-2"));
+        assert_eq!(ring.0.gets.load(Ordering::SeqCst), asked + 1);
+        // ... and A remembers it from then on.
+        assert_eq!(a.get(name).unwrap().as_deref(), Some("record-2"));
+        assert_eq!(a.peek(name), Some(Some(true)));
+        assert_eq!(ring.0.gets.load(Ordering::SeqCst), asked + 1);
+        // B ends the sign-in: A's fresh read sees that too.
+        b.delete(name).unwrap();
+        assert_eq!(a.get_fresh(name).unwrap(), None);
+        assert_eq!(a.peek(name), Some(Some(false)));
+        // A fresh read that fails is not an answer: peek says it failed,
+        // and the next plain read asks again.
+        ring.0.broken.store(true, Ordering::SeqCst);
+        assert!(a.get_fresh(name).is_err());
+        assert_eq!(a.peek(name), Some(None));
+        ring.0.broken.store(false, Ordering::SeqCst);
+        ring.set(name, "record-3").unwrap();
+        assert_eq!(a.get(name).unwrap().as_deref(), Some("record-3"));
+        // A store that remembers nothing answers a fresh read with `get`.
+        let plain = MemoryStore::default();
+        plain.set(name, "x").unwrap();
+        assert_eq!(plain.get_fresh(name).unwrap().as_deref(), Some("x"));
+    }
+
+    /// A fresh read that a write of this program overtook is not
+    /// remembered either: the memory keeps the written value.
+    #[test]
+    fn a_fresh_read_overtaken_by_a_write_is_not_remembered() {
+        struct Slow {
+            store: MemoryStore,
+            asked: AtomicBool,
+            go: AtomicBool,
+        }
+        impl SecretStore for Slow {
+            fn get(&self, name: &str) -> Result<Option<String>, String> {
+                let then = self.store.get(name);
+                self.asked.store(true, Ordering::SeqCst);
+                if !wait_for(&self.go) {
+                    return Err("never told to answer".to_owned());
+                }
+                then
+            }
+            fn set(&self, name: &str, value: &str) -> Result<(), String> {
+                self.store.set(name, value)
+            }
+            fn delete(&self, name: &str) -> Result<(), String> {
+                self.store.delete(name)
+            }
+        }
+        let c = Cached::new(Slow {
+            store: MemoryStore::default(),
+            asked: AtomicBool::new(false),
+            go: AtomicBool::new(false),
+        });
+        c.inner().store.set("OpenStation/ai/a", "sk-old").unwrap();
+        // Remembered first, so a plain read would not even ask.
+        c.inner().go.store(true, Ordering::SeqCst);
+        assert_eq!(
+            c.get("OpenStation/ai/a").unwrap().as_deref(),
+            Some("sk-old")
+        );
+        c.inner().go.store(false, Ordering::SeqCst);
+        c.inner().asked.store(false, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| c.get_fresh("OpenStation/ai/a"));
+            assert!(wait_for(&c.inner().asked), "the store was never asked");
             c.set("OpenStation/ai/a", "sk-new").unwrap();
             c.inner().go.store(true, Ordering::SeqCst);
             assert_eq!(reader.join().unwrap().unwrap().as_deref(), Some("sk-old"));

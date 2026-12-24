@@ -281,41 +281,11 @@ pub(super) fn provider_list(ctx: &mut Ctx<'_>, _: &Args<'_>) -> Result<Outcome, 
     })
 }
 
-/// `ai.provider.remove`.
+/// `ai.provider.remove` (its key-store part in [`super::keystore`], which
+/// the window runs in the background).
 pub(super) fn provider_remove(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
-    let id = a.need("id")?.to_owned();
-    with_ai(ctx, true, |ai| {
-        let before = ai.providers.len();
-        ai.providers.retain(|x| !x.id.eq_ignore_ascii_case(&id));
-        if ai.providers.len() == before {
-            return Err(ApiError::new(format!("there is no provider {id}")));
-        }
-        let _ = ai.secrets().delete(&secrets::key_name(&id));
-        ai.note_key_write();
-        let had_budget = ai.budgets.of(&id).is_some();
-        ai.budgets.set(&id, ai_core::usage::Budget::default());
-        ai.tool_modes.retain(|k, _| !k.eq_ignore_ascii_case(&id));
-        // Nobody falls back to a provider that is gone.
-        for other in &mut ai.providers {
-            other.fallbacks.retain(|t| {
-                t.provider
-                    .as_deref()
-                    .is_none_or(|p| !p.eq_ignore_ascii_case(&id))
-            });
-        }
-        if ai
-            .default
-            .as_deref()
-            .is_some_and(|d| d.eq_ignore_ascii_case(&id))
-        {
-            ai.default = ai.providers.first().map(|p| p.id.clone());
-        }
-        Ok(Outcome::say(if had_budget {
-            format!("provider {id}, its key and its spending limits removed")
-        } else {
-            format!("provider {id} and its key removed")
-        }))
-    })
+    a.need("id")?;
+    with_ai(ctx, true, |ai| super::keystore::run_now(ai, a.call()))
 }
 
 /// `ai.provider.use`.
@@ -332,41 +302,11 @@ pub(super) fn provider_use(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, A
     })
 }
 
-/// `ai.key`.
+/// `ai.key` (its key-store part in [`super::keystore`], which the window
+/// runs in the background).
 pub(super) fn key(ctx: &mut Ctx<'_>, a: &Args<'_>) -> Result<Outcome, ApiError> {
-    let id = a.need("provider")?.to_owned();
-    let key = a.text("key").unwrap_or("").to_owned();
-    with_ai(ctx, false, |ai| {
-        let pid = ai
-            .provider(Some(&id))
-            .ok_or_else(|| ApiError::new(format!("there is no provider {id}")))?
-            .id
-            .clone();
-        let name = secrets::key_name(&pid);
-        // Preferences asks the key store again after each write, whatever
-        // the store answered.
-        if key.is_empty() {
-            let r = ai.secrets().delete(&name);
-            ai.note_key_write();
-            r.map_err(ApiError::new)?;
-            return Ok(Outcome::say(format!("the key of {pid} is forgotten")));
-        }
-        // Scrubbed from every text from now on, even a key set and never
-        // used in this run.
-        secrets::Redactor::register(&key);
-        let r = ai.secrets().set(&name, &key);
-        ai.note_key_write();
-        r.map_err(ApiError::new)?;
-        Ok(Outcome::say(format!(
-            "the key of {} is kept in {}",
-            pid,
-            if ai.keys_in_memory() {
-                "memory (this run only)"
-            } else {
-                "the system's credential store"
-            }
-        )))
-    })
+    a.need("provider")?;
+    with_ai(ctx, false, |ai| super::keystore::run_now(ai, a.call()))
 }
 
 /// `ai.model`.

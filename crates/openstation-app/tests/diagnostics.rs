@@ -25,6 +25,8 @@ use openstation_app::ui::Startup;
 use openstation_app::ui::testkit::Headless;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+// REL-c3b's Cancel step.
+use std::sync::atomic::Ordering::SeqCst;
 
 /// One test of this binary at a time (they share the process's logger).
 fn turn() -> MutexGuard<'static, ()> {
@@ -508,8 +510,160 @@ fn the_window_logs_its_own_paths_and_keeps_typed_words_out_for_every_source() {
                 since.join("\n")
             );
         }
+
+        // WHEN a key is kept, forgotten with its provider, and refused by
+        // the store at its end (the window asks the key store in the
+        // background, REL-c3b), THEN the engine's lines, once each, the
+        // store's reason in the details, and the key in no line.
+        let kept = format!("osk-diag-{what}-5d4c3b2a1f0e9d8c");
+        let start = mark("keys");
+        h.use_key_store(Arc::new(MemoryStore::default()));
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9")
+            .unwrap();
+        h.type_line(&format!("ai.key provider=anthropic key={kept}"));
+        h.type_line("ai.provider.remove id=anthropic");
+        h.use_key_store(Arc::new(LockedKeys));
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9")
+            .unwrap();
+        h.type_line(&format!("ai.key provider=anthropic key={kept}"));
+        let since = lines_since(&start);
+        for (want, times) in [
+            ("DEBUG api: ai.key (provider, key)", 2),
+            ("WARN  api: ai.key (provider, key) failed", 1),
+            (
+                "WARN  api.detail: ai.key provider=anthropic key=•••• failed: the key ring is locked",
+                1,
+            ),
+            ("DEBUG api: ai.provider.remove (id)", 1),
+        ] {
+            assert_eq!(
+                count_ending(&since, want),
+                times,
+                "{what}: {want:?} {times} times in\n{}",
+                since.join("\n")
+            );
+        }
+        assert!(
+            !since
+                .iter()
+                .any(|l| l.contains("ai.provider.remove (id) failed")),
+            "{what}:\n{}",
+            since.join("\n")
+        );
+        // Each ran as a task of its own, named after the provider.
+        assert_eq!(
+            since
+                .iter()
+                .filter(|l| l.contains(" task: started: ") && l.contains("anthropic"))
+                .count(),
+            3,
+            "{what}:\n{}",
+            since.join("\n")
+        );
+        assert!(
+            !log_lines().iter().any(|l| l.contains(&kept)),
+            "{what}: the key in the log"
+        );
+
+        // WHEN a key is kept while a read of the key store still runs and
+        // Cancel is pressed in the status bar before its turn (REL-c3b),
+        // THEN the call's line and one failure line, the cancelled sentence
+        // in the details, the store never asked to write, the key in no
+        // line.
+        let held = HeldReads::default();
+        h.use_key_store(Arc::new(held.clone()));
+        h.type_line("ai.provider.remove id=anthropic");
+        h.run("ai.provider.add preset=anthropic url=http://127.0.0.1:9")
+            .unwrap();
+        let start = mark("key-cancel");
+        held.0.hold.store(true, SeqCst);
+        let reads = held.0.reads.load(SeqCst);
+        h.prime_keys();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while held.0.reads.load(SeqCst) == reads && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(held.0.reads.load(SeqCst) > reads, "{what}: no read ran");
+        let writes = held.0.writes.load(SeqCst);
+        h.type_line_without_waiting(&format!("ai.key provider=anthropic key={kept}"));
+        h.frames(3);
+        assert!(h.click_text(tw(W::TaskCancel)), "{what}");
+        assert!(h.settle(), "{what}: the cancelled task never ended");
+        held.0.hold.store(false, SeqCst);
+        h.frames(2);
+        assert_eq!(
+            held.0.writes.load(SeqCst),
+            writes,
+            "{what}: the store was asked"
+        );
+        let since = lines_since(&start);
+        for want in [
+            "DEBUG api: ai.key (provider, key)",
+            "WARN  api: ai.key (provider, key) failed",
+            "WARN  api.detail: ai.key provider=anthropic key=•••• failed: Keeping the key of anthropic: cancelled before the key store was asked; nothing changed",
+        ] {
+            assert_eq!(
+                count_ending(&since, want),
+                1,
+                "{what}: {want:?} once in\n{}",
+                since.join("\n")
+            );
+        }
+        assert!(
+            !log_lines().iter().any(|l| l.contains(&kept)),
+            "{what}: the key in the log"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key store whose reads wait while `hold` is set (at most 10 s each),
+/// counting reads and writes: a read of the store still running when a
+/// key is kept (REL-c3b's Cancel step).
+#[derive(Clone, Default)]
+struct HeldReads(Arc<HeldState>);
+
+#[derive(Default)]
+struct HeldState {
+    store: MemoryStore,
+    hold: std::sync::atomic::AtomicBool,
+    reads: std::sync::atomic::AtomicUsize,
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+impl ai_core::secrets::SecretStore for HeldReads {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        self.0.reads.fetch_add(1, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.0.hold.load(SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.0.store.get(name)
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        self.0.writes.fetch_add(1, SeqCst);
+        self.0.store.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.0.writes.fetch_add(1, SeqCst);
+        self.0.store.delete(name)
+    }
+}
+
+/// A key store whose key ring is locked: every write fails (reads find
+/// nothing).
+struct LockedKeys;
+
+impl ai_core::secrets::SecretStore for LockedKeys {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("the key ring is locked".to_owned())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Err("the key ring is locked".to_owned())
+    }
 }
 
 /// How many lines of `lines` end with `want`.

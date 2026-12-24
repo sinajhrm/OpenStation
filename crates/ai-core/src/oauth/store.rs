@@ -16,6 +16,13 @@
 //!   store's printable-ASCII values; the Linux store refuses line breaks),
 //!   and a cut never falls inside a character.
 //!
+//! - Every read here asks the store itself ([`SecretStore::get_fresh`]),
+//!   never a memory of an earlier answer (the stores of macOS and Linux
+//!   remember what they read, [`crate::secrets::Cached`]): another
+//!   OpenStation program may have renewed or ended the sign-in meanwhile,
+//!   and with refresh-token rotation a renewal with the remembered record
+//!   fails (docs/decisions.md, package REL-c3b).
+//!
 //! Nothing here writes a token anywhere but into the store, and no error
 //! text holds what was kept.
 
@@ -122,7 +129,7 @@ pub fn put_long(store: &dyn SecretStore, name: &str, value: &str) -> Result<(), 
 /// How many entries the value kept under `name` takes now (1 when it is
 /// not in parts or not there; a damaged first entry counts as the most).
 fn parts_named(store: &dyn SecretStore, name: &str) -> usize {
-    match store.get(name) {
+    match store.get_fresh(name) {
         Ok(Some(first)) => match header(&first) {
             Some(Ok((n, _))) => n,
             Some(Err(_)) => MOST_PARTS,
@@ -139,7 +146,7 @@ fn parts_named(store: &dyn SecretStore, name: &str) -> usize {
 /// [`OAuthError::Store`] when the store cannot be read, the first entry is
 /// damaged, or a part is missing.
 pub fn get_long(store: &dyn SecretStore, name: &str) -> Result<Option<String>, OAuthError> {
-    let Some(first) = store.get(name).map_err(store_error)? else {
+    let Some(first) = store.get_fresh(name).map_err(store_error)? else {
         return Ok(None);
     };
     let Some(parsed) = header(&first) else {
@@ -150,7 +157,7 @@ pub fn get_long(store: &dyn SecretStore, name: &str) -> Result<Option<String>, O
     value.push_str(part0);
     for k in 1..n {
         let part = store
-            .get(&part_name(name, k))
+            .get_fresh(&part_name(name, k))
             .map_err(store_error)?
             .ok_or_else(|| {
                 OAuthError::Store(format!(
@@ -174,7 +181,7 @@ pub fn delete_long(store: &dyn SecretStore, name: &str) -> Result<(), OAuthError
     store.delete(name).map_err(store_error)?;
     for k in 1..MOST_PARTS {
         let name_k = part_name(name, k);
-        if k >= named && store.get(&name_k).map_err(store_error)?.is_none() {
+        if k >= named && store.get_fresh(&name_k).map_err(store_error)?.is_none() {
             break;
         }
         store.delete(&name_k).map_err(store_error)?;
@@ -528,6 +535,76 @@ mod tests {
         assert!(store.set("x", "a\nb").is_err());
         assert!(store.set("x", &"a".repeat(2561)).is_err());
         assert!(store.set("x#1", "a").is_err());
+    }
+
+    /// The capped store shared by two programs, each reading it through
+    /// its own memory ([`crate::secrets::Cached`], the store of macOS and
+    /// Linux).
+    #[derive(Clone, Default)]
+    struct Ring(std::sync::Arc<CappedStore>);
+
+    impl SecretStore for Ring {
+        fn get(&self, name: &str) -> Result<Option<String>, String> {
+            self.0.get(name)
+        }
+        fn set(&self, name: &str, value: &str) -> Result<(), String> {
+            self.0.set(name, value)
+        }
+        fn delete(&self, name: &str) -> Result<(), String> {
+            self.0.delete(name)
+        }
+    }
+
+    #[test]
+    fn oauth_load_reads_past_the_memory() {
+        use crate::secrets::Cached;
+        let ring = Ring::default();
+        let a = Cached::new(ring.clone());
+        let b = Cached::new(ring.clone());
+        let renewed = |rec: &Record, tag: &str, n: usize| Record {
+            tokens: rec.tokens.clone().map(|t| TokenSet {
+                access_token: format!("at-{tag}-{}", long_text(n)),
+                refresh_token: Some(format!("rt-{tag}")),
+                id_token: None,
+                ..t
+            }),
+            ..rec.clone()
+        };
+        let first = sample_record();
+        // Short records (one entry) and records in parts, either way round.
+        for (step, n) in [(1, 10), (2, 4000), (3, 6000), (4, 20)] {
+            save(&b, "work", &renewed(&first, &format!("old{step}"), n)).unwrap();
+            assert_eq!(ring.0.names().len() == 1, n < 100, "step {step}");
+            // A reads (and its memory keeps) the older record ...
+            let old = load(&a, "work").unwrap().unwrap();
+            assert_eq!(
+                old.tokens.as_ref().and_then(|t| t.refresh_token.as_deref()),
+                Some(format!("rt-old{step}").as_str())
+            );
+            // ... B renews it, in parts or not ...
+            let new_n = if n < 100 { 5000 } else { 10 };
+            let new = renewed(&first, &format!("new{step}"), new_n);
+            save(&b, "work", &new).unwrap();
+            // ... and A's next load gives B's record, not the remembered one.
+            assert_eq!(load(&a, "work").unwrap(), Some(new), "step {step}");
+            // A's memory now holds B's first entry (a fresh read is
+            // remembered), so a plain read agrees with the store too.
+            let remembered = a.get(&record_name("work")).unwrap();
+            assert_eq!(remembered, ring.get(&record_name("work")).unwrap());
+        }
+        // B signs out (the record and its parts go): A sees nothing kept.
+        save(&b, "work", &renewed(&first, "parts", 5000)).unwrap();
+        assert!(load(&a, "work").unwrap().is_some());
+        delete(&b, "work").unwrap();
+        assert_eq!(load(&a, "work").unwrap(), None);
+        assert!(ring.0.names().is_empty());
+        // A deletes after B wrote a longer record than A last read: every
+        // part goes, not only those A remembered.
+        save(&b, "work", &renewed(&first, "short", 10)).unwrap();
+        assert!(load(&a, "work").unwrap().is_some());
+        save(&b, "work", &renewed(&first, "long", 7000)).unwrap();
+        delete(&a, "work").unwrap();
+        assert!(ring.0.names().is_empty(), "{:?}", ring.0.names());
     }
 
     #[test]

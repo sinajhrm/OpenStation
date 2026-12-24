@@ -122,6 +122,14 @@ impl OpenStationApp {
         // An opacity or colour drag still waiting to be written comes
         // first, so the Command line keeps the order things happened in.
         self.finish_display_drag();
+        // A key kept or forgotten: the key store is asked in the background
+        // (`start_key_store_call` writes the call's log lines and shows its
+        // end); the answer now is that it started.
+        if api::key_store_in_background(call) {
+            return self
+                .start_key_store_call(call, Box::new(|_, _| {}))
+                .map(|()| Outcome::say(self.status.clone()));
+        }
         // The window's own run of a program: `simulate` of main at 100 %,
         // with nothing to write and nothing to answer but the run. A run
         // that writes its log or report, or whose program may stop with an
@@ -345,7 +353,7 @@ impl OpenStationApp {
     /// (the rest wait for it: [`OpenStationApp::poll_tasks`] comes back
     /// here) or one fails (the rest are dropped).
     pub(super) fn drain_console_queue(&mut self) {
-        while self.tasks.backup_busy().is_none()
+        while self.tasks.queue_busy().is_none()
             && let Some(call) = self.console.queue.pop_front()
         {
             let name = call.name.to_ascii_lowercase();
@@ -487,6 +495,28 @@ impl OpenStationApp {
                         }
                         Err(e) => {
                             app.after_change();
+                            answer(failed(&asked, &e));
+                        }
+                    }),
+                );
+                return;
+            }
+            // A key kept or forgotten: in the background too (the key store
+            // may wait for its unlock dialog); the client is answered, and
+            // the commands after it run, when it has ended.
+            if api::key_store_in_background(&call) {
+                let asked = call.clone();
+                let _ = self.start_key_store_call(
+                    &call,
+                    Box::new(move |app: &mut OpenStationApp, r| match r {
+                        Ok(o) => {
+                            let last = crate::server::reply_json(true, &o.message, &o.rows);
+                            app.continue_api(calls, last, ran, answer);
+                        }
+                        Err(e) => {
+                            if ran {
+                                app.after_change();
+                            }
                             answer(failed(&asked, &e));
                         }
                     }),

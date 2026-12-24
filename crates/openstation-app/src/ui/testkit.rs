@@ -998,6 +998,14 @@ impl Headless {
         self.app.assistant_prime_keys_now();
     }
 
+    /// The key changes the window has counted
+    /// ([`crate::assistant::AiSettings::key_writes`]): a key kept or
+    /// forgotten moves it, a cancelled one does not (REL-c3b).
+    #[must_use]
+    pub fn key_writes(&self) -> u64 {
+        self.app.settings.ai.key_writes()
+    }
+
     /// End a background Python install as its task does, with this result
     /// (the real install downloads, so tests give its end instead).
     ///

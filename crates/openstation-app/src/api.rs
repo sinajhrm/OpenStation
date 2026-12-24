@@ -48,6 +48,9 @@ mod devcmds;
 // The assistant's skills (M8-5a1).
 mod skillcmds;
 pub use skillcmds::row as skill_row;
+// Keeping and forgetting kept keys in parts, for the window's background
+// path (REL-c3b).
+mod keystore;
 
 pub(crate) use backupcmds::{
     Ending as BackupEnding, OpenMark, finish as backup_finish, plan as backup_plan,
@@ -64,6 +67,10 @@ pub use devcmds::{
 };
 pub use extcmds::{DEV_OFF, is_python_setup, python_setup_refusal, python_setup_yes};
 pub(crate) use iocmds::facade_value;
+pub(crate) use keystore::{
+    cancelled as key_store_cancelled, finish_and_save as key_store_finish, plan as key_store_plan,
+    runs_in_background as key_store_in_background,
+};
 pub(crate) use recentcmds::{path_to_open as recent_path_to_open, remember as remember_recent};
 pub(crate) use refs::{glob, object_entry, object_list};
 pub(crate) use renaming::{items as rename_items, plan as rename_preview};
